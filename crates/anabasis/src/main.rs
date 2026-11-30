@@ -13,8 +13,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Write `anabasis.d.ts` (the declarations of `promise` and `cut`) and,
-    /// when there is none, a starter `anabasis.promises.ts` into a project.
+    /// Write `anabasis.d.ts` (the declarations of `promise` and `cut`),
+    /// `anabasis.trace.ts` (the instrumentation for `conform`) and, when there
+    /// is none, a starter `anabasis.promises.ts` into a project.
     Init {
         /// Project root: the directory with `prisma/schema.prisma`.
         project: PathBuf,
@@ -49,6 +50,22 @@ enum Command {
         /// (`HEAD` for those alone). Needs the project in a git repository.
         #[arg(long, value_name = "REF")]
         changed: Option<String>,
+    },
+    /// Check that the runs a test recorded with `anabasis.trace.ts` are
+    /// behaviours of the project's models, with `everystate conform`. Exits 0
+    /// when every run conforms, 1 when one does not (or a query is outside
+    /// the IR), 2 on an error.
+    Conform {
+        /// Project root: the directory with `prisma/schema.prisma` and `anabasis.toml`.
+        project: PathBuf,
+        /// The JSONL trace `anabasis.trace.ts` wrote.
+        trace: PathBuf,
+        /// Keep the generated modules and observations in this directory.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
+        format: ReportFormat,
     },
     /// Check the project, then check again on every save, only the entities
     /// whose model may have changed. Runs until stopped.
@@ -103,7 +120,7 @@ fn main() -> ExitCode {
                     println!("wrote {}", path.display());
                 }
                 println!(
-                    "Add anabasis.promises.ts and anabasis.d.ts to the `include` of your tsconfig, so tsc checks the promises."
+                    "Add anabasis.promises.ts and anabasis.d.ts to the `include` of your tsconfig, so tsc checks the promises; anabasis.trace.ts records traces in tests for `anabasis conform`."
                 );
                 ExitCode::SUCCESS
             }
@@ -168,6 +185,34 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Conform {
+            project,
+            trace,
+            out,
+            format,
+        } => match anabasis::conform_project(&project, &trace, out) {
+            Ok(report) => {
+                match format {
+                    ReportFormat::Text => print!("{}", anabasis::conform::render(&report)),
+                    ReportFormat::Json => match serde_json::to_string_pretty(&report) {
+                        Ok(json) => println!("{json}"),
+                        Err(e) => {
+                            eprintln!("cannot serialize the report: {e}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                }
+                if report.conforms() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(report) => {
+                eprintln!("{report:?}");
+                ExitCode::from(2)
+            }
+        },
         Command::Watch {
             project,
             checker,

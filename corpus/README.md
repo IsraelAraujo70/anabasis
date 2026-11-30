@@ -83,16 +83,26 @@ number together.
   model checker prints, replayed on the real database.
 - Outside services (payment provider, Redis queue) are replaced; the code under
   test is not.
+- Every scenario records the trace of both twins with the file `anabasis
+  init` writes (`harness/src/trace.ts` imports it from
+  `crates/anabasis/assets`), into `traces/<case>/<variant>.jsonl`, and ends
+  with `anabasis conform` (M5): both traces conform to their own twin's
+  models, and the buggy trace, moved to the fixed twin's paths, reads against
+  the fixed model as the scenario says (it leaves the model, it has writes
+  the fixed IR does not, or it also conforms).
 
 ## Running
 
 ```sh
 docker compose up -d --wait   # Postgres 18 on localhost:5432
 pnpm install
+cargo build                   # at the repository root: the conformance gate runs target/debug/anabasis
+npm install -g everystate@0.4.4
 pnpm test                     # generates the Prisma clients, then runs every scenario
 ```
 
-`CORPUS_DATABASE_URL` points the scenarios at another server. `cargo test`
+`CORPUS_DATABASE_URL` points the scenarios at another server, `ANABASIS_BIN`
+at another anabasis binary. `cargo test`
 at the repository root checks `expected.toml` against the code (every line it
 cites contains its snippet, every status exists, every promise is broken by
 some case), checks that the extractor produces every `expected-ir.json` and

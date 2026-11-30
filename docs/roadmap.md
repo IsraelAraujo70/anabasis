@@ -30,7 +30,11 @@ other SQL databases, and document and key-value stores last, as research.
 
 ## Now: v0.5, close v1 (M5, trace conformance)
 
-Status: not started (the `m5-conform` branch has no commits yet).
+Status: done (M5 in [`plan.md`](plan.md#milestones); how it works and
+what it cannot see in [`model.md`](model.md#trace-conformance)). Every
+scenario of the nine cases records a trace of both twins, `anabasis conform`
+checks it in CI against both twins' models, and stored real traces show it
+failing on broken traces and on a model with a dropped transition.
 
 - Instrument the corpus integration tests so each run writes a JSONL trace
   of the database statements per process.

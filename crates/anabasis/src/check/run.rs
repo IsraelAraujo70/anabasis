@@ -234,8 +234,15 @@ fn everystate(bin: &Path, dir: &Path, name: &str) -> Result<Outcome, RunError> {
 
 fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunError> {
     let meta = dir.join(format!("{name}.states"));
+    // TLC copies the standard modules (`Integers.tla`) out of its jar into
+    // the JVM's temporary directory before parsing them; two TLC runs
+    // sharing `/tmp` can read each other's half-written copy. Each run gets
+    // its own.
+    let tmp = dir.join(format!("{name}.tmp"));
+    fs::create_dir_all(&tmp).map_err(|e| RunError(format!("{}: {e}", tmp.display())))?;
     let out = Command::new(java)
         .current_dir(dir)
+        .arg(format!("-Djava.io.tmpdir={}", tmp.display()))
         .args(["-XX:+UseParallelGC", "-cp"])
         .arg(jar)
         .args([
@@ -253,6 +260,7 @@ fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunEr
         .output()
         .map_err(|e| RunError(format!("cannot run {}: {e}", java.display())))?;
     let _ = fs::remove_dir_all(&meta);
+    let _ = fs::remove_dir_all(&tmp);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let fail = |why: &str| {
         RunError(format!(

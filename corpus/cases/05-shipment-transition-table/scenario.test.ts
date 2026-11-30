@@ -1,6 +1,14 @@
 import { PrismaPg } from '@prisma/adapter-pg';
 import { describe, expect, it } from 'vitest';
-import { compile, connectSql, databaseUrl, history } from '../../harness/src/index.js';
+import {
+  compile,
+  connectSql,
+  databaseUrl,
+  expectConformance,
+  history,
+  traced,
+  traceRun,
+} from '../../harness/src/index.js';
 import { PrismaClient as BuggyClient } from './buggy/src/generated/prisma/client.js';
 import { PrismaService as BuggyPrismaService } from './buggy/src/prisma/prisma.service.js';
 import { CarrierEventsProcessor as BuggyProcessor } from './buggy/src/shipments/carrier-events.processor.js';
@@ -22,14 +30,14 @@ async function boot(variant: 'buggy' | 'fixed') {
     const app = await compile(
       { controllers: [BuggyShipments], providers: [BuggyPrismaService, BuggyProcessor] },
       BuggyPrismaService,
-      new BuggyClient({ adapter }),
+      traced(CASE, variant, new BuggyClient({ adapter })),
     );
     return { app, shipments: app.get(BuggyShipments), worker: app.get(BuggyProcessor) };
   }
   const app = await compile(
     { controllers: [FixedShipments], providers: [FixedPrismaService, FixedProcessor] },
     FixedPrismaService,
-    new FixedClient({ adapter }),
+    traced(CASE, variant, new FixedClient({ adapter })),
   );
   return { app, shipments: app.get(FixedShipments), worker: app.get(FixedProcessor) };
 }
@@ -65,9 +73,9 @@ describe('a parcel is delivered without an out-for-delivery scan', () => {
     const sql = await connectSql(CASE, variant);
     try {
       const trackingCode = `TRK-${crypto.randomUUID()}`;
-      const shipment = await shipments.create({ orderRef: 'order-7', trackingCode });
-      await worker.handle({ type: 'picked_up', trackingCode });
-      await worker.handle({ type: 'delivered', trackingCode });
+      const shipment = await traceRun(() => shipments.create({ orderRef: 'order-7', trackingCode }));
+      await traceRun(() => worker.handle({ type: 'picked_up', trackingCode }));
+      await traceRun(() => worker.handle({ type: 'delivered', trackingCode }));
 
       const steps = await history(sql, 'Shipment', shipment.id);
       expect({ history: steps, offTable: offTable(steps) }).toEqual(expected);
@@ -77,3 +85,7 @@ describe('a parcel is delivered without an out-for-delivery scan', () => {
     }
   });
 });
+
+// M5: both traces conform to their own twin's models; the buggy run, read
+// against the fixed twin's model, has writes the fixed IR has no statement for: the fix moved them.
+it('the traces conform to the models', () => expectConformance(CASE, 'outside'));

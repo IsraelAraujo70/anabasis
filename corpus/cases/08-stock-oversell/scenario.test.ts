@@ -1,14 +1,17 @@
 import { PrismaPg } from '@prisma/adapter-pg';
 import { describe, expect, it } from 'vitest';
 import {
-  Interleaver,
   compile,
   connectSql,
   databaseName,
   databaseUrl,
+  expectConformance,
+  Interleaver,
   isQuery,
   outcome,
   settledOrBlocked,
+  traced,
+  traceRun,
   untilHeld,
 } from '../../harness/src/index.js';
 import { PrismaClient as BuggyClient } from './buggy/src/generated/prisma/client.js';
@@ -25,11 +28,11 @@ const CASE = '08-stock-oversell';
 async function boot(variant: 'buggy' | 'fixed', interleaver: Interleaver) {
   const adapter = new PrismaPg({ connectionString: databaseUrl(CASE, variant) });
   if (variant === 'buggy') {
-    const prisma = new BuggyClient({ adapter }).$extends(interleaver.extension());
+    const prisma = traced(CASE, variant, new BuggyClient({ adapter }).$extends(interleaver.extension()));
     const app = await compile({ imports: [BuggyProductsModule] }, BuggyPrismaService, prisma);
     return { app, products: app.get(BuggyProductsService) };
   }
-  const prisma = new FixedClient({ adapter }).$extends(interleaver.extension());
+  const prisma = traced(CASE, variant, new FixedClient({ adapter }).$extends(interleaver.extension()));
   const app = await compile({ imports: [FixedProductsModule] }, FixedPrismaService, prisma);
   return { app, products: app.get(FixedProductsService) };
 }
@@ -62,13 +65,13 @@ describe('two reservations of the last unit', () => {
     const { app, products } = await boot(variant, interleaver);
     const sql = await connectSql(CASE, variant);
     try {
-      const product = await products.create(`sku-${crypto.randomUUID()}`, 1);
+      const product = await traceRun(() => products.create(`sku-${crypto.randomUUID()}`, 1));
 
       const firstHasRead = interleaver.pauseAfter(isQuery('Product', 'findUniqueOrThrow'));
-      const first = outcome<unknown>(products.reserve(product.id, 1));
+      const first = outcome<unknown>(traceRun(() => products.reserve(product.id, 1)));
       await untilHeld(firstHasRead, first);
 
-      const second = outcome<unknown>(products.reserve(product.id, 1));
+      const second = outcome<unknown>(traceRun(() => products.reserve(product.id, 1)));
       const secondWhileFirstHeld = await settledOrBlocked(second, databaseName(CASE, variant));
       firstHasRead.release();
 
@@ -86,3 +89,7 @@ describe('two reservations of the last unit', () => {
     }
   });
 });
+
+// M5: both traces conform to their own twin's models; the buggy run, read
+// against the fixed twin's model, has writes the fixed IR has no statement for: the fix moved them.
+it('the traces conform to the models', () => expectConformance(CASE, 'outside'));

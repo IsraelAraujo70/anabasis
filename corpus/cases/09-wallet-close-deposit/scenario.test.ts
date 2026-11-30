@@ -1,15 +1,18 @@
 import { PrismaPg } from '@prisma/adapter-pg';
 import { describe, expect, it } from 'vitest';
 import {
-  Interleaver,
   compile,
   connectSql,
   databaseName,
   databaseUrl,
+  expectConformance,
   history,
+  Interleaver,
   isQuery,
   outcome,
   settledOrBlocked,
+  traced,
+  traceRun,
   untilHeld,
 } from '../../harness/src/index.js';
 import { PrismaClient as BuggyClient } from './buggy/src/generated/prisma/client.js';
@@ -26,11 +29,11 @@ const CASE = '09-wallet-close-deposit';
 async function boot(variant: 'buggy' | 'fixed', interleaver: Interleaver) {
   const adapter = new PrismaPg({ connectionString: databaseUrl(CASE, variant) });
   if (variant === 'buggy') {
-    const prisma = new BuggyClient({ adapter }).$extends(interleaver.extension());
+    const prisma = traced(CASE, variant, new BuggyClient({ adapter }).$extends(interleaver.extension()));
     const app = await compile({ imports: [BuggyWalletsModule] }, BuggyPrismaService, prisma);
     return { app, wallets: app.get(BuggyWalletsService) };
   }
-  const prisma = new FixedClient({ adapter }).$extends(interleaver.extension());
+  const prisma = traced(CASE, variant, new FixedClient({ adapter }).$extends(interleaver.extension()));
   const app = await compile({ imports: [FixedWalletsModule] }, FixedPrismaService, prisma);
   return { app, wallets: app.get(FixedWalletsService) };
 }
@@ -64,13 +67,13 @@ describe('a deposit lands while an empty wallet is being closed', () => {
     const { app, wallets } = await boot(variant, interleaver);
     const sql = await connectSql(CASE, variant);
     try {
-      const wallet = await wallets.open('owner-1');
+      const wallet = await traceRun(() => wallets.open('owner-1'));
 
       const closeHasRead = interleaver.pauseAfter(isQuery('Wallet', 'findUniqueOrThrow'));
-      const close = outcome<unknown>(wallets.close(wallet.id));
+      const close = outcome<unknown>(traceRun(() => wallets.close(wallet.id)));
       await untilHeld(closeHasRead, close);
 
-      const deposit = outcome<unknown>(wallets.deposit(wallet.id, 5));
+      const deposit = outcome<unknown>(traceRun(() => wallets.deposit(wallet.id, 5)));
       const depositWhileCloseHeld = await settledOrBlocked(deposit, databaseName(CASE, variant));
       closeHasRead.release();
 
@@ -90,3 +93,7 @@ describe('a deposit lands while an empty wallet is being closed', () => {
     }
   });
 });
+
+// M5: both traces conform to their own twin's models; the buggy run, read
+// against the fixed twin's model, has writes the fixed IR has no statement for: the fix moved them.
+it('the traces conform to the models', () => expectConformance(CASE, 'outside'));

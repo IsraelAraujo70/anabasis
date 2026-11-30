@@ -1,3 +1,4 @@
 /target
 node_modules/
 corpus/cases/*/*/src/generated/
+corpus/traces/

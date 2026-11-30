@@ -1,6 +1,15 @@
 import { PrismaPg } from '@prisma/adapter-pg';
 import { describe, expect, it } from 'vitest';
-import { compile, connectSql, databaseUrl, history, type Sql } from '../../harness/src/index.js';
+import {
+  compile,
+  connectSql,
+  databaseUrl,
+  expectConformance,
+  history,
+  traced,
+  traceRun,
+  type Sql,
+} from '../../harness/src/index.js';
 import { PrismaClient as BuggyClient } from './buggy/src/generated/prisma/client.js';
 import { PrismaService as BuggyPrismaService } from './buggy/src/prisma/prisma.service.js';
 import { AutoCloseCron as BuggyCron } from './buggy/src/tickets/auto-close.cron.js';
@@ -15,10 +24,10 @@ const CASE = '06-ticket-raw-autoclose';
 async function boot(variant: 'buggy' | 'fixed') {
   const adapter = new PrismaPg({ connectionString: databaseUrl(CASE, variant) });
   if (variant === 'buggy') {
-    const app = await compile({ imports: [BuggyTicketsModule] }, BuggyPrismaService, new BuggyClient({ adapter }));
+    const app = await compile({ imports: [BuggyTicketsModule] }, BuggyPrismaService, traced(CASE, variant, new BuggyClient({ adapter })));
     return { app, cron: app.get(BuggyCron) };
   }
-  const app = await compile({ imports: [FixedTicketsModule] }, FixedPrismaService, new FixedClient({ adapter }));
+  const app = await compile({ imports: [FixedTicketsModule] }, FixedPrismaService, traced(CASE, variant, new FixedClient({ adapter })));
   return { app, cron: app.get(FixedCron) };
 }
 
@@ -61,7 +70,7 @@ describe('the auto-close cron runs over week-old tickets', () => {
         OPEN: await idleTicket(sql, 'OPEN'),
         WAITING_ON_CUSTOMER: await idleTicket(sql, 'WAITING_ON_CUSTOMER'),
       };
-      await cron.closeIdleTickets();
+      await traceRun(() => cron.closeIdleTickets());
 
       expect({
         SPAM: await history(sql, 'Ticket', ids.SPAM),
@@ -74,3 +83,7 @@ describe('the auto-close cron runs over week-old tickets', () => {
     }
   });
 });
+
+// M5: both traces conform to their own twin's models; the buggy run, read
+// against the fixed twin's model, has writes the fixed IR has no statement for: the fix moved them.
+it('the traces conform to the models', () => expectConformance(CASE, 'outside'));

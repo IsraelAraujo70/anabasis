@@ -203,10 +203,46 @@ previous one red.
     it leave the IR and the slice;
   - every new rule of the model has a hand-written-IR test in
     `tests/model.rs`, seen failing with the rule mutated.
-- **M5, trace conformance.** Instrumentation so integration tests write JSONL,
+- **M5, trace conformance.** *Done.* Instrumentation so integration tests write JSONL,
   and `everystate conform` checks that the real run is a behaviour of the
   extracted model. That closes the loop: the model contains the code, and the
-  observed code fits the model.
+  observed code fits the model ([how](model.md#trace-conformance)). Acceptance:
+  - `anabasis init` writes `anabasis.trace.ts`, the instrumentation: it wraps
+    the project's Prisma client in a test and records every query when it
+    returns (its call stack, its transaction, what it found or changed), and
+    `traceRun(fn)` marks one run. The corpus harness imports that same file
+    from where the binary embeds it, and every corpus scenario writes the
+    trace of both twins;
+  - `anabasis conform <project> <trace>` checks each row the trace touched
+    against the model of every slice `check` builds (the entity's, and each
+    user promise's), on everystate, and exits 0 when every run conforms, 1
+    when one does not, 2 on an error. Every corpus trace conforms to the
+    model of its own twin;
+  - a trace that leaves the model is reported at the first step the model
+    cannot take, with the run (entry point), the statement's file:line and
+    the call path, what the code saw, and what the model allowed there. The
+    gate is seen failing: buggy twins' traces against the fixed twins'
+    models (where the fix keeps the lines), and traces broken on purpose
+    (a value changed, a step dropped, two steps swapped), and a real trace
+    against a model with a transition dropped from its IR, from stored real
+    traces in `cargo test`, without a database;
+  - nothing in the trace is dropped silently: a query that matches no
+    statement of the IR but can change what a model tracks (a create, a
+    write of the status or of a tracked field, raw SQL that writes, a query
+    with no call site) is an error at its file:line; one that cannot (a read
+    nothing depends on, a write of untracked fields) is counted in the
+    report; a run whose entry point is ambiguous is an error naming the
+    candidates;
+  - a trace that needs more concurrent runs or a wider range of values than
+    `[check]` is checked on the same model with the bounds widened to fit,
+    and the report says so; a row the test made outside the traced code may
+    start in any state;
+  - each new rule of the model conform runs on (the observed step, the
+    initial row) has a hand-written-IR test in `tests/model.rs`, seen
+    failing with the rule mutated;
+  - CI runs conform on every scenario's traces, own twin and the negative
+    pairs, and the step was seen failing on broken code before it was
+    trusted.
 - **After v1, refinement.** A person writes a small spec of the intent; the
   compiler extracts the model from the code; the checker proves every behaviour
   of the extracted model is allowed by the spec.
@@ -278,4 +314,12 @@ previous one red.
 | Value precision | Exact integers in a declared range, `[check] values` in `anabasis.toml` (`[-2, 2]` by default), widened per promise to every literal of its model and one past it (at most 32 wide; a literal left out is named in a note); inputs take any value in it. Like the instance bound, a pass holds within it. A step whose result leaves the range is reported as a note and not followed further, after the promises it breaks are checked on the exact value. A model with no initial state (no row in the range keeps the promise) is an error | 2026-11-30, M4, widened after review |
 | When a user promise is checked | On the committed row, after every step: a write in a transaction counts when it commits, so a transaction that checks after writing and rolls back is not a violation. A promise applies to a row that exists; a row nothing creates starts with any values that satisfy it | 2026-11-30, M4 |
 | What a user promise is checked on | Its own model, built from its slice: the processes with a statement that writes a field it names (or creates or havocs the row), plus processes holding a constant-key lock, with the status left out when the promise does not name it | 2026-11-30, M4 |
+| Where the instrumentation lives, and how it reaches a project | A file `anabasis init` writes, `anabasis.trace.ts` (owned by the anabasis version that wrote it, like `anabasis.d.ts`): `traceClient(prisma, { file })` returns the client to hand the app in a test, and records each query from the innermost client extension, when it returns, before anything that holds the caller (the corpus `Interleaver`); a proxy over the client records the call site and the transaction. Not a wrapper of the corpus harness (users have none), not a package to publish | 2026-11-30, M5 |
+| How a run is marked | `traceRun(fn)` around each call a test makes (an `AsyncLocalStorage` scope); a query outside any run is an error. A Nest interceptor that marks HTTP and message handlers by itself is left for later | 2026-11-30, M5, with Israel |
+| How a query finds its statement | By its call stack, source-mapped to the TypeScript, matched against `via` and `at`: the innermost frame is the statement, the outer ones a subsequence of `via` (frames the runtime does not show, such as a caller that returns the promise without awaiting it, may be missing; callers outside the IR, such as the test, may be added). The stack of a statement inside an interactive transaction is joined to the stack of the `$transaction` call. A run's entry point is the one process every statement of the run fits | 2026-11-30, M5 |
+| What a step observes | Which process, which of its concurrent runs, which statement, its outcome (hit, miss, locked) and the status and tracked values the statement saw or left. Not the model's own variables (`known`, `pc`, the committed copy): those follow from the steps, and logging them would tie the trace to how the model is written | 2026-11-30, M5 |
+| What conform checks a trace against | The same model `check` builds from the same slice, plus a record of each step (`step` gains the statement, outcome and values, which it does not otherwise use) and an initial row in any state: a row a test inserted is not code under test. Bounds widened to fit the trace, and said | 2026-11-30, M5, with Israel |
+| Rows | Every row of an entity some query found or changed is checked on its own, as the tracked row: statements on other rows leave the run, as they leave the model | 2026-11-30, M5 |
+| Where a transaction's commit goes in the trace | At its last statement, as the model folds it there; a transaction that creates the row also gets the model's pause at its commit | 2026-11-30, M5 |
+| Failures the code does not show (serialization, deadlock, unique violation) | The run stopped before the transaction (or the statement), as in the model: its statements leave the trace, and the report notes it | 2026-11-30, M5 |
 | What `--changed` compares with | The merge base of REF and `HEAD`, from a copy of the whole tree made through a temporary index (the repository and its worktrees are not touched). Unchanged entities are listed, not reported; a base that cannot be read, or holds a submodule inside the project, means checking everything | 2026-11-30, M3 |

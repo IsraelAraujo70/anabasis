@@ -1269,3 +1269,638 @@ fn a_literal_at_the_edge_of_a_wide_declared_range_is_covered() {
         check::report::render(&report)
     );
 }
+
+// Trace conformance (M5): the module `conform` runs is the model above with
+// a record of what each step observed and an initial row in any state. Each
+// test feeds `conform` a hand-written trace on hand-written IR, and asserts
+// whether the trace is a behaviour of the model.
+
+/// Where the hand-written traces say the project is.
+const TRACE_ROOT: &str = "/conform-root";
+
+/// A query of the trace, made at `line` of `src/doc.ts` by run `run`.
+fn traced(run: u64, line: u32, model: &str, op: &str, args: Value, result: Value) -> String {
+    json!({"anabasis": 1, "ev": "query", "run": run, "tx": null, "model": model, "op": op,
+           "args": args, "result": result,
+           "site": [format!("{TRACE_ROOT}/src/doc.ts:{line}:20")]})
+    .to_string()
+}
+
+fn conform_lines(ir: &Ir, lines: &[String]) -> anabasis::conform::Report {
+    let events = anabasis::conform::trace::parse(&lines.join("\n")).expect("a trace");
+    anabasis::conform::conform(
+        ir,
+        std::path::Path::new(TRACE_ROOT),
+        &events,
+        &anabasis::conform::Options {
+            everystate: std::env::var_os("ANABASIS_EVERYSTATE")
+                .map(Into::into)
+                .unwrap_or_else(|| "everystate".into()),
+            instances: check::DEFAULT_INSTANCES,
+            values: check::DEFAULT_VALUES,
+            out: None,
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn doc(id: &str, status: &str) -> Value {
+    json!({"id": id, "status": status})
+}
+
+/// `Doc.make` creates a NEW doc; `Doc.open` reads it and writes NEW -> OPEN.
+fn make_and_open() -> Ir {
+    ir(
+        &["id"],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.open",
+                10,
+                vec![
+                    read("d", "id", 11),
+                    write(by_id("id"), json!({"in": ["NEW"]}), "OPEN", 12),
+                ],
+            ),
+        ],
+    )
+}
+
+/// The status a step left is observed: a write that the code says left
+/// another status than the model's is not a behaviour of it.
+#[test]
+fn conform_observes_the_status_a_write_left() {
+    let ir = make_and_open();
+    let run = |left: &str| {
+        conform_lines(
+            &ir,
+            &[
+                traced(1, 2, "Doc", "create", json!({"data": {}}), doc("d1", "NEW")),
+                traced(
+                    2,
+                    11,
+                    "Doc",
+                    "findUniqueOrThrow",
+                    json!({"where": {"id": "d1"}}),
+                    doc("d1", "NEW"),
+                ),
+                traced(
+                    2,
+                    12,
+                    "Doc",
+                    "update",
+                    json!({"where": {"id": "d1"}, "data": {"status": "OPEN"}}),
+                    doc("d1", left),
+                ),
+            ],
+        )
+    };
+    let ok = run("OPEN");
+    assert!(ok.conforms(), "{}", anabasis::conform::render(&ok));
+    let report = run("DONE");
+    let leaves = report.rows[0].leaves.as_ref().expect("the write left DONE");
+    assert_eq!((leaves.step, leaves.at.as_str()), (3, "src/doc.ts:12:1"));
+}
+
+/// What a read saw is observed: a read that saw another status than the
+/// row has in the model is not a behaviour of it.
+#[test]
+fn conform_observes_the_status_a_read_saw() {
+    let ir = make_and_open();
+    let report = conform_lines(
+        &ir,
+        &[
+            traced(1, 2, "Doc", "create", json!({"data": {}}), doc("d1", "NEW")),
+            traced(
+                2,
+                11,
+                "Doc",
+                "findUniqueOrThrow",
+                json!({"where": {"id": "d1"}}),
+                doc("d1", "VOID"),
+            ),
+        ],
+    );
+    let leaves = report.rows[0].leaves.as_ref().expect("the read saw VOID");
+    assert_eq!(leaves.step, 2);
+    assert!(
+        leaves
+            .allowed
+            .iter()
+            .any(|a| a.ends_with("hit, status NEW")),
+        "{:?}",
+        leaves.allowed
+    );
+}
+
+/// A trace may start from a row the test made outside the code: the row
+/// starts in any state, here OPEN, which no create makes.
+#[test]
+fn conform_lets_the_row_start_in_any_state() {
+    let ir = make_and_open();
+    let report = conform_lines(
+        &ir,
+        &[traced(
+            1,
+            11,
+            "Doc",
+            "findUniqueOrThrow",
+            json!({"where": {"id": "d9"}}),
+            doc("d9", "OPEN"),
+        )],
+    );
+    assert!(report.conforms(), "{}", anabasis::conform::render(&report));
+    assert_eq!(report.rows[0].steps, 1);
+}
+
+/// The tracked values a write left are observed: `fee` takes 1 from the
+/// balance, so a trace where it took 2 leaves the model.
+#[test]
+fn conform_observes_the_values_a_write_left() {
+    let ir = acct(
+        vec![floor("bal-floor", 0)],
+        vec![
+            process("Acct.open", 1, vec![acct_create(json!(2), 2)]),
+            process(
+                "Acct.fee",
+                10,
+                vec![acct_write(json!("any"), json!([]), json!({"sub": 1}), 12)],
+            ),
+        ],
+    );
+    let acct_row = |bal: i64| json!({"id": "a1", "status": "OPEN", "bal": bal});
+    let run = |after: i64| {
+        conform_lines(
+            &ir,
+            &[
+                traced(1, 2, "Acct", "create", json!({"data": {}}), acct_row(2)),
+                traced(
+                    2,
+                    12,
+                    "Acct",
+                    "update",
+                    json!({"where": {"id": "a1"}, "data": {"bal": {"decrement": 1}}}),
+                    acct_row(after),
+                ),
+            ],
+        )
+    };
+    let ok = run(1);
+    assert!(ok.conforms(), "{}", anabasis::conform::render(&ok));
+    let report = run(0);
+    let row = report
+        .rows
+        .iter()
+        .find(|r| r.model == "Acct: bal-floor")
+        .expect("the promise's model");
+    let leaves = row.leaves.as_ref().expect("the fee took 2");
+    assert!(leaves.code.ends_with("bal 0"), "{}", leaves.code);
+}
+
+/// A query inside the transaction `tx` of run `run`, opened at `tx_line`.
+fn traced_tx(
+    run: u64,
+    tx: u64,
+    tx_line: u32,
+    line: u32,
+    op: &str,
+    args: Value,
+    result: Value,
+) -> String {
+    json!({"anabasis": 1, "ev": "query", "run": run, "tx": tx, "model": "Doc", "op": op,
+           "args": args, "result": result,
+           "site": [format!("{TRACE_ROOT}/src/doc.ts:{line}:20")],
+           "txSite": [format!("{TRACE_ROOT}/src/doc.ts:{tx_line}:20")]})
+    .to_string()
+}
+
+fn commit(run: u64, tx: u64) -> String {
+    json!({"anabasis": 1, "ev": "commit", "run": run, "tx": tx}).to_string()
+}
+
+/// A nested write files a `havoc` of the other model at the write's own
+/// place; the write is still a step of its own entity's model.
+#[test]
+fn conform_keeps_a_write_that_also_writes_through_a_relation() {
+    let ir = ir(
+        &["id"],
+        vec![process(
+            "Doc.settle",
+            10,
+            vec![
+                json!({"op": "havoc", "entity": "Note", "at": at(12)}),
+                write(by_id("id"), json!("any"), "OPEN", 12),
+            ],
+        )],
+    );
+    let report = conform_lines(
+        &ir,
+        &[traced(
+            1,
+            12,
+            "Doc",
+            "update",
+            json!({"where": {"id": "d1"}, "data": {"status": "DONE", "note": {"update": {"x": 1}}}}),
+            doc("d1", "DONE"),
+        )],
+    );
+    let leaves = report.rows[0]
+        .leaves
+        .as_ref()
+        .expect("the write left DONE, the IR says OPEN");
+    assert!(leaves.code.ends_with("hit, status DONE"), "{}", leaves.code);
+}
+
+/// A row only `updateMany` by id touched returns a count, never the row: it
+/// is still checked. Two runs cannot both move it from NEW to OPEN.
+#[test]
+fn conform_checks_a_row_only_an_update_many_named() {
+    let ir = ir(
+        &[],
+        vec![process(
+            "Doc.hook",
+            10,
+            vec![write(by_id("id"), json!({"in": ["NEW"]}), "OPEN", 12)],
+        )],
+    );
+    let hook = |run| {
+        traced(
+            run,
+            12,
+            "Doc",
+            "updateMany",
+            json!({"where": {"id": "d2", "status": "NEW"}, "data": {"status": "OPEN"}}),
+            json!({"count": 1}),
+        )
+    };
+    let report = conform_lines(&ir, &[hook(1), hook(2)]);
+    assert_eq!(
+        report.rows.len(),
+        1,
+        "{}",
+        anabasis::conform::render(&report)
+    );
+    let leaves = report.rows[0]
+        .leaves
+        .as_ref()
+        .expect("the second hook must miss");
+    assert_eq!(leaves.step, 2);
+}
+
+/// The model pauses at the commit of a transaction whose code may create
+/// the row on every path through it, the create run or not.
+#[test]
+fn conform_takes_the_commit_pause_of_a_transaction_that_may_create() {
+    let ir = ir(
+        &[],
+        vec![process(
+            "Doc.ensure",
+            10,
+            vec![tx(
+                "ReadCommitted",
+                11,
+                vec![
+                    read("d", "id", 12),
+                    json!({"op": "if", "cond": {"status": "d", "not_in": ["NEW"]}, "at": at(13),
+                           "then": [create(14)]}),
+                ],
+            )],
+        )],
+    );
+    let mut lines = Vec::new();
+    for run in 1..=3 {
+        lines.push(traced_tx(
+            run,
+            run,
+            11,
+            12,
+            "findUniqueOrThrow",
+            json!({"where": {"id": "d1"}}),
+            doc("d1", "NEW"),
+        ));
+        lines.push(commit(run, run));
+    }
+    let report = conform_lines(&ir, &lines);
+    assert!(report.conforms(), "{}", anabasis::conform::render(&report));
+    assert_eq!(report.rows[0].steps, 6);
+}
+
+/// A read with no unique filter (`findFirst` by status) is a step of the
+/// row it returned, and the write through its id follows it.
+#[test]
+fn conform_follows_a_read_with_no_unique_filter() {
+    let ir = ir(
+        &["id"],
+        vec![process(
+            "Doc.sweep",
+            10,
+            vec![
+                json!({"op": "read", "entity": "Doc", "row": "*", "where": {"in": ["NEW"]}, "bind": "d",
+                       "on_no_match": "noop", "at": at(11)}),
+                json!({"op": "if", "cond": {"matched": "d"}, "at": at(12),
+                       "then": [write(by_id("d.id"), json!("any"), "OPEN", 13)]}),
+            ],
+        )],
+    );
+    let report = conform_lines(
+        &ir,
+        &[
+            traced(
+                1,
+                11,
+                "Doc",
+                "findFirst",
+                json!({"where": {"status": "NEW"}}),
+                doc("d1", "NEW"),
+            ),
+            traced(
+                1,
+                13,
+                "Doc",
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "OPEN"}}),
+                doc("d1", "OPEN"),
+            ),
+        ],
+    );
+    assert!(report.conforms(), "{}", anabasis::conform::render(&report));
+    assert_eq!(report.rows[0].steps, 2);
+}
+
+/// A statement that changed a tracked field, for which the model has no
+/// step, is outside: here the IR's write sets nothing the model tracks, but
+/// the code set the status.
+#[test]
+fn conform_reports_a_change_the_model_has_no_step_for() {
+    let ir = ir(
+        &[],
+        vec![process(
+            "Doc.touch",
+            10,
+            vec![
+                json!({"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": "any",
+                        "on_no_match": "noop", "at": at(12)}),
+            ],
+        )],
+    );
+    let report = conform_lines(
+        &ir,
+        &[traced(
+            1,
+            12,
+            "Doc",
+            "update",
+            json!({"where": {"id": "d1"}, "data": {"status": "DONE"}}),
+            doc("d1", "DONE"),
+        )],
+    );
+    assert!(!report.conforms());
+    assert!(
+        report
+            .outside
+            .iter()
+            .any(|o| o.why.contains("has no step for it")),
+        "{}",
+        anabasis::conform::render(&report)
+    );
+}
+
+/// A statement that names a row by a field the trace never showed for it
+/// cannot be placed: the verdict is inconclusive, not a pass.
+#[test]
+fn conform_is_inconclusive_when_a_statement_cannot_be_placed() {
+    let ir = ir(
+        &[],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.close",
+                10,
+                vec![write(json!({"code": "code"}), json!("any"), "VOID", 12)],
+            ),
+        ],
+    );
+    let report = conform_lines(
+        &ir,
+        &[
+            traced(1, 2, "Doc", "create", json!({"data": {}}), doc("d1", "NEW")),
+            traced(
+                2,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-9"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(!report.conforms(), "{}", anabasis::conform::render(&report));
+    assert_eq!(report.rows[0].untold.len(), 1);
+}
+
+/// A query whose statements in the IR are all of another entity (here only
+/// a `havoc` of `Note`) and that changed the status: outside, not dropped.
+#[test]
+fn conform_reports_a_write_filed_under_another_entity() {
+    let ir = ir(
+        &[],
+        vec![process(
+            "Doc.settle",
+            10,
+            vec![json!({"op": "havoc", "entity": "Note", "at": at(12)})],
+        )],
+    );
+    let report = conform_lines(
+        &ir,
+        &[traced(
+            1,
+            12,
+            "Doc",
+            "update",
+            json!({"where": {"id": "d1"}, "data": {"status": "DONE"}}),
+            doc("d1", "DONE"),
+        )],
+    );
+    assert!(!report.conforms(), "{}", anabasis::conform::render(&report));
+    assert!(
+        report
+            .outside
+            .iter()
+            .any(|o| o.why.contains("has no step for it"))
+    );
+}
+
+/// A statement that changed a row named by a field no row the trace showed
+/// has (a row made by another client) is outside, though other rows exist.
+#[test]
+fn conform_reports_a_change_to_a_row_the_trace_never_identified() {
+    let ir = ir(
+        &[],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.close",
+                10,
+                vec![write(json!({"code": "code"}), json!("any"), "VOID", 12)],
+            ),
+        ],
+    );
+    let report = conform_lines(
+        &ir,
+        &[
+            traced(
+                1,
+                2,
+                "Doc",
+                "create",
+                json!({"data": {}}),
+                json!({"id": "d1", "status": "NEW", "code": "c-1"}),
+            ),
+            traced(
+                2,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-9"}, "data": {"status": "DONE"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(!report.conforms(), "{}", anabasis::conform::render(&report));
+    assert!(
+        report
+            .outside
+            .iter()
+            .any(|o| o.why.contains("never identified"))
+    );
+}
+
+/// A write by id that returns neither the row's id nor a count still says
+/// what it set: the row's `code` is `c-2` from then on, so the close by
+/// `c-2` is on it, and it left DONE where the model writes VOID.
+#[test]
+fn conform_follows_a_unique_field_a_write_changed() {
+    let ir = ir(
+        &[],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.close",
+                10,
+                vec![write(json!({"code": "code"}), json!("any"), "VOID", 12)],
+            ),
+        ],
+    );
+    let report = conform_lines(
+        &ir,
+        &[
+            traced(
+                1,
+                2,
+                "Doc",
+                "create",
+                json!({"data": {}}),
+                json!({"id": "d1", "status": "NEW", "code": "c-1"}),
+            ),
+            // A rename the IR has no statement for (it touches no status).
+            traced(
+                3,
+                40,
+                "Doc",
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"code": "c-2"}, "select": {"status": true}}),
+                json!({"status": "NEW"}),
+            ),
+            traced(
+                2,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-2"}, "data": {"status": "DONE"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    let leaves = report.rows[0].leaves.as_ref().expect("the close left DONE");
+    assert!(leaves.code.ends_with("hit, status DONE"), "{}", leaves.code);
+}
+
+/// Raw SQL the IR has no statement for: a `SELECT` that calls a function
+/// may write and is outside; a `SELECT ... FOR UPDATE` only locks.
+#[test]
+fn conform_reads_raw_sql_it_cannot_match() {
+    let ir = make_and_open();
+    let raw = |sql: &str| {
+        json!({"anabasis": 1, "ev": "query", "run": 1, "tx": null, "model": null, "op": "$queryRaw",
+               "args": {"strings": [sql, ")"], "values": ["d1"]}, "result": [],
+               "site": [format!("{TRACE_ROOT}/src/doc.ts:40:20")]})
+        .to_string()
+    };
+    let calls = conform_lines(&ir, &[raw("SELECT close_doc(")]);
+    assert!(!calls.conforms(), "{}", anabasis::conform::render(&calls));
+    let locks = conform_lines(&ir, &[raw(r#"SELECT id FROM "Doc" WHERE id = ("#)]);
+    assert!(locks.conforms(), "{}", anabasis::conform::render(&locks));
+    let locks = conform_lines(
+        &ir,
+        &[raw(
+            r#"SELECT id FROM "Doc" FOR NO KEY UPDATE SKIP LOCKED LIMIT ("#,
+        )],
+    );
+    assert!(locks.conforms(), "{}", anabasis::conform::render(&locks));
+    assert_eq!(locks.ignored.len(), 1);
+}
+
+/// After an error reached the database, Postgres aborts the transaction and
+/// its `COMMIT` rolls back: its writes leave the trace even though the
+/// recorder saw the commit resolve.
+#[test]
+fn conform_leaves_out_a_transaction_an_error_aborted() {
+    let ir = ir(
+        &[],
+        vec![process(
+            "Doc.open",
+            10,
+            vec![tx(
+                "ReadCommitted",
+                11,
+                vec![write(by_id("id"), json!("any"), "OPEN", 12)],
+            )],
+        )],
+    );
+    let mut failed = serde_json::from_str::<Value>(&traced_tx(
+        1,
+        1,
+        11,
+        13,
+        "create",
+        json!({"data": {}}),
+        Value::Null,
+    ))
+    .expect("JSON");
+    failed["error"] =
+        json!({"name": "PrismaClientKnownRequestError", "code": "P2002", "message": "unique"});
+    // The write left VOID, which the model cannot do: left out, it passes.
+    let report = conform_lines(
+        &ir,
+        &[
+            traced_tx(
+                1,
+                1,
+                11,
+                12,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "OPEN"}}),
+                doc("d1", "VOID"),
+            ),
+            failed.to_string(),
+            commit(1, 1),
+        ],
+    );
+    assert_eq!(
+        report.failed.len(),
+        2,
+        "{}",
+        anabasis::conform::render(&report)
+    );
+    assert!(report.conforms(), "{}", anabasis::conform::render(&report));
+}

@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { databaseName, databaseUrl, withServer } from './db.js';
 import { connectSql } from './sql.js';
+import { tracesDir } from './trace.js';
 
 const casesDir = resolve(import.meta.dirname, '../../cases');
 
@@ -11,6 +12,8 @@ const casesDir = resolve(import.meta.dirname, '../../cases');
  * and installs the transition audit (see `history`).
  */
 export default async function setup(): Promise<void> {
+  // Every scenario appends to its project's trace; start from none.
+  rmSync(tracesDir, { recursive: true, force: true });
   const projects = readdirSync(casesDir).flatMap((caseName) =>
     ['buggy', 'fixed']
       .map((variant) => ({ caseName, variant, dir: join(casesDir, caseName, variant) }))

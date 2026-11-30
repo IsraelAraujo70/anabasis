@@ -7,8 +7,8 @@
 mod guarded;
 pub mod model;
 pub mod report;
-mod run;
-mod tla;
+pub(crate) mod run;
+pub(crate) mod tla;
 mod value;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,6 +101,20 @@ impl Slice {
             None => self.entity().name.clone(),
             Some(p) => format!("{}: {}", self.entity().name, p.name),
         }
+    }
+
+    /// The IR the slice holds.
+    pub fn ir(&self) -> &Ir {
+        &self.ir
+    }
+
+    pub fn instances(&self) -> u32 {
+        self.instances
+    }
+
+    /// The range of values, for a user promise.
+    pub fn values(&self) -> Option<(i64, i64)> {
+        self.values
     }
 
     /// The processes the model keeps.
