@@ -194,7 +194,28 @@ impl<'a> Reader<'_, 'a> {
 
     fn promise(&self, call: &'a oxc_ast::ast::CallExpression<'a>) -> Result<UserPromise, Report> {
         let model = match call.type_arguments.as_deref().map(|t| t.params.as_slice()) {
-            Some([TSType::TSTypeReference(r)]) => r.type_name.to_string(),
+            // The model the type names, through an alias it was imported
+            // under (`import type { Order as Stock }` names Order).
+            Some([TSType::TSTypeReference(r)]) => match &r.type_name {
+                oxc_ast::ast::TSTypeName::IdentifierReference(id) => {
+                    let import = id
+                        .reference_id
+                        .get()
+                        .and_then(|rid| self.file.semantic.scoping().get_reference(rid).symbol_id())
+                        .and_then(|symbol| self.file.imports.get(&symbol));
+                    match import.map(|i| &i.name) {
+                        Some(ImportName::Named(original)) => original.clone(),
+                        Some(_) => {
+                            return Err(self.error(
+                                r.span,
+                                "import the model's type by name: `import type { Product } from ...`",
+                            ));
+                        }
+                        None => id.name.as_str().to_owned(),
+                    }
+                }
+                other => other.to_string(),
+            },
             _ => {
                 return Err(self.error(
                     call.span,

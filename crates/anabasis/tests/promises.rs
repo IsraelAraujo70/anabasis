@@ -119,6 +119,20 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
     }
 }
 
+/// A type imported under another name is the model it names, as `tsc`
+/// sees it.
+#[test]
+fn an_aliased_model_type_is_the_model_it_names() {
+    let dir = project(
+        "alias",
+        "import type { Order as Stock } from './src/generated/prisma/client.js';\n\
+         import { promise } from './anabasis.js';\n\
+         promise<Stock>('order-is-open', (o) => o.status === 'OPEN');\n",
+    );
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(ir.promises[0].entity, "Order");
+}
+
 /// The subset itself: comparisons of fields and literals (an enum member or a
 /// negative number included) joined by `&&`, `||`, `!` and parentheses.
 #[test]

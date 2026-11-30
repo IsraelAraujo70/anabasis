@@ -206,10 +206,15 @@ rules above with these changes.
   violation at the step's statement (for a commit folded into the last
   statement, that statement). A promise holds on an absent row. A row nothing
   creates starts with any status and values that keep it.
-- **The range.** A step whose new value leaves the range is reported once as
-  a note, and its state is not explored further, after the promise has been
-  checked on the exact value. A pass is a pass within the range, as it is
-  within the instance bound.
+- **The range.** The declared range is widened to every integer literal of
+  the model and its promise, and one past it (a test `qty < 5` needs 5, a
+  promise `units > 2` needs 3), as long as it stays at most 32 wide; a
+  literal it cannot reach is named in a note. A step whose new value leaves
+  the range is reported once as a note, and its state is not explored
+  further, after the promise has been checked on the exact value. A pass is a
+  pass within the range, as it is within the instance bound. When no row in
+  the range keeps the promise, the model has no state: that is an error, not
+  a pass.
 - **Code the extractor cannot follow** sets any status and any values.
 
 `known` and the built-in events (`reach`, `exit`, stale and terminal

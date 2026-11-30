@@ -27,6 +27,8 @@ pub const NO_ROW: &str = "none";
 pub const UNKNOWN: &str = "other";
 /// The one status of a row in a model that leaves the status out.
 pub const PRESENT: &str = "present";
+/// How wide the range may get to cover the literals of a model.
+pub const MAX_SPAN: i64 = 32;
 
 /// What a model is built to check.
 #[derive(Debug, Clone, Copy)]
@@ -52,8 +54,11 @@ pub struct Model {
     pub promise: Option<PromiseModel>,
     /// The numeric fields the model tracks (only for a user promise).
     pub nums: Vec<String>,
-    /// The range values take.
+    /// The range values take: the declared one, widened to every literal of
+    /// the model and its promise (and one past it), up to [`MAX_SPAN`].
     pub values: (i64, i64),
+    /// Literals the range could not be widened to.
+    pub beyond: Vec<i64>,
     /// In enum order.
     pub states: Vec<String>,
     pub terminal: BTreeSet<String>,
@@ -399,11 +404,26 @@ pub fn compile(
     } else {
         BTreeSet::new()
     };
+    // Every literal a test, filter or value compares with, and one past it,
+    // must be in the range, or a branch of the code (or the edge of the
+    // promise) is never reached.
+    let (values, beyond) = match &promise {
+        None => (values, Vec::new()),
+        Some(p) => {
+            let mut lits = Vec::new();
+            promise_ints(&p.holds, &mut lits);
+            for proc in &procs {
+                proc_ints(proc, &mut lits);
+            }
+            widen(values, &lits)
+        }
+    };
     Model {
         entity: entity.name.clone(),
         promise,
         nums,
         values,
+        beyond,
         has_inputs,
         terminal,
         tables,
@@ -2144,6 +2164,78 @@ pub fn key_label(key: &Key) -> String {
     match func {
         Some(f) => format!("{f}({body})"),
         None => body,
+    }
+}
+
+/// The range `declared` widened to each of `lits` and one past it, as far as
+/// [`MAX_SPAN`] allows; the literals left outside.
+fn widen(declared: (i64, i64), lits: &[i64]) -> ((i64, i64), Vec<i64>) {
+    let (mut lo, mut hi) = declared;
+    let mut beyond = BTreeSet::new();
+    let mut sorted: Vec<i64> = lits.to_vec();
+    // Nearest literals first, so a far one does not crowd out near ones.
+    sorted.sort_by_key(|n| {
+        (n.saturating_sub(declared.0).abs()).min(n.saturating_sub(declared.1).abs())
+    });
+    for n in sorted {
+        let (l, h) = (lo.min(n.saturating_sub(1)), hi.max(n.saturating_add(1)));
+        if h.saturating_sub(l) <= MAX_SPAN {
+            (lo, hi) = (l, h);
+        } else if n < lo || n > hi {
+            beyond.insert(n);
+        }
+    }
+    ((lo, hi), beyond.into_iter().collect())
+}
+
+fn promise_ints(e: &Expr, out: &mut Vec<i64>) {
+    match e {
+        Expr::Cmp { left, right, .. } => {
+            for t in [left, right] {
+                if let crate::ir::Term::Int(n) = t {
+                    out.push(*n);
+                }
+            }
+        }
+        Expr::Not(e) => promise_ints(e, out),
+        Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| promise_ints(e, out)),
+    }
+}
+
+/// The integer literals of a process's statements and tests.
+fn proc_ints(proc: &Proc, out: &mut Vec<i64>) {
+    let mut push = |e: &NExpr| {
+        if let NExpr::Lit(n) = e {
+            out.push(*n);
+        }
+    };
+    for s in &proc.stmts {
+        match &s.kind {
+            StmtKind::Create { set, .. } => set.iter().for_each(|(_, e)| push(e)),
+            StmtKind::Write { matches, set, .. } => {
+                matches.iter().for_each(|(_, _, e)| push(e));
+                set.iter().for_each(|(_, u)| push(u.expr()));
+            }
+            _ => {}
+        }
+    }
+    fn cond(c: &PCond, push: &mut dyn FnMut(&NExpr)) {
+        match c {
+            PCond::Cmp { left, right, .. } => {
+                push(left);
+                push(right);
+            }
+            PCond::Not(c) => cond(c, push),
+            PCond::And(cs) | PCond::Or(cs) => cs.iter().for_each(|c| cond(c, push)),
+            _ => {}
+        }
+    }
+    for a in &proc.actions {
+        for m in &a.micro {
+            if let Micro::Branch { cond: c, .. } = m {
+                cond(c, &mut push);
+            }
+        }
     }
 }
 

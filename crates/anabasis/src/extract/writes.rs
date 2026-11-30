@@ -7,8 +7,9 @@
 //! property with this name ever written? When it is, the extractor stops
 //! trusting values of that property: a status test on a read becomes opaque,
 //! a name through that property becomes unknown, an object that could gain
-//! it is opaque. Writes to `this.<field>` are left out: a row is never a
-//! class instance.
+//! it is opaque. Writes to `this.<field>` are kept apart: a row is never a
+//! class instance, but a class field the code assigns (a counter kept in a
+//! singleton service) is not the value it starts with.
 
 use std::collections::HashSet;
 
@@ -24,6 +25,8 @@ use crate::project::Project;
 #[derive(Debug, Default)]
 pub(crate) struct WriteSet {
     props: HashSet<String>,
+    /// Properties written through `this`.
+    fields: HashSet<String>,
     /// Some write whose property the extractor cannot name.
     dynamic: bool,
 }
@@ -41,6 +44,12 @@ impl WriteSet {
     pub fn writes(&self, prop: &str) -> bool {
         self.dynamic || self.props.contains(prop)
     }
+
+    /// Whether a class field with this name may be written somewhere,
+    /// through `this` or not.
+    pub fn writes_field(&self, field: &str) -> bool {
+        self.writes(field) || self.fields.contains(field)
+    }
 }
 
 struct Finder(WriteSet);
@@ -48,6 +57,15 @@ struct Finder(WriteSet);
 impl Finder {
     fn member(&mut self, m: &MemberExpression<'_>) {
         if matches!(m.object(), Expression::ThisExpression(_)) {
+            match m {
+                MemberExpression::StaticMemberExpression(s) => {
+                    self.0.fields.insert(s.property.name.as_str().to_owned());
+                }
+                MemberExpression::ComputedMemberExpression(_) => self.0.dynamic = true,
+                MemberExpression::PrivateFieldExpression(p) => {
+                    self.0.fields.insert(format!("#{}", p.field.name));
+                }
+            }
             return;
         }
         match m {

@@ -9,6 +9,8 @@ interface ReadingBody {
 export class MetersController {
   constructor(private readonly prisma: PrismaService) {}
 
+  private step = 1;
+
   private offset() {
     return Math.round(Math.random() * 10);
   }
@@ -41,6 +43,13 @@ export class MetersController {
   @Post(':id/reset')
   reset(@Param('id') id: string) {
     return this.prisma.$executeRaw`UPDATE "Meter" SET reading = 0 WHERE id = ${id}`; // uncovered: value
+  }
+
+  /** A field the code assigns is not the value it starts with. */
+  @Post(':id/bump')
+  async bump(@Param('id') id: string) {
+    this.step = this.step - 1;
+    return this.prisma.meter.update({ where: { id }, data: { reading: { increment: this.step } } }); // uncovered: value
   }
 
   /** Only the top level and `AND` of a filter are read: the `NOT` is dropped. */

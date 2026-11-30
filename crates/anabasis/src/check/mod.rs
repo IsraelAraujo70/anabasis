@@ -314,6 +314,18 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
         );
         let exploration = run::explore(&model, dir, checker)
             .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
+        // No state at all: no row in the range keeps the promise, so nothing
+        // was checked. Never a pass.
+        if exploration.distinct == 0 {
+            return Err(miette!(
+                "{}: no {} row with values in {}..{} keeps the promise `{}`, so nothing could be checked: fix the promise or widen `[check] values` in anabasis.toml",
+                promise.at,
+                entity.name,
+                model.values.0,
+                model.values.1,
+                promise.name
+            ));
+        }
         return Ok(SliceReport::Promise(report::promise_report(
             promise,
             &model,

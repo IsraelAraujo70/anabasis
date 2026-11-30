@@ -1030,7 +1030,7 @@ fn a_value_past_the_range_still_breaks_the_promise() {
     assert!(
         notes
             .iter()
-            .any(|n| n.contains("compares with -50, outside the range")),
+            .any(|n| n.contains("compares with -100, -50, outside the range")),
         "{notes:?}"
     );
 }
@@ -1143,4 +1143,61 @@ fn a_promise_can_join_the_status_and_a_number() {
         "{}",
         check::report::render(&report)
     );
+}
+
+/// A test against a literal past the declared range widens the range to it:
+/// otherwise the branch it guards would never be taken.
+#[test]
+fn the_range_covers_every_literal_the_code_compares_with() {
+    let ir = acct(
+        vec![floor("bal-floor", 0)],
+        vec![
+            process("Acct.open", 1, vec![acct_create(json!(0), 2)]),
+            process(
+                "Acct.bulk",
+                10,
+                vec![
+                    throw_if(cmp(json!("amt"), "<", json!(5)), 11),
+                    acct_write(json!("any"), json!([]), json!({"sub": "amt"}), 13),
+                ],
+            ),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Violated, vec![13]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// When no row in the range keeps the promise, the model has no state and
+/// nothing is checked: an error, never a pass.
+#[test]
+fn a_promise_no_row_in_the_range_keeps_is_an_error() {
+    let never = json!({"name": "never", "entity": "Acct", "at": "anabasis.promises.ts:1:1",
+        "holds": {"and": [{"cmp": [{"field": "bal"}, ">=", 2]}, {"cmp": [{"field": "bal"}, "<=", -2]}]}});
+    let ir = acct(
+        vec![never],
+        vec![process(
+            "Acct.fee",
+            10,
+            vec![acct_write(json!("any"), json!([]), json!({"sub": 1}), 11)],
+        )],
+    );
+    let result = check::check(
+        &ir,
+        &Options {
+            checker: Checker::everystate(),
+            instances: check::DEFAULT_INSTANCES,
+            values: check::DEFAULT_VALUES,
+            out: None,
+        },
+    );
+    let err = match result {
+        Ok(report) => panic!("checked:\n{}", check::report::render(&report)),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("nothing could be checked"), "{err}");
 }

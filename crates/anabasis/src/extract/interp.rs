@@ -1194,7 +1194,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if let Some(fields) = &inst.fields
             && let Some(v) = fields.get(key)
         {
-            return v.clone();
+            return self.unless_assigned(key, v.clone());
         }
         let mut class = Some(inst.class);
         while let Some(c) = class {
@@ -1230,7 +1230,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         {
                             return self.value_of_type(c.file, ty);
                         }
-                        return match &prop.value {
+                        let v = match &prop.value {
                             Some(init) => {
                                 let v = self.eval_pure_this(
                                     c.file,
@@ -1250,6 +1250,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             }
                             None => Value::Unknown,
                         };
+                        return self.unless_assigned(key, v);
                     }
                     _ => {}
                 }
@@ -1276,6 +1277,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
         Value::Unknown
     }
 
+    /// The value a class field starts with, unless the code assigns the
+    /// field somewhere: then any value (a database handle it starts with is
+    /// kept, so its statements are still followed).
+    fn unless_assigned(&mut self, key: &str, v: Value<'a>) -> Value<'a> {
+        if self.writes.writes_field(key) && !self.value_reaches_db(&v) {
+            Value::Unknown
+        } else {
+            v
+        }
+    }
+
     fn static_member(&mut self, class: ClassRef<'a>, key: &str) -> Value<'a> {
         for element in &class.class.body.body {
             match element {
@@ -1300,7 +1312,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         None => Value::Unknown,
                     };
                     // Anything may change a shared object or array.
-                    return match v {
+                    let v = match v {
                         Value::Object(_) | Value::Array(_) => {
                             if self.value_reaches_db(&v) {
                                 Value::Reaching(Rc::new(vec![v]))
@@ -1310,6 +1322,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         other => other,
                     };
+                    return self.unless_assigned(key, v);
                 }
                 ClassElement::MethodDefinition(m)
                     if m.r#static

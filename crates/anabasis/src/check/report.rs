@@ -399,14 +399,12 @@ pub fn promise_report(
             model.entity
         ));
     }
-    let mut literals = Vec::new();
-    ints(&promise.holds, &mut literals);
-    let (lo, hi) = model.values;
-    literals.retain(|n| *n < lo || *n > hi);
-    if !literals.is_empty() {
+    if !model.beyond.is_empty() {
+        let (lo, hi) = model.values;
         notes.push(format!(
-            "the promise compares with {}, outside the range {lo}..{hi}: widen `[check] values` in anabasis.toml to cover it",
-            literals
+            "the code or the promise compares with {}, outside the range {lo}..{hi}: a test against it may never go both ways; widen `[check] values` in anabasis.toml to cover it",
+            model
+                .beyond
                 .iter()
                 .map(i64::to_string)
                 .collect::<Vec<_>>()
@@ -468,22 +466,6 @@ pub fn promise_report(
         runs: exploration.runs,
         seconds: elapsed.as_secs_f64(),
         notes,
-    }
-}
-
-/// The integer literals of a promise.
-fn ints(e: &crate::ir::Expr, out: &mut Vec<i64>) {
-    use crate::ir::{Expr, Term};
-    match e {
-        Expr::Cmp { left, right, .. } => {
-            for t in [left, right] {
-                if let Term::Int(n) = t {
-                    out.push(*n);
-                }
-            }
-        }
-        Expr::Not(e) => ints(e, out),
-        Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| ints(e, out)),
     }
 }
 
