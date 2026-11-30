@@ -117,7 +117,8 @@ supported.
 - **v2.x, document and key-value stores (research):** MongoDB
   (single-document atomicity, conditional updates, transactions), DynamoDB
   (conditional writes). Starts with a written note on how each one's
-  semantics map to the model, before any code.
+  semantics map to the model, before any code: [the
+  note](research/document-stores.md) (build both, DynamoDB first).
 
 ## Later
 
