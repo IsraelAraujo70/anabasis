@@ -18,7 +18,7 @@ use super::model::{
     ABSENT, Action, FieldKind, KNOWN, Micro, Model, NExpr, NO_ROW, NUpdate, Outcome, PCond, Proc,
     StmtKind, UNKNOWN, Vals,
 };
-use crate::ir::{CmpOp, Expr, Term};
+use crate::ir::{CmpOp, Expr, PromiseKind, StepRow, Term};
 
 pub const INVARIANT: &str = "NoEvent";
 
@@ -140,6 +140,35 @@ fn has_vals(model: &Model) -> bool {
     !model.nums.is_empty()
 }
 
+/// The `ever`s of the model's promise; empty when it has none, and then the
+/// model has no `hist`.
+fn evers(model: &Model) -> &[Expr] {
+    model.promise.as_ref().map_or(&[], |p| p.evers.as_slice())
+}
+
+fn has_hist(model: &Model) -> bool {
+    !evers(model).is_empty()
+}
+
+fn is_step(model: &Model) -> bool {
+    model
+        .promise
+        .as_ref()
+        .is_some_and(|p| p.kind == PromiseKind::Step)
+}
+
+fn ever_field(i: usize) -> String {
+    format!("e{i}")
+}
+
+/// The record type of `hist`: one boolean per `ever`.
+fn hist_type(model: &Model) -> String {
+    let f: Vec<String> = (0..evers(model).len())
+        .map(|i| format!("{} : BOOLEAN", ever_field(i)))
+        .collect();
+    format!("[{}]", f.join(", "))
+}
+
 fn shared_vars(model: &Model) -> Vec<&'static str> {
     let mut vars = vec!["status"];
     if has_vals(model) {
@@ -159,6 +188,9 @@ fn shared_vars(model: &Model) -> Vec<&'static str> {
     }
     if model.has_born {
         vars.push("born");
+    }
+    if has_hist(model) {
+        vars.push("hist");
     }
     vars.push("event");
     vars
@@ -185,20 +217,60 @@ fn default_of(kind: FieldKind) -> String {
     }
 }
 
-/// `Holds(...)` applied to a status and, when the model tracks numbers, a
-/// record of them.
-fn holds(model: &Model, st: &str, vals: &str) -> String {
+/// The arguments of an operator on one row: its status, the record of its
+/// numbers when the model tracks some, and its history when it has one.
+fn row_args(model: &Model, st: &str, vals: &str, hist: &str) -> String {
+    let mut args = vec![st.to_owned()];
     if has_vals(model) {
-        format!("Holds({st}, {vals})")
+        args.push(vals.to_owned());
+    }
+    if has_hist(model) {
+        args.push(hist.to_owned());
+    }
+    args.join(", ")
+}
+
+/// `Holds(...)` applied to a row (see [`row_args`]).
+fn holds(model: &Model, st: &str, vals: &str, hist: &str) -> String {
+    format!("Holds({})", row_args(model, st, vals, hist))
+}
+
+/// `Hist(...)`: the history once the committed row is `st`, `vals`.
+fn hist_after(model: &Model, hist: &str, st: &str, vals: &str) -> String {
+    if has_vals(model) {
+        format!("Hist({hist}, {st}, {vals})")
     } else {
-        format!("Holds({st})")
+        format!("Hist({hist}, {st})")
     }
 }
 
-fn term(model: &Model, t: &Term, st: &str, v: &str) -> String {
+/// How the names of a promise's expression read in TLA+: the row's status
+/// and record (per step row), and what each `ever` is.
+struct Ctx<'c> {
+    /// The row a field without `row` names.
+    st: &'c str,
+    v: &'c str,
+    /// In a step: the row before and the row after.
+    before: (&'c str, &'c str),
+    after: (&'c str, &'c str),
+    /// `ever` number `i` as a TLA+ expression.
+    ever: &'c dyn Fn(usize) -> String,
+}
+
+fn term(model: &Model, t: &Term, c: &Ctx<'_>) -> String {
     match t {
-        Term::Field { field } if model.nums.contains(field) => format!("{v}.{field}"),
-        Term::Field { .. } => st.to_owned(),
+        Term::Field { field, row } => {
+            let (st, v) = match row {
+                None => (c.st, c.v),
+                Some(StepRow::Before) => c.before,
+                Some(StepRow::After) => c.after,
+            };
+            if model.nums.contains(field) {
+                format!("{v}.{field}")
+            } else {
+                st.to_owned()
+            }
+        }
         Term::Int(n) => int(*n),
         Term::State(s) => string(s),
     }
@@ -223,22 +295,29 @@ fn op_text(op: CmpOp) -> &'static str {
     }
 }
 
-fn expr(model: &Model, e: &Expr, st: &str, v: &str) -> String {
+fn expr(model: &Model, e: &Expr, c: &Ctx<'_>) -> String {
     match e {
         Expr::Cmp { left, op, right } => format!(
             "({} {} {})",
-            term(model, left, st, v),
+            term(model, left, c),
             op_text(*op),
-            term(model, right, st, v)
+            term(model, right, c)
         ),
-        Expr::Not(e) => format!("~{}", expr(model, e, st, v)),
+        Expr::Not(e) => format!("~{}", expr(model, e, c)),
+        Expr::Ever(e) => {
+            let i = evers(model)
+                .iter()
+                .position(|x| x == &**e)
+                .expect("every ever of the promise is listed");
+            (c.ever)(i)
+        }
         Expr::And(es) | Expr::Or(es) => {
             let sep = if matches!(e, Expr::And(_)) {
                 " /\\ "
             } else {
                 " \\/ "
             };
-            let parts: Vec<String> = es.iter().map(|e| expr(model, e, st, v)).collect();
+            let parts: Vec<String> = es.iter().map(|e| expr(model, e, c)).collect();
             format!("({})", parts.join(sep))
         }
     }
@@ -390,27 +469,94 @@ fn spec_with(model: &Model, observe: bool) -> String {
         "ReachEv(to) == IF to \\in States THEN New(Ev(\"reach\", \"-\", \"-\", to)) ELSE {{}}"
     );
     if let Some(promise) = &model.promise {
-        let (params, before, after) = if has_vals(model) {
-            ("hst, hv", "ps0, pv0", "ps1, pv1")
-        } else {
-            ("hst", "ps0", "ps1")
-        };
-        let _ = writeln!(
-            out,
-            "\\* The promise `{}`, on a row that exists.\nHolds({params}) == hst = {} \\/ {}",
-            promise.name,
-            string(ABSENT),
-            expr(model, &promise.holds, "hst", "hv")
-        );
-        let (h0, h1) = if has_vals(model) {
-            ("Holds(ps0, pv0)", "Holds(ps1, pv1)")
-        } else {
-            ("Holds(ps0)", "Holds(ps1)")
-        };
-        let _ = writeln!(
-            out,
-            "\\* A step that leaves the committed row breaking the promise.\nPromEv({before}, {after}, at) == IF {h0} /\\ ~{h1} THEN New(Ev(\"promise\", at, \"-\", \"-\")) ELSE {{}}"
-        );
+        if has_hist(model) {
+            // One boolean per `ever`: it held on some committed row since the
+            // create, up to this one. An inner `ever` is updated first, so
+            // the outer one reads it at the same moment.
+            let lets: Vec<String> = evers(model)
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    let ever = |j: usize| format!("n{j}");
+                    let c = Ctx {
+                        st: "hst",
+                        v: "hv",
+                        before: ("hst", "hv"),
+                        after: ("hst", "hv"),
+                        ever: &ever,
+                    };
+                    format!(
+                        "n{i} == hh.{f} \\/ (hst # {} /\\ {})",
+                        string(ABSENT),
+                        expr(model, e, &c),
+                        f = ever_field(i)
+                    )
+                })
+                .collect();
+            let fields: Vec<String> = (0..evers(model).len())
+                .map(|i| format!("{} |-> n{i}", ever_field(i)))
+                .collect();
+            let params = if has_vals(model) {
+                "hh, hst, hv"
+            } else {
+                "hh, hst"
+            };
+            let _ = writeln!(
+                out,
+                "\\* The history once the committed row is `hst`: what each `ever` of the promise asks held on it, or before.\nHist({params}) ==\n    LET {}\n    IN  [{}]",
+                lets.join("\n        "),
+                fields.join(", ")
+            );
+        }
+        let row0 = row_args(model, "ps0", "pv0", "ph0");
+        let row1 = row_args(model, "ps1", "pv1", "ph1");
+        let ever = |i: usize| format!("hh.{}", ever_field(i));
+        match promise.kind {
+            PromiseKind::Always => {
+                let c = Ctx {
+                    st: "hst",
+                    v: "hv",
+                    before: ("hst", "hv"),
+                    after: ("hst", "hv"),
+                    ever: &ever,
+                };
+                let _ = writeln!(
+                    out,
+                    "\\* The promise `{}`, on a row that exists.\nHolds({}) == hst = {} \\/ {}",
+                    promise.name,
+                    row_args(model, "hst", "hv", "hh"),
+                    string(ABSENT),
+                    expr(model, &promise.holds, &c)
+                );
+                let _ = writeln!(
+                    out,
+                    "\\* A step that leaves the committed row breaking the promise.\nPromEv({row0}, {row1}, at) == IF Holds({row0}) /\\ ~Holds({row1}) THEN New(Ev(\"promise\", at, \"-\", \"-\")) ELSE {{}}"
+                );
+            }
+            PromiseKind::Step => {
+                // `ever` in a step is about the moments up to `before`: the
+                // history before the step.
+                let c = Ctx {
+                    st: "ps0",
+                    v: "pv0",
+                    before: ("ps0", "pv0"),
+                    after: ("ps1", "pv1"),
+                    ever: &|i| format!("ph0.{}", ever_field(i)),
+                };
+                let changed = if has_vals(model) {
+                    "<<ps0, pv0>> # <<ps1, pv1>>"
+                } else {
+                    "ps0 # ps1"
+                };
+                let _ = writeln!(
+                    out,
+                    "\\* The step promise `{}`: a step that changes a row that exists into a row that exists (a create is not a step).\nPromEv({row0}, {row1}, at) ==\n    IF ps0 # {absent} /\\ ps1 # {absent} /\\ {changed} /\\ ~{}\n    THEN New(Ev(\"promise\", at, \"-\", \"-\")) ELSE {{}}",
+                    promise.name,
+                    expr(model, &promise.holds, &c),
+                    absent = string(ABSENT),
+                );
+            }
+        }
         if has_vals(model) {
             let _ = writeln!(
                 out,
@@ -445,9 +591,25 @@ fn spec_with(model: &Model, observe: bool) -> String {
             init.push(format!("vals \\in [{}]", any.join(", ")));
         }
     }
+    if has_hist(model) {
+        if model.starts_absent && !observe {
+            let f: Vec<String> = (0..evers(model).len())
+                .map(|i| format!("{} |-> FALSE", ever_field(i)))
+                .collect();
+            init.push(format!("hist = [{}]", f.join(", ")));
+        } else {
+            // A row nothing creates (or one a test made) may have any past
+            // that agrees with it: whatever holds on it now, `ever` says.
+            init.push(format!("hist \\in {}", hist_type(model)));
+            init.push(format!(
+                "hist = {}",
+                hist_after(model, "hist", "status", "vals")
+            ));
+        }
+    }
     // A row nothing creates starts as anything that keeps the promise.
-    if model.promise.is_some() && !model.starts_absent && !observe {
-        init.push(holds(model, "status", "vals"));
+    if model.promise.is_some() && !is_step(model) && !model.starts_absent && !observe {
+        init.push(holds(model, "status", "vals", "hist"));
     }
     if model.has_tx {
         init.push("committed = status".into());
@@ -537,6 +699,9 @@ struct Ssa {
     rl: String,
     adv: String,
     atomic: String,
+    /// Code the extractor cannot follow ran: per `ever`, whether it also
+    /// passed through a row that `ever` asks about.
+    hist_extra: Option<String>,
     l: String,
     ev: String,
     lets: Vec<(String, String)>,
@@ -734,6 +899,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         rl: "rowLock".into(),
         adv: "adv".into(),
         atomic: "atomic".into(),
+        hist_extra: None,
         l: "l0".into(),
         ev: "ev0".into(),
         lets: vec![("ev0".into(), "{}".into())],
@@ -823,17 +989,39 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         }
     }
     // A user promise is checked on the committed row, after the step.
+    let mut hist_next = None;
     if model.promise.is_some() {
         let at = string(&stmt.at.to_string());
-        let (before, after) = match (model.has_tx, has_vals(model)) {
-            (true, true) => (
-                "committed, cvals".to_owned(),
-                format!("{}, {}", s.cm, s.cvals),
-            ),
-            (true, false) => ("committed".to_owned(), s.cm.clone()),
-            (false, true) => ("status, vals".to_owned(), format!("{}, {}", s.st, s.vals)),
-            (false, false) => ("status".to_owned(), s.st.clone()),
+        let (cs0, cv0) = if model.has_tx {
+            ("committed", "cvals")
+        } else {
+            ("status", "vals")
         };
+        let (cs1, cv1) = if model.has_tx {
+            (s.cm.clone(), s.cvals.clone())
+        } else {
+            (s.st.clone(), s.vals.clone())
+        };
+        // The history after the step: the committed row it leaves joins it,
+        // and code the extractor cannot follow may have passed through any.
+        let h1 = if has_hist(model) {
+            let mut h = s.bind("h", hist_after(model, "hist", &cs1, &cv1));
+            if let Some(extra) = &s.hist_extra {
+                let f: Vec<String> = (0..evers(model).len())
+                    .map(|i| {
+                        let f = ever_field(i);
+                        format!("{f} |-> {h}.{f} \\/ {extra}.{f}")
+                    })
+                    .collect();
+                h = s.bind("h", format!("[{}]", f.join(", ")));
+            }
+            hist_next = Some(h.clone());
+            h
+        } else {
+            String::new()
+        };
+        let before = row_args(model, cs0, cv0, "hist");
+        let after = row_args(model, &cs1, &cv1, &h1);
         s.ev = s.bind(
             "ev",
             format!("{} \\cup PromEv({before}, {after}, {at})", s.ev),
@@ -842,13 +1030,21 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
             // An uncommitted value that leaves the range cannot be followed to
             // its commit: if it breaks the promise, that counts as breaking it
             // here (the run may commit it as it is).
+            let hu = if has_hist(model) {
+                s.bind(
+                    "h",
+                    hist_after(model, "hist", &s.st.clone(), &s.vals.clone()),
+                )
+            } else {
+                String::new()
+            };
+            let uncommitted = row_args(model, &s.st.clone(), &s.vals.clone(), &hu);
             s.ev = s.bind(
                 "ev",
                 format!(
-                    "{ev} \\cup (IF InRange({vs}) THEN {{}} ELSE PromEv({before}, {st}, {vs}, {at}))",
+                    "{ev} \\cup (IF InRange({vs}) THEN {{}} ELSE PromEv({before}, {uncommitted}, {at}))",
                     ev = s.ev,
                     vs = s.vals,
-                    st = s.st
                 ),
             );
         }
@@ -896,6 +1092,9 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
     }
     if model.has_born {
         finals.push(format!("born' = {}", s.born));
+    }
+    if let Some(h) = hist_next {
+        finals.push(format!("hist' = {h}"));
     }
     finals.push(format!("event' = {}", s.ev));
     if observe {
@@ -1217,6 +1416,9 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             s.adv = s.bind("adv", format!("[{} EXCEPT !.{f} = me]", s.adv));
         }
         (StmtKind::Havoc, Outcome::Changed) => {
+            if has_hist(model) {
+                s.hist_extra = Some(s.choose("hx", &hist_type(model)));
+            }
             let v = s.choose("t", &format!("States \\cup {{{}}}", string(ABSENT)));
             let nv = if has_vals(model) {
                 let fields: Vec<String> =

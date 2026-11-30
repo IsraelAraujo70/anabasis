@@ -18,7 +18,7 @@ fn ir(generated: &[&str], processes: Vec<Value>) -> Ir {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -711,7 +711,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -761,7 +761,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
 /// `Acct` with the promises and processes given.
 fn acct(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Acct",
             "status": {"field": "status", "enum": "AcctStatus", "at": "prisma/schema.prisma:20:3"},
@@ -1908,12 +1908,9 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
 
 // Promises about a step and about history (#43): one entity `Job`, QUEUED,
 // RUNNING, RETRY, CANCELLED, FAILED, DONE (terminal), with an `Int` field
-// `cancellations`. The IR of these promises is a sketch of phase B, which
-// waits for the stack-neutral IR (#28): a promise with `"kind": "step"`
-// names `{"field", "row": "before" | "after"}`, and `{"ever": e}` asks
-// whether `e` held on the committed row at some moment up to now (up to
-// `before`, in a step). Each test is seen failing with its rule mutated
-// before the `ignore` comes off.
+// `cancellations`. A promise with `"kind": "step"` names `{"field", "row":
+// "before" | "after"}`, and `{"ever": e}` asks whether `e` held on the
+// committed row at some moment up to now (up to `before`, in a step).
 
 /// `Job` with the promises and processes given.
 fn job(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
@@ -1923,7 +1920,7 @@ fn job(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 3,
+        "ir": 5,
         "entities": [{
             "name": "Job",
             "status": {"field": "status", "enum": "JobStatus", "at": "prisma/schema.prisma:20:3"},
@@ -2044,7 +2041,6 @@ fn starts_only_from_the_queue() -> Value {
 /// the job starts and where it finishes. The step promise is checked on the
 /// committed row before and after each step, with `ever` up to `before`.
 #[test]
-#[ignore = "#43 phase B: the IR of step and history promises waits for #28"]
 fn ever_remembers_a_status_the_row_left() {
     let ir = job(
         vec![starts_only_from_the_queue(), cancelled_never_done()],
@@ -2068,7 +2064,6 @@ fn ever_remembers_a_status_the_row_left() {
 /// a write the slice keeps: the slice keeps the field too (backward slicing),
 /// so the fixed retry is not a false alarm.
 #[test]
-#[ignore = "#43 phase B: the IR of step and history promises waits for #28"]
 fn a_filter_that_decides_a_kept_write_joins_the_slice() {
     let ir = job(
         vec![starts_only_from_the_queue(), cancelled_never_done()],
@@ -2091,7 +2086,6 @@ fn a_filter_that_decides_a_kept_write_joins_the_slice() {
 /// In a step, `ever` stops at `before`: "cancelled at most once" holds when
 /// the job is cancelled once, and breaks at the second cancel.
 #[test]
-#[ignore = "#43 phase B: the IR of step and history promises waits for #28"]
 fn in_a_step_ever_stops_before_the_step() {
     let once = json!({"name": "cancelled-at-most-once", "entity": "Job", "kind": "step",
         "at": "anabasis.promises.ts:1:1",
@@ -2116,7 +2110,6 @@ fn in_a_step_ever_stops_before_the_step() {
 /// A create is not a step: a job created as RUNNING breaks no step promise
 /// (an ordinary promise speaks about the row as it is created).
 #[test]
-#[ignore = "#43 phase B: the IR of step and history promises waits for #28"]
 fn a_create_is_not_a_step() {
     let ir = job(
         vec![starts_only_from_the_queue()],
@@ -2137,10 +2130,9 @@ fn a_create_is_not_a_step() {
 }
 
 /// The history is the committed rows: a transaction that writes CANCELLED
-/// and then FAILED before it commits never stored CANCELLED, so nothing
-/// remembers it.
+/// and then FAILED (or rolls back) before it commits never stored CANCELLED,
+/// so nothing remembers it.
 #[test]
-#[ignore = "#43 phase B: the IR of step and history promises waits for #28"]
 fn the_history_is_the_committed_rows() {
     let mut processes = job_processes(false);
     // Cancel becomes a transaction that also stops the attempt.
@@ -2148,7 +2140,7 @@ fn the_history_is_the_committed_rows() {
         "Job.cancel",
         40,
         vec![tx(
-            "ReadCommitted",
+            "read_committed",
             41,
             vec![
                 job_write(
@@ -2158,7 +2150,12 @@ fn the_history_is_the_committed_rows() {
                     json!({"cancellations": {"add": 1}}),
                     42,
                 ),
-                job_write(&["CANCELLED"], "FAILED", json!([]), json!({}), 43),
+                json!({"op": "write", "entity": "Job", "row": {"id": "id"}, "where": {"in": ["CANCELLED"]},
+                       "to": "FAILED", "on_no_match": "noop", "bind": "stopped", "at": at(43)}),
+                // When the second write finds nothing, the transaction rolls
+                // back: CANCELLED is never committed.
+                json!({"op": "if", "cond": {"not": {"matched": "stopped"}}, "at": at(44),
+                       "then": [{"op": "throw", "at": at(45)}]}),
             ],
         )],
     );
@@ -2181,7 +2178,6 @@ fn the_history_is_the_committed_rows() {
 /// value that agrees with the row, so a FAILED job may have been cancelled,
 /// and the retry that ignores cancels breaks the promise.
 #[test]
-#[ignore = "#43 phase B: the IR of step and history promises waits for #28"]
 fn a_row_nothing_creates_may_have_any_past() {
     let mut processes = job_processes(false);
     processes.remove(0);
@@ -2198,7 +2194,6 @@ fn a_row_nothing_creates_may_have_any_past() {
 /// looks at: "never back to QUEUED once it left" breaks only when a write
 /// takes a job back to QUEUED.
 #[test]
-#[ignore = "#43 phase B: the IR of step and history promises waits for #28"]
 fn ever_nests() {
     let never_back = json!({"name": "never-back-to-queued", "entity": "Job",
     "at": "anabasis.promises.ts:1:1",
@@ -2214,6 +2209,21 @@ fn ever_nests() {
         "{}",
         check::report::render(&report)
     );
+    // The inner `ever` includes the moment the outer one looks at: a RUNNING
+    // row was RUNNING at some moment up to itself.
+    let same_moment = json!({"name": "running-was-running", "entity": "Job",
+    "at": "anabasis.promises.ts:1:1",
+    "holds": {"or": [
+        {"not": status_is(None, "RUNNING")},
+        {"ever": {"and": [status_is(None, "RUNNING"), {"ever": status_is(None, "RUNNING")}]}},
+    ]}});
+    let (report, s) = user_check(&job(vec![same_moment], job_processes(false)));
+    assert_eq!(
+        verdict_of(&s, "running-was-running"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
     let mut processes = job_processes(false);
     processes.push(process(
         "Job.requeue",
@@ -2224,6 +2234,37 @@ fn ever_nests() {
     assert_eq!(
         verdict_of(&s, "never-back-to-queued"),
         (Verdict::Violated, vec![61]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Code the extractor cannot follow may pass through any rows before it
+/// stops: a job it takes from QUEUED to DONE may have been CANCELLED on the
+/// way. Here only one such run can start from QUEUED (it holds the row's
+/// lock and tests the status), so only that inner path breaks the promise.
+#[test]
+fn havoc_may_pass_through_any_row() {
+    let legacy = process(
+        "Job.legacy",
+        70,
+        vec![tx(
+            "read_committed",
+            70,
+            vec![
+                json!({"op": "lock", "kind": "row", "entity": "Job", "row": {"id": "id"}, "at": at(71)}),
+                json!({"op": "read", "entity": "Job", "row": {"id": "id"}, "where": "any", "bind": "a",
+                       "on_no_match": "throw", "at": at(72)}),
+                guard_throw("a", &["QUEUED"], 73),
+                json!({"op": "havoc", "entity": "Job", "at": at(75)}),
+            ],
+        )],
+    );
+    let processes = vec![job_processes(false).remove(0), legacy];
+    let (report, s) = user_check(&job(vec![cancelled_never_done()], processes));
+    assert_eq!(
+        verdict_of(&s, "cancelled-never-done"),
+        (Verdict::Violated, vec![75]),
         "{}",
         check::report::render(&report)
     );

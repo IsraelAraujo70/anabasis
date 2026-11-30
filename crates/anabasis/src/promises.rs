@@ -18,7 +18,7 @@ use oxc_ast::ast::{
 use oxc_span::{GetSpan, Span};
 
 use crate::adapter::prisma::schema::Schema;
-use crate::ir::{CmpOp, Expr, Loc, Term, UserPromise};
+use crate::ir::{CmpOp, Expr, Loc, PromiseKind, StepRow, Term, UserPromise};
 use crate::project::{ImportName, Project, SourceFile};
 
 /// The promises file, at the project root.
@@ -134,9 +134,12 @@ struct Reader<'p, 'a> {
     schema: &'p Schema,
 }
 
-/// The row parameter's name and the model it is a row of.
+/// What the names in a promise's expression mean: its row parameters (one,
+/// or `before` and `after` in a step, or the one of the `ever` callback the
+/// expression is in), the `ever` parameter, and the model.
 struct Row<'s> {
-    param: &'s str,
+    params: Vec<(&'s str, Option<StepRow>)>,
+    ever: Option<&'s str>,
     model: &'s str,
 }
 
@@ -167,18 +170,25 @@ impl<'a> Reader<'_, 'a> {
                     let Expression::CallExpression(call) = &e.expression else {
                         return Err(self.error(
                             e.span,
-                            "only `promise<Model>(name, row => ...)` and `cut(fn)` calls may follow the imports",
+                            "only `promise<Model>(name, row => ...)`, `step<Model>(name, (before, after) => ...)` and `cut(fn)` calls may follow the imports",
                         ));
                     };
                     let callee = match &call.callee {
                         Expression::Identifier(id) => id.name.as_str(),
                         other => {
-                            return Err(self.error(other.span(), "call `promise` or `cut` by name"));
+                            return Err(
+                                self.error(other.span(), "call `promise`, `step` or `cut` by name")
+                            );
                         }
                     };
                     match callee {
-                        "promise" => {
-                            let p = self.promise(call)?;
+                        "promise" | "step" => {
+                            let kind = if callee == "step" {
+                                PromiseKind::Step
+                            } else {
+                                PromiseKind::Always
+                            };
+                            let p = self.promise(call, kind)?;
                             if BUILT_IN.contains(&p.name.as_str()) {
                                 return Err(self.error(
                                     call.span,
@@ -197,7 +207,7 @@ impl<'a> Reader<'_, 'a> {
                         other => {
                             return Err(self.error(
                                 call.callee.span(),
-                                format!("`{other}` is not `promise` or `cut`"),
+                                format!("`{other}` is not `promise`, `step` or `cut`"),
                             ));
                         }
                     }
@@ -205,7 +215,7 @@ impl<'a> Reader<'_, 'a> {
                 other => {
                     return Err(self.error(
                         other.span(),
-                        "only imports, `promise(...)` and `cut(...)` calls may be in this file",
+                        "only imports, `promise(...)`, `step(...)` and `cut(...)` calls may be in this file",
                     ));
                 }
             }
@@ -213,7 +223,15 @@ impl<'a> Reader<'_, 'a> {
         Ok(out)
     }
 
-    fn promise(&self, call: &'a oxc_ast::ast::CallExpression<'a>) -> Result<UserPromise, Report> {
+    fn promise(
+        &self,
+        call: &'a oxc_ast::ast::CallExpression<'a>,
+        kind: PromiseKind,
+    ) -> Result<UserPromise, Report> {
+        let callee = match kind {
+            PromiseKind::Always => "promise",
+            PromiseKind::Step => "step",
+        };
         let model = match call.type_arguments.as_deref().map(|t| t.params.as_slice()) {
             // The model the type names, through an alias it was imported
             // under (`import type { Order as Stock }` names Order).
@@ -242,7 +260,7 @@ impl<'a> Reader<'_, 'a> {
             _ => {
                 return Err(self.error(
                     call.span,
-                    "write the model as the type argument: `promise<Product>(...)`",
+                    format!("write the model as the type argument: `{callee}<Product>(...)`"),
                 ));
             }
         };
@@ -253,9 +271,13 @@ impl<'a> Reader<'_, 'a> {
             )
         })?;
         let [name, holds] = call.arguments.as_slice() else {
+            let example = match kind {
+                PromiseKind::Always => "promise<Product>('name', (p) => ...)",
+                PromiseKind::Step => "step<Job>('name', (before, after) => ...)",
+            };
             return Err(self.error(
                 call.span,
-                "`promise` takes a name and a function: `promise<Product>('name', (p) => ...)`",
+                format!("`{callee}` takes a name and a function: `{example}`"),
             ));
         };
         let name = match name {
@@ -275,17 +297,32 @@ impl<'a> Reader<'_, 'a> {
                 "write the promise as an arrow function: `(p) => ...`",
             ));
         };
-        let param = match arrow.params.items.as_slice() {
-            [p] if arrow.params.rest.is_none() => match p.pattern.get_binding_identifier() {
-                Some(id) if p.initializer.is_none() => id.name.as_str(),
-                _ => return Err(self.error(p.span, "the row parameter must be a plain name")),
-            },
-            _ => {
-                return Err(self.error(
-                    arrow.params.span,
-                    "the function takes exactly one parameter, the row",
-                ));
+        let mut names = Vec::new();
+        for p in &arrow.params.items {
+            match p.pattern.get_binding_identifier() {
+                Some(id) if p.initializer.is_none() => names.push(id.name.as_str()),
+                _ => return Err(self.error(p.span, "a parameter must be a plain name")),
             }
+        }
+        let rows = match kind {
+            PromiseKind::Always => 1,
+            PromiseKind::Step => 2,
+        };
+        if arrow.params.rest.is_some() || names.len() < rows || names.len() > rows + 1 {
+            let expected = match kind {
+                PromiseKind::Always => "the row, and optionally `ever`: `(p, ever) => ...`",
+                PromiseKind::Step => {
+                    "the row before and the row after, and optionally `ever`: `(before, after, ever) => ...`"
+                }
+            };
+            return Err(self.error(arrow.params.span, format!("the function takes {expected}")));
+        }
+        let params = match kind {
+            PromiseKind::Always => vec![(names[0], None)],
+            PromiseKind::Step => vec![
+                (names[0], Some(StepRow::Before)),
+                (names[1], Some(StepRow::After)),
+            ],
         };
         let body = match &arrow.body {
             ArrowFunctionBody::FunctionBody(_) => None,
@@ -298,13 +335,15 @@ impl<'a> Reader<'_, 'a> {
             ));
         };
         let row = Row {
-            param,
+            params,
+            ever: names.get(rows).copied(),
             model: &model_def.name,
         };
         let holds = self.expr(&row, body)?;
         Ok(UserPromise {
             name,
             entity: model,
+            kind,
             at: self.loc(call.span),
             holds,
         })
@@ -368,6 +407,11 @@ impl<'a> Reader<'_, 'a> {
             Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
                 Ok(Expr::Not(Box::new(self.expr(row, &u.argument)?)))
             }
+            Expression::CallExpression(call)
+                if matches!(&call.callee, Expression::Identifier(id) if Some(id.name.as_str()) == row.ever) =>
+            {
+                self.ever(row, call)
+            }
             Expression::BinaryExpression(b) => {
                 let op = match b.operator {
                     BinaryOperator::StrictEquality | BinaryOperator::Equality => CmpOp::Eq,
@@ -407,7 +451,7 @@ impl<'a> Reader<'_, 'a> {
     ) -> Result<Expr, Report> {
         let model = self.schema.model(row.model).expect("checked by the caller");
         let kind = |t: &Term| match t {
-            Term::Field { field } => match model.field(field) {
+            Term::Field { field, .. } => match model.field(field) {
                 Some(f) if f.ty == "Int" => Kind::Int,
                 _ => Kind::Status,
             },
@@ -425,8 +469,13 @@ impl<'a> Reader<'_, 'a> {
             if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
                 return Err(self.error(span, "a status is compared with === or !== only"));
             }
-            if matches!((&left, &right), (Term::Field { .. }, Term::Field { .. })) {
-                return Err(self.error(span, "compare the status with a status name"));
+            match (&left, &right) {
+                // In a step, the status before with the status after.
+                (Term::Field { row: Some(a), .. }, Term::Field { row: Some(b), .. }) if a != b => {}
+                (Term::Field { .. }, Term::Field { .. }) => {
+                    return Err(self.error(span, "compare the status with a status name"));
+                }
+                _ => {}
             }
             let states = model
                 .field("status")
@@ -474,7 +523,8 @@ impl<'a> Reader<'_, 'a> {
                     return Err(self.error(m.span, "name a field of the row: `p.field`"));
                 };
                 let key = m.property.name.as_str();
-                if object.name.as_str() == row.param {
+                let param = row.params.iter().find(|(p, _)| *p == object.name.as_str());
+                if let Some(&(_, step_row)) = param {
                     let Some(field) = model.field(key) else {
                         return Err(self.error(
                             m.span,
@@ -497,7 +547,10 @@ impl<'a> Reader<'_, 'a> {
                             format!("`{key}` may be null or a list: a promise may name required fields only"),
                         ));
                     }
-                    return Ok(Term::Field { field: key.into() });
+                    return Ok(Term::Field {
+                        field: key.into(),
+                        row: step_row,
+                    });
                 }
                 // `WalletStatus.CLOSED`: a member of a Prisma enum.
                 let enum_name = object.name.as_str();
@@ -511,7 +564,10 @@ impl<'a> Reader<'_, 'a> {
                     )),
                     None => Err(self.error(
                         m.span,
-                        format!("`{}` is not the row parameter or a Prisma enum", object.name),
+                        format!(
+                            "`{}` is not a row parameter here or a Prisma enum (inside `ever`, name the row of its function)",
+                            object.name
+                        ),
                     )),
                 }
             }
@@ -520,6 +576,45 @@ impl<'a> Reader<'_, 'a> {
                 "not supported in a promise: a field of the row (`p.field`), an integer or a status",
             )),
         }
+    }
+
+    /// `ever((r) => e)`: `e` held at some moment of the row's past. Inside,
+    /// only the callback's row may be named; a nested `ever` is about the
+    /// moments up to the one `e` looks at.
+    fn ever(
+        &self,
+        row: &Row<'_>,
+        call: &'a oxc_ast::ast::CallExpression<'a>,
+    ) -> Result<Expr, Report> {
+        let shape = "`ever` takes one function of the row: `ever((r) => r.status === ...)`";
+        let [arg] = call.arguments.as_slice() else {
+            return Err(self.error(call.span, shape));
+        };
+        let oxc_ast::ast::Argument::ArrowFunctionExpression(arrow) = arg else {
+            return Err(self.error(arg.span(), shape));
+        };
+        let param = match arrow.params.items.as_slice() {
+            [p] if arrow.params.rest.is_none() && p.initializer.is_none() => {
+                match p.pattern.get_binding_identifier() {
+                    Some(id) => id.name.as_str(),
+                    None => return Err(self.error(p.span, "a parameter must be a plain name")),
+                }
+            }
+            _ => return Err(self.error(arrow.params.span, shape)),
+        };
+        let body = match &arrow.body {
+            ArrowFunctionBody::FunctionBody(_) => None,
+            other => other.as_expression(),
+        };
+        let Some(body) = body.filter(|_| !arrow.r#async) else {
+            return Err(self.error(arrow.span, "the function's body must be one expression"));
+        };
+        let inner = Row {
+            params: vec![(param, None)],
+            ever: row.ever,
+            model: row.model,
+        };
+        Ok(Expr::Ever(Box::new(self.expr(&inner, body)?)))
     }
 
     fn cut(&self, call: &'a oxc_ast::ast::CallExpression<'a>) -> Result<Cut, Report> {

@@ -20,7 +20,7 @@ fn project(name: &str, promises: &str) -> TempDir {
 }
 
 const HEADER: &str = "import type { Order, Stock } from './src/generated/prisma/client.js';\n\
-                      import { cut, promise } from './anabasis.js';\n\
+                      import { cut, promise, step } from './anabasis.js';\n\
                       import { StockService } from './src/stock.service.js';\n";
 
 /// Every way out of the subset, the message it gives and where: line 4 is
@@ -99,6 +99,36 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
             "4:1",
             "write the model as the type argument",
         ),
+        (
+            "step<Order>('a', (o) => o.status === 'OPEN');",
+            "4:18",
+            "the function takes the row before and the row after",
+        ),
+        (
+            "step<Order>('a', (b, a, ever, x) => b.status === 'OPEN');",
+            "4:18",
+            "the function takes the row before and the row after",
+        ),
+        (
+            "promise<Order>('a', (o) => ever((p) => p.status === 'PAID'));",
+            "4:28",
+            "not supported in a promise",
+        ),
+        (
+            "promise<Order>('a', (o, ever) => ever((p) => o.status === 'PAID'));",
+            "4:46",
+            "`o` is not a row parameter here",
+        ),
+        (
+            "promise<Order>('a', (o, ever) => ever(o.status === 'PAID'));",
+            "4:39",
+            "`ever` takes one function of the row",
+        ),
+        (
+            "step<Order>('a', (b, a) => b.status === b.status);",
+            "4:28",
+            "compare the status with a status name",
+        ),
         ("cut(nothing);", "4:5", "import `nothing`"),
         (
             "cut(StockService.prototype.missing);",
@@ -141,12 +171,31 @@ fn the_subset_is_accepted() {
         "good",
         &format!(
             "{HEADER}promise<Stock>('a', (s) => !(s.units < -1) && (s.units <= 100 || 3 > s.units));\n\
-             promise<Order>('b', (o) => o.status !== 'PAID' || o.status === 'OPEN');\n"
+             promise<Order>('b', (o) => o.status !== 'PAID' || o.status === 'OPEN');\n\
+             step<Order>('c', (b, a, ever) => b.status === a.status || !ever((p) => p.status === 'PAID'));\n\
+             promise<Order>('d', (o, ever) => !ever((p) => p.status !== 'OPEN' && ever((q) => q.status === 'OPEN')));\n"
         ),
+    );
+    let step = serde_json::to_value(&ir_promise_of(&dir, "c")).expect("JSON");
+    assert_eq!(
+        step,
+        serde_json::json!({"name": "c", "entity": "Order", "kind": "step", "at": "anabasis.promises.ts:6:1",
+        "holds": {"or": [
+            {"cmp": [{"field": "status", "row": "before"}, "=", {"field": "status", "row": "after"}]},
+            {"not": {"ever": {"cmp": [{"field": "status"}, "=", "PAID"]}}}
+        ]}})
+    );
+    let nested = serde_json::to_value(&ir_promise_of(&dir, "d").holds).expect("JSON");
+    assert_eq!(
+        nested,
+        serde_json::json!({"not": {"ever": {"and": [
+            {"cmp": [{"field": "status"}, "!=", "OPEN"]},
+            {"ever": {"cmp": [{"field": "status"}, "=", "OPEN"]}}
+        ]}}})
     );
     let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
     let names: Vec<&str> = ir.promises.iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(names, ["a", "b"]);
+    assert_eq!(names, ["a", "b", "c", "d"]);
     assert_eq!(
         serde_json::to_value(&ir.promises[0].holds).expect("JSON"),
         serde_json::json!({"and": [
@@ -157,6 +206,14 @@ fn the_subset_is_accepted() {
             ]}
         ]})
     );
+}
+
+fn ir_promise_of(dir: &TempDir, name: &str) -> anabasis::ir::UserPromise {
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    ir.promises
+        .into_iter()
+        .find(|p| p.name == name)
+        .unwrap_or_else(|| panic!("no promise {name}"))
 }
 
 /// The promises file is read, not run: it is no process and leaves nothing

@@ -179,6 +179,20 @@ fn check_location(project: &Project, label: &str, location: &Location) {
     );
 }
 
+/// The rest of each line after a `promise<M>(` or `step<M>(` that ends there:
+/// the name is on the next line.
+fn names_on_the_next_line(text: &str) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().collect();
+    lines
+        .windows(2)
+        .filter(|w| {
+            let l = w[0].trim();
+            (l.starts_with("promise<") || l.starts_with("step<")) && l.ends_with(">(")
+        })
+        .map(|w| w[1])
+        .collect()
+}
+
 /// `expected.toml` gives a verdict for exactly the promises the project's
 /// `anabasis.promises.ts` declares, and both twins declare the same ones: the
 /// fix must not need different promises.
@@ -191,8 +205,18 @@ fn user_promises_in_expected_toml_are_the_ones_the_project_declares() {
         let declared: BTreeSet<String> = text
             .lines()
             .filter_map(|l| {
-                let rest = l.trim_start().strip_prefix("promise<")?;
-                let (_, rest) = rest.split_once(">('")?;
+                let l = l.trim_start();
+                let rest = l
+                    .strip_prefix("promise<")
+                    .or_else(|| l.strip_prefix("step<"))?;
+                let (_, rest) = rest.split_once(">(")?;
+                Some(rest)
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .chain(names_on_the_next_line(&text))
+            .filter_map(|rest| {
+                let rest = rest.trim_start().strip_prefix('\'')?;
                 Some(rest.split_once('\'')?.0.to_owned())
             })
             .collect();

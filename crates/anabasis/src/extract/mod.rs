@@ -21,7 +21,7 @@ mod taint;
 mod value;
 mod writes;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use oxc_ast::ast::{
@@ -48,8 +48,11 @@ pub(crate) struct EntityInfo {
     /// `None` when the model has no status enum.
     pub status_field: Option<String>,
     pub states: Vec<String>,
-    /// The `Int` fields user promises name, in schema order.
+    /// The `Int` fields user promises name, and those a write that changes
+    /// what a promise sees filters on (see `extract`), in schema order.
     pub nums: Vec<String>,
+    /// Some user promise names this entity.
+    pub promised: bool,
     /// Unique fields whose value is made when the row is created and that no
     /// create seen so far sets (see `ir::Entity::generated`).
     pub generated: BTreeSet<String>,
@@ -115,6 +118,9 @@ pub(crate) struct Extractor<'p, 'a> {
     pub track_nums: bool,
     /// Functions whose return value is any value (`cut` in the promises file).
     cuts: HashSet<usize>,
+    /// Per entity, `Int` fields not tracked yet that the `where` of a write
+    /// changing a tracked field or the status of a promised entity tests.
+    pub wanted: BTreeMap<String, BTreeSet<String>>,
     // Per process.
     pub binds: Vec<BindInfo>,
     pub frames: Vec<Frame<'a>>,
@@ -127,7 +133,34 @@ pub(crate) struct Extractor<'p, 'a> {
 }
 
 pub fn extract(project: &Project<'_>, promises: &Promises) -> Result<Ir, miette::Report> {
-    let mut ex = Extractor::new(project, promises);
+    // An `Int` field a promise does not name, but that the filter of a write
+    // changing what it names tests, decides that write: it is tracked too,
+    // and so are the writes of it, until the set closes (backward slicing).
+    // Extraction is cheap, so it runs again with the wider set.
+    let mut extra: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    loop {
+        let (ir, wanted) = extract_with(project, promises, &extra)?;
+        let mut grew = false;
+        for (entity, fields) in wanted {
+            let set = extra.entry(entity).or_default();
+            for f in fields {
+                grew |= set.insert(f);
+            }
+        }
+        if !grew {
+            return Ok(ir);
+        }
+    }
+}
+
+type Wanted = BTreeMap<String, BTreeSet<String>>;
+
+fn extract_with(
+    project: &Project<'_>,
+    promises: &Promises,
+    extra: &Wanted,
+) -> Result<(Ir, Wanted), miette::Report> {
+    let mut ex = Extractor::new(project, promises, extra);
     ex.resolve_cuts(&promises.cuts)?;
     let mut processes = Vec::new();
     let mut processed = HashSet::new();
@@ -142,14 +175,15 @@ pub fn extract(project: &Project<'_>, promises: &Promises) -> Result<Ir, miette:
     ex.report_unreached_sites();
     // After the processes: which ids no create sets is known only then.
     let entities = ex.entities_ir();
-    Ok(Ir {
+    let ir = Ir {
         ir: ir::VERSION,
         entities,
         processes,
         transition_tables,
         promises: promises.promises.clone(),
         uncovered: ex.uncovered.into_iter().collect(),
-    })
+    };
+    Ok((ir, ex.wanted))
 }
 
 pub(crate) fn top_level_classes<'a>(project: &Project<'a>, file: FileId) -> Vec<&'a Class<'a>> {
@@ -174,7 +208,7 @@ pub(crate) fn top_level_classes<'a>(project: &Project<'a>, file: FileId) -> Vec<
 }
 
 impl<'p, 'a> Extractor<'p, 'a> {
-    fn new(p: &'p Project<'a>, promises: &Promises) -> Self {
+    fn new(p: &'p Project<'a>, promises: &Promises, extra: &Wanted) -> Self {
         let mut ents = Vec::new();
         let mut model_entity = vec![None; p.schema.models.len()];
         for (index, model) in p.schema.models.iter().enumerate() {
@@ -184,6 +218,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let mut named = BTreeSet::new();
             for promise in promises.promises.iter().filter(|u| u.entity == model.name) {
                 promise.holds.fields(&mut named);
+            }
+            let promised = promises.promises.iter().any(|u| u.entity == model.name);
+            if let Some(fields) = extra.get(&model.name) {
+                named.extend(fields.iter().cloned());
             }
             if status.is_none() && named.is_empty() {
                 continue;
@@ -207,6 +245,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .filter(|f| f.ty == "Int" && named.contains(&f.name))
                     .map(|f| f.name.clone())
                     .collect(),
+                promised,
                 generated,
             });
         }
@@ -228,6 +267,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             pure: 0,
             track_nums,
             cuts: HashSet::new(),
+            wanted: BTreeMap::new(),
             binds: Vec::new(),
             frames: Vec::new(),
             block: Vec::new(),

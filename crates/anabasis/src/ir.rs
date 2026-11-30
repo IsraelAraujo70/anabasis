@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -717,34 +717,79 @@ pub struct FieldCmp {
 }
 
 /// A promise from `anabasis.promises.ts`: what must hold for every row of
-/// `entity`, at every moment.
+/// `entity`, at every moment (`promise`), or for every step that changes
+/// one (`step`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UserPromise {
     pub name: String,
     pub entity: String,
+    #[serde(default, skip_serializing_if = "PromiseKind::is_always")]
+    pub kind: PromiseKind,
     pub at: Loc,
     pub holds: Expr,
 }
 
-/// A promise's expression: comparisons of the row's fields and literals.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What a promise is about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromiseKind {
+    /// The row at every moment: its fields name the row.
+    #[default]
+    Always,
+    /// Every step that changes the committed row: its fields name the row
+    /// before or after the step (`row`), and `ever` is about the moments up
+    /// to `before`.
+    Step,
+}
+
+impl PromiseKind {
+    fn is_always(&self) -> bool {
+        *self == PromiseKind::Always
+    }
+}
+
+/// A promise's expression: comparisons of the row's fields and literals,
+/// and `ever`, which asks about the row's past.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "ExprRepr", into = "ExprRepr")]
 pub enum Expr {
-    Cmp { left: Term, op: CmpOp, right: Term },
+    Cmp {
+        left: Term,
+        op: CmpOp,
+        right: Term,
+    },
     Not(Box<Expr>),
     And(Vec<Expr>),
     Or(Vec<Expr>),
+    /// The expression held on the committed row at some moment since it was
+    /// created, up to the one the enclosing expression is about. Its fields
+    /// name that moment's row (they have no `row`).
+    Ever(Box<Expr>),
 }
 
 /// A field of the row (the status, or a tracked `Int`), an integer, or a
 /// status name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Term {
-    Field { field: String },
+    Field {
+        field: String,
+        /// In a step promise, outside `ever`: the row before or after the
+        /// step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        row: Option<StepRow>,
+    },
     Int(i64),
     State(String),
+}
+
+/// Which row of a step a field names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepRow {
+    Before,
+    After,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -754,6 +799,7 @@ enum ExprRepr {
     Not { not: Box<ExprRepr> },
     And { and: Vec<ExprRepr> },
     Or { or: Vec<ExprRepr> },
+    Ever { ever: Box<ExprRepr> },
 }
 
 impl From<Expr> for ExprRepr {
@@ -770,6 +816,9 @@ impl From<Expr> for ExprRepr {
             },
             Expr::Or(es) => ExprRepr::Or {
                 or: es.into_iter().map(Into::into).collect(),
+            },
+            Expr::Ever(e) => ExprRepr::Ever {
+                ever: Box::new((*e).into()),
             },
         }
     }
@@ -793,6 +842,7 @@ impl TryFrom<ExprRepr> for Expr {
                     .map(Expr::try_from)
                     .collect::<Result<_, _>>()?,
             ),
+            ExprRepr::Ever { ever } => Expr::Ever(Box::new(Expr::try_from(*ever)?)),
         })
     }
 }
@@ -803,13 +853,29 @@ impl Expr {
         match self {
             Expr::Cmp { left, right, .. } => {
                 for t in [left, right] {
-                    if let Term::Field { field } = t {
+                    if let Term::Field { field, .. } = t {
                         out.insert(field.clone());
                     }
                 }
             }
-            Expr::Not(e) => e.fields(out),
+            Expr::Not(e) | Expr::Ever(e) => e.fields(out),
             Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| e.fields(out)),
+        }
+    }
+
+    /// Every `ever` in the expression, inner ones before the `ever` that
+    /// holds them, each once.
+    pub fn evers(&self, out: &mut Vec<Expr>) {
+        match self {
+            Expr::Cmp { .. } => {}
+            Expr::Not(e) => e.evers(out),
+            Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| e.evers(out)),
+            Expr::Ever(e) => {
+                e.evers(out);
+                if !out.contains(e) {
+                    out.push((**e).clone());
+                }
+            }
         }
     }
 }

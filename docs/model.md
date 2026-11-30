@@ -225,6 +225,40 @@ rules above with these changes.
   the range keeps the promise, the model has no state: that is an error, not
   a pass.
 - **Code the extractor cannot follow** sets any status and any values.
+- **Filters that decide what the promise sees.** An `Int` field the promise
+  does not name joins its model when the filter (`match`) of a write that
+  changes something the promise sees tests it (the status, when the promise
+  names it, or a field the model tracks), with the writes of that field,
+  until the set closes. Left out, the filter would only match more rows,
+  and the model would show changes the code cannot make: in case 35 the
+  fixed retry asks `cancellations: 0`, and without the field a cancelled job
+  could be retried. A test in an `if` on such a field still stays opaque.
+
+### Steps and history
+
+A `step` promise (`step<Job>(name, (before, after, ever) => ...)`) is checked
+on every step that changes the committed row: `before` is the committed row
+before the step, `after` the committed row after it, so a transaction is one
+step, at its commit. Creating the row is not a step, nor is a step after
+which the row does not exist, nor one that leaves the row as it was. A step
+that breaks it is a violation at the step's statement.
+
+`ever(r => e)` holds when `e` held on the committed row at some moment since
+the row was created, up to the moment the enclosing expression is about: now
+in a `promise`, `before` in a `step`. An `ever` inside another is about the
+moments up to the one the outer looks at. The model adds one boolean per
+`ever` of the promise, per row, in `hist`, and only in that promise's model:
+
+- after every step, `hist` is updated with the committed row the step leaves,
+  inner `ever`s first, so an outer one reads them at the same moment;
+- a row the code creates starts with every `ever` false; a row nothing
+  creates (or, in `conform`, one the test made) starts with any history that
+  agrees with it, since its past is unknown;
+- code the extractor cannot follow may pass through any rows before it
+  stops: each `ever` may become true at that step;
+- a write and its rollback, or two writes in one transaction, are not
+  moments: only committed rows are, as for every user promise. A status a
+  transaction writes and overwrites before it commits was never stored.
 
 `known` and the built-in events (`reach`, `exit`, stale and terminal
 transitions) are not in these models; their events are `promise` and

@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     CmpOp, Cond, CreateStatus, Entity, Expr, Ir, Isolation, Key, KeyPart, Loc, Lock, OnNoMatch, Op,
-    Row, To, Update, UserPromise, Val, Where,
+    PromiseKind, Row, To, Update, UserPromise, Val, Where,
 };
 
 /// The status of a row that does not exist (yet, or any more).
@@ -43,7 +43,11 @@ pub enum Target<'p> {
 #[derive(Debug, Clone)]
 pub struct PromiseModel {
     pub name: String,
+    pub kind: PromiseKind,
     pub holds: Expr,
+    /// Each `ever` of `holds` (what it asks about), inner ones first: the
+    /// model keeps one boolean per entry, per row, in `hist`.
+    pub evers: Vec<Expr>,
     /// The entity's status field, when the promise names it.
     pub status_field: Option<String>,
 }
@@ -350,8 +354,7 @@ pub fn compile(
     let (promise, nums) = match target {
         Target::Status => (None, Vec::new()),
         Target::Promise(p) => {
-            let mut named = BTreeSet::new();
-            p.holds.fields(&mut named);
+            let named = promise_fields(ir, entity, p);
             let nums = entity
                 .fields
                 .iter()
@@ -359,9 +362,13 @@ pub fn compile(
                 .map(|f| f.name.clone())
                 .collect();
             let status_field = status_field.filter(|f| named.contains(f));
+            let mut evers = Vec::new();
+            p.holds.evers(&mut evers);
             let promise = PromiseModel {
                 name: p.name.clone(),
+                kind: p.kind,
                 holds: p.holds.clone(),
+                evers,
                 status_field,
             };
             (Some(promise), nums)
@@ -2213,9 +2220,57 @@ fn promise_ints(e: &Expr, out: &mut Vec<i64>) {
                 }
             }
         }
-        Expr::Not(e) => promise_ints(e, out),
+        Expr::Not(e) | Expr::Ever(e) => promise_ints(e, out),
         Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| promise_ints(e, out)),
     }
+}
+
+/// The fields a promise's model tracks: those it names, and every `Int`
+/// field the filter (`match`) of a write tests when the write changes one
+/// of them or the status the promise names, until the set closes. Such a
+/// filter decides what the promise sees; left out, it would only match more
+/// rows, and the model would show changes the code cannot make.
+fn promise_fields(ir: &Ir, entity: &Entity, promise: &UserPromise) -> BTreeSet<String> {
+    fn walk(ops: &[Op], entity: &str, status: Option<&str>, set: &mut BTreeSet<String>) -> bool {
+        let mut grew = false;
+        for op in ops {
+            match op {
+                Op::Write {
+                    entity: e,
+                    matches,
+                    to,
+                    set: writes,
+                    ..
+                } if e == entity => {
+                    let changes = (to.is_some() && status.is_some_and(|f| set.contains(f)))
+                        || writes.keys().any(|f| set.contains(f));
+                    if changes {
+                        for m in matches {
+                            grew |= set.insert(m.field.clone());
+                        }
+                    }
+                }
+                Op::Transaction { body, .. } | Op::ForEach { body, .. } => {
+                    grew |= walk(body, entity, status, set);
+                }
+                Op::If {
+                    then, otherwise, ..
+                } => {
+                    grew |= walk(then, entity, status, set);
+                    grew |= walk(otherwise, entity, status, set);
+                }
+                _ => {}
+            }
+        }
+        grew
+    }
+    let mut set = BTreeSet::new();
+    promise.holds.fields(&mut set);
+    let status = entity.status.as_ref().map(|s| s.field.as_str());
+    while ir.processes.iter().fold(false, |g, p| {
+        walk(&p.body, &entity.name, status, &mut set) | g
+    }) {}
+    set
 }
 
 /// The integer literals of a process's statements and tests.

@@ -255,6 +255,19 @@ promise<Wallet>('closed-wallet-is-empty', (w) => w.status !== WalletStatus.CLOSE
 
 A promise compares the row's status and `Int` fields with each other or with
 literals, joined by `&&`, `||` and `!`; anything else is an error at its line.
+It may also ask about the row's past with `ever`, and `step` states what must
+hold for every step that changes a row, on the row before and after it
+([how](docs/model.md#steps-and-history)):
+
+```ts
+step<Job>('starts-only-from-the-queue', (before, after, ever) =>
+  before.status === after.status || after.status !== JobStatus.RUNNING ||
+  ((before.status === JobStatus.QUEUED || before.status === JobStatus.RETRY) &&
+    !ever((j) => j.status === JobStatus.CANCELLED)));
+promise<Job>('cancelled-never-done', (j, ever) =>
+  j.status !== JobStatus.DONE || !ever((past) => past.status === JobStatus.CANCELLED));
+```
+
 Include the file and `anabasis.d.ts` (from `anabasis init`) in your
 `tsconfig`, so a renamed field fails `tsc`. `check` exits 0 when every promise holds and 1 when one is violated;
 with `--changed` that is about the entities it checked (the branch's changes

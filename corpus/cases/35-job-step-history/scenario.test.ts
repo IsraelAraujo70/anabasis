@@ -1,6 +1,16 @@
 import { PrismaPg } from '@prisma/adapter-pg';
 import { describe, expect, it } from 'vitest';
-import { compile, connectSql, databaseUrl, history, Interleaver, outcome, traced, traceRun } from '../../harness/src/index.js';
+import {
+  compile,
+  connectSql,
+  databaseUrl,
+  expectConformance,
+  history,
+  Interleaver,
+  outcome,
+  traced,
+  traceRun,
+} from '../../harness/src/index.js';
 import { PrismaClient as BuggyClient } from './buggy/src/generated/prisma/client.js';
 import { JobsModule as BuggyJobsModule } from './buggy/src/jobs/jobs.module.js';
 import { JobsService as BuggyJobsService } from './buggy/src/jobs/jobs.service.js';
@@ -89,7 +99,7 @@ describe('a cancelled job is retried after its worker reports the stopped attemp
   });
 });
 
-// M5: both traces conform to their own twin's models. Phase B of #43 turns
-// this on: until the extractor reads `step` and `ever`, `anabasis conform`
-// cannot load this project's promises.
-it.todo('the traces conform to the models');
+// M5: both traces conform to their own twin's models; the buggy run, read
+// against the fixed twin's model, has a write the fixed IR has no statement
+// for: the fix moved the retry's write.
+it('the traces conform to the models', () => expectConformance(CASE, 'outside'));
