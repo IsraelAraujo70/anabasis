@@ -59,6 +59,32 @@ async function reversals(sql: Sql, paymentId: string): Promise<number> {
   return row?.n ?? 0;
 }
 
+// The catch path still does its job in both twins when nothing settled the
+// payment: it fails the payment and records the reversal. This runs first:
+// conform cannot tell whether a webhook's write by provider reference,
+// recorded before a row's create, was on that row, and calls the row
+// inconclusive; a row created before the webhook's write has its reference
+// on record.
+describe('the charge call times out and no webhook comes', () => {
+  it.each([{ variant: 'buggy' as const }, { variant: 'fixed' as const }])('$variant', async ({ variant }) => {
+    const { app, payments } = await boot(variant);
+    const sql = await connectSql(CASE, variant);
+    try {
+      const payment = await traceRun(() => payments.create('order-2', 1500, `ch_${crypto.randomUUID()}`));
+      const charged = await outcome(traceRun(() => payments.charge(payment.id)));
+
+      expect({
+        charged: charged.ok ? 'ok' : charged.error,
+        history: await history(sql, 'Payment', payment.id),
+        reversals: await reversals(sql, payment.id),
+      }).toEqual({ charged: 'BadGatewayException', history: ['(new) -> PENDING', 'PENDING -> FAILED'], reversals: 1 });
+    } finally {
+      await sql.end();
+      await app.close();
+    }
+  });
+});
+
 // No race needed: the provider charges the card and sends its webhook, but
 // its answer to the charge call itself never arrives. The webhook settles
 // the payment first; the timeout lands in the catch afterwards.
@@ -89,28 +115,6 @@ describe('the charge call times out after the provider charged the card', () => 
         history: await history(sql, 'Payment', payment.id),
         reversals: await reversals(sql, payment.id),
       }).toEqual({ charged: 'BadGatewayException', ...expected });
-    } finally {
-      await sql.end();
-      await app.close();
-    }
-  });
-});
-
-// The catch path still does its job in both twins when nothing settled the
-// payment: it fails the payment and records the reversal.
-describe('the charge call times out and no webhook comes', () => {
-  it.each([{ variant: 'buggy' as const }, { variant: 'fixed' as const }])('$variant', async ({ variant }) => {
-    const { app, payments } = await boot(variant);
-    const sql = await connectSql(CASE, variant);
-    try {
-      const payment = await traceRun(() => payments.create('order-2', 1500, `ch_${crypto.randomUUID()}`));
-      const charged = await outcome(traceRun(() => payments.charge(payment.id)));
-
-      expect({
-        charged: charged.ok ? 'ok' : charged.error,
-        history: await history(sql, 'Payment', payment.id),
-        reversals: await reversals(sql, payment.id),
-      }).toEqual({ charged: 'BadGatewayException', history: ['(new) -> PENDING', 'PENDING -> FAILED'], reversals: 1 });
     } finally {
       await sql.end();
       await app.close();

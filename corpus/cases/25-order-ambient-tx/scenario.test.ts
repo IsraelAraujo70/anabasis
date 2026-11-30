@@ -102,6 +102,6 @@ describe('two orders for the last unit', () => {
 });
 
 // M5: both traces conform to their own twin's models; the buggy run, read
-// against the fixed twin's model, has a read the fixed IR has no statement
-// for outside the transaction: the fix moved it.
-it('the traces conform to the models', () => expectConformance(CASE, 'outside'));
+// against the fixed twin's model, leaves it at its read: the fixed model
+// reads the stock (the same repository line) only after the row lock.
+it('the traces conform to the models', () => expectConformance(CASE, 'leaves'));
