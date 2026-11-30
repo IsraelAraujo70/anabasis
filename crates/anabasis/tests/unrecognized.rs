@@ -22,6 +22,11 @@ fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unrecognized")
 }
 
+/// Statuses and ids overwritten in memory: same markers, another project.
+fn memory_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/memory-writes")
+}
+
 /// `(file, line)` of every marker in the fixture's sources.
 fn markers(root: &Path) -> BTreeMap<(String, u32), Expect> {
     let mut out = BTreeMap::new();
@@ -86,15 +91,20 @@ fn any_status_ops(ops: &[Op], out: &mut BTreeSet<(String, u32)>) {
 
 #[test]
 fn every_pattern_the_extractor_does_not_understand_is_reported() {
-    let root = fixture();
-    let markers = markers(&root);
+    check_uncovered(&fixture(), 40);
+    check_uncovered(&memory_fixture(), 5);
+}
+
+fn check_uncovered(root: &Path, at_least: usize) {
+    let markers = markers(root);
     assert!(
-        markers.len() >= 18,
-        "the fixture lost markers: {}",
+        markers.len() >= at_least,
+        "{}: the fixture lost markers: {}",
+        root.display(),
         markers.len()
     );
 
-    let ir = anabasis::extract(&root).unwrap_or_else(|e| panic!("{e:?}"));
+    let ir = anabasis::extract(root).unwrap_or_else(|e| panic!("{e:?}"));
     let uncovered: BTreeSet<(String, u32)> = ir
         .uncovered
         .iter()
@@ -186,14 +196,18 @@ fn ops_by_line(ops: &[Op], out: &mut BTreeMap<(String, u32), Vec<serde_json::Val
 /// than the one that runs, no write lost to aliasing.
 #[test]
 fn guards_filters_and_rows_are_never_stronger_than_the_code() {
-    let root = fixture();
-    let expectations = expectations(&root);
+    check_expectations(&fixture(), 14);
+    check_expectations(&memory_fixture(), 4);
+}
+
+fn check_expectations(root: &Path, at_least: usize) {
+    let expectations = expectations(root);
     assert!(
-        expectations.len() >= 11,
+        expectations.len() >= at_least,
         "the fixture lost markers: {}",
         expectations.len()
     );
-    let ir = anabasis::extract(&root).unwrap_or_else(|e| panic!("{e:?}"));
+    let ir = anabasis::extract(root).unwrap_or_else(|e| panic!("{e:?}"));
     let mut by_line = BTreeMap::new();
     for process in &ir.processes {
         ops_by_line(&process.body, &mut by_line);

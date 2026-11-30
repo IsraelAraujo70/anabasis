@@ -266,7 +266,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match method {
             "findUnique" | "findUniqueOrThrow" | "findFirst" | "findFirstOrThrow" => {
                 let (row, filter) = self.analyze_where(entity, &get("where"));
-                let has_status = self.selects_status(entity, opts.as_deref());
+                let has_status = self.selects_status(entity, &arg);
                 let base = self
                     .pending_name
                     .take()
@@ -294,7 +294,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             "findMany" => {
                 let (_, filter) = self.analyze_where(entity, &get("where"));
-                let has_status = self.selects_status(entity, opts.as_deref());
+                let has_status = self.selects_status(entity, &arg);
                 let base = self
                     .pending_name
                     .take()
@@ -570,16 +570,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// Whether the rows a read returns carry the status. When unsure, no:
     /// then tests on it are opaque, which only adds behaviours.
-    fn selects_status(&self, entity: usize, opts: Option<&Obj<'a>>) -> bool {
-        let Some(opts) = opts else {
-            return true;
+    fn selects_status(&self, entity: usize, arg: &Value<'a>) -> bool {
+        let opts = match arg {
+            Value::Undefined => return true,
+            Value::Object(o) if !o.opaque => o,
+            // Arguments the extractor cannot see into may leave it out.
+            _ => return false,
         };
         let field = &self.ents[entity].status_field;
-        match opts.get("select") {
-            Value::Undefined => {
-                !matches!(opts.get("omit"), Value::Object(o) if matches!(o.get(field), Value::Bool(true)))
+        match (opts.get("select"), opts.get("omit")) {
+            (Value::Undefined, Value::Undefined) => true,
+            (Value::Undefined, Value::Object(omit)) if !omit.opaque => {
+                matches!(omit.get(field), Value::Undefined | Value::Bool(false))
             }
-            Value::Object(select) => matches!(select.get(field), Value::Bool(true)),
+            (Value::Object(select), Value::Undefined) if !select.opaque => {
+                matches!(select.get(field), Value::Bool(true))
+            }
             _ => false,
         }
     }

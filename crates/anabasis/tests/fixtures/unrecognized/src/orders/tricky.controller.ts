@@ -20,14 +20,6 @@ export class TrickyController {
     return this.orders.setStatus(id, 'PAID');
   }
 
-  /** A status written into the data object after it was built. */
-  @Post(':id/mutated-data')
-  async mutatedData(@Param('id') id: string) {
-    const data: Record<string, unknown> = { note: 'late' };
-    data.status = OrderStatus.SHIPPED;
-    await this.prisma.order.update({ where: { id }, data }); // uncovered: any
-  }
-
   /** The list of allowed statuses grows before the test. */
   @Post(':id/grown-list')
   async grownList(@Param('id') id: string) {
@@ -36,14 +28,6 @@ export class TrickyController {
     const order = await this.prisma.order.findUniqueOrThrow({ where: { id } });
     if (!allowed.includes(order.status)) throw new Error('not allowed'); // expect: {"cond": "opaque"}
     await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
-  }
-
-  /** The status filter is removed at run time. */
-  @Post(':id/dropped-filter')
-  async droppedFilter(@Param('id') id: string, @Body() body: { force: boolean }) {
-    const where: { id: string; status?: OrderStatus } = { id, status: OrderStatus.PAID };
-    if (body.force) delete where.status;
-    await this.prisma.order.updateMany({ where, data: { status: OrderStatus.SHIPPED } }); // expect: {"where": "any"}
   }
 
   /** The catch may swallow the guard's throw. */
@@ -71,11 +55,11 @@ export class TrickyController {
     await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
   }
 
-  /** A later `in` overrides the spread one. */
+  /** A spread of an object holding an array: the copy shares the array, so the filter is unknown. */
   @Post(':id/override')
   override(@Param('id') id: string) {
     const base = { in: [OrderStatus.PAID] };
-    return this.prisma.order.updateMany({ where: { id, status: { ...base, in: [OrderStatus.PENDING, OrderStatus.PAID] } }, data: { status: OrderStatus.SHIPPED } }); // expect: {"where": {"in": ["PENDING", "PAID"]}}
+    return this.prisma.order.updateMany({ where: { id, status: { ...base, in: [OrderStatus.PENDING, OrderStatus.PAID] } }, data: { status: OrderStatus.SHIPPED } }); // expect: {"where": "any"}
   }
 
   /** A negated filter with a part the extractor cannot evaluate. */

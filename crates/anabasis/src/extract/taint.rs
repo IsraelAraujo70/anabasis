@@ -308,6 +308,45 @@ impl<'p, 'a> Extractor<'p, 'a> {
             for class in super::top_level_classes(self.p, file) {
                 let cref = ClassRef { file, class };
                 for element in &class.body.body {
+                    // A decorated field holding a function (`@OnEvent(...) handle = async () => ...`).
+                    if let ClassElement::PropertyDefinition(prop) = element
+                        && let Some(dec) = prop.decorators.first()
+                        && let Some(value) = &prop.value
+                    {
+                        let kind = match value {
+                            Expression::ArrowFunctionExpression(f) => Some(FuncKind::Arrow(f)),
+                            Expression::FunctionExpression(f) => Some(FuncKind::Function(f)),
+                            _ => None,
+                        };
+                        if let Some(kind) = kind {
+                            let f = Rc::new(Func {
+                                file,
+                                kind,
+                                this: Value::Instance(Rc::new(Instance {
+                                    class: cref,
+                                    fields: None,
+                                })),
+                                lexical_via: None,
+                                name: None,
+                                home: Some(cref),
+                                bound: Vec::new(),
+                            });
+                            if self.func_reaches_db(&f) {
+                                let text = self.p.span_text(file, dec.span);
+                                let label =
+                                    text.split('(').next().unwrap_or(text).trim().to_owned();
+                                let name = super::interp::key_name(&prop.key).unwrap_or_default();
+                                let at = self.p.loc(file, value.span().start);
+                                self.uncovered.insert(Uncovered {
+                                    at,
+                                    why: format!(
+                                        "the `{label}` field {}.{name} reaches the database, but v1 does not treat it as an entry point: not in the model",
+                                        cref.name()
+                                    ),
+                                });
+                            }
+                        }
+                    }
                     let ClassElement::MethodDefinition(m) = element else {
                         continue;
                     };
@@ -372,6 +411,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     stmt,
                     Statement::ExpressionStatement(_)
                         | Statement::VariableDeclaration(_)
+                        | Statement::ExportDeclaration(_)
+                        | Statement::ExportDefaultDeclaration(_)
                         | Statement::IfStatement(_)
                         | Statement::ForOfStatement(_)
                         | Statement::ForStatement(_)
@@ -537,6 +578,21 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         if self.done() {
             return;
+        }
+        if self.skip_functions {
+            // A function handed to a call can run (`setInterval(() => ...)`).
+            self.skip_functions = false;
+            for arg in &it.arguments {
+                if matches!(
+                    arg,
+                    oxc_ast::ast::Argument::ArrowFunctionExpression(_)
+                        | oxc_ast::ast::Argument::FunctionExpression(_)
+                ) && let Some(e) = arg.as_expression()
+                {
+                    self.visit_expression(e);
+                }
+            }
+            self.skip_functions = true;
         }
         if db_call(self.ex.p, it).is_some() {
             self.found = true;

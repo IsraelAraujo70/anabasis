@@ -19,6 +19,7 @@ mod prisma;
 mod sql;
 mod taint;
 mod value;
+mod writes;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -91,6 +92,11 @@ pub(crate) struct Extractor<'p, 'a> {
     /// Functions whose database calls were already counted as reached.
     marked: HashSet<usize>,
     kafka: bool,
+    /// Properties written in memory anywhere in the project.
+    pub writes: writes::WriteSet,
+    /// Roots of reads and inputs that code the extractor cannot follow may
+    /// have changed in memory: names through them are unknown.
+    pub dirty: HashSet<ops::Root>,
     /// Above zero while evaluating module-level initializers: no calls run.
     pure: u32,
     // Per process.
@@ -102,8 +108,6 @@ pub(crate) struct Extractor<'p, 'a> {
     pub pending_name: Option<String>,
     /// Whether the expression being evaluated is awaited (see `eval`).
     pub awaited: bool,
-    /// Above zero inside `Promise.all(...)` and friends, which handle order.
-    pub concurrent: u32,
 }
 
 pub fn extract(project: &Project<'_>) -> Ir {
@@ -193,6 +197,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             class_taint: HashMap::new(),
             marked: HashSet::new(),
             kafka,
+            writes: writes::WriteSet::of(p),
+            dirty: HashSet::new(),
             pure: 0,
             binds: Vec::new(),
             frames: Vec::new(),
@@ -201,7 +207,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
             next_id: 0,
             pending_name: None,
             awaited: false,
-            concurrent: 0,
         }
     }
 
@@ -417,6 +422,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         trigger: Trigger,
     ) -> ir::Process {
         self.binds.clear();
+        self.dirty.clear();
         self.block.clear();
         self.txs.clear();
         self.pending_name = None;

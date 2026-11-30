@@ -12,7 +12,7 @@ use oxc_semantic::{NodeId, Semantic, SymbolId};
 use oxc_span::GetSpan;
 
 use super::Extractor;
-use crate::project::{FileId, Project};
+use crate::project::{Export, FileId, ImportName, Project};
 
 /// Methods that change the array, map or set they are called on.
 const MUTATING_METHODS: [&str; 14] = [
@@ -33,13 +33,67 @@ const MUTATING_METHODS: [&str; 14] = [
 ];
 
 impl<'a> Extractor<'_, 'a> {
-    /// The object or array bound to `symbol` may be changed or aliased.
-    pub(crate) fn escapes(&self, file: FileId, symbol: SymbolId) -> bool {
+    /// The object or array bound to `symbol` may be changed or aliased. A
+    /// `deep` value (one holding objects or arrays) also escapes through any
+    /// copy or element that exposes what it holds. Importers of an exported
+    /// binding count as references.
+    pub(crate) fn escapes(&self, file: FileId, symbol: SymbolId, deep: bool) -> bool {
         let semantic = &self.p.files[file].semantic;
-        semantic
+        let here = semantic
             .scoping()
             .get_resolved_references(symbol)
-            .any(|r| r.is_write() || value_escapes(self.p, semantic, r.node_id(), 0))
+            .any(|r| r.is_write() || value_escapes(self.p, semantic, r.node_id(), deep, 0));
+        if here {
+            return true;
+        }
+        let scoping = semantic.scoping();
+        if scoping.symbol_scope_id(symbol) != scoping.root_scope_id() {
+            return false;
+        }
+        let names: Vec<&String> = self.p.files[file]
+            .exports
+            .iter()
+            .filter(|(_, e)| matches!(e, Export::Local(s) if *s == symbol))
+            .map(|(n, _)| n)
+            .collect();
+        if names.is_empty() {
+            return false;
+        }
+        for (other, source) in self.p.files.iter().enumerate() {
+            for (local, import) in &source.imports {
+                if self.p.resolve(other, &import.specifier) != Some(file) {
+                    continue;
+                }
+                let imported = match &import.name {
+                    ImportName::Named(n) => n.as_str(),
+                    ImportName::Default => "default",
+                    // `import * as m` exposes everything.
+                    ImportName::Namespace => return true,
+                };
+                if !names.iter().any(|n| n.as_str() == imported) {
+                    continue;
+                }
+                let sem = &source.semantic;
+                if sem
+                    .scoping()
+                    .get_resolved_references(*local)
+                    .any(|r| r.is_write() || value_escapes(self.p, sem, r.node_id(), deep, 0))
+                {
+                    return true;
+                }
+            }
+            // Re-exports hand it to modules this check does not follow.
+            let reexported = source.exports.values().any(|e| {
+                matches!(e, Export::From { specifier, .. } if self.p.resolve(other, specifier) == Some(file))
+            }) || source
+                .star_exports
+                .iter()
+                .any(|s| self.p.resolve(other, s) == Some(file));
+            if reexported {
+                return true;
+            }
+        }
+        false
     }
 
     /// Something writes into the value bound to `symbol` through a property
@@ -56,7 +110,13 @@ impl<'a> Extractor<'_, 'a> {
 
 /// Whether the value produced at `node` can be changed or aliased by what
 /// uses it.
-fn value_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, depth: u32) -> bool {
+fn value_escapes(
+    p: &Project<'_>,
+    sem: &Semantic<'_>,
+    node: NodeId,
+    deep: bool,
+    depth: u32,
+) -> bool {
     if depth > 32 {
         return true;
     }
@@ -74,21 +134,21 @@ fn value_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, depth: u32) 
         | AstKind::TSTypeAssertion(_)
         | AstKind::AwaitExpression(_)
         | AstKind::ChainExpression(_)
-        | AstKind::LogicalExpression(_) => value_escapes(p, sem, parent, depth + 1),
+        | AstKind::LogicalExpression(_) => value_escapes(p, sem, parent, deep, depth + 1),
         AstKind::ConditionalExpression(c) => {
-            c.test.span() != span && value_escapes(p, sem, parent, depth + 1)
+            c.test.span() != span && value_escapes(p, sem, parent, deep, depth + 1)
         }
         AstKind::SequenceExpression(s) => {
             s.expressions.last().is_some_and(|e| e.span() == span)
-                && value_escapes(p, sem, parent, depth + 1)
+                && value_escapes(p, sem, parent, deep, depth + 1)
         }
         AstKind::StaticMemberExpression(m) => {
-            m.object.span() == span && member_escapes(p, sem, parent, depth + 1)
+            m.object.span() == span && member_escapes(p, sem, parent, deep, depth + 1)
         }
         AstKind::ComputedMemberExpression(m) => {
-            m.object.span() == span && member_escapes(p, sem, parent, depth + 1)
+            m.object.span() == span && member_escapes(p, sem, parent, deep, depth + 1)
         }
-        AstKind::PrivateFieldExpression(_) => member_escapes(p, sem, parent, depth + 1),
+        AstKind::PrivateFieldExpression(_) => member_escapes(p, sem, parent, deep, depth + 1),
         AstKind::CallExpression(c) => c.callee.span() != span && !safe_call(p, c),
         AstKind::ObjectProperty(prop) => {
             prop.value.span() == span
@@ -96,12 +156,15 @@ fn value_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, depth: u32) 
         }
         AstKind::ArrayExpression(_) => container_escapes(p, sem, parent, depth + 1),
         AstKind::SpreadElement(_) => {
-            // A spread into a literal copies; a spread into a call passes the items.
-            matches!(
+            // A spread into a literal copies the top level only; a spread into
+            // a call passes the items.
+            deep || matches!(
                 nodes.kind(nodes.parent_id(parent)),
                 AstKind::CallExpression(_) | AstKind::NewExpression(_)
             )
         }
+        // Iterating hands out the elements.
+        AstKind::ForOfStatement(_) | AstKind::ForInStatement(_) => deep,
         AstKind::TemplateLiteral(_) => matches!(
             nodes.kind(nodes.parent_id(parent)),
             AstKind::TaggedTemplateExpression(_)
@@ -113,8 +176,6 @@ fn value_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, depth: u32) 
         | AstKind::SwitchCase(_)
         | AstKind::ExpressionStatement(_)
         | AstKind::ThrowStatement(_)
-        | AstKind::ForOfStatement(_)
-        | AstKind::ForInStatement(_)
         | AstKind::WhileStatement(_)
         | AstKind::DoWhileStatement(_)
         | AstKind::ForStatement(_) => false,
@@ -125,7 +186,13 @@ fn value_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, depth: u32) 
 }
 
 /// `node` is a member expression reading a property of the tracked value.
-fn member_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, depth: u32) -> bool {
+fn member_escapes(
+    p: &Project<'_>,
+    sem: &Semantic<'_>,
+    node: NodeId,
+    deep: bool,
+    depth: u32,
+) -> bool {
     if member_written(sem, node, depth) {
         return true;
     }
@@ -133,16 +200,23 @@ fn member_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, depth: u32)
     let span = nodes.kind(node).span();
     let parent = nodes.parent_id(node);
     match nodes.kind(parent) {
-        // Calling a method that does not change the value.
-        AstKind::CallExpression(c) if c.callee.span() == span => false,
+        // Calling a method that does not change the value; on a deep value,
+        // only one that hands nothing out.
+        AstKind::CallExpression(c) if c.callee.span() == span => {
+            deep && !matches!(
+                nodes.kind(node),
+                AstKind::StaticMemberExpression(m)
+                    if matches!(m.property.name.as_str(), "includes" | "indexOf" | "lastIndexOf" | "has" | "join")
+            )
+        }
         AstKind::StaticMemberExpression(m) if m.object.span() == span => {
-            member_escapes(p, sem, parent, depth + 1)
+            member_escapes(p, sem, parent, deep, depth + 1)
         }
         AstKind::ComputedMemberExpression(m) if m.object.span() == span => {
-            member_escapes(p, sem, parent, depth + 1)
+            member_escapes(p, sem, parent, deep, depth + 1)
         }
         // A nested object handed on can be changed through the alias.
-        _ => value_escapes(p, sem, node, depth + 1),
+        _ => value_escapes(p, sem, node, deep, depth + 1),
     }
 }
 

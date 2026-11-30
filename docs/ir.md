@@ -247,7 +247,7 @@ Each of these becomes the operation shown plus an `uncovered` entry:
 | other raw SQL writes, SQL built at run time or from fragments (`Prisma.raw`, `Prisma.join`), `CALL`/`DO` | `havoc` |
 | a model or method picked at run time (`prisma[model]`, `prisma.order[method]`) | `havoc` |
 | a function picked at run time from values that reach the database (`handlers[kind](id)`) | `havoc` of every entity |
-| two or more statements started together (`Promise.all`, `allSettled`, `race`, `any`): their order is not fixed | `havoc` of every entity |
+| statements started together: two or more under `Promise.all`/`allSettled`, any under `race`/`any` (it settles while they run) | `havoc` of every entity |
 | the client or a tx handed to a function the extractor cannot read, or a callback that reaches the database handed to a library (`Promise.all(ids.map(...))`) | `havoc` of every entity |
 | a call on an injected interface or abstract class whose implementations reach the database | `havoc` of every entity |
 | `try`/`catch` around database work (a catch that only rethrows is fine) | `havoc` of every entity |
@@ -256,13 +256,14 @@ Each of these becomes the operation shown plus an `uncovered` entry:
 | `delete`, `deleteMany`, `createMany`, other model methods | `havoc` |
 | a nested write into a tracked model through a relation | `havoc` |
 | a statement on the client inside a transaction (it runs outside it) | `havoc` |
-| an object or array changed after it was built (`data.status = X`, `list.push(...)`, `delete where.status`) or handed to other code | treated as unknown: a `data` becomes a write of `"unknown"`, a filter `"any"`, a list in a test `"opaque"` |
+| an object or array changed after it was built (`list.push(...)`, `delete where.status`), handed to other code, or copied while it holds other objects | treated as unknown: a `data` becomes a write of `"unknown"`, a filter `"any"`, a list in a test `"opaque"` |
+| a property written in memory anywhere in the project (`x.status = ...`, `delete x.id`, `Object.assign`, a computed key), or a read or input handed to code that may change it | values of that property are not trusted: a status test becomes `"opaque"`, a row name through it `"?"`, an object that could gain it unknown |
 | a value chosen at run time (a `?:`, a `??` fallback, a reassignment) that may be the client, a delegate or a function that reaches the database | `havoc` of every entity when called |
 | a `$transaction` started inside another one (it runs on its own connection) | `havoc` of every entity |
 | database work whose promise is not awaited where it starts (`const p = prisma.order.update(...)`, no `await`) | `havoc` of every entity |
 | a lock the extractor cannot read, or taken outside any transaction | nothing (`uncovered` only) |
 | a Prisma client extension | modeled as plain queries (`uncovered` only) |
-| a method with a decorator v1 does not read (`@OnEvent`, `@Interval`, `@Process`, ...), a lifecycle hook, or module-level code, that reaches the database | nothing (`uncovered` only, at the method) |
+| a method or function field with a decorator v1 does not read (`@OnEvent`, `@Interval`, `@Process`, ...), a lifecycle hook, or module-level code (including callbacks it hands to `setInterval` and the like), that reaches the database | nothing (`uncovered` only, at the method) |
 | a write no recognized entry point reaches | nothing (`uncovered` only) |
 
 ## Example: `02-order-ship-cancel/buggy`
@@ -547,7 +548,11 @@ its locks, and a `throw` inside it restores the status it wrote.
   change in its own module is).
 - Followed exactly: services injected by class, helpers, `bind`/`call`/`apply`,
   `super`, entry points inherited from a parent class, class fields holding
-  arrow functions, a client made with `new PrismaClient()`.
+  arrow functions, getters that return a value, a client made with
+  `new PrismaClient()`.
+- The in-memory write rule is project-wide on purpose: one `x.status = ...`
+  anywhere (outside `this.`) turns every status test in the project opaque.
+  Sound, and coarse for code that does it.
 - A Prisma schema split over several files is refused with an error.
 - Raw SQL is read for locks and written tables only; a stored function that
   writes a tracked table behind a `SELECT` is not seen.

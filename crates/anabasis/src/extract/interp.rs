@@ -172,6 +172,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let Some(element) = element else { continue };
                     let sub = match &value {
                         Value::Array(items) => items.get(i).cloned().unwrap_or(Value::Undefined),
+                        reaching @ Value::Reaching(_) => reaching.clone(),
                         _ => Value::Unknown,
                     };
                     self.bind_pattern(element, sub);
@@ -206,15 +207,66 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return Value::Unknown;
         }
         match &value {
-            Value::Object(_) | Value::Array(_) if self.escapes(file, symbol) => {
+            Value::Object(_) | Value::Array(_) if self.escapes(file, symbol, is_deep(&value)) => {
                 if self.value_reaches_db(&value) {
                     Value::Reaching(Rc::new(vec![value]))
                 } else {
                     Value::Unknown
                 }
             }
-            Value::Name(_) | Value::Row(_) if self.written_through(file, symbol) => Value::Unknown,
+            Value::Object(_) if self.object_may_change(&value) => {
+                if self.value_reaches_db(&value) {
+                    Value::Reaching(Rc::new(vec![value]))
+                } else {
+                    Value::Unknown
+                }
+            }
+            Value::Name(_) | Value::Row(_) if self.written_through(file, symbol) => {
+                self.make_dirty(&value);
+                Value::Unknown
+            }
             _ => value,
+        }
+    }
+
+    /// Whether code may give this object a property it is read for: some
+    /// property it holds, or the status, is written in memory somewhere.
+    fn object_may_change(&self, value: &Value<'a>) -> bool {
+        fn keys<'v>(v: &'v Value<'_>, out: &mut Vec<&'v str>) {
+            if let Value::Object(o) = v {
+                for (k, v) in &o.props {
+                    out.push(k);
+                    keys(v, out);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        keys(value, &mut found);
+        found.iter().any(|k| self.writes.writes(k))
+            || self
+                .ents
+                .iter()
+                .any(|e| self.writes.writes(&e.status_field))
+    }
+
+    /// Code the extractor cannot follow may change this read or input in memory.
+    pub(crate) fn make_dirty(&mut self, value: &Value<'a>) {
+        match value {
+            Value::Row(r) => {
+                self.dirty.insert(ops::Root::Bind(r.bind));
+            }
+            Value::Name(n) => {
+                self.dirty.insert(n.root.clone());
+            }
+            Value::Object(o) => {
+                let o = o.clone();
+                o.props.iter().for_each(|(_, v)| self.make_dirty(v));
+            }
+            Value::Array(items) => {
+                let items = items.clone();
+                items.iter().for_each(|v| self.make_dirty(v));
+            }
+            _ => {}
         }
     }
 
@@ -226,11 +278,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .get_resolved_references(symbol)
             .filter(|r| r.is_write())
             .filter_map(|r| {
-                let parent = semantic.nodes().parent_id(r.node_id());
-                match semantic.nodes().kind(parent) {
-                    oxc_ast::AstKind::AssignmentExpression(a) => Some(&a.right),
-                    _ => None,
-                }
+                // The assignment (or loop) this write is a target of.
+                semantic
+                    .nodes()
+                    .ancestors(r.node_id())
+                    .take(12)
+                    .find_map(|n| match n.kind() {
+                        oxc_ast::AstKind::AssignmentExpression(a) => Some(&a.right),
+                        oxc_ast::AstKind::ForOfStatement(f) => Some(&f.right),
+                        oxc_ast::AstKind::ForInStatement(f) => Some(&f.right),
+                        _ => None,
+                    })
             })
             .collect();
         rights.into_iter().any(|e| self.expr_reaches_db(e, false))
@@ -352,7 +410,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let rethrows = t.handler.as_ref().is_none_or(|h| {
             matches!(h.body.body.last(), Some(Statement::ThrowStatement(_)))
                 && !super::taint::leaves_early(&h.body.body)
-        });
+        }) && t
+            .finalizer
+            .as_ref()
+            .is_none_or(|f| !super::taint::leaves_early(&f.body));
         if !handler_db && !finalizer_db && rethrows {
             // A catch that only rethrows (and a finally that touches nothing)
             // gives the database the same history as the block alone.
@@ -552,21 +613,31 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 ObjectPropertyKind::SpreadProperty(s) => match self.eval(&s.argument) {
                     Value::Object(inner) => {
                         if inner.opaque {
-                            obj.props.clear();
-                            obj.opaque = true;
+                            self.overridable(&mut obj);
                         }
                         obj.props.extend(inner.props.iter().cloned());
                     }
                     Value::Undefined | Value::Null => {}
-                    _ => {
-                        obj.props.clear();
-                        obj.opaque = true;
-                    }
+                    _ => self.overridable(&mut obj),
                 },
                 ObjectPropertyKind::MethodProperty(_) => {}
             }
         }
         Value::Object(Rc::new(obj))
+    }
+
+    /// After a spread of something unknown, every earlier property may have
+    /// been overridden: each is now either its value or anything.
+    fn overridable(&mut self, obj: &mut Obj<'a>) {
+        let props = std::mem::take(&mut obj.props);
+        obj.props = props
+            .into_iter()
+            .map(|(k, v)| {
+                let v = self.merge(v, Value::Unknown);
+                (k, v)
+            })
+            .collect();
+        obj.opaque = true;
     }
 
     fn closure(&mut self, kind: FuncKind<'a>, arrow: bool) -> Value<'a> {
@@ -617,6 +688,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
     pub(crate) fn merge(&mut self, a: Value<'a>, b: Value<'a>) -> Value<'a> {
         if a.same(&b) {
             return a;
+        }
+        if matches!(a, Value::Sql(_)) || matches!(b, Value::Sql(_)) {
+            return Value::Sql(Rc::new(Sql {
+                text: String::new(),
+                params: Vec::new(),
+                dynamic: true,
+            }));
         }
         if self.value_reaches_db(&a) || self.value_reaches_db(&b) {
             Value::Reaching(Rc::new(vec![a, b]))
@@ -845,10 +923,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             return Value::Db(Handle::Client);
         }
-        if self.pure > 0 {
+        let callee = self.eval(&n.callee);
+        if self.pure > 0 && !matches!(callee, Value::Class(_)) {
             return Value::Unknown;
         }
-        let callee = self.eval(&n.callee);
+        // At module level only a project class is built (its arguments are
+        // evaluated without running calls).
         let args = self.eval_args(&n.arguments);
         match callee {
             Value::Class(class) => {
@@ -922,6 +1002,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         Value::Array(items) if n >= 0.0 && n.fract() == 0.0 => {
                             items.get(n as usize).cloned().unwrap_or(Value::Undefined)
                         }
+                        reaching @ Value::Reaching(_) => reaching.clone(),
                         _ => Value::Unknown,
                     },
                     _ => match object {
@@ -929,6 +1010,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         Value::Delegate(h, model) => Value::DbDynamic(h, Some(model)),
                         Value::DbDynamic(h, model) => Value::DbDynamic(h, model),
                         reaching @ Value::Reaching(_) => reaching,
+                        // Some element, unknown which.
+                        Value::Array(items)
+                            if self.value_reaches_db(&Value::Array(items.clone())) =>
+                        {
+                            Value::Reaching(items)
+                        }
                         _ => Value::Unknown,
                     },
                 }
@@ -945,8 +1032,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match object {
             Value::Object(o) => o.get(key),
             Value::Array(items) if key == "length" => Value::Num(items.len() as f64),
-            Value::Name(n) => Value::Name(n.child(key)),
+            Value::Name(n) => {
+                if self.writes.writes(key) || self.dirty.contains(&n.root) {
+                    return Value::Unknown;
+                }
+                Value::Name(n.child(key))
+            }
             Value::Row(r) => {
+                if self.writes.writes(key) || self.dirty.contains(&ops::Root::Bind(r.bind)) {
+                    return Value::Unknown;
+                }
                 if key == self.ents[r.entity].status_field {
                     return if r.has_status {
                         Value::Status(r.bind)
@@ -1046,6 +1141,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             home: Some(c),
                         }));
                     }
+                    ClassElement::MethodDefinition(m)
+                        if !m.r#static
+                            && m.kind == MethodDefinitionKind::Get
+                            && m.key.is_specific_static_name(key) =>
+                    {
+                        return self.getter_value(c, &m.value, Value::Instance(inst.clone()));
+                    }
                     ClassElement::PropertyDefinition(prop)
                         if !prop.r#static && prop.key.is_specific_static_name(key) =>
                     {
@@ -1119,15 +1221,71 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 ClassElement::PropertyDefinition(p)
                     if p.r#static && p.key.is_specific_static_name(key) =>
                 {
-                    return match &p.value {
+                    let v = match &p.value {
                         Some(init) => self.eval_pure(class.file, init),
                         None => Value::Unknown,
                     };
+                    // Anything may change a shared object or array.
+                    return match v {
+                        Value::Object(_) | Value::Array(_) => {
+                            if self.value_reaches_db(&v) {
+                                Value::Reaching(Rc::new(vec![v]))
+                            } else {
+                                Value::Unknown
+                            }
+                        }
+                        other => other,
+                    };
+                }
+                ClassElement::MethodDefinition(m)
+                    if m.r#static
+                        && m.kind == MethodDefinitionKind::Get
+                        && m.key.is_specific_static_name(key) =>
+                {
+                    return self.getter_value(class, &m.value, Value::Class(class));
                 }
                 _ => {}
             }
         }
         Value::Unknown
+    }
+
+    /// A getter's value: its `return` expression when that is all it does
+    /// (evaluated without running calls), else unknown, or `Reaching` when
+    /// it may reach the database.
+    fn getter_value(
+        &mut self,
+        class: ClassRef<'a>,
+        f: &'a Function<'a>,
+        this: Value<'a>,
+    ) -> Value<'a> {
+        let body = f
+            .body
+            .as_ref()
+            .map(|b| b.statements.as_slice())
+            .unwrap_or_default();
+        if let [Statement::ReturnStatement(r)] = body
+            && let Some(e) = &r.argument
+        {
+            let v = self.eval_pure_this(class.file, e, this.clone());
+            if !matches!(v, Value::Unknown) {
+                return v;
+            }
+        }
+        let getter = Value::Func(Rc::new(Func {
+            file: class.file,
+            kind: FuncKind::Function(f),
+            this,
+            lexical_via: None,
+            name: None,
+            home: Some(class),
+            bound: Vec::new(),
+        }));
+        if self.value_reaches_db(&getter) {
+            Value::Reaching(Rc::new(vec![getter]))
+        } else {
+            Value::Unknown
+        }
     }
 
     pub(crate) fn super_class(&mut self, class: ClassRef<'a>) -> Option<ClassRef<'a>> {
@@ -1513,7 +1671,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// starts may run after whatever follows: their place in the order is
     /// not known.
     fn detach_unawaited(&mut self, start: usize, awaited: bool, span: Span) {
-        if awaited || self.concurrent > 0 || self.block.len() <= start {
+        if awaited || self.block.len() <= start {
             return;
         }
         let ops: Vec<IOp> = self.block.drain(start..).collect();
@@ -1751,6 +1909,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             {
                 value = self.eval(init);
             }
+            if let Some(id) = param.pattern.get_binding_identifier()
+                && let Some(symbol) = id.symbol_id.get()
+                && self.written_through(func.file, symbol)
+            {
+                self.make_dirty(&value);
+            }
             self.bind_pattern(&param.pattern, value);
         }
         if let Some(rest) = &params.rest {
@@ -1846,6 +2010,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         let reaches = args.iter().any(|a| self.value_reaches_db(a))
             || self.expr_reaches_db(callee_expr, false);
+        for arg in &args {
+            self.make_dirty(arg);
+        }
+        let fragment = args.iter().any(contains_sql);
         if reaches {
             let callee = self.p.span_text(self.file(), call.callee.span()).to_owned();
             self.mark_sites(callee_expr);
@@ -1861,6 +2029,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 ),
             );
         }
+        if fragment {
+            // What it returns may be an SQL fragment built from them.
+            return Value::Sql(Rc::new(Sql {
+                text: String::new(),
+                params: Vec::new(),
+                dynamic: true,
+            }));
+        }
         Value::Unknown
     }
 
@@ -1868,10 +2044,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// concurrently, in no fixed order.
     fn concurrent_call(&mut self, call: &'a CallExpression<'a>, prop: &str) -> Value<'a> {
         let mut args = Vec::new();
-        self.concurrent += 1;
-        let ops = self.capture(|x| args = x.eval_args(&call.arguments));
-        self.concurrent -= 1;
-        if statements(&ops) >= 2 {
+        let ops = self.capture(|x| {
+            // The elements of a literal array are awaited by the combinator;
+            // anything else follows the usual rule.
+            args = match call.arguments.first() {
+                Some(Argument::ArrayExpression(list)) if call.arguments.len() == 1 => {
+                    let mut items = Vec::new();
+                    for element in &list.elements {
+                        match element.as_expression() {
+                            Some(e) => {
+                                x.awaited = true;
+                                items.push(x.eval(e));
+                            }
+                            None => items.push(Value::Unknown),
+                        }
+                    }
+                    vec![Value::Array(Rc::new(items))]
+                }
+                _ => x.eval_args(&call.arguments),
+            };
+        });
+        // `race` and `any` settle while statements still run.
+        let limit = if matches!(prop, "race" | "any") { 1 } else { 2 };
+        if statements(&ops) >= limit {
             self.havoc_all(
                 call.span,
                 format!(
@@ -2120,6 +2315,25 @@ fn is_sql_fragment(e: &Expression<'_>) -> bool {
             .and_then(prop_name)
             .is_some_and(|p| matches!(p, "raw" | "join" | "sql")),
         other => other.as_member_expression().and_then(prop_name) == Some("empty"),
+    }
+}
+
+/// An object or array that holds objects or arrays.
+fn is_deep(v: &Value<'_>) -> bool {
+    let inner = |v: &Value<'_>| matches!(v, Value::Object(_) | Value::Array(_));
+    match v {
+        Value::Object(o) => o.props.iter().any(|(_, v)| inner(v)),
+        Value::Array(items) => items.iter().any(inner),
+        _ => false,
+    }
+}
+
+fn contains_sql(v: &Value<'_>) -> bool {
+    match v {
+        Value::Sql(_) => true,
+        Value::Object(o) => o.props.iter().any(|(_, v)| contains_sql(v)),
+        Value::Array(items) => items.iter().any(contains_sql),
+        _ => false,
     }
 }
 
