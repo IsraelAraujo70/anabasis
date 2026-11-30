@@ -18,7 +18,7 @@ export class OrdersService {
       if (order.status !== OrderStatus.PAID) {
         throw new ConflictException(`order ${id} is ${order.status}; only paid orders ship`);
       }
-      return tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } }); // TEMP: SARIF annotation proof, reverted
+      return tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
     });
   }
 
@@ -29,7 +29,7 @@ export class OrdersService {
       if (order.status !== OrderStatus.PENDING && order.status !== OrderStatus.PAID) {
         throw new ConflictException(`order ${id} is ${order.status}; it can no longer be cancelled`);
       }
-      return tx.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } }); // TEMP: SARIF annotation proof, reverted
+      return tx.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
     });
   }
 }
