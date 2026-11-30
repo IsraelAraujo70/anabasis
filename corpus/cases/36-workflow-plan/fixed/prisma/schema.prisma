@@ -1,0 +1,38 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum StepType {
+  FETCH
+  VALIDATE
+  PUBLISH
+  NOTIFY
+}
+
+enum StepStatus {
+  PENDING
+  RUNNING
+  DONE
+  FAILED
+}
+
+/// One step of a plan. A step names the step it waits on; the first step of a
+/// plan waits on nothing.
+model Step {
+  id                String     @id @default(uuid())
+  planId            String
+  type              StepType
+  status            StepStatus @default(PENDING)
+  prerequisiteId    String?
+  prerequisite      Step?      @relation("Prerequisite", fields: [prerequisiteId], references: [id])
+  dependents        Step[]     @relation("Prerequisite")
+  /// How many steps this one created when it finished, for the plan's fan-in.
+  dependentsCreated Int        @default(0)
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+}

@@ -1904,3 +1904,190 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
     );
     assert!(report.conforms(), "{}", anabasis::conform::render(&report));
 }
+
+// Constant lookup tables (#44): `OUTCOME_STATUS[outcome]` and
+// `NEXT_STEPS[step.type]`, indexed by a value the model does not hold. The
+// extractor splits the run on the table's keys (an opaque `if` per key) and
+// folds the rest of the run with that key's value, so a later test of the
+// looked-up value is decided per branch instead of being opaque. These tests
+// pin, on hand-written IR, what that split must keep: the value written and
+// the count of rows created stay together on each branch. Sketch of phase A,
+// in the current IR; ported to the neutral IR (#28) in phase B.
+
+/// `Step`: PENDING, RUNNING, DONE, FAILED (DONE and FAILED terminal), with
+/// the `Int` field `deps` (how many steps it created when it finished) and
+/// the promise `status = DONE or deps = 0`.
+fn steps(processes: Vec<Value>) -> Ir {
+    let states: Vec<Value> = ["PENDING", "RUNNING", "DONE", "FAILED"]
+        .iter()
+        .enumerate()
+        .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
+        .collect();
+    let value = json!({
+        "ir": 3,
+        "entities": [{
+            "name": "Step",
+            "status": {"field": "status", "enum": "StepStatus", "at": "prisma/schema.prisma:20:3"},
+            "default": "PENDING",
+            "terminal": ["DONE", "FAILED"],
+            "generated": ["id"],
+            "states": states,
+            "fields": [{"name": "deps", "at": "prisma/schema.prisma:21:3"}],
+        }],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": [{"name": "no-deps-before-done", "entity": "Step",
+                      "at": "anabasis.promises.ts:1:1",
+                      "holds": {"or": [{"cmp": [{"field": "status"}, "=", "DONE"]},
+                                       {"cmp": [{"field": "deps"}, "=", 0]}]}}],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+fn step_create(line: u32) -> Value {
+    json!({"op": "create", "entity": "Step", "status": {"default": true}, "set": {"deps": 0},
+           "at": at(line)})
+}
+
+/// The finishing write: RUNNING -> `to` (or the status left alone when `to`
+/// is `None`, an index outside the table), with `deps` set to `deps`.
+fn step_finish(to: Option<&str>, deps: i64, line: u32) -> Value {
+    let mut w = json!({"op": "write", "entity": "Step", "row": {"id": "id"},
+                       "where": {"in": ["RUNNING"]}, "set": {"deps": deps},
+                       "on_no_match": "noop", "at": at(line)});
+    if let Some(to) = to {
+        w["to"] = json!(to);
+    }
+    w
+}
+
+/// One branch per key: `if (opaque) first else if (opaque) second ...`.
+fn split(mut branches: Vec<Vec<Value>>, line: u32) -> Vec<Value> {
+    let last = branches.pop().expect("a table has a key");
+    branches.into_iter().rev().fold(last, |rest, then| {
+        vec![json!({"op": "if", "cond": "opaque", "at": at(line), "then": then, "else": rest})]
+    })
+}
+
+/// `NEXT_STEPS` has arrays of lengths 1, 2 and 0. `OUTCOME_STATUS` sends
+/// SUCCEEDED, FAILED and RETRY to DONE, FAILED and PENDING. `gated` is the
+/// fixed twin: the next steps only when the status is DONE.
+fn finish(gated: bool, outcome_status: &[Option<&str>]) -> Value {
+    let by_outcome = outcome_status
+        .iter()
+        .map(|to| {
+            let by_type = [1, 2, 0]
+                .iter()
+                .map(|&len| {
+                    let len = if gated && *to != Some("DONE") { 0 } else { len };
+                    let mut body = vec![step_finish(*to, len, 33)];
+                    body.extend((0..len).map(|_| step_create(41)));
+                    body
+                })
+                .collect();
+            split(by_type, 32)
+        })
+        .collect();
+    process(
+        "StepsService.finish",
+        26,
+        vec![tx("ReadCommitted", 27, split(by_outcome, 30))],
+    )
+}
+
+fn plan_processes(finish: Value) -> Vec<Value> {
+    vec![
+        process("StepsService.startPlan", 10, vec![step_create(12)]),
+        process(
+            "StepsService.claim",
+            14,
+            vec![json!({"op": "write", "entity": "Step", "row": {"id": "id"},
+                        "where": {"in": ["PENDING"]}, "to": "RUNNING",
+                        "on_no_match": "noop", "at": at(16)})],
+        ),
+        finish,
+    ]
+}
+
+/// The buggy twin counts the next steps on every branch, so FAILED and
+/// PENDING are written with `deps` above zero; the fixed twin, split per key
+/// and folded, writes them only with DONE.
+#[test]
+fn a_split_lookup_keeps_the_written_status_and_the_created_count_together() {
+    let table = [Some("DONE"), Some("FAILED"), Some("PENDING")];
+    let (report, buggy) = user_check(&steps(plan_processes(finish(false, &table))));
+    assert_eq!(
+        verdict_of(&buggy, "no-deps-before-done"),
+        (Verdict::Violated, vec![33]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, fixed) = user_check(&steps(plan_processes(finish(true, &table))));
+    assert_eq!(
+        verdict_of(&fixed, "no-deps-before-done"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Mutation of the split: the lookup joined over every value (status any of
+/// the table's, the count any of the lengths, chosen apart) loses the tie the
+/// fixed twin relies on, and raises the false alarm the split exists to avoid.
+#[test]
+fn a_lookup_joined_over_its_values_loses_the_tie_and_false_alarms() {
+    let joined = process(
+        "StepsService.finish",
+        26,
+        vec![tx(
+            "ReadCommitted",
+            27,
+            split(
+                ["DONE", "FAILED", "PENDING"]
+                    .iter()
+                    .map(|to| {
+                        split(
+                            [0, 1, 2]
+                                .iter()
+                                .map(|&len| vec![step_finish(Some(to), len, 33)])
+                                .collect(),
+                            32,
+                        )
+                    })
+                    .collect(),
+                30,
+            ),
+        )],
+    );
+    let (report, s) = user_check(&steps(plan_processes(joined)));
+    assert_eq!(
+        verdict_of(&s, "no-deps-before-done"),
+        (Verdict::Violated, vec![33]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A key the table does not have (`outcome` comes from a request body, so
+/// its type is no promise) reads `undefined`, and Prisma leaves the status
+/// alone: that branch writes no status. It must stay in the model; with the
+/// fixed twin's gate it writes `deps = 0` on a RUNNING row, which holds.
+#[test]
+fn a_key_outside_the_table_writes_no_status() {
+    let table = [Some("DONE"), Some("FAILED"), Some("PENDING"), None];
+    let (report, fixed) = user_check(&steps(plan_processes(finish(true, &table))));
+    assert_eq!(
+        verdict_of(&fixed, "no-deps-before-done"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, buggy) = user_check(&steps(plan_processes(finish(false, &[None]))));
+    assert_eq!(
+        verdict_of(&buggy, "no-deps-before-done"),
+        (Verdict::Violated, vec![33]),
+        "{}",
+        check::report::render(&report)
+    );
+}

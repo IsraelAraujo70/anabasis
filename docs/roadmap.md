@@ -129,6 +129,45 @@ neutral domain.
 Done when: every issue of the milestone is closed, the corpus stays at zero
 false alarms, and everystate and TLC agree on every model.
 
+#### #44, constant lookup tables
+
+Status: phase A (corpus case and model tests written; extractor waits on #28).
+
+A module-level `const` typed `Record<K, V>` (or an object literal with only
+literal keys) whose values are statuses, enum members, numbers or arrays of
+them is read like a `*_PREDECESSORS` table is today, whatever its name. Done
+when all of these hold:
+
+- An index by a literal or an enum member (`NEXT_STEPS[StepType.FETCH]`)
+  folds to that key's value, as today for `SHIPMENT_PREDECESSORS[to]` with a
+  literal `to`.
+- An index by a value the model does not hold (an input, a field of a read
+  the IR does not track: `OUTCOME_STATUS[outcome]`, `NEXT_STEPS[step.type]`)
+  splits the run on the table's keys, one opaque branch per key, and folds
+  the rest of the run with that key's value. A later test of the looked-up
+  value (`status === StepStatus.DONE`) is then decided per branch; joining
+  the values instead loses the tie and raises a false alarm (the model test
+  `a_lookup_joined_over_its_values_loses_the_tie_and_false_alarms`).
+- A TypeScript type is no promise at run time, so an index may miss the
+  table: an input (`body.outcome`) adds a branch where the lookup is
+  `undefined`, and Prisma leaves a field set to `undefined` alone, so that
+  write sets no status. Only a key the database guarantees (a field typed by
+  a schema enum the table covers, like `step.type`) or a literal the table
+  has goes without that branch.
+- `for ... of` over a looked-up array runs once per element of that key's
+  value; `.length` of it is that value's length, an integer for promises.
+- A table the extractor cannot read (spread, computed key, a value it cannot
+  evaluate, mutated anywhere) is `uncovered` with its file and line, and an
+  index into it is unknown, as any value the extractor cannot evaluate.
+- Corpus case `36-workflow-plan`: `finish` writes `OUTCOME_STATUS[outcome]`
+  and creates `NEXT_STEPS[step.type]`. The buggy twin creates them on any
+  outcome and breaks `no-dependents-before-done` (`status = DONE or
+  dependentsCreated = 0`, the one-row part of the promise); the fixed twin
+  creates them only on DONE and passes, with nothing uncovered, on
+  everystate and TLC with the same state counts. The whole promise, "every
+  step with a prerequisite has a DONE prerequisite", needs two rows and
+  waits on #39 and #40; the scenario checks it on Postgres meanwhile.
+
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
 In the order of the goal above. Each adapter needs corpus cases (planted
