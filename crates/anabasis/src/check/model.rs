@@ -126,6 +126,17 @@ pub struct Stmt {
     pub needs_born: bool,
 }
 
+impl Stmt {
+    /// The statement's call path and location, outermost call first:
+    /// `via[0] > via[1] > at`. The same IR statement compiled in several
+    /// variants of a process has the same key.
+    pub fn key(&self) -> String {
+        let mut parts: Vec<String> = self.via.iter().map(ToString::to_string).collect();
+        parts.push(self.at.to_string());
+        parts.join(" > ")
+    }
+}
+
 /// An integer in the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NExpr {

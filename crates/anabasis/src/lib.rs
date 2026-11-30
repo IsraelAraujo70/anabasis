@@ -10,6 +10,7 @@
 
 pub mod check;
 mod config;
+pub mod conform;
 mod extract;
 mod git;
 pub mod ir;
@@ -76,6 +77,38 @@ pub fn check_changed(
     Ok(report)
 }
 
+/// Checks the runs recorded in the trace at `trace` (written by
+/// `anabasis.trace.ts`) against the models of the project at `dir`, with
+/// `everystate conform`; keeps the generated modules and observations in
+/// `out` when given.
+pub fn conform_project(
+    dir: &Path,
+    trace: &Path,
+    out: Option<PathBuf>,
+) -> Result<conform::Report, Report> {
+    let (ir, config) = load(dir)?;
+    let root = dir
+        .canonicalize()
+        .map_err(|e| miette!("cannot open project {}: {e}", dir.display()))?;
+    let text = std::fs::read_to_string(trace)
+        .map_err(|e| miette!("cannot read {}: {e}", trace.display()))?;
+    let events = conform::trace::parse(&text).map_err(|e| miette!("{}: {e}", trace.display()))?;
+    let check::Checker::Everystate { bin } = check::Checker::everystate() else {
+        unreachable!("everystate() makes an everystate checker")
+    };
+    conform::conform(
+        &ir,
+        &root,
+        &events,
+        &conform::Options {
+            everystate: bin,
+            instances: instances(&config)?,
+            values: values(&config)?,
+            out,
+        },
+    )
+}
+
 /// The check options `anabasis.toml` asks for.
 fn options(
     checker: check::Checker,
@@ -119,7 +152,8 @@ fn load(dir: &Path) -> Result<(ir::Ir, config::Config), Report> {
 }
 
 /// Writes `anabasis.d.ts` (the declarations the promises file is checked
-/// against) into the project at `dir`, and a starter `anabasis.promises.ts`
+/// against) and `anabasis.trace.ts` (the instrumentation `conform` reads the
+/// traces of) into the project at `dir`, and a starter `anabasis.promises.ts`
 /// when there is none. Returns the files written.
 pub fn init(dir: &Path) -> Result<Vec<PathBuf>, Report> {
     let root = dir
@@ -130,6 +164,10 @@ pub fn init(dir: &Path) -> Result<Vec<PathBuf>, Report> {
     std::fs::write(&decl, promises::DECLARATIONS)
         .map_err(|e| miette!("cannot write {}: {e}", decl.display()))?;
     written.push(decl);
+    let trace = root.join(conform::trace::FILE);
+    std::fs::write(&trace, conform::trace::SOURCE)
+        .map_err(|e| miette!("cannot write {}: {e}", trace.display()))?;
+    written.push(trace);
     let file = root.join(promises::FILE);
     if !file.exists() {
         std::fs::write(&file, promises::STARTER)

@@ -233,7 +233,8 @@ fn a_cut_drops_the_reads_that_only_fed_the_function() {
 }
 
 /// `anabasis init` writes the declarations every corpus project type-checks
-/// against, and leaves a promises file that is there alone.
+/// against and the instrumentation the corpus records its traces with, and
+/// leaves a promises file that is there alone.
 #[test]
 fn init_writes_the_declarations_and_keeps_the_promises() {
     let dir = TempDir::new("init");
@@ -241,7 +242,22 @@ fn init_writes_the_declarations_and_keeps_the_promises() {
     fs::remove_file(dir.0.join("anabasis.d.ts")).expect("remove the declarations");
     let before = fs::read_to_string(dir.0.join(FILE)).expect("the promises file");
     let written = anabasis::init(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(written.len(), 1, "{written:?}");
+    assert_eq!(written.len(), 2, "{written:?}");
+    // The corpus harness imports the file `init` writes from where the
+    // binary embeds it, so both are the same file.
+    assert_eq!(
+        fs::read_to_string(dir.0.join("anabasis.trace.ts")).expect("the instrumentation"),
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/anabasis.trace.ts"))
+            .expect("the asset")
+    );
+    assert!(
+        fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/harness/src/trace.ts")
+        )
+        .expect("the harness")
+        .contains("'../../../crates/anabasis/assets/anabasis.trace.js'"),
+        "the corpus must record with the file `init` writes"
+    );
     assert_eq!(
         fs::read_to_string(dir.0.join(FILE)).expect("the promises file"),
         before
@@ -267,9 +283,16 @@ fn init_writes_the_declarations_and_keeps_the_promises() {
     let fresh = TempDir::new("init-fresh");
     copy_fixture("two-entities", &fresh.0);
     let written = anabasis::init(&fresh.0).unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(written.len(), 2, "{written:?}");
+    assert_eq!(written.len(), 3, "{written:?}");
+    // The instrumentation is not application code: the IR is the same as
+    // without it.
     let ir = anabasis::extract(&fresh.0).unwrap_or_else(|e| panic!("{e:?}"));
     assert!(ir.promises.is_empty());
+    fs::remove_file(fresh.0.join("anabasis.trace.ts")).expect("remove the instrumentation");
+    assert_eq!(
+        anabasis::extract(&fresh.0).unwrap_or_else(|e| panic!("{e:?}")),
+        ir
+    );
 }
 
 /// A type re-exported under another name is followed to the model it names.

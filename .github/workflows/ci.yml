@@ -43,7 +43,8 @@ jobs:
           ANABASIS_REQUIRE_TLC: "1"
 
   # Proves every planted bug in the corpus is real and absent from its fixed
-  # twin, by replaying it against a real Postgres.
+  # twin, by replaying it against a real Postgres, and (M5) that every run
+  # the scenarios record conforms to the models anabasis extracts.
   corpus:
     runs-on: ubuntu-latest
     services:
@@ -66,6 +67,12 @@ jobs:
       PRISMA_HIDE_UPDATE_MESSAGE: "1"
     steps:
       - uses: actions/checkout@v7
+      # `anabasis conform` and the checker it runs, for the conformance gate
+      # at the end of every scenario.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked
+        working-directory: .
       - uses: pnpm/action-setup@v6
         with:
           package_json_file: corpus/package.json
@@ -74,6 +81,7 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: corpus/pnpm-lock.yaml
+      - run: npm install -g everystate@0.4.4
       - run: pnpm install --frozen-lockfile
       - run: pnpm run generate
       - run: pnpm typecheck

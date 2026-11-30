@@ -1269,3 +1269,190 @@ fn a_literal_at_the_edge_of_a_wide_declared_range_is_covered() {
         check::report::render(&report)
     );
 }
+
+// Trace conformance (M5): the module `conform` runs is the model above with
+// a record of what each step observed and an initial row in any state. Each
+// test feeds `conform` a hand-written trace on hand-written IR, and asserts
+// whether the trace is a behaviour of the model.
+
+/// Where the hand-written traces say the project is.
+const TRACE_ROOT: &str = "/conform-root";
+
+/// A query of the trace, made at `line` of `src/doc.ts` by run `run`.
+fn traced(run: u64, line: u32, model: &str, op: &str, args: Value, result: Value) -> String {
+    json!({"anabasis": 1, "ev": "query", "run": run, "tx": null, "model": model, "op": op,
+           "args": args, "result": result,
+           "site": [format!("{TRACE_ROOT}/src/doc.ts:{line}:20")]})
+    .to_string()
+}
+
+fn conform_lines(ir: &Ir, lines: &[String]) -> anabasis::conform::Report {
+    let events = anabasis::conform::trace::parse(&lines.join("\n")).expect("a trace");
+    anabasis::conform::conform(
+        ir,
+        std::path::Path::new(TRACE_ROOT),
+        &events,
+        &anabasis::conform::Options {
+            everystate: std::env::var_os("ANABASIS_EVERYSTATE")
+                .map(Into::into)
+                .unwrap_or_else(|| "everystate".into()),
+            instances: check::DEFAULT_INSTANCES,
+            values: check::DEFAULT_VALUES,
+            out: None,
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn doc(id: &str, status: &str) -> Value {
+    json!({"id": id, "status": status})
+}
+
+/// `Doc.make` creates a NEW doc; `Doc.open` reads it and writes NEW -> OPEN.
+fn make_and_open() -> Ir {
+    ir(
+        &["id"],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.open",
+                10,
+                vec![
+                    read("d", "id", 11),
+                    write(by_id("id"), json!({"in": ["NEW"]}), "OPEN", 12),
+                ],
+            ),
+        ],
+    )
+}
+
+/// The status a step left is observed: a write that the code says left
+/// another status than the model's is not a behaviour of it.
+#[test]
+fn conform_observes_the_status_a_write_left() {
+    let ir = make_and_open();
+    let run = |left: &str| {
+        conform_lines(
+            &ir,
+            &[
+                traced(1, 2, "Doc", "create", json!({"data": {}}), doc("d1", "NEW")),
+                traced(
+                    2,
+                    11,
+                    "Doc",
+                    "findUniqueOrThrow",
+                    json!({"where": {"id": "d1"}}),
+                    doc("d1", "NEW"),
+                ),
+                traced(
+                    2,
+                    12,
+                    "Doc",
+                    "update",
+                    json!({"where": {"id": "d1"}, "data": {"status": "OPEN"}}),
+                    doc("d1", left),
+                ),
+            ],
+        )
+    };
+    let ok = run("OPEN");
+    assert!(ok.conforms(), "{}", anabasis::conform::render(&ok));
+    let report = run("DONE");
+    let leaves = report.rows[0].leaves.as_ref().expect("the write left DONE");
+    assert_eq!((leaves.step, leaves.at.as_str()), (3, "src/doc.ts:12:1"));
+}
+
+/// What a read saw is observed: a read that saw another status than the
+/// row has in the model is not a behaviour of it.
+#[test]
+fn conform_observes_the_status_a_read_saw() {
+    let ir = make_and_open();
+    let report = conform_lines(
+        &ir,
+        &[
+            traced(1, 2, "Doc", "create", json!({"data": {}}), doc("d1", "NEW")),
+            traced(
+                2,
+                11,
+                "Doc",
+                "findUniqueOrThrow",
+                json!({"where": {"id": "d1"}}),
+                doc("d1", "VOID"),
+            ),
+        ],
+    );
+    let leaves = report.rows[0].leaves.as_ref().expect("the read saw VOID");
+    assert_eq!(leaves.step, 2);
+    assert!(
+        leaves
+            .allowed
+            .iter()
+            .any(|a| a.ends_with("hit, status NEW")),
+        "{:?}",
+        leaves.allowed
+    );
+}
+
+/// A trace may start from a row the test made outside the code: the row
+/// starts in any state, here OPEN, which no create makes.
+#[test]
+fn conform_lets_the_row_start_in_any_state() {
+    let ir = make_and_open();
+    let report = conform_lines(
+        &ir,
+        &[traced(
+            1,
+            11,
+            "Doc",
+            "findUniqueOrThrow",
+            json!({"where": {"id": "d9"}}),
+            doc("d9", "OPEN"),
+        )],
+    );
+    assert!(report.conforms(), "{}", anabasis::conform::render(&report));
+    assert_eq!(report.rows[0].steps, 1);
+}
+
+/// The tracked values a write left are observed: `fee` takes 1 from the
+/// balance, so a trace where it took 2 leaves the model.
+#[test]
+fn conform_observes_the_values_a_write_left() {
+    let ir = acct(
+        vec![floor("bal-floor", 0)],
+        vec![
+            process("Acct.open", 1, vec![acct_create(json!(2), 2)]),
+            process(
+                "Acct.fee",
+                10,
+                vec![acct_write(json!("any"), json!([]), json!({"sub": 1}), 12)],
+            ),
+        ],
+    );
+    let acct_row = |bal: i64| json!({"id": "a1", "status": "OPEN", "bal": bal});
+    let run = |after: i64| {
+        conform_lines(
+            &ir,
+            &[
+                traced(1, 2, "Acct", "create", json!({"data": {}}), acct_row(2)),
+                traced(
+                    2,
+                    12,
+                    "Acct",
+                    "update",
+                    json!({"where": {"id": "a1"}, "data": {"bal": {"decrement": 1}}}),
+                    acct_row(after),
+                ),
+            ],
+        )
+    };
+    let ok = run(1);
+    assert!(ok.conforms(), "{}", anabasis::conform::render(&ok));
+    let report = run(0);
+    let row = report
+        .rows
+        .iter()
+        .find(|r| r.model == "Acct: bal-floor")
+        .expect("the promise's model");
+    let leaves = row.leaves.as_ref().expect("the fee took 2");
+    assert!(leaves.code.ends_with("bal 0"), "{}", leaves.code);
+}

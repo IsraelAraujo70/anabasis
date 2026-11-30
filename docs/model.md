@@ -289,6 +289,115 @@ process puts its statements in the caller's slice.
   (no project there, a parse error, a git submodule inside the project,
   whose code the copy does not hold), every entity is checked.
 
+## Trace conformance
+
+`check` says the model contains every behaviour of the code. `anabasis
+conform` (M5) tests the other direction on real runs: a run a test recorded
+must be a behaviour of the model. When it is not, the extraction missed
+something, and the report says where. The code is in
+`crates/anabasis/src/conform`; `tests/conform.rs` runs it on traces the corpus
+recorded on Postgres, `tests/model.rs` on hand-written ones.
+
+**Recording.** `anabasis init` writes `anabasis.trace.ts`. In a test,
+`traceClient(prisma, { file })` returns the client to hand the app, and
+`traceRun(() => service.call(...))` marks one run of an entry point. Each
+query is written when it returns, from the innermost client extension (before
+anything that holds the caller, such as the corpus `Interleaver`): its run,
+its transaction, its arguments, what it returned or how it failed, and its
+call stack; each interactive transaction adds its commit or rollback and the
+stack of its `$transaction` call. Stacks must point at the TypeScript
+(vitest maps them; plain Node needs `--enable-source-maps`).
+
+**Which statement a query is.** The innermost frame of its stack in the
+project is the statement's line; the frames outside it are matched, in
+order, against its `via`. Frames the IR does not have (the test calling in)
+are skipped, and entries of `via` the stack lacks (a caller that returned
+the promise without awaiting it, whose frame the runtime does not keep) may
+be missing; the statement whose `via` the stack shows most of wins. Inside a
+transaction, the query's stack is joined to the stack of the `$transaction`
+call, cut where the IR files the transaction (frames from there in are its
+plumbing, such as a configured wrapper). A run's entry point is the one
+process every statement of the run fits; when two fit as well, conform stops
+with an error naming them.
+
+**Which steps a row sees.** Every row of an entity some query found or
+changed, by id, is checked on its own as the tracked row, against the model
+of every slice `check` builds (the entity's, and each user promise's). A
+statement is a step of that row when the model would make it one: a read,
+write or row lock of a row named by a unique field is a step when that row
+is this one (the row the query returned, else the value its `where` gives
+the field); a create, a `read_many`, a bulk write and code the extractor
+cannot follow are always steps (a create of another row is a miss); an
+advisory lock is a step when its key names this row, or names no row. A
+statement whose row cannot be told is left out and listed. A transaction's
+commit is where the model folds it, at its last statement; a transaction
+that creates the row also gets the pause the model takes before its commit.
+
+**What a step observes.** In the module conform runs, `step` records, besides
+the process and its instance, the statement (its call path and location),
+its kind, its outcome (`hit`, `miss`, `locked`, `changed`), the status it saw
+or left, and the tracked values it saw or left. No action reads these: they
+are assigned, never tested, so the module has the same steps as the one
+`check` runs. The trace gives each of them when the query says it: a read
+gives the row it found, an `update` the row it left; an `updateMany`
+returns a count, which gives the outcome and, for a status literal in its
+`data`, the status, but no values; a bulk write's count says only whether it
+missed. The model's own variables (`known`, `pc`, the committed copy) are not
+observed: they follow from the steps.
+
+**What differs from the model `check` runs.** Only two things, neither of
+which adds or removes a step. The tracked row may start in any state, absent
+included: a row a test inserted is not code under test. And the bounds are
+widened to fit the trace (more concurrent runs, a wider range of values),
+which the report says: conformance tests the rules of the extraction, which
+do not depend on the bounds.
+
+**What is outside.** A query that matches no statement of the IR is ignored
+when it cannot change what a model tracks (a read nothing depends on, a
+write of a model that is not an entity, an update that sets neither the
+status nor a tracked field, a raw `SELECT`, which may take a lock: a lock
+the model lacks only removes interleavings), and counted. Otherwise (a
+create, a write of the status or of a tracked field, raw SQL that writes, a
+query outside every run, a query with no call site in the project) it is
+*outside the IR*: the trace does not conform. So is a statement the model of
+a slice has no step for although it changed a field that model tracks.
+
+**Failures.** A query that fails for a reason the code does not show (any
+Prisma error but a missing row, `P2025`, which the model has) leaves the
+trace with the whole transaction it ran in: as in the model, the run stopped
+before it. The report lists them.
+
+**The report.** For each row and model: conforms, or the first step the
+model cannot take, with the run (`Process #instance`), the statement and the
+calls that led to it, what the code did, and every step the model allows that
+run there (none: it waits on a lock, or its run already ended).
+
+Where a real run outside the model can still conform:
+
+- Only what the trace observes is checked. Tests and branches between
+  statements are not observed; a branch the model rules out is caught only
+  when a later statement shows it. What an `updateMany` or a bulk write
+  left, and what code the extractor cannot follow did, is not observed.
+- A row only bulk statements touched (case 06's raw `UPDATE`) is checked on
+  no row; the report lists it as not checked.
+- The order is the order the Node process saw queries return. Runs that
+  really overlap in the database may be logged in another order; when every
+  observed value stays the same, that order passes (it is the same run from
+  every statement's point of view).
+- A run that needs wider bounds conforms to a model with those bounds,
+  which `check` did not verify; the report says so.
+- A row a test inserted may start in a state no code reaches.
+- A test that calls a service, not the entry point, is checked as a run of
+  the entry point whose statements it matches: code of the entry point
+  before the call is not exercised.
+- Statements the traced client does not run (another client, plain `pg`,
+  database triggers) are not in the trace.
+
+Where a run of the model can fail to conform (a false alarm of conformance):
+the Node process seeing two queries return in an order the database did not
+use; a statement inside code the extractor cannot follow (a `try`/`catch`)
+that has no statement of its own in the IR; stacks without source maps.
+
 ## Limits
 
 Where the model says more than the code does (false alarms):

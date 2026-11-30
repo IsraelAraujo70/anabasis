@@ -57,13 +57,19 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
   its own slice, with numbers as exact integers in a declared range, and the
   report gives the slice's size. `cut(fn)` trades precision for size
   ([how](docs/model.md#user-promises)).
-- M5 trace conformance: not started. What comes after it is in
-  [`docs/roadmap.md`](docs/roadmap.md).
+- **M5, trace conformance**: done. `anabasis init` also writes
+  `anabasis.trace.ts`, which records what an integration test makes the
+  database do; `anabasis conform` checks, with `everystate conform`, that
+  every recorded run is a behaviour of the extracted models, and when one is
+  not, names the step, the statement's file:line and what the model allowed
+  there ([how, and what it cannot see](docs/model.md#trace-conformance)).
+  Every corpus scenario's trace conforms to its own twin's models in CI.
+  What comes after is in [`docs/roadmap.md`](docs/roadmap.md).
 
 ## Usage
 
 ```sh
-anabasis init path/to/project                       # anabasis.d.ts and a starter anabasis.promises.ts
+anabasis init path/to/project                       # anabasis.d.ts, anabasis.trace.ts and a starter anabasis.promises.ts
 anabasis check path/to/project                      # every promise, with counterexamples
 anabasis check path/to/project --format json        # the same, every counterexample included
 anabasis check path/to/project --out models/        # keep the generated .tla and .cfg
@@ -71,6 +77,7 @@ anabasis check path/to/project --checker tlc        # TLC instead of everystate
 anabasis check path/to/project --changed origin/main # only entities this branch changed
 anabasis check path/to/project --changed HEAD        # only entities uncommitted edits changed
 anabasis watch path/to/project                      # check, then again on every save
+anabasis conform path/to/project trace.jsonl        # every run a test recorded is a behaviour of the models
 anabasis extract path/to/project                    # the IR, as JSON
 anabasis extract path/to/project --format mermaid   # a state diagram per entity, as Markdown
 ```
@@ -126,10 +133,38 @@ Order (5 processes, 2 concurrent runs each; 57 states, 11 everystate runs, 0.2 s
          6. OrdersController.ship #1: writes CANCELLED -> SHIPPED, commits
 ```
 
+A test records a trace with the file `anabasis init` writes, by handing the
+app a traced client and marking each call it makes as one run:
+
+```ts
+import { traceClient, traceRun } from '../anabasis.trace.js';
+
+const prisma = traceClient(new PrismaClient({ adapter }), { file: 'trace.jsonl' });
+// ... give `prisma` to the Nest module under test, then:
+await traceRun(() => payments.refund(id));
+```
+
+```text
+$ anabasis conform corpus/cases/01-payment-late-failure/fixed buggy-run.jsonl
+5 queries in 5 runs; 0 ignored (they change nothing a model tracks), 0 left out as failures the model does not show
+Payment row 1a28d23d-... (5 steps; 2 concurrent runs): does not conform
+  step 5 (trace line 5): ProviderWebhookController.handle #1 at src/payments/provider-webhook.controller.ts:35:15
+  the code: write at src/payments/provider-webhook.controller.ts:35:15, hit, status FAILED
+  the model allows there:
+    write at src/payments/provider-webhook.controller.ts:22:15, miss, status none
+    write at src/payments/provider-webhook.controller.ts:28:15, miss, status none
+    write at src/payments/provider-webhook.controller.ts:35:15, miss, status none
+```
+
+That is the buggy twin's run (a late `payment.failed` overwrites a refund)
+read against the fixed twin's model, where that write cannot match a
+refunded payment. `conform` exits 0 when every run conforms, 1 when one does
+not or a query is outside the IR, 2 on an error.
+
 ## Layout
 
 ```text
-crates/anabasis   the CLI, the extractor (`extract`) and the model checking (`check`)
+crates/anabasis   the CLI, the extractor (`extract`), the model checking (`check`) and trace conformance (`conform`)
 crates/corpus     loads the corpus and checks that its expectations point at real code
 corpus/           the acceptance corpus (TypeScript, pnpm workspace)
 docs/plan.md      scope, stack, milestones, risks, decisions
@@ -142,7 +177,7 @@ docs/model.md     the TLA+ model built from it, and why it keeps the contract
 
 ```sh
 cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test
-cd corpus && docker compose up -d --wait && pnpm install && pnpm test
+cargo build && cd corpus && docker compose up -d --wait && pnpm install && pnpm test
 ```
 
 `cargo test` needs everystate. With `ANABASIS_TLC_JAR` set it also runs every

@@ -1,15 +1,18 @@
 import { PrismaPg } from '@prisma/adapter-pg';
 import { describe, expect, it } from 'vitest';
 import {
-  Interleaver,
   compile,
   connectSql,
   databaseName,
   databaseUrl,
+  expectConformance,
   history,
+  Interleaver,
   isQuery,
   outcome,
   settledOrBlocked,
+  traced,
+  traceRun,
   untilHeld,
 } from '../../harness/src/index.js';
 import { AccountsModule as BuggyAccountsModule } from './buggy/src/accounts/accounts.module.js';
@@ -30,11 +33,11 @@ const CASE = '03-account-lock-keys';
 async function boot(variant: 'buggy' | 'fixed', interleaver: Interleaver) {
   const adapter = new PrismaPg({ connectionString: databaseUrl(CASE, variant) });
   if (variant === 'buggy') {
-    const prisma = new BuggyClient({ adapter }).$extends(interleaver.extension());
+    const prisma = traced(CASE, variant, new BuggyClient({ adapter }).$extends(interleaver.extension()));
     const app = await compile({ imports: [BuggyAccountsModule, BuggyRiskModule] }, BuggyPrismaService, prisma);
     return { app, cron: app.get(BuggyUnlockCron), consumer: app.get(BuggyConsumer) };
   }
-  const prisma = new FixedClient({ adapter }).$extends(interleaver.extension());
+  const prisma = traced(CASE, variant, new FixedClient({ adapter }).$extends(interleaver.extension()));
   const app = await compile({ imports: [FixedAccountsModule, FixedRiskModule] }, FixedPrismaService, prisma);
   return { app, cron: app.get(FixedUnlockCron), consumer: app.get(FixedConsumer) };
 }
@@ -70,10 +73,10 @@ describe('login unlock races a fraud suspension', () => {
       const id = account?.id ?? '';
 
       const cronHasRead = interleaver.pauseAfter(isQuery('Account', 'findUniqueOrThrow'));
-      const unlock = outcome(cron.unlockExpired());
+      const unlock = outcome(traceRun(() => cron.unlockExpired()));
       await untilHeld(cronHasRead, unlock);
 
-      const suspend = outcome(consumer.onDecision({ accountId: id, verdict: 'fraud' }));
+      const suspend = outcome(traceRun(() => consumer.onDecision({ accountId: id, verdict: 'fraud' })));
       const consumerWhileCronHeld = await settledOrBlocked(suspend, databaseName(CASE, variant));
       cronHasRead.release();
 
@@ -86,3 +89,7 @@ describe('login unlock races a fraud suspension', () => {
     }
   });
 });
+
+// M5: both traces conform to their own twin's models; the buggy run, read
+// against the fixed twin's model, has writes the fixed IR has no statement for: the fix moved them.
+it('the traces conform to the models', () => expectConformance(CASE, 'outside'));

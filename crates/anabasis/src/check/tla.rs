@@ -255,7 +255,39 @@ pub fn pc_name(node: Option<usize>) -> String {
     }
 }
 
+/// The module `check` runs.
 pub fn spec(model: &Model) -> String {
+    spec_with(model, false)
+}
+
+/// The configuration `conform` runs the observing module with: no
+/// invariant (the events of the checking loop mean nothing here).
+pub fn conform_cfg() -> String {
+    "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n".to_owned()
+}
+
+/// The module `conform` runs: the same steps as [`spec`], with two changes
+/// that add no step and remove none. `step` also records what the step
+/// observed, which no step reads: the statement's kind (`t`), its
+/// call path and location ([`super::model::Stmt::key`], `s`), its outcome
+/// (`o`), the status it saw or left (`v`: `none` for a row it did not find,
+/// `-` when it says nothing) and the tracked values it saw or left (`n`); and the tracked row may
+/// start in any state, absent included, because a trace may start from a
+/// row the test made outside the code.
+pub fn conform_spec(model: &Model) -> String {
+    spec_with(model, true)
+}
+
+pub fn outcome_tag(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Hit => "hit",
+        Outcome::Miss => "miss",
+        Outcome::Locked => "locked",
+        Outcome::Changed => "changed",
+    }
+}
+
+fn spec_with(model: &Model, observe: bool) -> String {
     let mut out = String::new();
     let name = module_name(model);
     let _ = writeln!(out, "---- MODULE {name} ----");
@@ -397,13 +429,15 @@ pub fn spec(model: &Model) -> String {
     out.push('\n');
     // Init.
     let mut init = Vec::new();
-    if model.starts_absent {
+    if observe {
+        init.push(format!("status \\in States \\cup {{{}}}", string(ABSENT)));
+    } else if model.starts_absent {
         init.push(format!("status = {}", string(ABSENT)));
     } else {
         init.push("status \\in States".to_owned());
     }
     if has_vals(model) {
-        if model.starts_absent {
+        if model.starts_absent && !observe {
             let zero: Vec<String> = model.nums.iter().map(|f| format!("{f} |-> 0")).collect();
             init.push(format!("vals = [{}]", zero.join(", ")));
         } else {
@@ -412,7 +446,7 @@ pub fn spec(model: &Model) -> String {
         }
     }
     // A row nothing creates starts as anything that keeps the promise.
-    if model.promise.is_some() && !model.starts_absent {
+    if model.promise.is_some() && !model.starts_absent && !observe {
         init.push(holds(model, "status", "vals"));
     }
     if model.has_tx {
@@ -434,13 +468,24 @@ pub fn spec(model: &Model) -> String {
     if model.has_born {
         // Whether a create of the row has run: only then can anyone know an
         // id made at creation.
-        init.push(format!(
-            "born = {}",
-            if model.starts_absent { "FALSE" } else { "TRUE" }
-        ));
+        if observe {
+            init.push(format!("born = (status # {})", string(ABSENT)));
+        } else {
+            init.push(format!(
+                "born = {}",
+                if model.starts_absent { "FALSE" } else { "TRUE" }
+            ));
+        }
     }
     init.push("event = {}".into());
-    init.push("step = [p |-> 0, k |-> 0, a |-> 0]".into());
+    if observe {
+        let n = if has_vals(model) { ", n |-> vals" } else { "" };
+        init.push(format!(
+            "step = [p |-> 0, k |-> 0, a |-> 0, t |-> \"\", s |-> \"\", o |-> \"\", v |-> \"-\"{n}]"
+        ));
+    } else {
+        init.push("step = [p |-> 0, k |-> 0, a |-> 0]".into());
+    }
     for proc in &model.procs {
         init.push(format!(
             "{} = [i \\in Runs |-> {}]",
@@ -453,7 +498,7 @@ pub fn spec(model: &Model) -> String {
     let mut names = Vec::new();
     for proc in &model.procs {
         for action in &proc.actions {
-            out.push_str(&action_text(model, proc, action));
+            out.push_str(&action_text(model, proc, action, observe));
             out.push('\n');
             names.push(format!("{}(k)", action_name(proc, action)));
         }
@@ -498,6 +543,11 @@ struct Ssa {
     guards: Vec<String>,
     exists: Vec<String>,
     n: usize,
+    /// Building the module `conform` runs.
+    observe: bool,
+    /// What the statement saw or left: the status and the numeric record.
+    seen: Option<(String, String)>,
+    outcome: Option<Outcome>,
 }
 
 impl Ssa {
@@ -673,7 +723,7 @@ fn has_field(proc: &Proc, name: &str) -> bool {
     proc.fields.iter().any(|f| f.name == name)
 }
 
-fn action_text(model: &Model, proc: &Proc, action: &Action) -> String {
+fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> String {
     let stmt = &proc.stmts[action.stmt];
     let mut s = Ssa {
         born: "born".into(),
@@ -690,6 +740,9 @@ fn action_text(model: &Model, proc: &Proc, action: &Action) -> String {
         guards: Vec::new(),
         exists: Vec::new(),
         n: 0,
+        observe,
+        seen: None,
+        outcome: None,
     };
     let all_states = |list: &[String]| list.len() == model.states.len();
     for m in &action.micro {
@@ -845,10 +898,30 @@ fn action_text(model: &Model, proc: &Proc, action: &Action) -> String {
         finals.push(format!("born' = {}", s.born));
     }
     finals.push(format!("event' = {}", s.ev));
-    finals.push(format!(
-        "step' = [p |-> {}, k |-> k, a |-> {}]",
-        proc.pid, action.id
-    ));
+    if observe {
+        let (v, n) = s
+            .seen
+            .clone()
+            .unwrap_or_else(|| (string("-"), s.vals.clone()));
+        let n = if has_vals(model) {
+            format!(", n |-> {n}")
+        } else {
+            String::new()
+        };
+        finals.push(format!(
+            "step' = [p |-> {}, k |-> k, a |-> {}, t |-> {}, s |-> {}, o |-> {}, v |-> {v}{n}]",
+            proc.pid,
+            action.id,
+            string(describe_kind(&stmt.kind)),
+            string(&stmt.key()),
+            string(s.outcome.map_or("hit", outcome_tag)),
+        ));
+    } else {
+        finals.push(format!(
+            "step' = [p |-> {}, k |-> k, a |-> {}]",
+            proc.pid, action.id
+        ));
+    }
     let others: Vec<String> = model
         .procs
         .iter()
@@ -915,7 +988,7 @@ fn block(lets: &[(String, String)], conj: &[String], ind: usize) -> String {
     out.trim_end().to_owned()
 }
 
-fn describe_kind(kind: &StmtKind) -> &'static str {
+pub fn describe_kind(kind: &StmtKind) -> &'static str {
     match kind {
         StmtKind::Create { .. } => "create",
         StmtKind::Read { .. } => "read",
@@ -966,6 +1039,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
     if stmt.atomic {
         s.atomic = "me".into();
     }
+    s.outcome = Some(outcome);
     match (&stmt.kind, outcome) {
         (StmtKind::Create { status, set }, Outcome::Hit) => {
             let v = s.view(model);
@@ -993,6 +1067,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             if model.promise.is_none() {
                 s.ev = s.bind("ev", format!("{} \\cup ReachEv({t})", s.ev));
             }
+            s.seen = Some((t, s.vals.clone()));
         }
         (
             StmtKind::Read {
@@ -1009,12 +1084,16 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             if let Some(f) = field {
                 updates.push((f.clone(), v.clone()));
             }
-            if !nums.is_empty() {
+            let seen_vals = if !nums.is_empty() || (s.observe && has_vals(model)) {
                 let vv = s.bind("vv", s.view_vals(model));
                 for (i, f) in nums {
                     updates.push((f.clone(), format!("{vv}.{}", model.nums[*i])));
                 }
-            }
+                vv
+            } else {
+                s.vals.clone()
+            };
+            s.seen = Some((v.clone(), seen_vals));
             if *throws && !all(filter) && has_field(proc, KNOWN) {
                 updates.push((
                     KNOWN.into(),
@@ -1026,11 +1105,13 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
         (StmtKind::ReadMany { field, filter }, Outcome::Hit) => {
             let v = s.bind("v", s.view(model));
             s.guard(format!("{v} \\in {}", set(filter)));
+            s.seen = Some((v.clone(), s.vals.clone()));
             if let Some(f) = field {
                 s.set_local(&[(f.clone(), v)]);
             }
         }
         (StmtKind::Read { field, .. } | StmtKind::ReadMany { field, .. }, Outcome::Miss) => {
+            s.seen = Some((string(NO_ROW), s.vals.clone()));
             if let Some(f) = field {
                 s.set_local(&[(f.clone(), string(NO_ROW))]);
             }
@@ -1102,12 +1183,14 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 };
                 updates.push((KNOWN.to_owned(), known));
             }
+            s.seen = Some((t.clone(), s.vals.clone()));
             if let Some(f) = field {
                 updates.push((f.clone(), t));
             }
             s.set_local(&updates);
         }
         (StmtKind::Write { field, bulk, .. }, Outcome::Miss) => {
+            s.seen = Some((string(NO_ROW), s.vals.clone()));
             if let Some(f) = field {
                 let v = if *bulk { UNKNOWN } else { NO_ROW };
                 s.set_local(&[(f.clone(), string(v))]);
@@ -1182,6 +1265,8 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             if has_field(proc, KNOWN) {
                 s.set_local(&[(KNOWN.into(), "States".into())]);
             }
+            let nv = if has_vals(model) { nv } else { s.vals.clone() };
+            s.seen = Some((v, nv));
         }
         (StmtKind::Create { .. }, Outcome::Miss) | (StmtKind::Commit { .. }, Outcome::Hit) => {}
         (kind, outcome) => unreachable!("{kind:?} has no outcome {outcome:?}"),

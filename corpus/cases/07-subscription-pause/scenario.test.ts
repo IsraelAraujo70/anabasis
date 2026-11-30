@@ -1,6 +1,14 @@
 import { PrismaPg } from '@prisma/adapter-pg';
 import { describe, expect, it } from 'vitest';
-import { compile, connectSql, databaseUrl, history } from '../../harness/src/index.js';
+import {
+  compile,
+  connectSql,
+  databaseUrl,
+  expectConformance,
+  history,
+  traced,
+  traceRun,
+} from '../../harness/src/index.js';
 import { PrismaClient as BuggyClient } from './buggy/src/generated/prisma/client.js';
 import { PrismaService as BuggyPrismaService } from './buggy/src/prisma/prisma.service.js';
 import { BillingCron as BuggyBillingCron } from './buggy/src/subscriptions/billing.cron.js';
@@ -20,11 +28,11 @@ async function boot(variant: 'buggy' | 'fixed') {
     const app = await compile(
       { imports: [BuggySubscriptionsModule] },
       BuggyPrismaService,
-      new BuggyClient({ adapter }),
+      traced(CASE, variant, new BuggyClient({ adapter })),
     );
     return { app, subscriptions: app.get(BuggySubscriptionsService), billing: app.get(BuggyBillingCron) };
   }
-  const app = await compile({ imports: [FixedSubscriptionsModule] }, FixedPrismaService, new FixedClient({ adapter }));
+  const app = await compile({ imports: [FixedSubscriptionsModule] }, FixedPrismaService, traced(CASE, variant, new FixedClient({ adapter })));
   return { app, subscriptions: app.get(FixedSubscriptionsService), billing: app.get(FixedBillingCron) };
 }
 
@@ -45,8 +53,8 @@ describe('a paused subscription reaches the end of its period', () => {
         RETURNING id`;
       const id = subscription?.id ?? '';
 
-      await subscriptions.pause(id);
-      await billing.invoiceDueSubscriptions();
+      await traceRun(() => subscriptions.pause(id));
+      await traceRun(() => billing.invoiceDueSubscriptions());
 
       const [invoices] = await sql<{ n: number }>`
         SELECT count(*)::int AS n FROM "Invoice" WHERE "subscriptionId" = ${id}`;
@@ -57,3 +65,7 @@ describe('a paused subscription reaches the end of its period', () => {
     }
   });
 });
+
+// M5: both traces conform to their own twin's models; the buggy run, read
+// against the fixed twin's model, leaves the fixed model at the step the fix changed.
+it('the traces conform to the models', () => expectConformance(CASE, 'leaves'));

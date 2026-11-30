@@ -1,6 +1,14 @@
 import { PrismaPg } from '@prisma/adapter-pg';
 import { describe, expect, it } from 'vitest';
-import { compile, connectSql, databaseUrl, history } from '../../harness/src/index.js';
+import {
+  compile,
+  connectSql,
+  databaseUrl,
+  expectConformance,
+  history,
+  traced,
+  traceRun,
+} from '../../harness/src/index.js';
 import { BookingsModule as BuggyBookingsModule } from './buggy/src/bookings/bookings.module.js';
 import { BookingsService as BuggyBookingsService } from './buggy/src/bookings/bookings.service.js';
 import { CompleteStaysCron as BuggyCron } from './buggy/src/bookings/complete-stays.cron.js';
@@ -26,7 +34,7 @@ const provider = {
 async function boot(variant: 'buggy' | 'fixed') {
   const adapter = new PrismaPg({ connectionString: databaseUrl(CASE, variant) });
   if (variant === 'buggy') {
-    const app = await compile({ imports: [BuggyBookingsModule] }, BuggyPrismaService, new BuggyClient({ adapter }), [
+    const app = await compile({ imports: [BuggyBookingsModule] }, BuggyPrismaService, traced(CASE, variant, new BuggyClient({ adapter })), [
       [BuggyGateway, provider],
     ]);
     return {
@@ -36,7 +44,7 @@ async function boot(variant: 'buggy' | 'fixed') {
       cron: app.get(BuggyCron),
     };
   }
-  const app = await compile({ imports: [FixedBookingsModule] }, FixedPrismaService, new FixedClient({ adapter }), [
+  const app = await compile({ imports: [FixedBookingsModule] }, FixedPrismaService, traced(CASE, variant, new FixedClient({ adapter })), [
     [FixedGateway, provider],
   ]);
   return { app, bookings: app.get(FixedBookingsService), webhook: app.get(FixedWebhook), cron: app.get(FixedCron) };
@@ -66,16 +74,18 @@ describe('a guest checks out, pays, and stays', () => {
     const { app, bookings, webhook, cron } = await boot(variant);
     const sql = await connectSql(CASE, variant);
     try {
-      const booking = await bookings.create({
+      const booking = await traceRun(() =>
+        bookings.create({
         guestId: 'g-1',
         roomId: 'r-101',
         checkIn: new Date(Date.now() - 3 * DAY_MS),
         checkOut: new Date(Date.now() - DAY_MS),
         amountCents: 30_000,
-      });
-      await bookings.checkout(booking.id);
-      await webhook.handle({ type: 'payment_intent.succeeded', intentId: `pi_${booking.id}` });
-      await cron.completeFinishedStays();
+        }),
+      );
+      await traceRun(() => bookings.checkout(booking.id));
+      await traceRun(() => webhook.handle({ type: 'payment_intent.succeeded', intentId: `pi_${booking.id}` }));
+      await traceRun(() => cron.completeFinishedStays());
 
       expect(await history(sql, 'Booking', booking.id)).toEqual(expected);
     } finally {
@@ -84,3 +94,7 @@ describe('a guest checks out, pays, and stays', () => {
     }
   });
 });
+
+// M5: both traces conform to their own twin's models; the buggy run, read
+// against the fixed twin's model, is also a run of the fixed model.
+it('the traces conform to the models', () => expectConformance(CASE, 'conforms'));

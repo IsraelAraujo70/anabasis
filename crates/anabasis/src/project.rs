@@ -143,7 +143,9 @@ impl<'a> Project<'a> {
         let mut paths = Vec::new();
         collect_sources(&root, &skipped, &mut paths)?;
         let promises_path = root.join(crate::promises::FILE);
-        paths.retain(|p| *p != promises_path);
+        // Neither the promises nor the instrumentation is application code.
+        let trace_path = root.join(crate::conform::trace::FILE);
+        paths.retain(|p| *p != promises_path && *p != trace_path);
         paths.sort();
 
         let mut files = Vec::new();

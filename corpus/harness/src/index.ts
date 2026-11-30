@@ -5,3 +5,6 @@ export { compile } from './nest.js';
 export type { App } from './nest.js';
 export { connectSql, history } from './sql.js';
 export type { Sql } from './sql.js';
+export { traced, traceRun, tracePath, tracesDir } from './trace.js';
+export { expectConformance } from './conform.js';
+export type { Negative } from './conform.js';
