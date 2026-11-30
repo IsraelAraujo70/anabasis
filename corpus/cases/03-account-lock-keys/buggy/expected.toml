@@ -1,0 +1,36 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "n/a"
+why = "Account has no terminal status."
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = """
+The risk consumer locks `hashtext(id)` while every other writer locks `hashtext('account:' || id)` through lockAccount, so a fraud suspension can land between another writer's read and its write, and that write then undoes the suspension."""
+[[promises.no-stale-transition.at]]
+file = "src/accounts/accounts.service.ts"
+line = 24
+snippet = "return tx.account.update({"
+transitions = ["SUSPENDED -> LOCKED"]
+[[promises.no-stale-transition.at]]
+file = "src/accounts/accounts.service.ts"
+line = 45
+snippet = "await tx.account.update({"
+transitions = ["SUSPENDED -> ACTIVE"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+

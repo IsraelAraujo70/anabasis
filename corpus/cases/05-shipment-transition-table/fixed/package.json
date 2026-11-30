@@ -1,0 +1,22 @@
+{
+  "name": "@corpus/05-shipment-transition-table-fixed",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "generate": "prisma generate"
+  },
+  "dependencies": {
+    "@nestjs/bullmq": "12.0.2",
+    "@nestjs/common": "12.6.3",
+    "@nestjs/core": "12.6.3",
+    "@nestjs/platform-express": "12.6.3",
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "bullmq": "6.7.10",
+    "reflect-metadata": "0.2.2",
+    "rxjs": "7.8.2"
+  },
+  "devDependencies": {
+    "prisma": "7.10.1"
+  }
+}

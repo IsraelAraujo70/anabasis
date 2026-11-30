@@ -1,0 +1,37 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  PAUSED
+  CANCELED
+}
+
+model Subscription {
+  id               String             @id @default(uuid())
+  customerId       String
+  priceCents       Int
+  status           SubscriptionStatus @default(TRIALING)
+  currentPeriodEnd DateTime
+  pausedAt         DateTime?
+  invoices         Invoice[]
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+}
+
+model Invoice {
+  id             String       @id @default(uuid())
+  subscriptionId String
+  subscription   Subscription @relation(fields: [subscriptionId], references: [id])
+  amountCents    Int
+  periodEnd      DateTime
+  createdAt      DateTime     @default(now())
+}

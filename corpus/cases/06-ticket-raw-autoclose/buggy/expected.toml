@@ -1,0 +1,38 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+The auto-close cron's raw UPDATE has no status filter, so it closes spam (SPAM -> CLOSED). v1 does not read SQL and models the statement as a write of any status, so the counterexample may show any transition out of CLOSED or SPAM at this line; `transitions` is left out on purpose."""
+[[promises.terminal-is-final.at]]
+file = "src/tickets/auto-close.cron.ts"
+line = 15
+snippet = "this.prisma.$executeRaw`"
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = """
+Nothing in the statement constrains the status it overwrites."""
+[[promises.transition-is-guarded.at]]
+file = "src/tickets/auto-close.cron.ts"
+line = 15
+snippet = "this.prisma.$executeRaw`"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[[uncovered]]
+file = "src/tickets/auto-close.cron.ts"
+line = 15
+snippet = "this.prisma.$executeRaw`"
+why = "Raw SQL that writes the Ticket table. Modeled as a write of any status to the ticket."

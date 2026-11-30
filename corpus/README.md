@@ -1,0 +1,92 @@
+# Corpus
+
+Small NestJS + Prisma + Postgres backends, written from scratch, each with one
+planted bug (`buggy/`) and the same code with the bug fixed (`fixed/`). It is
+the acceptance test for the whole project: every milestone is judged by what
+anabasis reports on these fourteen projects.
+
+Each project holds:
+
+- the backend (`prisma/schema.prisma`, `src/`), a normal NestJS app;
+- `anabasis.toml`, what anabasis needs that the code does not say (which
+  statuses are terminal, which functions wrap `$transaction`);
+- `expected.toml`, the verdict anabasis must give for each promise, with the
+  file and line a counterexample may end at, what it must list as not covered,
+  and real problems the v1 abstraction knows it cannot see.
+
+Each case has `scenario.test.ts`, which runs both twins against a real
+Postgres and shows the bug happening in `buggy/` and not in `fixed/`.
+
+## The promises
+
+v1 checks these on every entity with a `status` enum, without the user writing
+anything. A *transition* is a write that changes the status of an existing
+row; a write that leaves the status as it was is not one, and neither is a
+`create` (it sets the initial status, which `no-dead-state` uses).
+
+| Promise | Holds when |
+|---|---|
+| `terminal-is-final` | No transition leaves a terminal status. |
+| `transition-is-guarded` | Each status write, on its own, enforces where it starts from: its `where` constrains `status`, or it runs in a transaction that took a lock (`FOR UPDATE`, advisory) before the read whose status the code tested. Checked on the code alone, write by write: it asks whether a guard is there, not whether other writers respect the same lock. That second question belongs to `no-stale-transition`. |
+| `no-stale-transition` | When a transition lands, the status still satisfies every condition on it that the code tested on the way there. A write that reads PENDING, tests "PENDING or PAID" and lands on PAID is fine; one that lands on SHIPPED is stale. This is how "two concurrent executions do not take the same record to different states" is decided. Checked over every interleaving. |
+| `no-dead-state` | Every status is reachable, and every non-terminal status has a transition out. |
+| `follows-transition-table` | When the code declares a `*_PREDECESSORS` table, every transition it can make is in it. |
+
+`n/a` means the promise does not apply: the entity has no terminal status, or
+no table is declared.
+
+## Cases
+
+| Case | Domain | Planted bug | Breaks | Shown by |
+|---|---|---|---|---|
+| `01-payment-late-failure` | payment provider webhook | `payment.failed` guarded by `notIn` a list that misses REFUNDED | terminal-is-final | a late retry turns a refunded payment into FAILED |
+| `02-order-ship-cancel` | order fulfilment | read-then-write in a READ COMMITTED transaction, no lock | terminal-is-final, transition-is-guarded, no-stale-transition | `ship` held after its read while `cancel` commits: a cancelled order ships |
+| `03-account-lock-keys` | login lockout, Kafka fraud verdicts | the consumer's advisory lock key differs from everyone else's | no-stale-transition | the unlock cron held after its read while a fraud suspension commits: the suspension is lifted |
+| `04-booking-awaiting-payment` | hotel booking | new AWAITING_PAYMENT status, webhook still expects PENDING | no-dead-state | a paid booking never confirms or completes |
+| `05-shipment-transition-table` | carrier scans on a BullMQ queue | one handler writes its own guard instead of using the table | follows-transition-table | IN_TRANSIT -> DELIVERED, which the table forbids |
+| `06-ticket-raw-autoclose` | support tickets | cron closes idle tickets with raw SQL and no status filter | terminal-is-final, transition-is-guarded | spam and unanswered tickets get closed |
+| `07-subscription-pause` | subscription billing | `pause()` stamps `pausedAt` but never sets PAUSED | no-dead-state | a paused customer is invoiced |
+
+Between them the cases use every pattern of the v1 table: `update`,
+`updateMany` and `upsert` with `status` literals, `in`, `notIn` and `not`;
+interactive transactions directly and through a wrapper; `FOR UPDATE` and
+advisory locks; helpers that write status or take locks; controllers,
+webhooks, a Kafka consumer, a BullMQ processor and crons; and one raw SQL write
+that v1 does not model exactly.
+
+## How the scenarios work
+
+- One database per project, recreated and pushed from its schema at the start
+  of every run (`harness/src/global-setup.ts`).
+- A trigger on every table with a `status` column records each committed
+  status change. Scenarios assert on that history, so what they check is what
+  Postgres stored.
+- Races are forced, not hoped for. The scenario boots the project's real Nest
+  module with a Prisma client extended to hold a chosen query's caller after
+  the query returns (`harness/src/interleave.ts`). It holds execution A right
+  after its read, runs B, and records whether B finished or waited on a lock
+  (from `pg_stat_activity`), then releases A. That is the counterexample a
+  model checker prints, replayed on the real database.
+- Outside services (payment provider, Redis queue) are replaced; the code under
+  test is not.
+
+## Running
+
+```sh
+docker compose up -d --wait   # Postgres 18 on localhost:5432
+pnpm install
+pnpm test                     # generates the Prisma clients, then runs every scenario
+```
+
+`CORPUS_DATABASE_URL` points the scenarios at another server. `cargo test`
+at the repository root checks `expected.toml` against the code (every line it
+cites contains its snippet, every status exists, every promise is broken by
+some case) without a database.
+
+## Adding a case
+
+A new pattern enters v1 only with a case here. A case needs both twins, a
+scenario whose expected outcome differs between them (so it fails if either
+twin is swapped for the other), and an `expected.toml` whose every location is
+checked by `cargo test`. Domains stay generic (orders, payments, bookings,
+tickets).

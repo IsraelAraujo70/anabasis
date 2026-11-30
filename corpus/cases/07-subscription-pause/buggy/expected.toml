@@ -1,0 +1,30 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "violated"
+why = """
+No write sets PAUSED: pause() only stamps pausedAt, so resume() can never match and paused customers keep being invoiced."""
+[[promises.no-dead-state.at]]
+file = "prisma/schema.prisma"
+line = 14
+snippet = "PAUSED"
+state = "PAUSED"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+

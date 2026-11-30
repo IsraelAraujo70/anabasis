@@ -1,0 +1,13 @@
+packages:
+  - harness
+  - cases/*/buggy
+  - cases/*/fixed
+
+# Prisma downloads its schema engine and SWC checks its native binding on
+# install. msgpackr-extract (pulled in by BullMQ) is an optional speedup with
+# a pure JS fallback; no scenario runs a BullMQ worker.
+allowBuilds:
+  '@prisma/engines': true
+  '@swc/core': true
+  msgpackr-extract: false
+  prisma: true
