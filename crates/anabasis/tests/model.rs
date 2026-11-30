@@ -1904,3 +1904,194 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
     );
     assert!(report.conforms(), "{}", anabasis::conform::render(&report));
 }
+
+// #26, quiescence and liveness. Sketched in phase A with the IR of today
+// plus the promise kinds the issue adds (`"kind": "quiescent"` and
+// `"kind": "eventually"` with `when` and `then`); phase B moves them to the
+// neutral IR (#28) and takes the `#[ignore]` off. Each is to be seen
+// failing with its rule mutated before it is trusted.
+
+/// `status != SHUT || bal = 0`, as the `kind` given (`quiescent`, or
+/// `promise` when `None`).
+fn shut_is_empty(kind: Option<&str>) -> Value {
+    let holds = json!({"or": [{"cmp": [{"field": "status"}, "!=", "SHUT"]},
+                              {"cmp": [{"field": "bal"}, "=", 0]}]});
+    let mut p = json!({"name": "shut-is-empty", "entity": "Acct",
+                       "at": "anabasis.promises.ts:2:1", "holds": holds});
+    if let Some(kind) = kind {
+        p["kind"] = json!(kind);
+    }
+    p
+}
+
+/// Whenever the account is SHUT, its balance is 0 later.
+fn shut_gets_emptied() -> Value {
+    json!({"name": "shut-gets-emptied", "entity": "Acct", "kind": "eventually",
+           "at": "anabasis.promises.ts:3:1",
+           "when": {"cmp": [{"field": "status"}, "=", "SHUT"]},
+           "then": {"cmp": [{"field": "bal"}, "=", 0]}})
+}
+
+/// `Acct.wind_up`: writes SHUT, then empties the balance, as two autocommit
+/// statements or inside one transaction.
+fn wind_up(in_transaction: bool) -> Value {
+    let body = vec![
+        json!({"op": "write", "entity": "Acct", "row": {"id": "id"},
+               "where": {"in": ["OPEN"]}, "to": "SHUT", "on_no_match": "throw", "at": at(21)}),
+        acct_write(json!("any"), json!([]), json!(0), 22),
+    ];
+    let body = if in_transaction {
+        vec![tx("ReadCommitted", 20, body)]
+    } else {
+        body
+    };
+    process("Acct.wind_up", 20, body)
+}
+
+fn open_with_money() -> Value {
+    process("Acct.open", 1, vec![acct_create(json!(1), 2)])
+}
+
+/// A run may die between any two statements. With two autocommit writes,
+/// one that dies after SHUT leaves a shut account with money once nothing
+/// runs; in a transaction, dying rolls both back. Mutation: no death step
+/// (the buggy shape passes `quiescent`).
+#[test]
+#[ignore = "#26 phase B: quiescent promises"]
+fn a_run_may_die_between_two_statements() {
+    let (report, s) = user_check(&acct(
+        vec![shut_is_empty(Some("quiescent"))],
+        vec![open_with_money(), wind_up(false)],
+    ));
+    assert_eq!(
+        verdict_of(&s, "shut-is-empty"),
+        (Verdict::Violated, vec![22]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, s) = user_check(&acct(
+        vec![shut_is_empty(Some("quiescent"))],
+        vec![open_with_money(), wind_up(true)],
+    ));
+    assert_eq!(
+        verdict_of(&s, "shut-is-empty"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Why `quiescent` exists: as a plain `promise`, the autocommit shape breaks
+/// at the first write, between the two, even when no run dies; `quiescent`
+/// places the violation where the run died, before the second. Mutation: evaluating `quiescent` on every state (it becomes
+/// `promise`, and the autocommit shape breaks at 21, not 22).
+#[test]
+#[ignore = "#26 phase B: quiescent promises"]
+fn quiescent_is_checked_only_when_no_run_is_in_progress() {
+    let (_, plain) = user_check(&acct(
+        vec![shut_is_empty(None)],
+        vec![open_with_money(), wind_up(false)],
+    ));
+    assert_eq!(
+        verdict_of(&plain, "shut-is-empty"),
+        (Verdict::Violated, vec![21])
+    );
+    let (_, quiet) = user_check(&acct(
+        vec![shut_is_empty(Some("quiescent"))],
+        vec![open_with_money(), wind_up(false)],
+    ));
+    assert_eq!(
+        verdict_of(&quiet, "shut-is-empty"),
+        (Verdict::Violated, vec![22])
+    );
+}
+
+/// `eventually` under weak fairness on runs in progress: the autocommit
+/// shape is violated (the run dies after SHUT, and nothing empties the
+/// account), the transaction holds. Mutation: no fairness (the transaction
+/// shape is still fine, since its writes commit together, but a run that
+/// stalls forever between the autocommit writes is a second lasso), and no
+/// death step (the autocommit shape passes, since fairness makes the run
+/// reach its second write).
+#[test]
+#[ignore = "#26 phase B: eventually promises"]
+fn eventually_assumes_runs_in_progress_keep_going() {
+    let (report, s) = user_check(&acct(
+        vec![shut_gets_emptied()],
+        vec![open_with_money(), wind_up(false)],
+    ));
+    assert_eq!(
+        verdict_of(&s, "shut-gets-emptied"),
+        (Verdict::Violated, vec![22]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, s) = user_check(&acct(
+        vec![shut_gets_emptied()],
+        vec![open_with_money(), wind_up(true)],
+    ));
+    assert_eq!(
+        verdict_of(&s, "shut-gets-emptied"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Fairness covers runs in progress only: a cron that would empty a shut
+/// account need never start, so it repairs nothing. Mutation: weak fairness
+/// on starting a run (the cron then saves the autocommit shape).
+#[test]
+#[ignore = "#26 phase B: eventually promises"]
+fn nothing_forces_a_new_run_to_start() {
+    let sweep = json!({
+        "id": "Acct.sweep",
+        "trigger": {"kind": "cron", "schedule": "EVERY_MINUTE"},
+        "at": at(30),
+        "body": [acct_write(json!({"in": ["SHUT"]}), json!([]), json!(0), 31)],
+    });
+    let (report, s) = user_check(&acct(
+        vec![shut_gets_emptied()],
+        vec![open_with_money(), wind_up(false), sweep],
+    ));
+    assert_eq!(
+        verdict_of(&s, "shut-gets-emptied"),
+        (Verdict::Violated, vec![22]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// `when` is read on the committed row: a transaction that writes SHUT,
+/// runs one more statement and always rolls back never makes a committed
+/// SHUT, so nothing is owed. Mutation: reading `when` on the row as the
+/// writer sees it.
+#[test]
+#[ignore = "#26 phase B: eventually promises"]
+fn eventually_reads_the_committed_row() {
+    let try_shut = process(
+        "Acct.try_shut",
+        40,
+        vec![tx(
+            "ReadCommitted",
+            40,
+            vec![
+                json!({"op": "write", "entity": "Acct", "row": {"id": "id"},
+                       "where": {"in": ["OPEN"]}, "to": "SHUT", "on_no_match": "throw",
+                       "at": at(41)}),
+                acct_read("a", 42),
+                json!({"op": "throw", "at": at(43)}),
+            ],
+        )],
+    );
+    let (report, s) = user_check(&acct(
+        vec![shut_gets_emptied()],
+        vec![open_with_money(), try_shut],
+    ));
+    assert_eq!(
+        verdict_of(&s, "shut-gets-emptied"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}

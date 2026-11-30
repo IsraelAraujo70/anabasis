@@ -73,7 +73,7 @@ Configurable per project in `anabasis.toml`: transaction wrapper names and
 which statuses are terminal. Helpers that write status need no configuration:
 the extractor inlines them (with `via` in the IR).
 
-**Out of v1:** liveness promises, exact monetary values, other ORMs, other
+**Out of v1:** liveness promises (v1.x, #26), exact monetary values, other ORMs, other
 frameworks, automatic refinement of the abstraction.
 
 ## Architecture
@@ -322,6 +322,7 @@ previous one red.
 | Rows | Every row of an entity some query found or changed is checked on its own, as the tracked row: statements on other rows leave the run, as they leave the model | 2026-11-30, M5 |
 | Where a transaction's commit goes in the trace | At its last statement, as the model folds it there; a transaction that creates the row also gets the model's pause at its commit | 2026-11-30, M5 |
 | Failures the code does not show (serialization, deadlock, unique violation) | The run stopped before the transaction (or the statement), as in the model: its statements leave the trace, and the report notes it | 2026-11-30, M5 |
+| Liveness (#26): which checker supports what, and which form | Both do: everystate 0.4.4 checks `PROPERTY` with `WF_`/`SF_` (exit 13, a lasso trace with `loopTo`), and TLC 1.7.4 too, with the `VIEW` our models use; seen on the same two-run model, where both flag the crash between two autocommit writes and pass the single transaction. So both forms ship: `quiescent` (an invariant on states with no run in progress, in the event loop) and `eventually` (`[](when => <>then)` under weak fairness on runs in progress, never on starting one). Both need a new step, a run dying between statements. Symmetry is off in `eventually` models (TLC warns it can hide liveness violations) | 2026-11-30, v1.x |
 | What `--changed` compares with | The merge base of REF and `HEAD`, from a copy of the whole tree made through a temporary index (the repository and its worktrees are not touched). Unchanged entities are listed, not reported; a base that cannot be read, or holds a submodule inside the project, means checking everything | 2026-11-30, M3 |
 | How the npm package brings the binary | `optionalDependencies` on one package per platform (`anabasis-linux-x64`, ...), each holding one binary, as esbuild and Biome do; the `anabasis` package is a launcher. No download at install time: it works with `--ignore-scripts` and pnpm's blocked install scripts, offline from a lockfile, and npm checks each tarball's integrity. The binaries are checked against the SHA-256 their build recorded before they are packed | 2026-11-30, v1.0 |
 | everystate: bundled or a separate install | The npm package depends on everystate at the exact version CI runs (0.4.4) and hands its native binary to anabasis through `ANABASIS_EVERYSTATE`: one `npm install` gives a working check. Its binary is not copied into ours. `cargo install` and the archives leave it a separate install at the version the README names | 2026-11-30, v1.0 |

@@ -1,0 +1,41 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts. A `quiescent` or
+# `eventually` violation is placed at the statement the run died before: the
+# write that never happened.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user.failed-payment-is-refunded]
+verdict = "violated"
+why = """
+`decline` writes FAILED and creates the refund in two autocommit statements. A run that dies between them (a crash, a lost connection, a failed insert) leaves a FAILED payment with no refund once nothing is running, and a redelivered `payment.declined` no longer matches PENDING, so nothing ever writes it."""
+[[user.failed-payment-is-refunded.at]]
+file = "src/payments/payments.service.ts"
+line = 28
+snippet = "await this.prisma.refund.create({ data: { paymentId: id } });"
+
+[user.failed-payment-gets-refunded]
+verdict = "violated"
+why = """
+The same run: after the FAILED write commits, the run dies before the refund, and no later step of any run creates it."""
+[[user.failed-payment-gets-refunded.at]]
+file = "src/payments/payments.service.ts"
+line = 28
+snippet = "await this.prisma.refund.create({ data: { paymentId: id } });"

@@ -13,12 +13,25 @@ export interface Pause {
   readonly reached: Promise<void>;
   /** Lets the held caller continue. */
   release(): void;
+  /**
+   * Makes the held caller fail with `Crash`, as if its process died right
+   * after the query: what the query did stays (committed, or rolled back
+   * with its transaction), and nothing after it runs.
+   */
+  crash(): void;
+}
+
+/** What a crashed caller fails with (see `Pause.crash`). */
+export class Crash extends Error {
+  constructor() {
+    super('the run died here (a crash forced by the scenario)');
+  }
 }
 
 interface PendingPause {
   match: (event: QueryEvent) => boolean;
   arrived: () => void;
-  gate: Promise<void>;
+  gate: Promise<'release' | 'crash'>;
 }
 
 /**
@@ -34,11 +47,11 @@ export class Interleaver {
   /** The next query that matches holds its caller until `release()`. One-shot. */
   pauseAfter(match: (event: QueryEvent) => boolean): Pause {
     let arrived!: () => void;
-    let release!: () => void;
+    let open!: (how: 'release' | 'crash') => void;
     const reached = new Promise<void>((resolve) => (arrived = resolve));
-    const gate = new Promise<void>((resolve) => (release = resolve));
+    const gate = new Promise<'release' | 'crash'>((resolve) => (open = resolve));
     this.pending.push({ match, arrived, gate });
-    return { reached, release };
+    return { reached, release: () => open('release'), crash: () => open('crash') };
   }
 
   /** Query extension for `client.$extends(...)`. It covers model operations and raw queries. */
@@ -59,7 +72,7 @@ export class Interleaver {
           const pause = take({ model: params.model, operation: params.operation, args: params.args });
           if (pause) {
             pause.arrived();
-            await pause.gate;
+            if ((await pause.gate) === 'crash') throw new Crash();
           }
           return result;
         },
