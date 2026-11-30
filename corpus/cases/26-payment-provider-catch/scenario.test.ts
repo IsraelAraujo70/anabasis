@@ -123,5 +123,6 @@ describe('the charge call times out after the provider charged the card', () => 
 });
 
 // M5: both traces conform to their own twin's models; the buggy run, read
-// against the fixed twin's model, leaves it at the write the fix guarded.
-it('the traces conform to the models', () => expectConformance(CASE, 'leaves'));
+// against the fixed twin's model, has a write the fixed IR has no statement
+// for: the fix replaced the catch's `update` with a guarded `updateMany`.
+it('the traces conform to the models', () => expectConformance(CASE, 'outside'));
