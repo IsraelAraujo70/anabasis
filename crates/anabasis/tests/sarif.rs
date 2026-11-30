@@ -168,7 +168,7 @@ fn complete(log: &Value, prefix: &str, name: &str) {
                     r["properties"]["entity"] == e["entity"]
                 });
                 assert_eq!(r["level"], "error", "{name}");
-                notes_in_message(&r, &e["notes"], &name);
+                notes_in_message(&r, &e["notes"], name);
                 if f["kind"] == "write" {
                     let transitions = f["transitions"].as_array().expect("transitions");
                     let flows = r["codeFlows"].as_array().expect("code flows");
@@ -198,7 +198,7 @@ fn complete(log: &Value, prefix: &str, name: &str) {
         for f in p["findings"].as_array().unwrap_or(&vec![]) {
             let r = find(&rule, &f["at"], &|_| true);
             assert_eq!(r["level"], "error", "{name}");
-            notes_in_message(&r, &p["notes"], &name);
+            notes_in_message(&r, &p["notes"], name);
             assert!(
                 points_at(&r["relatedLocations"][0], prefix, &p["at"]),
                 "{r}"
