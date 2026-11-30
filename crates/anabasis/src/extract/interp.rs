@@ -20,7 +20,7 @@ use super::value::{
     ClassRef, Func, FuncKind, Handle, Instance, Obj, RowVal, Sql, TPart, Unresolved, Value,
 };
 use super::{BindKind, Extractor, Frame};
-use crate::ir::CmpOp;
+use crate::ir::{CmpOp, Isolation};
 use crate::project::{Export, FileId, ImportName};
 
 impl<'p, 'a> Extractor<'p, 'a> {
@@ -1137,13 +1137,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Unresolved(_) | Value::DbDynamic(..) | Value::Reaching(_) => object.clone(),
             Value::PrismaNs => match key {
                 "TransactionIsolationLevel" => {
-                    let levels = [
-                        "ReadUncommitted",
-                        "ReadCommitted",
-                        "RepeatableRead",
-                        "Snapshot",
-                        "Serializable",
-                    ];
+                    let levels = crate::adapter::prisma::ISOLATION_LEVELS;
                     Value::Object(Rc::new(Obj {
                         props: levels
                             .iter()
@@ -1950,7 +1944,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return self.unknown_call(call, None);
         };
         let site = self.site(call.span);
-        self.run_transaction(&callback, "unknown".into(), Some(wrapper), site, call.span)
+        self.run_transaction(
+            &callback,
+            Isolation::Unknown,
+            Some(wrapper),
+            site,
+            call.span,
+        )
     }
 
     pub(crate) fn call_func(
@@ -2321,7 +2321,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     pub(crate) fn run_transaction(
         &mut self,
         callback: &Rc<Func<'a>>,
-        isolation: String,
+        isolation: Isolation,
         wrapper: Option<String>,
         site: ops::Site,
         span: Span,

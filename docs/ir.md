@@ -1,7 +1,15 @@
-# IR, version 3
+# IR, version 4
 
-The IR is the boundary between the extractor (TypeScript + Prisma schema in) and
-the generator (TLA+ out). It is JSON. The extractor is tested up to the IR, the
+The version is the `ir` field; when it goes up is in
+[`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
+[`CHANGELOG.md`](../CHANGELOG.md).
+
+The IR is the boundary between the extractor (TypeScript and a schema in) and
+the generator (TLA+ out). It is JSON, and it names no framework, ORM or
+database: it speaks of entities and their states, statements, transactions,
+isolation levels and locks. What a stack supplies enters through
+[adapters](#adapters), one per kind: v1 has NestJS (framework), Prisma (data
+access) and Postgres (database). The extractor is tested up to the IR, the
 generator from the IR, so both halves can be wrong independently and caught
 independently.
 
@@ -33,7 +41,9 @@ and fails if any of them comes out silently.
 
 Building the corpus against a real Postgres turned up places where the original
 pattern table would have broken the contract. These were open in v0 and are
-now the rule.
+now the rule. They are written in the terms of the v1 stack, where they were
+found; the [adapters](#adapters) section says which part is generic and which
+part each adapter supplies.
 
 1. **A transaction is not one atomic step.** Prisma's `$transaction(fn)` runs at
    the database default, `READ COMMITTED`. Each statement sees the latest
@@ -75,6 +85,30 @@ now the rule.
    recognized.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
+
+## What changed from v3, and why
+
+v3 spoke the language of the v1 stack: isolation levels were Prisma's names,
+the lock on a computed key was Postgres' advisory lock, and two triggers were
+named after a broker and a library. Each one is now a generic meaning, and the
+adapter that supplies it is in the code (`crates/anabasis/src/adapter/`) and
+in [Adapters](#adapters). The change is renames only: no corpus verdict,
+location, state count or not-covered entry moved, and every `expected-ir.json`
+is its v3 form with these applied.
+
+| v3 | v4 | Why |
+|---|---|---|
+| `"ir": 3` | `"ir": 4` | the shape changed |
+| `"isolation": "ReadCommitted"` (Prisma's names) | `"read_committed"` (the SQL standard's, snake case): `read_uncommitted`, `read_committed`, `repeatable_read`, `snapshot`, `serializable`, `unknown` | a level is the database's semantics, not the ORM's spelling. The level is the one the database runs: Postgres runs `ReadUncommitted` as `read_committed`, and has no `Snapshot` (`unknown`) |
+| lock `"kind": "advisory"` | `"kind": "key"` | the meaning is "an exclusive lock on a key the code computes, held until the transaction ends"; `pg_advisory_xact_lock` is how Postgres supplies it |
+| trigger `{"kind": "kafka", "topic": t}` | `{"kind": "message", "transport": "kafka", "channel": t}` | the model treats every delivered message alike; the broker is a label for the report |
+| trigger `{"kind": "bullmq", "queue": q}` | `{"kind": "message", "transport": "bullmq", "channel": q}` | a job is a message on a queue |
+| trigger `{"kind": "event", "pattern": p}` | `{"kind": "message", "channel": p}` | the same, when the framework does not say which transport |
+
+Kept on purpose: `status` keeps its `enum` key (an enumeration is generic; it
+names the type that lists the states), `fields` stays the integer fields a
+promise names, and `uncovered` reasons still quote the code they point at
+(`$transaction`, `pg_advisory_lock`): they describe the user's code, not the IR.
 
 ## What changed from v2, and why
 
@@ -157,14 +191,16 @@ and the fourteen expected IRs forced these changes.
 { ir, entities[], processes[], transition_tables[], promises[], uncovered[] }
 ```
 
-**Entity**: a Prisma model with a field named `status` typed by an enum, or
-one a user promise names. `status` gives the field, the enum and its location
-(`null` when the model has no status enum); `states` lists the enum values in
-order with their locations; `default` comes from `@default` (or is `null`);
-`terminal` comes from `anabasis.toml`; `generated` lists the unique fields no
-run can know before a create made the row (see "What changed from v1"), in
-schema order; `fields` lists the `Int` fields some promise names, in schema
-order (left out when empty).
+**Entity**: a kind of record (a table, a model) whose rows have a state field
+taking one of a fixed list of values, or one a user promise names; the
+data-access adapter says which records and fields these are. `status` gives
+the state field, the name of the type that lists its values (`enum`) and its
+location (`null` when the record has no state field); `states` lists the
+values in order with their locations; `default` is the state a create gets
+when it names none (or `null`); `terminal` comes from `anabasis.toml`;
+`generated` lists the unique fields no run can know before a create made the
+row (see "What changed from v1"), in schema order; `fields` lists the integer
+fields some promise names, in schema order (left out when empty).
 
 **Promise**: `{ "name", "entity", "at", "holds" }`, from
 `anabasis.promises.ts`. `holds` is `{"cmp": [a, op, b]}`, `{"not": e}`,
@@ -174,21 +210,21 @@ one of `=`, `!=`, `<`, `<=`, `>`, `>=`.
 
 **Process**: an entry point that can run at any time, any number of times, with
 any input, with up to N instances at once. `id` is `Class.method`. `trigger`
-says what it is, for the report; the model treats them all alike, which covers
-duplicate and out-of-order delivery:
+says what starts it, for the report; the model treats them all alike, which
+covers duplicate and out-of-order delivery. The framework adapter finds them
+([NestJS](#framework-nestjs)):
 
-| `kind` | From | Field |
+| `kind` | Meaning | Fields |
 |---|---|---|
-| `http` | `@Controller` + `@Get`/`@Post`/... | `route`: `"POST /orders/:id/ship"` |
-| `kafka` | `@EventPattern`/`@MessagePattern` when the app uses `Transport.KAFKA` | `topic` |
-| `event` | the same on another transport | `pattern` |
-| `bullmq` | `@Processor(queue)` + its `process` method | `queue` |
-| `cron` | `@Cron` | `schedule`: the expression, or the `CronExpression` member |
+| `http` | a request | `route`: `"POST /orders/:id/ship"` |
+| `message` | a message or job delivered from outside | `channel` (a topic, a pattern, a queue); `transport` (`kafka`, `bullmq`), left out when the framework does not say |
+| `cron` | a schedule | `schedule`: the expression, or the name of a constant for it |
 
 `body` is the code that runs, with services, helpers and wrappers inlined.
 
 **Transition table**: a module-level `const` whose name ends in `_PREDECESSORS`,
-mapping each status to the statuses it may come from. `entity` comes from its
+mapping each status to the statuses it may come from (a TypeScript
+convention, not a library's). `entity` comes from its
 `Record<XStatus, XStatus[]>` type (or from the keys); `predecessors` lists the
 statuses in enum order. A table the extractor cannot read is listed in
 `uncovered`.
@@ -203,18 +239,22 @@ decorators.
 
 ## Operations
 
-| `op` | Fields | From |
-|---|---|---|
-| `create` | `entity`, `status`: `{ "default": true }`, a status, or `"unknown"`; `set` | `create`, `upsert` (its `create` part) |
-| `read` | `entity`, `row`, `where`, `bind`, `on_no_match` | `findUnique(OrThrow)`, `findFirst(OrThrow)` |
-| `read_many` | `entity`, `where`, `bind` | `findMany`, when a loop walks it |
-| `write` | `entity`, `row`, `where`, optional `match`, optional `to`, optional `set`, `on_no_match`, optional `bind` | `update`, `updateMany`, the `update` part of `upsert`, raw `UPDATE` |
-| `lock` | `kind`: `row` (with `entity`, `row`) or `advisory` (with `key`) | `FOR UPDATE`, `pg_advisory_xact_lock` |
-| `transaction` | `isolation`, optional `wrapper`, `body` | `$transaction(fn)`, configured wrappers |
-| `if` | `cond`, `then`, optional `else` | `if`, `?:`, `&&`/`\|\|`, `switch` arms |
-| `for_each` | optional `source`, `bind`, `body` | `for ... of` |
-| `throw` | | `throw` |
-| `havoc` | `entity` | what the extractor cannot follow |
+Each database operation is one statement: one atomic step another run can
+interleave with. The last column says what supplies it in v1; the adapters'
+tables below give the details.
+
+| `op` | Fields | Meaning | v1 source |
+|---|---|---|---|
+| `create` | `entity`, `status`: `{ "default": true }`, a status, or `"unknown"`; `set` | inserts one row | Prisma `create`, `upsert` |
+| `read` | `entity`, `row`, `where`, `bind`, `on_no_match` | reads one row | Prisma `findUnique`, `findFirst` |
+| `read_many` | `entity`, `where`, `bind` | reads the rows a loop walks | Prisma `findMany` |
+| `write` | `entity`, `row`, `where`, optional `match`, optional `to`, optional `set`, `on_no_match`, optional `bind` | updates the rows it matches | Prisma `update`, `updateMany`, `upsert`; a raw `UPDATE` (Postgres) |
+| `lock` | `kind`: `row` (with `entity`, `row`) or `key` (with `key`) | an exclusive lock held until the transaction ends | Postgres `FOR UPDATE`, `pg_advisory_xact_lock` |
+| `transaction` | `isolation`, optional `wrapper`, `body` | its statements' locks and rollback, at a level | Prisma `$transaction(fn)`, configured wrappers |
+| `if` | `cond`, `then`, optional `else` | a branch | TypeScript `if`, `?:`, `&&`/`\|\|`, `switch` arms |
+| `for_each` | optional `source`, `bind`, `body` | a loop | TypeScript `for ... of` |
+| `throw` | | ends the run, rolling back the transactions it leaves | TypeScript `throw` |
+| `havoc` | `entity` | anything may happen to rows of the entity | what the extractor cannot follow |
 
 Every operation also has `at`, and `via` when it was inlined.
 
@@ -222,35 +262,40 @@ Every operation also has `at`, and `via` when it was inlined.
   SQL) or `{ "<unique field>": "<name>" }`. `"?"` as the name means the
   extractor could not name the value; it equals nothing.
 - `where` is what the statement's filter says about the status: `"any"`,
-  `{ "in": [...] }` or `{ "not_in": [...] }`. Prisma's literal, `equals`, `in`,
-  `notIn`, `not`, `AND`, `OR` and `NOT` all map onto these; a filter on
-  something the IR does not track is dropped, which only matches more rows.
+  `{ "in": [...] }` or `{ "not_in": [...] }`. The data-access adapter maps its
+  filter forms onto these; a filter on something the IR does not track is
+  dropped, which only matches more rows.
 - `to` is a status or `"unknown"`; a write that leaves the status alone has
   none (it is in the IR for a tracked field it sets).
 - A **value** is an integer, or a name (see below) of an integer: an input
   (`"qty"`, `"body.amount"`), a tracked field of a read (`"product.stock"`)
   or of an element of a list the IR does not track. `"?"` is any integer.
 - `set` on a `create` gives every tracked field of the new row its value:
-  what `data` says, else the schema's integer `@default`, else `"?"`. On a
-  `write` it gives each tracked field the write touches a value (`set`,
-  or a plain value), `{"add": v}` (`increment`) or `{"sub": v}`
-  (`decrement`); `multiply`, `divide` and anything the extractor cannot
-  evaluate are `"?"`, with an `uncovered` entry.
+  what the statement says, else the schema's integer default, else `"?"`. On
+  a `write` it gives each tracked field the write touches a value,
+  `{"add": v}` or `{"sub": v}`; anything else, and anything the extractor
+  cannot evaluate, is `"?"`, with an `uncovered` entry.
 - `match` is what the write's filter says about tracked fields:
-  `[{"field", "op", "value"}]`, all of which the row must satisfy. Only the
-  top level of the `where` and its `AND` are read (`equals`, `not`, `lt`,
-  `lte`, `gt`, `gte`, a plain value); a comparison left out only matches more
-  rows.
-- `on_no_match` is `"throw"` (`update`, `findUniqueOrThrow`) or `"noop"`
-  (`updateMany`, `findUnique`).
-- `isolation` is Prisma's level as written, `"ReadCommitted"` when none is
-  given (the Postgres default), or `"unknown"` when it is not a literal. The
-  generator treats `"unknown"` as `ReadCommitted`, the weakest.
+  `[{"field", "op", "value"}]`, all of which the row must satisfy; a
+  comparison left out only matches more rows.
+- `on_no_match` is `"throw"` (the statement fails when no row matches) or
+  `"noop"` (it does nothing).
+- `isolation` is the level the transaction runs at, in the SQL standard's
+  names: `read_uncommitted`, `read_committed`, `repeatable_read`, `snapshot`,
+  `serializable`, or `unknown` when the extractor cannot read it. The
+  data-access adapter reads the level the code asks for, and the database
+  adapter says which level it gets (its default when the code asks for none,
+  and a stronger level when the database runs a request so). Only
+  `serializable` changes the model (one atomic step that may abort); every
+  other level, `unknown` included, lets each statement be its own step, the
+  weakest.
 - `for_each` runs its body any number of times, zero included; with a `source`,
   an element that is the tracked row matched the `read_many`'s `where` when it
   ran. `break` and `continue` end an iteration, which "any number of times"
   already covers.
-- `key` is `"unknown"` or `{ "fn": <SQL function or null>, "parts": [...] }`, a
+- `key` is `"unknown"` or `{ "fn": <function or null>, "parts": [...] }`: the
+  parts concatenated, inside the function the database adapter found around
+  them (`hashtext` in Postgres; compared, never evaluated), a
   part being a string or `{ "row": <entity>, "field": <field>, "value": <name> }`:
   the value of that field of the row named `value` in this process (the same
   name as in a `row`). A part becomes a row part only when exactly one
@@ -303,7 +348,11 @@ The IR keeps what can change which status steps run, and nothing else:
 
 ## Not understood
 
-Each of these becomes the operation shown plus an `uncovered` entry:
+Each of these becomes the operation shown plus an `uncovered` entry. The
+TypeScript patterns (loops, `try`/`catch`, dynamic dispatch, values changed in
+memory) are the core's; the rows that name a Prisma call, raw SQL or a
+decorator are what the Prisma, Postgres and NestJS adapters do with what they
+cannot map, and another adapter lists its own.
 
 | Pattern | IR |
 |---|---|
@@ -333,15 +382,109 @@ Each of these becomes the operation shown plus an `uncovered` entry:
 | a method or function field with a decorator v1 does not read (`@OnEvent`, `@Interval`, `@Process`, ...), a lifecycle hook, or module-level code (including callbacks it hands to `setInterval` and the like), that reaches the database | nothing (`uncovered` only, at the method) |
 | a write no recognized entry point reaches | nothing (`uncovered` only) |
 
+## Adapters
+
+The IR above is generic. Three kinds of adapter translate a stack into it,
+each in a module of its own under `crates/anabasis/src/adapter/`:
+
+| Kind | Question it answers | v1 | In the code |
+|---|---|---|---|
+| framework | where the entry points are, and what starts each one | NestJS | `adapter/nestjs.rs`, behind the `Framework` trait |
+| data access | which records, state fields and unique fields exist; which calls read, write, lock or open a transaction; which database the project uses | Prisma | `adapter/prisma/` (the schema reader, Prisma's names, the datasource) and the call layer the extractor runs, `extract/prisma.rs` |
+| database | what a raw statement, an isolation level and a failed statement mean under concurrency | Postgres | `adapter/postgres.rs`, behind the `Database` trait |
+
+The generator and the checker read only the IR, so they know no adapter; the
+trace reader of `anabasis conform` reads what the Prisma instrumentation wrote
+and asks the database adapter what a raw statement and a failed one mean.
+
+Every adapter keeps the contract. A meaning it maps a feature to must allow
+at least every behaviour the real stack has (Postgres' `REPEATABLE READ` may
+be recorded as `repeatable_read`, which the model runs like
+`read_committed`, never as `serializable`). What it cannot translate becomes
+`havoc` or an `uncovered` entry, as in [Not understood](#not-understood). A
+stack with no adapter is refused, not approximated: a Prisma schema whose
+datasource is not Postgres is an error naming the provider, because another
+database's isolation and locks checked with Postgres' rules could pass code
+that races. A new adapter enters like any new pattern, with corpus cases on
+the real stack (the roadmap's v2 phases).
+
+### Framework: NestJS
+
+| NestJS | IR trigger |
+|---|---|
+| `@Controller(prefix)` + `@Get`/`@Post`/`@Put`/`@Patch`/`@Delete`/`@Options`/`@Head`/`@All` `(path)` | `http`, `route`: `"POST /prefix/path"` |
+| `@EventPattern`/`@MessagePattern(pattern)`, with `Transport.KAFKA` somewhere in the app | `message`, `transport`: `kafka`, `channel`: the topic |
+| the same on another transport | `message` with no `transport`, `channel`: the pattern |
+| `@Processor(queue)` (`@nestjs/bullmq`, `@nestjs/bull`) and its `process` method | `message`, `transport`: `bullmq`, `channel`: the queue |
+| `@Cron(expression)` | `cron`, `schedule`: the expression, or the `CronExpression` member |
+
+Services injected by class are inlined like any helper. Methods with other
+decorators (`@OnEvent`, `@Interval`, `@Process`, ...) and the lifecycle hooks
+(`onModuleInit`, `onApplicationBootstrap`, `onModuleDestroy`,
+`beforeApplicationShutdown`, `onApplicationShutdown`) are not entry points:
+the database work they reach is `uncovered`.
+
+### Data access: Prisma
+
+| Prisma | IR |
+|---|---|
+| a `model` with a field `status` typed by an `enum` | an entity; `status` names the field and the enum, `states` its values, `default` its `@default` |
+| a `model` a user promise names | an entity (with `status: null` when it has no status enum) |
+| `Int` fields a user promise names | `fields` |
+| `@id` / `@unique` fields with `@default(uuid())`, `cuid()`, `nanoid()` or `ulid()` that no create sets | `generated` (not `autoincrement()` or `sequence()`, whose next value anyone can guess) |
+| `create`, the `create` part of `upsert` | `create`; `set` from `data`, else an integer `@default`, else `"?"` |
+| `findUnique(OrThrow)`, `findFirst(OrThrow)` | `read` (`on_no_match`: `throw` for the `OrThrow` forms, else `noop`) |
+| `findMany`, when a loop walks it | `read_many` |
+| `update`, `updateMany`, the `update` part of `upsert` | `write` (`on_no_match`: `throw` for `update`, `noop` for `updateMany`) |
+| `where.status`: a literal, `equals`, `in`, `notIn`, `not`, `AND`, `OR`, `NOT` | `where` |
+| `where` on a tracked field, top level and its `AND`: `equals`, `not`, `lt`, `lte`, `gt`, `gte`, a plain value | `match` |
+| `data` on a tracked field: a value or `set`; `increment`; `decrement` (`multiply`, `divide`: `"?"`) | `set`: a value, `add`, `sub` |
+| `$transaction(fn)`, `$transaction(fn, { isolationLevel })` | `transaction`; the level from `Prisma.TransactionIsolationLevel.X` or `'X'` in snake case, through the database adapter; no level is the database default; a level that is not a literal is `unknown` |
+| a function configured as a transaction wrapper in `anabasis.toml` | `transaction` with `wrapper`, at the wrapper's call site; the level read from the wrapper's own `$transaction`, `unknown` when its code cannot be read |
+| `$queryRaw`, `$executeRaw` and their `Unsafe` forms | the SQL text, with its parameters, handed to the database adapter |
+| `delete`, `deleteMany`, `createMany`, other model methods, nested writes, `$transaction([...])` | `havoc` (see [Not understood](#not-understood)) |
+| a client extension | plain queries, with an `uncovered` entry |
+| the `datasource` `provider` | which database adapter applies |
+
+The trace instrumentation `anabasis init` writes (`anabasis.trace.ts`) is a
+Prisma client extension, so the trace `conform` reads is in Prisma's terms
+too: model operations, raw query text, Prisma's error codes (`P2025`, a row an
+`update` must find, is the only failure the model shows).
+
+### Database: Postgres
+
+| Postgres | IR |
+|---|---|
+| each statement | one atomic step, inside a transaction or not |
+| no isolation level asked for | `read_committed`, the server default |
+| `READ UNCOMMITTED` | `read_committed` (Postgres runs it so) |
+| `REPEATABLE READ`, `SERIALIZABLE` | `repeatable_read`, `serializable` |
+| `SELECT pg_advisory_xact_lock(<key>)`, the key a concatenation of literals and parameters, maybe inside one function (`hashtext`) | `lock` `key`; the function is `fn` |
+| `SELECT ... FROM <table> WHERE <unique column> = $n FOR UPDATE` (or `FOR NO KEY UPDATE`) | `lock` `row` |
+| session, shared and `try` advisory locks, `SKIP LOCKED`, `NOWAIT`, other row locks | nothing, with an `uncovered` entry (a lock only removes interleavings) |
+| `UPDATE` of a tracked table | `write` of `"unknown"` to `"*"`, unguarded |
+| `INSERT`, `DELETE`, `MERGE`, `TRUNCATE`, `COPY` on a tracked table | `havoc` |
+| `CALL`, `DO`, `EXECUTE` | `havoc` of every entity |
+| an error inside a transaction | the transaction aborts and its commit rolls back (what `conform` assumes of a failed statement) |
+
+A `SELECT` that calls a function Postgres does not list as harmless may write;
+`conform` counts such a statement in a trace as one that may change data.
+
+The planned patterns of the next phase (several rows per entity with foreign
+keys, promises over related rows, `Decimal` fields, ambient transactions,
+catch paths, outbox, leases, unique keys) enter this IR by adding fields and
+operations, not by renaming these: the plan's
+[decision table](plan.md#decisions) says where each one goes.
+
 ## Example: `02-order-ship-cancel/buggy`
 
 The wrapper `runTransaction` is configured in `anabasis.toml`; the transaction
-is filed under its call site, at `ReadCommitted` (read from the wrapper).
+is filed under its call site, at `read_committed` (read from the wrapper).
 
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 3,
+  "ir": 4,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -363,7 +506,7 @@ is filed under its call site, at `ReadCommitted` (read from the wrapper).
     { "id": "OrdersController.ship", "trigger": {"kind": "http", "route": "POST /orders/:id/ship"},
       "at": "src/orders/orders.controller.ts:19:3",
       "body": [
-        { "op": "transaction", "isolation": "ReadCommitted", "wrapper": "runTransaction",
+        { "op": "transaction", "isolation": "read_committed", "wrapper": "runTransaction",
           "at": "src/orders/orders.service.ts:16:12", "via": ["src/orders/orders.controller.ts:20:12"],
           "body": [
             { "op": "read", "entity": "Order", "row": {"id": "id"}, "where": "any", "bind": "order",
@@ -383,7 +526,7 @@ is filed under its call site, at `ReadCommitted` (read from the wrapper).
     { "id": "OrdersController.cancel", "trigger": {"kind": "http", "route": "POST /orders/:id/cancel"},
       "at": "src/orders/orders.controller.ts:24:3",
       "body": [
-        { "op": "transaction", "isolation": "ReadCommitted", "wrapper": "runTransaction",
+        { "op": "transaction", "isolation": "read_committed", "wrapper": "runTransaction",
           "at": "src/orders/orders.service.ts:27:12", "via": ["src/orders/orders.controller.ts:25:12"],
           "body": [
             { "op": "read", "entity": "Order", "row": {"id": "id"}, "where": "any", "bind": "order",
@@ -448,7 +591,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 3,
+  "ir": 4,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],
@@ -468,10 +611,10 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
     { "id": "AccountsController.failedLogin", "trigger": {"kind": "http", "route": "POST /accounts/:id/failed-logins"},
       "at": "src/accounts/accounts.controller.ts:15:3",
       "body": [
-        { "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:19:12",
+        { "op": "transaction", "isolation": "read_committed", "at": "src/accounts/accounts.service.ts:19:12",
           "via": ["src/accounts/accounts.controller.ts:16:11"],
           "body": [
-            { "op": "lock", "kind": "advisory",
+            { "op": "lock", "kind": "key",
               "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "id"}]},
               "at": "src/accounts/account-lock.ts:8:9",
               "via": ["src/accounts/accounts.controller.ts:16:11", "src/accounts/accounts.service.ts:20:13"] },
@@ -490,10 +633,10 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
     { "id": "AccountsController.reinstate", "trigger": {"kind": "http", "route": "POST /accounts/:id/reinstate"},
       "at": "src/accounts/accounts.controller.ts:20:3",
       "body": [
-        { "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:55:12",
+        { "op": "transaction", "isolation": "read_committed", "at": "src/accounts/accounts.service.ts:55:12",
           "via": ["src/accounts/accounts.controller.ts:21:12"],
           "body": [
-            { "op": "lock", "kind": "advisory",
+            { "op": "lock", "kind": "key",
               "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "id"}]},
               "at": "src/accounts/account-lock.ts:8:9",
               "via": ["src/accounts/accounts.controller.ts:21:12", "src/accounts/accounts.service.ts:56:13"] },
@@ -518,10 +661,10 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
           "at": "src/accounts/unlock.cron.ts:17:23" },
         { "op": "for_each", "source": "due", "bind": "due[]", "at": "src/accounts/unlock.cron.ts:21:5",
           "body": [
-            { "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:39:12",
+            { "op": "transaction", "isolation": "read_committed", "at": "src/accounts/accounts.service.ts:39:12",
               "via": ["src/accounts/unlock.cron.ts:22:13"],
               "body": [
-                { "op": "lock", "kind": "advisory",
+                { "op": "lock", "kind": "key",
                   "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "due[].id"}]},
                   "at": "src/accounts/account-lock.ts:8:9",
                   "via": ["src/accounts/unlock.cron.ts:22:13", "src/accounts/accounts.service.ts:40:13"] },
@@ -538,14 +681,14 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
               ] }
           ] }
       ] },
-    { "id": "RiskDecisionsConsumer.onDecision", "trigger": {"kind": "kafka", "topic": "risk.decisions"},
+    { "id": "RiskDecisionsConsumer.onDecision", "trigger": {"kind": "message", "transport": "kafka", "channel": "risk.decisions"},
       "at": "src/risk/risk-decisions.consumer.ts:18:3",
       "body": [
         { "op": "if", "cond": "opaque", "at": "src/risk/risk-decisions.consumer.ts:19:5",
           "then": [
-            { "op": "transaction", "isolation": "ReadCommitted", "at": "src/risk/risk-decisions.consumer.ts:20:11",
+            { "op": "transaction", "isolation": "read_committed", "at": "src/risk/risk-decisions.consumer.ts:20:11",
               "body": [
-                { "op": "lock", "kind": "advisory",
+                { "op": "lock", "kind": "key",
                   "key": {"fn": "hashtext", "parts": [{"row": "Account", "field": "id", "value": "decision.accountId"}]},
                   "at": "src/risk/risk-decisions.consumer.ts:21:13" },
                 { "op": "read", "entity": "Account", "row": {"id": "decision.accountId"}, "where": "any",
@@ -569,7 +712,7 @@ The fixed twin differs only in the consumer's lock, which now goes through
 `lockAccount` and so has the same key as everyone else:
 
 ```json
-{ "op": "lock", "kind": "advisory",
+{ "op": "lock", "kind": "key",
   "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "decision.accountId"}]},
   "at": "src/accounts/account-lock.ts:8:9", "via": ["src/risk/risk-decisions.consumer.ts:22:13"] }
 ```
@@ -586,6 +729,8 @@ reads LOCKED and writes SUSPENDED, `unlockExpired` writes ACTIVE at
 the IR, and why each of its rules keeps the contract.
 
 ## Limits of v1
+
+Most of these are limits of the v1 adapters, not of the IR.
 
 - Only `status` fields and the `Int` fields promises name are tracked, one row
   per entity.

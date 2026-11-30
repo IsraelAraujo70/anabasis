@@ -69,8 +69,14 @@ impl fmt::Display for Verdict {
     }
 }
 
+/// The version of the JSON report (`check --format json`), in its `check`
+/// field. `docs/formats.md` says when it goes up.
+pub const VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
+    /// [`VERSION`].
+    pub check: u32,
     pub checker: String,
     pub entities: Vec<EntityReport>,
     /// User promises, in the promises file's order.
@@ -122,6 +128,9 @@ impl Report {
 #[derive(Debug, Clone, Serialize)]
 pub struct EntityReport {
     pub entity: String,
+    /// The entity's status field in `schema.prisma`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<Loc>,
     pub processes: usize,
     pub instances: u32,
     /// Distinct states of the model, from the last (complete) run.
@@ -376,6 +385,7 @@ pub fn entity_report(
     }
     EntityReport {
         entity: entity.name.clone(),
+        at: entity.status.as_ref().map(|s| s.at.clone()),
         processes: model.procs.len(),
         instances: model.instances,
         states: exploration.distinct,

@@ -2,7 +2,7 @@
 //! are ids, names are structured, early exits are still there, and nothing
 //! has been pruned yet. `finalize` turns it into `ir::Op`.
 
-use crate::ir::{CmpOp, CreateStatus, Loc, OnNoMatch, To, Where};
+use crate::ir::{CmpOp, CreateStatus, Isolation, Loc, OnNoMatch, To, Where};
 
 pub type BindId = usize;
 pub type ExitId = u32;
@@ -197,12 +197,12 @@ pub enum IOp {
         row: IRow,
         site: Site,
     },
-    LockAdvisory {
+    LockKey {
         key: IKey,
         site: Site,
     },
     Tx {
-        isolation: String,
+        isolation: Isolation,
         wrapper: Option<String>,
         site: Site,
         body: Vec<IOp>,

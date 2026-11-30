@@ -27,6 +27,131 @@ TLA+ is an intermediate format; nobody has to read it.
 
 Every design decision that conflicts with this contract loses.
 
+## Quickstart
+
+From nothing to a first verdict in about ten minutes, most of it compiling.
+You need Rust 1.98 or later ([rustup](https://rustup.rs)), Node 24 and git.
+The steps run on [`examples/quickstart`](examples/quickstart), a small
+invoicing backend with one bug planted in it; to run them on your own
+project, use its path instead (the directory with `prisma/schema.prisma`).
+CI follows this section, command by command, and fails when its output
+stops matching what is shown here.
+
+<!-- quickstart:begin -->
+
+**1. Install** anabasis and the model checker it runs. Until the first
+release is tagged and the [Install](#install) commands work, anabasis
+builds from source:
+
+<!-- quickstart: skip CI runs on its own checkout of the repository -->
+```sh
+git clone https://github.com/IsraelAraujo70/anabasis
+cd anabasis
+```
+
+<!-- quickstart: run -->
+```sh
+cargo install --path crates/anabasis --locked
+npm install -g everystate@0.4.4
+```
+
+If `npm install -g` fails with `EACCES` (Node from a system package), install
+Node with a version manager such as nvm, or point npm at a directory you own
+(`npm config set prefix ~/.local`, with `~/.local/bin` on your `PATH`).
+`ANABASIS_EVERYSTATE` can also name the everystate binary directly.
+
+**2. Initialize the project.** `init` writes `anabasis.d.ts` and a starter
+`anabasis.promises.ts` (add both to your `tsconfig` `include`; the sample
+already has them), and `anabasis.trace.ts`, which you can ignore until you
+want [trace conformance](#usage). It never touches your code.
+
+<!-- quickstart: run -->
+```sh
+anabasis init examples/quickstart
+```
+
+**3. Say which statuses are final.** The schema cannot tell anabasis that
+a paid or voided invoice must stay that way; `anabasis.toml` does. On your
+project, name each model with a `status` enum and its terminal statuses.
+
+<!-- quickstart: run -->
+```sh
+cat > examples/quickstart/anabasis.toml <<'EOF'
+[entities.Invoice]
+terminal = ["PAID", "VOID"]
+EOF
+```
+
+**4. Check.** anabasis extracts every entry point that touches the invoice
+status, builds a model of them running concurrently, and checks the five
+[built-in promises](corpus/README.md#the-promises) on it. It exits 1,
+because one is broken:
+
+<!-- quickstart: run exit=1 -->
+```sh
+anabasis check examples/quickstart
+```
+
+<!-- quickstart: output -->
+```text
+Invoice (4 processes, 2 concurrent runs each; 5 states, 6 everystate runs, 0.2 s)
+  terminal-is-final         violated
+    src/invoices/invoices.service.ts:27:24  VOID -> PAID
+      how VOID -> PAID happens:
+         1. InvoicesController.create #1: creates the Invoice row as DRAFT
+            at src/invoices/invoices.service.ts:10:12
+         2. InvoicesController.void #1: writes DRAFT -> VOID (committed)
+            at src/invoices/invoices.service.ts:39:26
+         3. InvoicesController.pay #1: writes VOID -> PAID (committed)
+            at src/invoices/invoices.service.ts:27:24
+  transition-is-guarded     holds
+  no-stale-transition       holds
+  no-dead-state             holds
+  follows-transition-table  n/a (no transition table is declared)
+```
+
+**5. Read the counterexample.** Each step is a request, with the line that
+ran. `pay` only refuses a draft, so a payment for an invoice that was voided
+marks it paid. Allow only an issued invoice:
+
+<!-- quickstart: patch examples/quickstart -->
+```diff
+--- a/src/invoices/invoices.service.ts
++++ b/src/invoices/invoices.service.ts
+@@ -27,3 +27,3 @@
+     const paid = await this.prisma.invoice.updateMany({
+-      where: { id, status: { not: InvoiceStatus.DRAFT } },
++      where: { id, status: InvoiceStatus.ISSUED },
+       data: { status: InvoiceStatus.PAID },
+```
+
+**6. Check again.** Every promise holds, and the command exits 0:
+
+<!-- quickstart: run -->
+```sh
+anabasis check examples/quickstart
+```
+
+<!-- quickstart: output -->
+```text
+Invoice (4 processes, 2 concurrent runs each; 5 states, 5 everystate runs, 0.1 s)
+  terminal-is-final         holds
+  transition-is-guarded     holds
+  no-stale-transition       holds
+  no-dead-state             holds
+  follows-transition-table  n/a (no transition table is declared)
+```
+
+<!-- quickstart:end -->
+
+On your own project the report may end with a **Not covered** list: code
+anabasis does not understand, with file and line, modelled as "anything may
+happen" or left out, and said so, never dropped.
+Next: write promises of your own about counters and balances, run `check
+--changed origin/main` in CI, or `watch` while you edit ([Usage](#usage)).
+A false alarm or a pattern anabasis should understand is worth an
+[issue](https://github.com/IsraelAraujo70/anabasis/issues/new/choose).
+
 ## Status
 
 v1 targets NestJS + Prisma + Postgres. It checks five built-in promises on every
@@ -64,6 +189,11 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
   not, names the step, the statement's file:line and what the model allowed
   there ([how, and what it cannot see](docs/model.md#trace-conformance)).
   Every corpus scenario's trace conforms to its own twin's models in CI.
+- **v1.0, stable formats and SARIF**: done. Every JSON document carries its
+  format's version, with a written rule for when it goes up
+  ([`docs/formats.md`](docs/formats.md)) and a [`CHANGELOG.md`](CHANGELOG.md);
+  `check --format sarif` puts each violation on its TypeScript line in
+  GitHub code scanning, counterexample included.
 - **v1.0, distribution**: in review. Prebuilt binaries per platform on
   GitHub Releases, `cargo install anabasis`, an npm package that brings the
   binary and a pinned everystate, and a GitHub Action
@@ -105,6 +235,7 @@ jobs:
 anabasis init path/to/project                       # anabasis.d.ts, anabasis.trace.ts and a starter anabasis.promises.ts
 anabasis check path/to/project                      # every promise, with counterexamples
 anabasis check path/to/project --format json        # the same, every counterexample included
+anabasis check path/to/project --format sarif       # SARIF 2.1.0, for GitHub code scanning
 anabasis check path/to/project --out models/        # keep the generated .tla and .cfg
 anabasis check path/to/project --checker tlc        # TLC instead of everystate
 anabasis check path/to/project --changed origin/main # only entities this branch changed
@@ -202,9 +333,12 @@ crates/corpus     loads the corpus and checks that its expectations point at rea
 npm/              the npm package: a launcher, one package per platform binary
 action.yml        the GitHub Action
 corpus/           the acceptance corpus (TypeScript, pnpm workspace)
+examples/         the sample backend the quickstart runs on
 docs/plan.md      scope, stack, milestones, risks, decisions
 docs/roadmap.md   the phases after M4, in order, with what ends each one
 docs/ir.md        the intermediate representation
+docs/formats.md   the output formats, their versions, and the SARIF mapping
+CHANGELOG.md      what changed, milestone by milestone
 docs/model.md     the TLA+ model built from it, and why it keeps the contract
 ```
 
@@ -217,6 +351,8 @@ cargo build && cd corpus && docker compose up -d --wait && pnpm install && pnpm 
 
 `cargo test` needs everystate. With `ANABASIS_TLC_JAR` set it also runs every
 model on TLC and checks that both agree; CI requires it.
+
+Contributing, the test rules and how a new pattern enters: [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## License
 

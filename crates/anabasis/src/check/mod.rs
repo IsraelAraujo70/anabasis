@@ -8,6 +8,7 @@ mod guarded;
 pub mod model;
 pub mod report;
 pub(crate) mod run;
+pub mod sarif;
 pub(crate) mod tla;
 mod value;
 
@@ -216,7 +217,7 @@ fn names(ops: &[Op], entity: &str) -> bool {
             ..
         } => e == entity,
         Op::Lock {
-            lock: Lock::Advisory { key },
+            lock: Lock::Key { key },
             ..
         } => match key {
             Key::Unknown => false,
@@ -302,6 +303,7 @@ pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremen
     }
     Ok(Incremental {
         report: Report {
+            check: report::VERSION,
             checker: opts.checker.name().into(),
             entities,
             promises,

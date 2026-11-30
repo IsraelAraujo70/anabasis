@@ -243,6 +243,36 @@ previous one red.
   - CI runs conform on every scenario's traces, own twin and the negative
     pairs, and the step was seen failing on broken code before it was
     trusted.
+- **v1.0, a stack-neutral IR (IR v4, issue #28).** The IR, the model and the
+  checker speak of entities, states, statements, transactions, isolation
+  levels and locks in generic terms; NestJS, Prisma and Postgres enter as
+  adapters with a module each ([`ir.md`](ir.md#adapters)). It is a
+  refactor: nothing a user sees in a verdict changes. Acceptance:
+  - the IR carries `"ir": 4`, and none of its keys or fixed values names a
+    framework, ORM or database: isolation levels are the SQL standard's in
+    snake case, the advisory lock is a `key` lock, and Kafka and BullMQ
+    triggers are `message` triggers whose `transport` says which (a label for
+    the report, like an entity's name);
+  - every `expected-ir.json` differs from its v3 form only by the version and
+    those renames, and a script that applies the renames to the v3 files
+    gives the v4 files exactly;
+  - no corpus verdict, violation location, offending transition, state count
+    (everystate and TLC), not-covered entry or conformance result changes:
+    no `expected.toml` changes and the whole suite with TLC is green;
+  - `src/adapter/` holds the framework (`nestjs`), data-access (`prisma`)
+    and database (`postgres`) adapters, the framework and the database behind
+    a trait each; `ir`, `check` and the model side of `conform` name no
+    stack, and everything the extractor and the trace reader know about
+    NestJS decorators, Prisma's names and Postgres' SQL is reached through an
+    adapter module;
+  - the database comes from the data-access adapter (Prisma's `datasource`),
+    and a database with no adapter is an error naming it, not analysed with
+    Postgres' rules (a test shows it);
+  - [`ir.md`](ir.md) describes the generic IR and what each of the three
+    adapters supplies, and the decision table says how the v1.x patterns
+    (several rows and foreign keys, related-row promises, `Decimal`, ambient
+    transactions, catch paths, outbox, leases, unique keys) enter v4 by
+    adding fields, not by renaming or reshaping these.
 - **After v1, refinement.** A person writes a small spec of the intent; the
   compiler extracts the model from the code; the checker proves every behaviour
   of the extracted model is allowed by the spec.
@@ -322,7 +352,15 @@ previous one red.
 | Rows | Every row of an entity some query found or changed is checked on its own, as the tracked row: statements on other rows leave the run, as they leave the model | 2026-11-30, M5 |
 | Where a transaction's commit goes in the trace | At its last statement, as the model folds it there; a transaction that creates the row also gets the model's pause at its commit | 2026-11-30, M5 |
 | Failures the code does not show (serialization, deadlock, unique violation) | The run stopped before the transaction (or the statement), as in the model: its statements leave the trace, and the report notes it | 2026-11-30, M5 |
+| How the output formats are versioned | Each JSON document opens with a field named after its format holding its version (`ir`, `check`, `conform`, `watch`), as the IR already did; the version goes up on any change to the shape, an added field included, never on free-text wording ([formats.md](formats.md)). Not one number for all formats (they change apart), not semver strings (nothing to say beyond "same shape or not") | 2026-11-30, v1.0 (#20) |
+| What a SARIF log holds | One result per violation at its line (one per write, its transitions as `codeFlows`), not-covered entries as warnings, notes on an entity or promise as `note` results (rule `caveat`), and the whole JSON report in the run's `properties`, so nothing the text report shows is missing. User promises are rules `promise/<name>`. Paths relative to the git repository's root. `--changed` with SARIF is refused: code scanning would close the alerts of the entities not checked | 2026-11-30, v1.0 (#18) |
+| Where the SARIF proof runs | A workflow on pull requests from this repository only, on buggy cases 02, 06 and 09 and a fixture; not on `main`, where the planted bugs would stay open alerts in the Security tab | 2026-11-30, v1.0 (#18) |
 | What `--changed` compares with | The merge base of REF and `HEAD`, from a copy of the whole tree made through a temporary index (the repository and its worktrees are not touched). Unchanged entities are listed, not reported; a base that cannot be read, or holds a submodule inside the project, means checking everything | 2026-11-30, M3 |
+| Stack-neutral IR (v4) | Renames only: isolation in the SQL standard's names in snake case, the advisory lock a `key` lock, Kafka and BullMQ triggers `message` triggers with `transport` and `channel` (an unnamed transport leaves `transport` out). `status.enum`, `fields`, `generated` and the `uncovered` texts stay: they are generic already, or quote the user's code. Every `expected-ir.json` is its v3 form with the renames ([ir.md](ir.md#what-changed-from-v3-and-why)) | 2026-11-30, #28 |
+| What `isolation` records | The level the database runs, not the spelling the code used: the data-access adapter reads the level asked for, the database adapter gives its default for none and the level it really runs (Postgres: `ReadUncommitted` is `read_committed`, `Snapshot` is `unknown`). The model needs no adapter: only `serializable` is atomic, under the standard's meaning | 2026-11-30, #28 |
+| Where the database comes from | The data-access adapter's schema (Prisma's `datasource` `provider`). A provider with no database adapter, or no datasource, is an error naming it: before v4 a MySQL or CockroachDB schema was checked with Postgres' rules in silence, which could pass a race. Undo: map those providers to `POSTGRES` in `adapter::prisma::database` | 2026-11-30, #28 (comment on #33) |
+| Where the adapters sit in the code | `src/adapter/`: `nestjs` behind `Framework`, `postgres` behind `Database`, `prisma` (schema, names, datasource) as plain functions; the Prisma call layer stays in `extract/prisma.rs`, since it walks the interpreter's values. The data-access trait waits for a second library (v2.1) to show the seam; `check` and the model side of `conform` take no adapter; `conform`'s trace reader takes the `Database` | 2026-11-30, #28 |
+| How v1.x patterns enter v4 | By new fields and operations, never by renaming these: several rows per entity (#39) add `relations` (field, target entity, referenced field) and a row bound in `anabasis.toml`, and `row` gains a selector by a foreign key or a composite unique key (the row object already maps fields to names); related-row promises (#40) add aggregate terms to `holds` (`count`, `sum`, `all`, `exists`, each with the entity, the relation and a `where`); `Decimal` (#38) adds a `type` to each entry of `fields` (`int` when absent, `decimal` with a scale; values stay integers, scaled); unique keys (#41) add `unique` to the entity and a duplicate-key outcome to `create`; enum discriminators (#36) add enum fields to `fields` with their values, and compare-and-set adds a `where` against a bind; ambient transactions (#37) are a `transaction` with `wrapper` (a configured wrapper kind), and catch paths a new `try` op with `body` and `catch`; outbox (#45) adds to a `message` trigger the entity whose create sends it, matched by `channel`; leases (#46) add a clock value; a `delete` op (the research note) replaces the `havoc` of a delete. Readers deny unknown fields, so each addition bumps `ir`, and old fields keep their meaning | 2026-11-30, #28 |
 | How the npm package brings the binary | `optionalDependencies` on one package per platform (`anabasis-linux-x64`, ...), each holding one binary, as esbuild and Biome do; the `anabasis` package is a launcher. No download at install time: it works with `--ignore-scripts` and pnpm's blocked install scripts, offline from a lockfile, and npm checks each tarball's integrity. The binaries are checked against the SHA-256 their build recorded before they are packed | 2026-11-30, v1.0 |
 | everystate: bundled or a separate install | The npm package depends on everystate at the exact version CI runs (0.4.4) and hands its native binary to anabasis through `ANABASIS_EVERYSTATE`: one `npm install` gives a working check. Its binary is not copied into ours. `cargo install` and the archives leave it a separate install at the version the README names | 2026-11-30, v1.0 |
 | Linux binaries | Static musl (`x86_64` and `aarch64-unknown-linux-musl`): one binary runs on any glibc and on Alpine. The code has no C dependency | 2026-11-30, v1.0 |
