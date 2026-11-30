@@ -1204,11 +1204,35 @@ fn a_promise_no_row_in_the_range_keeps_is_an_error() {
     assert!(err.contains("nothing could be checked"), "{err}");
 }
 
-/// An uncommitted value that leaves the range cannot be followed to its
-/// commit, so the promise is checked on it there (line 12). From a balance
-/// of 3, the debit stays in the range and the commit breaks it (line 13).
+/// `name`: `bal <= ceiling`.
+fn ceiling(name: &str, ceiling: i64) -> Value {
+    json!({"name": name, "entity": "Acct", "at": "anabasis.promises.ts:1:1",
+           "holds": {"cmp": [{"field": "bal"}, "<=", ceiling]}})
+}
+
+/// One refinement as the tests compare it: range before, range after, the
+/// lines that asked for it.
+type Round = ((i64, i64), (i64, i64), Vec<u32>);
+
+/// The refinements of the report of `name`.
+fn refinements(report: &Report, name: &str) -> Vec<Round> {
+    report
+        .promises
+        .iter()
+        .find(|p| p.promise == name)
+        .unwrap_or_else(|| panic!("no report for {name}"))
+        .refinements
+        .iter()
+        .map(|r| (r.from, r.to, r.at.iter().map(|l| l.line).collect()))
+        .collect()
+}
+
+/// A debit of 5 from 0 leaves -5 uncommitted, outside the range -2..6. The
+/// model used to stop there and assume the run commits it (a violation at
+/// line 12). Refinement follows the run further: it adds 1 and commits -4,
+/// which breaks the promise at line 13, where the commit is folded.
 #[test]
-fn an_uncommitted_value_past_the_range_is_checked_where_it_leaves() {
+fn an_uncommitted_value_past_the_range_is_followed_to_its_commit() {
     let ir = acct(
         vec![floor("bal-floor", 0)],
         vec![
@@ -1230,9 +1254,127 @@ fn an_uncommitted_value_past_the_range_is_checked_where_it_leaves() {
     let (report, s) = user_check(&ir);
     assert_eq!(
         verdict_of(&s, "bal-floor"),
-        (Verdict::Violated, vec![12, 13]),
+        (Verdict::Violated, vec![13]),
         "{}",
         check::report::render(&report)
+    );
+    assert_eq!(
+        refinements(&report, "bal-floor"),
+        vec![((-2, 6), (-10, 14), vec![12])]
+    );
+}
+
+/// Corpus case 42: a top-up adds an input inside a transaction, reads the
+/// row back and throws (rolling back) when it is over the limit. From 1, a
+/// top-up of 6 makes 7, outside -2..6: before refinement the model stopped
+/// there and reported a violation the rollback rules out. The same top-up
+/// without a transaction, undone by a second write, commits 7 for everyone
+/// to see: refinement never touches that violation, which a committed value
+/// raised.
+#[test]
+fn a_value_past_the_range_is_followed_to_its_rollback() {
+    let top_up = |in_tx: bool| {
+        let mut body = vec![
+            acct_write(json!("any"), json!([]), json!({"add": "body.amt"}), 13),
+            acct_read("again", 14),
+        ];
+        let over = cmp(json!("again.bal"), ">", json!(5));
+        if in_tx {
+            body.push(throw_if(over, 15));
+            vec![
+                throw_if(cmp(json!("body.amt"), "<=", json!(0)), 11),
+                tx("ReadCommitted", 12, body),
+            ]
+        } else {
+            body.push(json!({"op": "if", "cond": over, "at": at(15), "then": [
+                acct_write(json!("any"), json!([]), json!({"sub": "body.amt"}), 16),
+            ]}));
+            let mut ops = vec![throw_if(cmp(json!("body.amt"), "<=", json!(0)), 11)];
+            ops.extend(body);
+            ops
+        }
+    };
+    let project = |in_tx: bool| {
+        acct(
+            vec![ceiling("bal-limit", 5)],
+            vec![
+                process(
+                    "Acct.open",
+                    1,
+                    vec![
+                        throw_if(
+                            json!({"or": [cmp(json!("body.bal"), "<=", json!(0)),
+                                          cmp(json!("body.bal"), ">", json!(5))]}),
+                            2,
+                        ),
+                        acct_create(json!("body.bal"), 4),
+                    ],
+                ),
+                process("Acct.topUp", 10, top_up(in_tx)),
+            ],
+        )
+    };
+
+    let (report, s) = user_check(&project(true));
+    assert_eq!(
+        verdict_of(&s, "bal-limit"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+    assert_eq!(
+        refinements(&report, "bal-limit"),
+        vec![((-2, 6), (-10, 14), vec![13])]
+    );
+
+    let (report, s) = user_check(&project(false));
+    assert_eq!(
+        verdict_of(&s, "bal-limit"),
+        (Verdict::Violated, vec![13]),
+        "{}",
+        check::report::render(&report)
+    );
+    assert_eq!(refinements(&report, "bal-limit"), vec![]);
+}
+
+/// Refinement stops after `MAX_REFINEMENTS` rounds: a debit of 1000 leaves
+/// every range the refinements reach, and the violation it raises is
+/// reported as before, with a note that says why.
+#[test]
+fn refinement_stops_at_its_limit() {
+    let ir = acct(
+        vec![floor("bal-floor", 0)],
+        vec![
+            process("Acct.open", 1, vec![acct_create(json!(0), 2)]),
+            process(
+                "Acct.batch",
+                10,
+                vec![tx(
+                    "ReadCommitted",
+                    11,
+                    vec![
+                        acct_write(json!("any"), json!([]), json!({"sub": 1000}), 12),
+                        acct_write(json!("any"), json!([]), json!({"add": 1000}), 13),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Violated, vec![12]),
+        "{}",
+        check::report::render(&report)
+    );
+    let rounds = refinements(&report, "bal-floor");
+    assert_eq!(rounds.len(), check::MAX_REFINEMENTS, "{rounds:?}");
+    let notes = &report.promises[0].notes;
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("uncommitted value outside") && n.contains(&at(12))),
+        "{notes:?}"
     );
 }
 

@@ -304,6 +304,37 @@ Acceptance:
   with the rule mutated. The outbox and external calls as events (#45)
   build on these declarations.
 
+#### Refinement (#24): acceptance
+
+Status: the range part is implemented (phase A); the expected IR of case 42
+waits for the neutral IR (#28). How it works, and why it keeps the
+contract, in [`model.md`](model.md#refinement).
+
+- A user-promise violation that only an uncommitted value outside the
+  followed range raised is refined: the range computed values are followed
+  in widens (inputs and other chosen values keep theirs) and the promise is
+  checked again, at most `MAX_REFINEMENTS` (3) times; past that, the
+  violation is reported as before, with a note.
+- The report lists every refinement (range before and after, the
+  statements that asked for it), in text and JSON.
+- `docs/model.md` states the soundness argument: refinement removes only
+  the assumption that a run commits a value it holds, never a step of the
+  code.
+- Corpus case `42-cegar-voucher-top-up`: the fixed twin (a top-up checked
+  after its write and rolled back) was a false alarm on main, from the
+  range; it passes with one refinement, and the buggy twin (the excess
+  committed, then undone by a second write) stays violated at the same
+  line. Both reproduce on Postgres, and their traces conform.
+- `tests/model.rs`, hand-written IR: a value followed to its rollback (and
+  the non-transactional twin untouched), a value followed to its commit
+  (the violation moves to the commit), and the limit. Each was seen
+  failing with the rule mutated: no refinement, refining every violation,
+  the followed range ignored, inputs widened with it, the limit off by one.
+- Same verdicts and state counts on everystate and TLC.
+- Not in #24: reintroducing a filter the IR dropped. The IR does not keep
+  those filters; once it does (#28, #42), that refinement needs its own
+  corpus case (decision in `plan.md`).
+
 ### v1.x, richer promises and real-backend patterns
 
 Real NestJS + Prisma backends state their invariants over more than one row

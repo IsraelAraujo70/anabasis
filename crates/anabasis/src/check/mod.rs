@@ -30,6 +30,9 @@ use model::Target;
 pub const DEFAULT_INSTANCES: u32 = 2;
 /// The range of values when `anabasis.toml` does not say.
 pub const DEFAULT_VALUES: (i64, i64) = (-2, 2);
+/// How many times a user promise's model is refined before a violation that
+/// depends on the range is reported as it is.
+pub const MAX_REFINEMENTS: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -334,15 +337,38 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
     let start = Instant::now();
     let entity = slice.entity();
     if let (Some(promise), Some(values)) = (slice.promise(), slice.values) {
-        let model = model::compile(
+        let mut model = model::compile(
             &slice.ir,
             entity,
             slice.instances,
             values,
             Target::Promise(promise),
         );
-        let exploration = run::explore(&model, dir, checker)
-            .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
+        // Refinement (`docs/model.md`): a violation only an uncommitted value
+        // outside the followed range raised may be a run the model stopped
+        // too early. Follow computed values further and check again, a
+        // bounded number of times.
+        let mut refinements = Vec::new();
+        let mut runs = 0;
+        let exploration = loop {
+            let mut exploration = run::explore(&model, dir, checker)
+                .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
+            runs += exploration.runs;
+            let suspects = report::uncommitted_only(&exploration);
+            if suspects.is_empty() || refinements.len() == MAX_REFINEMENTS {
+                exploration.runs = runs;
+                break exploration;
+            }
+            let (lo, hi) = model.follow;
+            let width = hi.saturating_sub(lo).max(1);
+            let to = (lo.saturating_sub(width), hi.saturating_add(width));
+            refinements.push(report::Refinement {
+                from: model.follow,
+                to,
+                at: suspects,
+            });
+            model.follow = to;
+        };
         // No state at all: no row in the range keeps the promise, so nothing
         // was checked. Never a pass.
         if exploration.distinct == 0 {
@@ -359,6 +385,7 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
             promise,
             &model,
             &exploration,
+            refinements,
             start.elapsed(),
         )));
     }
