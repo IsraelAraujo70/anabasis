@@ -1,5 +1,9 @@
 # IR, version 4
 
+The version is the `ir` field; when it goes up is in
+[`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
+[`CHANGELOG.md`](../CHANGELOG.md).
+
 The IR is the boundary between the extractor (TypeScript and a schema in) and
 the generator (TLA+ out). It is JSON, and it names no framework, ORM or
 database: it speaks of entities and their states, statements, transactions,
