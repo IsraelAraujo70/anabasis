@@ -1920,7 +1920,8 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
 #[test]
 fn a_lock_taken_after_the_read_protects_nothing_the_code_tested() {
     let open = process("Acct.open", 1, vec![acct_create(json!(1), 2)]);
-    let lock = json!({"op": "lock", "kind": "row", "entity": "Acct", "row": {"id": "id"}, "at": at(13)});
+    let lock =
+        json!({"op": "lock", "kind": "row", "entity": "Acct", "row": {"id": "id"}, "at": at(13)});
     let debit = |read_in_tx: bool| {
         let read = vec![
             acct_read("a", 14),
@@ -2002,7 +2003,10 @@ fn a_catch_path_is_one_more_branch_after_the_read() {
         offending(&report, Promise::TransitionIsGuarded),
         vec![(16, String::new())]
     );
-    let report = check(&ir(&["id"], vec![create, charge(json!({"in": ["NEW"]})), webhook]));
+    let report = check(&ir(
+        &["id"],
+        vec![create, charge(json!({"in": ["NEW"]})), webhook],
+    ));
     for promise in [
         Promise::TerminalIsFinal,
         Promise::TransitionIsGuarded,
