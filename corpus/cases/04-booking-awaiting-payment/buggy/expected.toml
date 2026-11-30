@@ -23,13 +23,20 @@ file = "prisma/schema.prisma"
 line = 12
 snippet = "AWAITING_PAYMENT"
 state = "AWAITING_PAYMENT"
+# The webhook finds a booking by paymentIntentId, which only the write that
+# sets AWAITING_PAYMENT gives a value (#36: `set_later`), so it never finds
+# one in PENDING either: CONFIRMED and COMPLETED are never reached.
+[[promises.no-dead-state.at]]
+file = "prisma/schema.prisma"
+line = 13
+snippet = "CONFIRMED"
+state = "CONFIRMED"
+[[promises.no-dead-state.at]]
+file = "prisma/schema.prisma"
+line = 15
+snippet = "COMPLETED"
+state = "COMPLETED"
 
 [promises.follows-transition-table]
 verdict = "n/a"
 why = "No transition table is declared."
-
-
-[[known_misses]]
-promise = "no-dead-state"
-why = """
-CONFIRMED and COMPLETED are unreachable in practice too: the webhook matches on paymentIntentId, which is only ever set in the same write that sets AWAITING_PAYMENT. Seeing that needs paymentIntentId in the model; the v1 abstraction drops it and keeps PENDING -> CONFIRMED as possible. The verdict is still right."""

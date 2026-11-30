@@ -192,8 +192,10 @@ promises at that step, on the status the writer sees.
 - **`no-dead-state`**: every status is reached by some step, and every
   non-terminal status has a transition out. Unlike the others, this asks
   whether something *can* happen, so a model with more behaviours than the
-  code can say "holds" when the code has a dead state (case 04 has a known
-  one). A violation is always real for the model; a pass is not a proof.
+  code can say "holds" when the code has a dead state (case 04 had one
+  until #36 let the model see that its webhook cannot find a booking before
+  checkout gives it a payment reference). A violation is always real for
+  the model; a pass is not a proof.
 - **`transition-is-guarded`** is decided on the IR, write by write: the
   write's `where` constrains the status, or the write runs in a transaction
   that took a lock on its row (or a lock with a constant key) before a read
