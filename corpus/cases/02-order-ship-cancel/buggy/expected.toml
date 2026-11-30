@@ -1,0 +1,55 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+ship and cancel each read the order and then write by id. Under READ COMMITTED the read takes no lock, so either write can land on a status the other execution (or the carrier webhook) already made terminal."""
+[[promises.terminal-is-final.at]]
+file = "src/orders/orders.service.ts"
+line = 21
+snippet = "data: { status: OrderStatus.SHIPPED }"
+transition = "CANCELLED -> SHIPPED"
+[[promises.terminal-is-final.at]]
+file = "src/orders/orders.service.ts"
+line = 32
+snippet = "data: { status: OrderStatus.CANCELLED }"
+transition = "DELIVERED -> CANCELLED"
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = """
+Both writes filter on id only, and the transaction around them holds no lock."""
+[[promises.transition-is-guarded.at]]
+file = "src/orders/orders.service.ts"
+line = 21
+snippet = "tx.order.update({ where: { id }"
+[[promises.transition-is-guarded.at]]
+file = "src/orders/orders.service.ts"
+line = 32
+snippet = "tx.order.update({ where: { id }"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = """
+ship decides on PAID and writes after cancel moved the order on; cancel decides on PENDING or PAID and writes after ship (and the carrier) moved it on."""
+[[promises.no-stale-transition.at]]
+file = "src/orders/orders.service.ts"
+line = 21
+snippet = "data: { status: OrderStatus.SHIPPED }"
+transition = "CANCELLED -> SHIPPED"
+[[promises.no-stale-transition.at]]
+file = "src/orders/orders.service.ts"
+line = 32
+snippet = "data: { status: OrderStatus.CANCELLED }"
+transition = "DELIVERED -> CANCELLED"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+

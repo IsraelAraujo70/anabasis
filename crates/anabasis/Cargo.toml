@@ -1,0 +1,14 @@
+[package]
+name = "anabasis"
+description = "Derives TLA+ models from a NestJS + Prisma backend and model-checks promises about it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap.workspace = true
+
+[lints]
+workspace = true

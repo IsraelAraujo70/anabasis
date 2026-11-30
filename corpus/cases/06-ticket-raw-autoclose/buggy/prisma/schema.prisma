@@ -1,0 +1,25 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum TicketStatus {
+  OPEN
+  WAITING_ON_CUSTOMER
+  RESOLVED
+  CLOSED
+  SPAM
+}
+
+model Ticket {
+  id        String       @id @default(uuid())
+  subject   String
+  requester String
+  status    TicketStatus @default(OPEN)
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+}

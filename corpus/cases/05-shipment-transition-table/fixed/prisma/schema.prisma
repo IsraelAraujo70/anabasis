@@ -1,0 +1,26 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum ShipmentStatus {
+  LABEL_CREATED
+  IN_TRANSIT
+  OUT_FOR_DELIVERY
+  DELIVERED
+  RETURNED
+  LOST
+}
+
+model Shipment {
+  id           String         @id @default(uuid())
+  orderRef     String
+  trackingCode String         @unique
+  status       ShipmentStatus @default(LABEL_CREATED)
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+}

@@ -1,0 +1,33 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "violated"
+why = """
+Checkout moves bookings to AWAITING_PAYMENT and nothing moves them out: the payment webhook still expects PENDING, from before AWAITING_PAYMENT existed."""
+[[promises.no-dead-state.at]]
+file = "prisma/schema.prisma"
+line = 12
+snippet = "AWAITING_PAYMENT"
+state = "AWAITING_PAYMENT"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+
+[[known_misses]]
+promise = "no-dead-state"
+why = """
+CONFIRMED and COMPLETED are unreachable in practice too: the webhook matches on paymentIntentId, which is only ever set in the same write that sets AWAITING_PAYMENT. Seeing that needs paymentIntentId in the model; the v1 abstraction drops it and keeps PENDING -> CONFIRMED as possible. The verdict is still right."""
