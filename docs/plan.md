@@ -243,6 +243,36 @@ previous one red.
   - CI runs conform on every scenario's traces, own twin and the negative
     pairs, and the step was seen failing on broken code before it was
     trusted.
+- **v1.0, a stack-neutral IR (IR v4, issue #28).** The IR, the model and the
+  checker speak of entities, states, statements, transactions, isolation
+  levels and locks in generic terms; NestJS, Prisma and Postgres enter as
+  adapters with a module each ([`ir.md`](ir.md#adapters)). It is a
+  refactor: nothing a user sees in a verdict changes. Acceptance:
+  - the IR carries `"ir": 4`, and none of its keys or fixed values names a
+    framework, ORM or database: isolation levels are the SQL standard's in
+    snake case, the advisory lock is a `key` lock, and Kafka and BullMQ
+    triggers are `message` triggers whose `transport` says which (a label for
+    the report, like an entity's name);
+  - every `expected-ir.json` differs from its v3 form only by the version and
+    those renames, and a script that applies the renames to the v3 files
+    gives the v4 files exactly;
+  - no corpus verdict, violation location, offending transition, state count
+    (everystate and TLC), not-covered entry or conformance result changes:
+    no `expected.toml` changes and the whole suite with TLC is green;
+  - `src/adapter/` holds the framework (`nestjs`), data-access (`prisma`)
+    and database (`postgres`) adapters, the framework and the database behind
+    a trait each; `ir`, `check` and the model side of `conform` name no
+    stack, and everything the extractor and the trace reader know about
+    NestJS decorators, Prisma's names and Postgres' SQL is reached through an
+    adapter module;
+  - the database comes from the data-access adapter (Prisma's `datasource`),
+    and a database with no adapter is an error naming it, not analysed with
+    Postgres' rules (a test shows it);
+  - [`ir.md`](ir.md) describes the generic IR and what each of the three
+    adapters supplies, and the decision table says how the v1.x patterns
+    (several rows and foreign keys, related-row promises, `Decimal`, ambient
+    transactions, catch paths, outbox, leases, unique keys) enter v4 by
+    adding fields, not by renaming or reshaping these.
 - **After v1, refinement.** A person writes a small spec of the intent; the
   compiler extracts the model from the code; the checker proves every behaviour
   of the extracted model is allowed by the spec.
