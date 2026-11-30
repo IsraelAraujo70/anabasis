@@ -15,9 +15,9 @@ use oxc_span::{GetSpan, Span};
 
 use super::interp::lower_first;
 use super::prisma::{CLIENT_DB_METHODS, MODEL_METHODS, WRITE_METHODS};
-use super::sql::{RawClass, classify};
 use super::value::{ClassRef, Func, FuncKind, Instance, Unresolved, Value};
 use super::{Extractor, Frame};
+use crate::adapter::{Framework, RawStatement};
 use crate::ir::Uncovered;
 use crate::project::Project;
 
@@ -290,20 +290,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// The last net: a write to a tracked entity that no entry point reached
     /// is not in the model, and the report must say so.
     /// Code that may run without being one of the recognized entry points:
-    /// methods with decorators v1 does not read (`@OnEvent`, `@Interval`,
-    /// `@Process`, ...), Nest lifecycle hooks, and module-level statements.
+    /// methods with decorators the framework adapter does not read
+    /// (`@OnEvent`, `@Interval`, `@Process`, ...), its lifecycle hooks, and
+    /// module-level statements.
     /// When it reaches the database, it is not in the model.
     pub(crate) fn report_unrecognized_entry_points(
         &mut self,
         processed: &HashSet<(usize, String)>,
     ) {
-        const LIFECYCLE: [&str; 5] = [
-            "onModuleInit",
-            "onApplicationBootstrap",
-            "onModuleDestroy",
-            "beforeApplicationShutdown",
-            "onApplicationShutdown",
-        ];
+        let lifecycle = self.framework.lifecycle_hooks();
         for file in 0..self.p.files.len() {
             for class in super::top_level_classes(self.p, file) {
                 let cref = ClassRef { file, class };
@@ -365,7 +360,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             let label = text.split('(').next().unwrap_or(text).trim().to_owned();
                             format!("the `{label}` method")
                         }
-                        None if LIFECYCLE.contains(&name.as_str()) => {
+                        None if lifecycle.contains(&name.as_str()) => {
                             "the lifecycle hook".to_owned()
                         }
                         None => continue,
@@ -462,8 +457,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             continue;
                         }
                         format!(
-                            "writes {} but no recognized entry point reaches it (controller route, Kafka or BullMQ handler, cron): not in the model",
-                            self.ents[entity].name
+                            "writes {} but no recognized entry point reaches it ({}): not in the model",
+                            self.ents[entity].name,
+                            self.framework.entry_points()
                         )
                     }
                     SiteKind::Raw(text) => {
@@ -474,8 +470,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             .collect();
                         let writes = match text {
                             Some(text) => matches!(
-                                classify(&text, &tables),
-                                RawClass::Update(_) | RawClass::OtherWrite(_) | RawClass::Anything
+                                self.p.database.classify(&text, &tables),
+                                RawStatement::Update(_)
+                                    | RawStatement::OtherWrite(_)
+                                    | RawStatement::Anything
                             ),
                             None => true,
                         };

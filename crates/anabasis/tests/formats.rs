@@ -123,7 +123,16 @@ fn the_ir_carries_its_version() {
         0,
     );
     let wallet = opens_with_version(&wallet, "ir");
-    same_shape("ir", &[ir, wallet]);
+    // 03: a message trigger and a lock on a computed key.
+    let keys = run(
+        &[
+            "extract".as_ref(),
+            corpus("03-account-lock-keys", "buggy").as_os_str(),
+        ],
+        0,
+    );
+    let keys = opens_with_version(&keys, "ir");
+    same_shape("ir", &[ir, wallet, keys]);
 }
 
 #[test]

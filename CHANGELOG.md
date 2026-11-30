@@ -7,6 +7,22 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### v1.0, stack-neutral IR (#56)
+
+**Formats**
+
+- IR **v4**: the IR names no framework, ORM or database. Isolation levels
+  use the SQL standard's names in snake case (`read_committed`, ...,
+  `unknown`); the `advisory` lock is `key`; the `kafka`, `bullmq` and
+  `event` triggers are `message`, with `transport` and `channel`. Renames
+  only: no corpus verdict moved. See
+  [`ir.md`](docs/ir.md#what-changed-from-v3-and-why).
+
+**Added**
+
+- NestJS, Prisma and Postgres enter as adapters
+  (`crates/anabasis/src/adapter/`).
+
 ### v1.0, stable formats and SARIF (#53; issues #20, #18)
 
 **Formats**
@@ -17,7 +33,6 @@ a change to a format's version is always listed here, under **Formats**.
 - The conform report (`conform --format json`) carries `conform`: **1**.
 - Each line of `watch --format json` carries `watch`: **1** (its report
   carries `check`).
-- The IR keeps `ir`: **3**, unchanged.
 - [`docs/formats.md`](docs/formats.md) writes down when a version goes up:
   any change to a format's shape (a field added, removed, renamed or
   retyped, a value added to a closed set, a changed meaning), not the

@@ -16,6 +16,7 @@ use miette::{Report as Error, miette};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::adapter::Database;
 use crate::check::model::{self, Model, Target};
 use crate::check::{Slice, slices, tla};
 use crate::ir::Ir;
@@ -28,6 +29,9 @@ use trace::{Event, EventKind};
 pub struct Options {
     /// The everystate binary.
     pub everystate: PathBuf,
+    /// The database the trace ran on (from the project's data-access
+    /// adapter): what a raw statement and a failed one mean.
+    pub database: &'static dyn Database,
     /// The bounds `anabasis.toml` gives `check`.
     pub instances: u32,
     pub values: (i64, i64),
@@ -123,8 +127,8 @@ pub struct Leaves {
 /// Checks every row the trace touched against the model of every slice.
 pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result<Report, Error> {
     let index = Index::new(ir);
-    let mapping = map::map(events, ir, root, &index).map_err(|e| miette!("{e}"))?;
-    let failed = observe::failed(events);
+    let mapping = map::map(events, ir, root, &index, opts.database).map_err(|e| miette!("{e}"))?;
+    let failed = observe::failed(events, opts.database);
     let mut report = Report {
         conform: VERSION,
         queries: events
@@ -195,6 +199,7 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
                 mapping: &mapping,
                 index: &index,
                 ir,
+                database: opts.database,
                 model: &model,
                 failed: &failed,
                 root,
@@ -329,6 +334,7 @@ fn check_row(
         mapping,
         index,
         ir,
+        database: opts.database,
         model: &first,
         failed,
         root,

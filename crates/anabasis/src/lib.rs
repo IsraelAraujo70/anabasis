@@ -8,6 +8,7 @@
 //! a user writes in `anabasis.promises.ts` ([`promises`]), each checked on a
 //! model of its own slice.
 
+pub mod adapter;
 pub mod check;
 mod config;
 pub mod conform;
@@ -17,7 +18,6 @@ pub mod ir;
 pub mod mermaid;
 mod project;
 pub mod promises;
-mod schema;
 pub mod watch;
 
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ use oxc_allocator::Allocator;
 /// Extracts the IR of the project at `dir`: the directory holding
 /// `prisma/schema.prisma` and (optionally) `anabasis.toml`.
 pub fn extract(dir: &Path) -> Result<ir::Ir, Report> {
-    load(dir).map(|(ir, _)| ir)
+    load(dir).map(|loaded| loaded.ir)
 }
 
 /// Extracts the project at `dir` and checks every promise with `checker`,
@@ -38,7 +38,7 @@ pub fn check_project(
     checker: check::Checker,
     out: Option<PathBuf>,
 ) -> Result<check::Report, Report> {
-    let (ir, config) = load(dir)?;
+    let Loaded { ir, config, .. } = load(dir)?;
     check::check(&ir, &options(checker, &config, out)?)
 }
 
@@ -52,12 +52,12 @@ pub fn check_changed(
     out: Option<PathBuf>,
     rev: &str,
 ) -> Result<check::Report, Report> {
-    let (ir, config) = load(dir)?;
+    let Loaded { ir, config, .. } = load(dir)?;
     let opts = options(checker, &config, out)?;
     let base = git::snapshot(dir, rev)?;
     let read = match &base.incomplete {
         Some(why) => Err(miette!("{why}")),
-        None => load(&base.project).and_then(|(ir, config)| {
+        None => load(&base.project).and_then(|Loaded { ir, config, .. }| {
             let opts = options(opts.checker.clone(), &config, None)?;
             let slices = check::slices(&ir, opts.instances, opts.values);
             Ok(check::Baseline::unchecked(slices))
@@ -103,7 +103,11 @@ pub fn conform_project(
     trace: &Path,
     out: Option<PathBuf>,
 ) -> Result<conform::Report, Report> {
-    let (ir, config) = load(dir)?;
+    let Loaded {
+        ir,
+        config,
+        database,
+    } = load(dir)?;
     let root = dir
         .canonicalize()
         .map_err(|e| miette!("cannot open project {}: {e}", dir.display()))?;
@@ -119,6 +123,7 @@ pub fn conform_project(
         &events,
         &conform::Options {
             everystate: bin,
+            database,
             instances: instances(&config)?,
             values: values(&config)?,
             out,
@@ -159,13 +164,24 @@ fn instances(config: &config::Config) -> Result<u32, Report> {
     }
 }
 
-fn load(dir: &Path) -> Result<(ir::Ir, config::Config), Report> {
+/// A project read: its IR, its configuration, and its database adapter.
+struct Loaded {
+    ir: ir::Ir,
+    config: config::Config,
+    database: &'static dyn adapter::Database,
+}
+
+fn load(dir: &Path) -> Result<Loaded, Report> {
     let allocator = Allocator::default();
     let project = project::Project::load(&allocator, dir)?;
     check_config(&project)?;
     let promises = promises::read(&project)?;
     let ir = extract::extract(&project, &promises)?;
-    Ok((ir, project.config))
+    Ok(Loaded {
+        ir,
+        database: project.database,
+        config: project.config,
+    })
 }
 
 /// Writes `anabasis.d.ts` (the declarations the promises file is checked
