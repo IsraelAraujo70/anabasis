@@ -1,8 +1,11 @@
 name: Code scanning
 
-# Runs `anabasis check --format sarif` on a buggy corpus case and uploads the
-# log, so its planted bugs show as code-scanning alerts on the pull request:
-# the end-to-end proof of `--format sarif` (docs/formats.md#sarif).
+# Runs `anabasis check --format sarif` on projects with planted bugs and
+# uploads each log to code scanning: the end-to-end proof that GitHub takes
+# the logs and places each alert on its line (docs/formats.md#sarif).
+# Code scanning annotates a pull request only on lines it changes, so on a
+# pull request that does not touch these projects the alerts are listed
+# under the analysis, not in the diff.
 # Pull requests only: on `main` the planted bugs would sit as open alerts in
 # the Security tab for good.
 
@@ -22,6 +25,22 @@ jobs:
     permissions:
       contents: read
       security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Writes that break built-in promises.
+          - name: corpus-02
+            project: corpus/cases/02-order-ship-cancel/buggy
+          # Raw SQL: a not-covered warning next to the violations.
+          - name: corpus-06
+            project: corpus/cases/06-ticket-raw-autoclose/buggy
+          # User promises: related locations, and caveat notes.
+          - name: corpus-09
+            project: corpus/cases/09-wallet-close-deposit/buggy
+          # A counterexample whose first step has no place in the code.
+          - name: no-create
+            project: crates/anabasis/tests/fixtures/sarif-no-create
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -31,17 +50,21 @@ jobs:
           node-version: 24
       - run: npm install -g everystate@0.4.4
       - run: cargo build --locked
-      # Exit 1 (a promise is violated) is what this case must give; 0 or 2
-      # fails the job.
+      # Every project here has a violation: exit 1 and at least one error
+      # result, or the job fails.
       - name: anabasis check --format sarif
         run: |
           set +e
-          ./target/debug/anabasis check corpus/cases/02-order-ship-cancel/buggy --format sarif > anabasis.sarif
+          ./target/debug/anabasis check "${{ matrix.project }}" --format sarif > anabasis.sarif
           code=$?
           set -e
           echo "exit code: $code"
           test "$code" -eq 1
-      - uses: github/codeql-action/upload-sarif@v4
+          jq -r '.runs[0].results[] | "\(.level) \(.ruleId) \(.locations[0].physicalLocation.artifactLocation.uri):\(.locations[0].physicalLocation.region.startLine)"' anabasis.sarif
+          test "$(jq '[.runs[0].results[] | select(.level == "error")] | length' anabasis.sarif)" -gt 0
+      # A pull request from a fork gets a read-only token: it cannot upload.
+      - if: github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: anabasis.sarif
-          category: anabasis-corpus
+          category: anabasis-${{ matrix.name }}

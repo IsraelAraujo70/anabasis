@@ -84,8 +84,14 @@ pub fn sarif_root(dir: &Path) -> Result<check::sarif::Root, Report> {
     let project = dir
         .canonicalize()
         .map_err(|e| miette!("cannot open project {}: {e}", dir.display()))?;
-    let root = git::toplevel(&project).unwrap_or_else(|| project.clone());
-    Ok(check::sarif::Root::new(&root, &project))
+    Ok(match git::toplevel(&project)? {
+        Some(root) => check::sarif::Root::new(&root, &project, None),
+        None => check::sarif::Root::new(
+            &project,
+            &project,
+            Some("the project is in no git repository: paths are relative to the project".into()),
+        ),
+    })
 }
 
 /// Checks the runs recorded in the trace at `trace` (written by

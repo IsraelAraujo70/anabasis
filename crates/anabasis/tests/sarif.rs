@@ -11,7 +11,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use anabasis_corpus::{cases_dir, load};
-use common::{BIN, TempDir, UNGUARDED_SEND, copy_fixture, edit};
+use common::{BIN, TempDir, copy_fixture};
 use serde_json::{Value, json};
 
 fn repo() -> PathBuf {
@@ -76,7 +76,7 @@ fn points_at(loc: &Value, prefix: &str, at: &Value) -> bool {
         return loc.get("physicalLocation").is_none();
     }
     let p = &loc["physicalLocation"];
-    p["artifactLocation"]["uri"] == format!("{prefix}{file}")
+    p["artifactLocation"]["uri"] == format!("{prefix}{file}").replace(' ', "%20")
         && p["artifactLocation"]["uriBaseId"] == "SRCROOT"
         && p["region"]["startLine"] == line
         && p["region"]["startColumn"] == column.max(1)
@@ -207,6 +207,21 @@ fn complete(log: &Value, prefix: &str, name: &str) {
             assert!(message_has(&r, &f["trace"]), "{name}: {r}");
         }
     }
+    // Every note of an entity or a promise is also a `note` result at it,
+    // so code scanning shows it when every promise holds.
+    for (group, at) in [("entities", "at"), ("promises", "at")] {
+        for x in report[group].as_array().unwrap_or(&vec![]) {
+            for n in x["notes"].as_array().unwrap_or(&vec![]) {
+                let n = n.as_str().expect("a note");
+                let r = find("caveat", &x[at], &|r| {
+                    r["message"]["text"]
+                        .as_str()
+                        .is_some_and(|m| m.ends_with(n))
+                });
+                assert_eq!(r["level"], "note", "{name}");
+            }
+        }
+    }
     for u in report["uncovered"].as_array().expect("uncovered") {
         let r = find("not-covered", &u["at"], &|r| {
             r["message"]["text"]
@@ -259,11 +274,8 @@ fn complete(log: &Value, prefix: &str, name: &str) {
         let uri = r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
             .as_str()
             .expect("a result has a file");
-        assert!(
-            root.join(uri).is_file(),
-            "{name}: {} is not a file",
-            root.join(uri).display()
-        );
+        let path = root.join(uri.replace("%20", " "));
+        assert!(path.is_file(), "{name}: {} is not a file", path.display());
     }
 }
 
@@ -344,25 +356,75 @@ fn the_report_in_the_log_is_the_json_report() {
     );
 }
 
+/// A copy of `fixtures/sarif-no-create` (nothing creates Invoice, and
+/// `send` is unguarded: a counterexample that starts with the row already
+/// there, and an entity note) at `<tmp>/<sub>`.
+fn no_create(dir: &TempDir, sub: &str) -> PathBuf {
+    let app = dir.0.join(sub);
+    copy_fixture("sarif-no-create", &app);
+    app.canonicalize().expect("the copy")
+}
+
 #[test]
-fn outside_a_repository_paths_start_at_the_project() {
+fn outside_a_repository_paths_start_at_the_project_and_the_log_says_so() {
     common::require_everystate();
     let dir = TempDir::new("sarif-outside");
-    let app = dir.0.join("app");
-    copy_fixture("two-entities", &app);
-    let (file, from, to) = UNGUARDED_SEND;
-    edit(&app.join(file), from, to);
+    let app = no_create(&dir, "app");
     let (log, code) = check(&app, "sarif");
     assert_eq!(code, 1);
     assert!(invalid(&log).is_empty(), "{:?}", invalid(&log));
-    complete(&log, "", "two-entities");
+    complete(&log, "", "sarif-no-create");
+    let text = log.to_string();
+    assert!(
+        text.contains("\"1. (start): the Invoice row exists with status VOID\""),
+        "{text}"
+    );
+    assert!(text.contains("in no git repository"), "{text}");
     let uris: Vec<&Value> = log["runs"][0]["results"]
         .as_array()
         .expect("results")
         .iter()
         .map(|r| &r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"])
         .collect();
-    assert!(uris.contains(&&json!(file)), "{uris:?}");
+    assert!(
+        uris.contains(&&json!("src/invoices.controller.ts")),
+        "{uris:?}"
+    );
+}
+
+#[test]
+fn inside_a_repository_paths_start_at_its_root_percent_encoded() {
+    common::require_everystate();
+    let dir = TempDir::new("sarif-repo");
+    let app = no_create(&dir, "my app");
+    let git = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&dir.0)
+        .status()
+        .expect("git runs");
+    assert!(git.success());
+    let (log, _) = check(&app, "sarif");
+    assert!(invalid(&log).is_empty(), "{:?}", invalid(&log));
+    complete(&log, "my app/", "sarif-no-create in a repository");
+    let text = log.to_string();
+    assert!(
+        text.contains("\"my%20app/src/invoices.controller.ts\""),
+        "{text}"
+    );
+    assert!(!text.contains("in no git repository"), "{text}");
+}
+
+#[test]
+fn sarif_refuses_a_partial_check() {
+    let out = Command::new(BIN)
+        .arg("check")
+        .arg(repo().join("corpus/cases/02-order-ship-cancel/buggy"))
+        .args(["--changed", "HEAD", "--format", "sarif"])
+        .output()
+        .expect("the binary runs");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("close their alerts"));
 }
 
 /// The schema check is not vacuous: logs broken in ways a reader would

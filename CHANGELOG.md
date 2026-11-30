@@ -7,12 +7,13 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
-### v1.0, stable formats and SARIF (#20, #18)
+### v1.0, stable formats and SARIF (#53; issues #20, #18)
 
 **Formats**
 
 - The check report (`check --format json`) carries its version in a new
-  first field, `check`: **1**.
+  first field, `check`: **1**. Each entity's report also gives `at`, its
+  status field in `schema.prisma`.
 - The conform report (`conform --format json`) carries `conform`: **1**.
 - Each line of `watch --format json` carries `watch`: **1** (its report
   carries `check`).
@@ -27,14 +28,19 @@ a change to a format's version is always listed here, under **Formats**.
 - `check --format sarif`: a SARIF 2.1.0 log for code scanning. Each
   violation is an error at its TypeScript line (a dead status at its line in
   `schema.prisma`) with every counterexample in the message and as a
-  `codeFlow`; every not-covered entry is a warning; notes are notifications;
-  the whole JSON report rides in the run's properties. Paths start at the
-  git repository's root.
+  `codeFlow`; every not-covered entry is a warning; every note on an entity
+  or a promise is a `note` result (rule `caveat`), so a pass with limits
+  still shows; the whole JSON report rides in the run's properties. Paths
+  start at the git repository's root (a submodule's superproject),
+  percent-encoded. `--changed` with `--format sarif` is refused: code
+  scanning would close the alerts of the entities not checked.
 - `tests/sarif.rs` validates the log of every corpus project against the
   official schema and checks nothing of the report is missing;
-  `tests/formats.rs` checks every version field against `docs/formats.md`.
-- `.github/workflows/sarif.yml` uploads the log of a buggy corpus case on
-  every pull request.
+  `tests/formats.rs` checks every version field against `docs/formats.md`
+  and pins each format's key paths per version, so a shape change without
+  a bump fails.
+- `.github/workflows/sarif.yml` uploads the logs of three buggy corpus
+  cases and a fixture on every pull request from this repository.
 
 ### M5, trace conformance (#34)
 
@@ -47,14 +53,18 @@ a change to a format's version is always listed here, under **Formats**.
   call path, and what the model allowed there. Exits 0, 1 or 2.
 - Every corpus scenario records the trace of both twins; CI checks each
   against its own twin's models and the buggy runs against the fixed twins'.
-- Rows a test made outside traced code may start in any state; bounds are
-  widened to fit a trace and the report says so; queries outside the IR
-  that can change what a model tracks are errors, the others are counted.
+- Every checked row may start in any state (a test may make rows outside
+  traced code); bounds are widened to fit a trace and the report says so; a
+  query outside the IR that can change what a model tracks makes the trace
+  not conform (outside the IR), the others are counted as ignored; a
+  statement whose row the trace cannot tell makes the verdict inconclusive,
+  never a pass.
 - Fix: each TLC run gets its own temporary directory, so parallel runs do
   not share the standard modules TLC extracts.
-- Two review rounds closed false conformances (nested-write havocs sharing
-  a key, rows only an `updateMany` by id touched, stale unique-field
-  history, rows another client made).
+- Two review rounds closed false conformances: a nested write's havoc of
+  the other model, filed at the write's own place, hid the entity's own
+  write; rows only an `updateMany` by id touched; stale unique-field
+  history; rows another client made.
 
 ### Roadmap (#8)
 
@@ -137,7 +147,11 @@ a change to a format's version is always listed here, under **Formats**.
   pattern comes out silently.
 - Own Prisma schema parser.
 
-### Plan (#2, #3)
+### Icon and logo (#3)
+
+- `assets/icon.svg` and `assets/logo.svg`.
+
+### Plan (#2)
 
 - `docs/plan.md`: how anabasis decides what to model, v1 scope, stack,
   milestones with acceptance tests, risks, and the decision table.

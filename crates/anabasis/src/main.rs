@@ -166,6 +166,14 @@ fn main() -> ExitCode {
             format,
             changed,
         } => {
+            if changed.is_some() && matches!(format, CheckFormat::Sarif) {
+                // Code scanning would read the entities left unchecked as
+                // fixed and close their alerts.
+                eprintln!(
+                    "--format sarif needs the full check: with --changed, the entities not checked would have no results, and code scanning would close their alerts as fixed"
+                );
+                return ExitCode::from(2);
+            }
             let report = checker.checker().and_then(|c| match &changed {
                 Some(rev) => anabasis::check_changed(&project, c, out, rev),
                 None => anabasis::check_project(&project, c, out),

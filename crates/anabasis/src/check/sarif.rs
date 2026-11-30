@@ -20,6 +20,10 @@ const SCHEMA: &str =
 /// The base id paths are relative to; `originalUriBaseIds` says where it is.
 const ROOT: &str = "SRCROOT";
 const NOT_COVERED: &str = "not-covered";
+/// A note on an entity or a user promise: a `note` result at the entity's
+/// status field or the promise, so code scanning shows it even when every
+/// promise holds.
+const CAVEAT: &str = "caveat";
 const HELP: &str =
     "https://github.com/IsraelAraujo70/anabasis/blob/main/corpus/README.md#the-promises";
 
@@ -29,18 +33,21 @@ const HELP: &str =
 pub struct Root {
     /// `file://` URI of the root, ending in `/`.
     pub uri: String,
-    /// The project's directory relative to the root, ending in `/`; empty
-    /// when the project is the root.
+    /// The project's directory relative to the root, percent-encoded,
+    /// ending in `/`; empty when the project is the root.
     pub prefix: String,
+    /// Why the paths do not start where a reader would expect, when they
+    /// do not: a notification of the log.
+    pub note: Option<String>,
 }
 
 impl Root {
     /// `root` and `project` must be absolute, `project` inside `root`.
-    pub fn new(root: &Path, project: &Path) -> Root {
+    pub fn new(root: &Path, project: &Path, note: Option<String>) -> Root {
         let rel = project.strip_prefix(root).unwrap_or(Path::new(""));
         let mut prefix = String::new();
         for part in rel.components() {
-            prefix.push_str(&part.as_os_str().to_string_lossy());
+            prefix.push_str(&encode(&part.as_os_str().to_string_lossy()));
             prefix.push('/');
         }
         let mut uri = String::from("file://");
@@ -52,7 +59,7 @@ impl Root {
         if !uri.ends_with('/') {
             uri.push('/');
         }
-        Root { uri, prefix }
+        Root { uri, prefix, note }
     }
 }
 
@@ -113,6 +120,12 @@ pub fn render(report: &Report, root: &Root) -> Value {
             "defaultConfiguration": { "level": "error" },
         }));
     }
+    rules.push(json!({
+        "id": CAVEAT,
+        "name": CAVEAT,
+        "shortDescription": { "text": "A limit on what a verdict covers, such as a row that may start in any state or a value that left the checked range." },
+        "defaultConfiguration": { "level": "note" },
+    }));
     rules.push(json!({
         "id": NOT_COVERED,
         "name": NOT_COVERED,
@@ -226,7 +239,34 @@ pub fn render(report: &Report, root: &Root) -> Value {
         }));
     }
 
+    for p in &report.promises {
+        for n in &p.notes {
+            results.push(json!({
+                "ruleId": CAVEAT,
+                "ruleIndex": index(CAVEAT),
+                "level": "note",
+                "message": { "text": format!("{} on {} ({}): {n}", p.promise, p.entity, p.verdict) },
+                "locations": [location(root, &p.at, None)],
+                "properties": { "entity": p.entity, "promise": p.promise },
+            }));
+        }
+    }
+    for e in &report.entities {
+        let Some(at) = &e.at else { continue };
+        for n in &e.notes {
+            results.push(json!({
+                "ruleId": CAVEAT,
+                "ruleIndex": index(CAVEAT),
+                "level": "note",
+                "message": { "text": format!("{}: {n}", e.entity) },
+                "locations": [location(root, at, None)],
+                "properties": { "entity": e.entity },
+            }));
+        }
+    }
+
     let mut notes: Vec<String> = report.notes.clone();
+    notes.extend(root.note.clone());
     for p in &report.promises {
         notes.extend(
             p.notes

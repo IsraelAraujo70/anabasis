@@ -19,7 +19,12 @@ format; its value is the format's version.
 The IR's fields and its history (v0 to v3) are in [`ir.md`](ir.md). A
 watch line holds a check report, which carries its own `check` field.
 `tests/formats.rs` runs the binary and checks each field against this
-table, so a bump that skips the table fails the tests.
+table, so a bump that skips the table fails the tests. It also pins each
+format's shape for its version: every key path of real outputs (arrays
+collapsed) in `tests/fixtures/formats/<field>-v<version>.keys`. A field
+added, removed or renamed fails that test until the version goes up and
+the new shape is pinned (`ANABASIS_UPDATE_KEYS=1 cargo test --test
+formats`).
 
 ## When a version goes up
 
@@ -50,7 +55,9 @@ shape.
 log with one run, for GitHub code scanning
 (`github/codeql-action/upload-sarif`) or any other SARIF reader. It exits as
 `check` does: 0 when every promise holds, 1 when one is violated, 2 on an
-error. Its shape is SARIF's; what anabasis puts in it (rule ids, result
+error. `--changed` with `--format sarif` is an error (exit 2): the
+entities left unchecked would have no results, and code scanning would
+close their alerts as fixed. Its shape is SARIF's; what anabasis puts in it (rule ids, result
 `properties`, the report in the run's `properties`) follows the rule above
 under the `check` version.
 
@@ -63,7 +70,8 @@ under the `check` version.
 | a status no run reaches, or one with no way out (`no-dead-state`) | an `error` result at the status in `prisma/schema.prisma` |
 | a step that breaks a user promise | an `error` result at the step, with the promise's line as a related location and the counterexample in the message and a `codeFlow` |
 | a not-covered entry | a `warning` result, rule `not-covered`, at its line |
-| notes, unchanged entities (`--changed`) | the invocation's `toolExecutionNotifications`, and an entity's or promise's notes also in its results' messages |
+| a note on an entity or a user promise (a row that may start in any state, a value that left the range) | a `note` result, rule `caveat`, at the entity's status field in `schema.prisma` or at the promise, so code scanning shows it even when every promise holds; also in the messages of that entity's or promise's results, and in the notifications |
+| notes about the run, where the paths start | the invocation's `toolExecutionNotifications` |
 | everything else (verdicts that hold or do not apply, states, runs, time, slice sizes) | the whole JSON report in `runs[0].properties.report` |
 
 A counterexample's first step may have no place in the code (the row
@@ -72,13 +80,21 @@ and no file.
 
 Paths are relative to the root of the git repository holding the project
 (`uriBaseId` `SRCROOT`, which `originalUriBaseIds` points at), so code
-scanning finds the files when the project is a subdirectory; outside a git
-repository they are relative to the project. Columns count characters
+scanning finds the files when the project is a subdirectory; in a
+submodule, the root of its outermost superproject. Paths are
+percent-encoded (a space is `%20`). Outside a git repository they are
+relative to the project, and a notification says so; git failing for any
+other reason (a repository it refuses to read, such as one owned by another
+user in a container) is an error, not paths quietly relative to the
+project. Columns count characters
 (`columnKind` `unicodeCodePoints`), as everywhere in anabasis.
 
 `tests/sarif.rs` validates the log of every corpus project against the
 official SARIF 2.1.0 schema (stored in `tests/fixtures`, from OASIS), and
-checks that every location and every counterexample step of the JSON report
-is in the log. The workflow `.github/workflows/sarif.yml` uploads the log of
-a buggy corpus case on every pull request, so its violations show as
-code-scanning alerts there.
+checks that every location, counterexample step and note of the JSON report
+is in the log. The workflow `.github/workflows/sarif.yml` uploads, on every
+pull request from this repository, the logs of three buggy corpus cases
+(02 built-in promises, 06 a not-covered entry, 09 user promises and
+caveats) and of `tests/fixtures/sarif-no-create` (a counterexample starting
+with no place in the code). Code scanning annotates a pull request only on
+the lines it changes; elsewhere the alerts are listed under the analysis.

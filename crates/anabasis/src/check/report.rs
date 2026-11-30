@@ -128,6 +128,9 @@ impl Report {
 #[derive(Debug, Clone, Serialize)]
 pub struct EntityReport {
     pub entity: String,
+    /// The entity's status field in `schema.prisma`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<Loc>,
     pub processes: usize,
     pub instances: u32,
     /// Distinct states of the model, from the last (complete) run.
@@ -382,6 +385,7 @@ pub fn entity_report(
     }
     EntityReport {
         entity: entity.name.clone(),
+        at: entity.status.as_ref().map(|s| s.at.clone()),
         processes: model.procs.len(),
         instances: model.instances,
         states: exploration.distinct,

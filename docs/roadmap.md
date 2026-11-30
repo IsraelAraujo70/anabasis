@@ -120,13 +120,16 @@ SARIF (#18):
   location and every trace step of the JSON report appears in the results;
 - paths are relative to the root of the git repository holding the
   project (to the project when there is none), so code scanning finds the
-  file;
+  file; `--changed` with `--format sarif` is refused, since code scanning
+  would close the alerts of the entities left unchecked;
+- a note on an entity or a promise (a pass with limits) is a `note`
+  result, so code scanning shows it even when nothing is violated;
 - a test validates the log of every corpus case against the official
   SARIF 2.1.0 schema, and is seen failing on a broken log;
-- a workflow runs `check --format sarif` on a buggy corpus case on every
-  pull request and uploads the log with `github/codeql-action/upload-sarif`;
-  the violations show as code-scanning alerts on this repository's pull
-  request.
+- a workflow runs `check --format sarif` on buggy corpus cases on every
+  pull request and uploads the logs with `github/codeql-action/upload-sarif`;
+  the violations show as code-scanning alerts, and as annotations on the
+  lines a pull request changes, on this repository's pull request.
 
 ## v1.x, the outside world and scale
 
