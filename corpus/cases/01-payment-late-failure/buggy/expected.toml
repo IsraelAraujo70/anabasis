@@ -1,5 +1,7 @@
 # What `anabasis check` must report for this project. The corpus tests check
 # every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
 
 uncovered = []
 
@@ -11,7 +13,7 @@ A late payment.failed retry lands after the refund. The guard `notIn: ['CAPTURED
 file = "src/payments/provider-webhook.controller.ts"
 line = 35
 snippet = "this.prisma.payment.updateMany({"
-transition = "REFUNDED -> FAILED"
+transitions = ["REFUNDED -> FAILED"]
 
 [promises.transition-is-guarded]
 verdict = "holds"

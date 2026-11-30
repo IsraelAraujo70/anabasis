@@ -1,5 +1,7 @@
 # What `anabasis check` must report for this project. The corpus tests check
 # every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
 
 uncovered = []
 
@@ -23,5 +25,5 @@ The delivered handler writes its own guard instead of going through moveShipment
 file = "src/shipments/carrier-events.processor.ts"
 line = 32
 snippet = "this.prisma.shipment.updateMany({"
-transition = "IN_TRANSIT -> DELIVERED"
+transitions = ["IN_TRANSIT -> DELIVERED"]
 

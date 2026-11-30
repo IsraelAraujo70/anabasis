@@ -78,8 +78,11 @@ pub struct Location {
     pub line: usize,
     /// Text that must appear on that line, so the location cannot drift.
     pub snippet: String,
-    /// The offending transition, `FROM -> TO`, for write locations.
-    pub transition: Option<String>,
+    /// For a write: every offending transition (`FROM -> TO`) the v1 model can
+    /// produce there. Left out when the model's write is "any status", which
+    /// can produce more than the code really does.
+    #[serde(default)]
+    pub transitions: Vec<String>,
     /// The offending status, for `no-dead-state`.
     pub state: Option<String>,
 }

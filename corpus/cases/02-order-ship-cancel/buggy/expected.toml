@@ -1,5 +1,7 @@
 # What `anabasis check` must report for this project. The corpus tests check
 # every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
 
 uncovered = []
 
@@ -11,12 +13,12 @@ ship and cancel each read the order and then write by id. Under READ COMMITTED t
 file = "src/orders/orders.service.ts"
 line = 21
 snippet = "data: { status: OrderStatus.SHIPPED }"
-transition = "CANCELLED -> SHIPPED"
+transitions = ["CANCELLED -> SHIPPED", "DELIVERED -> SHIPPED"]
 [[promises.terminal-is-final.at]]
 file = "src/orders/orders.service.ts"
 line = 32
 snippet = "data: { status: OrderStatus.CANCELLED }"
-transition = "DELIVERED -> CANCELLED"
+transitions = ["DELIVERED -> CANCELLED"]
 
 [promises.transition-is-guarded]
 verdict = "violated"
@@ -39,12 +41,12 @@ ship decides on PAID and writes after cancel moved the order on; cancel decides 
 file = "src/orders/orders.service.ts"
 line = 21
 snippet = "data: { status: OrderStatus.SHIPPED }"
-transition = "CANCELLED -> SHIPPED"
+transitions = ["CANCELLED -> SHIPPED", "DELIVERED -> SHIPPED"]
 [[promises.no-stale-transition.at]]
 file = "src/orders/orders.service.ts"
 line = 32
 snippet = "data: { status: OrderStatus.CANCELLED }"
-transition = "DELIVERED -> CANCELLED"
+transitions = ["SHIPPED -> CANCELLED", "DELIVERED -> CANCELLED"]
 
 [promises.no-dead-state]
 verdict = "holds"

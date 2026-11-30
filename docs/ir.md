@@ -35,7 +35,12 @@ behaviour the code can have).
    time, and the recognized operations never let one row's status decide
    another's. So the model holds one row per entity and every operation
    targets it or does nothing. The IR still records the row expression of every
-   operation (`"row": "id"`), because lock keys are compared through it.
+   operation (`"row": "id"`, or `"*"` for a bulk `updateMany` whose `where`
+   names no row), because lock keys are compared through it. When the id comes
+   from `@default(uuid())` (every corpus model), no execution can hold the id
+   before the `create` that makes it, so a `FOR UPDATE` always finds the row and
+   the model takes its row lock unconditionally. A client-supplied id would
+   break that: `FOR UPDATE` on a row that does not exist yet locks nothing.
 4. **Locks are modeled only when recognized.** A lock only removes
    interleavings, so dropping one keeps the model sound (it can cause a false
    alarm, never a false pass). `SELECT ... FOR UPDATE` excludes every write to

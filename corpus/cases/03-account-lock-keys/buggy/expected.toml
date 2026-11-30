@@ -1,5 +1,7 @@
 # What `anabasis check` must report for this project. The corpus tests check
 # every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
 
 uncovered = []
 
@@ -18,12 +20,12 @@ The risk consumer locks `hashtext(id)` while every other writer locks `hashtext(
 file = "src/accounts/accounts.service.ts"
 line = 24
 snippet = "return tx.account.update({"
-transition = "SUSPENDED -> LOCKED"
+transitions = ["SUSPENDED -> LOCKED"]
 [[promises.no-stale-transition.at]]
 file = "src/accounts/accounts.service.ts"
 line = 45
 snippet = "await tx.account.update({"
-transition = "SUSPENDED -> ACTIVE"
+transitions = ["SUSPENDED -> ACTIVE"]
 
 [promises.no-dead-state]
 verdict = "holds"

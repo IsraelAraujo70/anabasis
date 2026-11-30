@@ -131,7 +131,7 @@ fn locations_point_at_the_code_they_describe() {
                 file: uncovered.file.clone(),
                 line: uncovered.line,
                 snippet: uncovered.snippet.clone(),
-                transition: None,
+                transitions: Vec::new(),
                 state: None,
             };
             check_location(&project, "uncovered", &location);
@@ -189,9 +189,11 @@ fn statuses_named_in_expectations_and_config_exist_in_the_schema() {
             .values()
             .flat_map(|e| &e.at)
             .flat_map(|l| {
-                let transition = l.transition.iter().flat_map(|t| t.split(" -> "));
-                transition
-                    .chain(l.state.as_deref())
+                let ends = l.transitions.iter().flat_map(|t| {
+                    let (from, to) = split_transition(t);
+                    [from, to]
+                });
+                ends.chain(l.state.as_deref())
                     .map(str::to_owned)
                     .collect::<Vec<_>>()
             });
@@ -203,6 +205,42 @@ fn statuses_named_in_expectations_and_config_exist_in_the_schema() {
             );
         }
     }
+}
+
+#[test]
+fn listed_transitions_change_the_status_and_terminal_ones_leave_a_terminal() {
+    for project in corpus() {
+        let terminal: BTreeSet<_> = project
+            .config
+            .entities
+            .values()
+            .flat_map(|e| &e.terminal)
+            .map(String::as_str)
+            .collect();
+        for (promise, expectation) in &project.expected.promises {
+            for transition in expectation.at.iter().flat_map(|l| &l.transitions) {
+                let (from, to) = split_transition(transition);
+                let context = format!("{} {promise}: `{transition}`", project.id());
+                assert_ne!(
+                    from, to,
+                    "{context} changes nothing, so it is not a transition"
+                );
+                if *promise == Promise::TerminalIsFinal {
+                    assert!(
+                        terminal.contains(from),
+                        "{context} does not leave a terminal status"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `"FROM -> TO"` into its two statuses.
+fn split_transition(transition: &str) -> (&str, &str) {
+    transition
+        .split_once(" -> ")
+        .unwrap_or_else(|| panic!("`{transition}` is not `FROM -> TO`"))
 }
 
 #[test]

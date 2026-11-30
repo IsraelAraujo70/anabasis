@@ -20,14 +20,15 @@ Postgres and shows the bug happening in `buggy/` and not in `fixed/`.
 ## The promises
 
 v1 checks these on every entity with a `status` enum, without the user writing
-anything. A *transition* is a write that changes the status; a write that
-leaves it as it was is not one.
+anything. A *transition* is a write that changes the status of an existing
+row; a write that leaves the status as it was is not one, and neither is a
+`create` (it sets the initial status, which `no-dead-state` uses).
 
 | Promise | Holds when |
 |---|---|
 | `terminal-is-final` | No transition leaves a terminal status. |
-| `transition-is-guarded` | Every status write enforces where it starts from: its `where` constrains `status`, or it runs in a transaction that took a lock (`FOR UPDATE`, advisory) before the read that decided it. Checked on the code alone. |
-| `no-stale-transition` | When a transition lands, the status still satisfies every condition on it that the code checked on the way there. This is "two concurrent executions do not take the same record to different states": the second one acts on a status that is gone. Checked over every interleaving. |
+| `transition-is-guarded` | Each status write, on its own, enforces where it starts from: its `where` constrains `status`, or it runs in a transaction that took a lock (`FOR UPDATE`, advisory) before the read whose status the code tested. Checked on the code alone, write by write: it asks whether a guard is there, not whether other writers respect the same lock. That second question belongs to `no-stale-transition`. |
+| `no-stale-transition` | When a transition lands, the status still satisfies every condition on it that the code tested on the way there. A write that reads PENDING, tests "PENDING or PAID" and lands on PAID is fine; one that lands on SHIPPED is stale. This is how "two concurrent executions do not take the same record to different states" is decided. Checked over every interleaving. |
 | `no-dead-state` | Every status is reachable, and every non-terminal status has a transition out. |
 | `follows-transition-table` | When the code declares a `*_PREDECESSORS` table, every transition it can make is in it. |
 

@@ -1,15 +1,16 @@
 # What `anabasis check` must report for this project. The corpus tests check
 # every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
 
 [promises.terminal-is-final]
 verdict = "violated"
 why = """
-The auto-close cron's raw UPDATE has no status filter, so it closes spam. v1 does not read SQL: it models the statement as a write of any status, which is how it finds this."""
+The auto-close cron's raw UPDATE has no status filter, so it closes spam (SPAM -> CLOSED). v1 does not read SQL and models the statement as a write of any status, so the counterexample may show any transition out of CLOSED or SPAM at this line; `transitions` is left out on purpose."""
 [[promises.terminal-is-final.at]]
 file = "src/tickets/auto-close.cron.ts"
 line = 15
 snippet = "this.prisma.$executeRaw`"
-transition = "SPAM -> CLOSED"
 
 [promises.transition-is-guarded]
 verdict = "violated"
