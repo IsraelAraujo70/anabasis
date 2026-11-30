@@ -129,7 +129,7 @@ fn any_value_ops(ops: &[Op], out: &mut BTreeSet<(String, u32)>) {
 fn every_pattern_the_extractor_does_not_understand_is_reported() {
     check_uncovered(&fixture(), 40);
     check_uncovered(&memory_fixture(), 5);
-    check_uncovered(&values_fixture(), 6);
+    check_uncovered(&values_fixture(), 9);
 }
 
 fn check_uncovered(root: &Path, at_least: usize) {
@@ -241,7 +241,7 @@ fn ops_by_line(ops: &[Op], out: &mut BTreeMap<(String, u32), Vec<serde_json::Val
 fn guards_filters_and_rows_are_never_stronger_than_the_code() {
     check_expectations(&fixture(), 14);
     check_expectations(&memory_fixture(), 4);
-    check_expectations(&values_fixture(), 2);
+    check_expectations(&values_fixture(), 4);
 }
 
 fn check_expectations(root: &Path, at_least: usize) {

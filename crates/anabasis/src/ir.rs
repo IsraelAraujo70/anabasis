@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,14 +60,57 @@ pub struct Entity {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "NumFieldRepr", into = "NumFieldRepr")]
 pub struct NumField {
     pub name: String,
     pub at: Loc,
     /// For a decimal field, the places its column keeps: the model counts
-    /// its values in units of `10^-scale`. Absent for an integer field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// its values in units of `10^-scale`. `None` for an integer field.
     pub scale: Option<u32>,
+}
+
+/// `{"name", "at"}` for an integer; `{"name", "at", "type": "decimal",
+/// "scale"}` for a decimal.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NumFieldRepr {
+    name: String,
+    at: Loc,
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    ty: Option<NumType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scale: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum NumType {
+    Decimal,
+}
+
+impl From<NumField> for NumFieldRepr {
+    fn from(f: NumField) -> Self {
+        NumFieldRepr {
+            name: f.name,
+            at: f.at,
+            ty: f.scale.map(|_| NumType::Decimal),
+            scale: f.scale,
+        }
+    }
+}
+
+impl TryFrom<NumFieldRepr> for NumField {
+    type Error = String;
+    fn try_from(r: NumFieldRepr) -> Result<Self, String> {
+        match (&r.ty, r.scale) {
+            (Some(NumType::Decimal), Some(_)) | (None, None) => Ok(NumField {
+                name: r.name,
+                at: r.at,
+                scale: r.scale,
+            }),
+            _ => Err(format!("field `{}`: a decimal has a `scale`, and only a decimal", r.name)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -605,13 +648,18 @@ impl TryFrom<KeyRepr> for Key {
 /// A number the IR can name: a literal, or a name rooted at the process
 /// inputs and binds (`"qty"`, `"product.stock"`). `"?"` is a value the
 /// extractor could not name: any value. A literal that is not an integer is
-/// `{"dec": "10.5"}`, exact, in canonical form (see [`Dec`]).
+/// `{"dec": "10.5"}`, exact, in canonical form (see [`Dec`]); a sum or a
+/// difference of two values is `{"plus": [a, b]}` or `{"minus": [a, b]}`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Val {
     Int(i64),
     Name(String),
     Dec { dec: Dec },
+    /// `a + b` (Decimal.js `.plus`), exact.
+    Plus { plus: Box<[Val; 2]> },
+    /// `a - b` (Decimal.js `.minus`; `.negated()` is `0 - a`), exact.
+    Minus { minus: Box<[Val; 2]> },
 }
 
 /// An exact decimal literal that is not an integer: digits with one `.`,

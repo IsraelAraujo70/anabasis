@@ -1,4 +1,4 @@
-# IR, version 4
+# IR, version 5
 
 The version is the `ir` field; when it goes up is in
 [`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
@@ -85,6 +85,27 @@ part each adapter supplies.
    recognized.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
+
+## What changed from v4, and why
+
+Promises over money speak of `Decimal` columns (#38, corpus case
+`27-wallet-decimal`). Both changes are additions: every v4 IR is a v5 IR
+with the version changed.
+
+1. **Decimal fields.** An entry of `fields` may be `{"name", "at", "type":
+   "decimal", "scale"}`: a decimal column that keeps `scale` places. An
+   integer field has neither key. The model counts a decimal's values as
+   integers in units of `10^-scale` ([model.md](model.md#user-promises)),
+   which Postgres adds and subtracts exactly.
+2. **Decimal literals.** A literal that is not an integer is `{"dec":
+   "10.5"}`, exact and canonical (no trailing zero, no exponent), wherever
+   an integer may be: a value, a `match`, a `set`, a promise term. It is
+   not written in units: a literal compared only with an input has no
+   column to take a scale from, so the model, which knows the unit it
+   counts, converts it. An integer stays an integer.
+3. **Sums and differences.** A value may be `{"plus": [a, b]}` or
+   `{"minus": [a, b]}` (Decimal.js `.plus`, `.minus`; `.negated()` is
+   `{"minus": [0, a]}`), followed exactly wherever a value goes.
 
 ## What changed from v3, and why
 
@@ -200,13 +221,16 @@ values in order with their locations; `default` is the state a create gets
 when it names none (or `null`); `terminal` comes from `anabasis.toml`;
 `generated` lists the unique fields no run can know before a create made the
 row (see "What changed from v1"), in schema order; `fields` lists the integer
-fields some promise names, in schema order (left out when empty).
+and decimal fields some promise names, in schema order (left out when
+empty): `{"name", "at"}` for an integer, `{"name", "at", "type": "decimal",
+"scale"}` for a decimal that keeps `scale` places.
 
 **Promise**: `{ "name", "entity", "at", "holds" }`, from
 `anabasis.promises.ts`. `holds` is `{"cmp": [a, op, b]}`, `{"not": e}`,
 `{"and": [...]}` or `{"or": [...]}`, where a term is `{"field": "<name>"}`
-(the status or a tracked field), an integer, or a status name, and `op` is
-one of `=`, `!=`, `<`, `<=`, `>`, `>=`.
+(the status or a tracked field), an integer, a decimal literal (`{"dec":
+"0.5"}`), or a status name, and `op` is one of `=`, `!=`, `<`, `<=`, `>`,
+`>=`.
 
 **Process**: an entry point that can run at any time, any number of times, with
 any input, with up to N instances at once. `id` is `Class.method`. `trigger`
@@ -267,9 +291,11 @@ Every operation also has `at`, and `via` when it was inlined.
   dropped, which only matches more rows.
 - `to` is a status or `"unknown"`; a write that leaves the status alone has
   none (it is in the IR for a tracked field it sets).
-- A **value** is an integer, or a name (see below) of an integer: an input
+- A **value** is a number: an integer, a decimal literal (`{"dec":
+  "10.5"}`), a sum or difference of two values (`{"plus": [a, b]}`,
+  `{"minus": [a, b]}`), or a name (see below) of a number: an input
   (`"qty"`, `"body.amount"`), a tracked field of a read (`"product.stock"`)
-  or of an element of a list the IR does not track. `"?"` is any integer.
+  or of an element of a list the IR does not track. `"?"` is any value.
 - `set` on a `create` gives every tracked field of the new row its value:
   what the statement says, else the schema's integer default, else `"?"`. On
   a `write` it gives each tracked field the write touches a value,
@@ -431,8 +457,13 @@ the database work they reach is `uncovered`.
 | a `model` with a field `status` typed by an `enum` | an entity; `status` names the field and the enum, `states` its values, `default` its `@default` |
 | a `model` a user promise names | an entity (with `status: null` when it has no status enum) |
 | `Int` fields a user promise names | `fields` |
+| `Decimal` fields a user promise names | `fields` with `"type": "decimal"` and the `scale` of `@db.Decimal(p, s)` (`@db.Money`: 2; none: Prisma's `Decimal(65, 30)`) |
+| `new Prisma.Decimal(x)`, `Prisma.Decimal(x)` | the value `x`; a decimal string or number is a literal |
+| `.lt`, `.lte`, `.gt`, `.gte`, `.eq` and their long names on a tracked `Decimal` field or a `Prisma.Decimal`; `.isZero()` | `cmp` (`isZero`: `= 0`). `.isNegative()` and `.isPositive()` are `"opaque"`: Decimal.js calls `-0` negative, and the model has one zero |
+| `.plus` / `.add`, `.minus` / `.sub`, `.negated()` of two numbers the IR can name | `{"plus": [a, b]}`, `{"minus": [a, b]}` (`negated`: `{"minus": [0, a]}`) |
+| any other Decimal.js method (`.mul`, `.div`, `.mod`, `.abs`, `.toDecimalPlaces`, ...), `Number(d)` | a value the extractor does not follow: `"?"` with an `uncovered` entry where a write uses it, `"opaque"` in a test |
 | `@id` / `@unique` fields with `@default(uuid())`, `cuid()`, `nanoid()` or `ulid()` that no create sets | `generated` (not `autoincrement()` or `sequence()`, whose next value anyone can guess) |
-| `create`, the `create` part of `upsert` | `create`; `set` from `data`, else an integer `@default`, else `"?"` |
+| `create`, the `create` part of `upsert` | `create`; `set` from `data` (a `Decimal` field also takes a decimal string), else a numeric `@default`, else `"?"` |
 | `findUnique(OrThrow)`, `findFirst(OrThrow)` | `read` (`on_no_match`: `throw` for the `OrThrow` forms, else `noop`) |
 | `findMany`, when a loop walks it | `read_many` |
 | `update`, `updateMany`, the `update` part of `upsert` | `write` (`on_no_match`: `throw` for `update`, `noop` for `updateMany`) |
@@ -484,7 +515,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 4,
+  "ir": 5,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -591,7 +622,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 4,
+  "ir": 5,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],

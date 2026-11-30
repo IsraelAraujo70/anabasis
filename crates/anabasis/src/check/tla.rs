@@ -616,6 +616,8 @@ impl Ssa {
                 )
             }
             NExpr::Any => self.choose("x", "Values"),
+            NExpr::Plus(ab) => format!("({} + {})", self.num(&ab[0]), self.num(&ab[1])),
+            NExpr::Minus(ab) => format!("({} - {})", self.num(&ab[0]), self.num(&ab[1])),
         }
     }
 
@@ -631,18 +633,23 @@ impl Ssa {
 
 /// A comparison of the model as a TLA+ expression, on the local record `l`.
 fn cmp_text(left: &NExpr, op: CmpOp, right: &NExpr, l: &str) -> String {
-    let side = |e: &NExpr| match e {
-        NExpr::Lit(n) => int(*n),
-        NExpr::Input(f) | NExpr::BindNum { value: f, .. } => format!("{l}.{f}"),
-        NExpr::Any => unreachable!("an unknown operand makes the test opaque"),
-    };
-    format!("{} {} {}", side(left), op_text(op), side(right))
+    fn side(e: &NExpr, l: &str) -> String {
+        match e {
+            NExpr::Lit(n) => int(*n),
+            NExpr::Input(f) | NExpr::BindNum { value: f, .. } => format!("{l}.{f}"),
+            NExpr::Plus(ab) => format!("({} + {})", side(&ab[0], l), side(&ab[1], l)),
+            NExpr::Minus(ab) => format!("({} - {})", side(&ab[0], l), side(&ab[1], l)),
+            NExpr::Any => unreachable!("an unknown operand makes the test opaque"),
+        }
+    }
+    format!("{} {} {}", side(left, l), op_text(op), side(right, l))
 }
 
 /// The status fields of the reads a comparison uses.
 fn hits<'e>(left: &'e NExpr, right: &'e NExpr) -> Vec<&'e str> {
     [left, right]
         .into_iter()
+        .flat_map(NExpr::atoms)
         .filter_map(|e| match e {
             NExpr::BindNum { hit, .. } => Some(hit.as_str()),
             _ => None,

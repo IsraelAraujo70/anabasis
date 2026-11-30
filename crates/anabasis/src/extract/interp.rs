@@ -850,7 +850,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // Equality is kept only against a literal or a tracked field: two
         // inputs compared for equality are as often strings as numbers.
         let anchored = |v: &IVal| match v {
-            IVal::Int(_) | IVal::Dec(_) => true,
+            // A sum is a number, never a string.
+            IVal::Int(_) | IVal::Dec(_) | IVal::Plus(_) | IVal::Minus(_) => true,
             IVal::Name(n) => matches!(n.root, ops::Root::Bind(b) if self.binds[b].entity.is_some()),
             IVal::Unknown => false,
         };
@@ -886,6 +887,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Some(crate::ir::Val::Dec { dec }) => Some(IVal::Dec(dec)),
                 _ => None,
             },
+            Value::Number(v) => Some(v.clone()),
             // A Decimal made from a decimal string or a number is that number.
             Value::Decimal(inner) => match &**inner {
                 Value::Str(s) => match crate::ir::parse_decimal(s) {
@@ -918,7 +920,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn decimal_of(&mut self, args: &'a [Argument<'a>]) -> Value<'a> {
         let args = self.eval_args(args);
         match args.into_iter().next() {
-            Some(v @ (Value::Num(_) | Value::Str(_) | Value::Name(_))) => Value::Decimal(Rc::new(v)),
+            Some(v @ (Value::Num(_) | Value::Str(_) | Value::Name(_) | Value::Number(_))) => {
+                Value::Decimal(Rc::new(v))
+            }
             Some(Value::Decimal(inner)) => Value::Decimal(inner),
             _ => Value::Unknown,
         }
@@ -953,6 +957,30 @@ impl<'p, 'a> Extractor<'p, 'a> {
             "eq" | "equals" => Some(CmpOp::Eq),
             // `isNegative` and `isPositive` stay opaque: Decimal.js says
             // `-0` is negative, and the model has one zero.
+            "plus" | "add" | "minus" | "sub" | "negated" | "neg" => {
+                let args = self.eval_args(&call.arguments);
+                let decimal = |v: &Value<'a>| match v {
+                    Value::Str(_) | Value::Num(_) | Value::Name(_) => Value::Decimal(Rc::new(v.clone())),
+                    other => other.clone(),
+                };
+                let a = self.num_val(&Value::Decimal(Rc::new(number.clone())));
+                let b = match (prop, args.as_slice()) {
+                    ("negated" | "neg", []) => Some(IVal::Int(0)),
+                    (_, [arg]) => self.num_val(&decimal(arg)),
+                    _ => None,
+                };
+                return match (a, b) {
+                    (Some(a), Some(b)) if a != IVal::Unknown && b != IVal::Unknown => {
+                        let sum = match prop {
+                            "plus" | "add" => IVal::Plus(Box::new([a, b])),
+                            "minus" | "sub" => IVal::Minus(Box::new([a, b])),
+                            _ => IVal::Minus(Box::new([b, a])),
+                        };
+                        Value::Decimal(Rc::new(Value::Number(sum)))
+                    }
+                    _ => Value::Unknown,
+                };
+            }
             "isZero" => {
                 self.eval_args(&call.arguments);
                 return Value::Cond(self.num_cmp(&number, CmpOp::Eq, &Value::Num(0.0)));

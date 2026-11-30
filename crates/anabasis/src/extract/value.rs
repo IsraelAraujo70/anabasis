@@ -73,6 +73,8 @@ pub enum Value<'a> {
     /// A Decimal.js value made from this value (`new Prisma.Decimal(x)`):
     /// the same number, with Decimal.js methods.
     Decimal(Rc<Value<'a>>),
+    /// A number already in the IR's terms (a sum or a difference).
+    Number(super::ops::IVal),
     /// A dependency typed by a project interface or abstract class: the
     /// extractor cannot tell which implementation the container injects.
     Unresolved(Rc<Unresolved>),
@@ -222,6 +224,7 @@ impl<'a> Value<'a> {
             (Value::PrismaNs, Value::PrismaNs) => true,
             (Value::DecimalCtor, Value::DecimalCtor) => true,
             (Value::Decimal(a), Value::Decimal(b)) => a.same(b),
+            (Value::Number(a), Value::Number(b)) => a == b,
             _ => false,
         }
     }

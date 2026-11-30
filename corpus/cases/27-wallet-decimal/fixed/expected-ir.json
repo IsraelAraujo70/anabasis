@@ -1,9 +1,9 @@
 {
-  "ir": 4,
+  "ir": 5,
   "entities": [
     { "name": "Wallet", "status": null, "states": [], "default": null, "terminal": [],
       "generated": ["id"],
-      "fields": [{"name": "balance", "at": "prisma/schema.prisma:13:3", "scale": 4}] }
+      "fields": [{"name": "balance", "at": "prisma/schema.prisma:13:3", "type": "decimal", "scale": 4}] }
   ],
   "processes": [
     { "id": "WalletsController.open", "trigger": {"kind": "http", "route": "POST /wallets"},

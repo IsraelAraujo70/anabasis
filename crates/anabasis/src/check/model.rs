@@ -159,11 +159,23 @@ pub enum NExpr {
     },
     /// Any value in the range.
     Any,
+    /// `a + b` and `a - b`, exact; never with `Any` inside.
+    Plus(Box<[NExpr; 2]>),
+    Minus(Box<[NExpr; 2]>),
 }
 
 impl NExpr {
+    /// Every operand, recursively, sums included.
+    pub fn atoms(&self) -> Vec<&NExpr> {
+        match self {
+            NExpr::Plus(ab) | NExpr::Minus(ab) => ab.iter().flat_map(NExpr::atoms).collect(),
+            other => vec![other],
+        }
+    }
+
     fn fields(&self, out: &mut BTreeSet<String>) {
         match self {
+            NExpr::Plus(ab) | NExpr::Minus(ab) => ab.iter().for_each(|e| e.fields(out)),
             NExpr::Input(f) => {
                 out.insert(f.clone());
             }
@@ -1053,6 +1065,19 @@ impl<'m> ProcCompiler<'m> {
             }
             Val::Dec { dec } => return self.mode.unit.dec(dec).map_or(NExpr::Any, NExpr::Lit),
             Val::Name(n) if n == "?" => return NExpr::Any,
+            Val::Plus { plus: ab } | Val::Minus { minus: ab } => {
+                let a = self.nexpr(&ab[0], assign);
+                let b = self.nexpr(&ab[1], assign);
+                if a == NExpr::Any || b == NExpr::Any {
+                    return NExpr::Any;
+                }
+                let ab = Box::new([a, b]);
+                return if matches!(val, Val::Plus { .. }) {
+                    NExpr::Plus(ab)
+                } else {
+                    NExpr::Minus(ab)
+                };
+            }
             Val::Name(n) => n,
         };
         let root = self
@@ -2362,8 +2387,10 @@ fn promise_ints(e: &Expr, out: &mut Vec<i64>) {
 /// The integer literals of a process's statements and tests.
 fn proc_ints(proc: &Proc, out: &mut Vec<i64>) {
     let mut push = |e: &NExpr| {
-        if let NExpr::Lit(n) = e {
-            out.push(*n);
+        for a in e.atoms() {
+            if let NExpr::Lit(n) = a {
+                out.push(*n);
+            }
         }
     };
     for s in &proc.stmts {

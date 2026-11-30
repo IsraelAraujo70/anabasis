@@ -18,7 +18,7 @@ fn ir(generated: &[&str], processes: Vec<Value>) -> Ir {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -711,7 +711,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -761,7 +761,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
 /// `Acct` with the promises and processes given.
 fn acct(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Acct",
             "status": {"field": "status", "enum": "AcctStatus", "at": "prisma/schema.prisma:20:3"},
@@ -1914,7 +1914,7 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
 /// `Purse`: a decimal balance `bal` with `scale` places, no status.
 fn purse_at(scale: u32, promises: Vec<Value>, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Purse",
             "status": null,
@@ -1922,7 +1922,7 @@ fn purse_at(scale: u32, promises: Vec<Value>, processes: Vec<Value>) -> Ir {
             "terminal": [],
             "generated": ["id"],
             "states": [],
-            "fields": [{"name": "bal", "at": "prisma/schema.prisma:12:3", "scale": scale}],
+            "fields": [{"name": "bal", "at": "prisma/schema.prisma:12:3", "type": "decimal", "scale": scale}],
         }],
         "processes": processes,
         "transition_tables": [],
@@ -2067,7 +2067,42 @@ fn a_literal_finer_than_the_unit_is_any_value_and_said() {
     assert!(text.contains("the code uses 0.05"), "{text}");
 }
 
-/// A value the extractor cannot follow (`.mul`, `.plus`, a rounding) is
+/// `amount.plus(fee)` is followed exactly: a debit that tests the sum and
+/// takes the sum keeps the floor; one that tests the amount alone and takes
+/// the sum breaks it. `.negated()` is `0 - x`: adding the negated sum is
+/// the same debit.
+#[test]
+fn plus_and_minus_are_followed_exactly() {
+    let total = json!({"plus": ["amt", "fee"]});
+    for (test, take, expected) in [
+        (total.clone(), json!({"sub": total.clone()}), (Verdict::Holds, vec![])),
+        (
+            total.clone(),
+            json!({"add": {"minus": [0, total.clone()]}}),
+            (Verdict::Holds, vec![]),
+        ),
+        (json!("amt"), json!({"sub": total.clone()}), (Verdict::Violated, vec![15])),
+    ] {
+        let mut withdraw = purse_withdraw_locked(test.clone(), take.clone());
+        withdraw["body"]
+            .as_array_mut()
+            .expect("a body")
+            .insert(0, throw_if(cmp(json!("fee"), "<", json!(0)), 10));
+        let ir = purse(
+            vec![purse_floor()],
+            vec![process("Purse.open", 1, vec![purse_open(2)]), purse_deposit(), withdraw],
+        );
+        let (report, s) = user_check(&ir);
+        assert_eq!(
+            verdict_of(&s, "bal-floor"),
+            expected,
+            "test {test}, take {take}\n{}",
+            check::report::render(&report)
+        );
+    }
+}
+
+/// A value the extractor cannot follow (`.mul`, a rounding) is
 /// any value: a debit that is safe with `{ sub: amt }` breaks the floor
 /// once its amount becomes `"?"`.
 #[test]
