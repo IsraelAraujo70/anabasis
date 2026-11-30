@@ -87,6 +87,53 @@ Done when: a person outside the project installs it, adds the Action and
 gets a verdict on their repository without help, and the release is tagged
 `v1.0.0`.
 
+### Quickstart (#19)
+
+Status: done. The README quickstart runs on `examples/quickstart`; the
+`quickstart` CI job follows it from the README and was seen failing with
+the sample's bug fixed, a command broken, a step changed, the README's
+output out of date, a diff that no longer applies, a block left without a
+directive and the time budget exceeded.
+
+Acceptance:
+
+- The README has a quickstart that goes from installing anabasis to a
+  first verdict, then to a fix and a passing check, with the output a
+  person should see. Until distribution lands it installs with `cargo
+  install --path`; it switches to the release binaries then.
+- It runs on `examples/quickstart/`, a small NestJS + Prisma backend
+  written from scratch for it (not a corpus case) with one planted bug
+  that a built-in promise finds, and on a person's own project with the
+  same commands and their own path.
+- A CI job takes the quickstart's commands out of the README itself (not
+  a copy), runs them in order on a clean runner with no Rust cache, and
+  fails when a command fails, when the verdicts or the counterexample
+  differ from the output the README shows, or when the commands take
+  more than 10 minutes.
+- The job is seen failing before it is trusted: with the bug fixed in the
+  sample (no verdict to find), with a quickstart command broken, and with
+  the README's output out of date.
+
+### Contributor path (#21)
+
+Status: done. `CONTRIBUTING.md`, the "False alarm" and "Unsupported
+pattern" issue forms with their labels (`false-alarm`,
+`unsupported-pattern`, `triage`), and four `good first issue` items:
+#49, #50, #51, #52.
+
+Acceptance:
+
+- `CONTRIBUTING.md` says how to build, run the test suite and the corpus,
+  that a new pattern enters only with a corpus case (both twins,
+  `expected.toml`, hand-written `expected-ir.json`, a scenario on
+  Postgres), what tests must check (observable behaviour, a new rule seen
+  failing with it broken), and the clean-origin rule.
+- `.github/ISSUE_TEMPLATE` has a form for an unsupported pattern and one
+  for a false alarm, each asking for what triage needs (the code, the
+  `anabasis` output, the version), and the labels they apply exist.
+- At least three real `good first issue` items are open, each with what
+  to change, where, and how to know it is done.
+
 ## v1.x, the outside world and scale
 
 - Declared assumptions for providers, queues and webhooks ("may arrive
