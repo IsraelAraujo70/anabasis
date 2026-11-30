@@ -65,9 +65,15 @@ fn referenced(ops: &[IOp]) -> HashSet<BindId> {
         for op in ops {
             match op {
                 IOp::Create { set, .. } => val_binds(set.iter().map(|(_, v)| v), out),
-                IOp::Write { set, matches, .. } => {
+                IOp::Write {
+                    set,
+                    matches,
+                    same_as,
+                    ..
+                } => {
                     val_binds(set.iter().map(|(_, u)| u.val()), out);
                     val_binds(matches.iter().map(|(_, _, v)| v), out);
+                    out.extend(same_as.iter().copied());
                 }
                 IOp::If {
                     cond,
@@ -357,6 +363,9 @@ impl Render<'_> {
         match v {
             IVal::Int(n) => Val::Int(*n),
             IVal::Name(name) => Val::Name(self.render_name(name)),
+            IVal::Label(label) => Val::Label {
+                label: label.clone(),
+            },
             IVal::Unknown => Val::unknown(),
         }
     }
@@ -391,6 +400,7 @@ impl Render<'_> {
             ir::Where::Any => ir::Where::Any,
             ir::Where::In(s) => ir::Where::In(self.states(entity, s)),
             ir::Where::NotIn(s) => ir::Where::NotIn(self.states(entity, s)),
+            ir::Where::SameAs(b) => ir::Where::SameAs(b.clone()),
         }
     }
 
@@ -448,13 +458,18 @@ impl Render<'_> {
                 matches,
                 to,
                 set,
+                sets,
+                same_as,
                 on_no_match,
                 bind,
                 site,
             } => Op::Write {
                 entity: ent(entity),
                 row: self.row(row),
-                filter: self.filter(*entity, filter),
+                filter: match same_as {
+                    Some(b) => ir::Where::SameAs(self.name(*b)),
+                    None => self.filter(*entity, filter),
+                },
                 matches: matches
                     .iter()
                     .map(|(field, op, v)| ir::FieldCmp {
@@ -474,6 +489,13 @@ impl Render<'_> {
                         };
                         (f.clone(), u)
                     })
+                    .collect(),
+                // Only the fields that are still set-later once the whole
+                // project is read.
+                sets: sets
+                    .iter()
+                    .filter(|f| self.ents[*entity].set_later.contains(*f))
+                    .cloned()
                     .collect(),
                 on_no_match: *on_no_match,
                 bind: self.refs.contains(bind).then(|| self.name(*bind)),

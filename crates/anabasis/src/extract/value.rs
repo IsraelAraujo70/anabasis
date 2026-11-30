@@ -68,6 +68,10 @@ pub enum Value<'a> {
     Reaching(Rc<Vec<Value<'a>>>),
     /// The `Prisma` namespace of the generated client.
     PrismaNs,
+    /// A function of a known package that makes a random id (`uuid`'s `v7`).
+    IdGenerator,
+    /// What such a function returned: a value no other run can know.
+    RandomId,
     /// A dependency typed by a project interface or abstract class: the
     /// extractor cannot tell which implementation the container injects.
     Unresolved(Rc<Unresolved>),

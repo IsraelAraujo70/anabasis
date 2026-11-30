@@ -73,6 +73,12 @@ pub struct Model {
     pub has_atomic: bool,
     /// Some statement names the row by a value made at its creation.
     pub has_born: bool,
+    /// `set_later` fields some statement finds the row by: until a write
+    /// gives the row a value in one, no statement can find it by that field.
+    pub set_later: Vec<String>,
+    /// The tracked enum fields (some of `nums`), with their values: a value
+    /// is its index in the list.
+    pub enums: BTreeMap<String, Vec<String>>,
     /// Inputs of every process, chosen when a run (or an iteration) starts.
     pub has_inputs: bool,
     pub keys: Vec<String>,
@@ -124,6 +130,10 @@ pub struct Stmt {
     /// Names the tracked row by a value made when the row was created, so a
     /// create of it must have run.
     pub needs_born: bool,
+    /// Finds the tracked row by a `set_later` field (an index in
+    /// `Model::set_later`): only a write that gave the row a value in it lets
+    /// the statement find it.
+    pub needs_set: Option<usize>,
 }
 
 impl Stmt {
@@ -204,10 +214,15 @@ pub enum StmtKind {
     Write {
         field: Option<String>,
         filter: Vec<String>,
+        /// A compare-and-set: the local field holding the status an earlier
+        /// read saw, which the row's status must still be.
+        same_as: Option<String>,
         /// Comparisons on tracked numeric fields the row must satisfy.
         matches: Vec<(usize, CmpOp, NExpr)>,
         to: Vals,
         set: Vec<(usize, NUpdate)>,
+        /// The `set_later` fields (indices in `Model::set_later`) it gives a value.
+        sets: Vec<usize>,
         throws: bool,
         bulk: bool,
     },
@@ -389,10 +404,30 @@ pub fn compile(
         .collect();
     let mut keys = Vec::new();
     let mut procs = Vec::new();
+    let enums: BTreeMap<String, Vec<String>> = entity
+        .fields
+        .iter()
+        .filter(|f| !f.values.is_empty() && nums.contains(&f.name))
+        .map(|f| (f.name.clone(), f.values.clone()))
+        .collect();
+    // Code the extractor cannot follow may give any field a value: then no
+    // field waits for a write (the extractor leaves `set_later` empty there,
+    // and a hand-written IR is held to the same rule).
+    let havoc = ir
+        .processes
+        .iter()
+        .any(|p| has_havoc(&p.body, &entity.name));
+    let set_later: Vec<String> = if havoc {
+        Vec::new()
+    } else {
+        entity.set_later.clone()
+    };
     let mode = Mode {
         promise: promise.is_some(),
         status: status_tracked,
         nums: &nums,
+        enums: &enums,
+        set_later: &set_later,
     };
     for (i, process) in ir.processes.iter().enumerate() {
         let mut c = ProcCompiler::new(entity, &states, &mut keys, mode);
@@ -410,6 +445,21 @@ pub fn compile(
         .any(|p| p.fields.iter().any(|f| f.kind == FieldKind::Input));
     let starts_absent =
         stmts().any(|s| matches!(s.kind, StmtKind::Create { .. } | StmtKind::Havoc));
+    let used: BTreeSet<usize> = stmts().filter_map(|s| s.needs_set).collect();
+    // Only the fields some statement finds the row by are kept; renumber.
+    let renumber: BTreeMap<usize, usize> = used.iter().enumerate().map(|(n, o)| (*o, n)).collect();
+    let set_later: Vec<String> = used.iter().map(|i| set_later[*i].clone()).collect();
+    for proc in &mut procs {
+        for stmt in &mut proc.stmts {
+            stmt.needs_set = stmt.needs_set.and_then(|i| renumber.get(&i).copied());
+            if let StmtKind::Write { sets, .. } = &mut stmt.kind {
+                *sets = sets
+                    .iter()
+                    .filter_map(|i| renumber.get(i).copied())
+                    .collect();
+            }
+        }
+    }
     let terminal = if promise.is_none() {
         entity.terminal.iter().cloned().collect()
     } else {
@@ -425,6 +475,10 @@ pub fn compile(
             promise_ints(&p.holds, &mut lits);
             for proc in &procs {
                 proc_ints(proc, &mut lits);
+            }
+            // Every value of a tracked enum field.
+            for values in enums.values() {
+                lits.extend([0, values.len().saturating_sub(1) as i64]);
             }
             widen(values, &lits)
         }
@@ -442,6 +496,8 @@ pub fn compile(
         has_tx,
         has_atomic,
         has_born,
+        set_later,
+        enums,
         keys: keys.into_iter().map(|(_, label)| label).collect(),
         instances,
         procs,
@@ -513,6 +569,10 @@ struct Mode<'m> {
     status: bool,
     /// The numeric fields tracked.
     nums: &'m [String],
+    /// The tracked enum fields, with their values.
+    enums: &'m BTreeMap<String, Vec<String>>,
+    /// The entity's `set_later` fields, when the model honours them.
+    set_later: &'m [String],
 }
 
 /// What makes two advisory keys equal: the function, then each part's text,
@@ -907,6 +967,9 @@ impl<'m> ProcCompiler<'m> {
                         Where::Any => true,
                         Where::In(set) => set.contains(s),
                         Where::NotIn(set) => !set.contains(s),
+                        // Any status, as far as the filter alone says; the
+                        // write keeps the bind's (`StmtKind::Write::same_as`).
+                        Where::SameAs(_) => true,
                     }
             })
             .cloned()
@@ -929,6 +992,34 @@ impl<'m> ProcCompiler<'m> {
             }
             Class::Picked { .. } | Class::Element { .. } => false,
         }
+    }
+
+    /// The `set_later` field a class finds its row by, if any.
+    fn set_later_of(&self, class: &Class) -> Option<usize> {
+        match class {
+            Class::Param { field, .. } | Class::LoopParam { field, .. } => {
+                self.mode.set_later.iter().position(|f| f == field)
+            }
+            Class::Picked { .. } | Class::Element { .. } => None,
+        }
+    }
+
+    /// The value of a label of enum `field`: its index.
+    fn label(&self, field: Option<&str>, label: &str) -> NExpr {
+        field
+            .and_then(|f| self.mode.enums.get(f))
+            .and_then(|values| values.iter().position(|v| v == label))
+            .map_or(NExpr::Any, |i| NExpr::Lit(i as i64))
+    }
+
+    /// The tracked field a value names, when it is a field of a read
+    /// (`entry.type` gives `type`).
+    fn field_named<'v>(&self, val: &'v Val) -> Option<&'v str> {
+        let Val::Name(name) = val else {
+            return None;
+        };
+        let (_, rest) = name.rsplit_once('.')?;
+        self.mode.nums.iter().any(|f| f == rest).then_some(rest)
     }
 
     /// Whether a row class is the tracked row under `assign` (`None`: the
@@ -982,6 +1073,8 @@ impl<'m> ProcCompiler<'m> {
     fn nexpr(&mut self, val: &Val, assign: &Assign) -> NExpr {
         let name = match val {
             Val::Int(n) => return NExpr::Lit(*n),
+            // A label without the field it is a value of: any value.
+            Val::Label { .. } => return NExpr::Any,
             Val::Name(n) if n == "?" => return NExpr::Any,
             Val::Name(n) => n,
         };
@@ -1018,6 +1111,15 @@ impl<'m> ProcCompiler<'m> {
         }
     }
 
+    /// The integer a value is, as a value of `field` (which gives a label
+    /// its index).
+    fn nexpr_of(&mut self, val: &Val, field: Option<&str>, assign: &Assign) -> NExpr {
+        match val {
+            Val::Label { label } => self.label(field, label),
+            other => self.nexpr(other, assign),
+        }
+    }
+
     fn input(&mut self, name: &str, lp: Option<usize>) -> String {
         let field = input_field(name);
         self.inputs.insert(name.into(), (field.clone(), lp));
@@ -1030,8 +1132,9 @@ impl<'m> ProcCompiler<'m> {
             Cond::Status { .. } if !self.mode.status => PCond::Opaque,
             Cond::Cmp { .. } if !self.mode.promise => PCond::Opaque,
             Cond::Cmp { left, op, right } => {
-                let left = self.nexpr(left, assign);
-                let right = self.nexpr(right, assign);
+                let field = self.field_named(left).or_else(|| self.field_named(right));
+                let left = self.nexpr_of(left, field, assign);
+                let right = self.nexpr_of(right, field, assign);
                 if left == NExpr::Any || right == NExpr::Any {
                     PCond::Opaque
                 } else {
@@ -1070,6 +1173,7 @@ impl<'m> ProcCompiler<'m> {
     fn on_row(&self, named: &Named, assign: &Assign, mut node: SNode, at: &Loc) -> Vec<SNode> {
         if let (SNode::Stmt(stmt), Some(class)) = (&mut node, &named.class) {
             stmt.needs_born = self.made_at_create(class);
+            stmt.needs_set = self.set_later_of(class);
         }
         let maybe = |cond: PCond| {
             vec![SNode::If {
@@ -1101,6 +1205,7 @@ impl<'m> ProcCompiler<'m> {
             in_tx: false,
             atomic: false,
             needs_born: false,
+            needs_set: None,
         })
     }
 
@@ -1155,7 +1260,7 @@ impl<'m> ProcCompiler<'m> {
                         .enumerate()
                         .map(|(i, f)| {
                             let e = match set.get(f) {
-                                Some(v) => self.nexpr(v, assign),
+                                Some(v) => self.nexpr_of(v, Some(f), assign),
                                 None => NExpr::Any,
                             };
                             (i, e)
@@ -1232,6 +1337,7 @@ impl<'m> ProcCompiler<'m> {
                     matches,
                     to,
                     set,
+                    sets,
                     on_no_match,
                     bind,
                     at,
@@ -1247,7 +1353,7 @@ impl<'m> ProcCompiler<'m> {
                     for (i, f) in nums.iter().enumerate() {
                         if let Some(u) = set.get(f) {
                             let u = match u {
-                                Update::Set(v) => NUpdate::Set(self.nexpr(v, assign)),
+                                Update::Set(v) => NUpdate::Set(self.nexpr_of(v, Some(f), assign)),
                                 Update::Add(v) => NUpdate::Add(self.nexpr(v, assign)),
                                 Update::Sub(v) => NUpdate::Sub(self.nexpr(v, assign)),
                             };
@@ -1258,14 +1364,18 @@ impl<'m> ProcCompiler<'m> {
                     // it (for the built-in promises, one that leaves the
                     // status alone: the lock it takes is left out, which only
                     // adds interleavings).
-                    if to.is_none() && updates.is_empty() {
+                    let sets: Vec<usize> = sets
+                        .iter()
+                        .filter_map(|f| self.mode.set_later.iter().position(|g| g == f))
+                        .collect();
+                    if to.is_none() && updates.is_empty() && sets.is_empty() {
                         continue;
                     }
                     let to = to.unwrap_or(Vals::Keep);
                     let mut atoms = Vec::new();
                     for m in matches {
                         if let Some(i) = nums.iter().position(|f| *f == m.field) {
-                            let e = self.nexpr(&m.value, assign);
+                            let e = self.nexpr_of(&m.value, Some(&m.field), assign);
                             // A filter the model cannot evaluate is dropped:
                             // it only matches more rows.
                             if e != NExpr::Any {
@@ -1280,12 +1390,18 @@ impl<'m> ProcCompiler<'m> {
                         domain.push(if bulk { UNKNOWN } else { NO_ROW }.into());
                         self.domains.insert(field.clone(), domain);
                     }
+                    let same_as = match filter {
+                        Where::SameAs(b) if self.mode.status => self.field_of(b, assign),
+                        _ => None,
+                    };
                     let kind = StmtKind::Write {
                         field,
                         filter: self.statuses(filter),
+                        same_as,
                         matches: atoms,
                         to,
                         set: updates,
+                        sets,
                         throws: *on_no_match == OnNoMatch::Throw && !bulk,
                         bulk,
                     };
@@ -1531,6 +1647,7 @@ impl<'m> ProcCompiler<'m> {
                             in_tx: true,
                             atomic: false,
                             needs_born: false,
+                            needs_set: None,
                         });
                         let stmt = self.stmts.len() - 1;
                         end = self.add(G::Stmt { stmt, next: end });
@@ -1807,11 +1924,13 @@ impl<'m> ProcCompiler<'m> {
                     field,
                     matches,
                     set,
+                    same_as,
                     ..
                 } => {
                     if !self.mode.promise {
                         uses.insert(KNOWN.into());
                     }
+                    uses.extend(same_as.clone());
                     for (_, _, e) in matches {
                         e.fields(&mut uses);
                     }
@@ -2336,6 +2455,18 @@ pub fn kleene(cond: &PCond, vals: &BTreeMap<&str, &str>) -> Option<bool> {
             if unknown { None } else { Some(false) }
         }
     }
+}
+
+/// Whether a body runs code the extractor cannot follow on `entity`.
+fn has_havoc(ops: &[Op], entity: &str) -> bool {
+    ops.iter().any(|op| match op {
+        Op::Havoc { entity: e, .. } => e == entity,
+        Op::If {
+            then, otherwise, ..
+        } => has_havoc(then, entity) || has_havoc(otherwise, entity),
+        Op::Transaction { body, .. } | Op::ForEach { body, .. } => has_havoc(body, entity),
+        _ => false,
+    })
 }
 
 #[cfg(test)]

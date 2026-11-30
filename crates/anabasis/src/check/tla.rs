@@ -160,6 +160,9 @@ fn shared_vars(model: &Model) -> Vec<&'static str> {
     if model.has_born {
         vars.push("born");
     }
+    if !model.set_later.is_empty() {
+        vars.push("given");
+    }
     vars.push("event");
     vars
 }
@@ -195,12 +198,19 @@ fn holds(model: &Model, st: &str, vals: &str) -> String {
     }
 }
 
-fn term(model: &Model, t: &Term, st: &str, v: &str) -> String {
+fn term(model: &Model, t: &Term, other: &Term, st: &str, v: &str) -> String {
     match t {
         Term::Field { field } if model.nums.contains(field) => format!("{v}.{field}"),
         Term::Field { .. } => st.to_owned(),
         Term::Int(n) => int(*n),
-        Term::State(s) => string(s),
+        // A value of the enum field on the other side is its index.
+        Term::State(s) => match other {
+            Term::Field { field } if model.enums.contains_key(field) => model.enums[field]
+                .iter()
+                .position(|x| x == s)
+                .map_or_else(|| string(s), |i| i.to_string()),
+            _ => string(s),
+        },
     }
 }
 
@@ -227,9 +237,9 @@ fn expr(model: &Model, e: &Expr, st: &str, v: &str) -> String {
     match e {
         Expr::Cmp { left, op, right } => format!(
             "({} {} {})",
-            term(model, left, st, v),
+            term(model, left, right, st, v),
             op_text(*op),
-            term(model, right, st, v)
+            term(model, right, left, st, v)
         ),
         Expr::Not(e) => format!("~{}", expr(model, e, st, v)),
         Expr::And(es) | Expr::Or(es) => {
@@ -477,6 +487,16 @@ fn spec_with(model: &Model, observe: bool) -> String {
             ));
         }
     }
+    if !model.set_later.is_empty() {
+        // The set-later fields the row has a value in: none at its create;
+        // any, for a row that may have been made outside the code.
+        let fields = set(&model.set_later);
+        if model.starts_absent && !observe {
+            init.push("given = {}".into());
+        } else {
+            init.push(format!("given \\in SUBSET {fields}"));
+        }
+    }
     init.push("event = {}".into());
     if observe {
         let n = if has_vals(model) { ", n |-> vals" } else { "" };
@@ -530,6 +550,7 @@ fn bullets(items: &[String], indent: usize, op: &str) -> String {
 /// The values an action rebinds as it goes.
 struct Ssa {
     born: String,
+    given: String,
     st: String,
     vals: String,
     cvals: String,
@@ -727,6 +748,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
     let stmt = &proc.stmts[action.stmt];
     let mut s = Ssa {
         born: "born".into(),
+        given: "given".into(),
         st: "status".into(),
         vals: "vals".into(),
         cvals: "cvals".into(),
@@ -897,6 +919,9 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
     if model.has_born {
         finals.push(format!("born' = {}", s.born));
     }
+    if !model.set_later.is_empty() {
+        finals.push(format!("given' = {}", s.given));
+    }
     finals.push(format!("event' = {}", s.ev));
     if observe {
         let (v, n) = s
@@ -1036,6 +1061,13 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
     if stmt.needs_born {
         s.guard(s.born.clone());
     }
+    // A statement finds the row by a set-later field only once a write gave
+    // the row a value in it; before that it can only miss.
+    if let Some(i) = stmt.needs_set
+        && matches!(outcome, Outcome::Hit | Outcome::Locked)
+    {
+        s.guard(format!("{} \\in {}", string(&model.set_later[i]), s.given));
+    }
     if stmt.atomic {
         s.atomic = "me".into();
     }
@@ -1064,6 +1096,10 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 }
             }
             s.born = "TRUE".into();
+            if !model.set_later.is_empty() {
+                // A create gives no set-later field a value.
+                s.given = "{}".into();
+            }
             if model.promise.is_none() {
                 s.ev = s.bind("ev", format!("{} \\cup ReachEv({t})", s.ev));
             }
@@ -1125,9 +1161,11 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             StmtKind::Write {
                 field,
                 filter,
+                same_as,
                 matches,
                 to,
                 set: changes,
+                sets,
                 ..
             },
             Outcome::Hit,
@@ -1137,6 +1175,18 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 s.guard(format!("Free({}, me)", s.rl));
             }
             s.guard(format!("{from} \\in {}", set(filter)));
+            if let Some(f) = same_as {
+                // A compare-and-set: the status the read saw, when it saw
+                // the tracked row.
+                s.guard(format!(
+                    "({l}.{f} \\notin States \\/ {from} = {l}.{f})",
+                    l = s.l
+                ));
+            }
+            if !sets.is_empty() {
+                let fields: Vec<&String> = sets.iter().map(|i| &model.set_later[*i]).collect();
+                s.given = s.bind("gv", format!("{} \\cup {}", s.given, set(&fields)));
+            }
             let vv = if has_vals(model) {
                 s.bind("vv", s.view_vals(model))
             } else {

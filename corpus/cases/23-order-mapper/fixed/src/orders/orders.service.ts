@@ -43,4 +43,13 @@ export class OrdersService {
       return OrderMapper.toDomain(await tx.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } }));
     });
   }
+
+  /** Called by the carrier's webhook relay once the parcel arrives. */
+  async deliver(id: string) {
+    const delivered = await this.prisma.order.updateMany({
+      where: { id, status: OrderStatus.SHIPPED },
+      data: { status: OrderStatus.DELIVERED },
+    });
+    return { delivered: delivered.count > 0 };
+  }
 }

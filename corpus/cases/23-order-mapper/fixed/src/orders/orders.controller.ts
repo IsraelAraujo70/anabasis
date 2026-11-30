@@ -30,4 +30,9 @@ export class OrdersController {
   cancel(@Param('id') id: string) {
     return this.orders.cancel(id);
   }
+
+  @Post(':id/deliver')
+  deliver(@Param('id') id: string) {
+    return this.orders.deliver(id);
+  }
 }
