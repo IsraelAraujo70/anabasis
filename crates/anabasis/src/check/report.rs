@@ -560,6 +560,18 @@ pub fn promise_report(
             bounds.into_iter().collect::<Vec<_>>().join(", ")
         ));
     }
+    // Each round as a note too, so every output that shows notes (text,
+    // SARIF) says the verdict came after a refinement.
+    for r in &refinements {
+        notes.push(format!(
+            "refined: values followed in {}..{} instead of {lo}..{hi}: the violation at {} came only from an uncommitted value outside {lo}..{hi}",
+            r.to.0,
+            r.to.1,
+            r.at.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
+            lo = r.from.0,
+            hi = r.from.1
+        ));
+    }
     let left = uncommitted_only(exploration);
     if !left.is_empty() {
         notes.push(format!(
@@ -902,20 +914,6 @@ pub fn render(report: &Report) -> String {
             slice.join(", "),
             p.slice.left_out
         );
-        for r in &p.refinements {
-            let _ = writeln!(
-                out,
-                "  refined: values followed in {}..{} instead of {lo}..{hi}: the violation at {} came only from an uncommitted value outside {lo}..{hi}",
-                r.to.0,
-                r.to.1,
-                r.at.iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                lo = r.from.0,
-                hi = r.from.1
-            );
-        }
         for note in &p.notes {
             let _ = writeln!(out, "  note: {note}");
         }

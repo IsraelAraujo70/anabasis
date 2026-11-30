@@ -7,6 +7,25 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### v1.x, refinement (#24)
+
+**Formats**
+
+- check report **v2** (was 1): a user promise's report may carry
+  `refinements`, each round of refinement before its verdict (`from` and
+  `to`, the range computed values were followed in before and after, and
+  `at`, the statements whose violation asked for it). Each round is also a
+  note. A watch line, which holds a check report, keeps `watch`: **1**: its
+  report says `check`: **2**.
+
+**Added**
+
+- Refinement of a user promise's model: a violation that only an
+  uncommitted value outside the range raised is checked again with
+  computed values followed further, at most three times
+  ([`model.md`](docs/model.md#refinement)). Corpus case
+  `42-cegar-voucher-top-up` was a false alarm and now passes.
+
 ### v1.x, baseline of known findings (#47)
 
 **Formats**

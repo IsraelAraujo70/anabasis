@@ -306,8 +306,8 @@ Acceptance:
 
 #### Refinement (#24): acceptance
 
-Status: the range part is implemented; the hand-written expected IR of
-case 42 comes next, on the neutral IR (#28, merged). How it works, and why it keeps the
+Status: done for the range (#24). The check report went to v2 for the
+`refinements` it lists. How it works, and why it keeps the
 contract, in [`model.md`](model.md#refinement).
 
 - A user-promise violation that only an uncommitted value outside the
