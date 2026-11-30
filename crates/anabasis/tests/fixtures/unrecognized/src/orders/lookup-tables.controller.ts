@@ -19,10 +19,15 @@ export class LookupTablesController {
     await this.prisma.order.update({ where: { id }, data: { status: ON_SIGNAL[body.signal] } }); // uncovered: any
   }
 
-  @Post(':id/first')
-  async first(@Param('id') id: string, @Body() body: { signal: string }) {
+  /** Changes the table through an alias, and writes nothing. */
+  @Post('bend')
+  bend(@Body() body: { signal: string }) {
     const order = FIRST_OF[body.signal];
     order.unshift(OrderStatus.SHIPPED);
-    await this.prisma.order.update({ where: { id }, data: { status: order[0] } }); // uncovered: any
+  }
+
+  @Post(':id/first')
+  async first(@Param('id') id: string, @Body() body: { signal: string }) {
+    await this.prisma.order.update({ where: { id }, data: { status: FIRST_OF[body.signal][0] } }); // uncovered: any
   }
 }
