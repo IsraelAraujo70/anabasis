@@ -128,7 +128,7 @@ impl Report {
 #[derive(Debug, Clone, Serialize)]
 pub struct EntityReport {
     pub entity: String,
-    /// The entity's status field in `schema.prisma`.
+    /// The entity's status field in the data model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<Loc>,
     pub processes: usize,

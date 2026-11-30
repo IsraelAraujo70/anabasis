@@ -389,13 +389,28 @@ each in a module of its own under `crates/anabasis/src/adapter/`:
 
 | Kind | Question it answers | v1 | In the code |
 |---|---|---|---|
-| framework | where the entry points are, and what starts each one | NestJS | `adapter/nestjs.rs`, behind the `Framework` trait |
-| data access | which records, state fields and unique fields exist; which calls read, write, lock or open a transaction; which database the project uses | Prisma | `adapter/prisma/` (the schema reader, Prisma's names, the datasource) and the call layer the extractor runs, `extract/prisma.rs` |
+| framework | where the entry points are, what starts each one, and which providers the container injects for a token into a class | NestJS | `adapter/nestjs.rs`, behind the `Framework` trait |
+| data access | which records, state fields and unique fields exist; which values are its client; which calls read, write, lock or open a transaction; which database the project uses | Prisma | `adapter/prisma/` (the schema reader, the datasource, and the call layer, behind the `DataAccess` trait) |
 | database | what a raw statement, an isolation level and a failed statement mean under concurrency | Postgres | `adapter/postgres.rs`, behind the `Database` trait |
 
 The generator and the checker read only the IR, so they know no adapter; the
 trace reader of `anabasis conform` reads what the Prisma instrumentation wrote
 and asks the database adapter what a raw statement and a failed one mean.
+
+The interpreter in `extract/` knows none of the three by name. A value the
+data-access adapter made (its client, a model accessor, its namespace
+object) hands every call on it back to the adapter, which evaluates the
+arguments with the interpreter and emits the generic operations; the safety
+nets ask the adapter which calls look like its own by their shape alone. An
+injected parameter or field asks the framework adapter which providers the
+container gives for its token (from `@Inject(TOKEN)`, else its type) into
+that class: a set, nothing, or "cannot say". A set of one is that provider;
+a set of several is a choice the code does not show, and a call through it
+runs each provider as an alternative (an `if` with an opaque condition per
+alternative). When the adapter cannot say, or a provider is one the
+extractor cannot build (a `useValue`, a `useFactory`), the declared type
+decides, as before: a class is an instance of itself, an interface or
+abstract class makes `havoc` where a call through it reaches the database.
 
 Every adapter keeps the contract. A meaning it maps a feature to must allow
 at least every behaviour the real stack has (Postgres' `REPEATABLE READ` may
@@ -418,7 +433,16 @@ the real stack (the roadmap's v2 phases).
 | `@Processor(queue)` (`@nestjs/bullmq`, `@nestjs/bull`) and its `process` method | `message`, `transport`: `bullmq`, `channel`: the queue |
 | `@Cron(expression)` | `cron`, `schedule`: the expression, or the `CronExpression` member |
 
-Services injected by class are inlined like any helper. Methods with other
+Services injected by class are inlined like any helper. Dependency
+injection follows the `@Module` graph: a class gets, for a token, its own
+module's providers, else those its imported modules export (following
+re-exports), plus those of `@Global()` modules; a class in several modules
+gets every one of them, and a class in none gets whatever any module binds.
+A class provider, `useClass` and `useExisting` are followed; `useValue` and
+`useFactory` are not yet, and neither is a graph with a part it cannot read
+(a spread of providers, a dynamic module the project builds): there the
+declared type decides. Dynamic modules of packages (`ConfigModule.forRoot()`)
+are assumed not to bind the project's own tokens. Methods with other
 decorators (`@OnEvent`, `@Interval`, `@Process`, ...) and the lifecycle hooks
 (`onModuleInit`, `onApplicationBootstrap`, `onModuleDestroy`,
 `beforeApplicationShutdown`, `onApplicationShutdown`) are not entry points:

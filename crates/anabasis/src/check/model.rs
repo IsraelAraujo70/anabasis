@@ -779,7 +779,7 @@ impl<'m> ProcCompiler<'m> {
             info.kind,
             BindKind::Write { row: Row::All } | BindKind::ReadMany
         ) {
-            // `updateMany` and `findMany` return no single row to name.
+            // A write of every matching row and a read of many rows name no single row.
             return fresh;
         }
         let class = match info.lp {

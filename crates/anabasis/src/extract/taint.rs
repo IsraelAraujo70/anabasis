@@ -13,11 +13,9 @@ use oxc_ast::ast::{
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
 
-use super::interp::lower_first;
-use super::prisma::{CLIENT_DB_METHODS, MODEL_METHODS, WRITE_METHODS};
 use super::value::{ClassRef, Func, FuncKind, Instance, Unresolved, Value};
 use super::{Extractor, Frame};
-use crate::adapter::{Framework, RawStatement};
+use crate::adapter::{CallShape, RawStatement};
 use crate::ir::Uncovered;
 use crate::project::Project;
 
@@ -25,6 +23,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
     pub(crate) fn value_reaches_db(&mut self, v: &Value<'a>) -> bool {
         match v {
             Value::Db(_) | Value::Delegate(..) | Value::DbDynamic(..) | Value::Reaching(_) => true,
+            Value::OneOf(alts) => {
+                let alts = alts.clone();
+                alts.iter().any(|v| self.value_reaches_db(v))
+            }
             Value::Instance(inst) => match &inst.fields {
                 Some(fields) => {
                     let fields: Vec<Value<'a>> = fields.values().cloned().collect();
@@ -211,7 +213,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let o = o.clone();
                 o.props.iter().for_each(|(_, v)| self.mark_value_sites(v));
             }
-            Value::Array(items) | Value::Reaching(items) => {
+            Value::Array(items) | Value::Reaching(items) | Value::OneOf(items) => {
                 let items = items.clone();
                 items.iter().for_each(|v| self.mark_value_sites(v));
             }
@@ -246,8 +248,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }));
         if let Some(ctor) = super::interp::constructor(class) {
             for param in &ctor.params.items {
-                if let Some(ty) = &param.type_annotation {
-                    let v = self.value_of_type(class.file, ty);
+                if param.type_annotation.is_some() || !param.decorators.is_empty() {
+                    let v = self.injected(
+                        class.file,
+                        &param.decorators,
+                        param.type_annotation.as_deref(),
+                        class,
+                    );
                     if self.value_reaches_db(&v) {
                         return true;
                     }
@@ -258,7 +265,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             match element {
                 ClassElement::PropertyDefinition(p) => {
                     if let Some(ty) = &p.type_annotation {
-                        let v = self.value_of_type(class.file, ty);
+                        let v = self.injected(class.file, &p.decorators, Some(ty), class);
                         if self.value_reaches_db(&v) {
                             return true;
                         }
@@ -449,11 +456,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     continue;
                 }
                 let why = match site.kind {
-                    SiteKind::Model { model, method } => {
+                    SiteKind::Model { model, writes } => {
                         let Some(entity) = self.model_entity[model] else {
                             continue;
                         };
-                        if !WRITE_METHODS.contains(&method.as_str()) {
+                        if !writes {
                             continue;
                         }
                         format!(
@@ -592,7 +599,7 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
             }
             self.skip_functions = true;
         }
-        if db_call(self.ex.p, it).is_some() {
+        if self.ex.p.data.call_shape(&self.ex.p.schema, it).is_some() {
             self.found = true;
             if self.mark {
                 let file = self.ex.file();
@@ -606,7 +613,7 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
         if self.done() {
             return;
         }
-        if raw_tag(&it.tag) {
+        if self.ex.p.data.is_raw_tag(&it.tag) {
             self.found = true;
             if self.mark {
                 let file = self.ex.file();
@@ -620,7 +627,7 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
 enum SiteKind {
     Model {
         model: usize,
-        method: String,
+        writes: bool,
     },
     /// Raw SQL; the text when it is a literal template.
     Raw(Option<String>),
@@ -638,22 +645,22 @@ struct SiteFinder<'p, 'a> {
 
 impl<'a> Visit<'a> for SiteFinder<'_, 'a> {
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        match db_call(self.p, it) {
-            Some(DbCall::Model { model, method }) => self.sites.push(Site {
+        match self.p.data.call_shape(&self.p.schema, it) {
+            Some(CallShape::Model { model, writes, .. }) => self.sites.push(Site {
                 span: it.span,
-                kind: SiteKind::Model { model, method },
+                kind: SiteKind::Model { model, writes },
             }),
-            Some(DbCall::Raw) => self.sites.push(Site {
+            Some(CallShape::Raw) => self.sites.push(Site {
                 span: it.span,
                 kind: SiteKind::Raw(None),
             }),
-            Some(DbCall::Transaction) | None => {}
+            Some(CallShape::Transaction) | None => {}
         }
         walk::walk_call_expression(self, it);
     }
 
     fn visit_tagged_template_expression(&mut self, it: &TaggedTemplateExpression<'a>) {
-        if raw_tag(&it.tag) {
+        if self.p.data.is_raw_tag(&it.tag) {
             let mut text = String::new();
             for (i, quasi) in it.quasi.quasis.iter().enumerate() {
                 text.push_str(quasi.value.raw.as_str());
@@ -670,41 +677,9 @@ impl<'a> Visit<'a> for SiteFinder<'_, 'a> {
     }
 }
 
-enum DbCall {
-    Model { model: usize, method: String },
-    Raw,
-    Transaction,
-}
-
-/// `<x>.<model>.<method>(...)` or `<x>.$transaction/$executeRaw...(...)`,
-/// whatever `<x>` is.
-fn db_call(p: &Project<'_>, call: &CallExpression<'_>) -> Option<DbCall> {
-    let member = super::interp::strip_parens(&call.callee).as_member_expression()?;
-    let method = super::interp::prop_name(member)?;
-    if CLIENT_DB_METHODS.contains(&method) {
-        return Some(if method == "$transaction" {
-            DbCall::Transaction
-        } else {
-            DbCall::Raw
-        });
-    }
-    if !MODEL_METHODS.contains(&method) {
-        return None;
-    }
-    let accessor = super::interp::prop_name(member.object().as_member_expression()?)?;
-    let model = p
-        .schema
-        .models
-        .iter()
-        .position(|m| lower_first(&m.name) == accessor)?;
-    Some(DbCall::Model {
-        model,
-        method: method.to_owned(),
-    })
-}
-
+/// Whether a call is one of the data-access library's, by its shape.
 pub(crate) fn is_db_call(p: &Project<'_>, call: &CallExpression<'_>) -> bool {
-    db_call(p, call).is_some()
+    p.data.call_shape(&p.schema, call).is_some()
 }
 
 /// Whether `stmts` can leave early (`return`, `break`, `continue`), not
@@ -733,11 +708,4 @@ pub(crate) fn leaves_early(stmts: &[Statement<'_>]) -> bool {
         exits.visit_statement(stmt);
     }
     exits.0
-}
-
-fn raw_tag(tag: &Expression<'_>) -> bool {
-    super::interp::strip_parens(tag)
-        .as_member_expression()
-        .and_then(super::interp::prop_name)
-        .is_some_and(|p| p == "$executeRaw" || p == "$queryRaw")
 }

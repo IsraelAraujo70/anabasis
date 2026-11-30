@@ -17,18 +17,20 @@
 //! `havoc` or an `uncovered` entry, never nothing, and a meaning it maps to
 //! must allow at least every behaviour of the real stack.
 
+#[cfg(test)]
+mod fakes;
 pub mod nestjs;
 pub mod postgres;
 pub mod prisma;
 
-use oxc_ast::ast::{Argument, CallExpression, Expression, TaggedTemplateExpression};
+use oxc_ast::ast::{Argument, CallExpression, Expression};
 use oxc_span::Span;
 
 use crate::extract::Extractor;
 use crate::extract::value::{Handle, Value};
 use crate::ir::{Isolation, Trigger};
 use crate::project::FileId;
-use prisma::schema::Schema;
+pub use prisma::schema::{Pos, Schema};
 
 /// A database: the concurrency semantics behind the IR's statements,
 /// isolation levels and locks.
@@ -129,7 +131,12 @@ pub trait Framework {
 
     /// What the container injects for `token` into an instance of the class
     /// `into` (its declaration), given the project's modules.
-    fn providers<'a>(&self, graph: &ModuleGraph<'a>, token: &Token, into: Option<&Token>) -> Providers<'a>;
+    fn providers<'a>(
+        &self,
+        graph: &ModuleGraph<'a>,
+        token: &Token,
+        into: Option<&Token>,
+    ) -> Providers<'a>;
 }
 
 /// A data-access library: which values are its client and its model
@@ -238,7 +245,11 @@ pub(crate) trait DataAccess: Sync + std::fmt::Debug {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CallShape {
     /// A model method; `writes` when it can create a row or change one.
-    Model { model: usize, method: String, writes: bool },
+    Model {
+        model: usize,
+        method: String,
+        writes: bool,
+    },
     /// A raw statement.
     Raw,
     /// Opens a transaction.
@@ -249,22 +260,34 @@ pub(crate) enum CallShape {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Token {
     /// A class (its declaration).
-    Class { file: FileId, symbol: oxc_semantic::SymbolId },
+    Class {
+        file: FileId,
+        symbol: oxc_semantic::SymbolId,
+    },
     /// A string.
     Name(String),
     /// Any other constant of the project (a `Symbol(...)`, an object): its declaration.
-    Constant { file: FileId, symbol: oxc_semantic::SymbolId },
+    Constant {
+        file: FileId,
+        symbol: oxc_semantic::SymbolId,
+    },
 }
 
 /// How a module provides a token.
 #[derive(Debug, Clone)]
 pub enum Provide<'a> {
     /// An instance of this class.
-    Class { file: FileId, symbol: oxc_semantic::SymbolId },
+    Class {
+        file: FileId,
+        symbol: oxc_semantic::SymbolId,
+    },
     /// Whatever another token gives.
     Existing(Token),
     /// A value written in the code (in `file`).
-    Value { file: FileId, value: &'a Expression<'a> },
+    Value {
+        file: FileId,
+        value: &'a Expression<'a>,
+    },
     /// What a factory returns, called with the providers of `inject`.
     Factory {
         file: FileId,

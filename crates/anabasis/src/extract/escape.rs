@@ -272,7 +272,7 @@ fn member_written(sem: &Semantic<'_>, node: NodeId, depth: u32) -> bool {
 }
 
 /// An object or array literal holding the value: it escapes unless the
-/// literal goes straight into a Prisma call.
+/// literal goes straight into a call of the data-access library.
 fn container_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, depth: u32) -> bool {
     if depth > 32 {
         return true;

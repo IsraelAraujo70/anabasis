@@ -11,7 +11,7 @@ use crate::ir::Loc;
 use crate::project::FileId;
 
 /// Which connection a statement runs on: the client (autocommit) or the
-/// transaction client of one `$transaction`.
+/// transaction client of one transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Handle {
     Client,
@@ -36,7 +36,7 @@ pub enum Value<'a> {
     Status(BindId),
     /// The row a read returned (or a loop element).
     Row(Rc<RowVal>),
-    /// What `findMany` returned.
+    /// What a read of many rows returned.
     Rows {
         bind: BindId,
         entity: usize,
@@ -44,30 +44,36 @@ pub enum Value<'a> {
         /// The tracked numeric fields the rows carry.
         nums: Rc<BTreeSet<String>>,
     },
-    /// What `update`/`updateMany` returned.
+    /// What a write returned.
     WriteResult(BindId),
-    /// `count` of an `updateMany`.
+    /// How many rows a write changed.
     Count(BindId),
     Cond(ICond),
     Db(Handle),
-    /// `prisma.order`: the delegate of a model (by index in the schema).
+    /// `client.order`: the accessor of a model (by index in the schema).
     Delegate(Handle, usize),
     Instance(Rc<Instance<'a>>),
     Class(ClassRef<'a>),
     Func(Rc<Func<'a>>),
-    /// A Prisma enum object (`OrderStatus`).
+    /// An enum of the schema (`OrderStatus`).
     Enum(String),
-    /// `Prisma.sql\`...\``.
+    /// A raw statement fragment the data-access adapter built.
     Sql(Rc<Sql<'a>>),
-    /// `prisma[name]` or `prisma.order[name]` with a name only known at run
+    /// `client[name]` or `client.order[name]` with a name only known at run
     /// time: any model (`None`) or any method of one model.
     DbDynamic(Handle, Option<usize>),
     /// One of several values chosen at run time (a condition, a fallback, a
     /// reassignment), at least one of which reaches the database. Holds the
     /// candidates the extractor saw, so their database calls count as reached.
     Reaching(Rc<Vec<Value<'a>>>),
-    /// The `Prisma` namespace of the generated client.
-    PrismaNs,
+    /// The namespace object of the data-access library (its helpers and
+    /// enums), which only the data-access adapter reads.
+    Namespace,
+    /// Exactly one of these values, which one decided by something the
+    /// code does not show (the container's configuration). Member access
+    /// maps over the alternatives, and a call on it runs each one as an
+    /// alternative of the IR: an `if` with an opaque condition per value.
+    OneOf(Rc<Vec<Value<'a>>>),
     /// A dependency typed by a project interface or abstract class: the
     /// extractor cannot tell which implementation the container injects.
     Unresolved(Rc<Unresolved>),
@@ -178,8 +184,8 @@ impl Func<'_> {
 pub struct Sql<'a> {
     pub text: String,
     pub params: Vec<Value<'a>>,
-    /// Built from other fragments (`Prisma.raw`, `Prisma.join`, nested
-    /// `Prisma.sql`): the text is not the statement that runs.
+    /// Built from other fragments at run time: the text is not the
+    /// statement that runs.
     pub dynamic: bool,
 }
 
@@ -214,7 +220,7 @@ impl<'a> Value<'a> {
             (Value::Instance(a), Value::Instance(b)) => {
                 a.fields.is_none() && b.fields.is_none() && a.class.key() == b.class.key()
             }
-            (Value::PrismaNs, Value::PrismaNs) => true,
+            (Value::Namespace, Value::Namespace) => true,
             _ => false,
         }
     }

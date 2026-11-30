@@ -45,7 +45,10 @@ impl DataAccess for Prisma {
     }
 
     fn model_accessor(&self, schema: &Schema, key: &str) -> Option<usize> {
-        schema.models.iter().position(|m| lower_first(&m.name) == key)
+        schema
+            .models
+            .iter()
+            .position(|m| lower_first(&m.name) == key)
     }
 
     fn namespace_member<'a>(&self, schema: &Schema, key: &str) -> Value<'a> {

@@ -174,6 +174,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let sub = match &value {
                         Value::Array(items) => items.get(i).cloned().unwrap_or(Value::Undefined),
                         reaching @ Value::Reaching(_) => reaching.clone(),
+                        Value::OneOf(alts) => self.unsure(alts),
                         _ => Value::Unknown,
                     };
                     self.bind_pattern(element, sub);
@@ -819,7 +820,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// `a === b` as a condition.
-    /// Prisma returns `null` for a missing row, so `=== undefined` never holds.
+    /// A read returns `null` for a missing row, so `=== undefined` never holds.
     pub(crate) fn equality(&self, left: &Value<'a>, right: &Value<'a>, strict: bool) -> ICond {
         match (left, right) {
             (Value::Status(bind), Value::Str(s)) | (Value::Str(s), Value::Status(bind)) => {
@@ -1042,6 +1043,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             items.get(n as usize).cloned().unwrap_or(Value::Undefined)
                         }
                         reaching @ Value::Reaching(_) => reaching.clone(),
+                        Value::OneOf(alts) => self.unsure(alts),
                         _ => Value::Unknown,
                     },
                     _ => match object {
@@ -1049,6 +1051,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         Value::Delegate(h, model) => Value::DbDynamic(h, Some(model)),
                         Value::DbDynamic(h, model) => Value::DbDynamic(h, model),
                         reaching @ Value::Reaching(_) => reaching,
+                        Value::OneOf(alts) => self.unsure(&alts),
                         // Some element, unknown which.
                         Value::Array(items)
                             if self.value_reaches_db(&Value::Array(items.clone())) =>
@@ -1105,6 +1108,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Value::WriteResult(bind) if key == "count" => Value::Count(*bind),
             Value::Unresolved(_) | Value::DbDynamic(..) | Value::Reaching(_) => object.clone(),
+            Value::OneOf(alts) => {
+                let alts = alts.clone();
+                let values = alts.iter().map(|a| self.member(a, key)).collect();
+                one_of(values)
+            }
             Value::Namespace => self.p.data.namespace_member(&self.p.schema, key),
             Value::Db(h) => match self.p.data.model_accessor(&self.p.schema, key) {
                 Some(model) => Value::Delegate(*h, model),
@@ -1166,7 +1174,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         if inst.fields.is_none()
                             && let Some(ty) = &prop.type_annotation
                         {
-                            return self.value_of_type(c.file, ty);
+                            return self.injected(c.file, &prop.decorators, Some(ty), inst.class);
                         }
                         let v = match &prop.value {
                             Some(init) => {
@@ -1203,10 +1211,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         .get_binding_identifier()
                         .is_some_and(|id| id.name == key);
                     if is_property && named {
-                        return match &param.type_annotation {
-                            Some(ty) => self.value_of_type(c.file, ty),
-                            None => Value::Unknown,
-                        };
+                        return self.injected(
+                            c.file,
+                            &param.decorators,
+                            param.type_annotation.as_deref(),
+                            inst.class,
+                        );
                     }
                 }
             }
@@ -1437,7 +1447,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// Whether a class is the data-access client or extends it.
-    fn extends_client(&mut self, class: ClassRef<'a>) -> bool {
+    pub(crate) fn extends_client(&mut self, class: ClassRef<'a>) -> bool {
         let Some(heritage) = &class.class.heritage else {
             return false;
         };
@@ -1744,6 +1754,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let alts = alts.clone();
                 self.reaching_call(call, &alts)
             }
+            Value::OneOf(alts) => {
+                let alts = alts.clone();
+                self.alternatives(call.span, &alts, |x, alt| {
+                    x.call_method(call, alt, object_expr, prop)
+                })
+            }
             Value::Namespace => {
                 let data = self.p.data;
                 match data.namespace_call(self, call, prop) {
@@ -1811,6 +1827,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn call_value(&mut self, call: &'a CallExpression<'a>, f: Value<'a>) -> Value<'a> {
         match f {
             Value::Reaching(alts) => self.reaching_call(call, &alts),
+            Value::OneOf(alts) => {
+                self.alternatives(call.span, &alts, |x, alt| x.call_value(call, alt))
+            }
             Value::DbDynamic(_, model) => {
                 let data = self.p.data;
                 data.dynamic_call(self, call, model)
@@ -1831,6 +1850,52 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 self.unknown_call(call, None)
             }
+        }
+    }
+
+    /// Runs `run` once per value of a `OneOf`, each as an alternative: the
+    /// IR gets an `if` with an opaque condition per alternative but the last.
+    /// The result is one of the values the alternatives returned.
+    pub(crate) fn alternatives(
+        &mut self,
+        span: Span,
+        alts: &[Value<'a>],
+        mut run: impl FnMut(&mut Self, Value<'a>) -> Value<'a>,
+    ) -> Value<'a> {
+        let site = self.site(span);
+        let mut branches = Vec::new();
+        let mut values = Vec::new();
+        for alt in alts {
+            let mut value = Value::Unknown;
+            let ops = self.capture(|x| value = run(x, alt.clone()));
+            branches.push(ops);
+            values.push(value);
+        }
+        if branches.iter().any(|b| !b.is_empty()) {
+            let mut acc = branches.pop().unwrap_or_default();
+            while let Some(then) = branches.pop() {
+                acc = vec![IOp::If {
+                    cond: ICond::Opaque,
+                    site: site.clone(),
+                    then,
+                    otherwise: acc,
+                }];
+            }
+            self.block.extend(acc);
+        }
+        let mut values = values.into_iter();
+        let first = values.next().unwrap_or(Value::Unknown);
+        values.fold(first, |acc, v| self.merge(acc, v))
+    }
+
+    /// Some value of a `OneOf`, unknown which, where the interpreter cannot
+    /// keep them apart: as any other value chosen at run time.
+    fn unsure(&mut self, alts: &Rc<Vec<Value<'a>>>) -> Value<'a> {
+        let v = Value::Reaching(alts.clone());
+        if self.value_reaches_db(&v) {
+            v
+        } else {
+            Value::Unknown
         }
     }
 
@@ -2296,6 +2361,21 @@ fn ends_with_exit(stmts: &[Statement<'_>]) -> bool {
         stmts.last(),
         Some(Statement::ReturnStatement(_) | Statement::ThrowStatement(_))
     )
+}
+
+/// One of `values`: the value itself when there is one, else a `OneOf`.
+fn one_of(mut values: Vec<Value<'_>>) -> Value<'_> {
+    let mut distinct: Vec<Value<'_>> = Vec::new();
+    for v in values.drain(..) {
+        if !distinct.iter().any(|d| d.same(&v)) {
+            distinct.push(v);
+        }
+    }
+    match distinct.len() {
+        0 => Value::Unknown,
+        1 => distinct.pop().unwrap_or(Value::Unknown),
+        _ => Value::OneOf(Rc::new(distinct)),
+    }
 }
 
 /// An object or array that holds objects or arrays.

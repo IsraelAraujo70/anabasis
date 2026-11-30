@@ -7,8 +7,7 @@
 use oxc_span::Span;
 
 use super::ops::{IKey, IKeyPart, IOp, IRow, IUpdate, IVal};
-use super::prisma::name_of;
-use super::value::{Handle, TPart, Value};
+use super::value::{Handle, TPart, Value, name_of};
 use super::{BindKind, Extractor};
 use crate::adapter::{KeyExpr, KeyItem, RawStatement};
 use crate::ir::{OnNoMatch, To, Where};

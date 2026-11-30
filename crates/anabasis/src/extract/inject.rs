@@ -1,0 +1,275 @@
+//! Dependency injection, through the framework adapter: the extractor
+//! resolves the expressions of each module declaration to tokens (classes,
+//! strings, constants), asks the adapter which providers the container
+//! injects for a token into a class, and turns them into values. A token the
+//! adapter cannot answer for keeps the rule by the declared type: a concrete
+//! class is an instance of itself, an interface or abstract class is
+//! `Unresolved` (anything may happen where a call through it reaches the
+//! database).
+
+use std::rc::Rc;
+
+use oxc_ast::AstKind;
+use oxc_ast::ast::{Decorator, Expression, TSType, TSTypeAnnotation, TSTypeName};
+
+use super::Extractor;
+use super::interp::strip_parens;
+use super::value::{ClassRef, Handle, Instance, Value};
+use crate::adapter::{Module, ModuleGraph, Provide, ProvideDecl, ProviderDecl, Providers, Token};
+use crate::project::FileId;
+
+/// How many `useExisting` hops a token may take.
+const MAX_ALIASES: u32 = 8;
+
+impl<'p, 'a> Extractor<'p, 'a> {
+    /// The value the container injects into a parameter or field of the
+    /// class `into`, with these decorators and this declared type.
+    pub(crate) fn injected(
+        &mut self,
+        file: FileId,
+        decorators: &'a [Decorator<'a>],
+        ty: Option<&'a TSTypeAnnotation<'a>>,
+        into: ClassRef<'a>,
+    ) -> Value<'a> {
+        let decs = self.decorators(file, decorators);
+        let named = self.framework.injection_token(&decs);
+        let token = match named {
+            Some(e) => self.token_of(file, e),
+            None => ty.and_then(|ty| self.type_token(file, ty)),
+        };
+        if let Some(token) = token
+            && let Some(v) = self.provided(&token, &class_token(into), 0)
+        {
+            return v;
+        }
+        match ty {
+            Some(ty) => self.value_of_type(file, ty),
+            None => Value::Unknown,
+        }
+    }
+
+    /// What the container injects for `token` into `into`, when the adapter
+    /// says and every provider is one the extractor can build.
+    fn provided(&mut self, token: &Token, into: &Token, depth: u32) -> Option<Value<'a>> {
+        if depth > MAX_ALIASES {
+            return None;
+        }
+        let graph = self.module_graph();
+        let Providers::Set(provides) = self.framework.providers(&graph, token, Some(into)) else {
+            return None;
+        };
+        let mut values: Vec<Value<'a>> = Vec::new();
+        for provide in provides {
+            let v = match provide {
+                Provide::Class { file, symbol } => {
+                    let class = self.class_of(file, symbol)?;
+                    if class.class.r#abstract {
+                        return None;
+                    }
+                    if self.extends_client(class) {
+                        Value::Db(Handle::Client)
+                    } else {
+                        Value::Instance(Rc::new(Instance {
+                            class,
+                            fields: None,
+                        }))
+                    }
+                }
+                Provide::Existing(other) => self.provided(&other, into, depth + 1)?,
+                // Values and factories are code the container runs at boot.
+                Provide::Value { .. } | Provide::Factory { .. } | Provide::Unknown => return None,
+            };
+            if !values.iter().any(|x| x.same(&v)) {
+                values.push(v);
+            }
+        }
+        match values.len() {
+            0 => None,
+            1 => values.pop(),
+            _ => Some(Value::OneOf(Rc::new(values))),
+        }
+    }
+
+    /// The project's modules, read once.
+    fn module_graph(&mut self) -> Rc<ModuleGraph<'a>> {
+        if let Some(graph) = &self.modules {
+            return graph.clone();
+        }
+        let mut graph = ModuleGraph::default();
+        for file in 0..self.p.files.len() {
+            for class in super::top_level_classes(self.p, file) {
+                let decs = self.decorators(file, &class.decorators);
+                let Some(decl) = self.framework.module(&decs) else {
+                    continue;
+                };
+                let Some(id) = class.id.as_ref().and_then(|id| id.symbol_id.get()) else {
+                    continue;
+                };
+                let mut module = Module {
+                    class: Token::Class { file, symbol: id },
+                    providers: Vec::new(),
+                    imports: Vec::new(),
+                    exports: Vec::new(),
+                    declares: Vec::new(),
+                    global: decl.global,
+                };
+                for (span, why) in decl.unreadable {
+                    graph.incomplete.push((file, span, why));
+                }
+                for p in decl.providers {
+                    let entry = match p {
+                        ProviderDecl::Class(e) => match self.token_of(file, e) {
+                            Some(Token::Class { file: f, symbol }) => Some((
+                                Token::Class { file: f, symbol },
+                                Provide::Class { file: f, symbol },
+                            )),
+                            _ => None,
+                        },
+                        ProviderDecl::Bound { token, how } => {
+                            let token = self.token_of(file, token);
+                            token.map(|t| (t, self.provide(file, how)))
+                        }
+                    };
+                    match entry {
+                        Some(entry) => module.providers.push(entry),
+                        None => graph.incomplete.push((
+                            file,
+                            class.body.span,
+                            "a provider whose token the extractor cannot resolve".into(),
+                        )),
+                    }
+                }
+                for e in decl.imports {
+                    match self.token_of(file, e) {
+                        Some(t) => module.imports.push(t),
+                        // A module made by a call: from the project's own
+                        // code it may provide anything; a package's dynamic
+                        // module provides the package's tokens only.
+                        None if self.made_by_project(file, e) => graph.incomplete.push((
+                            file,
+                            oxc_span::GetSpan::span(e),
+                            "a module the project builds at run time".into(),
+                        )),
+                        None => {}
+                    }
+                }
+                for e in decl.exports {
+                    if let Some(t) = self.token_of(file, e) {
+                        module.exports.push(t);
+                    }
+                }
+                for e in decl.declares {
+                    if let Some(t) = self.token_of(file, e) {
+                        module.declares.push(t);
+                    }
+                }
+                graph.modules.push(module);
+            }
+        }
+        let graph = Rc::new(graph);
+        self.modules = Some(graph.clone());
+        graph
+    }
+
+    fn provide(&mut self, file: FileId, how: ProvideDecl<'a>) -> Provide<'a> {
+        match how {
+            ProvideDecl::Class(e) => match self.token_of(file, e) {
+                Some(Token::Class { file, symbol }) => Provide::Class { file, symbol },
+                _ => Provide::Unknown,
+            },
+            ProvideDecl::Existing(e) => match self.token_of(file, e) {
+                Some(t) => Provide::Existing(t),
+                None => Provide::Unknown,
+            },
+            ProvideDecl::Value(value) => Provide::Value { file, value },
+            ProvideDecl::Factory { factory, inject } => {
+                let inject: Option<Vec<Token>> = inject
+                    .and_then(|list| list.into_iter().map(|e| self.token_of(file, e)).collect());
+                match inject {
+                    Some(inject) => Provide::Factory {
+                        file,
+                        factory,
+                        inject,
+                    },
+                    None => Provide::Unknown,
+                }
+            }
+        }
+    }
+
+    /// The token an expression names: a class or constant of the project, or
+    /// a string. `None` for anything else (a package's export, a call).
+    pub(crate) fn token_of(&mut self, file: FileId, e: &'a Expression<'a>) -> Option<Token> {
+        match strip_parens(e) {
+            Expression::StringLiteral(s) => s.value.as_str().map(|s| Token::Name(s.to_owned())),
+            Expression::Identifier(id) => {
+                let (f, symbol) = self.declaration(file, id)?;
+                match self.p.files[f].semantic.symbol_declaration(symbol).kind() {
+                    AstKind::Class(_) => Some(Token::Class { file: f, symbol }),
+                    _ => match self.module_value(f, symbol) {
+                        super::value::Value::Str(s) => Some(Token::Name(s)),
+                        _ => Some(Token::Constant { file: f, symbol }),
+                    },
+                }
+            }
+            other @ Expression::StaticMemberExpression(_) => match self.eval_pure(file, other) {
+                super::value::Value::Str(s) => Some(Token::Name(s)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The token of a declared type: the class it names.
+    fn type_token(&mut self, file: FileId, ty: &'a TSTypeAnnotation<'a>) -> Option<Token> {
+        let TSType::TSTypeReference(r) = &ty.type_annotation else {
+            return None;
+        };
+        let TSTypeName::IdentifierReference(id) = &r.type_name else {
+            return None;
+        };
+        let (f, symbol) = self.declaration(file, id)?;
+        match self.p.files[f].semantic.symbol_declaration(symbol).kind() {
+            AstKind::Class(_) => Some(Token::Class { file: f, symbol }),
+            _ => None,
+        }
+    }
+
+    fn class_of(&self, file: FileId, symbol: oxc_semantic::SymbolId) -> Option<ClassRef<'a>> {
+        match self.p.files[file]
+            .semantic
+            .symbol_declaration(symbol)
+            .kind()
+        {
+            AstKind::Class(class) => Some(ClassRef { file, class }),
+            _ => None,
+        }
+    }
+
+    /// Whether a module expression is a call into the project's own code
+    /// (`OrdersModule.register(...)`).
+    fn made_by_project(&self, file: FileId, e: &'a Expression<'a>) -> bool {
+        let Expression::CallExpression(call) = strip_parens(e) else {
+            return true;
+        };
+        let root = match strip_parens(&call.callee) {
+            Expression::StaticMemberExpression(m) => &m.object,
+            other => other,
+        };
+        match strip_parens(root) {
+            Expression::Identifier(id) => self.declaration(file, id).is_some(),
+            _ => true,
+        }
+    }
+}
+
+/// A class as a token.
+pub(crate) fn class_token(class: ClassRef<'_>) -> Token {
+    match class.class.id.as_ref().and_then(|id| id.symbol_id.get()) {
+        Some(symbol) => Token::Class {
+            file: class.file,
+            symbol,
+        },
+        None => Token::Name(format!("<anonymous class {}>", class.key())),
+    }
+}

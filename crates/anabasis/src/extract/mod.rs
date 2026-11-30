@@ -1,4 +1,4 @@
-//! TypeScript + Prisma schema in, IR out.
+//! TypeScript + the data model in, IR out.
 //!
 //! The extractor finds the entry points (controller routes, Kafka and BullMQ
 //! handlers, crons) and runs each one symbolically: services and helpers are
@@ -13,6 +13,7 @@
 
 mod escape;
 mod finalize;
+mod inject;
 pub(crate) mod interp;
 pub(crate) mod ops;
 mod sql;
@@ -100,8 +101,8 @@ pub(crate) struct Extractor<'p, 'a> {
     class_taint: HashMap<usize, Option<bool>>,
     /// Functions whose database calls were already counted as reached.
     marked: HashSet<usize>,
-    /// The framework adapter: which methods are entry points.
-    pub(crate) framework: NestJs,
+    /// The framework adapter: entry points and dependency injection.
+    pub(crate) framework: Box<dyn Framework>,
     /// Properties written in memory anywhere in the project.
     pub writes: writes::WriteSet,
     /// Roots of reads and inputs that code the extractor cannot follow may
@@ -114,6 +115,8 @@ pub(crate) struct Extractor<'p, 'a> {
     pub track_nums: bool,
     /// Functions whose return value is any value (`cut` in the promises file).
     cuts: HashSet<usize>,
+    /// The dependency-injection modules, read on first use.
+    modules: Option<Rc<adapter::ModuleGraph<'a>>>,
     // Per process.
     pub binds: Vec<BindInfo>,
     pub frames: Vec<Frame<'a>>,
@@ -126,7 +129,18 @@ pub(crate) struct Extractor<'p, 'a> {
 }
 
 pub fn extract(project: &Project<'_>, promises: &Promises) -> Result<Ir, miette::Report> {
+    let framework = Box::new(NestJs::new(project.files.iter().map(|f| f.text)));
+    extract_with(project, promises, framework)
+}
+
+/// [`extract`] with another framework adapter.
+pub(crate) fn extract_with(
+    project: &Project<'_>,
+    promises: &Promises,
+    framework: Box<dyn Framework>,
+) -> Result<Ir, miette::Report> {
     let mut ex = Extractor::new(project, promises);
+    ex.framework = framework;
     ex.resolve_cuts(&promises.cuts)?;
     let mut processes = Vec::new();
     let mut processed = HashSet::new();
@@ -190,7 +204,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             model_entity[index] = Some(ents.len());
             let generated = model
                 .unique_fields()
-                .filter(|f| f.default.as_deref().is_some_and(generated_default))
+                .filter(|f| {
+                    f.default
+                        .as_deref()
+                        .is_some_and(|d| p.data.generated_default(d))
+                })
                 .map(|f| f.name.clone())
                 .collect();
             ents.push(EntityInfo {
@@ -221,12 +239,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
             fn_taint: HashMap::new(),
             class_taint: HashMap::new(),
             marked: HashSet::new(),
-            framework: NestJs::new(p.files.iter().map(|f| f.text)),
+            framework: Box::new(NestJs::new(p.files.iter().map(|f| f.text))),
             writes: writes::WriteSet::of(p),
             dirty: HashSet::new(),
             pure: 0,
             track_nums,
             cuts: HashSet::new(),
+            modules: None,
             binds: Vec::new(),
             frames: Vec::new(),
             block: Vec::new(),
@@ -240,7 +259,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn entities_ir(&mut self) -> Vec<ir::Entity> {
         let schema = &self.p.schema;
         let rel = &self.p.schema_rel;
-        let loc = |pos: crate::adapter::prisma::schema::Pos| Loc {
+        let loc = |pos: crate::adapter::Pos| Loc {
             file: rel.clone(),
             line: pos.line,
             column: pos.column,
@@ -363,7 +382,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// The decorators the framework adapter can see: each one imported by
     /// name from a package (others are left out).
-    fn decorators(
+    pub(crate) fn decorators(
         &self,
         file: FileId,
         decorators: &'a [Decorator<'a>],
@@ -766,13 +785,4 @@ pub(crate) fn method_start(p: &Project<'_>, file: FileId, method: &MethodDefinit
         }
     }
     u32::try_from(i).unwrap_or(method.span.start)
-}
-
-/// A `@default(...)` whose value Prisma or the database draws at random when
-/// the row is created, so nobody can know it before. `autoincrement()` and
-/// `sequence()` are not: the next number can be guessed.
-fn generated_default(default: &str) -> bool {
-    ["uuid", "cuid", "nanoid", "ulid"]
-        .iter()
-        .any(|f| default.starts_with(&format!("{f}(")))
 }

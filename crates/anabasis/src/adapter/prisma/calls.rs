@@ -981,12 +981,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
         object: &'a oxc_ast::ast::Expression<'a>,
         prop: &str,
     ) -> Option<Value<'a>> {
-        let data = super::access::PRISMA;
+        let data = &super::access::PRISMA;
         if let Some(model) = object
             .as_member_expression()
             .and_then(crate::extract::interp::prop_name)
             .and_then(|accessor| {
-                crate::adapter::DataAccess::model_accessor(&data, &self.p.schema, accessor)
+                crate::adapter::DataAccess::model_accessor(data, &self.p.schema, accessor)
             })
             && MODEL_METHODS.contains(&prop)
         {
