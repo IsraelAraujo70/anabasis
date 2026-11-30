@@ -1,0 +1,25 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+#
+# The write is a compare-and-set: its `where` asks for the status `advance`
+# read (`status: current.status`), so it lands only on a row still in the
+# status the table check passed on, and a miss throws. Before #36 the
+# extractor dropped that filter (it is not a literal) and every promise but
+# no-dead-state was a false alarm here.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "holds"

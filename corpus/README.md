@@ -57,6 +57,11 @@ committed row breaking them ([how they are checked](../docs/model.md#user-promis
 | `07-subscription-pause` | subscription billing | `pause()` stamps `pausedAt` but never sets PAUSED | no-dead-state | a paused customer is invoiced |
 | `08-stock-oversell` | inventory, on a model with no status | `reserve` reads the stock, tests it and decrements in three statements | `stock-never-negative` (user) | two reservations of the last unit leave the stock at -1 |
 | `09-wallet-close-deposit` | wallet | `close` tests a zero balance on a read and writes CLOSED in another statement | `closed-wallet-is-empty` (user), transition-is-guarded | a deposit lands in between: a closed wallet keeps the money |
+| `20-order-cas-webhook` | order fulfilment webhooks | the webhook writes by `id` alone after testing the status it read; the fix is a compare-and-set on that status | terminal-is-final, transition-is-guarded, no-stale-transition, follows-transition-table | a cancel commits while the shipping webhook is held after its read: a cancelled order ships |
+| `21-payment-provider-ref` | payment provider webhook | the webhook finds the payment by our id, not by `providerRef`, which only the request's last write sets | terminal-is-final, no-stale-transition | `charge.succeeded` beats the answer to `charge`: the late PROCESSING write lands on PAID |
+| `22-order-uuidv7` | order fulfilment, ids made with `uuidv7()` | read-then-write with no lock, as case 02 | terminal-is-final, transition-is-guarded, no-stale-transition | a cancelled order ships; the fixed twin's lock needs the app-made id to count as generated |
+| `23-order-mapper` | order fulfilment through a domain mapper | the same race, with every guard on `OrderMapper.toDomain(row)` | terminal-is-final, transition-is-guarded, no-stale-transition | a cancelled order ships; the fixed twin needs the mapper followed |
+| `24-ledger-entry-type` | ledger lines with a `type` enum, on a model with no status | `bookFee` reads, tests and increments in three statements | `fee-booked-at-most-once` (user, over `type`) | a call and its retry book the fee of one debit twice |
 
 Between them the cases use every pattern of the v1 table: `update`,
 `updateMany` and `upsert` with `status` literals, `in`, `notIn` and `not`;

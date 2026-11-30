@@ -1,0 +1,40 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+#
+# The promises read `type`, an enum that is not a status, as a discriminator
+# of the row they are about. Fees booked twice also means two FEE lines for
+# one debit; that count across rows is #40's (a promise over related rows),
+# not this case's.
+
+uncovered = []
+#
+# The fix books the fee with a compare-and-set whose filter asks for a DEBIT
+# with no fee booked yet (`type` and `feesBooked` in the `where`).
+
+[promises.terminal-is-final]
+verdict = "n/a"
+why = "LedgerEntry has no status enum."
+
+[promises.transition-is-guarded]
+verdict = "n/a"
+why = "LedgerEntry has no status enum."
+
+[promises.no-stale-transition]
+verdict = "n/a"
+why = "LedgerEntry has no status enum."
+
+[promises.no-dead-state]
+verdict = "n/a"
+why = "LedgerEntry has no status enum."
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "LedgerEntry has no status enum."
+
+[user.fee-booked-at-most-once]
+verdict = "holds"
+
+[user.only-debits-carry-fees]
+verdict = "holds"

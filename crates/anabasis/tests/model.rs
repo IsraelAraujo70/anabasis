@@ -1904,3 +1904,208 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
     );
     assert!(report.conforms(), "{}", anabasis::conform::render(&report));
 }
+
+// #36, the precision pack. Sketches written in phase A against IR v3 with
+// the forms the issue proposes (`docs/roadmap.md`, "#36: acceptance"); they
+// are ignored until phase B moves them onto the neutral IR (#28) and
+// implements the rules. Each pairs the new form with the form the extractor
+// gives today, so the test fails when the rule is mutated back.
+
+/// A write whose filter asks for the status an earlier read saw lands only
+/// while the row is still in it: no stale transition, and it is guarded.
+#[test]
+#[ignore = "#36 phase B: `where: {\"same_as\": bind}` is not IR yet"]
+fn a_compare_and_set_on_a_status_read_earlier_is_a_guard() {
+    let advance = |filter: Value| {
+        let step = |name: &str, line: u32, allowed: &[&str], to: &str| {
+            process(
+                name,
+                line,
+                vec![
+                    read("doc", "id", line + 1),
+                    guard_throw("doc", allowed, line + 2),
+                    write(by_id("id"), filter.clone(), to, line + 4),
+                ],
+            )
+        };
+        ir(
+            &["id"],
+            vec![
+                process("Doc.create", 1, vec![create(2)]),
+                step("Doc.finish", 10, &["OPEN"], "DONE"),
+                step("Doc.void", 20, &["NEW", "OPEN"], "VOID"),
+                process(
+                    "Doc.open",
+                    30,
+                    vec![write(by_id("id"), json!({"in": ["NEW"]}), "OPEN", 31)],
+                ),
+            ],
+        )
+    };
+    let cas = check(&advance(json!({"same_as": "doc"})));
+    for promise in [
+        Promise::TerminalIsFinal,
+        Promise::TransitionIsGuarded,
+        Promise::NoStaleTransition,
+    ] {
+        assert_eq!(
+            cas.verdict(promise),
+            Verdict::Holds,
+            "{promise}\n{}",
+            check::report::render(&cas)
+        );
+    }
+    // The filter dropped, as before #36: the same code races.
+    let dropped = check(&advance(json!("any")));
+    assert_eq!(dropped.verdict(Promise::TerminalIsFinal), Verdict::Violated);
+    assert_eq!(
+        dropped.verdict(Promise::TransitionIsGuarded),
+        Verdict::Violated
+    );
+}
+
+/// A row named by a field nothing sets until a write does (no default, no
+/// create sets it) cannot be found before a committed write set it.
+#[test]
+#[ignore = "#36 phase B: `set_later` and a write's `sets` are not IR yet"]
+fn a_row_named_by_a_field_only_a_write_sets_is_found_after_that_write() {
+    let model = |set_later: &[&str]| {
+        let mut value = serde_json::to_value(ir(
+            &["id"],
+            vec![
+                process("Doc.create", 1, vec![create(2)]),
+                process(
+                    "Doc.submit",
+                    10,
+                    vec![
+                        write(by_id("id"), json!({"in": ["NEW"]}), "OPEN", 11),
+                        json!({"op": "write", "entity": "Doc", "row": {"id": "id"},
+                               "where": {"not_in": ["VOID"]}, "to": "OPEN", "sets": ["ref"],
+                               "on_no_match": "noop", "at": at(12)}),
+                    ],
+                ),
+                process(
+                    "Doc.settle",
+                    20,
+                    vec![write(
+                        json!({"ref": "event.ref"}),
+                        json!({"in": ["OPEN"]}),
+                        "DONE",
+                        21,
+                    )],
+                ),
+            ],
+        ))
+        .expect("json");
+        value["entities"][0]["set_later"] = json!(set_later);
+        serde_json::from_value::<Ir>(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+    };
+    let after = check(&model(&["ref"]));
+    assert_eq!(
+        after.verdict(Promise::TerminalIsFinal),
+        Verdict::Holds,
+        "{}",
+        check::report::render(&after)
+    );
+    // A lookup that may hit at any time, as before #36: the late write lands on DONE.
+    let any_time = check(&model(&[]));
+    assert_eq!(
+        offending(&any_time, Promise::TerminalIsFinal),
+        vec![(12, "DONE -> OPEN".into())]
+    );
+}
+
+/// `FOR UPDATE` on the parent row, named through the tracked row's foreign
+/// key, excludes every writer that takes the same parent lock first.
+#[test]
+#[ignore = "#36 phase B: a row lock named through a foreign key is not IR yet"]
+fn a_lock_on_the_parent_row_excludes_writers_that_take_it() {
+    let model = |lock_row: Value| {
+        let step = |name: &str, line: u32, allowed: &[&str], to: &str| {
+            process(
+                name,
+                line,
+                vec![tx(
+                    "ReadCommitted",
+                    line + 1,
+                    vec![
+                        read("doc", "id", line + 2),
+                        json!({"op": "lock", "kind": "row", "entity": "Folder", "row": lock_row.clone(),
+                               "at": at(line + 3)}),
+                        read("doc#2", "id", line + 4),
+                        guard_throw("doc#2", allowed, line + 5),
+                        write(by_id("id"), json!("any"), to, line + 7),
+                    ],
+                )],
+            )
+        };
+        ir(
+            &["id"],
+            vec![
+                process("Doc.create", 1, vec![create(2)]),
+                step("Doc.finish", 10, &["NEW"], "DONE"),
+                step("Doc.void", 20, &["NEW"], "VOID"),
+            ],
+        )
+    };
+    // The folder of the tracked row: the same lock in both processes.
+    let parent = check(&model(json!({"id": {"of": "doc", "field": "folderId"}})));
+    assert_eq!(
+        parent.verdict(Promise::NoStaleTransition),
+        Verdict::Holds,
+        "{}",
+        check::report::render(&parent)
+    );
+    // A folder named by an input: as before #36, it protects nothing.
+    let unknown = check(&model(json!({"id": "folderId"})));
+    assert_eq!(
+        unknown.verdict(Promise::NoStaleTransition),
+        Verdict::Violated
+    );
+}
+
+/// A non-status enum is tracked when a promise names it: set by creates,
+/// tested by reads and filters, and a discriminator in the promise.
+#[test]
+#[ignore = "#36 phase B: enum fields (`enums`) are not IR yet"]
+fn an_enum_field_discriminates_the_rows_a_promise_constrains() {
+    let ledger = |guarded: bool| {
+        let read_kind = json!({"op": "read", "entity": "Acct", "row": {"id": "id"}, "where": "any",
+                               "bind": "e", "on_no_match": "throw", "at": at(11)});
+        let not_debit = json!({"enum": "e", "field": "kind", "not_in": ["DEBIT"]});
+        let book = if guarded {
+            acct_write(
+                json!("any"),
+                json!([{"field": "kind", "op": "=", "value": "DEBIT"},
+                                            {"field": "bal", "op": "=", "value": 0}]),
+                json!({"add": 1}),
+                13,
+            )
+        } else {
+            acct_write(json!("any"), json!([]), json!({"add": 1}), 13)
+        };
+        let mut value = serde_json::to_value(acct(
+            vec![json!({"name": "debit-booked-once", "entity": "Acct", "at": "anabasis.promises.ts:1:1",
+                        "holds": {"or": [{"cmp": [{"field": "kind"}, "!=", "DEBIT"]},
+                                         {"cmp": [{"field": "bal"}, "<=", 1]}]}})],
+            vec![
+                process("Acct.debit", 1, vec![json!({"op": "create", "entity": "Acct", "status": {"default": true},
+                                                     "set": {"bal": 0, "kind": "DEBIT"}, "at": at(2)})]),
+                process("Acct.fee", 3, vec![json!({"op": "create", "entity": "Acct", "status": {"default": true},
+                                                   "set": {"bal": 0, "kind": "FEE"}, "at": at(4)})]),
+                process("Acct.book", 10, vec![read_kind, throw_if(not_debit, 12), book]),
+            ],
+        ))
+        .expect("json");
+        value["entities"][0]["enums"] = json!([{"field": "kind", "enum": "Kind", "values": ["DEBIT", "FEE"],
+                                                "at": "prisma/schema.prisma:22:3"}]);
+        serde_json::from_value::<Ir>(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+    };
+    let (_, guarded) = user_check(&ledger(true));
+    assert_eq!(verdict_of(&guarded, "debit-booked-once").0, Verdict::Holds);
+    let (_, racy) = user_check(&ledger(false));
+    assert_eq!(
+        verdict_of(&racy, "debit-booked-once"),
+        (Verdict::Violated, vec![13])
+    );
+}
