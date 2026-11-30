@@ -218,8 +218,8 @@ process puts its statements in the caller's slice.
   leaves them as they were. An unchanged entity keeps its report. It watches
   the sources, the schema, `anabasis.toml`, every `.json` file in the
   project, and the `tsconfig*.json` and `package.json` of the directories
-  above it; a file a `tsconfig.json` extends from elsewhere (a sibling
-  directory) is not watched.
+  above it up to the repository's root; a file a `tsconfig.json` extends
+  from elsewhere (a sibling directory) is not watched.
 - `check --changed REF` compares with the project at the merge base of REF
   and `HEAD` (where the branch left REF), read from a copy of the whole tree
   at that commit. Unchanged entities are not checked and not reported, only

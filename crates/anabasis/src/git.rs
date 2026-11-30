@@ -67,16 +67,11 @@ pub fn snapshot(project: &Path, rev: &str) -> Result<Snapshot, Report> {
     };
     let index = snapshot.tmp.join("index");
     git(&top, &["read-tree", &commit], Some(&index))?;
-    let prefix = format!("{}/", tree.display());
-    git(
-        &top,
-        &["checkout-index", "--all", &format!("--prefix={prefix}")],
-        Some(&index),
-    )?;
     // A submodule is copied as an empty directory: its code at the commit is
-    // not in the copy, and a project that dropped it since would look the same.
+    // not in the copy, and a project that dropped it since would look the
+    // same. The project's path is a path, not a pattern.
     let rel = rel.to_string_lossy().replace('\\', "/");
-    let mut args = vec!["ls-files", "--stage", "-z"];
+    let mut args = vec!["--literal-pathspecs", "ls-files", "--stage", "-z"];
     if !rel.is_empty() {
         args.extend(["--", &rel]);
     }
@@ -90,7 +85,14 @@ pub fn snapshot(project: &Path, rev: &str) -> Result<Snapshot, Report> {
         snapshot.incomplete = Some(format!(
             "{path} is a git submodule, which the copy of the tree does not hold"
         ));
+        return Ok(snapshot);
     }
+    let prefix = format!("{}/", tree.display());
+    git(
+        &top,
+        &["checkout-index", "--all", &format!("--prefix={prefix}")],
+        Some(&index),
+    )?;
     Ok(snapshot)
 }
 

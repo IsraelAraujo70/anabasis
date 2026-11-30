@@ -430,7 +430,7 @@ impl Inputs {
     /// The Prisma schema files, `anabasis.toml`, the sources, every `.json`
     /// file in the project (a `tsconfig.json` may extend any of them), and
     /// the `tsconfig*.json` and `package.json` files of the directories above
-    /// it, which import resolution may read. Anything wrong here (an
+    /// it up to the repository's root, which import resolution may read. Anything wrong here (an
     /// unreadable directory, a schema that does not parse) only changes the
     /// list; the load that follows reports it.
     pub fn list(&mut self, root: &Path) -> Vec<PathBuf> {
@@ -448,16 +448,29 @@ impl Inputs {
         let mut out = vec![root.join(CONFIG_PATH)];
         collect_prisma_files(&root.join("prisma"), &mut out);
         collect_inputs(root, &self.skipped, &mut out);
-        for dir in root.ancestors().skip(1) {
+        // Up to the repository's root, or the file system's when there is
+        // none. Entries are told apart by name, so nothing else in those
+        // directories is ever `stat`ed.
+        let mut dir = root;
+        while !dir.join(".git").exists() {
+            let Some(parent) = dir.parent() else {
+                break;
+            };
+            dir = parent;
             let Ok(entries) = fs::read_dir(dir) else {
                 continue;
             };
-            out.extend(entries.flatten().map(|e| e.path()).filter(|p| {
-                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-                p.is_file()
-                    && (name == "package.json"
-                        || (name.starts_with("tsconfig") && name.ends_with(".json")))
-            }));
+            out.extend(
+                entries
+                    .flatten()
+                    .filter(|e| {
+                        let name = e.file_name();
+                        let name = name.to_string_lossy();
+                        name == "package.json"
+                            || (name.starts_with("tsconfig") && name.ends_with(".json"))
+                    })
+                    .map(|e| e.path()),
+            );
         }
         out.sort();
         out.dedup();

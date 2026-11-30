@@ -12,27 +12,38 @@ use serde_json::Value;
 
 struct Repo {
     dir: TempDir,
+    /// Where the project is in the repository.
+    at: &'static str,
 }
 
 impl Repo {
     /// A repository whose first commit holds the fixture in `app/`.
     fn new(name: &str) -> Repo {
-        let repo = Repo::empty(name);
+        Repo::new_at(name, "app")
+    }
+
+    fn new_at(name: &str, at: &'static str) -> Repo {
+        let repo = Repo::empty_at(name, at);
         copy_fixture("two-entities", &repo.project());
         repo.commit("the project");
         repo
     }
 
     fn empty(name: &str) -> Repo {
+        Repo::empty_at(name, "app")
+    }
+
+    fn empty_at(name: &str, at: &'static str) -> Repo {
         let repo = Repo {
             dir: TempDir::new(&format!("changed-{name}")),
+            at,
         };
         repo.git(&["init", "--quiet", "--initial-branch=main"]);
         repo
     }
 
     fn project(&self) -> PathBuf {
-        self.dir.0.join("app")
+        self.dir.0.join(self.at)
     }
 
     fn file(&self, rel: &str) -> PathBuf {
@@ -187,4 +198,42 @@ fn the_text_report_names_what_it_did_not_check() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "{text}");
     assert!(text.contains("not checked: Order, Invoice"), "{text}");
+}
+
+/// The project's directory is matched as a path: `app*` is not also
+/// `app2`, whose submodule has nothing to do with the project.
+#[test]
+fn the_project_path_is_not_a_pattern() {
+    common::require_everystate();
+    let repo = Repo::new_at("literal", "app*");
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000,0123456789abcdef0123456789abcdef01234567,app2/vendor",
+    ]);
+    repo.git(&["commit", "--quiet", "-m", "a submodule next to the project"]);
+
+    let (code, report) = repo.check_changed("HEAD");
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(entities(&report), Vec::<String>::new());
+    assert_eq!(names(&report["notes"]), Vec::<String>::new());
+}
+
+/// `--changed` needs a commit to compare with; it never guesses one.
+#[test]
+fn changed_needs_a_ref() {
+    let repo = Repo::new("needs-ref");
+    let out = Command::new(BIN)
+        .arg("check")
+        .arg(repo.project())
+        .arg("--changed")
+        .output()
+        .expect("the binary runs");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("a value is required for '--changed <REF>'"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
