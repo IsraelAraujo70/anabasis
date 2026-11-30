@@ -1,5 +1,9 @@
 # IR, version 3
 
+The version is the `ir` field; when it goes up is in
+[`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
+[`CHANGELOG.md`](../CHANGELOG.md).
+
 The IR is the boundary between the extractor (TypeScript + Prisma schema in) and
 the generator (TLA+ out). It is JSON. The extractor is tested up to the IR, the
 generator from the IR, so both halves can be wrong independently and caught

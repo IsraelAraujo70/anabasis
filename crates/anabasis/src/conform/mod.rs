@@ -35,8 +35,14 @@ pub struct Options {
     pub out: Option<PathBuf>,
 }
 
+/// The version of the JSON report (`conform --format json`), in its
+/// `conform` field. `docs/formats.md` says when it goes up.
+pub const VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
+    /// [`VERSION`].
+    pub conform: u32,
     pub queries: usize,
     pub runs: usize,
     /// Queries that match no statement of the IR and cannot change what a
@@ -120,6 +126,7 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
     let mapping = map::map(events, ir, root, &index).map_err(|e| miette!("{e}"))?;
     let failed = observe::failed(events);
     let mut report = Report {
+        conform: VERSION,
         queries: events
             .iter()
             .filter(|e| matches!(e.kind, EventKind::Query(_)))

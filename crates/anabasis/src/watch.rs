@@ -181,8 +181,14 @@ struct Output {
     uncovered: Option<Vec<Uncovered>>,
 }
 
+/// The version of a line of `watch --format json`, in its `watch` field.
+/// `docs/formats.md` says when it goes up.
+pub const VERSION: u32 = 1;
+
 #[derive(Serialize)]
 struct JsonCycle<'a> {
+    /// [`VERSION`].
+    watch: u32,
     /// Files changed since the last cycle; empty on the first.
     changed: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -206,12 +212,14 @@ impl Output {
             Format::Json => {
                 let line = match &outcome {
                     Outcome::Checked { report, checked } => JsonCycle {
+                        watch: VERSION,
                         changed,
                         checked: Some(checked),
                         report: Some(report),
                         error: None,
                     },
                     Outcome::Failed(e) => JsonCycle {
+                        watch: VERSION,
                         changed,
                         checked: None,
                         report: None,

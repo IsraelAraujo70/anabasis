@@ -24,6 +24,9 @@ toml.workspace = true
 
 [dev-dependencies]
 anabasis-corpus = { path = "../corpus" }
+# Validates `check --format sarif` against the official SARIF 2.1.0 schema
+# (draft-04) in tests/sarif.rs; no network, no file resolution.
+jsonschema = { version = "0.63", default-features = false }
 similar = "3.2"
 
 [lints]

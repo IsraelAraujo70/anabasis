@@ -1,0 +1,47 @@
+name: Code scanning
+
+# Runs `anabasis check --format sarif` on a buggy corpus case and uploads the
+# log, so its planted bugs show as code-scanning alerts on the pull request:
+# the end-to-end proof of `--format sarif` (docs/formats.md#sarif).
+# Pull requests only: on `main` the planted bugs would sit as open alerts in
+# the Security tab for good.
+
+on:
+  pull_request:
+
+concurrency:
+  group: sarif-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  sarif:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm install -g everystate@0.4.4
+      - run: cargo build --locked
+      # Exit 1 (a promise is violated) is what this case must give; 0 or 2
+      # fails the job.
+      - name: anabasis check --format sarif
+        run: |
+          set +e
+          ./target/debug/anabasis check corpus/cases/02-order-ship-cancel/buggy --format sarif > anabasis.sarif
+          code=$?
+          set -e
+          echo "exit code: $code"
+          test "$code" -eq 1
+      - uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: anabasis.sarif
+          category: anabasis-corpus

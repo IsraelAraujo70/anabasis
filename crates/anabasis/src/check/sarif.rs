@@ -1,0 +1,352 @@
+//! `check --format sarif`: the report as a SARIF 2.1.0 log, so code scanning
+//! shows each violation on its TypeScript line. `docs/formats.md` says how
+//! each part of the report maps to it.
+//!
+//! Nothing the text report shows may be missing here: every violation and
+//! not-covered entry is a result, every note a notification, and the whole
+//! JSON report (verdicts that hold, slice sizes, unchanged entities) rides in
+//! the run's `properties`.
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use super::report::{Finding, Promise, Report, Step};
+use crate::ir::Loc;
+
+const SCHEMA: &str =
+    "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json";
+/// The base id paths are relative to; `originalUriBaseIds` says where it is.
+const ROOT: &str = "SRCROOT";
+const NOT_COVERED: &str = "not-covered";
+const HELP: &str =
+    "https://github.com/IsraelAraujo70/anabasis/blob/main/corpus/README.md#the-promises";
+
+/// Where the paths of the log start: the root of the git repository holding
+/// the project, or the project itself when there is none.
+#[derive(Debug, Clone)]
+pub struct Root {
+    /// `file://` URI of the root, ending in `/`.
+    pub uri: String,
+    /// The project's directory relative to the root, ending in `/`; empty
+    /// when the project is the root.
+    pub prefix: String,
+}
+
+impl Root {
+    /// `root` and `project` must be absolute, `project` inside `root`.
+    pub fn new(root: &Path, project: &Path) -> Root {
+        let rel = project.strip_prefix(root).unwrap_or(Path::new(""));
+        let mut prefix = String::new();
+        for part in rel.components() {
+            prefix.push_str(&part.as_os_str().to_string_lossy());
+            prefix.push('/');
+        }
+        let mut uri = String::from("file://");
+        let abs = root.to_string_lossy().replace('\\', "/");
+        if !abs.starts_with('/') {
+            uri.push('/');
+        }
+        uri.push_str(&encode(&abs));
+        if !uri.ends_with('/') {
+            uri.push('/');
+        }
+        Root { uri, prefix }
+    }
+}
+
+/// Percent-encodes what a URI path cannot hold as is.
+fn encode(path: &str) -> String {
+    let mut out = String::new();
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// The rule id of a user promise; a prefix keeps it apart from the built-in
+/// ones whatever the user names it.
+pub fn user_rule(name: &str) -> String {
+    format!("promise/{name}")
+}
+
+fn description(p: Promise) -> &'static str {
+    match p {
+        Promise::TerminalIsFinal => "No transition leaves a terminal status.",
+        Promise::TransitionIsGuarded => {
+            "Each status write, on its own, enforces where it starts from: its where constrains the status, or a lock taken before the tested read guards it."
+        }
+        Promise::NoStaleTransition => {
+            "When a transition lands, the status still satisfies every condition on it the code tested on the way there."
+        }
+        Promise::NoDeadState => {
+            "Every status is reachable, and every non-terminal status has a transition out."
+        }
+        Promise::FollowsTransitionTable => {
+            "Every transition the code can make is in its declared *_PREDECESSORS table."
+        }
+    }
+}
+
+/// The log, with paths under `root`.
+pub fn render(report: &Report, root: &Root) -> Value {
+    let mut rules = Vec::new();
+    for p in Promise::ALL {
+        rules.push(json!({
+            "id": p.name(),
+            "name": p.name(),
+            "shortDescription": { "text": description(p) },
+            "helpUri": HELP,
+            "defaultConfiguration": { "level": "error" },
+        }));
+    }
+    for p in &report.promises {
+        rules.push(json!({
+            "id": user_rule(&p.promise),
+            "name": p.promise,
+            "shortDescription": { "text": format!("The promise {} on {}, written at {}.", p.promise, p.entity, p.at) },
+            "defaultConfiguration": { "level": "error" },
+        }));
+    }
+    rules.push(json!({
+        "id": NOT_COVERED,
+        "name": NOT_COVERED,
+        "shortDescription": { "text": "Code anabasis does not understand: modeled as \"anything may happen\", or left out of the model." },
+        "defaultConfiguration": { "level": "warning" },
+    }));
+    let index = |id: &str| {
+        rules
+            .iter()
+            .position(|r| r["id"] == id)
+            .expect("every rule a result names is listed")
+    };
+
+    let mut results = Vec::new();
+    for p in &report.promises {
+        let rule = user_rule(&p.promise);
+        for f in &p.findings {
+            let mut text = format!(
+                "{} on {} is violated: this step can leave the row breaking the promise ({}).",
+                p.promise, p.entity, p.at
+            );
+            push_notes(&mut text, &p.notes);
+            text.push_str("\n\nHow it happens:");
+            push_trace(&mut text, &f.trace);
+            results.push(json!({
+                "ruleId": rule,
+                "ruleIndex": index(&rule),
+                "level": "error",
+                "message": { "text": text },
+                "locations": [location(root, &f.at, None)],
+                "relatedLocations": [{
+                    "id": 1,
+                    "physicalLocation": physical(root, &p.at),
+                    "message": { "text": format!("the promise {}", p.promise) },
+                }],
+                "codeFlows": [code_flow(root, "how it happens", &f.trace)],
+                "properties": { "entity": p.entity, "promise": p.promise },
+            }));
+        }
+    }
+    for e in &report.entities {
+        for p in &e.promises {
+            let rule = p.promise.name();
+            for f in &p.findings {
+                let mut text = format!("{rule} is violated on {}: ", e.entity);
+                let (at, flows, extra) = match f {
+                    Finding::Write { at, transitions } => {
+                        let list: Vec<String> = transitions
+                            .iter()
+                            .map(|t| format!("{} -> {}", t.from, t.to))
+                            .collect();
+                        let _ = write!(text, "this write can make {}.", list.join(", "));
+                        push_notes(&mut text, &e.notes);
+                        for t in transitions {
+                            let _ = write!(text, "\n\nHow {} -> {} happens:", t.from, t.to);
+                            push_trace(&mut text, &t.trace);
+                        }
+                        let flows: Vec<Value> = transitions
+                            .iter()
+                            .map(|t| code_flow(root, &format!("{} -> {}", t.from, t.to), &t.trace))
+                            .collect();
+                        let extra = json!({ "transitions": list });
+                        (at, flows, extra)
+                    }
+                    Finding::Unguarded { at } => {
+                        text.push_str("this write constrains no status, and no lock taken before a tested read guards it.");
+                        push_notes(&mut text, &e.notes);
+                        (at, vec![], json!({}))
+                    }
+                    Finding::State {
+                        state,
+                        at,
+                        unreachable,
+                    } => {
+                        let why = if *unreachable {
+                            "no run reaches it"
+                        } else {
+                            "no transition leaves it"
+                        };
+                        let _ = write!(text, "the status {state}: {why}.");
+                        push_notes(&mut text, &e.notes);
+                        (
+                            at,
+                            vec![],
+                            json!({ "state": state, "unreachable": unreachable }),
+                        )
+                    }
+                };
+                let mut result = json!({
+                    "ruleId": rule,
+                    "ruleIndex": index(rule),
+                    "level": "error",
+                    "message": { "text": text },
+                    "locations": [location(root, at, None)],
+                    "properties": { "entity": e.entity, "finding": extra },
+                });
+                if !flows.is_empty() {
+                    result["codeFlows"] = Value::Array(flows);
+                }
+                results.push(result);
+            }
+        }
+    }
+    for u in &report.uncovered {
+        results.push(json!({
+            "ruleId": NOT_COVERED,
+            "ruleIndex": index(NOT_COVERED),
+            "level": "warning",
+            "message": { "text": format!("Not covered (modeled as \"anything may happen\", or left out): {}", u.why) },
+            "locations": [location(root, &u.at, None)],
+        }));
+    }
+
+    let mut notes: Vec<String> = report.notes.clone();
+    for p in &report.promises {
+        notes.extend(
+            p.notes
+                .iter()
+                .map(|n| format!("{} on {}: {n}", p.promise, p.entity)),
+        );
+    }
+    for e in &report.entities {
+        notes.extend(e.notes.iter().map(|n| format!("{}: {n}", e.entity)));
+    }
+    if !report.unchanged.is_empty() {
+        let since = report
+            .since
+            .as_deref()
+            .map(|s| format!(" since {s}"))
+            .unwrap_or_default();
+        notes.push(format!(
+            "Unchanged{since}, not checked: {}",
+            report.unchanged.join(", ")
+        ));
+    }
+    let notifications: Vec<Value> = notes
+        .iter()
+        .map(|n| json!({ "level": "note", "message": { "text": n } }))
+        .collect();
+
+    json!({
+        "$schema": SCHEMA,
+        "version": "2.1.0",
+        "runs": [{
+            "tool": { "driver": {
+                "name": "anabasis",
+                "version": env!("CARGO_PKG_VERSION"),
+                "informationUri": "https://github.com/IsraelAraujo70/anabasis",
+                "rules": rules,
+            }},
+            "invocations": [{
+                "executionSuccessful": true,
+                "toolExecutionNotifications": notifications,
+            }],
+            "originalUriBaseIds": { "SRCROOT": { "uri": root.uri } },
+            "columnKind": "unicodeCodePoints",
+            "results": results,
+            "properties": { "report": report },
+        }],
+    })
+}
+
+fn push_notes(text: &mut String, notes: &[String]) {
+    for n in notes {
+        let _ = write!(text, "\nNote: {n}");
+    }
+}
+
+fn who(s: &Step) -> String {
+    if s.run == 0 {
+        s.process.clone()
+    } else {
+        format!("{} #{}", s.process, s.run)
+    }
+}
+
+fn push_trace(text: &mut String, trace: &[Step]) {
+    for (i, s) in trace.iter().enumerate() {
+        let _ = write!(text, "\n{:>3}. {}: {}", i + 1, who(s), s.what);
+        if s.run != 0 {
+            let _ = write!(text, "\n     at {}", s.at);
+        }
+    }
+}
+
+/// A step with no place in the code, such as the row existing at the start.
+fn placeless(at: &Loc) -> bool {
+    at.line == 0
+}
+
+fn physical(root: &Root, at: &Loc) -> Value {
+    json!({
+        "artifactLocation": { "uri": format!("{}{}", root.prefix, encode(&at.file)), "uriBaseId": ROOT },
+        "region": { "startLine": at.line, "startColumn": at.column.max(1) },
+    })
+}
+
+fn location(root: &Root, at: &Loc, message: Option<String>) -> Value {
+    let mut loc = if placeless(at) {
+        json!({})
+    } else {
+        json!({ "physicalLocation": physical(root, at) })
+    };
+    if let Some(m) = message {
+        loc["message"] = json!({ "text": m });
+    }
+    loc
+}
+
+/// A counterexample as one thread flow: SARIF threads would split the
+/// interleaving, which is the point of the trace, so each step names its run.
+fn code_flow(root: &Root, title: &str, trace: &[Step]) -> Value {
+    let locations: Vec<Value> = trace
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let mut step = json!({
+                "location": location(root, &s.at, Some(format!("{}. {}: {}", i + 1, who(s), s.what))),
+                "executionOrder": i + 1,
+            });
+            if !s.via.is_empty() {
+                let frames: Vec<Value> = s
+                    .via
+                    .iter()
+                    .rev()
+                    .map(|v| json!({ "location": location(root, v, None) }))
+                    .collect();
+                step["stack"] = json!({ "frames": frames });
+            }
+            step
+        })
+        .collect();
+    json!({
+        "message": { "text": title },
+        "threadFlows": [{ "locations": locations }],
+    })
+}

@@ -43,8 +43,8 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
         /// Output format.
-        #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
-        format: ReportFormat,
+        #[arg(long, value_enum, default_value_t = CheckFormat::Text)]
+        format: CheckFormat,
         /// Check only the entities whose model may differ from the one at
         /// the merge base of REF and HEAD, uncommitted changes included
         /// (`HEAD` for those alone). Needs the project in a git repository.
@@ -105,6 +105,17 @@ enum ReportFormat {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum CheckFormat {
+    /// For people: verdicts, offending writes and one counterexample each.
+    Text,
+    /// Everything, including every counterexample.
+    Json,
+    /// A SARIF 2.1.0 log for code scanning: each violation at its line, with
+    /// its counterexamples; the JSON report in the run's properties.
+    Sarif,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum Format {
     /// The intermediate representation (docs/ir.md).
     Json,
@@ -161,17 +172,29 @@ fn main() -> ExitCode {
             });
             match report {
                 Ok(report) => {
-                    match format {
-                        ReportFormat::Text => {
-                            print!("{}", anabasis::check::report::render(&report))
+                    let json = match format {
+                        CheckFormat::Text => {
+                            print!("{}", anabasis::check::report::render(&report));
+                            None
                         }
-                        ReportFormat::Json => match serde_json::to_string_pretty(&report) {
-                            Ok(json) => println!("{json}"),
+                        CheckFormat::Json => Some(serde_json::to_string_pretty(&report)),
+                        CheckFormat::Sarif => match anabasis::sarif_root(&project) {
+                            Ok(root) => Some(serde_json::to_string_pretty(
+                                &anabasis::check::sarif::render(&report, &root),
+                            )),
                             Err(e) => {
-                                eprintln!("cannot serialize the report: {e}");
+                                eprintln!("{e:?}");
                                 return ExitCode::from(2);
                             }
                         },
+                    };
+                    match json {
+                        None => {}
+                        Some(Ok(json)) => println!("{json}"),
+                        Some(Err(e)) => {
+                            eprintln!("cannot serialize the report: {e}");
+                            return ExitCode::from(2);
+                        }
                     }
                     if report.violated() {
                         ExitCode::FAILURE

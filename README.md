@@ -64,6 +64,11 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
   not, names the step, the statement's file:line and what the model allowed
   there ([how, and what it cannot see](docs/model.md#trace-conformance)).
   Every corpus scenario's trace conforms to its own twin's models in CI.
+- **v1.0, stable formats and SARIF**: done. Every JSON document carries its
+  format's version, with a written rule for when it goes up
+  ([`docs/formats.md`](docs/formats.md)) and a [`CHANGELOG.md`](CHANGELOG.md);
+  `check --format sarif` puts each violation on its TypeScript line in
+  GitHub code scanning, counterexample included.
   What comes after is in [`docs/roadmap.md`](docs/roadmap.md).
 
 ## Usage
@@ -72,6 +77,7 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
 anabasis init path/to/project                       # anabasis.d.ts, anabasis.trace.ts and a starter anabasis.promises.ts
 anabasis check path/to/project                      # every promise, with counterexamples
 anabasis check path/to/project --format json        # the same, every counterexample included
+anabasis check path/to/project --format sarif       # SARIF 2.1.0, for GitHub code scanning
 anabasis check path/to/project --out models/        # keep the generated .tla and .cfg
 anabasis check path/to/project --checker tlc        # TLC instead of everystate
 anabasis check path/to/project --changed origin/main # only entities this branch changed
@@ -170,6 +176,8 @@ corpus/           the acceptance corpus (TypeScript, pnpm workspace)
 docs/plan.md      scope, stack, milestones, risks, decisions
 docs/roadmap.md   the phases after M4, in order, with what ends each one
 docs/ir.md        the intermediate representation
+docs/formats.md   the output formats, their versions, and the SARIF mapping
+CHANGELOG.md      what changed, milestone by milestone
 docs/model.md     the TLA+ model built from it, and why it keeps the contract
 ```
 

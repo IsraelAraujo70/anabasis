@@ -97,6 +97,12 @@ pub fn snapshot(project: &Path, rev: &str) -> Result<Snapshot, Report> {
 }
 
 /// Runs git in `dir` and returns its trimmed output.
+/// The root of the git repository holding `dir`, when there is one.
+pub fn toplevel(dir: &Path) -> Option<PathBuf> {
+    let top = git(dir, &["rev-parse", "--show-toplevel"], None).ok()?;
+    PathBuf::from(top).canonicalize().ok()
+}
+
 fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<String, Report> {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir).args(args);
