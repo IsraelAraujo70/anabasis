@@ -908,7 +908,10 @@ pub fn render(report: &Report) -> String {
                 "  refined: values followed in {}..{} instead of {lo}..{hi}: the violation at {} came only from an uncommitted value outside {lo}..{hi}",
                 r.to.0,
                 r.to.1,
-                r.at.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
+                r.at.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 lo = r.from.0,
                 hi = r.from.1
             );

@@ -1283,7 +1283,7 @@ fn a_value_past_the_range_is_followed_to_its_rollback() {
             body.push(throw_if(over, 15));
             vec![
                 throw_if(cmp(json!("body.amt"), "<=", json!(0)), 11),
-                tx("ReadCommitted", 12, body),
+                tx("read_committed", 12, body),
             ]
         } else {
             body.push(json!({"op": "if", "cond": over, "at": at(15), "then": [
@@ -1350,7 +1350,7 @@ fn refinement_stops_at_its_limit() {
                 "Acct.batch",
                 10,
                 vec![tx(
-                    "ReadCommitted",
+                    "read_committed",
                     11,
                     vec![
                         acct_write(json!("any"), json!([]), json!({"sub": 1000}), 12),
