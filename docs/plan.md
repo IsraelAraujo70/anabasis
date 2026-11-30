@@ -51,7 +51,9 @@ in [`corpus/README.md`](../corpus/README.md#the-promises)):
 5. `follows-transition-table`: when the code declares a transition table
    (`const X_PREDECESSORS = {...}`), the transitions it makes match it.
 
-User-written promises (about counters or balances) arrive in M4.
+User-written promises (about counters, balances and the status together)
+arrived in M4: one typed TypeScript file, `anabasis.promises.ts`, each promise
+checked on a model of its own slice ([`model.md`](model.md#user-promises)).
 
 **Patterns the extractor recognizes:**
 
@@ -170,10 +172,37 @@ previous one red.
   fixture; the tests also show a save rechecks only the entity it changed, a
   save that does not parse leaves the watch running, and `--changed` compares
   with the merge base.
-- **M4, user promises and slicing.** Promises about counters and abstracted
-  values, backward slicing from the promise, a report of the slice size, manual
-  cuts. Promises are written in one dedicated, typed TypeScript file (see the
-  decision table).
+- **M4, user promises and slicing.** *Done.* Promises about counters and
+  abstracted values, backward slicing from the promise, a report of the slice
+  size, manual cuts. Promises are written in one dedicated, typed TypeScript
+  file (see the decision table), and `anabasis init` writes the declarations
+  it is checked against. Cases 08 (a counter oversold) and 09 (a wallet
+  closed with money in it) find their bugs on everystate and TLC alike, and
+  their fixed twins pass. Acceptance:
+  - two new corpus cases whose bugs only a user promise sees, a counter
+    oversold by a read-then-decrement (on a model with no status enum) and a
+    wallet closed while a deposit lands (a promise over status and balance
+    together), each with twins, `expected.toml`, hand-written
+    `expected-ir.json` and a scenario that reproduces the bug on Postgres;
+  - on every corpus project, `check` gives each user promise the verdict
+    `expected.toml` asks for, violations exactly at the locations it lists,
+    zero false alarms on the fixed twins, and the same verdicts and state
+    counts on everystate and TLC; the extractor produces every
+    `expected-ir.json`, promises included;
+  - an expression outside the subset, a field that is not the status or an
+    `Int`, an unknown model or a duplicate name in `anabasis.promises.ts` is
+    an error at its file:line, and the corpus typecheck covers every promises
+    file, so a renamed field fails `tsc`;
+  - each user promise is checked on a model built from its slice alone (a
+    process that touches none of its fields is not in it), and the report
+    gives the slice size and the processes it grew through;
+  - editing only a promise, the value bounds or a cut changes that promise's
+    slice (`tests/slices.rs`, seen failing with the rule broken), and the
+    promises file is one of the files `watch` polls;
+  - a cut makes a function's return value any value, so reads that only fed
+    it leave the IR and the slice;
+  - every new rule of the model has a hand-written-IR test in
+    `tests/model.rs`, seen failing with the rule mutated.
 - **M5, trace conformance.** Instrumentation so integration tests write JSONL,
   and `everystate conform` checks that the real run is a behaviour of the
   extracted model. That closes the loop: the model contains the code, and the
@@ -242,4 +271,11 @@ previous one red.
 | Checker versions | everystate 0.4.4 runs the models; TLC 1.7.4 (`tla2tools.jar`, checksum pinned in CI) is the reference, and the tests require both to agree | 2026-11-30, M2 |
 | What makes an entity affected | Its slice of the IR changed (the entity, its tables, the processes its model keeps or that touch it, the instance bound); the whole project is re-extracted every time. Not a file dependency graph: a constant moved to another file changes the IR with no location there ([model.md](model.md#checking-again-only-what-changed)) | 2026-11-30, M3 |
 | How `watch` sees a save | Polls the size, modification time and inode of the files the loader may read (with the `tsconfig*.json` and `package.json` above the project), every 200 ms, until two polls agree; a change undone before that is none. No file system events: no dependency, and editors that save by renaming are seen the same way | 2026-11-30, M3 |
+| How the `promise` type reaches the project | `anabasis init` writes `anabasis.d.ts` (the declarations of `promise` and `cut`, owned by the anabasis version that wrote it) next to a starter `anabasis.promises.ts`; the project includes both in its `tsconfig`. No package to publish or keep in step with the binary, and it works offline. Neither file is application code: the loader leaves them out of extraction | 2026-11-30, M4 |
+| Where manual cuts are written | In `anabasis.promises.ts` too, as `cut(Class.prototype.method)` or `cut(fn)`: the same single typed place, so `tsc` catches a renamed function | 2026-11-30, M4 |
+| What a cut means | The function's return value becomes any value; its statements are still followed. Reads that only fed the value leave the IR. A cut can only add behaviours, so it keeps the contract | 2026-11-30, M4 |
+| Which numeric fields the IR tracks | Only the `Int` fields some user promise names (the slicing criterion); a condition or filter on any other field stays opaque or dropped, which only adds behaviours. A model named by a promise is an entity even without a status enum | 2026-11-30, M4 |
+| Value precision | Exact integers in a declared range, `[check] values` in `anabasis.toml` (`[-2, 2]` by default); inputs take any value in it. Like the instance bound, a pass holds within it. A step whose result leaves the range is reported as a note and not followed further, after the promises it breaks are checked on the exact value | 2026-11-30, M4 |
+| When a user promise is checked | On the committed row, after every step: a write in a transaction counts when it commits, so a transaction that checks after writing and rolls back is not a violation. A promise applies to a row that exists; a row nothing creates starts with any values that satisfy it | 2026-11-30, M4 |
+| What a user promise is checked on | Its own model, built from its slice: the processes with a statement that writes a field it names (or creates or havocs the row), plus processes holding a constant-key lock, with the status left out when the promise does not name it | 2026-11-30, M4 |
 | What `--changed` compares with | The merge base of REF and `HEAD`, from a copy of the whole tree made through a temporary index (the repository and its worktrees are not touched). Unchanged entities are listed, not reported; a base that cannot be read, or holds a submodule inside the project, means checking everything | 2026-11-30, M3 |

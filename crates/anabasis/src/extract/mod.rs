@@ -33,16 +33,21 @@ use oxc_span::{GetSpan, Span};
 
 use crate::ir::{self, Ir, Loc, Trigger, Uncovered};
 use crate::project::{FileId, ImportName, Project};
+use crate::promises::{Cut, CutTarget, Promises};
 use ops::{BindId, ExitId, IOp, Name, Site};
 use value::{ClassRef, Handle, Instance, Value};
 
-/// An entity: a model whose `status` field is typed by an enum.
+/// An entity: a model whose `status` field is typed by an enum, or one a
+/// user promise names.
 pub(crate) struct EntityInfo {
     pub name: String,
     /// Index in `schema.models`.
     pub model: usize,
-    pub status_field: String,
+    /// `None` when the model has no status enum.
+    pub status_field: Option<String>,
     pub states: Vec<String>,
+    /// The `Int` fields user promises name, in schema order.
+    pub nums: Vec<String>,
     /// Unique fields whose value is made when the row is created and that no
     /// create seen so far sets (see `ir::Entity::generated`).
     pub generated: BTreeSet<String>,
@@ -102,6 +107,11 @@ pub(crate) struct Extractor<'p, 'a> {
     pub dirty: HashSet<ops::Root>,
     /// Above zero while evaluating module-level initializers: no calls run.
     pure: u32,
+    /// Some entity has tracked numeric fields: comparisons of integers are
+    /// conditions.
+    pub track_nums: bool,
+    /// Functions whose return value is any value (`cut` in the promises file).
+    cuts: HashSet<usize>,
     // Per process.
     pub binds: Vec<BindInfo>,
     pub frames: Vec<Frame<'a>>,
@@ -113,8 +123,9 @@ pub(crate) struct Extractor<'p, 'a> {
     pub awaited: bool,
 }
 
-pub fn extract(project: &Project<'_>) -> Ir {
-    let mut ex = Extractor::new(project);
+pub fn extract(project: &Project<'_>, promises: &Promises) -> Result<Ir, miette::Report> {
+    let mut ex = Extractor::new(project, promises);
+    ex.resolve_cuts(&promises.cuts)?;
     let mut processes = Vec::new();
     let mut processed = HashSet::new();
     for file in 0..project.files.len() {
@@ -128,13 +139,14 @@ pub fn extract(project: &Project<'_>) -> Ir {
     ex.report_unreached_sites();
     // After the processes: which ids no create sets is known only then.
     let entities = ex.entities_ir();
-    Ir {
+    Ok(Ir {
         ir: ir::VERSION,
         entities,
         processes,
         transition_tables,
+        promises: promises.promises.clone(),
         uncovered: ex.uncovered.into_iter().collect(),
-    }
+    })
 }
 
 pub(crate) fn top_level_classes<'a>(project: &Project<'a>, file: FileId) -> Vec<&'a Class<'a>> {
@@ -170,16 +182,20 @@ const HTTP_METHODS: [(&str, &str); 8] = [
 ];
 
 impl<'p, 'a> Extractor<'p, 'a> {
-    fn new(p: &'p Project<'a>) -> Self {
+    fn new(p: &'p Project<'a>, promises: &Promises) -> Self {
         let mut ents = Vec::new();
         let mut model_entity = vec![None; p.schema.models.len()];
         for (index, model) in p.schema.models.iter().enumerate() {
-            let Some(field) = model.field("status") else {
+            let status = model
+                .field("status")
+                .and_then(|f| Some((f, p.schema.enum_def(&f.ty)?)));
+            let mut named = BTreeSet::new();
+            for promise in promises.promises.iter().filter(|u| u.entity == model.name) {
+                promise.holds.fields(&mut named);
+            }
+            if status.is_none() && named.is_empty() {
                 continue;
-            };
-            let Some(enum_def) = p.schema.enum_def(&field.ty) else {
-                continue;
-            };
+            }
             model_entity[index] = Some(ents.len());
             let generated = model
                 .unique_fields()
@@ -189,11 +205,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
             ents.push(EntityInfo {
                 name: model.name.clone(),
                 model: index,
-                status_field: field.name.clone(),
-                states: enum_def.values.iter().map(|(n, _)| n.clone()).collect(),
+                status_field: status.map(|(f, _)| f.name.clone()),
+                states: status
+                    .map(|(_, e)| e.values.iter().map(|(n, _)| n.clone()).collect())
+                    .unwrap_or_default(),
+                nums: model
+                    .fields
+                    .iter()
+                    .filter(|f| f.ty == "Int" && named.contains(&f.name))
+                    .map(|f| f.name.clone())
+                    .collect(),
                 generated,
             });
         }
+        let track_nums = ents.iter().any(|e| !e.nums.is_empty());
         let kafka = p.files.iter().any(|f| f.text.contains("Transport.KAFKA"));
         Extractor {
             p,
@@ -210,6 +235,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             writes: writes::WriteSet::of(p),
             dirty: HashSet::new(),
             pure: 0,
+            track_nums,
+            cuts: HashSet::new(),
             binds: Vec::new(),
             frames: Vec::new(),
             block: Vec::new(),
@@ -231,8 +258,33 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let mut out = Vec::new();
         for ent in &self.ents {
             let model = &schema.models[ent.model];
+            let fields = ent
+                .nums
+                .iter()
+                .map(|f| ir::NumField {
+                    name: f.clone(),
+                    at: loc(model.field(f).expect("a field of the model").at),
+                })
+                .collect();
+            let generated = model
+                .unique_fields()
+                .filter(|f| ent.generated.contains(&f.name))
+                .map(|f| f.name.clone())
+                .collect();
+            let Some(status_field) = &ent.status_field else {
+                out.push(ir::Entity {
+                    name: ent.name.clone(),
+                    status: None,
+                    states: Vec::new(),
+                    default: None,
+                    terminal: Vec::new(),
+                    generated,
+                    fields,
+                });
+                continue;
+            };
             let field = model
-                .field(&ent.status_field)
+                .field(status_field)
                 .expect("entity has its status field");
             let enum_def = schema.enum_def(&field.ty).expect("status enum exists");
             let terminal = self
@@ -249,11 +301,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 .cloned();
             out.push(ir::Entity {
                 name: ent.name.clone(),
-                status: ir::StatusField {
+                status: Some(ir::StatusField {
                     field: field.name.clone(),
                     enum_name: field.ty.clone(),
                     at: loc(field.at),
-                },
+                }),
                 states: enum_def
                     .values
                     .iter()
@@ -264,11 +316,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .collect(),
                 default,
                 terminal,
-                generated: model
-                    .unique_fields()
-                    .filter(|f| ent.generated.contains(&f.name))
-                    .map(|f| f.name.clone())
-                    .collect(),
+                generated,
+                fields,
             });
             if field.optional {
                 self.uncovered.insert(Uncovered {
@@ -591,6 +640,64 @@ impl<'p, 'a> Extractor<'p, 'a> {
         &self.ents[entity].name
     }
 
+    /// The functions the promises file cuts, by the key `Func::key` gives
+    /// them. A cut that names nothing in the project is an error.
+    fn resolve_cuts(&mut self, cuts: &[Cut]) -> Result<(), miette::Report> {
+        for cut in cuts {
+            let (specifier, name, member) = match &cut.target {
+                CutTarget::Function { specifier, name } => (specifier, name, None),
+                CutTarget::Method {
+                    specifier,
+                    class,
+                    method,
+                    is_static,
+                } => (specifier, class, Some((method.as_str(), *is_static))),
+            };
+            let export = match name {
+                ImportName::Named(n) => n.as_str(),
+                ImportName::Default => "default",
+                ImportName::Namespace => "",
+            };
+            let value = match self.p.resolve_from_root(specifier) {
+                Some(file) if !export.is_empty() => self.export_value_of(file, export),
+                _ => Value::Unknown,
+            };
+            let key = match (value, member) {
+                (Value::Func(f), None) => Some(f.key()),
+                (Value::Class(class), Some((method, is_static))) => {
+                    class.class.body.body.iter().find_map(|e| match e {
+                        ClassElement::MethodDefinition(m)
+                            if m.r#static == is_static
+                                && m.kind == MethodDefinitionKind::Method
+                                && interp::key_name(&m.key).as_deref() == Some(method) =>
+                        {
+                            Some(std::ptr::from_ref(&*m.value) as usize)
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            };
+            match key {
+                Some(key) => {
+                    self.cuts.insert(key);
+                }
+                None => {
+                    return Err(miette::miette!(
+                        "{}: `cut` names no function or method of the project's code (from `{specifier}`)",
+                        cut.at
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the promises file cuts the function with this key.
+    pub(crate) fn is_cut(&self, key: usize) -> bool {
+        self.cuts.contains(&key)
+    }
+
     fn transition_tables(&mut self) -> Vec<ir::TransitionTable> {
         let mut out = Vec::new();
         for file in 0..self.p.files.len() {
@@ -659,16 +766,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
             });
         let entity = match annotated {
             Some(enum_name) => self.ents.iter().position(|e| {
-                self.p.schema.models[e.model]
-                    .field(&e.status_field)
-                    .is_some_and(|f| f.ty == enum_name)
+                e.status_field.as_ref().is_some_and(|field| {
+                    self.p.schema.models[e.model]
+                        .field(field)
+                        .is_some_and(|f| f.ty == enum_name)
+                })
             })?,
             None => {
                 let fits: Vec<usize> = (0..self.ents.len())
                     .filter(|&e| {
-                        obj.props
-                            .iter()
-                            .all(|(k, _)| self.ents[e].states.contains(k))
+                        self.ents[e].status_field.is_some()
+                            && obj
+                                .props
+                                .iter()
+                                .all(|(k, _)| self.ents[e].states.contains(k))
                     })
                     .collect();
                 match fits.as_slice() {

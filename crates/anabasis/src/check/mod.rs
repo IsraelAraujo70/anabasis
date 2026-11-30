@@ -19,18 +19,23 @@ use std::{env, fs};
 
 use miette::{Report as Error, miette};
 
-pub use report::{EntityReport, Finding, Promise, Report, Verdict};
+pub use report::{EntityReport, Finding, Promise, Report, UserReport, Verdict};
 pub use run::Checker;
 
-use crate::ir::{Entity, Ir, Key, KeyPart, Lock, Op};
+use crate::ir::{Entity, Ir, Key, KeyPart, Lock, Op, UserPromise};
+use model::Target;
 
 /// Concurrent runs of each process when `anabasis.toml` does not say.
 pub const DEFAULT_INSTANCES: u32 = 2;
+/// The range of values when `anabasis.toml` does not say.
+pub const DEFAULT_VALUES: (i64, i64) = (-2, 2);
 
 #[derive(Debug, Clone)]
 pub struct Options {
     pub checker: Checker,
     pub instances: u32,
+    /// The range numeric values and inputs take in user promises' models.
+    pub values: (i64, i64),
     /// Where to keep the generated `.tla` and `.cfg`; a temporary directory
     /// that is removed afterwards when `None`.
     pub out: Option<PathBuf>,
@@ -65,38 +70,64 @@ pub fn check(ir: &Ir, opts: &Options) -> Result<Report, Error> {
     Ok(check_since(ir, opts, &Baseline::default())?.report)
 }
 
-/// Everything the check of one entity reads: the entity, its transition
-/// tables, the processes its model keeps, the processes with a statement on
-/// it, and the bound on concurrent runs. The check runs on the slice alone,
-/// so two equal slices get the same report from the same checker: an entity
-/// whose slice did not change needs no new check.
+/// Everything one check reads. For the built-in promises of an entity: the
+/// entity, its transition tables, the processes its model keeps, the
+/// processes with a statement on it, and the bound on concurrent runs. For a
+/// user promise: the promise, its entity, the processes its model keeps, the
+/// bound on concurrent runs and the range of values. The check runs on the
+/// slice alone, so two equal slices get the same report from the same
+/// checker: a slice that did not change needs no new check.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Slice {
     ir: Ir,
     instances: u32,
+    /// For a user promise only.
+    values: Option<(i64, i64)>,
 }
 
 impl Slice {
     pub fn entity(&self) -> &Entity {
         &self.ir.entities[0]
     }
+
+    /// The user promise the slice is for; `None` for the built-in ones.
+    pub fn promise(&self) -> Option<&UserPromise> {
+        self.ir.promises.first()
+    }
+
+    /// What tells slices apart: the entity, or `Entity: promise`.
+    pub fn key(&self) -> String {
+        match self.promise() {
+            None => self.entity().name.clone(),
+            Some(p) => format!("{}: {}", self.entity().name, p.name),
+        }
+    }
+
+    /// The processes the model keeps.
+    pub fn processes(&self) -> &[crate::ir::Process] {
+        &self.ir.processes
+    }
 }
 
-/// The slice of every entity of `ir`, in the IR's order.
-pub fn slices(ir: &Ir, instances: u32) -> Vec<Slice> {
-    ir.entities
+/// The slice of every entity with a status (in the IR's order), then of
+/// every user promise (in the promises file's order).
+pub fn slices(ir: &Ir, instances: u32, values: (i64, i64)) -> Vec<Slice> {
+    let mut out: Vec<Slice> = ir
+        .entities
         .iter()
+        .filter(|e| e.status.is_some())
         .map(|entity| {
             // The model keeps a process for what it does to the row, and
             // also for a lock that may block those who do (a constant
             // advisory key); `transition-is-guarded` reads every process with
             // a statement on the entity. A process neither keeps can change
             // nothing in this entity's report.
-            let kept: BTreeSet<usize> = model::compile(ir, entity, instances)
-                .procs
-                .iter()
-                .map(|p| p.pid - 1)
-                .collect();
+            let kept: BTreeSet<usize> =
+                model::compile(ir, entity, instances, values, Target::Status)
+                    .procs
+                    .iter()
+                    .map(|p| p.pid - 1)
+                    .collect();
             let processes = ir
                 .processes
                 .iter()
@@ -115,12 +146,47 @@ pub fn slices(ir: &Ir, instances: u32) -> Vec<Slice> {
                         .filter(|t| t.entity == entity.name)
                         .cloned()
                         .collect(),
+                    promises: Vec::new(),
                     uncovered: Vec::new(),
                 },
                 instances,
+                values: None,
             }
         })
-        .collect()
+        .collect();
+    for promise in &ir.promises {
+        let Some(entity) = ir.entities.iter().find(|e| e.name == promise.entity) else {
+            continue;
+        };
+        // The backward slice: the model keeps a process for what it does to
+        // the fields the promise names (or for a lock that may block those
+        // who do), and nothing else reads the IR.
+        let kept: BTreeSet<usize> =
+            model::compile(ir, entity, instances, values, Target::Promise(promise))
+                .procs
+                .iter()
+                .map(|p| p.pid - 1)
+                .collect();
+        out.push(Slice {
+            ir: Ir {
+                ir: ir.ir,
+                entities: vec![entity.clone()],
+                processes: ir
+                    .processes
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| kept.contains(i))
+                    .map(|(_, p)| p.clone())
+                    .collect(),
+                transition_tables: Vec::new(),
+                promises: vec![promise.clone()],
+                uncovered: Vec::new(),
+            },
+            instances,
+            values: Some(values),
+        });
+    }
+    out
 }
 
 /// Whether some statement in `ops` is on a row of `entity`.
@@ -152,11 +218,18 @@ fn names(ops: &[Op], entity: &str) -> bool {
     })
 }
 
-/// What an earlier check knew about each entity: its slice, and its report
+/// The report of one slice.
+#[derive(Debug, Clone)]
+enum SliceReport {
+    Entity(EntityReport),
+    Promise(UserReport),
+}
+
+/// What an earlier check knew about each slice: the slice, and its report
 /// when that check ran it.
 #[derive(Debug, Clone, Default)]
 pub struct Baseline {
-    entries: BTreeMap<String, (Slice, Option<EntityReport>)>,
+    entries: BTreeMap<String, (Slice, Option<SliceReport>)>,
 }
 
 impl Baseline {
@@ -164,10 +237,7 @@ impl Baseline {
     /// commit, for `check --changed`.
     pub fn unchecked(slices: Vec<Slice>) -> Baseline {
         Baseline {
-            entries: slices
-                .into_iter()
-                .map(|s| (s.entity().name.clone(), (s, None)))
-                .collect(),
+            entries: slices.into_iter().map(|s| (s.key(), (s, None))).collect(),
         }
     }
 }
@@ -175,43 +245,52 @@ impl Baseline {
 /// The result of [`check_since`].
 #[derive(Debug, Clone)]
 pub struct Incremental {
-    /// Reports of the entities checked now and of the unchanged ones whose
+    /// Reports of the slices checked now and of the unchanged ones whose
     /// earlier report the baseline had; `unchanged` lists the others.
     pub report: Report,
-    /// The entities checked now, in the IR's order.
+    /// The slices checked now ([`Slice::key`]), in [`slices`]' order.
     pub checked: Vec<String>,
-    /// The baseline for the next call: every entity of `ir`, with its report.
+    /// The baseline for the next call: every slice of `ir`, with its report.
     pub baseline: Baseline,
 }
 
-/// Checks the entities of `ir` whose slice differs from the one in `since`
-/// (or that `since` does not have). An unchanged entity keeps the report
-/// `since` has for it, or is listed in [`Report::unchanged`] when it has none.
+/// Checks the slices of `ir` that differ from the ones in `since` (or that
+/// `since` does not have). An unchanged slice keeps the report `since` has
+/// for it, or is listed in [`Report::unchanged`] when it has none.
 pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremental, Error> {
     let dir = WorkDir::new(opts.out.as_deref())?;
     let mut entities = Vec::new();
+    let mut promises = Vec::new();
     let mut unchanged = Vec::new();
     let mut checked = Vec::new();
     let mut baseline = Baseline::default();
-    for slice in slices(ir, opts.instances) {
-        let name = slice.entity().name.clone();
-        let report = match since.entries.get(&name) {
+    for slice in slices(ir, opts.instances, opts.values) {
+        let key = slice.key();
+        let report = match since.entries.get(&key) {
             Some((earlier, report)) if *earlier == slice => report.clone(),
             _ => {
-                checked.push(name.clone());
+                checked.push(key.clone());
                 Some(check_slice(&slice, &opts.checker, &dir.path)?)
             }
         };
         match &report {
-            Some(r) => entities.push(r.clone()),
-            None => unchanged.push(name.clone()),
+            Some(SliceReport::Entity(r)) => entities.push(r.clone()),
+            Some(SliceReport::Promise(r)) => {
+                let mut r = r.clone();
+                // Not part of the slice: what the slice left out of the
+                // project as it is now.
+                r.slice.left_out = ir.processes.len() - slice.processes().len();
+                promises.push(r);
+            }
+            None => unchanged.push(key.clone()),
         }
-        baseline.entries.insert(name, (slice, report));
+        baseline.entries.insert(key, (slice, report));
     }
     Ok(Incremental {
         report: Report {
             checker: opts.checker.name().into(),
             entities,
+            promises,
             unchanged,
             since: None,
             notes: Vec::new(),
@@ -222,20 +301,43 @@ pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremen
     })
 }
 
-fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<EntityReport, Error> {
+fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceReport, Error> {
     let start = Instant::now();
     let entity = slice.entity();
-    let model = model::compile(&slice.ir, entity, slice.instances);
+    if let (Some(promise), Some(values)) = (slice.promise(), slice.values) {
+        let model = model::compile(
+            &slice.ir,
+            entity,
+            slice.instances,
+            values,
+            Target::Promise(promise),
+        );
+        let exploration = run::explore(&model, dir, checker)
+            .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
+        return Ok(SliceReport::Promise(report::promise_report(
+            promise,
+            &model,
+            &exploration,
+            start.elapsed(),
+        )));
+    }
+    let model = model::compile(
+        &slice.ir,
+        entity,
+        slice.instances,
+        DEFAULT_VALUES,
+        Target::Status,
+    );
     let exploration =
         run::explore(&model, dir, checker).map_err(|e| miette!("checking {}: {e}", entity.name))?;
     let unguarded = guarded::unguarded(&slice.ir.processes, entity);
-    Ok(report::entity_report(
+    Ok(SliceReport::Entity(report::entity_report(
         entity,
         &model,
         &exploration,
         &unguarded,
         start.elapsed(),
-    ))
+    )))
 }
 
 struct WorkDir {

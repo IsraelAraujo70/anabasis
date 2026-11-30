@@ -1,0 +1,5 @@
+# A status entity and a counter with a promise (tests/promises.rs,
+# tests/watch.rs).
+
+[entities.Order]
+terminal = ["PAID"]

@@ -11,7 +11,7 @@ use super::model::{Micro, Model, Outcome, StmtKind};
 use super::run::{Exploration, TraceState};
 use super::tla::EventKind;
 use super::value::Value;
-use crate::ir::{Entity, Loc, Uncovered};
+use crate::ir::{Entity, Loc, Uncovered, UserPromise};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -73,8 +73,11 @@ impl fmt::Display for Verdict {
 pub struct Report {
     pub checker: String,
     pub entities: Vec<EntityReport>,
-    /// Entities not checked because nothing they depend on changed since
-    /// `since` (`check --changed`).
+    /// User promises, in the promises file's order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub promises: Vec<UserReport>,
+    /// Slices ([`super::Slice::key`]) not checked because nothing they
+    /// depend on changed since `since` (`check --changed`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unchanged: Vec<String>,
     /// The commit `unchanged` is relative to.
@@ -87,12 +90,13 @@ pub struct Report {
 }
 
 impl Report {
-    /// Whether any promise is violated on any entity.
+    /// Whether any promise is violated on any entity, or any user promise.
     pub fn violated(&self) -> bool {
         self.entities
             .iter()
             .flat_map(|e| &e.promises)
             .any(|p| p.verdict == Verdict::Violated)
+            || self.promises.iter().any(|p| p.verdict == Verdict::Violated)
     }
 
     /// The verdict of `promise` over the whole project: violated on any
@@ -162,6 +166,45 @@ pub struct TransitionFinding {
     pub from: String,
     pub to: String,
     pub trace: Vec<Step>,
+}
+
+/// What `check` says about one user promise.
+#[derive(Debug, Clone, Serialize)]
+pub struct UserReport {
+    pub promise: String,
+    pub entity: String,
+    /// Where the promise is written.
+    pub at: Loc,
+    pub verdict: Verdict,
+    /// Each step that can leave the row breaking the promise.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<UserFinding>,
+    pub slice: SliceSize,
+    pub instances: u32,
+    /// The range numeric values take.
+    pub values: (i64, i64),
+    pub states: u64,
+    pub runs: usize,
+    pub seconds: f64,
+    pub notes: Vec<String>,
+}
+
+/// A step that can leave the row breaking a user promise, and how.
+#[derive(Debug, Clone, Serialize)]
+pub struct UserFinding {
+    pub at: Loc,
+    pub trace: Vec<Step>,
+}
+
+/// How big the model of a user promise is, and what it grew through.
+#[derive(Debug, Clone, Serialize)]
+pub struct SliceSize {
+    pub processes: usize,
+    pub statements: usize,
+    /// The processes in the model and their statements, largest first.
+    pub by_process: Vec<(String, usize)>,
+    /// Processes of the project the slice left out.
+    pub left_out: usize,
 }
 
 /// One step of a counterexample.
@@ -343,6 +386,126 @@ pub fn entity_report(
     }
 }
 
+pub fn promise_report(
+    promise: &UserPromise,
+    model: &Model,
+    exploration: &Exploration,
+    elapsed: Duration,
+) -> UserReport {
+    let mut notes = Vec::new();
+    if !model.starts_absent {
+        notes.push(format!(
+            "nothing in the code creates {}: the row may start with any values that keep the promise",
+            model.entity
+        ));
+    }
+    let mut literals = Vec::new();
+    ints(&promise.holds, &mut literals);
+    let (lo, hi) = model.values;
+    literals.retain(|n| *n < lo || *n > hi);
+    if !literals.is_empty() {
+        notes.push(format!(
+            "the promise compares with {}, outside the range {lo}..{hi}: widen `[check] values` in anabasis.toml to cover it",
+            literals
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let mut findings: BTreeMap<String, UserFinding> = BTreeMap::new();
+    let mut bounds = BTreeSet::new();
+    for found in &exploration.found {
+        match found.event.kind {
+            EventKind::Promise => {
+                findings
+                    .entry(found.event.at.clone())
+                    .or_insert_with(|| UserFinding {
+                        at: parse_loc(&found.event.at),
+                        trace: translate(model, &found.trace, "-"),
+                    });
+            }
+            EventKind::Bound => {
+                bounds.insert(found.event.at.clone());
+            }
+            _ => {}
+        }
+    }
+    if !bounds.is_empty() {
+        notes.push(format!(
+            "a value left the range {}..{} at {}: not followed past there",
+            model.values.0,
+            model.values.1,
+            bounds.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let mut by_process: Vec<(String, usize)> = model
+        .procs
+        .iter()
+        .map(|p| (p.id.clone(), statements(p)))
+        .collect();
+    by_process.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let findings: Vec<UserFinding> = findings.into_values().collect();
+    UserReport {
+        promise: promise.name.clone(),
+        entity: promise.entity.clone(),
+        at: promise.at.clone(),
+        verdict: if findings.is_empty() {
+            Verdict::Holds
+        } else {
+            Verdict::Violated
+        },
+        findings,
+        slice: SliceSize {
+            processes: model.procs.len(),
+            statements: by_process.iter().map(|(_, n)| n).sum(),
+            by_process,
+            left_out: 0,
+        },
+        instances: model.instances,
+        values: model.values,
+        states: exploration.distinct,
+        runs: exploration.runs,
+        seconds: elapsed.as_secs_f64(),
+        notes,
+    }
+}
+
+/// The integer literals of a promise.
+fn ints(e: &crate::ir::Expr, out: &mut Vec<i64>) {
+    use crate::ir::{Expr, Term};
+    match e {
+        Expr::Cmp { left, right, .. } => {
+            for t in [left, right] {
+                if let Term::Int(n) = t {
+                    out.push(*n);
+                }
+            }
+        }
+        Expr::Not(e) => ints(e, out),
+        Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| ints(e, out)),
+    }
+}
+
+/// The statements of a process in the model, commit pauses aside.
+fn statements(proc: &super::model::Proc) -> usize {
+    let mut locs: BTreeSet<(&Loc, &Vec<Loc>)> = BTreeSet::new();
+    for s in &proc.stmts {
+        if !matches!(s.kind, StmtKind::Commit { .. }) {
+            locs.insert((&s.at, &s.via));
+        }
+    }
+    locs.len()
+}
+
+fn parse_loc(at: &str) -> Loc {
+    Loc::try_from(at.to_owned()).unwrap_or(Loc {
+        file: at.to_owned(),
+        line: 0,
+        column: 0,
+    })
+}
+
 fn status_of(state: &TraceState, var: &str) -> String {
     state
         .vars
@@ -352,16 +515,52 @@ fn status_of(state: &TraceState, var: &str) -> String {
         .to_owned()
 }
 
-/// What instance `me` saw of the row in `state`.
-fn view(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
+/// Whether instance `me` holds the row's lock in `state`.
+fn holds_lock(model: &Model, state: &TraceState, me: (usize, usize)) -> bool {
     if !model.has_tx {
-        return status_of(state, "status");
+        return true;
     }
     let holder = state.vars.get("rowLock").map(|v| v.items().to_vec());
-    let mine = holder.is_some_and(|h| {
+    holder.is_some_and(|h| {
         h.len() == 2 && h[0].as_int() == Some(me.0 as i64) && h[1].as_int() == Some(me.1 as i64)
-    });
+    })
+}
+
+/// What instance `me` saw of the row in `state`.
+fn view(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
+    let mine = holds_lock(model, state, me);
     status_of(state, if mine { "status" } else { "committed" })
+}
+
+/// The row as instance `me` sees it in `state`, in a user promise's terms:
+/// the status when the promise names it, and the numeric fields.
+fn row_text(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
+    let mine = holds_lock(model, state, me);
+    let st = status_of(state, if mine { "status" } else { "committed" });
+    if st == super::model::ABSENT {
+        return "no row".into();
+    }
+    let mut parts = Vec::new();
+    if model
+        .promise
+        .as_ref()
+        .is_some_and(|p| p.status_field.is_some())
+    {
+        parts.push(format!("status {st}"));
+    }
+    let vals = state.vars.get(if mine || !model.has_tx {
+        "vals"
+    } else {
+        "cvals"
+    });
+    for f in &model.nums {
+        let v = vals
+            .and_then(|r| r.field(f))
+            .and_then(Value::as_int)
+            .map_or("?".to_owned(), |n| n.to_string());
+        parts.push(format!("{f} {v}"));
+    }
+    parts.join(", ")
 }
 
 /// A counterexample, step by step, in the code's words. `last_to` is the
@@ -382,11 +581,19 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
                 column: 0,
             },
             via: vec![],
-            what: format!(
-                "the {} row exists with status {}",
-                model.entity,
-                status_of(first, "status")
-            ),
+            what: if model.promise.is_some() {
+                format!(
+                    "the {} row exists: {}",
+                    model.entity,
+                    row_text(model, first, (0, 0))
+                )
+            } else {
+                format!(
+                    "the {} row exists with status {}",
+                    model.entity,
+                    status_of(first, "status")
+                )
+            },
         });
     }
     for (i, pair) in trace.windows(2).enumerate() {
@@ -417,6 +624,7 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
             match &stmt.kind {
                 StmtKind::Create {
                     status: super::model::Vals::One(v),
+                    ..
                 }
                 | StmtKind::Write {
                     to: super::model::Vals::One(v),
@@ -425,7 +633,29 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
                 _ => "some status".into(),
             }
         };
+        let promise_model = model.promise.is_some();
+        let before_row = row_text(model, before, (pid, k));
+        let after_row = row_text(model, after, (pid, k));
         let mut what = match (&stmt.kind, outcome) {
+            (StmtKind::Create { .. }, Some(Outcome::Hit)) if promise_model => {
+                format!("creates the {entity} row: {after_row}")
+            }
+            (StmtKind::Read { .. }, Some(Outcome::Hit)) if promise_model => {
+                format!("reads the {entity} row: {before_row}")
+            }
+            (StmtKind::ReadMany { .. }, Some(Outcome::Hit)) if promise_model => {
+                format!("lists {entity} rows: the row is among them, as {before_row}")
+            }
+            (StmtKind::Write { .. }, Some(Outcome::Hit)) if promise_model && rolled_back => {
+                format!("changes the row from {before_row}")
+            }
+            (StmtKind::Write { .. }, Some(Outcome::Hit)) if promise_model => {
+                let landed = if stmt.in_tx { "" } else { " (committed)" };
+                format!("changes the row from {before_row} to {after_row}{landed}")
+            }
+            (StmtKind::Havoc, _) if promise_model => {
+                format!("runs code anabasis cannot follow, which leaves the row as {after_row}")
+            }
             (StmtKind::Create { .. }, Some(Outcome::Hit)) => {
                 format!("creates the {entity} row as {to}")
             }
@@ -481,6 +711,56 @@ pub fn render(report: &Report) -> String {
     let mut out = String::new();
     for note in &report.notes {
         let _ = writeln!(out, "note: {note}\n");
+    }
+    for p in &report.promises {
+        let slice: Vec<String> = p
+            .slice
+            .by_process
+            .iter()
+            .map(|(id, n)| format!("{id} {n}"))
+            .collect();
+        let _ = writeln!(
+            out,
+            "{} on {} ({}; {} concurrent runs each, values {}..{}; {} states, {} {} runs, {:.1} s)",
+            p.promise,
+            p.entity,
+            p.at,
+            p.instances,
+            p.values.0,
+            p.values.1,
+            p.states,
+            p.runs,
+            report.checker,
+            p.seconds
+        );
+        let _ = writeln!(
+            out,
+            "  slice: {} processes, {} statements ({}); {} processes left out",
+            p.slice.processes,
+            p.slice.statements,
+            slice.join(", "),
+            p.slice.left_out
+        );
+        for note in &p.notes {
+            let _ = writeln!(out, "  note: {note}");
+        }
+        let _ = writeln!(out, "  {}", p.verdict);
+        for f in &p.findings {
+            let _ = writeln!(out, "    {}", f.at);
+            let _ = writeln!(out, "      how it happens:");
+            for (i, s) in f.trace.iter().enumerate() {
+                let who = if s.run == 0 {
+                    s.process.clone()
+                } else {
+                    format!("{} #{}", s.process, s.run)
+                };
+                let _ = writeln!(out, "        {:>2}. {who}: {}", i + 1, s.what);
+                if s.run != 0 {
+                    let _ = writeln!(out, "            at {}", s.at);
+                }
+            }
+        }
+        out.push('\n');
     }
     for e in &report.entities {
         let _ = writeln!(

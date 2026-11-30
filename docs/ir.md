@@ -1,4 +1,4 @@
-# IR, version 2
+# IR, version 3
 
 The IR is the boundary between the extractor (TypeScript + Prisma schema in) and
 the generator (TLA+ out). It is JSON. The extractor is tested up to the IR, the
@@ -76,6 +76,25 @@ now the rule.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
 
+## What changed from v2, and why
+
+Promises a user writes (M4) talk about counters and balances, so the IR
+carries numbers now, but only the ones a promise names: they are the slicing
+criterion.
+
+1. **`promises`.** The promises of `anabasis.promises.ts`, each with its
+   entity, its location and its expression (`holds`).
+2. **Entities without a status.** A model a promise names is an entity even
+   with no status enum: `status` is `null` and `states` is empty, and the five
+   built-in promises do not apply to it.
+3. **`fields` on every entity**: the `Int` fields some promise names. Only
+   these numbers are in the IR. A write that touches one of them (and not the
+   status) is a `write` with no `to`; a create says the value of each.
+4. **Integers in conditions and filters.** A comparison of integers the IR
+   can name is a condition (`cmp`), and a write's filter on a tracked field is
+   kept (`match`). Anything else about a number stays opaque or is dropped,
+   which only adds behaviours.
+
 ## What changed from v1, and why
 
 1. **`generated` on every entity.** Writing the generator showed that the
@@ -135,15 +154,23 @@ and the fourteen expected IRs forced these changes.
 ## Shape
 
 ```text
-{ ir, entities[], processes[], transition_tables[], uncovered[] }
+{ ir, entities[], processes[], transition_tables[], promises[], uncovered[] }
 ```
 
-**Entity**: a Prisma model with a field named `status` typed by an enum.
-`status` gives the field, the enum and its location; `states` lists the enum
-values in order with their locations; `default` comes from `@default` (or is
-`null`); `terminal` comes from `anabasis.toml`; `generated` lists the unique
-fields no run can know before a create made the row (see "What changed from
-v1"), in schema order.
+**Entity**: a Prisma model with a field named `status` typed by an enum, or
+one a user promise names. `status` gives the field, the enum and its location
+(`null` when the model has no status enum); `states` lists the enum values in
+order with their locations; `default` comes from `@default` (or is `null`);
+`terminal` comes from `anabasis.toml`; `generated` lists the unique fields no
+run can know before a create made the row (see "What changed from v1"), in
+schema order; `fields` lists the `Int` fields some promise names, in schema
+order (left out when empty).
+
+**Promise**: `{ "name", "entity", "at", "holds" }`, from
+`anabasis.promises.ts`. `holds` is `{"cmp": [a, op, b]}`, `{"not": e}`,
+`{"and": [...]}` or `{"or": [...]}`, where a term is `{"field": "<name>"}`
+(the status or a tracked field), an integer, or a status name, and `op` is
+one of `=`, `!=`, `<`, `<=`, `>`, `>=`.
 
 **Process**: an entry point that can run at any time, any number of times, with
 any input, with up to N instances at once. `id` is `Class.method`. `trigger`
@@ -178,10 +205,10 @@ decorators.
 
 | `op` | Fields | From |
 |---|---|---|
-| `create` | `entity`, `status`: `{ "default": true }`, a status, or `"unknown"` | `create`, `upsert` (its `create` part) |
+| `create` | `entity`, `status`: `{ "default": true }`, a status, or `"unknown"`; `set` | `create`, `upsert` (its `create` part) |
 | `read` | `entity`, `row`, `where`, `bind`, `on_no_match` | `findUnique(OrThrow)`, `findFirst(OrThrow)` |
 | `read_many` | `entity`, `where`, `bind` | `findMany`, when a loop walks it |
-| `write` | `entity`, `row`, `where`, `to`, `on_no_match`, optional `bind` | `update`, `updateMany`, the `update` part of `upsert`, raw `UPDATE` |
+| `write` | `entity`, `row`, `where`, optional `match`, optional `to`, optional `set`, `on_no_match`, optional `bind` | `update`, `updateMany`, the `update` part of `upsert`, raw `UPDATE` |
 | `lock` | `kind`: `row` (with `entity`, `row`) or `advisory` (with `key`) | `FOR UPDATE`, `pg_advisory_xact_lock` |
 | `transaction` | `isolation`, optional `wrapper`, `body` | `$transaction(fn)`, configured wrappers |
 | `if` | `cond`, `then`, optional `else` | `if`, `?:`, `&&`/`\|\|`, `switch` arms |
@@ -198,7 +225,22 @@ Every operation also has `at`, and `via` when it was inlined.
   `{ "in": [...] }` or `{ "not_in": [...] }`. Prisma's literal, `equals`, `in`,
   `notIn`, `not`, `AND`, `OR` and `NOT` all map onto these; a filter on
   something the IR does not track is dropped, which only matches more rows.
-- `to` is a status or `"unknown"`.
+- `to` is a status or `"unknown"`; a write that leaves the status alone has
+  none (it is in the IR for a tracked field it sets).
+- A **value** is an integer, or a name (see below) of an integer: an input
+  (`"qty"`, `"body.amount"`), a tracked field of a read (`"product.stock"`)
+  or of an element of a list the IR does not track. `"?"` is any integer.
+- `set` on a `create` gives every tracked field of the new row its value:
+  what `data` says, else the schema's integer `@default`, else `"?"`. On a
+  `write` it gives each tracked field the write touches a value (`set`,
+  or a plain value), `{"add": v}` (`increment`) or `{"sub": v}`
+  (`decrement`); `multiply`, `divide` and anything the extractor cannot
+  evaluate are `"?"`, with an `uncovered` entry.
+- `match` is what the write's filter says about tracked fields:
+  `[{"field", "op", "value"}]`, all of which the row must satisfy. Only the
+  top level of the `where` and its `AND` are read (`equals`, `not`, `lt`,
+  `lte`, `gt`, `gte`, a plain value); a comparison left out only matches more
+  rows.
 - `on_no_match` is `"throw"` (`update`, `findUniqueOrThrow`) or `"noop"`
   (`updateMany`, `findUnique`).
 - `isolation` is Prisma's level as written, `"ReadCommitted"` when none is
@@ -228,8 +270,13 @@ is named after its source (`due[]`).
 
 **Conditions.** `cond` is `"opaque"` (depends on data outside the model, so both
 branches are possible), `{ "status": <bind>, "in" | "not_in": [...] }`,
-`{ "matched": <bind> }` (the read found its row, or the write matched one), or
-`and` / `or` / `not` of those. Negations are pushed down to the atoms (a
+`{ "matched": <bind> }` (the read found its row, or the write matched one),
+`{ "cmp": [a, op, b] }` (two values, never two literals, compare so), or
+`and` / `or` / `not` of those. A `cmp` appears only when the project tracks a
+numeric field; an equality needs a literal or a tracked field on one side
+(two inputs compared for equality are as often strings as numbers). A field of
+a read that found no row makes a `cmp` false and its negation true
+(`p?.stock < qty` is false), so a negated `cmp` stays a `not`. Negations are pushed down to the atoms (a
 negated status test flips `in` and `not_in`), tests of the same bind are
 merged, and one `"opaque"` stands for all of them in an `and` or `or`. A
 status test on a read that found no row sees no status: `in` is false and
@@ -240,11 +287,13 @@ access throws, which ends the same way for the guard).
 
 The IR keeps what can change which status steps run, and nothing else:
 
-- every `create`, `write` and `havoc` of a tracked entity; writes that do not
-  touch `status` are not in it, and neither are statements on models without a
-  status enum (except writes nested into a tracked one);
+- every `create`, `write` and `havoc` of a tracked entity; writes that touch
+  neither `status` nor a tracked field are not in it, and neither are
+  statements on models that are not entities (except writes nested into a
+  tracked one);
 - a `read` or `read_many` only when something depends on it: a condition on its
-  status or match, or a loop over its rows;
+  status, its match or a tracked field of it, a value a create or write uses,
+  or a loop over its rows;
 - locks (a transaction that only locks and reads is dropped);
 - an `if` only when a branch keeps something; a `for_each` or `transaction`
   only when its body writes;
@@ -259,7 +308,8 @@ Each of these becomes the operation shown plus an `uncovered` entry:
 | Pattern | IR |
 |---|---|
 | `data` the extractor cannot see into, a status it cannot evaluate | `write`/`create` of `"unknown"` |
-| raw SQL `UPDATE` on a tracked table | `write` of `"unknown"` to `"*"` |
+| a value of a tracked field it cannot evaluate (arithmetic, a call, `multiply`, a spread) | that field set to `"?"` |
+| raw SQL `UPDATE` on a tracked table | `write` of `"unknown"` to `"*"`, every tracked field `"?"` |
 | other raw SQL writes, SQL built at run time or from fragments (`Prisma.raw`, `Prisma.join`), `CALL`/`DO` | `havoc` |
 | a model or method picked at run time (`prisma[model]`, `prisma.order[method]`) | `havoc` |
 | a function picked at run time from values that reach the database (`handlers[kind](id)`) | `havoc` of every entity |
@@ -290,7 +340,7 @@ is filed under its call site, at `ReadCommitted` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 2,
+  "ir": 3,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -397,7 +447,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 2,
+  "ir": 3,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],
@@ -536,7 +586,12 @@ the IR, and why each of its rules keeps the contract.
 
 ## Limits of v1
 
-- Only `status` fields are tracked, one row per entity.
+- Only `status` fields and the `Int` fields promises name are tracked, one row
+  per entity.
+- A tracked field of the row an `update` returns, or of an element of a
+  `findMany`, is not a value the IR names: tests on it are opaque.
+- A read's filter on a tracked field is dropped (the read may find a row the
+  filter would not); only a write keeps it, in `match`.
 - An entry point is a controller route, an `@EventPattern`/`@MessagePattern`, a
   BullMQ `process` or a `@Cron`. Anything else (lifecycle hooks, `@OnEvent`,
   `@Interval`, code in `main.ts`) is not a process; the writes it holds are

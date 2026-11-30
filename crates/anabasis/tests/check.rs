@@ -1,7 +1,8 @@
-//! Acceptance for M2: on every corpus project, `check` gives the verdict
-//! `expected.toml` asks for on each promise, reports a violation exactly at
-//! the locations it lists, with exactly the offending transitions it lists,
-//! and TLC agrees with everystate on all of it.
+//! Acceptance for M2 and M4: on every corpus project, `check` gives the
+//! verdict `expected.toml` asks for on each promise (built in, or from
+//! `anabasis.promises.ts`), reports a violation exactly at the locations it
+//! lists, with exactly the offending transitions it lists, and TLC agrees
+//! with everystate on all of it.
 //!
 //! The models are generated from the hand-written `expected-ir.json` (the
 //! extractor is tested up to the IR, the generator from it). everystate must
@@ -48,6 +49,7 @@ fn run(ir: &Ir, checker: Checker) -> Report {
         &Options {
             checker,
             instances: check::DEFAULT_INSTANCES,
+            values: check::DEFAULT_VALUES,
             out: None,
         },
     )
@@ -162,6 +164,70 @@ fn every_corpus_project_gets_the_expected_verdict_at_the_expected_places() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
+/// Where each user promise is violated, as `file:line`.
+fn user_places(report: &Report) -> BTreeMap<String, (Verdict, BTreeSet<String>)> {
+    report
+        .promises
+        .iter()
+        .map(|p| {
+            let places = p
+                .findings
+                .iter()
+                .map(|f| format!("{}:{}", f.at.file, f.at.line))
+                .collect();
+            (p.promise.clone(), (p.verdict, places))
+        })
+        .collect()
+}
+
+#[test]
+fn every_user_promise_gets_the_expected_verdict_at_the_expected_places() {
+    let checker = everystate();
+    let mut failures = Vec::new();
+    for project in corpus() {
+        let report = run(&ir_of(&project), checker.clone());
+        let got = user_places(&report);
+        let want: BTreeMap<String, (anabasis_corpus::Verdict, BTreeSet<String>)> = project
+            .expected
+            .user
+            .iter()
+            .map(|(name, e)| {
+                let places =
+                    e.at.iter()
+                        .map(|at| format!("{}:{}", at.file.display(), at.line))
+                        .collect();
+                (name.clone(), (e.verdict, places))
+            })
+            .collect();
+        let got: BTreeMap<String, (anabasis_corpus::Verdict, BTreeSet<String>)> = got
+            .into_iter()
+            .map(|(n, (v, p))| (n, (to_corpus_verdict(v), p)))
+            .collect();
+        if got != want {
+            failures.push(format!(
+                "{}: reported {got:?}, expected {want:?}\n{}",
+                project.id(),
+                check::report::render(&report)
+            ));
+        }
+        // A counterexample ends at the step it is reported for.
+        for p in &report.promises {
+            for f in &p.findings {
+                let last = f.trace.last().map(|s| &s.at);
+                if last != Some(&f.at) {
+                    failures.push(format!(
+                        "{} {}: the counterexample ends at {last:?}, not {}",
+                        project.id(),
+                        p.promise,
+                        f.at
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
 /// Every counterexample ends at the write it is reported for, with the
 /// transition it names.
 #[test]
@@ -200,6 +266,10 @@ fn counterexamples_end_at_the_offending_write() {
 /// size of the state space.
 fn summary(report: &Report) -> Vec<String> {
     let mut out = Vec::new();
+    for p in &report.promises {
+        out.push(format!("{} states={}", p.promise, p.states));
+    }
+    out.push(format!("{:?}", user_places(report)));
     for e in &report.entities {
         out.push(format!("{} states={}", e.entity, e.states));
         for promise in Promise::ALL {

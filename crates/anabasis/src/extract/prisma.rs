@@ -7,10 +7,10 @@ use std::rc::Rc;
 use oxc_ast::ast::{Argument, CallExpression};
 use oxc_span::Span;
 
-use super::ops::{IOp, IRow, Name};
+use super::ops::{IOp, IRow, IUpdate, IVal, Name};
 use super::value::{Handle, Obj, RowVal, Value};
 use super::{BindKind, Extractor};
-use crate::ir::{CreateStatus, OnNoMatch, To, Where};
+use crate::ir::{CmpOp, CreateStatus, OnNoMatch, To, Where};
 
 /// Methods of a model delegate.
 pub(crate) const MODEL_METHODS: [&str; 17] = [
@@ -266,7 +266,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match method {
             "findUnique" | "findUniqueOrThrow" | "findFirst" | "findFirstOrThrow" => {
                 let (row, filter) = self.analyze_where(entity, &get("where"));
-                let has_status = self.selects_status(entity, &arg);
+                let (has_status, nums) = self.selected(entity, &arg);
                 let base = self
                     .pending_name
                     .take()
@@ -290,11 +290,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     entity,
                     row,
                     has_status,
+                    nums,
                 }))
             }
             "findMany" => {
                 let (_, filter) = self.analyze_where(entity, &get("where"));
-                let has_status = self.selects_status(entity, &arg);
+                let (has_status, nums) = self.selected(entity, &arg);
                 let base = self
                     .pending_name
                     .take()
@@ -310,6 +311,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     bind,
                     entity,
                     has_status,
+                    nums,
                 }
             }
             "count" | "aggregate" | "groupBy" => Value::Unknown,
@@ -322,20 +324,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Some(To::State(s)) => CreateStatus::State(s),
                     Some(To::Unknown) => CreateStatus::Unknown,
                 };
+                let set = self.create_nums(entity, &data, span);
                 self.emit(IOp::Create {
                     entity,
                     status,
+                    set,
                     site,
                 });
                 Value::Unknown
             }
             "update" | "updateMany" | "updateManyAndReturn" => {
                 let (row, filter) = self.analyze_where(entity, &get("where"));
+                let matches = self.num_filter(entity, &get("where"));
                 let data = get("data");
                 self.nested_writes(span, model, &data);
-                let Some(to) = self.data_status(entity, &data, span) else {
+                let to = self.data_status(entity, &data, span);
+                let set = self.data_nums(entity, &data, span);
+                if to.is_none() && set.is_empty() {
                     return Value::Unknown;
-                };
+                }
                 let base = self.pending_name.take().unwrap_or_else(|| "result".into());
                 let bind = self.new_bind(BindKind::Write, Some(entity), Some(base), None);
                 let on_no_match = if method == "update" {
@@ -347,7 +354,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     entity,
                     row,
                     filter,
+                    matches,
                     to,
+                    set,
                     on_no_match,
                     bind,
                     site,
@@ -356,6 +365,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             "upsert" => {
                 let (row, filter) = self.analyze_where(entity, &get("where"));
+                let matches = self.num_filter(entity, &get("where"));
                 let create = get("create");
                 let update = get("update");
                 self.created_with(entity, &create);
@@ -366,14 +376,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Some(To::State(s)) => CreateStatus::State(s),
                     Some(To::Unknown) => CreateStatus::Unknown,
                 };
+                let set = self.create_nums(entity, &create, span);
                 let create_op = IOp::Create {
                     entity,
                     status,
+                    set,
                     site: site.clone(),
                 };
-                match self.data_status(entity, &update, span) {
-                    None => self.emit(create_op),
-                    Some(to) => {
+                let to = self.data_status(entity, &update, span);
+                let set = self.data_nums(entity, &update, span);
+                match (to, set) {
+                    (None, set) if set.is_empty() => self.emit(create_op),
+                    (to, set) => {
                         let bind = self.new_bind(
                             BindKind::Write,
                             Some(entity),
@@ -388,7 +402,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 entity,
                                 row,
                                 filter,
+                                matches,
                                 to,
+                                set,
                                 on_no_match: OnNoMatch::Noop,
                                 bind,
                                 site,
@@ -440,15 +456,80 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
         }
+        if self.ents[entity].status_field.is_none() {
+            return (row, Where::Any);
+        }
         let (filter, _) = self.status_filter(entity, obj);
         (row, filter.to_where(&self.ents[entity].states))
+    }
+
+    /// What a `where` says about tracked numeric fields: comparisons every
+    /// row it matches satisfies. Only its top level and `AND` are read; a
+    /// filter left out only matches more rows.
+    pub(crate) fn num_filter(&self, entity: usize, w: &Value<'a>) -> Vec<(String, CmpOp, IVal)> {
+        let mut out = Vec::new();
+        if let Value::Object(obj) = w {
+            self.num_filter_in(entity, obj, &mut out);
+        }
+        out
+    }
+
+    fn num_filter_in(&self, entity: usize, obj: &Obj<'a>, out: &mut Vec<(String, CmpOp, IVal)>) {
+        for field in &self.ents[entity].nums {
+            match obj.get(field) {
+                Value::Undefined => {}
+                Value::Object(o) => {
+                    if o.opaque {
+                        continue;
+                    }
+                    let mut effective: Vec<(&str, &Value<'a>)> = Vec::new();
+                    for (key, value) in &o.props {
+                        effective.retain(|(k, _)| *k != key.as_str());
+                        effective.push((key.as_str(), value));
+                    }
+                    for (key, value) in effective {
+                        let op = match key {
+                            "equals" => CmpOp::Eq,
+                            "not" => CmpOp::Ne,
+                            "lt" => CmpOp::Lt,
+                            "lte" => CmpOp::Le,
+                            "gt" => CmpOp::Gt,
+                            "gte" => CmpOp::Ge,
+                            _ => continue,
+                        };
+                        if let Some(v) = self.num_val(value) {
+                            out.push((field.clone(), op, v));
+                        }
+                    }
+                }
+                other => {
+                    if let Some(v) = self.num_val(&other) {
+                        out.push((field.clone(), CmpOp::Eq, v));
+                    }
+                }
+            }
+        }
+        match obj.get("AND") {
+            Value::Object(inner) => self.num_filter_in(entity, &inner, out),
+            Value::Array(items) => {
+                for item in items.iter() {
+                    if let Value::Object(inner) = item {
+                        self.num_filter_in(entity, inner, out);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The status filter of a `where`, and whether it is exact: an inexact
     /// filter matches at least the rows the real one does, so it must never
     /// be negated.
     fn status_filter(&self, entity: usize, obj: &Obj<'a>) -> (Filter, bool) {
-        let field = &self.ents[entity].status_field;
+        let field = self.ents[entity]
+            .status_field
+            .as_deref()
+            .expect("a status filter of an entity with a status");
         let (mut filter, mut exact) = self.status_atom(entity, &obj.get(field));
         if obj.opaque {
             exact = false;
@@ -570,16 +651,32 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
-    /// Whether the rows a read returns carry the status. When unsure, no:
-    /// then tests on it are opaque, which only adds behaviours.
-    fn selects_status(&self, entity: usize, arg: &Value<'a>) -> bool {
+    /// Whether the rows a read returns carry the status, and which tracked
+    /// numeric fields they carry.
+    fn selected(&self, entity: usize, arg: &Value<'a>) -> (bool, Rc<BTreeSet<String>>) {
+        let ent = &self.ents[entity];
+        let status = ent
+            .status_field
+            .as_deref()
+            .is_some_and(|f| self.selects(arg, f));
+        let nums = ent
+            .nums
+            .iter()
+            .filter(|f| self.selects(arg, f))
+            .cloned()
+            .collect();
+        (status, Rc::new(nums))
+    }
+
+    /// Whether the rows a read returns carry `field`. When unsure, no: then
+    /// tests on it are opaque, which only adds behaviours.
+    fn selects(&self, arg: &Value<'a>, field: &str) -> bool {
         let opts = match arg {
             Value::Undefined => return true,
             Value::Object(o) if !o.opaque => o,
             // Arguments the extractor cannot see into may leave it out.
             _ => return false,
         };
-        let field = &self.ents[entity].status_field;
         match (opts.get("select"), opts.get("omit")) {
             (Value::Undefined, Value::Undefined) => true,
             (Value::Undefined, Value::Object(omit)) if !omit.opaque => {
@@ -592,9 +689,80 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
+    /// The value a create gives each tracked numeric field: what `data`
+    /// says, else the schema's `@default`.
+    fn create_nums(&mut self, entity: usize, data: &Value<'a>, span: Span) -> Vec<(String, IVal)> {
+        let mut out = Vec::new();
+        for field in self.ents[entity].nums.clone() {
+            let value = match data {
+                Value::Object(o) => o.get(&field),
+                Value::Undefined => Value::Undefined,
+                _ => Value::Unknown,
+            };
+            let val = match value {
+                Value::Undefined => {
+                    let model = &self.p.schema.models[self.ents[entity].model];
+                    // A missing required value makes Prisma refuse the create:
+                    // any value covers it.
+                    match model.field(&field).and_then(|f| f.default.as_deref()) {
+                        Some(d) => d.trim().parse::<i64>().map_or(IVal::Unknown, IVal::Int),
+                        None => IVal::Unknown,
+                    }
+                }
+                other => self.num_val(&other).unwrap_or(IVal::Unknown),
+            };
+            if val == IVal::Unknown {
+                self.uncover_value(entity, &field, span);
+            }
+            out.push((field, val));
+        }
+        out
+    }
+
+    /// What a write's `data` does to each tracked numeric field it touches.
+    fn data_nums(&mut self, entity: usize, data: &Value<'a>, span: Span) -> Vec<(String, IUpdate)> {
+        let mut out = Vec::new();
+        for field in self.ents[entity].nums.clone() {
+            let update = match data {
+                Value::Undefined => continue,
+                Value::Object(o) => match o.get(&field) {
+                    Value::Undefined => continue,
+                    Value::Object(inner) if !inner.opaque && inner.props.len() == 1 => {
+                        let (key, v) = &inner.props[0];
+                        let val = self.num_val(v).unwrap_or(IVal::Unknown);
+                        match (key.as_str(), val) {
+                            (_, IVal::Unknown) => IUpdate::Set(IVal::Unknown),
+                            ("set", val) => IUpdate::Set(val),
+                            ("increment", val) => IUpdate::Add(val),
+                            ("decrement", val) => IUpdate::Sub(val),
+                            _ => IUpdate::Set(IVal::Unknown),
+                        }
+                    }
+                    other => IUpdate::Set(self.num_val(&other).unwrap_or(IVal::Unknown)),
+                },
+                _ => IUpdate::Set(IVal::Unknown),
+            };
+            if *update.val() == IVal::Unknown {
+                self.uncover_value(entity, &field, span);
+            }
+            out.push((field, update));
+        }
+        out
+    }
+
+    fn uncover_value(&mut self, entity: usize, field: &str, span: Span) {
+        let name = self.entity_name(entity).to_owned();
+        self.uncover(
+            span,
+            format!(
+                "a value of {name}.{field} the extractor cannot evaluate: modeled as any value"
+            ),
+        );
+    }
+
     /// The status a `data` sets: `None` when it leaves the status alone.
     fn data_status(&mut self, entity: usize, data: &Value<'a>, span: Span) -> Option<To> {
-        let field = self.ents[entity].status_field.clone();
+        let field = self.ents[entity].status_field.clone()?;
         let name = self.entity_name(entity).to_owned();
         let value = match data {
             Value::Object(o) => o.get(&field),

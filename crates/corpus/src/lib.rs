@@ -120,6 +120,10 @@ pub struct KnownMiss {
 #[serde(deny_unknown_fields)]
 pub struct Expected {
     pub promises: BTreeMap<Promise, PromiseExpectation>,
+    /// The promises of `anabasis.promises.ts`, by name. A violation lists
+    /// every step that can leave the row breaking it (`transitions` unused).
+    #[serde(default)]
+    pub user: BTreeMap<String, PromiseExpectation>,
     pub uncovered: Vec<Uncovered>,
     #[serde(default)]
     pub known_misses: Vec<KnownMiss>,
@@ -129,6 +133,7 @@ pub struct Expected {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
     pub entities: BTreeMap<String, EntityConfig>,
     pub transactions: Option<TransactionConfig>,
 }

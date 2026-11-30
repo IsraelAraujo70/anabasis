@@ -34,9 +34,14 @@ impl Watch {
 
     /// `setup` gets the directory above the project before the watch starts.
     fn start_with(name: &str, format: &str, setup: impl FnOnce(&Path)) -> Watch {
+        Watch::start_on("two-entities", name, format, setup)
+    }
+
+    /// On a copy of `fixtures/<fixture>`.
+    fn start_on(fixture: &str, name: &str, format: &str, setup: impl FnOnce(&Path)) -> Watch {
         common::require_everystate();
         let dir = TempDir::new(&format!("watch-{name}"));
-        copy_fixture("two-entities", &dir.0.join("app"));
+        copy_fixture(fixture, &dir.0.join("app"));
         setup(&dir.0);
         let mut child = Command::new(BIN)
             .arg("watch")
@@ -162,6 +167,39 @@ fn a_save_that_does_not_parse_is_reported_and_the_watch_goes_on() {
     assert_eq!(
         verdict(&fixed["report"], "Order", "terminal-is-final"),
         "violated"
+    );
+}
+
+/// The promises file is watched, and a save that changes one promise checks
+/// that promise again, and nothing else.
+#[test]
+fn a_save_of_one_promise_checks_again_only_that_promise() {
+    let watch = Watch::start_on("stock", "promise", "json", |_| {});
+    let first = watch.next();
+    assert_eq!(
+        names(&first["checked"]),
+        ["Order", "Stock: units-never-negative"],
+        "{first}"
+    );
+    edit(
+        &watch.file("anabasis.promises.ts"),
+        "s.units >= 0",
+        "s.units >= -1",
+    );
+    let second = watch.next();
+    assert_eq!(
+        names(&second["changed"]),
+        ["anabasis.promises.ts"],
+        "{second}"
+    );
+    assert_eq!(
+        names(&second["checked"]),
+        ["Stock: units-never-negative"],
+        "{second}"
+    );
+    assert_eq!(
+        second["report"]["promises"][0]["promise"],
+        "units-never-negative"
     );
 }
 

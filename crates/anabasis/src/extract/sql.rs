@@ -5,7 +5,7 @@
 
 use oxc_span::Span;
 
-use super::ops::{IKey, IKeyPart, IOp, IRow};
+use super::ops::{IKey, IKeyPart, IOp, IRow, IUpdate, IVal};
 use super::prisma::name_of;
 use super::value::{Handle, TPart, Value};
 use super::{BindKind, Extractor};
@@ -140,11 +140,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let site = self.site(span);
                     let bind =
                         self.new_bind(BindKind::Write, Some(entity), Some("result".into()), None);
+                    let ent = &self.ents[entity];
+                    let to = ent.status_field.as_ref().map(|_| To::Unknown);
+                    let set: Vec<(String, IUpdate)> = ent
+                        .nums
+                        .iter()
+                        .map(|f| (f.clone(), IUpdate::Set(IVal::Unknown)))
+                        .collect();
+                    let what = if set.is_empty() {
+                        "any status"
+                    } else {
+                        "any value"
+                    };
                     self.emit(IOp::Write {
                         entity,
                         row: IRow::All,
                         filter: Where::Any,
-                        to: To::Unknown,
+                        matches: Vec::new(),
+                        to,
+                        set,
                         on_no_match: OnNoMatch::Noop,
                         bind,
                         site,
@@ -152,7 +166,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     self.uncover(
                         span,
                         format!(
-                            "raw SQL that writes the {name} table: modeled as a write of any status"
+                            "raw SQL that writes the {name} table: modeled as a write of {what}"
                         ),
                     );
                 }

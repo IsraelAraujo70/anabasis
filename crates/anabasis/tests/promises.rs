@@ -1,0 +1,259 @@
+//! `anabasis.promises.ts` (M4): what the reader accepts, the errors it gives
+//! at file:line for anything else, manual cuts, and `anabasis init`.
+
+mod common;
+
+use std::fs;
+use std::path::Path;
+
+use anabasis::ir::{Ir, Op};
+use common::{TempDir, copy_fixture};
+
+const FILE: &str = "anabasis.promises.ts";
+
+/// A copy of `fixtures/stock` whose promises file is `promises`.
+fn project(name: &str, promises: &str) -> TempDir {
+    let dir = TempDir::new(&format!("promises-{name}"));
+    copy_fixture("stock", &dir.0);
+    fs::write(dir.0.join(FILE), promises).expect("write the promises file");
+    dir
+}
+
+const HEADER: &str = "import type { Order, Stock } from './src/generated/prisma/client.js';\n\
+                      import { cut, promise } from './anabasis.js';\n\
+                      import { StockService } from './src/stock.service.js';\n";
+
+/// Every way out of the subset, the message it gives and where: line 4 is
+/// the first after the header.
+#[test]
+fn anything_outside_the_subset_is_an_error_at_its_place() {
+    let cases = [
+        (
+            "promise<Stock>('a', (s) => s.units + 1 >= 0);",
+            "4:28",
+            "not supported in a promise: a field of the row",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.unitz >= 0);",
+            "4:28",
+            "Stock has no field `unitz`",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.label === 'x');",
+            "4:28",
+            "`label` is a String",
+        ),
+        (
+            "promise<Stok>('a', (s) => s.units >= 0);",
+            "4:1",
+            "`Stok` is not a model",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.units >= 0);\npromise<Stock>('a', (s) => s.units >= 1);",
+            "5:1",
+            "a promise named `a` is declared above",
+        ),
+        (
+            "promise<Stock>('terminal-is-final', (s) => s.units >= 0);",
+            "4:1",
+            "a promise anabasis checks on its own",
+        ),
+        ("const floor = 0;", "4:1", "only imports"),
+        (
+            "promise<Stock>('a', (s) => s.units ?? 0);",
+            "4:28",
+            "`??` is not supported",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.units in [1]);",
+            "4:28",
+            "`in` is not supported",
+        ),
+        (
+            "promise<Order>('a', (o) => o.status >= 1);",
+            "4:28",
+            "compares a status with a number",
+        ),
+        (
+            "promise<Order>('a', (o) => o.status === 'GONE');",
+            "4:28",
+            "`GONE` is not a status of Order",
+        ),
+        (
+            "promise<Order>('a', (o) => o.status < 'PAID');",
+            "4:28",
+            "a status is compared with === or !== only",
+        ),
+        (
+            "promise<Stock>('a', (s) => { return s.units >= 0; });",
+            "4:21",
+            "must be one expression",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.units >= 0.5);",
+            "4:39",
+            "only integers",
+        ),
+        (
+            "promise('a', (s: Stock) => s.units >= 0);",
+            "4:1",
+            "write the model as the type argument",
+        ),
+        ("cut(nothing);", "4:5", "import `nothing`"),
+        (
+            "cut(StockService.prototype.missing);",
+            "4:1",
+            "names no function or method",
+        ),
+    ];
+    for (i, (line, at, message)) in cases.iter().enumerate() {
+        let dir = project(&format!("bad-{i}"), &format!("{HEADER}{line}\n"));
+        let err = match anabasis::extract(&dir.0) {
+            Ok(_) => panic!("`{line}` was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.starts_with(&format!("{FILE}:{at}:")) && err.contains(message),
+            "`{line}`: expected `{FILE}:{at}: ...{message}...`, got `{err}`"
+        );
+    }
+}
+
+/// The subset itself: comparisons of fields and literals (an enum member or a
+/// negative number included) joined by `&&`, `||`, `!` and parentheses.
+#[test]
+fn the_subset_is_accepted() {
+    let dir = project(
+        "good",
+        &format!(
+            "{HEADER}promise<Stock>('a', (s) => !(s.units < -1) && (s.units <= 100 || 3 > s.units));\n\
+             promise<Order>('b', (o) => o.status !== 'PAID' || o.status === 'OPEN');\n"
+        ),
+    );
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let names: Vec<&str> = ir.promises.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(
+        serde_json::to_value(&ir.promises[0].holds).expect("JSON"),
+        serde_json::json!({"and": [
+            {"not": {"cmp": [{"field": "units"}, "<", -1]}},
+            {"or": [
+                {"cmp": [{"field": "units"}, "<=", 100]},
+                {"cmp": [3, ">", {"field": "units"}]}
+            ]}
+        ]})
+    );
+}
+
+/// The promises file is read, not run: it is no process and leaves nothing
+/// uncovered, and a model a promise names is an entity even with no status.
+#[test]
+fn the_promises_file_is_not_application_code() {
+    let dir = TempDir::new("promises-fixture");
+    copy_fixture("stock", &dir.0);
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        ir.processes
+            .iter()
+            .all(|p| !p.at.file.starts_with("anabasis")),
+        "{:?}",
+        ir.processes
+    );
+    assert!(ir.uncovered.is_empty(), "{:?}", ir.uncovered);
+    let stock = ir
+        .entities
+        .iter()
+        .find(|e| e.name == "Stock")
+        .expect("Stock is an entity");
+    assert!(stock.status.is_none());
+    assert_eq!(stock.fields[0].name, "units");
+}
+
+fn reads(ops: &[Op]) -> usize {
+    ops.iter()
+        .map(|op| match op {
+            Op::Read { .. } => 1,
+            Op::If {
+                then, otherwise, ..
+            } => reads(then) + reads(otherwise),
+            Op::Transaction { body, .. } | Op::ForEach { body, .. } => reads(body),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn take(ir: &Ir) -> &[Op] {
+    &ir.processes
+        .iter()
+        .find(|p| p.id == "StockController.take")
+        .expect("take is a process")
+        .body
+}
+
+/// A cut makes what a function returns any value: the read that only fed it
+/// leaves the IR and the promise's slice; the write is still there.
+#[test]
+fn a_cut_drops_the_reads_that_only_fed_the_function() {
+    let promise = "promise<Stock>('units-never-negative', (s) => s.units >= 0);\n";
+    let whole = project("uncut", &format!("{HEADER}{promise}"));
+    let cut = project(
+        "cut",
+        &format!("{HEADER}{promise}cut(StockService.prototype.enough);\n"),
+    );
+    let whole = anabasis::extract(&whole.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let cut = anabasis::extract(&cut.0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(reads(take(&whole)), 1);
+    assert_eq!(reads(take(&cut)), 0, "{:#?}", take(&cut));
+    assert!(take(&cut).iter().any(|op| matches!(op, Op::Write { .. })));
+    let slice = |ir: &Ir| {
+        anabasis::check::slices(
+            ir,
+            anabasis::check::DEFAULT_INSTANCES,
+            anabasis::check::DEFAULT_VALUES,
+        )
+        .into_iter()
+        .find(|s| s.key() == "Stock: units-never-negative")
+        .expect("the promise's slice")
+    };
+    assert_ne!(slice(&whole), slice(&cut));
+}
+
+/// `anabasis init` writes the declarations every corpus project type-checks
+/// against, and leaves a promises file that is there alone.
+#[test]
+fn init_writes_the_declarations_and_keeps_the_promises() {
+    let dir = TempDir::new("init");
+    copy_fixture("stock", &dir.0);
+    fs::remove_file(dir.0.join("anabasis.d.ts")).expect("remove the declarations");
+    let before = fs::read_to_string(dir.0.join(FILE)).expect("the promises file");
+    let written = anabasis::init(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(written.len(), 1, "{written:?}");
+    assert_eq!(
+        fs::read_to_string(dir.0.join(FILE)).expect("the promises file"),
+        before
+    );
+    let declarations = fs::read_to_string(dir.0.join("anabasis.d.ts")).expect("declarations");
+    assert_eq!(declarations, anabasis::promises::DECLARATIONS);
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/cases");
+    for case in fs::read_dir(&corpus).expect("the corpus") {
+        for variant in ["buggy", "fixed"] {
+            let path = case.as_ref().expect("a case").path().join(variant);
+            if path.join(FILE).exists() {
+                assert_eq!(
+                    fs::read_to_string(path.join("anabasis.d.ts")).unwrap_or_default(),
+                    declarations,
+                    "{}: run `anabasis init` there",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    // In a project with no promises file, a starter that reads as no promise.
+    let fresh = TempDir::new("init-fresh");
+    copy_fixture("two-entities", &fresh.0);
+    let written = anabasis::init(&fresh.0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(written.len(), 2, "{written:?}");
+    let ir = anabasis::extract(&fresh.0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(ir.promises.is_empty());
+}

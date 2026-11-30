@@ -1,7 +1,8 @@
 # The model
 
-`anabasis check` turns the [IR](ir.md) into one TLA+ module per entity, runs a
-model checker on it and reports each promise. This document says what that
+`anabasis check` turns the [IR](ir.md) into one TLA+ module per entity (for
+the five built-in promises) and one per user promise, runs a model checker on
+each and reports every promise. This document says what that
 module contains and why each rule keeps the contract:
 
 > The generated model contains every behaviour the code can have. It may
@@ -168,6 +169,53 @@ promises at that step, on the status the writer sees.
   that took a lock on its row (or a lock with a constant key) before a read
   of that row whose status the code tested on the way.
 
+## User promises
+
+A promise from `anabasis.promises.ts` says what must hold for every row of an
+entity at every moment (`p.stock >= 0`, `w.status !== 'CLOSED' ||
+w.balance === 0`). Each one is checked on a model of its own, built by the
+rules above with these changes.
+
+- **The slice.** The model keeps a process only when it has a statement that
+  writes a field the promise names, creates the row or runs code the
+  extractor cannot follow (`havoc`). A process that only reads, or writes
+  other fields, changes nothing the promise is about; leaving it out drops
+  its locks, which only adds interleavings. Inside a kept process, a write
+  that touches no field the promise names is left out too. When the promise
+  does not name the status, the status is left out: the row is present or
+  absent, and filters on the status are dropped (they only match more rows).
+  The report gives the slice: its processes, its statements, which processes
+  it grew through, and how many it left out.
+- **Values.** Each field the promise names is an exact integer, in a range
+  declared in `anabasis.toml` (`[check] values = [-2, 2]` by default), with a
+  committed copy as for the status. An input (`qty`, `body.amount`) takes any
+  value in the range when its run starts and keeps it for the run; one
+  rooted at an element of a list the model does not hold takes a new value
+  every iteration. A value of the IR that is `"?"` is any value in the range.
+  A comparison (`cmp`) is evaluated on these values; one on a field of a read
+  that found no row is false, one on a read of a row that may not be the
+  tracked one is opaque.
+- **Writes.** A write's `match` is tested on the row as the writer finds it
+  (once it may take the row's lock: Postgres tests the filter again on the
+  row it then finds), and its `add`, `sub` and `set` apply to that row. A
+  write that does not match may also find nothing, as before.
+- **When the promise is checked.** On the committed row, after every step: a
+  write inside a transaction counts when the transaction commits, so a
+  transaction that writes, tests and rolls back is not a violation. A step
+  that takes the committed row from keeping the promise to breaking it is a
+  violation at the step's statement (for a commit folded into the last
+  statement, that statement). A promise holds on an absent row. A row nothing
+  creates starts with any status and values that keep it.
+- **The range.** A step whose new value leaves the range is reported once as
+  a note, and its state is not explored further, after the promise has been
+  checked on the exact value. A pass is a pass within the range, as it is
+  within the instance bound.
+- **Code the extractor cannot follow** sets any status and any values.
+
+`known` and the built-in events (`reach`, `exit`, stale and terminal
+transitions) are not in these models; their events are `promise` and
+`bound`.
+
 ## Running the checker
 
 The promises are not TLA+ properties. A step that does something new records
@@ -203,6 +251,11 @@ each entity gets a *slice*, the part of the IR its check reads:
   `transition-is-guarded` reads;
 - the bound on concurrent runs.
 
+A user promise has a slice of its own: the promise, its entity, the
+processes its model keeps, the bound on concurrent runs and the range of
+values. Editing only a promise, the range or a cut that changes what a kept
+process does checks that promise again, and nothing else.
+
 The check of an entity runs on its slice alone (the model is compiled from
 it), so two equal slices give the same report from the same checker. An
 entity is checked again when its slice differs from the earlier one in any
@@ -218,8 +271,9 @@ process puts its statements in the caller's slice.
   leaves them as they were. An unchanged entity keeps its report. It watches
   the sources, the schema, `anabasis.toml`, every `.json` file in the
   project, and the `tsconfig*.json` and `package.json` of the directories
-  above it up to the repository's root; a file a `tsconfig.json` extends
-  from elsewhere (a sibling directory) is not watched.
+  above it up to the repository's root, and `anabasis.promises.ts`; a file a
+  `tsconfig.json` extends from elsewhere (a sibling directory) is not
+  watched.
 - `check --changed REF` compares with the project at the merge base of REF
   and `HEAD` (where the branch left REF), read from a copy of the whole tree
   at that commit. Unchanged entities are not checked and not reported, only
@@ -241,9 +295,22 @@ Where the model says more than the code does (false alarms):
 - The variants of a process are independent choices: two names that are the
   same row in the code can be different rows in the model.
 
+- A user promise is checked on one row at a time, and a write that leaves the
+  status alone takes no lock in the models of the built-in promises.
+- A test on a tracked field of the row an `update` returns, or of an element
+  of a `findMany`, is opaque, so a transaction that writes, reads the result
+  and rolls back may look like it commits a broken row.
+- Every input may be negative or zero unless the code tests it: validation
+  the extractor does not see (a DTO decorator) is not assumed.
+- A cut (`cut(fn)` in `anabasis.promises.ts`) makes what the function returns
+  any value, so tests on it are opaque: the model gets smaller and less
+  precise, never smaller than the code.
+
 Where the model may say less (a pass that is not a proof):
 
 - `no-dead-state`, as above.
-- Everything holds within the instance bound and for one row at a time.
+- Everything holds within the instance bound and for one row at a time; a
+  user promise also within the range of values, and a step that leaves the
+  range is not followed further (the report notes where).
 - A test the IR made opaque, or a condition on a read that found nothing,
   narrows nothing, so `no-stale-transition` does not see it.

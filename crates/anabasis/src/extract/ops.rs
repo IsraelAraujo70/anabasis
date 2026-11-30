@@ -2,7 +2,7 @@
 //! are ids, names are structured, early exits are still there, and nothing
 //! has been pruned yet. `finalize` turns it into `ir::Op`.
 
-use crate::ir::{CreateStatus, Loc, OnNoMatch, To, Where};
+use crate::ir::{CmpOp, CreateStatus, Loc, OnNoMatch, To, Where};
 
 pub type BindId = usize;
 pub type ExitId = u32;
@@ -47,6 +47,49 @@ impl Name {
     }
 }
 
+/// An integer as the extractor knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IVal {
+    Int(i64),
+    Name(Name),
+    Unknown,
+}
+
+impl IVal {
+    fn binds(&self, out: &mut Vec<BindId>) {
+        if let IVal::Name(Name {
+            root: Root::Bind(b),
+            ..
+        }) = self
+        {
+            out.push(*b);
+        }
+    }
+}
+
+/// What a write does to a tracked numeric field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IUpdate {
+    Set(IVal),
+    Add(IVal),
+    Sub(IVal),
+}
+
+impl IUpdate {
+    pub fn val(&self) -> &IVal {
+        match self {
+            IUpdate::Set(v) | IUpdate::Add(v) | IUpdate::Sub(v) => v,
+        }
+    }
+}
+
+/// The binds the values of a create, a write or a filter use.
+pub fn val_binds<'v>(vals: impl IntoIterator<Item = &'v IVal>, out: &mut Vec<BindId>) {
+    for v in vals {
+        v.binds(out);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IRow {
     All,
@@ -62,6 +105,12 @@ pub enum ICond {
         states: Vec<String>,
     },
     Matched(BindId),
+    /// Two integers compare so; never `IVal::Unknown`.
+    Cmp {
+        left: IVal,
+        op: CmpOp,
+        right: IVal,
+    },
     Not(Box<ICond>),
     And(Vec<ICond>),
     Or(Vec<ICond>),
@@ -76,6 +125,10 @@ impl ICond {
         match self {
             ICond::Opaque => {}
             ICond::Status { bind, .. } | ICond::Matched(bind) => out.push(*bind),
+            ICond::Cmp { left, right, .. } => {
+                left.binds(out);
+                right.binds(out);
+            }
             ICond::Not(c) => c.binds(out),
             ICond::And(cs) | ICond::Or(cs) => cs.iter().for_each(|c| c.binds(out)),
         }
@@ -110,6 +163,8 @@ pub enum IOp {
     Create {
         entity: usize,
         status: CreateStatus,
+        /// Every tracked numeric field of the new row.
+        set: Vec<(String, IVal)>,
         site: Site,
     },
     Read {
@@ -130,7 +185,9 @@ pub enum IOp {
         entity: usize,
         row: IRow,
         filter: Where,
-        to: To,
+        matches: Vec<(String, CmpOp, IVal)>,
+        to: Option<To>,
+        set: Vec<(String, IUpdate)>,
         on_no_match: OnNoMatch,
         bind: BindId,
         site: Site,

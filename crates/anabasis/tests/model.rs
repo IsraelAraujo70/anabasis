@@ -18,7 +18,7 @@ fn ir(generated: &[&str], processes: Vec<Value>) -> Ir {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 2,
+        "ir": 3,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -80,6 +80,7 @@ fn run(ir: &Ir, checker: Checker) -> Report {
         &Options {
             checker,
             instances: check::DEFAULT_INSTANCES,
+            values: check::DEFAULT_VALUES,
             out: None,
         },
     )
@@ -710,7 +711,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 2,
+        "ir": 3,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -749,6 +750,396 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
     assert_eq!(
         offending(&report, Promise::TerminalIsFinal),
         vec![(19, "VOID -> OPEN".into())],
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+// User promises (M4): one entity `Acct`, OPEN or SHUT, with an `Int` field
+// `bal`. Each test checks one promise on hand-written IR.
+
+/// `Acct` with the promises and processes given.
+fn acct(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
+    let value = json!({
+        "ir": 3,
+        "entities": [{
+            "name": "Acct",
+            "status": {"field": "status", "enum": "AcctStatus", "at": "prisma/schema.prisma:20:3"},
+            "default": "OPEN",
+            "terminal": ["SHUT"],
+            "generated": ["id"],
+            "states": [
+                {"name": "OPEN", "at": "prisma/schema.prisma:2:3"},
+                {"name": "SHUT", "at": "prisma/schema.prisma:3:3"},
+            ],
+            "fields": [{"name": "bal", "at": "prisma/schema.prisma:21:3"}],
+        }],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": promises,
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// `name`: `bal >= floor`.
+fn floor(name: &str, floor: i64) -> Value {
+    json!({"name": name, "entity": "Acct", "at": "anabasis.promises.ts:1:1",
+           "holds": {"cmp": [{"field": "bal"}, ">=", floor]}})
+}
+
+fn acct_create(bal: Value, line: u32) -> Value {
+    json!({"op": "create", "entity": "Acct", "status": {"default": true}, "set": {"bal": bal},
+           "at": at(line)})
+}
+
+fn acct_read(bind: &str, line: u32) -> Value {
+    json!({"op": "read", "entity": "Acct", "row": {"id": "id"}, "where": "any", "bind": bind,
+           "on_no_match": "throw", "at": at(line)})
+}
+
+/// A write of `bal` by id, with the status filter and numeric filter given.
+fn acct_write(filter: Value, matches: Value, set: Value, line: u32) -> Value {
+    json!({"op": "write", "entity": "Acct", "row": {"id": "id"}, "where": filter, "match": matches,
+           "set": {"bal": set}, "on_no_match": "noop", "at": at(line)})
+}
+
+/// `if (cond) throw`.
+fn throw_if(cond: Value, line: u32) -> Value {
+    json!({"op": "if", "cond": cond, "at": at(line), "then": [{"op": "throw", "at": at(line + 1)}]})
+}
+
+fn cmp(left: Value, op: &str, right: Value) -> Value {
+    json!({"cmp": [left, op, right]})
+}
+
+/// `name` -> (verdict, lines of its violations), and the state count of
+/// each user promise; TLC must agree with everystate on all of it.
+fn user_check(ir: &Ir) -> (Report, Vec<(String, Verdict, Vec<u32>)>) {
+    let summary = |r: &Report| {
+        r.promises
+            .iter()
+            .map(|p| {
+                let lines = p.findings.iter().map(|f| f.at.line).collect();
+                (p.promise.clone(), p.verdict, lines)
+            })
+            .collect::<Vec<_>>()
+    };
+    let report = run(ir, Checker::everystate());
+    match Checker::tlc() {
+        Ok(tlc) => {
+            let reference = run(ir, tlc);
+            assert_eq!(
+                summary(&reference),
+                summary(&report),
+                "TLC (left) and everystate (right) disagree"
+            );
+            let states = |r: &Report| r.promises.iter().map(|p| p.states).collect::<Vec<_>>();
+            assert_eq!(states(&reference), states(&report), "state counts differ");
+        }
+        Err(e) if std::env::var_os("ANABASIS_REQUIRE_TLC").is_some() => panic!("{e:?}"),
+        Err(_) => {}
+    }
+    let s = summary(&report);
+    (report, s)
+}
+
+fn verdict_of(summary: &[(String, Verdict, Vec<u32>)], name: &str) -> (Verdict, Vec<u32>) {
+    let (_, v, lines) = summary
+        .iter()
+        .find(|(n, ..)| n == name)
+        .unwrap_or_else(|| panic!("no report for {name}"));
+    (*v, lines.clone())
+}
+
+/// A debit that tests the balance it read and writes in another statement
+/// races with a second debit; one whose `where` holds the test does not:
+/// Postgres evaluates the filter on the row as the writer finds it.
+#[test]
+fn a_numeric_filter_is_tested_on_the_row_the_write_finds() {
+    let open = process("Acct.open", 1, vec![acct_create(json!(1), 2)]);
+    let debit = |guarded: bool| {
+        let mut body = vec![throw_if(cmp(json!("amt"), "<=", json!(0)), 11)];
+        if guarded {
+            body.push(acct_write(
+                json!("any"),
+                json!([{"field": "bal", "op": ">=", "value": "amt"}]),
+                json!({"sub": "amt"}),
+                14,
+            ));
+        } else {
+            body.push(acct_read("a", 12));
+            body.push(throw_if(cmp(json!("a.bal"), "<", json!("amt")), 13));
+            body.push(acct_write(
+                json!("any"),
+                json!([]),
+                json!({"sub": "amt"}),
+                15,
+            ));
+        }
+        process("Acct.debit", 10, body)
+    };
+    let (report, racy) = user_check(&acct(
+        vec![floor("bal-floor", 0)],
+        vec![open.clone(), debit(false)],
+    ));
+    assert_eq!(
+        verdict_of(&racy, "bal-floor"),
+        (Verdict::Violated, vec![15]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, guarded) = user_check(&acct(vec![floor("bal-floor", 0)], vec![open, debit(true)]));
+    assert_eq!(
+        verdict_of(&guarded, "bal-floor"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A transaction that debits first and rolls back when the balance it read
+/// was too small never leaves a committed negative balance. The write lands
+/// below zero, and stays there while the transaction runs one more
+/// statement, but only its own transaction sees it.
+#[test]
+fn a_user_promise_is_checked_on_the_committed_row() {
+    let ir = acct(
+        vec![floor("bal-floor", 0)],
+        vec![
+            process("Acct.open", 1, vec![acct_create(json!(1), 2)]),
+            process(
+                "Acct.debit",
+                10,
+                vec![
+                    throw_if(cmp(json!("amt"), "<=", json!(0)), 11),
+                    tx(
+                        "ReadCommitted",
+                        12,
+                        vec![
+                            json!({"op": "lock", "kind": "row", "entity": "Acct", "row": {"id": "id"},
+                                   "at": at(13)}),
+                            acct_read("a", 14),
+                            acct_write(json!("any"), json!([]), json!({"sub": "amt"}), 15),
+                            acct_read("again", 16),
+                            throw_if(
+                                json!({"or": [cmp(json!("a.bal"), "<", json!("amt")),
+                                              cmp(json!("again.bal"), "<", json!(0))]}),
+                                17,
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// An input is one value for the whole run: the amount tested positive is
+/// the amount credited.
+#[test]
+fn an_input_is_one_value_for_the_run() {
+    let ir = acct(
+        vec![floor("bal-floor", 0)],
+        vec![
+            process("Acct.open", 1, vec![acct_create(json!(0), 2)]),
+            process(
+                "Acct.credit",
+                10,
+                vec![
+                    throw_if(cmp(json!("body.amt"), "<=", json!(0)), 11),
+                    acct_write(json!("any"), json!([]), json!({"add": "body.amt"}), 13),
+                ],
+            ),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A promise that does not name the status leaves it out of its model, and
+/// a status filter with it: the filter only matches more rows.
+#[test]
+fn a_status_filter_is_dropped_when_the_promise_leaves_the_status_out() {
+    let ir = acct(
+        vec![floor("bal-floor", 0)],
+        vec![
+            process("Acct.open", 1, vec![acct_create(json!(0), 2)]),
+            process(
+                "Acct.fee",
+                10,
+                vec![acct_write(
+                    json!({"in": ["OPEN"]}),
+                    json!([]),
+                    json!({"sub": 1}),
+                    11,
+                )],
+            ),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Violated, vec![11]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A value outside the range is not followed further, but the promise it
+/// breaks is checked on the exact value first.
+#[test]
+fn a_value_past_the_range_still_breaks_the_promise() {
+    let ir = acct(
+        vec![floor("bal-floor", -50)],
+        vec![
+            process("Acct.open", 1, vec![acct_create(json!(0), 2)]),
+            process(
+                "Acct.wipe",
+                10,
+                vec![acct_write(json!("any"), json!([]), json!(-100), 11)],
+            ),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Violated, vec![11]),
+        "{}",
+        check::report::render(&report)
+    );
+    let notes = &report.promises[0].notes;
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("left the range") && n.contains(&at(11))),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("compares with -50, outside the range")),
+        "{notes:?}"
+    );
+}
+
+/// A comparison with a field of a read that found no row is false: the run
+/// goes on past `if (a?.bal < amt) throw`.
+#[test]
+fn a_comparison_on_a_read_that_found_no_row_is_false() {
+    let ir = acct(
+        vec![floor("bal-floor", 0)],
+        vec![
+            process("Acct.open", 1, vec![acct_create(json!(1), 2)]),
+            process(
+                "Acct.debit",
+                10,
+                vec![
+                    throw_if(cmp(json!("amt"), "<=", json!(0)), 11),
+                    tx(
+                        "ReadCommitted",
+                        12,
+                        vec![
+                            json!({"op": "lock", "kind": "row", "entity": "Acct", "row": {"id": "id"},
+                                   "at": at(13)}),
+                            json!({"op": "read", "entity": "Acct", "row": {"id": "id"}, "where": "any",
+                                   "bind": "a", "on_no_match": "noop", "at": at(14)}),
+                            throw_if(cmp(json!("a.bal"), "<", json!("amt")), 15),
+                            acct_write(json!("any"), json!([]), json!({"sub": "amt"}), 17),
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    );
+    // The read may miss the row (a filter the IR dropped), so the test is
+    // false, and the debit lands on a balance it never compared.
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Violated, vec![17]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+#[test]
+fn havoc_may_break_a_user_promise() {
+    let ir = acct(
+        vec![floor("bal-floor", 0)],
+        vec![
+            process("Acct.open", 1, vec![acct_create(json!(0), 2)]),
+            process(
+                "Acct.legacy",
+                10,
+                vec![json!({"op": "havoc", "entity": "Acct", "at": at(11)})],
+            ),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Violated, vec![11]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A promise on the status and the balance together: closing reads a zero
+/// balance and writes the status in another statement, while a credit only
+/// asks for an OPEN account.
+#[test]
+fn a_promise_can_join_the_status_and_a_number() {
+    let empty_when_shut = json!({"name": "shut-is-empty", "entity": "Acct",
+        "at": "anabasis.promises.ts:2:1",
+        "holds": {"or": [{"cmp": [{"field": "status"}, "!=", "SHUT"]},
+                         {"cmp": [{"field": "bal"}, "=", 0]}]}});
+    let ir = acct(
+        vec![empty_when_shut],
+        vec![
+            process("Acct.open", 1, vec![acct_create(json!(0), 2)]),
+            process(
+                "Acct.credit",
+                10,
+                vec![
+                    throw_if(cmp(json!("amt"), "<=", json!(0)), 11),
+                    acct_write(
+                        json!({"in": ["OPEN"]}),
+                        json!([]),
+                        json!({"add": "amt"}),
+                        13,
+                    ),
+                ],
+            ),
+            process(
+                "Acct.shut",
+                20,
+                vec![
+                    acct_read("a", 21),
+                    throw_if(json!({"not": cmp(json!("a.bal"), "=", json!(0))}), 22),
+                    json!({"op": "write", "entity": "Acct", "row": {"id": "id"},
+                           "where": {"in": ["OPEN"]}, "to": "SHUT", "on_no_match": "noop",
+                           "at": at(24)}),
+                ],
+            ),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "shut-is-empty"),
+        (Verdict::Violated, vec![24]),
         "{}",
         check::report::render(&report)
     );

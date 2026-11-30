@@ -21,6 +21,9 @@ pub struct Config {
 pub struct CheckConfig {
     /// Concurrent runs of each process in the model (default 2).
     pub instances: Option<u32>,
+    /// The range of integers user promises' models use, both ends included
+    /// (default `[-2, 2]`).
+    pub values: Option<[i64; 2]>,
 }
 
 #[derive(Debug, Default, Deserialize)]

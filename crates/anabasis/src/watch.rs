@@ -77,11 +77,7 @@ enum Outcome {
 fn cycle(root: &Path, checker: &Checker, baseline: &mut Baseline) -> Outcome {
     let run = || -> Result<check::Incremental, Error> {
         let (ir, config) = crate::load(root)?;
-        let opts = check::Options {
-            checker: checker.clone(),
-            instances: crate::instances(&config)?,
-            out: None,
-        };
+        let opts = crate::options(checker.clone(), &config, None)?;
         check::check_since(&ir, &opts, baseline)
     };
     match run() {

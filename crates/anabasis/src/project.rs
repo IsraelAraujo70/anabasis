@@ -66,6 +66,8 @@ pub struct Project<'a> {
     pub schema_rel: String,
     pub config: Config,
     pub files: Vec<SourceFile<'a>>,
+    /// `anabasis.promises.ts`, which is not application code.
+    pub promises: Option<SourceFile<'a>>,
     by_path: HashMap<PathBuf, FileId>,
     resolver: Resolver,
     resolved: RefCell<HashMap<(FileId, String), Option<FileId>>>,
@@ -140,6 +142,8 @@ impl<'a> Project<'a> {
             .collect();
         let mut paths = Vec::new();
         collect_sources(&root, &skipped, &mut paths)?;
+        let promises_path = root.join(crate::promises::FILE);
+        paths.retain(|p| *p != promises_path);
         paths.sort();
 
         let mut files = Vec::new();
@@ -153,6 +157,21 @@ impl<'a> Project<'a> {
             by_path.insert(path, files.len());
             files.push(file);
         }
+
+        let promises = match fs::read_to_string(&promises_path) {
+            Ok(text) => Some(parse_file(
+                allocator,
+                crate::promises::FILE.into(),
+                text,
+                &promises_path,
+            )?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(e)
+                    .into_diagnostic()
+                    .wrap_err_with(|| format!("cannot read {}", promises_path.display()));
+            }
+        };
 
         let resolver = Resolver::new(ResolveOptions {
             extensions: [
@@ -179,6 +198,7 @@ impl<'a> Project<'a> {
             schema_rel: SCHEMA_PATH.into(),
             config,
             files,
+            promises,
             by_path,
             resolver,
             resolved: RefCell::new(HashMap::new()),
@@ -206,7 +226,20 @@ impl<'a> Project<'a> {
     }
 
     pub fn loc(&self, file: FileId, offset: u32) -> Loc {
-        let f = &self.files[file];
+        self.loc_in(&self.files[file], offset)
+    }
+
+    /// The project file a specifier in a file at the project root (the
+    /// promises file) points at.
+    pub fn resolve_from_root(&self, specifier: &str) -> Option<FileId> {
+        self.resolver
+            .resolve(&self.root, specifier)
+            .ok()
+            .and_then(|r| r.path().canonicalize().ok())
+            .and_then(|p| self.by_path.get(&p).copied())
+    }
+
+    pub fn loc_in(&self, f: &SourceFile<'_>, offset: u32) -> Loc {
         let offset = offset as usize;
         let line = f.line_starts.partition_point(|&start| start <= offset);
         let start = f.line_starts[line - 1];
