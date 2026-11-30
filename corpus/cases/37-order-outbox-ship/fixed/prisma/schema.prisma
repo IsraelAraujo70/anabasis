@@ -1,0 +1,47 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum OrderStatus {
+  PENDING
+  PAID
+  CANCELLED
+}
+
+model Order {
+  id        String      @id @default(uuid())
+  status    OrderStatus @default(PENDING)
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+  shipments Shipment[]
+}
+
+/// Written in the same transaction as the change it announces. A change-data
+/// capture connector publishes every row to the Kafka topic `topic`, at least
+/// once: a row may reach the consumer twice.
+model OutboxMessage {
+  id        String   @id @default(uuid())
+  topic     String
+  orderId   String
+  createdAt DateTime @default(now())
+}
+
+/// One parcel. The shop ships every order in a single parcel, but nothing in
+/// the schema says so: split shipments may come later.
+model Shipment {
+  id        String   @id @default(uuid())
+  orderId   String
+  order     Order    @relation(fields: [orderId], references: [id])
+  createdAt DateTime @default(now())
+}
+
+/// Messages a consumer already acted on, by the message's id.
+model ProcessedMessage {
+  messageId   String   @id
+  processedAt DateTime @default(now())
+}

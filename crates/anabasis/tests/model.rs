@@ -1904,3 +1904,220 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
     );
     assert!(report.conforms(), "{}", anabasis::conform::render(&report));
 }
+
+// ---------------------------------------------------------------------------
+// #45, outbox causality and external calls as events. Sketches written in
+// phase A against a proposed IR (`deliveries`, `create` with `on_conflict`,
+// `call`, and `count` / `calls` terms in a promise); phase B rewrites them on
+// the stack-neutral IR of #28, removes the `#[ignore]`, and sees each fail
+// with its rule mutated. Entities: `Doc` (the row the promise is about),
+// `Msg` (the outbox), `Box` (a child row per doc), `Seen` (the marker).
+// ---------------------------------------------------------------------------
+
+fn outbox_ir(promise: Value, processes: Vec<Value>, deliveries: Vec<Value>) -> Ir {
+    let value = json!({
+        "ir": 4,
+        "entities": [
+            {"name": "Doc", "status": null, "default": null, "terminal": [], "generated": ["id"],
+             "states": [], "at": "prisma/schema.prisma:1:1"},
+            {"name": "Msg", "status": null, "default": null, "terminal": [], "generated": ["id"],
+             "states": [], "at": "prisma/schema.prisma:10:1"},
+            {"name": "Box", "status": null, "default": null, "terminal": [], "generated": ["id"],
+             "states": [], "at": "prisma/schema.prisma:20:1"},
+            {"name": "Seen", "status": null, "default": null, "terminal": [], "generated": [],
+             "states": [], "at": "prisma/schema.prisma:30:1"},
+        ],
+        "promises": [{"name": "one-box", "entity": "Doc", "at": "anabasis.promises.ts:1:1", "holds": promise}],
+        "processes": processes,
+        "deliveries": deliveries,
+        "transition_tables": [],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// `count<Box>((b) => b.docId === d.id) <= 1`.
+fn one_box() -> Value {
+    json!({"cmp": [{"count": {"entity": "Box", "where": [{"field": "docId", "op": "=", "row": "id"}]}}, "<=", 1]})
+}
+
+/// Creates the doc and, when `announce`, its one outbox message in the same
+/// transaction, which may then throw (`rolls_back`).
+fn producer(announce: bool, rolls_back: bool) -> Value {
+    let mut body = vec![
+        json!({"op": "create", "entity": "Doc", "bind": "doc", "status": "unknown", "at": at(2)}),
+    ];
+    if announce {
+        body.push(
+            json!({"op": "create", "entity": "Msg", "set": {"docId": "doc.id"}, "at": at(3)}),
+        );
+    }
+    if rolls_back {
+        body.push(json!({"op": "if", "cond": "opaque", "at": at(4), "then": [{"op": "throw", "at": at(5)}]}));
+    }
+    process("Docs.create", 1, vec![tx("ReadCommitted", 2, body)])
+}
+
+/// The consumer: books a box for `message.docId`, behind a marker on
+/// `message.id` when `marked`.
+fn consumer(marked: bool) -> Value {
+    let make =
+        json!({"op": "create", "entity": "Box", "set": {"docId": "message.docId"}, "at": at(14)});
+    let body = if marked {
+        vec![tx(
+            "ReadCommitted",
+            11,
+            vec![
+                json!({"op": "create", "entity": "Seen", "key": {"messageId": "message.id"},
+                   "on_conflict": "skip", "bind": "marked", "at": at(12)}),
+                json!({"op": "if", "cond": {"created": "marked", "is": false}, "at": at(13),
+                   "then": [{"op": "throw", "at": at(13)}]}),
+                make,
+            ],
+        )]
+    } else {
+        vec![make]
+    };
+    json!({"id": "Boxes.onMessage", "trigger": {"kind": "kafka", "topic": "doc.created"},
+           "at": at(10), "body": body})
+}
+
+fn from_outbox() -> Vec<Value> {
+    vec![json!({"process": "Boxes.onMessage", "param": "message",
+                "outbox": {"entity": "Msg", "where": []}, "at": "anabasis.promises.ts:2:1"})]
+}
+
+/// Redelivery: the same committed message reaches the consumer twice, so an
+/// unmarked consumer books two boxes, even when it is linked to the outbox.
+#[test]
+#[ignore = "phase B of #45: IR shape after #28"]
+fn an_outbox_message_may_be_delivered_more_than_once() {
+    let ir = outbox_ir(
+        one_box(),
+        vec![producer(true, false), consumer(false)],
+        from_outbox(),
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "one-box"),
+        (Verdict::Violated, vec![14]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// The marker: a second insert of the same key waits for the first one's
+/// transaction and then inserts nothing, so the linked, marked consumer
+/// books one box per message, and one message exists per doc.
+#[test]
+#[ignore = "phase B of #45: IR shape after #28"]
+fn a_marker_lets_one_delivery_of_a_message_through() {
+    let ir = outbox_ir(
+        one_box(),
+        vec![producer(true, false), consumer(true)],
+        from_outbox(),
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "one-box"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Without the outbox link the consumer is free (today's model): any message
+/// id for any doc, so the marker dedupes nothing that matters.
+#[test]
+#[ignore = "phase B of #45: IR shape after #28"]
+fn a_consumer_with_no_outbox_link_stays_free() {
+    let ir = outbox_ir(
+        one_box(),
+        vec![producer(true, false), consumer(true)],
+        vec![],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "one-box"),
+        (Verdict::Violated, vec![14]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Causality: no message, or one whose transaction rolled back, delivers
+/// nothing; the consumer never runs, so not even an unmarked one books a box.
+#[test]
+#[ignore = "phase B of #45: IR shape after #28"]
+fn only_a_committed_message_is_delivered() {
+    for (announce, rolls_back) in [(false, false), (true, true)] {
+        let mut body = producer(announce, rolls_back);
+        if rolls_back {
+            // Always throw: the transaction never commits.
+            body["body"][0]["body"][2] = json!({"op": "throw", "at": at(4)});
+        }
+        let ir = outbox_ir(one_box(), vec![body, consumer(false)], from_outbox());
+        let (report, s) = user_check(&ir);
+        assert_eq!(
+            verdict_of(&s, "one-box"),
+            (Verdict::Holds, vec![]),
+            "announce {announce}, rolls back {rolls_back}: {}",
+            check::report::render(&report)
+        );
+    }
+}
+
+/// The payload: the consumer's `message.docId` is the message row's `docId`,
+/// not any doc. A producer that announces a doc other than the one it made
+/// (`"?"`) lets the consumer box any doc; one that announces its own doc,
+/// on a doc nothing else boxes, boxes each doc at most once per message.
+#[test]
+#[ignore = "phase B of #45: IR shape after #28"]
+fn the_message_carries_the_row_the_transaction_wrote() {
+    let mut other = producer(true, false);
+    other["body"][0]["body"][1]["set"]["docId"] = json!("?");
+    let two = |p: Value| outbox_ir(one_box(), vec![p.clone(), p, consumer(true)], from_outbox());
+    let (_, s) = user_check(&two(other));
+    assert_eq!(verdict_of(&s, "one-box").0, Verdict::Violated);
+    let (_, s) = user_check(&two(producer(true, false)));
+    assert_eq!(verdict_of(&s, "one-box").0, Verdict::Holds);
+}
+
+/// External calls are events: each `call` is a step counted against the row
+/// its argument names, it is not undone by a rollback, and a promise bounds
+/// how many there are. A claim guarded by the status keeps it to one per
+/// attempt; one that accepts RUNNING does not.
+#[test]
+#[ignore = "phase B of #45: IR shape after #28"]
+fn calls_to_an_outside_api_are_counted_per_row() {
+    let worker = |claim_from: &[&str]| {
+        process(
+            "Jobs.run",
+            10,
+            vec![
+                write(by_id("jobId"), json!({"in": claim_from}), "OPEN", 11),
+                read("job", "jobId", 12),
+                json!({"op": "call", "target": "Api.call", "args": {"docId": "job.id"}, "at": at(13)}),
+                write(by_id("jobId"), json!({"in": ["OPEN"]}), "DONE", 14),
+            ],
+        )
+    };
+    let promise = json!({"cmp": [{"calls": {"target": "Api.call",
+        "where": [{"field": "docId", "op": "=", "row": "id"}]}}, "<=", 1]});
+    let with = |claim_from: &[&str]| {
+        let mut ir = serde_json::to_value(ir(
+            &["id"],
+            vec![
+                process("Doc.create", 1, vec![create(2)]),
+                worker(claim_from),
+            ],
+        ))
+        .expect("JSON");
+        ir["promises"] = json!([{"name": "one-call", "entity": "Doc", "at": "anabasis.promises.ts:1:1", "holds": promise}]);
+        serde_json::from_value::<Ir>(ir).unwrap_or_else(|e| panic!("not IR: {e}"))
+    };
+    let (_, s) = user_check(&with(&["NEW", "OPEN"]));
+    assert_eq!(verdict_of(&s, "one-call"), (Verdict::Violated, vec![13]));
+    let (_, s) = user_check(&with(&["NEW"]));
+    assert_eq!(verdict_of(&s, "one-call"), (Verdict::Holds, vec![]));
+}

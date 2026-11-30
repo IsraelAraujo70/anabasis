@@ -3,7 +3,7 @@
 Small NestJS + Prisma + Postgres backends, written from scratch, each with one
 planted bug (`buggy/`) and the same code with the bug fixed (`fixed/`). It is
 the acceptance test for the whole project: every milestone is judged by what
-anabasis reports on these eighteen projects.
+anabasis reports on these projects.
 
 Each project holds:
 
@@ -57,6 +57,8 @@ committed row breaking them ([how they are checked](../docs/model.md#user-promis
 | `07-subscription-pause` | subscription billing | `pause()` stamps `pausedAt` but never sets PAUSED | no-dead-state | a paused customer is invoiced |
 | `08-stock-oversell` | inventory, on a model with no status | `reserve` reads the stock, tests it and decrements in three statements | `stock-never-negative` (user) | two reservations of the last unit leave the stock at -1 |
 | `09-wallet-close-deposit` | wallet | `close` tests a zero balance on a read and writes CLOSED in another statement | `closed-wallet-is-empty` (user), transition-is-guarded | a deposit lands in between: a closed wallet keeps the money |
+| `37-order-outbox-ship` | order paid, outbox, Kafka shipping consumer | the consumer books a parcel on every delivery, with no processed-message marker | `order-ships-once` (user) | the connector delivers the one `order.paid` row twice: two parcels. A message the outbox did not write ships the order again on both twins, so only the outbox link makes the fix correct |
+| `38-job-paid-call` | BullMQ job calling a billed geocoding API | the claim also accepts RUNNING jobs, to pick up stalled ones | `one-paid-call-per-attempt` (user) | BullMQ hands the job to a second worker while the first is on it: two billed calls in attempt 0 |
 
 Between them the cases use every pattern of the v1 table: `update`,
 `updateMany` and `upsert` with `status` literals, `in`, `notIn` and `not`;
