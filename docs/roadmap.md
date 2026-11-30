@@ -144,6 +144,34 @@ clone (the Action stops before checking).
 Done when: each item has its corpus case and the corpus stays at zero false
 alarms with the same verdicts on everystate and TLC.
 
+### v1.x, richer promises and real-backend patterns
+
+Real NestJS + Prisma backends state their invariants over more than one row
+and use patterns the extractor does not follow yet. This phase comes before
+the v2 adapters: depth on one stack before breadth across stacks. Each item
+is an issue in the milestone of the same name, with a corpus case in a
+neutral domain.
+
+- Precision: compare-and-set against a status read earlier, rows found only
+  after a write sets the lookup field, app-generated ids, mapper functions,
+  locks on a parent row, enum discriminators (#36).
+- Ambient transactions through async-local storage, and catch paths around
+  non-database calls (#37).
+- `Decimal` and fixed-point fields in promises (#38).
+- Bounded models with several rows per entity and foreign keys, with
+  symmetry (#39, with #23).
+- Promises over related rows: count, sum, for all, exists (#40).
+- Unique constraints (#41); write filters on a related row and fields read
+  by `findMany` (#42).
+- Promises about a step and about history (#43); constant lookup tables
+  beyond transition tables (#44).
+- Outbox causality and external calls as events (#45, with #22); time and
+  leases (#46).
+- A baseline of known findings, so CI fails only on new ones (#47).
+
+Done when: every issue of the milestone is closed, the corpus stays at zero
+false alarms, and everystate and TLC agree on every model.
+
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
 In the order of the goal above. Each adapter needs corpus cases (planted
