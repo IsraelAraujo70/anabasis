@@ -46,7 +46,7 @@ answer, before the checker runs.
   row or not.
 - A name rooted at a loop element, or at a bind made inside a loop, is chosen
   again in every iteration.
-- Advisory locks whose key names a row of another entity, and keys the
+- Key locks whose key names a row of another entity, and keys the
   extractor could not read, protect nothing: left out. Leaving out a lock only
   adds interleavings.
 
@@ -76,12 +76,17 @@ in that gap it could have done just before the last statement. One exception:
 a transaction that creates the row may hand the new id out before it commits,
 and a statement using that id can run only after the create; so such a
 transaction stops once more before its commit, and lets others run there even
-when it is `Serializable`.
+when it is `serializable`.
 
 A run that reaches its end without running a statement on the entity did
 nothing to it and is not a step.
 
 ## The database
+
+These are the generic semantics the IR's statements, isolation levels and
+locks have. A database adapter maps its own onto them, and must map each
+feature to one that allows at least every behaviour it has
+([ir.md](ir.md#adapters)); for Postgres they are its own.
 
 - **Visibility.** A write inside a transaction is visible only to that
   transaction until it commits; everyone else reads the last committed status
@@ -94,16 +99,17 @@ nothing to it and is not a step.
 - **A write that may not match.** A write whose filter matches the committed
   status waits for the lock; one that does not match does not wait, and does
   nothing.
-- **Advisory locks** exclude only holders of the same key (`ir.md`), and are
+- **Key locks** (Postgres' advisory locks) exclude only holders of the same
+  key (`ir.md`), and are
   released when the transaction ends. Taking a key you hold succeeds.
 - **Transactions.** A `throw` inside one rolls it back: its writes are undone
-  and its locks released. `Serializable` is one atomic step from its first
+  and its locks released. `serializable` is one atomic step from its first
   statement to its end: meanwhile no other instance moves (on one row, a
   serializable transaction that commits is equivalent to running alone; one
   that aborts is a failure, below). Code before its first statement is not
   part of it. Any
-  other level, `RepeatableRead` and unknown ones included, is treated as
-  `ReadCommitted`, which allows more interleavings.
+  other level, `repeatable_read`, `snapshot` and `unknown` included, is
+  treated as `read_committed`, which allows more interleavings.
 - **Failures.** A statement may also fail for reasons the code does not show
   (a deadlock, a timeout, a lost connection). That rolls back the transaction
   and ends the run, which leaves the row as if the run had stopped before the
@@ -253,7 +259,7 @@ each entity gets a *slice*, the part of the IR its check reads:
 - the entity itself (states, terminal statuses, generated ids);
 - its transition tables;
 - every process its model keeps, which includes a process that touches
-  nothing of the entity but takes an advisory lock with a constant key (it
+  nothing of the entity but takes a key lock with a constant key (it
   may block the entity's writers);
 - every process with a statement on the entity, which
   `transition-is-guarded` reads;
@@ -332,7 +338,7 @@ in what a write naming the row by id set; a write nobody can attribute, or
 raw SQL that writes, makes the fields it may have set unknown); a read with no unique
 filter is a step of the row it returned; a create, a `read_many`, a bulk
 write and code the extractor cannot follow are always steps (a create of
-another row is a miss); an advisory lock is a step when a parameter is the
+another row is a miss); a key lock is a step when a parameter is the
 key its parts spell for this row (or each row part is a parameter), or when
 it names no row. A nested write is filed as the write plus a `havoc` of the
 other model at the same place: each model takes its own. A statement whose
