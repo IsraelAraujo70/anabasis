@@ -1,0 +1,305 @@
+//! Acceptance for M2: on every corpus project, `check` gives the verdict
+//! `expected.toml` asks for on each promise, reports a violation exactly at
+//! the locations it lists, with exactly the offending transitions it lists,
+//! and TLC agrees with everystate on all of it.
+//!
+//! The models are generated from the hand-written `expected-ir.json` (the
+//! extractor is tested up to the IR, the generator from it). everystate must
+//! be installed (`ANABASIS_EVERYSTATE` or `PATH`); TLC runs when
+//! `ANABASIS_TLC_JAR` is set, and must when `ANABASIS_REQUIRE_TLC` is.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use anabasis::check::{self, Checker, Finding, Options, Promise, Report, Verdict};
+use anabasis::ir::Ir;
+use anabasis_corpus::{Project, cases_dir, load};
+
+fn corpus() -> Vec<Project> {
+    load(&cases_dir()).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn ir_of(project: &Project) -> Ir {
+    let path = project.dir.join("expected-ir.json");
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn everystate() -> Checker {
+    let checker = Checker::everystate();
+    if let Checker::Everystate { bin } = &checker {
+        let ok = Command::new(bin)
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(
+            ok,
+            "everystate is not installed: `npm install -g everystate@0.4.4`, or set ANABASIS_EVERYSTATE"
+        );
+    }
+    checker
+}
+
+fn run(ir: &Ir, checker: Checker) -> Report {
+    check::check(
+        ir,
+        &Options {
+            checker,
+            instances: check::DEFAULT_INSTANCES,
+            out: None,
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn to_corpus(promise: Promise) -> anabasis_corpus::Promise {
+    use anabasis_corpus::Promise as P;
+    match promise {
+        Promise::TerminalIsFinal => P::TerminalIsFinal,
+        Promise::TransitionIsGuarded => P::TransitionIsGuarded,
+        Promise::NoStaleTransition => P::NoStaleTransition,
+        Promise::NoDeadState => P::NoDeadState,
+        Promise::FollowsTransitionTable => P::FollowsTransitionTable,
+    }
+}
+
+fn to_corpus_verdict(verdict: Verdict) -> anabasis_corpus::Verdict {
+    match verdict {
+        Verdict::Holds => anabasis_corpus::Verdict::Holds,
+        Verdict::Violated => anabasis_corpus::Verdict::Violated,
+        Verdict::NotApplicable => anabasis_corpus::Verdict::NotApplicable,
+    }
+}
+
+/// Per promise: where it is violated (`file:line`, or the status for
+/// `no-dead-state`) and, for writes, the offending transitions.
+type Places = BTreeMap<String, BTreeSet<String>>;
+
+fn reported(report: &Report, promise: Promise) -> Places {
+    let mut out = Places::new();
+    for entity in &report.entities {
+        for p in entity.promises.iter().filter(|p| p.promise == promise) {
+            for f in &p.findings {
+                match f {
+                    Finding::Write { at, transitions } => {
+                        out.entry(format!("{}:{}", at.file, at.line))
+                            .or_default()
+                            .extend(
+                                transitions
+                                    .iter()
+                                    .map(|t| format!("{} -> {}", t.from, t.to)),
+                            );
+                    }
+                    Finding::Unguarded { at } => {
+                        out.entry(format!("{}:{}", at.file, at.line)).or_default();
+                    }
+                    Finding::State { state, .. } => {
+                        out.entry(state.clone()).or_default();
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn expected(project: &Project, promise: Promise) -> (anabasis_corpus::Verdict, Places, bool) {
+    let e = &project.expected.promises[&to_corpus(promise)];
+    let mut places = Places::new();
+    let mut exact = true;
+    for at in &e.at {
+        let key = match &at.state {
+            Some(state) => state.clone(),
+            None => format!("{}:{}", at.file.display(), at.line),
+        };
+        if at.transitions.is_empty()
+            && at.state.is_none()
+            && promise != Promise::TransitionIsGuarded
+        {
+            exact = false;
+        }
+        places
+            .entry(key)
+            .or_default()
+            .extend(at.transitions.iter().cloned());
+    }
+    (e.verdict, places, exact)
+}
+
+#[test]
+fn every_corpus_project_gets_the_expected_verdict_at_the_expected_places() {
+    let checker = everystate();
+    let mut failures = Vec::new();
+    for project in corpus() {
+        let report = run(&ir_of(&project), checker.clone());
+        for promise in Promise::ALL {
+            let (want, places, exact) = expected(&project, promise);
+            let got = to_corpus_verdict(report.verdict(promise));
+            if got != want {
+                failures.push(format!(
+                    "{} {promise}: {got:?}, expected {want:?}\n{}",
+                    project.id(),
+                    check::report::render(&report)
+                ));
+                continue;
+            }
+            let found = reported(&report, promise);
+            let same = if exact {
+                found == places
+            } else {
+                found.keys().eq(places.keys())
+            };
+            if !same {
+                failures.push(format!(
+                    "{} {promise}: reported {found:?}, expected {places:?}",
+                    project.id()
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// Every counterexample ends at the write it is reported for, with the
+/// transition it names.
+#[test]
+fn counterexamples_end_at_the_offending_write() {
+    let checker = everystate();
+    for project in corpus() {
+        let report = run(&ir_of(&project), checker.clone());
+        for entity in &report.entities {
+            for p in &entity.promises {
+                for f in &p.findings {
+                    let Finding::Write { at, transitions } = f else {
+                        continue;
+                    };
+                    for t in transitions {
+                        let last = t.trace.last().unwrap_or_else(|| {
+                            panic!("{} {}: empty counterexample", project.id(), p.promise)
+                        });
+                        assert_eq!(&last.at, at, "{} {}", project.id(), p.promise);
+                        assert!(
+                            last.what.contains(&format!("{} -> {}", t.from, t.to)),
+                            "{} {}: the last step is `{}`, not {} -> {}",
+                            project.id(),
+                            p.promise,
+                            last.what,
+                            t.from,
+                            t.to
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What two checkers must agree on: verdicts, places, transitions and the
+/// size of the state space.
+fn summary(report: &Report) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in &report.entities {
+        out.push(format!("{} states={}", e.entity, e.states));
+        for promise in Promise::ALL {
+            out.push(format!(
+                "{} {promise} {} {:?}",
+                e.entity,
+                report.verdict(promise),
+                reported(report, promise)
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn tlc_agrees_with_everystate_on_every_corpus_project() {
+    let tlc = match Checker::tlc() {
+        Ok(tlc) => tlc,
+        Err(e) if std::env::var_os("ANABASIS_REQUIRE_TLC").is_some() => panic!("{e:?}"),
+        Err(_) => {
+            eprintln!("skipped: ANABASIS_TLC_JAR is not set");
+            return;
+        }
+    };
+    let everystate = everystate();
+    let projects = corpus();
+    let results: Vec<(String, Vec<String>, Vec<String>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = projects
+            .iter()
+            .map(|project| {
+                let (tlc, everystate) = (tlc.clone(), everystate.clone());
+                s.spawn(move || {
+                    let ir = ir_of(project);
+                    let a = summary(&run(&ir, everystate));
+                    let b = summary(&run(&ir, tlc));
+                    (project.id(), a, b)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("a checker thread"))
+            .collect()
+    });
+    for (id, a, b) in results {
+        assert_eq!(a, b, "{id}: everystate (left) and TLC (right) disagree");
+    }
+}
+
+#[test]
+fn the_cli_checks_a_project_and_exits_by_verdict() {
+    let bin = env!("CARGO_BIN_EXE_anabasis");
+    everystate();
+    let projects = corpus();
+    let dir = |id: &str| -> PathBuf {
+        projects
+            .iter()
+            .find(|p| p.id() == id)
+            .unwrap_or_else(|| panic!("{id} exists"))
+            .dir
+            .clone()
+    };
+    let out = Command::new(bin)
+        .arg("check")
+        .arg(dir("02-order-ship-cancel/buggy"))
+        .output()
+        .expect("the binary runs");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for line in [
+        "terminal-is-final         violated",
+        "src/orders/orders.service.ts:21:14  CANCELLED -> SHIPPED, DELIVERED -> SHIPPED",
+        "OrdersController.ship #1: writes CANCELLED -> SHIPPED, commits",
+        "no-dead-state             holds",
+    ] {
+        assert!(text.contains(line), "missing `{line}` in\n{text}");
+    }
+
+    let keep = std::env::temp_dir().join(format!("anabasis-cli-{}", std::process::id()));
+    let out = Command::new(bin)
+        .arg("check")
+        .arg(dir("02-order-ship-cancel/fixed"))
+        .args(["--format", "json", "--out"])
+        .arg(&keep)
+        .output()
+        .expect("the binary runs");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    assert_eq!(json["entities"][0]["entity"], "Order");
+    assert!(keep.join("Anabasis_Order.tla").is_file());
+    assert!(keep.join("Anabasis_Order.cfg").is_file());
+    let _ = fs::remove_dir_all(&keep);
+}

@@ -84,7 +84,14 @@ pnpm test                     # generates the Prisma clients, then runs every sc
 at the repository root checks `expected.toml` against the code (every line it
 cites contains its snippet, every status exists, every promise is broken by
 some case), checks that the extractor produces every `expected-ir.json` and
-lists exactly the `uncovered` of `expected.toml`, without a database.
+lists exactly the `uncovered` of `expected.toml`, and that `anabasis check`,
+run on every `expected-ir.json`, gives every verdict of `expected.toml` at
+exactly its locations and with exactly its transitions, on everystate and on
+TLC, without a database.
+
+```sh
+anabasis check cases/02-order-ship-cancel/buggy   # what the checker finds, and how
+```
 
 ## Adding a case
 

@@ -1,8 +1,8 @@
 {
-  "ir": 1,
+  "ir": 2,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
-      "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"],
+      "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
       "states": [
         {"name": "PENDING", "at": "prisma/schema.prisma:11:3"},
         {"name": "PAID", "at": "prisma/schema.prisma:12:3"},

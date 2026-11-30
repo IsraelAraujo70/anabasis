@@ -1,4 +1,4 @@
-# IR, version 1
+# IR, version 2
 
 The IR is the boundary between the extractor (TypeScript + Prisma schema in) and
 the generator (TLA+ out). It is JSON. The extractor is tested up to the IR, the
@@ -76,6 +76,20 @@ now the rule.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
 
+## What changed from v1, and why
+
+1. **`generated` on every entity.** Writing the generator showed that the
+   model needs to know which unique fields have no value before the row
+   exists. Point 3 above says a `FOR UPDATE` by `id` always finds the row when
+   the id is `@default(uuid())`; v1 did not carry that fact, so the generator
+   could not use it, and the fixed twin of case 02 raced in the model (a
+   `FOR UPDATE` on a row not created yet locks nothing). `generated` lists the
+   unique fields whose `@default` is made at creation (`uuid()`, `cuid()`,
+   `nanoid()`, `ulid()`, `autoincrement()`, `sequence()`) and that no create in
+   the code sets: a create whose `data` sets the field, or that the extractor
+   cannot see into, takes it off, and so does code the extractor cannot follow
+   (`havoc`), which may create rows with any id.
+
 ## What changed from v0, and why
 
 v0 was a proposal written before the extractor existed. Writing the extractor
@@ -127,7 +141,9 @@ and the fourteen expected IRs forced these changes.
 **Entity**: a Prisma model with a field named `status` typed by an enum.
 `status` gives the field, the enum and its location; `states` lists the enum
 values in order with their locations; `default` comes from `@default` (or is
-`null`); `terminal` comes from `anabasis.toml`.
+`null`); `terminal` comes from `anabasis.toml`; `generated` lists the unique
+fields no run can know before a create made the row (see "What changed from
+v1"), in schema order.
 
 **Process**: an entry point that can run at any time, any number of times, with
 any input, with up to N instances at once. `id` is `Class.method`. `trigger`
@@ -274,10 +290,10 @@ is filed under its call site, at `ReadCommitted` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 1,
+  "ir": 2,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
-      "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"],
+      "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
       "states": [
         {"name": "PENDING", "at": "prisma/schema.prisma:11:3"},
         {"name": "PAID", "at": "prisma/schema.prisma:12:3"},
@@ -381,10 +397,10 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 1,
+  "ir": 2,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
-      "default": "ACTIVE", "terminal": [],
+      "default": "ACTIVE", "terminal": [], "generated": ["id"],
       "states": [
         {"name": "ACTIVE", "at": "prisma/schema.prisma:11:3"},
         {"name": "LOCKED", "at": "prisma/schema.prisma:12:3"},
@@ -513,27 +529,10 @@ with different keys, the trace is `unlockExpired` reads LOCKED, `onDecision`
 reads LOCKED and writes SUSPENDED, `unlockExpired` writes ACTIVE at
 `accounts.service.ts:45`, on a status its condition no longer accepts.
 
-## How the generator reads it (sketch for M2)
+## How the generator reads it
 
-One TLA+ module per entity. Variables: `status` (the states plus `"absent"`
-before the first `create`), a program counter and the binds of each process
-instance, the holder of each lock, and the last transition. Every `create`,
-`read`, `read_many`, `write`, `lock` and `havoc` step is one action named after
-its `at`; an `opaque` condition is a choice; leaving a `transaction` releases
-its locks, and a `throw` inside it restores the status it wrote.
-
-- A process instance chooses, for each distinct row name it uses, whether that
-  name is the tracked row. Operations on other rows do nothing; a condition on
-  a read of another row is opaque for this one; a lock whose key part is
-  another row's value protects nothing here.
-- A `create` when the row already exists made another row: it does nothing.
-- `havoc` is a loop that may create, write any status, or delete, any number
-  of times, without guards.
-- Promises: `terminal-is-final` and `follows-transition-table` are properties
-  of each step's transition; `no-stale-transition` is an invariant on every
-  write step, built from the status conditions on the path to it;
-  `transition-is-guarded` is computed from the IR; `no-dead-state` from the
-  set of transitions the checker reaches.
+[`model.md`](model.md) describes the TLA+ model `anabasis check` builds from
+the IR, and why each of its rules keeps the contract.
 
 ## Limits of v1
 

@@ -41,27 +41,54 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
   to the status reads, writes and locks, plus what it could not follow. Each
   corpus project has its IR written by hand, and the tests check the extractor
   against all fourteen.
-- M2 TLA+ and checking, M3 watch mode, M4 user promises and slicing, M5 trace
-  conformance: not started.
+- **M2, TLA+ and checking**: done. `anabasis check` builds a TLA+ model per
+  entity ([how, and why it keeps the contract](docs/model.md)), runs
+  everystate on it and reports each promise, with a counterexample per
+  violation in file:line steps. On the corpus it finds every planted bug where
+  `expected.toml` says, passes every fixed twin, and TLC agrees with it on
+  every model.
+- M3 watch mode, M4 user promises and slicing, M5 trace conformance: not
+  started.
 
 ## Usage
 
 ```sh
+anabasis check path/to/project                      # every promise, with counterexamples
+anabasis check path/to/project --format json        # the same, every counterexample included
+anabasis check path/to/project --out models/        # keep the generated .tla and .cfg
+anabasis check path/to/project --checker tlc        # TLC instead of everystate
 anabasis extract path/to/project                    # the IR, as JSON
 anabasis extract path/to/project --format mermaid   # a state diagram per entity, as Markdown
 ```
 
 The project directory holds `prisma/schema.prisma` and `anabasis.toml`
-(terminal statuses, transaction wrappers; see any corpus project).
+(terminal statuses, transaction wrappers, `[check] instances`; see any corpus
+project). `check` exits 0 when every promise holds and 1 when one is violated.
+It needs [everystate](https://github.com/mattzcarey/everystate)
+(`npm install -g everystate@0.4.4`, or `ANABASIS_EVERYSTATE`); `--checker tlc`
+needs Java and `ANABASIS_TLC_JAR` pointing at `tla2tools.jar`.
+
+```text
+$ anabasis check corpus/cases/02-order-ship-cancel/buggy
+Order (5 processes, 2 concurrent runs each; 57 states, 11 everystate runs)
+  terminal-is-final         violated
+    src/orders/orders.service.ts:21:14  CANCELLED -> SHIPPED, DELIVERED -> SHIPPED
+      how CANCELLED -> SHIPPED happens:
+         1. OrdersController.create #1: creates the Order row as PENDING
+         ...
+         5. OrdersController.cancel #1: writes PAID -> CANCELLED, commits
+         6. OrdersController.ship #1: writes CANCELLED -> SHIPPED, commits
+```
 
 ## Layout
 
 ```text
-crates/anabasis   the CLI and the extractor (`check` lands in M2)
+crates/anabasis   the CLI, the extractor (`extract`) and the model checking (`check`)
 crates/corpus     loads the corpus and checks that its expectations point at real code
 corpus/           the acceptance corpus (TypeScript, pnpm workspace)
 docs/plan.md      scope, stack, milestones, risks, decisions
 docs/ir.md        the intermediate representation
+docs/model.md     the TLA+ model built from it, and why it keeps the contract
 ```
 
 ## Development
@@ -70,6 +97,9 @@ docs/ir.md        the intermediate representation
 cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test
 cd corpus && docker compose up -d --wait && pnpm install && pnpm test
 ```
+
+`cargo test` needs everystate. With `ANABASIS_TLC_JAR` set it also runs every
+model on TLC and checks that both agree; CI requires it.
 
 ## License
 

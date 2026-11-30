@@ -1,8 +1,11 @@
 //! anabasis reads a NestJS + Prisma backend, extracts what can affect each
-//! status, and (from M2 on) model-checks promises about it.
+//! status, and model-checks promises about it.
 //!
-//! [`extract`] is milestone M1: project in, [`ir::Ir`] out.
+//! [`extract`] is milestone M1: project in, [`ir::Ir`] out. [`check`] is M2:
+//! IR in, a TLA+ model per entity, a model checker run on it, and a verdict
+//! per promise out.
 
+pub mod check;
 mod config;
 mod extract;
 pub mod ir;
@@ -10,7 +13,7 @@ pub mod mermaid;
 mod project;
 mod schema;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use miette::{Report, miette};
 use oxc_allocator::Allocator;
@@ -18,10 +21,39 @@ use oxc_allocator::Allocator;
 /// Extracts the IR of the project at `dir`: the directory holding
 /// `prisma/schema.prisma` and (optionally) `anabasis.toml`.
 pub fn extract(dir: &Path) -> Result<ir::Ir, Report> {
+    load(dir).map(|(ir, _)| ir)
+}
+
+/// Extracts the project at `dir` and checks every promise with `checker`,
+/// keeping the generated models in `out` when given.
+pub fn check_project(
+    dir: &Path,
+    checker: check::Checker,
+    out: Option<PathBuf>,
+) -> Result<check::Report, Report> {
+    let (ir, config) = load(dir)?;
+    let instances = config.check.instances.unwrap_or(check::DEFAULT_INSTANCES);
+    if instances == 0 {
+        return Err(miette!(
+            "anabasis.toml: [check] instances must be at least 1"
+        ));
+    }
+    check::check(
+        &ir,
+        &check::Options {
+            checker,
+            instances,
+            out,
+        },
+    )
+}
+
+fn load(dir: &Path) -> Result<(ir::Ir, config::Config), Report> {
     let allocator = Allocator::default();
     let project = project::Project::load(&allocator, dir)?;
     check_config(&project)?;
-    Ok(extract::extract(&project))
+    let ir = extract::extract(&project);
+    Ok((ir, project.config))
 }
 
 /// `anabasis.toml` may only name entities and statuses that exist.

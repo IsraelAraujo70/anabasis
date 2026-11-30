@@ -5,7 +5,7 @@ covers, the stack and why, the milestones and their acceptance tests, the
 risks, and the decisions taken so far. The thesis and the contract are in the
 [README](../README.md); the promises and the corpus in
 [`corpus/README.md`](../corpus/README.md); the intermediate representation in
-[`ir.md`](ir.md).
+[`ir.md`](ir.md); the TLA+ model built from it in [`model.md`](model.md).
 
 ## How it decides what matters
 
@@ -126,6 +126,9 @@ tests: the extractor is tested up to the IR, the generator from the IR.
   - `everystate conform` checks a JSONL log of a real run against the model;
   - it rejected `UNION {...} \ seen` without parentheses, which TLC accepts:
     **the generator always emits explicit parentheses**;
+  - it accepts an operator parameter with the name of a variable, which TLC
+    rejects (found by the M2 tests): **the generator never reuses a declared
+    name**;
   - it keeps every state in memory; its README gives "a few million distinct
     states" as the practical limit;
   - the project was about three weeks old on 2026-11-30.
@@ -150,10 +153,15 @@ previous one red.
   `expected-ir.json`, the not-covered list matches `expected.toml`, and a
   fixture of unrecognized patterns fails the build if any of them comes out
   silently. No case needed types, so tsgo was not used.
-- **M2, TLA+ and checking.** `anabasis check <project>` generates `.tla` and
-  `.cfg`, runs the checker and translates the counterexample to file:line.
-  Acceptance: on buggy twins it reports the expected promise; fixed twins pass;
-  zero false alarms on the corpus; the same verdict on everystate and TLC.
+- **M2, TLA+ and checking.** *Done.* `anabasis check <project>` generates
+  `.tla` and `.cfg`, runs the checker and translates the counterexample to
+  file:line ([`model.md`](model.md)). Acceptance: on buggy twins it reports
+  the expected promise; fixed twins pass; zero false alarms on the corpus; the
+  same verdict on everystate and TLC. The test checks more: every violation at
+  exactly the locations `expected.toml` lists, with exactly the offending
+  transitions it lists, and the same number of states on both checkers. Each
+  rule of the model also has a test of its own, and each of those tests was
+  seen failing with its rule broken.
 - **M3, background.** `anabasis watch` (re-extracts on save, checks only the
   affected entities) and `anabasis check --changed` for CI. Acceptance: under
   10 s per entity on the corpus.
@@ -218,3 +226,12 @@ previous one red.
 | Project and binary name | `anabasis` | 2026-11-30 |
 | IR shape after writing the extractor | IR v1: `via` is the call stack, no `return` (early returns restructured), rows name their unique field, `read_many` is a step, new `havoc` op ([ir.md](ir.md#what-changed-from-v0-and-why)) | 2026-11-30, M1 |
 | Where user promises are written | Open, before M4 | |
+| How the checker reports every violation | A step that breaks a promise (or reaches a status, or leaves one, for the first time) records an event; the only invariant is "no event"; the checker reruns with what it found until nothing is new. Works on any checker with invariants and gives every offending transition with a trace ([model.md](model.md#running-the-checker)) | 2026-11-30, M2 |
+| When a transition is checked | When the write lands, not at commit; uncommitted writes are invisible to other runs. A write later rolled back can raise a false alarm | 2026-11-30, M2 |
+| Filters the IR drops | Every read and write may miss a row whose status matches, since a dropped filter may exclude it | 2026-11-30, M2 |
+| Failures the code does not show (deadlock, timeout) | Not modeled: the same as the run stopping before the transaction, within the instance bound | 2026-11-30, M2 |
+| `RepeatableRead` and unknown isolation | As `ReadCommitted`; only `Serializable` is atomic | 2026-11-30, M2 |
+| Concurrent runs per process | 2 by default, `[check] instances` in `anabasis.toml` (case 02 needs two `ship` runs to reach DELIVERED -> SHIPPED) | 2026-11-30, M2 |
+| Ids made at creation | IR v2 adds `generated` per entity; a run names a row by such an id only after a create ran ([ir.md](ir.md#what-changed-from-v1-and-why)) | 2026-11-30, from case 02 fixed |
+| Entities nothing creates | Their row may start in any status | 2026-11-30, M2 |
+| Checker versions | everystate 0.4.4 runs the models; TLC 1.7.4 (`tla2tools.jar`, checksum pinned in CI) is the reference, and the tests require both to agree | 2026-11-30, M2 |

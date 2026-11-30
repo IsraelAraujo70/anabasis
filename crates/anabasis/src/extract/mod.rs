@@ -43,6 +43,9 @@ pub(crate) struct EntityInfo {
     pub model: usize,
     pub status_field: String,
     pub states: Vec<String>,
+    /// Unique fields whose value is made when the row is created and that no
+    /// create seen so far sets (see `ir::Entity::generated`).
+    pub generated: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +115,6 @@ pub(crate) struct Extractor<'p, 'a> {
 
 pub fn extract(project: &Project<'_>) -> Ir {
     let mut ex = Extractor::new(project);
-    let entities = ex.entities_ir();
     let mut processes = Vec::new();
     let mut processed = HashSet::new();
     for file in 0..project.files.len() {
@@ -124,6 +126,8 @@ pub fn extract(project: &Project<'_>) -> Ir {
     let transition_tables = ex.transition_tables();
     ex.report_unrecognized_entry_points(&processed);
     ex.report_unreached_sites();
+    // After the processes: which ids no create sets is known only then.
+    let entities = ex.entities_ir();
     Ir {
         ir: ir::VERSION,
         entities,
@@ -177,11 +181,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 continue;
             };
             model_entity[index] = Some(ents.len());
+            let generated = model
+                .unique_fields()
+                .filter(|f| f.default.as_deref().is_some_and(generated_default))
+                .map(|f| f.name.clone())
+                .collect();
             ents.push(EntityInfo {
                 name: model.name.clone(),
                 model: index,
                 status_field: field.name.clone(),
                 states: enum_def.values.iter().map(|(n, _)| n.clone()).collect(),
+                generated,
             });
         }
         let kafka = p.files.iter().any(|f| f.text.contains("Transport.KAFKA"));
@@ -254,6 +264,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .collect(),
                 default,
                 terminal,
+                generated: model
+                    .unique_fields()
+                    .filter(|f| ent.generated.contains(&f.name))
+                    .map(|f| f.name.clone())
+                    .collect(),
             });
             if field.optional {
                 self.uncovered.insert(Uncovered {
@@ -526,6 +541,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// Anything may happen to `entity` here.
     pub(crate) fn havoc(&mut self, entity: usize, span: Span, why: impl Into<String>) {
+        // Code the extractor cannot follow may create rows with any id.
+        self.ents[entity].generated.clear();
         let site = self.site(span);
         self.emit(IOp::Havoc { entity, site });
         self.uncover(span, why);
@@ -535,6 +552,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     pub(crate) fn havoc_all(&mut self, span: Span, why: impl Into<String>) {
         let site = self.site(span);
         for entity in 0..self.ents.len() {
+            self.ents[entity].generated.clear();
             self.emit(IOp::Havoc {
                 entity,
                 site: site.clone(),
@@ -760,4 +778,19 @@ pub(crate) fn method_start(p: &Project<'_>, file: FileId, method: &MethodDefinit
         }
     }
     u32::try_from(i).unwrap_or(method.span.start)
+}
+
+/// A `@default(...)` whose value the database or Prisma makes when the row is
+/// created, so nobody can know it before.
+fn generated_default(default: &str) -> bool {
+    [
+        "uuid",
+        "cuid",
+        "nanoid",
+        "ulid",
+        "autoincrement",
+        "sequence",
+    ]
+    .iter()
+    .any(|f| default.starts_with(&format!("{f}(")))
 }

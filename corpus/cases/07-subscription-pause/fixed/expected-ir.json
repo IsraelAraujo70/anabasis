@@ -1,9 +1,9 @@
 {
-  "ir": 1,
+  "ir": 2,
   "entities": [
     { "name": "Subscription",
       "status": {"field": "status", "enum": "SubscriptionStatus", "at": "prisma/schema.prisma:22:3"},
-      "default": "TRIALING", "terminal": ["CANCELED"],
+      "default": "TRIALING", "terminal": ["CANCELED"], "generated": ["id"],
       "states": [
         {"name": "TRIALING", "at": "prisma/schema.prisma:11:3"},
         {"name": "ACTIVE", "at": "prisma/schema.prisma:12:3"},

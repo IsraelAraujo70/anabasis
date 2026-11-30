@@ -12,6 +12,15 @@ pub struct Config {
     pub entities: BTreeMap<String, EntityConfig>,
     #[serde(default)]
     pub transactions: TransactionConfig,
+    #[serde(default)]
+    pub check: CheckConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckConfig {
+    /// Concurrent runs of each process in the model (default 2).
+    pub instances: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
