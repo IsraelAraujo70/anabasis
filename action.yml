@@ -1,0 +1,123 @@
+name: anabasis check
+description: Model-check the promises of a NestJS + Prisma backend; on pull requests, only the entities the branch changed
+author: IsraelAraujo70
+branding:
+  icon: check-circle
+  color: purple
+
+inputs:
+  project:
+    description: The project directory (with prisma/schema.prisma and anabasis.toml), relative to the workspace
+    default: .
+  mode:
+    description: >-
+      `auto` (default): `changed` on `pull_request`, `full` on any other
+      event (`pull_request_target` included: do not run a pull request's
+      code with secrets).
+      `changed`: `check --changed <base>`, which needs the base commit in the
+      clone (actions/checkout with `fetch-depth: 0`). `full`: every entity.
+    default: auto
+  base:
+    description: What `changed` compares with (the merge base of it and HEAD). Default `origin/<the pull request's base branch>`, else `origin/main`
+    default: ''
+  format:
+    description: Passed to `anabasis check --format`; the report is written to the file in the `report` output
+    default: text
+  package:
+    description: >-
+      What to `npm install` (anabasis, which brings its pinned everystate).
+      Default `anabasis@<the version of this Action>`. Space-separated npm
+      specs, so tarballs work too
+    default: ''
+
+outputs:
+  result:
+    description: '`holds`, `violated`, `error`, or `shallow-clone`'
+    value: ${{ steps.check.outputs.result || steps.plan.outputs.result }}
+  report:
+    description: Path of the file holding the report, in the requested format
+    value: ${{ steps.check.outputs.report }}
+
+runs:
+  using: composite
+  steps:
+    - id: plan
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        BASE: ${{ inputs.base }}
+        PROJECT: ${{ inputs.project }}
+      run: |
+        case "$MODE" in
+          auto) if [ "$GITHUB_EVENT_NAME" = pull_request ]; then MODE=changed; else MODE=full; fi ;;
+          changed|full) ;;
+          *) echo "::error title=anabasis::mode must be auto, changed or full, not '$MODE'"; exit 2 ;;
+        esac
+        if [ "$MODE" = changed ]; then
+          [ -n "$BASE" ] || BASE="origin/${GITHUB_BASE_REF:-main}"
+          if [ "$(git -C "$PROJECT" rev-parse --is-shallow-repository)" = true ]; then
+            echo "result=shallow-clone" >> "$GITHUB_OUTPUT"
+            echo "::error title=anabasis::the clone is shallow, so the base commit of --changed is missing. Check out with actions/checkout and fetch-depth: 0."
+            exit 1
+          fi
+          if ! git -C "$PROJECT" rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
+            echo "result=error" >> "$GITHUB_OUTPUT"
+            echo "::error title=anabasis::$BASE is not in the clone. Check out with actions/checkout and fetch-depth: 0, or set the base input."
+            exit 2
+          fi
+        fi
+        echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+        echo "base=$BASE" >> "$GITHUB_OUTPUT"
+
+    - id: install
+      shell: bash
+      env:
+        PACKAGE: ${{ inputs.package }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        command -v npm >/dev/null || { echo "::error title=anabasis::npm is not on PATH (use actions/setup-node first)"; exit 2; }
+        if [ -z "$PACKAGE" ]; then
+          PACKAGE="anabasis@$(node -p 'require(process.argv[1]).version' "$ACTION_PATH/npm/package.json")"
+        fi
+        dir="$RUNNER_TEMP/anabasis-action"
+        mkdir -p "$dir"
+        # Word splitting on purpose: PACKAGE is a list of npm specs.
+        # shellcheck disable=SC2086
+        npm install --prefix "$dir" --no-audit --no-fund --no-save --ignore-scripts $PACKAGE
+        # Called by its path: the Action adds nothing to the caller's PATH.
+        echo "bin=$dir/node_modules/.bin/anabasis" >> "$GITHUB_OUTPUT"
+        "$dir/node_modules/.bin/anabasis" --version
+
+    - id: check
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        FORMAT: ${{ inputs.format }}
+        MODE: ${{ steps.plan.outputs.mode }}
+        BASE: ${{ steps.plan.outputs.base }}
+        ANABASIS: ${{ steps.install.outputs.bin }}
+      run: |
+        args=(check "$PROJECT" --format "$FORMAT")
+        [ "$MODE" = changed ] && args+=(--changed "$BASE")
+        report="$RUNNER_TEMP/anabasis-report-$$-$RANDOM.${FORMAT//[^a-z]/}"
+        echo "report=$report" >> "$GITHUB_OUTPUT"
+        set +e
+        "$ANABASIS" "${args[@]}" > "$report"
+        code=$?
+        set -e
+        cat "$report"
+        case "$code" in
+          0) result=holds ;;
+          1) result=violated ;;
+          *) result=error ;;
+        esac
+        echo "result=$result" >> "$GITHUB_OUTPUT"
+        {
+          echo "### anabasis check \`$PROJECT\`: $result"
+          if [ "$MODE" = changed ]; then echo "Only the entities changed since \`$BASE\`."; else echo "Every entity."; fi
+          echo
+          echo '```'
+          head -c 60000 "$report"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        exit "$code"

@@ -90,6 +90,49 @@ Done when: a person outside the project installs it, adds the Action and
 gets a verdict on their repository without help, and the release is tagged
 `v1.0.0`.
 
+### Distribution and the Action (#15, #16, #17)
+
+Status: in review. Nothing is published until the maintainer tags a
+release; until then each piece is proven by a dry run in CI.
+
+- **Binaries (#15).** `.github/workflows/release.yml` builds
+  `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (static, so any
+  glibc or musl distribution runs them), `x86_64-apple-darwin`,
+  `aarch64-apple-darwin` and `x86_64-pc-windows-msvc`, each on a runner of
+  its own architecture with no build cache, and packs each into an archive
+  with a SHA-256 next to it. On a `v*` tag it checks that the tag, the
+  crate and the npm package carry the same version, then creates the GitHub
+  Release with the archives and `SHA256SUMS`, and publishes the crate and
+  the npm packages. Run by `workflow_dispatch` it is always a dry run: the
+  same builds and tests, the archives uploaded only as workflow artifacts,
+  and no job that holds a secret or writes to the repository runs.
+  `cargo publish --dry-run` passes in it, so `cargo install anabasis
+  --locked` works once published.
+- **npm (#16).** `npm/` is the `anabasis` package: a launcher, an
+  `optionalDependencies` entry per platform (`anabasis-linux-x64`, ...,
+  each holding one binary), and everystate as a dependency pinned to the
+  exact version CI uses, which the launcher hands the binary through
+  `ANABASIS_EVERYSTATE`. `npm/scripts/pack.mjs` makes every package from
+  the dry run's artifacts and refuses a binary whose SHA-256 differs from
+  the one its build recorded. On every platform's runner a job installs
+  the tarballs into an empty directory, with no Rust and no global
+  everystate, and `npx anabasis check` reports the planted bug of
+  `corpus/cases/02-order-ship-cancel/buggy` and passes its fixed twin.
+- **Action (#17).** `action.yml` at the root, a composite action: installs
+  the npm package (everystate with it), runs `anabasis check --changed
+  origin/<base>` on pull requests and the full `check` elsewhere, fails
+  with a clear message on a shallow clone, and writes the report to the job
+  summary. A `format` input is passed through to `--format`, so SARIF needs
+  no change to the Action's interface. `.github/workflows/action.yml`
+  uses it (`uses: ./`) on every pull request against corpus cases.
+
+Done when: on the pull request, the dry run passes on all five targets,
+and each gate is seen failing where it should: a missing platform binary
+(`npx anabasis` exits non-zero naming the platform), a wrong checksum
+(`pack.mjs` refuses it), versions out of step (the version check
+refuses them), a buggy corpus case (the Action's step fails) and a shallow
+clone (the Action stops before checking).
+
 ## v1.x, the outside world and scale
 
 - Declared assumptions for providers, queues and webhooks ("may arrive
