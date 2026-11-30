@@ -68,7 +68,7 @@ pub fn run(dir: &Path, checker: Checker, format: Format) -> Result<Infallible, E
 
 enum Outcome {
     Checked {
-        report: Report,
+        report: Box<Report>,
         checked: Vec<String>,
     },
     Failed(Error),
@@ -84,7 +84,7 @@ fn cycle(root: &Path, checker: &Checker, baseline: &mut Baseline) -> Outcome {
         Ok(result) => {
             *baseline = result.baseline;
             Outcome::Checked {
-                report: result.report,
+                report: Box::new(result.report),
                 checked: result.checked,
             }
         }
@@ -208,7 +208,7 @@ impl Output {
                     Outcome::Checked { report, checked } => JsonCycle {
                         changed,
                         checked: Some(checked),
-                        report: Some(report),
+                        report: Some(report.as_ref()),
                         error: None,
                     },
                     Outcome::Failed(e) => JsonCycle {

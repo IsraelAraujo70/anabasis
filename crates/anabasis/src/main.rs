@@ -48,8 +48,13 @@ enum Command {
         /// Check only the entities whose model may differ from the one at
         /// the merge base of REF and HEAD, uncommitted changes included
         /// (`HEAD` for those alone). Needs the project in a git repository.
-        #[arg(long, value_name = "REF")]
+        #[arg(long, value_name = "REF", conflicts_with = "entity")]
         changed: Option<String>,
+        /// Check only this entity (its built-in promises and the user
+        /// promises about it). Repeat it for several; the others are listed
+        /// as not selected.
+        #[arg(long, value_name = "NAME")]
+        entity: Vec<String>,
     },
     /// Check that the runs a test recorded with `anabasis.trace.ts` are
     /// behaviours of the project's models, with `everystate conform`. Exits 0
@@ -154,9 +159,11 @@ fn main() -> ExitCode {
             out,
             format,
             changed,
+            entity,
         } => {
             let report = checker.checker().and_then(|c| match &changed {
                 Some(rev) => anabasis::check_changed(&project, c, out, rev),
+                None if !entity.is_empty() => anabasis::check_entities(&project, c, out, &entity),
                 None => anabasis::check_project(&project, c, out),
             });
             match report {

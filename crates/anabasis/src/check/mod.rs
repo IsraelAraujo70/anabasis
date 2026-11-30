@@ -306,6 +306,7 @@ pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremen
             entities,
             promises,
             unchanged,
+            not_selected: Vec::new(),
             since: None,
             notes: Vec::new(),
             uncovered: ir.uncovered.clone(),
