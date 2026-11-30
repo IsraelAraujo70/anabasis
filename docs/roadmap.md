@@ -63,6 +63,26 @@ Done when: a public report (`docs/field-report.md`) with those numbers
 exists, and the false-alarm rate on those projects is known and below a
 target we set from the first run.
 
+Acceptance, in detail:
+
+- 3 to 5 projects, each with a permissive licence, status enums in Prisma,
+  concurrent writes to those statuses and an active upstream; the report
+  gives each one's URL, exact commit, licence and why it was picked. No
+  project code enters this repository.
+- `docs/field-test/` reproduces the run from scratch (`run.sh` clones each
+  project at its commit, adds the `anabasis.toml` written for it, extracts
+  and checks every entity within a time budget); the report says on what
+  machine and with what budget.
+- Per project: entities, processes, not-covered entries (and the distinct
+  locations, by pattern), each entity's verdicts, time and states, or that
+  the budget ran out.
+- Every finding is triaged as a real bug, a false alarm or an unsupported
+  pattern, in `docs/field-test/triage.tsv`, and the report gives the
+  false-alarm rate and a target derived from it.
+- Each unsupported pattern worth covering has an issue that starts with a
+  corpus case. A bug found in a project is a draft in the report, never an
+  issue or pull request upstream: a person confirms it first.
+
 ## v1.0, easy to adopt
 
 - Distribution: prebuilt binaries per platform on GitHub Releases,
