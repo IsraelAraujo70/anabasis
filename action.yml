@@ -11,7 +11,9 @@ inputs:
     default: .
   mode:
     description: >-
-      `auto` (default): `changed` on pull requests, `full` anywhere else.
+      `auto` (default): `changed` on `pull_request`, `full` on any other
+      event (`pull_request_target` included: do not run a pull request's
+      code with secrets).
       `changed`: `check --changed <base>`, which needs the base commit in the
       clone (actions/checkout with `fetch-depth: 0`). `full`: every entity.
     default: auto
@@ -47,7 +49,7 @@ runs:
         PROJECT: ${{ inputs.project }}
       run: |
         case "$MODE" in
-          auto) if [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = pull_request_target ]; then MODE=changed; else MODE=full; fi ;;
+          auto) if [ "$GITHUB_EVENT_NAME" = pull_request ]; then MODE=changed; else MODE=full; fi ;;
           changed|full) ;;
           *) echo "::error title=anabasis::mode must be auto, changed or full, not '$MODE'"; exit 2 ;;
         esac
@@ -82,7 +84,8 @@ runs:
         # Word splitting on purpose: PACKAGE is a list of npm specs.
         # shellcheck disable=SC2086
         npm install --prefix "$dir" --no-audit --no-fund --no-save --ignore-scripts $PACKAGE
-        echo "$dir/node_modules/.bin" >> "$GITHUB_PATH"
+        # Called by its path: the Action adds nothing to the caller's PATH.
+        echo "bin=$dir/node_modules/.bin/anabasis" >> "$GITHUB_OUTPUT"
         "$dir/node_modules/.bin/anabasis" --version
 
     - id: check
@@ -92,13 +95,14 @@ runs:
         FORMAT: ${{ inputs.format }}
         MODE: ${{ steps.plan.outputs.mode }}
         BASE: ${{ steps.plan.outputs.base }}
+        ANABASIS: ${{ steps.install.outputs.bin }}
       run: |
         args=(check "$PROJECT" --format "$FORMAT")
         [ "$MODE" = changed ] && args+=(--changed "$BASE")
         report="$RUNNER_TEMP/anabasis-report-$$-$RANDOM.${FORMAT//[^a-z]/}"
         echo "report=$report" >> "$GITHUB_OUTPUT"
         set +e
-        anabasis "${args[@]}" > "$report"
+        "$ANABASIS" "${args[@]}" > "$report"
         code=$?
         set -e
         cat "$report"

@@ -74,9 +74,16 @@ function everystateBinary() {
 
 const bin = anabasisBinary();
 const env = { ...process.env };
+// The pinned everystate, never whichever one is first on PATH.
 if (!env.ANABASIS_EVERYSTATE) {
   const everystate = everystateBinary();
-  if (everystate) env.ANABASIS_EVERYSTATE = everystate;
+  if (!everystate) {
+    fail(
+      `the everystate binary for ${platform} is not in the installed everystate package. ` +
+        'Reinstall anabasis, or point ANABASIS_EVERYSTATE at an everystate binary.',
+    );
+  }
+  env.ANABASIS_EVERYSTATE = everystate;
 }
 
 const run = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit', env });
