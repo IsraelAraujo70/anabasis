@@ -172,8 +172,8 @@ previous one red.
   with the merge base.
 - **M4, user promises and slicing.** Promises about counters and abstracted
   values, backward slicing from the promise, a report of the slice size, manual
-  cuts. Open, to settle with Israel before implementing: where a promise is
-  written (a comment in the code, a dedicated `.ts` file, or the config file).
+  cuts. Promises are written in one dedicated, typed TypeScript file (see the
+  decision table).
 - **M5, trace conformance.** Instrumentation so integration tests write JSONL,
   and `everystate conform` checks that the real run is a behaviour of the
   extracted model. That closes the loop: the model contains the code, and the
@@ -230,7 +230,7 @@ previous one red.
 | Prisma schema parser: own or reused | Own | 2026-11-30 |
 | Project and binary name | `anabasis` | 2026-11-30 |
 | IR shape after writing the extractor | IR v1: `via` is the call stack, no `return` (early returns restructured), rows name their unique field, `read_many` is a step, new `havoc` op ([ir.md](ir.md#what-changed-from-v0-and-why)) | 2026-11-30, M1 |
-| Where user promises are written | Open, before M4 | |
+| Where user promises are written | One dedicated TypeScript file (proposed name `anabasis.promises.ts`), the only place: `promise<Entity>(name, row => expr)` typed against the generated Prisma client, so the project's own `tsc` catches a renamed or retyped field. anabasis reads it with oxc and accepts a small expression subset (comparisons, `&&`, `\|\|`, `!`, fields, literals); anything else is an error at file:line. Not code comments and not `anabasis.toml`: for agents a single typed place beats colocation (two places mean checking both, duplicates and two parsers), and the report plus `watch` / `--changed` give the feedback. How the `promise` type reaches the project (a types-only package or a `.d.ts` from `anabasis init`) is decided in M4 | 2026-11-30, with Israel |
 | How the checker reports every violation | A step that breaks a promise (or reaches a status, or leaves one, for the first time) records an event; the only invariant is "no event"; the checker reruns with what it found until nothing is new. Works on any checker with invariants and gives every offending transition with a trace ([model.md](model.md#running-the-checker)) | 2026-11-30, M2 |
 | When a transition is checked | When the write lands, not at commit; uncommitted writes are invisible to other runs. A write later rolled back can raise a false alarm | 2026-11-30, M2 |
 | Filters the IR drops | Every read and write may miss a row whose status matches, since a dropped filter may exclude it | 2026-11-30, M2 |
