@@ -4,7 +4,8 @@
 //! (`@default`) and what the table and columns are called (`@map`, `@@map`).
 //! Everything else (`generator` options, `datasource`, `view`, `type`) is
 //! skipped, except the client generator's `output`, which tells the project
-//! loader where the generated client lives so it can leave it out.
+//! loader where the generated client lives so it can leave it out, and the
+//! datasource's `provider`, which says which database adapter applies.
 //!
 //! Prisma's own parser lives inside the `prisma-engines` monorepo, and `psl`
 //! on crates.io is the Public Suffix List, hence this small one.
@@ -24,6 +25,8 @@ pub struct Schema {
     pub models: Vec<ModelDef>,
     /// `output` of each `generator` block, as written.
     pub generator_outputs: Vec<String>,
+    /// `provider` of each `datasource` block, with its line.
+    pub datasource_providers: Vec<(String, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +99,7 @@ enum Block {
     Enum(EnumDef),
     Model(ModelDef),
     Generator,
+    Datasource,
     Other,
 }
 
@@ -104,6 +108,7 @@ pub fn parse(text: &str) -> Result<Schema, SchemaError> {
         enums: Vec::new(),
         models: Vec::new(),
         generator_outputs: Vec::new(),
+        datasource_providers: Vec::new(),
     };
     let mut open: Option<(Block, u32)> = None;
     for (index, raw) in text.lines().enumerate() {
@@ -141,6 +146,7 @@ pub fn parse(text: &str) -> Result<Schema, SchemaError> {
                     fields: Vec::new(),
                 }),
                 "generator" => Block::Generator,
+                "datasource" => Block::Datasource,
                 _ => Block::Other,
             };
             open = Some((block, line_no));
@@ -151,7 +157,7 @@ pub fn parse(text: &str) -> Result<Schema, SchemaError> {
                 match block {
                     Block::Enum(e) => schema.enums.push(e),
                     Block::Model(m) => schema.models.push(m),
-                    Block::Generator | Block::Other => {}
+                    Block::Generator | Block::Datasource | Block::Other => {}
                 }
             }
             continue;
@@ -180,6 +186,16 @@ pub fn parse(text: &str) -> Result<Schema, SchemaError> {
                     && let Some(output) = unquote(value.trim())
                 {
                     schema.generator_outputs.push(output);
+                }
+            }
+            Block::Datasource => {
+                let mut kv = trimmed.splitn(2, '=');
+                if let (Some(key), Some(value)) = (kv.next(), kv.next())
+                    && key.trim() == "provider"
+                {
+                    let value = value.trim();
+                    let provider = unquote(value).unwrap_or_else(|| value.to_owned());
+                    schema.datasource_providers.push((provider, line_no));
                 }
             }
             Block::Other => {}
@@ -369,6 +385,7 @@ model Order {
     fn reads_enums_models_and_the_attributes_that_matter() {
         let schema = parse(SCHEMA).unwrap();
         assert_eq!(schema.generator_outputs, ["../src/generated/prisma"]);
+        assert_eq!(schema.datasource_providers, [("postgresql".to_owned(), 8)]);
         let status = schema.enum_def("OrderStatus").unwrap();
         let values: Vec<_> = status.values.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(values, ["PENDING", "PAID"]);

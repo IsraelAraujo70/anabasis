@@ -18,7 +18,7 @@ fn ir(generated: &[&str], processes: Vec<Value>) -> Ir {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 3,
+        "ir": 4,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -146,7 +146,7 @@ fn an_uncommitted_write_is_seen_by_its_transaction_only() {
                 "Doc.tryVoid",
                 10,
                 vec![tx(
-                    "ReadCommitted",
+                    "read_committed",
                     11,
                     vec![
                         write(by_id("id"), json!("any"), "VOID", 12),
@@ -170,7 +170,7 @@ fn an_uncommitted_write_is_seen_by_its_transaction_only() {
                 "Doc.lockedReopenVoid",
                 30,
                 vec![tx(
-                    "ReadCommitted",
+                    "read_committed",
                     31,
                     vec![
                         json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"id": "id"},
@@ -243,14 +243,14 @@ fn read_then_write(isolation: &str) -> Ir {
 /// SERIALIZABLE.
 #[test]
 fn a_serializable_transaction_is_one_step() {
-    let racy = check(&read_then_write("ReadCommitted"));
+    let racy = check(&read_then_write("read_committed"));
     assert_eq!(
         offending(&racy, Promise::TerminalIsFinal),
         vec![(25, "VOID -> DONE".into()), (35, "DONE -> VOID".into())],
         "{}",
         check::report::render(&racy)
     );
-    let atomic = check(&read_then_write("Serializable"));
+    let atomic = check(&read_then_write("serializable"));
     for promise in [Promise::TerminalIsFinal, Promise::NoStaleTransition] {
         assert_eq!(
             atomic.verdict(promise),
@@ -339,7 +339,7 @@ fn only_a_client_chosen_id_can_name_a_row_before_it_exists() {
                 name,
                 line,
                 vec![tx(
-                    "ReadCommitted",
+                    "read_committed",
                     line + 1,
                     vec![
                         json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"id": "id"},
@@ -443,7 +443,7 @@ fn a_lock_guards_only_writes_to_its_row() {
                 "Doc.move",
                 10,
                 vec![tx(
-                    "ReadCommitted",
+                    "read_committed",
                     11,
                     vec![
                         json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"id": "a"},
@@ -522,7 +522,7 @@ fn a_serializable_transaction_starts_at_its_first_statement() {
                     read("doc", "id", 21),
                     guard_throw("doc", &["OPEN"], 22),
                     tx(
-                        "Serializable",
+                        "serializable",
                         24,
                         vec![write(by_id("id"), json!("any"), "DONE", 25)],
                     ),
@@ -549,7 +549,7 @@ fn an_id_can_leak_before_the_create_commits() {
             name,
             line,
             vec![tx(
-                "ReadCommitted",
+                "read_committed",
                 line + 1,
                 vec![
                     json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"id": "id"},
@@ -567,7 +567,7 @@ fn an_id_can_leak_before_the_create_commits() {
             process(
                 "Doc.create",
                 1,
-                vec![tx("ReadCommitted", 2, vec![create(3)])],
+                vec![tx("read_committed", 2, vec![create(3)])],
             ),
             step("Doc.finish", 10, "DONE"),
             step("Doc.void", 20, "VOID"),
@@ -592,7 +592,7 @@ fn an_id_made_at_creation_is_needed_only_when_it_is_used() {
             "Doc.selfMade",
             1,
             vec![tx(
-                "ReadCommitted",
+                "read_committed",
                 2,
                 vec![
                     create_as("VOID", 3),
@@ -638,7 +638,7 @@ fn a_test_the_write_does_not_depend_on_guards_nothing() {
                 "Doc.move",
                 10,
                 vec![tx(
-                    "ReadCommitted",
+                    "read_committed",
                     11,
                     vec![
                         json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"id": "id"},
@@ -668,7 +668,7 @@ fn a_serializable_create_can_leak_its_id_before_it_commits() {
             name,
             line,
             vec![tx(
-                "ReadCommitted",
+                "read_committed",
                 line + 1,
                 vec![
                     json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"id": "id"},
@@ -686,7 +686,7 @@ fn a_serializable_create_can_leak_its_id_before_it_commits() {
             process(
                 "Doc.create",
                 1,
-                vec![tx("Serializable", 2, vec![create(3)])],
+                vec![tx("serializable", 2, vec![create(3)])],
             ),
             step("Doc.finish", 10, "DONE"),
             step("Doc.void", 20, "VOID"),
@@ -711,7 +711,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 3,
+        "ir": 4,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -730,7 +730,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
                 json!({"op": "if", "cond": {"not": {"matched": "started"}}, "at": at(12),
                        "then": [{"op": "throw", "at": at(13)}]}),
                 json!({"op": "for_each", "bind": "g", "at": at(14), "body": [
-                    tx("ReadCommitted", 15, vec![
+                    tx("read_committed", 15, vec![
                         json!({"op": "for_each", "bind": "i", "at": at(16), "body": [
                             json!({"op": "if", "cond": "opaque", "at": at(17),
                                    "then": [write(by_id("id"), json!({"in": ["OPEN"]}), "HELD", 18)],
@@ -761,7 +761,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
 /// `Acct` with the promises and processes given.
 fn acct(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 3,
+        "ir": 4,
         "entities": [{
             "name": "Acct",
             "status": {"field": "status", "enum": "AcctStatus", "at": "prisma/schema.prisma:20:3"},
@@ -914,7 +914,7 @@ fn a_user_promise_is_checked_on_the_committed_row() {
                 vec![
                     throw_if(cmp(json!("amt"), "<=", json!(0)), 11),
                     tx(
-                        "ReadCommitted",
+                        "read_committed",
                         12,
                         vec![
                             json!({"op": "lock", "kind": "row", "entity": "Acct", "row": {"id": "id"},
@@ -1049,7 +1049,7 @@ fn a_comparison_on_a_read_that_found_no_row_is_false() {
                 vec![
                     throw_if(cmp(json!("amt"), "<=", json!(0)), 11),
                     tx(
-                        "ReadCommitted",
+                        "read_committed",
                         12,
                         vec![
                             json!({"op": "lock", "kind": "row", "entity": "Acct", "row": {"id": "id"},
@@ -1215,7 +1215,7 @@ fn an_uncommitted_value_past_the_range_is_checked_where_it_leaves() {
                 "Acct.batch",
                 10,
                 vec![tx(
-                    "ReadCommitted",
+                    "read_committed",
                     11,
                     vec![
                         acct_write(json!("any"), json!([]), json!({"sub": 5}), 12),
@@ -1293,6 +1293,7 @@ fn conform_lines(ir: &Ir, lines: &[String]) -> anabasis::conform::Report {
         std::path::Path::new(TRACE_ROOT),
         &events,
         &anabasis::conform::Options {
+            database: &anabasis::adapter::postgres::POSTGRES,
             everystate: std::env::var_os("ANABASIS_EVERYSTATE")
                 .map(Into::into)
                 .unwrap_or_else(|| "everystate".into()),
@@ -1557,7 +1558,7 @@ fn conform_takes_the_commit_pause_of_a_transaction_that_may_create() {
             "Doc.ensure",
             10,
             vec![tx(
-                "ReadCommitted",
+                "read_committed",
                 11,
                 vec![
                     read("d", "id", 12),
@@ -1861,7 +1862,7 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
             "Doc.open",
             10,
             vec![tx(
-                "ReadCommitted",
+                "read_committed",
                 11,
                 vec![write(by_id("id"), json!("any"), "OPEN", 12)],
             )],
