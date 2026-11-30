@@ -1,0 +1,33 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+#
+# Before refinement (#24) this twin was a false alarm: a top-up of 6 on a
+# balance of 1 makes 7, outside the range -2..6, uncommitted, and the model
+# could not follow the run to its rollback. Refinement follows it there.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "n/a"
+why = "Voucher has no status enum."
+
+[promises.transition-is-guarded]
+verdict = "n/a"
+why = "Voucher has no status enum."
+
+[promises.no-stale-transition]
+verdict = "n/a"
+why = "Voucher has no status enum."
+
+[promises.no-dead-state]
+verdict = "n/a"
+why = "Voucher has no status enum."
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "Voucher has no status enum."
+
+[user.balance-within-limit]
+verdict = "holds"
