@@ -1,0 +1,79 @@
+{
+  "ir": 1,
+  "entities": [
+    { "name": "Shipment", "status": {"field": "status", "enum": "ShipmentStatus", "at": "prisma/schema.prisma:23:3"},
+      "default": "LABEL_CREATED", "terminal": ["DELIVERED", "RETURNED", "LOST"],
+      "states": [
+        {"name": "LABEL_CREATED", "at": "prisma/schema.prisma:11:3"},
+        {"name": "IN_TRANSIT", "at": "prisma/schema.prisma:12:3"},
+        {"name": "OUT_FOR_DELIVERY", "at": "prisma/schema.prisma:13:3"},
+        {"name": "DELIVERED", "at": "prisma/schema.prisma:14:3"},
+        {"name": "RETURNED", "at": "prisma/schema.prisma:15:3"},
+        {"name": "LOST", "at": "prisma/schema.prisma:16:3"}
+      ] }
+  ],
+  "processes": [
+    { "id": "CarrierEventsProcessor.process", "trigger": {"kind": "bullmq", "queue": "carrier-events"},
+      "at": "src/shipments/carrier-events.processor.ts:18:3",
+      "body": [
+        { "op": "if", "cond": "opaque", "at": "src/shipments/carrier-events.processor.ts:24:7",
+          "via": ["src/shipments/carrier-events.processor.ts:19:11"],
+          "then": [
+            { "op": "write", "entity": "Shipment", "row": {"trackingCode": "job.data.trackingCode"},
+              "where": {"in": ["LABEL_CREATED"]}, "to": "IN_TRANSIT", "on_no_match": "noop",
+              "at": "src/shipments/shipment-transitions.ts:20:27",
+              "via": ["src/shipments/carrier-events.processor.ts:19:11", "src/shipments/carrier-events.processor.ts:25:15"] }
+          ],
+          "else": [
+            { "op": "if", "cond": "opaque", "at": "src/shipments/carrier-events.processor.ts:27:7",
+              "via": ["src/shipments/carrier-events.processor.ts:19:11"],
+              "then": [
+                { "op": "write", "entity": "Shipment", "row": {"trackingCode": "job.data.trackingCode"},
+                  "where": {"in": ["IN_TRANSIT"]}, "to": "OUT_FOR_DELIVERY", "on_no_match": "noop",
+                  "at": "src/shipments/shipment-transitions.ts:20:27",
+                  "via": ["src/shipments/carrier-events.processor.ts:19:11", "src/shipments/carrier-events.processor.ts:28:15"] }
+              ],
+              "else": [
+                { "op": "if", "cond": "opaque", "at": "src/shipments/carrier-events.processor.ts:30:7",
+                  "via": ["src/shipments/carrier-events.processor.ts:19:11"],
+                  "then": [
+                    { "op": "write", "entity": "Shipment", "row": {"trackingCode": "job.data.trackingCode"},
+                      "where": {"in": ["IN_TRANSIT", "OUT_FOR_DELIVERY"]}, "to": "DELIVERED", "on_no_match": "noop",
+                      "at": "src/shipments/carrier-events.processor.ts:32:15",
+                      "via": ["src/shipments/carrier-events.processor.ts:19:11"] }
+                  ],
+                  "else": [
+                    { "op": "if", "cond": "opaque", "at": "src/shipments/carrier-events.processor.ts:37:7",
+                      "via": ["src/shipments/carrier-events.processor.ts:19:11"],
+                      "then": [
+                        { "op": "write", "entity": "Shipment", "row": {"trackingCode": "job.data.trackingCode"},
+                          "where": {"in": ["IN_TRANSIT", "OUT_FOR_DELIVERY"]}, "to": "RETURNED", "on_no_match": "noop",
+                          "at": "src/shipments/shipment-transitions.ts:20:27",
+                          "via": ["src/shipments/carrier-events.processor.ts:19:11", "src/shipments/carrier-events.processor.ts:38:15"] }
+                      ] }
+                  ] }
+              ] }
+          ] }
+      ] },
+    { "id": "CarrierWebhookController.receive", "trigger": {"kind": "http", "route": "POST /webhooks/carrier"},
+      "at": "src/shipments/carrier-webhook.controller.ts:13:3", "body": [] },
+    { "id": "ShipmentsController.create", "trigger": {"kind": "http", "route": "POST /shipments"},
+      "at": "src/shipments/shipments.controller.ts:11:3",
+      "body": [
+        { "op": "create", "entity": "Shipment", "status": "LABEL_CREATED",
+          "at": "src/shipments/shipments.controller.ts:12:12" }
+      ] },
+    { "id": "ShipmentsController.markLost", "trigger": {"kind": "http", "route": "POST /shipments/:trackingCode/lost"},
+      "at": "src/shipments/shipments.controller.ts:22:3",
+      "body": [
+        { "op": "write", "entity": "Shipment", "row": {"trackingCode": "trackingCode"},
+          "where": {"in": ["IN_TRANSIT"]}, "to": "LOST", "on_no_match": "noop",
+          "at": "src/shipments/shipment-transitions.ts:20:27", "via": ["src/shipments/shipments.controller.ts:23:17"] }
+      ] }
+  ],
+  "transition_tables": [
+    { "name": "SHIPMENT_PREDECESSORS", "entity": "Shipment", "at": "src/shipments/shipment-transitions.ts:5:14",
+      "predecessors": {"LABEL_CREATED": [], "IN_TRANSIT": ["LABEL_CREATED"], "OUT_FOR_DELIVERY": ["IN_TRANSIT"], "DELIVERED": ["OUT_FOR_DELIVERY"], "RETURNED": ["IN_TRANSIT", "OUT_FOR_DELIVERY"], "LOST": ["IN_TRANSIT"]} }
+  ],
+  "uncovered": []
+}

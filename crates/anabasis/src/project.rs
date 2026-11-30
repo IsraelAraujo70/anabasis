@@ -1,0 +1,478 @@
+//! Loads a project: its Prisma schema, `anabasis.toml`, and every TypeScript
+//! source file, parsed and scoped with oxc, with imports resolved to files.
+//!
+//! All ASTs live in one arena for the whole extraction, so values in the
+//! interpreter can point straight at nodes in any file.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use miette::{IntoDiagnostic, LabeledSpan, NamedSource, Report, WrapErr, miette};
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{
+    Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier, ModuleExportName,
+    Program, Statement,
+};
+use oxc_parser::Parser;
+use oxc_resolver::{ResolveOptions, Resolver, TsconfigDiscovery};
+use oxc_semantic::{Semantic, SemanticBuilder, SymbolId};
+use oxc_span::{SourceType, Span};
+
+use crate::config::{self, Config};
+use crate::ir::Loc;
+use crate::schema::{self, Schema};
+
+pub type FileId = usize;
+
+pub struct SourceFile<'a> {
+    /// Relative to the project root, with `/` separators.
+    pub rel: String,
+    pub text: &'a str,
+    pub program: &'a Program<'a>,
+    pub semantic: Semantic<'a>,
+    line_starts: Vec<usize>,
+    /// Local binding of each import.
+    pub imports: HashMap<SymbolId, Import>,
+    /// Exported name to what it refers to.
+    pub exports: HashMap<String, Export>,
+    /// `export * from '...'`.
+    pub star_exports: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Import {
+    pub specifier: String,
+    pub name: ImportName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportName {
+    Named(String),
+    Default,
+    Namespace,
+}
+
+#[derive(Debug, Clone)]
+pub enum Export {
+    Local(SymbolId),
+    From { specifier: String, name: ImportName },
+}
+
+pub struct Project<'a> {
+    pub root: PathBuf,
+    pub schema: Schema,
+    pub schema_rel: String,
+    pub config: Config,
+    pub files: Vec<SourceFile<'a>>,
+    by_path: HashMap<PathBuf, FileId>,
+    resolver: Resolver,
+    resolved: RefCell<HashMap<(FileId, String), Option<FileId>>>,
+}
+
+const SCHEMA_PATH: &str = "prisma/schema.prisma";
+const CONFIG_PATH: &str = "anabasis.toml";
+const SKIPPED_DIRS: [&str; 6] = [
+    "node_modules",
+    "dist",
+    "build",
+    "coverage",
+    ".git",
+    ".turbo",
+];
+
+impl<'a> Project<'a> {
+    pub fn load(allocator: &'a Allocator, root: &Path) -> Result<Project<'a>, Report> {
+        let root = root
+            .canonicalize()
+            .into_diagnostic()
+            .wrap_err_with(|| format!("cannot open project {}", root.display()))?;
+
+        let schema_path = root.join(SCHEMA_PATH);
+        let schema_text = fs::read_to_string(&schema_path)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("cannot read {}", schema_path.display()))?;
+        let schema = schema::parse(&schema_text).map_err(|e| {
+            let offset = line_offset(&schema_text, e.line);
+            miette!(
+                labels = vec![LabeledSpan::at_offset(offset, "here")],
+                "{}",
+                e.message
+            )
+            .with_source_code(NamedSource::new(SCHEMA_PATH, schema_text.clone()))
+        })?;
+
+        // A schema split over several files would hide models from the reader.
+        let mut others = Vec::new();
+        collect_prisma_files(&root.join("prisma"), &mut others);
+        others.retain(|p| p != &schema_path);
+        if let Some(other) = others.first() {
+            return Err(miette!(
+                "{} is part of a multi-file Prisma schema, which anabasis does not read yet: only {SCHEMA_PATH} is supported",
+                relative(&root, other)
+            ));
+        }
+
+        let config_path = root.join(CONFIG_PATH);
+        let config = match fs::read_to_string(&config_path) {
+            Ok(text) => config::parse(&text).map_err(|e| {
+                let labels = e
+                    .span()
+                    .map(|s| vec![LabeledSpan::at(s, "here")])
+                    .unwrap_or_default();
+                miette!(labels = labels, "{}", e.message())
+                    .with_source_code(NamedSource::new(CONFIG_PATH, text.clone()))
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+            Err(e) => {
+                return Err(e)
+                    .into_diagnostic()
+                    .wrap_err_with(|| format!("cannot read {}", config_path.display()));
+            }
+        };
+
+        // The generated Prisma client is not the project's code.
+        let skipped: Vec<PathBuf> = schema
+            .generator_outputs
+            .iter()
+            .filter_map(|out| schema_path.parent().map(|p| normalize(&p.join(out))))
+            .collect();
+        let mut paths = Vec::new();
+        collect_sources(&root, &skipped, &mut paths)?;
+        paths.sort();
+
+        let mut files = Vec::new();
+        let mut by_path = HashMap::new();
+        for path in paths {
+            let text = fs::read_to_string(&path)
+                .into_diagnostic()
+                .wrap_err_with(|| format!("cannot read {}", path.display()))?;
+            let rel = relative(&root, &path);
+            let file = parse_file(allocator, rel, text, &path)?;
+            by_path.insert(path, files.len());
+            files.push(file);
+        }
+
+        let resolver = Resolver::new(ResolveOptions {
+            extensions: [
+                ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json",
+            ]
+            .map(String::from)
+            .into(),
+            extension_alias: vec![
+                (
+                    ".js".into(),
+                    vec![".ts".into(), ".tsx".into(), ".js".into()],
+                ),
+                (".mjs".into(), vec![".mts".into(), ".mjs".into()]),
+                (".cjs".into(), vec![".cts".into(), ".cjs".into()]),
+            ],
+            condition_names: vec!["node".into(), "import".into()],
+            tsconfig: Some(TsconfigDiscovery::Auto),
+            ..ResolveOptions::default()
+        });
+
+        Ok(Project {
+            root,
+            schema,
+            schema_rel: SCHEMA_PATH.into(),
+            config,
+            files,
+            by_path,
+            resolver,
+            resolved: RefCell::new(HashMap::new()),
+        })
+    }
+
+    /// The project file an import specifier points at, or `None` for a
+    /// package or anything outside the project (including the generated
+    /// Prisma client).
+    pub fn resolve(&self, from: FileId, specifier: &str) -> Option<FileId> {
+        let key = (from, specifier.to_owned());
+        if let Some(hit) = self.resolved.borrow().get(&key) {
+            return *hit;
+        }
+        let dir = self.root.join(&self.files[from].rel);
+        let dir = dir.parent().unwrap_or(&self.root);
+        let found = self
+            .resolver
+            .resolve(dir, specifier)
+            .ok()
+            .and_then(|r| r.path().canonicalize().ok())
+            .and_then(|p| self.by_path.get(&p).copied());
+        self.resolved.borrow_mut().insert(key, found);
+        found
+    }
+
+    pub fn loc(&self, file: FileId, offset: u32) -> Loc {
+        let f = &self.files[file];
+        let offset = offset as usize;
+        let line = f.line_starts.partition_point(|&start| start <= offset);
+        let start = f.line_starts[line - 1];
+        let column = f.text[start..offset.min(f.text.len())].chars().count() + 1;
+        Loc {
+            file: f.rel.clone(),
+            line: u32::try_from(line).unwrap_or(u32::MAX),
+            column: u32::try_from(column).unwrap_or(u32::MAX),
+        }
+    }
+
+    pub fn span_text(&self, file: FileId, span: Span) -> &'a str {
+        let text = self.files[file].text;
+        &text[span.start as usize..(span.end as usize).min(text.len())]
+    }
+}
+
+fn parse_file<'a>(
+    allocator: &'a Allocator,
+    rel: String,
+    text: String,
+    path: &Path,
+) -> Result<SourceFile<'a>, Report> {
+    let text: &'a str = allocator.alloc_str(&text);
+    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
+    let parsed = Parser::new(allocator, text, source_type).parse();
+    if let Some(error) = parsed.diagnostics.into_iter().next() {
+        let rendered = error.render_with_source_code(oxc_diagnostics::NamedSource::new(
+            rel.clone(),
+            text.to_owned(),
+        ));
+        return Err(miette!("cannot parse {rel}\n{rendered}"));
+    }
+    let program: &'a Program<'a> = allocator.alloc(parsed.program);
+    let semantic = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .build(program)
+        .semantic;
+    let mut line_starts = vec![0];
+    line_starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
+
+    let mut imports = HashMap::new();
+    let mut exports = HashMap::new();
+    let mut star_exports = Vec::new();
+    for stmt in &program.body {
+        match stmt {
+            Statement::ImportDeclaration(decl) => {
+                let specifier = decl.source.value.as_str().unwrap_or_default().to_owned();
+                for spec in decl.specifiers.iter().flatten() {
+                    let (local, name) = match spec {
+                        ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                            (&s.local, ImportName::Named(export_name(&s.imported)))
+                        }
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                            (&s.local, ImportName::Default)
+                        }
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                            (&s.local, ImportName::Namespace)
+                        }
+                    };
+                    if let Some(symbol) = local.symbol_id.get() {
+                        imports.insert(
+                            symbol,
+                            Import {
+                                specifier: specifier.clone(),
+                                name,
+                            },
+                        );
+                    }
+                }
+            }
+            Statement::ExportDeclaration(decl) => {
+                for (name, symbol) in declared_symbols(&decl.declaration) {
+                    exports.insert(name, Export::Local(symbol));
+                }
+            }
+            Statement::ExportNamedDeclaration(decl) => {
+                for spec in &decl.specifiers {
+                    let local = export_name(&spec.local);
+                    let symbol = semantic.scoping().get_root_binding(local.as_str().into());
+                    if let Some(symbol) = symbol {
+                        exports.insert(export_name(&spec.exported), Export::Local(symbol));
+                    }
+                }
+            }
+            Statement::ExportFromDeclaration(decl) => {
+                let specifier = decl.source.value.as_str().unwrap_or_default().to_owned();
+                for spec in &decl.specifiers {
+                    let local = export_name(&spec.local);
+                    let name = if local == "default" {
+                        ImportName::Default
+                    } else {
+                        ImportName::Named(local)
+                    };
+                    exports.insert(
+                        export_name(&spec.exported),
+                        Export::From {
+                            specifier: specifier.clone(),
+                            name,
+                        },
+                    );
+                }
+            }
+            Statement::ExportAllDeclaration(decl) => {
+                let specifier = decl.source.value.as_str().unwrap_or_default().to_owned();
+                match &decl.exported {
+                    Some(name) => {
+                        exports.insert(
+                            export_name(name),
+                            Export::From {
+                                specifier,
+                                name: ImportName::Namespace,
+                            },
+                        );
+                    }
+                    None => star_exports.push(specifier),
+                }
+            }
+            Statement::ExportDefaultDeclaration(decl) => {
+                let symbol = match &decl.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                        f.id.as_ref().and_then(|id| id.symbol_id.get())
+                    }
+                    ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                        c.id.as_ref().and_then(|id| id.symbol_id.get())
+                    }
+                    other => other.as_expression().and_then(|e| {
+                        let id = e.get_identifier_reference()?;
+                        semantic
+                            .scoping()
+                            .get_reference(id.reference_id.get()?)
+                            .symbol_id()
+                    }),
+                };
+                if let Some(symbol) = symbol {
+                    exports.insert("default".into(), Export::Local(symbol));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(SourceFile {
+        rel,
+        text,
+        program,
+        semantic,
+        line_starts,
+        imports,
+        exports,
+        star_exports,
+    })
+}
+
+fn declared_symbols(decl: &Declaration<'_>) -> Vec<(String, SymbolId)> {
+    let mut out = Vec::new();
+    let mut push = |id: Option<&oxc_ast::ast::BindingIdentifier<'_>>| {
+        if let Some(id) = id
+            && let Some(symbol) = id.symbol_id.get()
+        {
+            out.push((id.name.as_str().to_owned(), symbol));
+        }
+    };
+    match decl {
+        Declaration::VariableDeclaration(v) => {
+            for d in &v.declarations {
+                for id in d.id.get_binding_identifiers() {
+                    push(Some(id));
+                }
+            }
+        }
+        Declaration::FunctionDeclaration(f) => push(f.id.as_ref()),
+        Declaration::ClassDeclaration(c) => push(c.id.as_ref()),
+        Declaration::TSEnumDeclaration(e) => push(Some(&e.id)),
+        Declaration::TSInterfaceDeclaration(i) => push(Some(&i.id)),
+        Declaration::TSTypeAliasDeclaration(t) => push(Some(&t.id)),
+        _ => {}
+    }
+    out
+}
+
+pub fn export_name(name: &ModuleExportName<'_>) -> String {
+    match name {
+        ModuleExportName::IdentifierName(n) => n.name.as_str().to_owned(),
+        ModuleExportName::IdentifierReference(n) => n.name.as_str().to_owned(),
+        ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or_default().to_owned(),
+    }
+}
+
+fn collect_sources(dir: &Path, skipped: &[PathBuf], out: &mut Vec<PathBuf>) -> Result<(), Report> {
+    let entries = fs::read_dir(dir)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("cannot list {}", dir.display()))?;
+    for entry in entries {
+        let path = entry.into_diagnostic()?.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if path.is_dir() {
+            if SKIPPED_DIRS.contains(&name) || skipped.contains(&normalize(&path)) {
+                continue;
+            }
+            collect_sources(&path, skipped, out)?;
+        } else if is_source(name) {
+            out.push(path.canonicalize().into_diagnostic()?);
+        }
+    }
+    Ok(())
+}
+
+fn collect_prisma_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_prisma_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "prisma") {
+            out.push(path.canonicalize().unwrap_or(path));
+        }
+    }
+}
+
+/// TypeScript the application runs: not declarations, not tests.
+fn is_source(name: &str) -> bool {
+    let ts = [".ts", ".tsx", ".mts", ".cts"]
+        .iter()
+        .any(|ext| name.ends_with(ext));
+    let declaration =
+        name.ends_with(".d.ts") || name.ends_with(".d.mts") || name.ends_with(".d.cts");
+    let test = [".spec.", ".test.", ".e2e-spec."]
+        .iter()
+        .any(|marker| name.contains(marker));
+    ts && !declaration && !test
+}
+
+/// Resolves `.` and `..` without touching the file system (the generated
+/// client may not exist yet).
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn line_offset(text: &str, line: u32) -> usize {
+    text.split_inclusive('\n')
+        .take(line.saturating_sub(1) as usize)
+        .map(str::len)
+        .sum()
+}

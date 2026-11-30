@@ -1,0 +1,103 @@
+import { Body, Controller, Param, Post } from '@nestjs/common';
+import { OnEvent } from '@nestjs/event-emitter';
+import { Prisma } from '../generated/prisma/client.js';
+import { OrderStatus } from '../generated/prisma/enums.js';
+import { PrismaService } from '../prisma.service.js';
+import { OrdersService } from './orders.service.js';
+
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Patterns from the second review round. */
+@Controller('round-two')
+export class RoundTwoController {
+  static allowed: OrderStatus[] = [OrderStatus.PAID];
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly orders: OrdersService,
+  ) {}
+
+  /** `race` settles before the write finishes. */
+  @Post(':id/race')
+  async race(@Param('id') id: string) {
+    await Promise.race([this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } }), delay(10)]); // uncovered: any
+  }
+
+  /** A helper inside `Promise.all` starts a write it does not await. */
+  @Post(':id/fire')
+  async fire(@Param('id') id: string) {
+    await Promise.all([this.fireAndForget(id)]);
+  }
+
+  /** A finally that returns discards the guard's throw. */
+  @Post(':id/finally')
+  async withFinally(@Param('id') id: string, @Body() body: { force: boolean }) {
+    const order = await this.prisma.order.findUniqueOrThrow({ where: { id } });
+    this.checkPaidFinally(order, body.force);
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+  }
+
+  /** A delegate picked by index, by destructuring, by assignment; a closure under a spread. */
+  @Post(':id/picked')
+  async picked(@Param('id') id: string, @Body() body: { flag: boolean; extra: object }) {
+    const d = (body.flag ? [this.prisma.order] : [this.prisma.customer])[0];
+    await d.update({ where: { id }, data: { status: OrderStatus.PAID } }); // uncovered: any
+    const [e] = body.flag ? [this.prisma.order] : [this.prisma.customer];
+    await e.update({ where: { id }, data: { status: OrderStatus.SHIPPED } }); // uncovered: any
+    let repo;
+    ({ repo } = { repo: this.prisma.order });
+    await repo.update({ where: { id }, data: { status: OrderStatus.DELIVERED } }); // uncovered: any
+    const h = { cancel: () => this.orders.setStatus(id, OrderStatus.CANCELLED), ...body.extra };
+    await h.cancel(); // uncovered: any
+  }
+
+  /** Query arguments the extractor cannot see may leave the status out. */
+  @Post(':id/opaque-query')
+  async opaqueQuery(@Param('id') id: string, @Body() body: { q: object }) {
+    const order = await this.prisma.order.findUniqueOrThrow(body.q as never);
+    if (order.status === OrderStatus.CANCELLED) throw new Error('cancelled'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+  }
+
+  /** A fragment picked at run time. */
+  @Post(':id/fragment')
+  fragment(@Param('id') id: string, @Body() body: { alt: boolean }) {
+    const table = body.alt ? Prisma.raw('"Order"') : Prisma.raw('"Customer"');
+    return this.prisma.$executeRaw`UPDATE ${table} SET status = 'CANCELLED' WHERE id = ${id}`; // uncovered: any
+  }
+
+  /** A shared static list that grows. */
+  @Post(':id/static-list')
+  async staticList(@Param('id') id: string) {
+    RoundTwoController.allowed.push(OrderStatus.CANCELLED);
+    const order = await this.prisma.order.findUniqueOrThrow({ where: { id } });
+    if (!RoundTwoController.allowed.includes(order.status)) throw new Error('no'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+  }
+
+  /** A getter that returns a delegate. */
+  @Post(':id/getter')
+  async getter(@Param('id') id: string) {
+    await this.repoOf.update({ where: { id }, data: { status: OrderStatus.SHIPPED } }); // expect: {"op": "write", "to": "SHIPPED"}
+  }
+
+  /** A decorated field holding a handler. */
+  @OnEvent('order.cancel')
+  handle = async (id: string) => this.orders.setStatus(id, OrderStatus.CANCELLED); // uncovered: only
+
+  private get repoOf() {
+    return this.prisma.order;
+  }
+
+  private async fireAndForget(id: string) {
+    this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } }); // uncovered: any
+  }
+
+  private checkPaidFinally(order: { status: OrderStatus }, force: boolean) {
+    try {
+      if (order.status !== OrderStatus.PAID) throw new Error('not paid'); // expect: none
+    } finally {
+      if (force) return;
+    }
+  }
+}

@@ -67,9 +67,9 @@ User-written promises (about counters or balances) arrive in M4.
 | consumer (Kafka, BullMQ) and webhook | a process with repeated and out-of-order delivery |
 | cron | a process that fires at any time |
 
-Configurable per project in `anabasis.toml`: transaction wrapper names,
-helpers that write status, and which statuses are terminal when the schema
-does not say.
+Configurable per project in `anabasis.toml`: transaction wrapper names and
+which statuses are terminal. Helpers that write status need no configuration:
+the extractor inlines them (with `via` in the IR).
 
 **Out of v1:** liveness promises, exact monetary values, other ORMs, other
 frameworks, automatic refinement of the abstraction.
@@ -78,7 +78,7 @@ frameworks, automatic refinement of the abstraction.
 
 ```text
 TypeScript + schema.prisma + promises
-   │  oxc_parser, oxc_semantic, oxc_resolver, oxc_cfg
+   │  oxc_parser, oxc_semantic, oxc_resolver
    ▼
 Pattern extractor
    ▼
@@ -101,9 +101,11 @@ tests: the extractor is tested up to the IR, the generator from the IR.
 
 - **Rust**, a CLI with `clap`, `serde` / `serde_json`, and `miette` for errors
   that point at the TypeScript.
-- **Reading TypeScript: oxc** (`oxc_parser`, `oxc_semantic`, `oxc_resolver`,
-  `oxc_cfg`): parser, scope analysis, import resolution and control-flow graph.
-  It has **no type checker**.
+- **Reading TypeScript: oxc** (`oxc_parser`, `oxc_semantic`, `oxc_resolver`):
+  parser, scope analysis and import resolution. It has **no type checker**.
+  `oxc_cfg` turned out unnecessary in M1: the IR is structured, and the
+  extractor walks the AST. oxc 0.161 needs Rust 1.98, the workspace's
+  `rust-version`.
 - **Types:** there is no mature TypeScript type checker in Rust (`stc` was
   archived in January 2024; `ezno` is experimental). Do not write one. Resolve
   through syntax, imports and the Prisma schema; if a real case needs a type,
@@ -142,10 +144,12 @@ previous one red.
   their fixed twins, an expectation file per project, and an integration test
   per case that reproduces the bug on a real Postgres and shows the fixed twin
   does not have it. The corpus is the acceptance test of the whole project.
-- **M1, extraction.** *In progress.* `anabasis extract <project>` prints the IR
-  as JSON and a Mermaid diagram per entity. Acceptance: the IR of every corpus
-  project matches an expected IR reviewed by hand, and the not-covered list is
-  right.
+- **M1, extraction.** *Done (PR #4).* `anabasis extract <project>` prints the
+  IR as JSON, or a Mermaid diagram per entity with `--format mermaid`.
+  Acceptance: the IR of every corpus project matches its hand-written
+  `expected-ir.json`, the not-covered list matches `expected.toml`, and a
+  fixture of unrecognized patterns fails the build if any of them comes out
+  silently. No case needed types, so tsgo was not used.
 - **M2, TLA+ and checking.** `anabasis check <project>` generates `.tla` and
   `.cfg`, runs the checker and translates the counterexample to file:line.
   Acceptance: on buggy twins it reports the expected promise; fixed twins pass;
@@ -168,8 +172,11 @@ previous one red.
 ## Risks, most serious first
 
 1. **Breaking the contract silently.** An unrecognized pattern that vanishes
-   from the model. Defence: every AST node that touches a tracked entity and
-   matches no pattern goes to the not-covered list, and the corpus tests it.
+   from the model. Defence: what the extractor cannot follow becomes `havoc`
+   or a write of any status plus a not-covered entry; a write no entry point
+   reaches is listed as not covered; `crates/anabasis/tests/unrecognized.rs`
+   holds one line per known pattern and fails on any that comes out
+   silently.
 2. **False alarms.** If most findings come from the simplification, nobody uses
    it. Defence: "zero false alarms on the corpus" and the interleaved trace in
    the report.
@@ -209,4 +216,5 @@ previous one red.
 | A transaction is one atomic step | Replaced: only `Serializable` is; otherwise statements stay separate steps and the transaction adds locks and rollback ([ir.md](ir.md#what-the-corpus-changed)) | 2026-11-30, from case 02 |
 | Prisma schema parser: own or reused | Own | 2026-11-30 |
 | Project and binary name | `anabasis` | 2026-11-30 |
+| IR shape after writing the extractor | IR v1: `via` is the call stack, no `return` (early returns restructured), rows name their unique field, `read_many` is a step, new `havoc` op ([ir.md](ir.md#what-changed-from-v0-and-why)) | 2026-11-30, M1 |
 | Where user promises are written | Open, before M4 | |

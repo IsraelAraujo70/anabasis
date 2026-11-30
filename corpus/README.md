@@ -12,7 +12,9 @@ Each project holds:
   statuses are terminal, which functions wrap `$transaction`);
 - `expected.toml`, the verdict anabasis must give for each promise, with the
   file and line a counterexample may end at, what it must list as not covered,
-  and real problems the v1 abstraction knows it cannot see.
+  and real problems the v1 abstraction knows it cannot see;
+- `expected-ir.json`, the [IR](../docs/ir.md) `anabasis extract` must produce,
+  written and reviewed by hand (never copied from the extractor's output).
 
 Each case has `scenario.test.ts`, which runs both twins against a real
 Postgres and shows the bug happening in `buggy/` and not in `fixed/`.
@@ -81,12 +83,15 @@ pnpm test                     # generates the Prisma clients, then runs every sc
 `CORPUS_DATABASE_URL` points the scenarios at another server. `cargo test`
 at the repository root checks `expected.toml` against the code (every line it
 cites contains its snippet, every status exists, every promise is broken by
-some case) without a database.
+some case), checks that the extractor produces every `expected-ir.json` and
+lists exactly the `uncovered` of `expected.toml`, without a database.
 
 ## Adding a case
 
 A new pattern enters v1 only with a case here. A case needs both twins, a
 scenario whose expected outcome differs between them (so it fails if either
-twin is swapped for the other), and an `expected.toml` whose every location is
-checked by `cargo test`. Domains stay generic (orders, payments, bookings,
+twin is swapped for the other), an `expected.toml` whose every location is
+checked by `cargo test`, and an `expected-ir.json` per twin, written by hand
+first; when the extractor disagrees, decide against the code which one is
+wrong. Domains stay generic (orders, payments, bookings,
 tickets).

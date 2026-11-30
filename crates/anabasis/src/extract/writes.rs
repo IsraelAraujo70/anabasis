@@ -1,0 +1,160 @@
+//! Properties the application writes in memory, anywhere.
+//!
+//! A status the code read can be overwritten in memory before it is tested
+//! (`order.status = X`), through any alias (`copy.order.status = X`,
+//! `Object.assign(row, patch)`), in any file. Following every alias is a lost
+//! cause; this module answers a simpler question for the whole project: is a
+//! property with this name ever written? When it is, the extractor stops
+//! trusting values of that property: a status test on a read becomes opaque,
+//! a name through that property becomes unknown, an object that could gain
+//! it is opaque. Writes to `this.<field>` are left out: a row is never a
+//! class instance.
+
+use std::collections::HashSet;
+
+use oxc_ast::ast::{
+    AssignmentExpression, AssignmentTarget, CallExpression, Expression, ForInStatement,
+    ForOfStatement, ForStatementLeft, MemberExpression, SimpleAssignmentTarget, UnaryExpression,
+    UnaryOperator, UpdateExpression,
+};
+use oxc_ast_visit::{Visit, walk};
+
+use crate::project::Project;
+
+#[derive(Debug, Default)]
+pub(crate) struct WriteSet {
+    props: HashSet<String>,
+    /// Some write whose property the extractor cannot name.
+    dynamic: bool,
+}
+
+impl WriteSet {
+    pub fn of(p: &Project<'_>) -> WriteSet {
+        let mut finder = Finder(WriteSet::default());
+        for file in &p.files {
+            finder.visit_program(file.program);
+        }
+        finder.0
+    }
+
+    /// Whether a property with this name may be written somewhere.
+    pub fn writes(&self, prop: &str) -> bool {
+        self.dynamic || self.props.contains(prop)
+    }
+}
+
+struct Finder(WriteSet);
+
+impl Finder {
+    fn member(&mut self, m: &MemberExpression<'_>) {
+        if matches!(m.object(), Expression::ThisExpression(_)) {
+            return;
+        }
+        match m {
+            MemberExpression::StaticMemberExpression(s) => {
+                self.0.props.insert(s.property.name.as_str().to_owned());
+            }
+            MemberExpression::ComputedMemberExpression(c) => match &c.expression {
+                Expression::StringLiteral(s) => {
+                    self.0
+                        .props
+                        .insert(s.value.as_str().unwrap_or_default().to_owned());
+                }
+                _ => self.0.dynamic = true,
+            },
+            MemberExpression::PrivateFieldExpression(_) => {}
+        }
+    }
+
+    fn simple_target(&mut self, t: &SimpleAssignmentTarget<'_>) {
+        if let Some(m) = t.as_member_expression() {
+            self.member(m);
+        }
+    }
+
+    fn target(&mut self, t: &AssignmentTarget<'_>) {
+        match t {
+            AssignmentTarget::ArrayAssignmentTarget(_)
+            | AssignmentTarget::ObjectAssignmentTarget(_) => {
+                // Destructuring into members: name them if they are plain, else give up.
+                let mut inner = TargetMembers(self);
+                inner.visit_assignment_target(t);
+            }
+            other => {
+                if let Some(simple) = other.as_simple_assignment_target() {
+                    self.simple_target(simple);
+                }
+            }
+        }
+    }
+}
+
+struct TargetMembers<'f>(&'f mut Finder);
+
+impl<'a> Visit<'a> for TargetMembers<'_> {
+    fn visit_simple_assignment_target(&mut self, it: &SimpleAssignmentTarget<'a>) {
+        self.0.simple_target(it);
+    }
+}
+
+impl<'a> Visit<'a> for Finder {
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        self.target(&it.left);
+        walk::walk_assignment_expression(self, it);
+    }
+
+    fn visit_update_expression(&mut self, it: &UpdateExpression<'a>) {
+        self.simple_target(&it.argument);
+        walk::walk_update_expression(self, it);
+    }
+
+    fn visit_unary_expression(&mut self, it: &UnaryExpression<'a>) {
+        if it.operator == UnaryOperator::Delete
+            && let Some(m) = it.argument.get_inner_expression().as_member_expression()
+        {
+            self.member(m);
+        }
+        walk::walk_unary_expression(self, it);
+    }
+
+    fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        if !matches!(it.left, ForStatementLeft::VariableDeclaration(_))
+            && let Some(t) = it.left.as_assignment_target()
+        {
+            self.target(t);
+        }
+        walk::walk_for_of_statement(self, it);
+    }
+
+    fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+        if !matches!(it.left, ForStatementLeft::VariableDeclaration(_))
+            && let Some(t) = it.left.as_assignment_target()
+        {
+            self.target(t);
+        }
+        walk::walk_for_in_statement(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        // Writes whose property is data: Object.assign, defineProperty, Reflect.set.
+        if let Some(m) = it.callee.get_inner_expression().as_member_expression()
+            && let Some(name) = m.static_property_name().and_then(|n| n.as_str())
+        {
+            let object = m.object();
+            let writer = (object.is_specific_id("Object")
+                && matches!(
+                    name,
+                    "assign" | "defineProperty" | "defineProperties" | "setPrototypeOf"
+                ))
+                || (object.is_specific_id("Reflect")
+                    && matches!(
+                        name,
+                        "set" | "defineProperty" | "deleteProperty" | "setPrototypeOf"
+                    ));
+            if writer {
+                self.0.dynamic = true;
+            }
+        }
+        walk::walk_call_expression(self, it);
+    }
+}

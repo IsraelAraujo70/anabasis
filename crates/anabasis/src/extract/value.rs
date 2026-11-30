@@ -1,0 +1,217 @@
+//! Symbolic values: what the interpreter knows about an expression without
+//! running it.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use oxc_ast::ast::{ArrowFunctionExpression, Class, Function};
+
+use super::ops::{BindId, ICond, IRow, Name};
+use crate::ir::Loc;
+use crate::project::FileId;
+
+/// Which connection a statement runs on: the client (autocommit) or the
+/// transaction client of one `$transaction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handle {
+    Client,
+    Tx(u32),
+}
+
+#[derive(Clone)]
+pub enum Value<'a> {
+    /// Anything that is not a database handle, as far as the extractor knows.
+    Unknown,
+    Undefined,
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Template(Rc<Vec<TPart<'a>>>),
+    Array(Rc<Vec<Value<'a>>>),
+    Object(Rc<Obj<'a>>),
+    /// A value rooted at the process inputs or at a bind.
+    Name(Name),
+    /// The `status` of a read or loop element.
+    Status(BindId),
+    /// The row a read returned (or a loop element).
+    Row(Rc<RowVal>),
+    /// What `findMany` returned.
+    Rows {
+        bind: BindId,
+        entity: usize,
+        has_status: bool,
+    },
+    /// What `update`/`updateMany` returned.
+    WriteResult(BindId),
+    /// `count` of an `updateMany`.
+    Count(BindId),
+    Cond(ICond),
+    Db(Handle),
+    /// `prisma.order`: the delegate of a model (by index in the schema).
+    Delegate(Handle, usize),
+    Instance(Rc<Instance<'a>>),
+    Class(ClassRef<'a>),
+    Func(Rc<Func<'a>>),
+    /// A Prisma enum object (`OrderStatus`).
+    Enum(String),
+    /// `Prisma.sql\`...\``.
+    Sql(Rc<Sql<'a>>),
+    /// `prisma[name]` or `prisma.order[name]` with a name only known at run
+    /// time: any model (`None`) or any method of one model.
+    DbDynamic(Handle, Option<usize>),
+    /// One of several values chosen at run time (a condition, a fallback, a
+    /// reassignment), at least one of which reaches the database. Holds the
+    /// candidates the extractor saw, so their database calls count as reached.
+    Reaching(Rc<Vec<Value<'a>>>),
+    /// The `Prisma` namespace of the generated client.
+    PrismaNs,
+    /// A dependency typed by a project interface or abstract class: the
+    /// extractor cannot tell which implementation the container injects.
+    Unresolved(Rc<Unresolved>),
+}
+
+pub struct Unresolved {
+    /// The type's name, for the report.
+    pub name: String,
+    /// Where the type is declared.
+    pub file: FileId,
+    pub symbol: oxc_semantic::SymbolId,
+}
+
+#[derive(Clone)]
+pub enum TPart<'a> {
+    Text(String),
+    Value(Value<'a>),
+}
+
+/// An object literal. Later properties win; `opaque` means a spread of
+/// something unknown came after the properties it may override.
+#[derive(Clone, Default)]
+pub struct Obj<'a> {
+    pub props: Vec<(String, Value<'a>)>,
+    pub opaque: bool,
+}
+
+impl<'a> Obj<'a> {
+    pub fn get(&self, key: &str) -> Value<'a> {
+        match self.props.iter().rev().find(|(k, _)| k == key) {
+            Some((_, v)) => v.clone(),
+            None if self.opaque => Value::Unknown,
+            None => Value::Undefined,
+        }
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.props.iter().any(|(k, _)| k == key)
+    }
+}
+
+pub struct RowVal {
+    pub bind: BindId,
+    pub entity: usize,
+    pub row: IRow,
+    pub has_status: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct ClassRef<'a> {
+    pub file: FileId,
+    pub class: &'a Class<'a>,
+}
+
+impl ClassRef<'_> {
+    pub fn name(&self) -> String {
+        self.class
+            .id
+            .as_ref()
+            .map(|id| id.name.as_str().to_owned())
+            .unwrap_or_else(|| "<anonymous>".into())
+    }
+
+    pub fn key(&self) -> usize {
+        std::ptr::from_ref(self.class) as usize
+    }
+}
+
+pub struct Instance<'a> {
+    pub class: ClassRef<'a>,
+    /// Fields set by an explicit `new` call; `None` for injected instances,
+    /// whose fields come from the constructor's parameter types.
+    pub fields: Option<HashMap<String, Value<'a>>>,
+}
+
+#[derive(Clone, Copy)]
+pub enum FuncKind<'a> {
+    Function(&'a Function<'a>),
+    Arrow(&'a ArrowFunctionExpression<'a>),
+}
+
+pub struct Func<'a> {
+    pub file: FileId,
+    pub kind: FuncKind<'a>,
+    pub this: Value<'a>,
+    /// For a closure, the call sites that led to where it was written; a
+    /// named function or method gets the call sites of its caller instead.
+    pub lexical_via: Option<Rc<Vec<Loc>>>,
+    /// The declared name, for configured transaction wrappers.
+    pub name: Option<String>,
+    /// For a method, the class that declares it (what `super` refers to).
+    pub home: Option<ClassRef<'a>>,
+    /// Leading arguments fixed by `.bind`.
+    pub bound: Vec<Value<'a>>,
+}
+
+impl Func<'_> {
+    pub fn key(&self) -> usize {
+        match self.kind {
+            FuncKind::Function(f) => std::ptr::from_ref(f) as usize,
+            FuncKind::Arrow(f) => std::ptr::from_ref(f) as usize,
+        }
+    }
+}
+
+pub struct Sql<'a> {
+    pub text: String,
+    pub params: Vec<Value<'a>>,
+    /// Built from other fragments (`Prisma.raw`, `Prisma.join`, nested
+    /// `Prisma.sql`): the text is not the statement that runs.
+    pub dynamic: bool,
+}
+
+impl<'a> Value<'a> {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Whether two values are known to be the same, for merging the return
+    /// values of different paths.
+    pub fn same(&self, other: &Value<'a>) -> bool {
+        match (self, other) {
+            (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Num(a), Value::Num(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::Name(a), Value::Name(b)) => a == b,
+            (Value::Status(a), Value::Status(b))
+            | (Value::WriteResult(a), Value::WriteResult(b))
+            | (Value::Count(a), Value::Count(b)) => a == b,
+            (Value::Cond(a), Value::Cond(b)) => a == b,
+            (Value::Db(a), Value::Db(b)) => a == b,
+            (Value::Row(a), Value::Row(b)) => a.bind == b.bind,
+            (Value::Rows { bind: a, .. }, Value::Rows { bind: b, .. }) => a == b,
+            (Value::Delegate(h1, m1), Value::Delegate(h2, m2)) => h1 == h2 && m1 == m2,
+            (Value::DbDynamic(h1, m1), Value::DbDynamic(h2, m2)) => h1 == h2 && m1 == m2,
+            (Value::Enum(a), Value::Enum(b)) => a == b,
+            (Value::Class(a), Value::Class(b)) => a.key() == b.key(),
+            (Value::Instance(a), Value::Instance(b)) => {
+                a.fields.is_none() && b.fields.is_none() && a.class.key() == b.class.key()
+            }
+            (Value::PrismaNs, Value::PrismaNs) => true,
+            _ => false,
+        }
+    }
+}

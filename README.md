@@ -36,14 +36,28 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
 - **M0, corpus**: done. Seven mini backends with planted bugs, their fixed
   twins, expected verdicts, and scenarios that reproduce every bug on a real
   Postgres. See [`corpus/`](corpus/README.md).
-- **M1, extraction** to the IR in [`docs/ir.md`](docs/ir.md): in progress.
+- **M1, extraction**: done. `anabasis extract` turns a project into the
+  [IR](docs/ir.md): every entry point, with services and helpers inlined, down
+  to the status reads, writes and locks, plus what it could not follow. Each
+  corpus project has its IR written by hand, and the tests check the extractor
+  against all fourteen.
 - M2 TLA+ and checking, M3 watch mode, M4 user promises and slicing, M5 trace
   conformance: not started.
+
+## Usage
+
+```sh
+anabasis extract path/to/project                    # the IR, as JSON
+anabasis extract path/to/project --format mermaid   # a state diagram per entity, as Markdown
+```
+
+The project directory holds `prisma/schema.prisma` and `anabasis.toml`
+(terminal statuses, transaction wrappers; see any corpus project).
 
 ## Layout
 
 ```text
-crates/anabasis   the CLI (commands are stubs until M1)
+crates/anabasis   the CLI and the extractor (`check` lands in M2)
 crates/corpus     loads the corpus and checks that its expectations point at real code
 corpus/           the acceptance corpus (TypeScript, pnpm workspace)
 docs/plan.md      scope, stack, milestones, risks, decisions

@@ -1,0 +1,691 @@
+//! From the extractor's operation tree to IR: keep only what can change which
+//! status steps run, name the binds, and write conditions in one normal form.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use super::ops::{BindId, ICond, IKey, IKeyPart, IOp, IRow, Name, Root, Site};
+use super::prisma::Filter;
+use super::{BindInfo, BindKind, EntityInfo};
+use crate::ir::{self, Cond, Key, KeyPart, Lock, Op, Row};
+
+pub(crate) fn finalize(
+    mut ops: Vec<IOp>,
+    binds: &[BindInfo],
+    params: &[String],
+    ents: &[EntityInfo],
+) -> Vec<Op> {
+    // Pruning a branch can orphan a read, and dropping the read can empty a
+    // branch: repeat until nothing changes.
+    let mut size = usize::MAX;
+    loop {
+        let refs = referenced(&ops);
+        ops = normalize(prune(ops, false, false, &refs).0);
+        let now = count(&ops);
+        if now == size {
+            break;
+        }
+        size = now;
+    }
+    let refs = referenced(&ops);
+    let mut rows = Vec::new();
+    collect_rows(&ops, &mut rows);
+    let mut r = Render {
+        binds,
+        ents,
+        refs,
+        rows,
+        names: HashMap::new(),
+        used: params.iter().cloned().collect(),
+    };
+    r.name_defs(&ops);
+    r.ops(&ops)
+}
+
+fn count(ops: &[IOp]) -> usize {
+    ops.iter()
+        .map(|op| {
+            1 + match op {
+                IOp::If {
+                    then, otherwise, ..
+                } => count(then) + count(otherwise),
+                IOp::ForEach { body, .. } | IOp::Tx { body, .. } => count(body),
+                _ => 0,
+            }
+        })
+        .sum()
+}
+
+/// Binds something depends on: a condition, or a loop over a read.
+fn referenced(ops: &[IOp]) -> HashSet<BindId> {
+    let mut out = Vec::new();
+    fn walk(ops: &[IOp], out: &mut Vec<BindId>) {
+        for op in ops {
+            match op {
+                IOp::If {
+                    cond,
+                    then,
+                    otherwise,
+                    ..
+                } => {
+                    cond.binds(out);
+                    walk(then, out);
+                    walk(otherwise, out);
+                }
+                IOp::ForEach { source, body, .. } => {
+                    out.extend(source.iter().copied());
+                    walk(body, out);
+                }
+                IOp::Tx { body, .. } => walk(body, out),
+                _ => {}
+            }
+        }
+    }
+    walk(ops, &mut out);
+    out.into_iter().collect()
+}
+
+/// Drops what cannot change which status steps run. `after` says whether a
+/// status step may follow this block; a `throw` with nothing after it and no
+/// transaction to roll back only ends the process early.
+fn prune(ops: Vec<IOp>, after: bool, in_tx: bool, refs: &HashSet<BindId>) -> (Vec<IOp>, bool) {
+    let mut out = Vec::new();
+    let mut after = after;
+    let mut effect = false;
+    for op in ops.into_iter().rev() {
+        match op {
+            IOp::Create { .. } | IOp::Write { .. } | IOp::Havoc { .. } => {
+                out.push(op);
+                after = true;
+                effect = true;
+            }
+            IOp::Read { bind, .. } | IOp::ReadMany { bind, .. } => {
+                if refs.contains(&bind) {
+                    out.push(op);
+                    after = true;
+                    effect = true;
+                }
+            }
+            IOp::LockRow { .. } | IOp::LockAdvisory { .. } => out.push(op),
+            IOp::Throw { .. } => {
+                if after || in_tx {
+                    out.push(op);
+                }
+            }
+            IOp::If {
+                cond,
+                site,
+                then,
+                otherwise,
+            } => {
+                let (then, te) = prune(then, after, in_tx, refs);
+                let (otherwise, oe) = prune(otherwise, after, in_tx, refs);
+                if then.is_empty() && otherwise.is_empty() {
+                    continue;
+                }
+                if te || oe {
+                    after = true;
+                    effect = true;
+                }
+                out.push(IOp::If {
+                    cond,
+                    site,
+                    then,
+                    otherwise,
+                });
+            }
+            IOp::ForEach {
+                source,
+                bind,
+                site,
+                body,
+            } => {
+                if !prune(body.clone(), after, in_tx, refs).1 {
+                    continue;
+                }
+                // The next iteration is a status step after this one.
+                let (body, _) = prune(body, true, in_tx, refs);
+                out.push(IOp::ForEach {
+                    source,
+                    bind,
+                    site,
+                    body,
+                });
+                after = true;
+                effect = true;
+            }
+            IOp::Tx {
+                isolation,
+                wrapper,
+                site,
+                body,
+            } => {
+                let (body, has) = prune(body, after, true, refs);
+                if !has {
+                    continue;
+                }
+                out.push(IOp::Tx {
+                    isolation,
+                    wrapper,
+                    site,
+                    body,
+                });
+                after = true;
+                effect = true;
+            }
+            IOp::Exit(_) => {}
+        }
+    }
+    out.reverse();
+    (out, effect)
+}
+
+/// Empty branches go: `if c then [] else E` becomes `if not c then E`.
+fn normalize(ops: Vec<IOp>) -> Vec<IOp> {
+    let mut out = Vec::new();
+    for op in ops {
+        match op {
+            IOp::If {
+                cond,
+                site,
+                then,
+                otherwise,
+            } => {
+                let then = normalize(then);
+                let otherwise = normalize(otherwise);
+                match (then.is_empty(), otherwise.is_empty()) {
+                    (true, true) => {}
+                    (true, false) => out.push(IOp::If {
+                        cond: cond.not(),
+                        site,
+                        then: otherwise,
+                        otherwise: Vec::new(),
+                    }),
+                    _ => out.push(IOp::If {
+                        cond,
+                        site,
+                        then,
+                        otherwise,
+                    }),
+                }
+            }
+            IOp::ForEach {
+                source,
+                bind,
+                site,
+                body,
+            } => {
+                let body = normalize(body);
+                if !body.is_empty() {
+                    out.push(IOp::ForEach {
+                        source,
+                        bind,
+                        site,
+                        body,
+                    });
+                }
+            }
+            IOp::Tx {
+                isolation,
+                wrapper,
+                site,
+                body,
+            } => {
+                let body = normalize(body);
+                if !body.is_empty() {
+                    out.push(IOp::Tx {
+                        isolation,
+                        wrapper,
+                        site,
+                        body,
+                    });
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn collect_rows(ops: &[IOp], out: &mut Vec<(usize, String, Name)>) {
+    for op in ops {
+        match op {
+            IOp::Read { entity, row, .. }
+            | IOp::Write { entity, row, .. }
+            | IOp::LockRow { entity, row, .. } => {
+                if let IRow::Unique {
+                    field,
+                    value: Some(name),
+                } = row
+                {
+                    out.push((*entity, field.clone(), name.clone()));
+                }
+            }
+            IOp::If {
+                then, otherwise, ..
+            } => {
+                collect_rows(then, out);
+                collect_rows(otherwise, out);
+            }
+            IOp::ForEach { body, .. } | IOp::Tx { body, .. } => collect_rows(body, out),
+            _ => {}
+        }
+    }
+}
+
+struct Render<'r> {
+    binds: &'r [BindInfo],
+    ents: &'r [EntityInfo],
+    refs: HashSet<BindId>,
+    /// Every row a statement of this process selects: (entity, field, value).
+    rows: Vec<(usize, String, Name)>,
+    names: HashMap<BindId, String>,
+    used: HashSet<String>,
+}
+
+impl Render<'_> {
+    /// Names binds in the order the process defines them.
+    fn name_defs(&mut self, ops: &[IOp]) {
+        for op in ops {
+            match op {
+                IOp::Read { bind, .. } | IOp::ReadMany { bind, .. } => {
+                    self.name(*bind);
+                }
+                IOp::Write { bind, .. } if self.refs.contains(bind) => {
+                    self.name(*bind);
+                }
+                IOp::If {
+                    then, otherwise, ..
+                } => {
+                    self.name_defs(then);
+                    self.name_defs(otherwise);
+                }
+                IOp::ForEach { bind, body, .. } => {
+                    self.name(*bind);
+                    self.name_defs(body);
+                }
+                IOp::Tx { body, .. } => self.name_defs(body),
+                _ => {}
+            }
+        }
+    }
+
+    fn name(&mut self, bind: BindId) -> String {
+        if let Some(name) = self.names.get(&bind) {
+            return name.clone();
+        }
+        let info = &self.binds[bind];
+        let base = match (&info.base, info.source) {
+            (Some(base), _) => base.clone(),
+            (None, Some(source)) => format!("{}[]", self.name(source)),
+            (None, None) => match info.kind {
+                BindKind::Element => "each".into(),
+                _ => "result".into(),
+            },
+        };
+        let mut name = base.clone();
+        let mut n = 2;
+        while self.used.contains(&name) {
+            name = format!("{base}#{n}");
+            n += 1;
+        }
+        self.used.insert(name.clone());
+        self.names.insert(bind, name.clone());
+        name
+    }
+
+    fn render_name(&mut self, name: &Name) -> String {
+        let mut out = match &name.root {
+            Root::Param(p) => p.clone(),
+            Root::Bind(b) => self.name(*b),
+        };
+        for key in &name.path {
+            out.push('.');
+            out.push_str(key);
+        }
+        out
+    }
+
+    fn row(&mut self, row: &IRow) -> Row {
+        match row {
+            IRow::All => Row::All,
+            IRow::Unique { field, value } => Row::Unique {
+                field: field.clone(),
+                value: match value {
+                    Some(name) => self.render_name(name),
+                    None => "?".into(),
+                },
+            },
+        }
+    }
+
+    fn states(&self, entity: usize, states: &[String]) -> Vec<String> {
+        let order = &self.ents[entity].states;
+        let mut out: Vec<String> = states
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        out.sort_by_key(|s| order.iter().position(|x| x == s));
+        out
+    }
+
+    fn filter(&self, entity: usize, filter: &ir::Where) -> ir::Where {
+        match filter {
+            ir::Where::Any => ir::Where::Any,
+            ir::Where::In(s) => ir::Where::In(self.states(entity, s)),
+            ir::Where::NotIn(s) => ir::Where::NotIn(self.states(entity, s)),
+        }
+    }
+
+    fn ops(&mut self, ops: &[IOp]) -> Vec<Op> {
+        ops.iter().filter_map(|op| self.op(op)).collect()
+    }
+
+    fn op(&mut self, op: &IOp) -> Option<Op> {
+        let ent = |e: &usize| self.ents[*e].name.clone();
+        Some(match op {
+            IOp::Create {
+                entity,
+                status,
+                site,
+            } => Op::Create {
+                entity: ent(entity),
+                status: status.clone(),
+                at: site.at.clone(),
+                via: site.via.clone(),
+            },
+            IOp::Read {
+                entity,
+                row,
+                filter,
+                bind,
+                on_no_match,
+                site,
+            } => Op::Read {
+                entity: ent(entity),
+                row: self.row(row),
+                filter: self.filter(*entity, filter),
+                bind: self.name(*bind),
+                on_no_match: *on_no_match,
+                at: site.at.clone(),
+                via: site.via.clone(),
+            },
+            IOp::ReadMany {
+                entity,
+                filter,
+                bind,
+                site,
+            } => Op::ReadMany {
+                entity: ent(entity),
+                filter: self.filter(*entity, filter),
+                bind: self.name(*bind),
+                at: site.at.clone(),
+                via: site.via.clone(),
+            },
+            IOp::Write {
+                entity,
+                row,
+                filter,
+                to,
+                on_no_match,
+                bind,
+                site,
+            } => Op::Write {
+                entity: ent(entity),
+                row: self.row(row),
+                filter: self.filter(*entity, filter),
+                to: to.clone(),
+                on_no_match: *on_no_match,
+                bind: self.refs.contains(bind).then(|| self.name(*bind)),
+                at: site.at.clone(),
+                via: site.via.clone(),
+            },
+            IOp::LockRow { entity, row, site } => Op::Lock {
+                lock: Lock::Row {
+                    entity: ent(entity),
+                    row: self.row(row),
+                },
+                at: site.at.clone(),
+                via: site.via.clone(),
+            },
+            IOp::LockAdvisory { key, site } => Op::Lock {
+                lock: Lock::Advisory { key: self.key(key) },
+                at: site.at.clone(),
+                via: site.via.clone(),
+            },
+            IOp::Tx {
+                isolation,
+                wrapper,
+                site,
+                body,
+            } => Op::Transaction {
+                isolation: isolation.clone(),
+                wrapper: wrapper.clone(),
+                at: site.at.clone(),
+                via: site.via.clone(),
+                body: self.ops(body),
+            },
+            IOp::If {
+                cond,
+                site,
+                then,
+                otherwise,
+            } => {
+                let Site { at, via } = site;
+                Op::If {
+                    cond: self.cond(cond),
+                    at: at.clone(),
+                    via: via.clone(),
+                    then: self.ops(then),
+                    otherwise: self.ops(otherwise),
+                }
+            }
+            IOp::ForEach {
+                source,
+                bind,
+                site,
+                body,
+            } => Op::ForEach {
+                source: source.map(|s| self.name(s)),
+                bind: self.name(*bind),
+                at: site.at.clone(),
+                via: site.via.clone(),
+                body: self.ops(body),
+            },
+            IOp::Throw { site } => Op::Throw {
+                at: site.at.clone(),
+                via: site.via.clone(),
+            },
+            IOp::Havoc { entity, site } => Op::Havoc {
+                entity: ent(entity),
+                at: site.at.clone(),
+                via: site.via.clone(),
+            },
+            IOp::Exit(_) => return None,
+        })
+    }
+
+    /// A key part tied to a value becomes "the row this process works on"
+    /// when exactly one (entity, field) selects a row by that value.
+    fn key(&mut self, key: &IKey) -> Key {
+        let IKey::Known { func, parts } = key else {
+            return Key::Unknown;
+        };
+        let mut out = Vec::new();
+        for part in parts {
+            match part {
+                IKeyPart::Text(t) => out.push(KeyPart::Text(t.clone())),
+                IKeyPart::Value(None) => return Key::Unknown,
+                IKeyPart::Value(Some(name)) => {
+                    let owners: BTreeSet<(usize, String)> = self
+                        .rows
+                        .iter()
+                        .filter(|(_, _, n)| n == name)
+                        .map(|(e, f, _)| (*e, f.clone()))
+                        .collect();
+                    let mut owners = owners.into_iter();
+                    match (owners.next(), owners.next()) {
+                        (Some((entity, field)), None) => {
+                            let value = self.render_name(name);
+                            out.push(KeyPart::Row {
+                                row: self.ents[entity].name.clone(),
+                                field,
+                                value,
+                            });
+                        }
+                        _ => return Key::Unknown,
+                    }
+                }
+            }
+        }
+        Key::Known {
+            func: func.clone(),
+            parts: out,
+        }
+    }
+
+    fn cond(&mut self, cond: &ICond) -> Cond {
+        let simplified = simplify(nnf(cond.clone(), false));
+        self.cond_ir(&simplified)
+    }
+
+    fn cond_ir(&mut self, cond: &ICond) -> Cond {
+        match cond {
+            ICond::Opaque => Cond::Opaque,
+            ICond::Status {
+                bind,
+                negated,
+                states,
+            } => {
+                let entity = self.binds[*bind].entity.unwrap_or(0);
+                Cond::Status {
+                    bind: self.name(*bind),
+                    negated: *negated,
+                    states: self.states(entity, states),
+                }
+            }
+            ICond::Matched(bind) => Cond::Matched(self.name(*bind)),
+            ICond::Not(inner) => Cond::Not(Box::new(self.cond_ir(inner))),
+            ICond::And(items) => Cond::And(items.iter().map(|c| self.cond_ir(c)).collect()),
+            ICond::Or(items) => Cond::Or(items.iter().map(|c| self.cond_ir(c)).collect()),
+        }
+    }
+}
+
+/// Pushes negations down to the atoms.
+fn nnf(cond: ICond, negated: bool) -> ICond {
+    match cond {
+        ICond::Opaque => ICond::Opaque,
+        ICond::Status {
+            bind,
+            negated: n,
+            states,
+        } => ICond::Status {
+            bind,
+            negated: n ^ negated,
+            states,
+        },
+        ICond::Matched(bind) if negated => ICond::Matched(bind).not(),
+        ICond::Matched(bind) => ICond::Matched(bind),
+        ICond::Not(inner) => nnf(*inner, !negated),
+        ICond::And(items) => {
+            let items = items.into_iter().map(|c| nnf(c, negated)).collect();
+            if negated {
+                ICond::Or(items)
+            } else {
+                ICond::And(items)
+            }
+        }
+        ICond::Or(items) => {
+            let items = items.into_iter().map(|c| nnf(c, negated)).collect();
+            if negated {
+                ICond::And(items)
+            } else {
+                ICond::Or(items)
+            }
+        }
+    }
+}
+
+/// Flattens nested `and`/`or`, merges status tests on the same bind and
+/// keeps one `opaque`.
+fn simplify(cond: ICond) -> ICond {
+    let (items, is_and) = match cond {
+        ICond::And(items) => (items, true),
+        ICond::Or(items) => (items, false),
+        other => return other,
+    };
+    let mut flat = Vec::new();
+    for item in items {
+        match (simplify(item), is_and) {
+            (ICond::And(inner), true) | (ICond::Or(inner), false) => flat.extend(inner),
+            (other, _) => flat.push(other),
+        }
+    }
+    let mut out: Vec<ICond> = Vec::new();
+    for item in flat {
+        if let ICond::Status {
+            bind,
+            negated,
+            states,
+        } = &item
+            && let Some(slot) = out
+                .iter_mut()
+                .find(|c| matches!(c, ICond::Status { bind: b, .. } if b == bind))
+        {
+            let ICond::Status {
+                negated: n2,
+                states: s2,
+                ..
+            } = slot
+            else {
+                unreachable!("matched a status test above");
+            };
+            let a = to_filter(*n2, s2);
+            let b = to_filter(*negated, states);
+            let merged = if is_and { a.and(b) } else { a.or(b) };
+            *slot = from_filter(*bind, merged);
+            continue;
+        }
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    if out.len() == 1 {
+        out.pop().expect("one item")
+    } else if is_and {
+        ICond::And(out)
+    } else {
+        ICond::Or(out)
+    }
+}
+
+fn to_filter(negated: bool, states: &[String]) -> Filter {
+    let set = states.iter().cloned().collect();
+    if negated {
+        Filter::NotIn(set)
+    } else {
+        Filter::In(set)
+    }
+}
+
+fn from_filter(bind: BindId, filter: Filter) -> ICond {
+    match filter {
+        Filter::In(set) => ICond::Status {
+            bind,
+            negated: false,
+            states: set.into_iter().collect(),
+        },
+        Filter::NotIn(set) => ICond::Status {
+            bind,
+            negated: true,
+            states: set.into_iter().collect(),
+        },
+        Filter::Any => ICond::Status {
+            bind,
+            negated: true,
+            states: Vec::new(),
+        },
+    }
+}

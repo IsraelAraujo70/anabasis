@@ -1,0 +1,2409 @@
+//! Statements and expressions: the symbolic run of one entry point.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use oxc_ast::ast::{
+    Argument, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, BinaryOperator,
+    BindingPattern, CallExpression, ChainElement, ClassElement, ConditionalExpression, Expression,
+    ForOfStatement, ForStatementLeft, Function, IdentifierReference, LogicalExpression,
+    LogicalOperator, MemberExpression, MethodDefinitionKind, NewExpression, ObjectExpression,
+    ObjectPropertyKind, PropertyKey, Statement, SwitchStatement, TSType, TSTypeAnnotation,
+    TSTypeName, TaggedTemplateExpression, TemplateLiteral, TryStatement, UnaryOperator,
+    VariableDeclaration,
+};
+use oxc_semantic::SymbolId;
+use oxc_span::{GetSpan, Span};
+
+use super::ops::{self, ICond, IOp, Name};
+use super::value::{
+    ClassRef, Func, FuncKind, Handle, Instance, Obj, RowVal, Sql, TPart, Unresolved, Value,
+};
+use super::{BindKind, Extractor, Frame};
+use crate::project::{Export, FileId, ImportName};
+
+impl<'p, 'a> Extractor<'p, 'a> {
+    // ----- statements -------------------------------------------------------
+
+    pub(crate) fn exec_block(&mut self, stmts: &'a [Statement<'a>]) {
+        for stmt in stmts {
+            if let Statement::FunctionDeclaration(f) = stmt {
+                self.bind_function_decl(f);
+            }
+        }
+        for stmt in stmts {
+            self.exec(stmt);
+        }
+    }
+
+    /// Runs `f` with an empty block and returns what it emitted.
+    pub(crate) fn capture(&mut self, f: impl FnOnce(&mut Self)) -> Vec<IOp> {
+        let saved = std::mem::take(&mut self.block);
+        f(self);
+        std::mem::replace(&mut self.block, saved)
+    }
+
+    fn exec(&mut self, stmt: &'a Statement<'a>) {
+        match stmt {
+            Statement::ExpressionStatement(s) => {
+                self.eval(&s.expression);
+            }
+            Statement::VariableDeclaration(d) => self.exec_var_decl(d),
+            Statement::BlockStatement(b) => self.exec_block(&b.body),
+            Statement::IfStatement(s) => {
+                let test = self.eval(&s.test);
+                let cond = self.to_cond(&test);
+                let then = self.capture(|x| x.exec(&s.consequent));
+                let otherwise = self.capture(|x| {
+                    if let Some(alt) = &s.alternate {
+                        x.exec(alt);
+                    }
+                });
+                if !then.is_empty() || !otherwise.is_empty() {
+                    let site = self.site(s.span);
+                    self.emit(IOp::If {
+                        cond,
+                        site,
+                        then,
+                        otherwise,
+                    });
+                }
+            }
+            Statement::ReturnStatement(s) => {
+                let value = match &s.argument {
+                    Some(e) => {
+                        // The caller awaits what is returned.
+                        self.awaited = true;
+                        self.eval(e)
+                    }
+                    None => Value::Undefined,
+                };
+                let frame = self.frame_mut();
+                frame.returns.push(value);
+                let exit = frame.exit;
+                self.emit(IOp::Exit(exit));
+            }
+            Statement::ThrowStatement(s) => {
+                self.eval(&s.argument);
+                let site = self.site(s.span);
+                self.emit(IOp::Throw { site });
+            }
+            Statement::SwitchStatement(s) => self.exec_switch(s),
+            Statement::ForOfStatement(s) => self.exec_for_of(s),
+            Statement::BreakStatement(_) => {
+                if let Some(&(exit, _)) = self.frame().breakables.last() {
+                    self.emit(IOp::Exit(exit));
+                }
+            }
+            Statement::ContinueStatement(_) => {
+                let target = self.frame().breakables.iter().rev().find(|(_, is_loop)| *is_loop);
+                if let Some(&(exit, _)) = target {
+                    self.emit(IOp::Exit(exit));
+                }
+            }
+            // Labels only name break/continue targets, which are approximated
+            // by the innermost loop (a loop may stop after any iteration).
+            Statement::LabeledStatement(l) => self.exec(&l.body),
+            Statement::TryStatement(t) => self.exec_try(stmt, t),
+            Statement::FunctionDeclaration(_)
+            | Statement::EmptyStatement(_)
+            | Statement::DebuggerStatement(_)
+            | Statement::TSTypeAliasDeclaration(_)
+            | Statement::TSInterfaceDeclaration(_)
+            | Statement::TSEnumDeclaration(_)
+            | Statement::TSNamespaceDeclaration(_)
+            | Statement::TSExternalModuleDeclaration(_)
+            | Statement::TSGlobalDeclaration(_)
+            | Statement::TSImportEqualsDeclaration(_) => {}
+            Statement::ForStatement(_)
+            | Statement::ForInStatement(_)
+            | Statement::WhileStatement(_)
+            | Statement::DoWhileStatement(_) => self.unsupported_stmt(
+                stmt,
+                "a loop the extractor does not model (only `for ... of` is): anything may happen to tracked rows here",
+            ),
+            _ => self.unsupported_stmt(
+                stmt,
+                "a statement the extractor does not model: anything may happen to tracked rows here",
+            ),
+        }
+    }
+
+    fn unsupported_stmt(&mut self, stmt: &'a Statement<'a>, why: &str) {
+        if self.stmt_reaches_db(stmt, true) {
+            self.havoc_all(stmt.span(), why);
+        }
+    }
+
+    fn exec_var_decl(&mut self, decl: &'a VariableDeclaration<'a>) {
+        for d in &decl.declarations {
+            self.pending_name = name_hint(&d.id);
+            let value = match &d.init {
+                Some(init) => self.eval(init),
+                None => Value::Undefined,
+            };
+            self.pending_name = None;
+            self.bind_pattern(&d.id, value);
+        }
+    }
+
+    pub(crate) fn bind_pattern(&mut self, pattern: &'a BindingPattern<'a>, value: Value<'a>) {
+        match pattern {
+            BindingPattern::BindingIdentifier(id) => {
+                if let Some(symbol) = id.symbol_id.get() {
+                    let value = self.binding_value(self.file(), symbol, value);
+                    self.frame_mut().locals.insert(symbol, value);
+                }
+            }
+            BindingPattern::ObjectPattern(p) => {
+                for prop in &p.properties {
+                    let sub = match key_name(&prop.key) {
+                        Some(key) => self.member(&value, &key),
+                        None => Value::Unknown,
+                    };
+                    self.bind_pattern(&prop.value, sub);
+                }
+                if let Some(rest) = &p.rest {
+                    self.bind_pattern(&rest.argument, Value::Unknown);
+                }
+            }
+            BindingPattern::ArrayPattern(p) => {
+                for (i, element) in p.elements.iter().enumerate() {
+                    let Some(element) = element else { continue };
+                    let sub = match &value {
+                        Value::Array(items) => items.get(i).cloned().unwrap_or(Value::Undefined),
+                        reaching @ Value::Reaching(_) => reaching.clone(),
+                        _ => Value::Unknown,
+                    };
+                    self.bind_pattern(element, sub);
+                }
+                if let Some(rest) = &p.rest {
+                    self.bind_pattern(&rest.argument, Value::Unknown);
+                }
+            }
+            BindingPattern::AssignmentPattern(p) => {
+                let value = match value {
+                    Value::Undefined => self.eval(&p.right),
+                    other => other,
+                };
+                self.bind_pattern(&p.left, value);
+            }
+        }
+    }
+
+    /// What a binding may be trusted to hold: a reassigned binding is opaque
+    /// (or `Reaching` if any value it gets reaches the database), and so is
+    /// an object or array that something may change.
+    pub(crate) fn binding_value(
+        &mut self,
+        file: FileId,
+        symbol: SymbolId,
+        value: Value<'a>,
+    ) -> Value<'a> {
+        if self.is_mutated(file, symbol) {
+            if self.value_reaches_db(&value) || self.assigned_values_reach_db(file, symbol) {
+                return Value::Reaching(Rc::new(vec![value]));
+            }
+            return Value::Unknown;
+        }
+        match &value {
+            Value::Object(_) | Value::Array(_) if self.escapes(file, symbol, is_deep(&value)) => {
+                if self.value_reaches_db(&value) {
+                    Value::Reaching(Rc::new(vec![value]))
+                } else {
+                    Value::Unknown
+                }
+            }
+            Value::Object(_) if self.object_may_change(&value) => {
+                if self.value_reaches_db(&value) {
+                    Value::Reaching(Rc::new(vec![value]))
+                } else {
+                    Value::Unknown
+                }
+            }
+            Value::Name(_) | Value::Row(_) if self.written_through(file, symbol) => {
+                self.make_dirty(&value);
+                Value::Unknown
+            }
+            _ => value,
+        }
+    }
+
+    /// Whether code may give this object a property it is read for: some
+    /// property it holds, or the status, is written in memory somewhere.
+    fn object_may_change(&self, value: &Value<'a>) -> bool {
+        fn keys<'v>(v: &'v Value<'_>, out: &mut Vec<&'v str>) {
+            if let Value::Object(o) = v {
+                for (k, v) in &o.props {
+                    out.push(k);
+                    keys(v, out);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        keys(value, &mut found);
+        found.iter().any(|k| self.writes.writes(k))
+            || self
+                .ents
+                .iter()
+                .any(|e| self.writes.writes(&e.status_field))
+    }
+
+    /// Code the extractor cannot follow may change this read or input in memory.
+    pub(crate) fn make_dirty(&mut self, value: &Value<'a>) {
+        match value {
+            Value::Row(r) => {
+                self.dirty.insert(ops::Root::Bind(r.bind));
+            }
+            Value::Name(n) => {
+                self.dirty.insert(n.root.clone());
+            }
+            Value::Object(o) => {
+                let o = o.clone();
+                o.props.iter().for_each(|(_, v)| self.make_dirty(v));
+            }
+            Value::Array(items) => {
+                let items = items.clone();
+                items.iter().for_each(|v| self.make_dirty(v));
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether some assignment to `symbol` gives it a value that reaches the database.
+    fn assigned_values_reach_db(&mut self, file: FileId, symbol: SymbolId) -> bool {
+        let semantic = &self.p.files[file].semantic;
+        let rights: Vec<&'a Expression<'a>> = semantic
+            .scoping()
+            .get_resolved_references(symbol)
+            .filter(|r| r.is_write())
+            .filter_map(|r| {
+                // The assignment (or loop) this write is a target of.
+                semantic
+                    .nodes()
+                    .ancestors(r.node_id())
+                    .take(12)
+                    .find_map(|n| match n.kind() {
+                        oxc_ast::AstKind::AssignmentExpression(a) => Some(&a.right),
+                        oxc_ast::AstKind::ForOfStatement(f) => Some(&f.right),
+                        oxc_ast::AstKind::ForInStatement(f) => Some(&f.right),
+                        _ => None,
+                    })
+            })
+            .collect();
+        rights.into_iter().any(|e| self.expr_reaches_db(e, false))
+    }
+
+    fn bind_function_decl(&mut self, f: &'a Function<'a>) {
+        let Some(symbol) = f.id.as_ref().and_then(|id| id.symbol_id.get()) else {
+            return;
+        };
+        let func = Func {
+            home: None,
+            bound: Vec::new(),
+            file: self.file(),
+            kind: FuncKind::Function(f),
+            this: Value::Unknown,
+            lexical_via: Some(self.frame().via.clone()),
+            name: f.id.as_ref().map(|id| id.name.as_str().to_owned()),
+        };
+        self.frame_mut()
+            .locals
+            .insert(symbol, Value::Func(Rc::new(func)));
+    }
+
+    fn exec_switch(&mut self, s: &'a SwitchStatement<'a>) {
+        let disc = self.eval(&s.discriminant);
+        let exit = self.fresh_id();
+        self.frame_mut().breakables.push((exit, false));
+        let mut arms = Vec::new();
+        for i in 0..s.cases.len() {
+            let case = &s.cases[i];
+            let cond = case.test.as_ref().map(|t| {
+                let test = self.eval(t);
+                self.equality(&disc, &test, true)
+            });
+            let body = self.capture(|x| {
+                // Fall through into the following cases until a break.
+                for next in &s.cases[i..] {
+                    x.exec_block(&next.consequent);
+                }
+            });
+            let site = self.site(case.span);
+            arms.push((cond, site, ops::eliminate_exits(body, exit)));
+        }
+        self.frame_mut().breakables.pop();
+        let mut chain = arms
+            .iter()
+            .find(|(cond, _, _)| cond.is_none())
+            .map(|(_, _, body)| body.clone())
+            .unwrap_or_default();
+        for (cond, site, body) in arms.into_iter().rev() {
+            let Some(cond) = cond else { continue };
+            chain = vec![IOp::If {
+                cond,
+                site,
+                then: body,
+                otherwise: chain,
+            }];
+        }
+        self.block.extend(chain);
+    }
+
+    fn exec_for_of(&mut self, s: &'a ForOfStatement<'a>) {
+        let source = self.eval(&s.right);
+        let (source_bind, entity, has_status) = match &source {
+            Value::Rows {
+                bind,
+                entity,
+                has_status,
+            } => (Some(*bind), Some(*entity), *has_status),
+            _ => (None, None, false),
+        };
+        let pattern = match &s.left {
+            ForStatementLeft::VariableDeclaration(d) => d.declarations.first().map(|d| &d.id),
+            _ => None,
+        };
+        let base = match pattern {
+            Some(BindingPattern::BindingIdentifier(id)) => Some(id.name.as_str().to_owned()),
+            _ if source_bind.is_none() => Some("each".to_owned()),
+            _ => None,
+        };
+        let bind = self.new_bind(BindKind::Element, entity, base, source_bind);
+        let element = match entity {
+            Some(entity) => Value::Row(Rc::new(RowVal {
+                bind,
+                entity,
+                row: ops::IRow::All,
+                has_status,
+            })),
+            None => Value::Name(Name::bind(bind)),
+        };
+        if let Some(pattern) = pattern {
+            self.bind_pattern(pattern, element);
+        }
+        let exit = self.fresh_id();
+        self.frame_mut().breakables.push((exit, true));
+        let body = self.capture(|x| x.exec(&s.body));
+        self.frame_mut().breakables.pop();
+        let body = ops::eliminate_exits(body, exit);
+        if !body.is_empty() {
+            let site = self.site(s.span);
+            self.emit(IOp::ForEach {
+                source: source_bind,
+                bind,
+                site,
+                body,
+            });
+        }
+    }
+
+    fn exec_try(&mut self, stmt: &'a Statement<'a>, t: &'a TryStatement<'a>) {
+        let handler_db = t
+            .handler
+            .as_ref()
+            .is_some_and(|h| h.body.body.iter().any(|s| self.stmt_reaches_db(s, false)));
+        let finalizer_db = t
+            .finalizer
+            .as_ref()
+            .is_some_and(|f| f.body.iter().any(|s| self.stmt_reaches_db(s, false)));
+        let rethrows = t.handler.as_ref().is_none_or(|h| {
+            matches!(h.body.body.last(), Some(Statement::ThrowStatement(_)))
+                && !super::taint::leaves_early(&h.body.body)
+        }) && t
+            .finalizer
+            .as_ref()
+            .is_none_or(|f| !super::taint::leaves_early(&f.body));
+        if !handler_db && !finalizer_db && rethrows {
+            // A catch that only rethrows (and a finally that touches nothing)
+            // gives the database the same history as the block alone.
+            self.exec_block(&t.block.body);
+            return;
+        }
+        self.unsupported_stmt(
+            stmt,
+            "try/catch around database work: the extractor does not model which statements ran before the catch, so anything may happen to tracked rows here",
+        );
+    }
+
+    // ----- expressions ------------------------------------------------------
+
+    pub(crate) fn eval(&mut self, e: &'a Expression<'a>) -> Value<'a> {
+        // Whether the value of `e` is awaited where it is produced; only the
+        // expression that produces it consumes the flag.
+        let awaited = std::mem::replace(&mut self.awaited, false);
+        match e {
+            Expression::BooleanLiteral(b) => Value::Bool(b.value),
+            Expression::NullLiteral(_) => Value::Null,
+            Expression::NumericLiteral(n) => Value::Num(n.value),
+            Expression::StringLiteral(s) => match s.value.as_str() {
+                Some(text) => Value::Str(text.to_owned()),
+                None => Value::Unknown,
+            },
+            Expression::TemplateLiteral(t) => self.eval_template(t),
+            Expression::Identifier(id) => self.lookup(id),
+            Expression::ThisExpression(_) => self.frame().this.clone(),
+            Expression::ArrayExpression(a) => {
+                let mut items = Vec::new();
+                let mut known = true;
+                for element in &a.elements {
+                    match element {
+                        ArrayExpressionElement::SpreadElement(s) => match self.eval(&s.argument) {
+                            Value::Array(inner) => items.extend(inner.iter().cloned()),
+                            _ => known = false,
+                        },
+                        ArrayExpressionElement::Elision(_) => items.push(Value::Undefined),
+                        other => {
+                            let v = other
+                                .as_expression()
+                                .map_or(Value::Unknown, |e| self.eval(e));
+                            items.push(v);
+                        }
+                    }
+                }
+                if known {
+                    Value::Array(Rc::new(items))
+                } else {
+                    Value::Unknown
+                }
+            }
+            Expression::ObjectExpression(o) => self.eval_object(o),
+            Expression::ArrowFunctionExpression(f) => self.closure(FuncKind::Arrow(f), true),
+            Expression::FunctionExpression(f) => self.closure(FuncKind::Function(f), false),
+            Expression::CallExpression(c) => self.eval_call(c, awaited),
+            Expression::NewExpression(n) => self.eval_new(n),
+            Expression::AwaitExpression(a) => {
+                if self.pure > 0 {
+                    return Value::Unknown;
+                }
+                self.awaited = true;
+                self.eval(&a.argument)
+            }
+            Expression::ParenthesizedExpression(p) => self.eval_forward(&p.expression, awaited),
+            Expression::TSAsExpression(t) => self.eval_forward(&t.expression, awaited),
+            Expression::TSSatisfiesExpression(t) => self.eval_forward(&t.expression, awaited),
+            Expression::TSTypeAssertion(t) => self.eval_forward(&t.expression, awaited),
+            Expression::TSNonNullExpression(t) => self.eval_forward(&t.expression, awaited),
+            Expression::TSInstantiationExpression(t) => self.eval_forward(&t.expression, awaited),
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::CallExpression(call) => self.eval_call(call, awaited),
+                ChainElement::TSNonNullExpression(t) => self.eval(&t.expression),
+                other => match other.as_member_expression() {
+                    Some(m) => self.eval_member(m),
+                    None => Value::Unknown,
+                },
+            },
+            Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::PrivateFieldExpression(_) => match e.as_member_expression() {
+                Some(m) => self.eval_member(m),
+                None => Value::Unknown,
+            },
+            Expression::ConditionalExpression(c) => self.eval_conditional(c, awaited),
+            Expression::LogicalExpression(l) => self.eval_logical(l, awaited),
+            Expression::BinaryExpression(b) => {
+                let left = self.eval(&b.left);
+                let right = self.eval(&b.right);
+                self.binary(b.operator, &left, &right)
+            }
+            Expression::UnaryExpression(u) => {
+                let v = self.eval(&u.argument);
+                match u.operator {
+                    UnaryOperator::LogicalNot => Value::Cond(self.to_cond(&v).not()),
+                    UnaryOperator::Void => Value::Undefined,
+                    UnaryOperator::UnaryNegation => match v {
+                        Value::Num(n) => Value::Num(-n),
+                        _ => Value::Unknown,
+                    },
+                    _ => Value::Unknown,
+                }
+            }
+            Expression::AssignmentExpression(a) => {
+                if self.pure > 0 {
+                    return Value::Unknown;
+                }
+                if a.operator.is_logical() {
+                    // `x ??= await f()`: f may or may not run.
+                    let mut value = Value::Unknown;
+                    let then = self.capture(|x| value = x.eval(&a.right));
+                    if !then.is_empty() {
+                        let site = self.site(a.span);
+                        self.emit(IOp::If {
+                            cond: ICond::Opaque,
+                            site,
+                            then,
+                            otherwise: Vec::new(),
+                        });
+                    }
+                    return Value::Unknown;
+                }
+                self.eval(&a.right)
+            }
+            Expression::SequenceExpression(s) => {
+                let mut last = Value::Undefined;
+                for (i, e) in s.expressions.iter().enumerate() {
+                    self.awaited = awaited && i + 1 == s.expressions.len();
+                    last = self.eval(e);
+                }
+                last
+            }
+            Expression::TaggedTemplateExpression(t) => self.eval_tagged(t, awaited),
+            Expression::YieldExpression(y) => {
+                if let Some(arg) = &y.argument {
+                    self.eval(arg);
+                }
+                Value::Unknown
+            }
+            _ => Value::Unknown,
+        }
+    }
+
+    fn eval_template(&mut self, t: &'a TemplateLiteral<'a>) -> Value<'a> {
+        let mut parts = Vec::new();
+        for (i, quasi) in t.quasis.iter().enumerate() {
+            let text = quasi
+                .value
+                .cooked
+                .and_then(|c| c.as_str())
+                .unwrap_or(quasi.value.raw.as_str());
+            if !text.is_empty() {
+                parts.push(TPart::Text(text.to_owned()));
+            }
+            if let Some(e) = t.expressions.get(i) {
+                let v = self.eval(e);
+                parts.push(TPart::Value(v));
+            }
+        }
+        if parts.iter().all(|p| matches!(p, TPart::Text(_))) {
+            let text: String = parts
+                .iter()
+                .map(|p| match p {
+                    TPart::Text(t) => t.as_str(),
+                    TPart::Value(_) => "",
+                })
+                .collect();
+            return Value::Str(text);
+        }
+        Value::Template(Rc::new(parts))
+    }
+
+    fn eval_object(&mut self, o: &'a ObjectExpression<'a>) -> Value<'a> {
+        let mut obj = Obj::default();
+        for prop in &o.properties {
+            match prop {
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    let key = match &p.key {
+                        PropertyKey::StaticIdentifier(_)
+                        | PropertyKey::StaticStringLiteral(_)
+                        | PropertyKey::StaticNumericLiteral(_) => key_name(&p.key),
+                        other => other.as_expression().and_then(|k| match self.eval(k) {
+                            Value::Str(s) => Some(s),
+                            _ => None,
+                        }),
+                    };
+                    let value = self.eval(&p.value);
+                    match key {
+                        Some(key) => obj.props.push((key, value)),
+                        None => {
+                            obj.props.clear();
+                            obj.opaque = true;
+                        }
+                    }
+                }
+                ObjectPropertyKind::SpreadProperty(s) => match self.eval(&s.argument) {
+                    Value::Object(inner) => {
+                        if inner.opaque {
+                            self.overridable(&mut obj);
+                        }
+                        obj.props.extend(inner.props.iter().cloned());
+                    }
+                    Value::Undefined | Value::Null => {}
+                    _ => self.overridable(&mut obj),
+                },
+                ObjectPropertyKind::MethodProperty(_) => {}
+            }
+        }
+        Value::Object(Rc::new(obj))
+    }
+
+    /// After a spread of something unknown, every earlier property may have
+    /// been overridden: each is now either its value or anything.
+    fn overridable(&mut self, obj: &mut Obj<'a>) {
+        let props = std::mem::take(&mut obj.props);
+        obj.props = props
+            .into_iter()
+            .map(|(k, v)| {
+                let v = self.merge(v, Value::Unknown);
+                (k, v)
+            })
+            .collect();
+        obj.opaque = true;
+    }
+
+    fn closure(&mut self, kind: FuncKind<'a>, arrow: bool) -> Value<'a> {
+        let this = if arrow {
+            self.frame().this.clone()
+        } else {
+            Value::Unknown
+        };
+        // Module-level arrows are named functions: their call sites go in `via`.
+        let lexical_via = (self.pure == 0).then(|| self.frame().via.clone());
+        Value::Func(Rc::new(Func {
+            home: None,
+            bound: Vec::new(),
+            file: self.file(),
+            kind,
+            this,
+            lexical_via,
+            name: None,
+        }))
+    }
+
+    fn eval_conditional(&mut self, c: &'a ConditionalExpression<'a>, awaited: bool) -> Value<'a> {
+        let test = self.eval(&c.test);
+        let cond = self.to_cond(&test);
+        let mut tv = Value::Unknown;
+        let then = self.capture(|x| tv = x.eval_forward(&c.consequent, awaited));
+        let mut ev = Value::Unknown;
+        let otherwise = self.capture(|x| ev = x.eval_forward(&c.alternate, awaited));
+        if !then.is_empty() || !otherwise.is_empty() {
+            let site = self.site(c.span);
+            self.emit(IOp::If {
+                cond,
+                site,
+                then,
+                otherwise,
+            });
+        }
+        self.merge(tv, ev)
+    }
+
+    /// Evaluates `e` with the awaited flag of the expression that wraps it.
+    fn eval_forward(&mut self, e: &'a Expression<'a>, awaited: bool) -> Value<'a> {
+        self.awaited = awaited;
+        self.eval(e)
+    }
+
+    /// One of two values, chosen at run time.
+    pub(crate) fn merge(&mut self, a: Value<'a>, b: Value<'a>) -> Value<'a> {
+        if a.same(&b) {
+            return a;
+        }
+        if matches!(a, Value::Sql(_)) || matches!(b, Value::Sql(_)) {
+            return Value::Sql(Rc::new(Sql {
+                text: String::new(),
+                params: Vec::new(),
+                dynamic: true,
+            }));
+        }
+        if self.value_reaches_db(&a) || self.value_reaches_db(&b) {
+            Value::Reaching(Rc::new(vec![a, b]))
+        } else {
+            Value::Unknown
+        }
+    }
+
+    fn eval_logical(&mut self, l: &'a LogicalExpression<'a>, awaited: bool) -> Value<'a> {
+        let left = self.eval(&l.left);
+        let mut right = Value::Unknown;
+        let ops = self.capture(|x| right = x.eval_forward(&l.right, awaited));
+        // As a value, `a || b` is one of its operands.
+        let reaching = (self.value_reaches_db(&left) || self.value_reaches_db(&right))
+            .then(|| Value::Reaching(Rc::new(vec![left.clone(), right.clone()])));
+        let lc = self.to_cond(&left);
+        let rc = self.to_cond(&right);
+        let site = self.site(l.span);
+        match l.operator {
+            LogicalOperator::And => {
+                if !ops.is_empty() {
+                    self.emit(IOp::If {
+                        cond: lc.clone(),
+                        site,
+                        then: ops,
+                        otherwise: Vec::new(),
+                    });
+                }
+                if let Some(reaching) = reaching {
+                    return reaching;
+                }
+                Value::Cond(ICond::And(vec![lc, rc]))
+            }
+            LogicalOperator::Or => {
+                if !ops.is_empty() {
+                    self.emit(IOp::If {
+                        cond: lc.clone().not(),
+                        site,
+                        then: ops,
+                        otherwise: Vec::new(),
+                    });
+                }
+                if let Some(reaching) = reaching {
+                    return reaching;
+                }
+                Value::Cond(ICond::Or(vec![lc, rc]))
+            }
+            LogicalOperator::Coalesce => {
+                if !ops.is_empty() {
+                    self.emit(IOp::If {
+                        cond: ICond::Opaque,
+                        site,
+                        then: ops,
+                        otherwise: Vec::new(),
+                    });
+                }
+                match left {
+                    Value::Null | Value::Undefined => right,
+                    // Never nullish.
+                    Value::Str(_)
+                    | Value::Num(_)
+                    | Value::Bool(_)
+                    | Value::Template(_)
+                    | Value::Array(_)
+                    | Value::Object(_)
+                    | Value::Func(_)
+                    | Value::Instance(_)
+                    | Value::Class(_)
+                    | Value::Enum(_)
+                    | Value::Db(_)
+                    | Value::Delegate(..) => left,
+                    // A read finds no row, a property is missing: either side.
+                    other => self.merge(other, right),
+                }
+            }
+        }
+    }
+
+    fn binary(&self, op: BinaryOperator, left: &Value<'a>, right: &Value<'a>) -> Value<'a> {
+        use BinaryOperator as B;
+        match op {
+            B::StrictEquality => Value::Cond(self.equality(left, right, true)),
+            B::Equality => Value::Cond(self.equality(left, right, false)),
+            B::StrictInequality => Value::Cond(self.equality(left, right, true).not()),
+            B::Inequality => Value::Cond(self.equality(left, right, false).not()),
+            B::GreaterThan | B::GreaterEqualThan | B::LessThan | B::LessEqualThan => {
+                Value::Cond(count_comparison(op, left, right))
+            }
+            B::Addition => match (left, right) {
+                (Value::Num(a), Value::Num(b)) => Value::Num(a + b),
+                (Value::Str(a), Value::Str(b)) => Value::Str(format!("{a}{b}")),
+                (Value::Str(_) | Value::Template(_), _)
+                | (_, Value::Str(_) | Value::Template(_)) => Value::Template(Rc::new(vec![
+                    TPart::Value(left.clone()),
+                    TPart::Value(right.clone()),
+                ]))
+                .flatten_template(),
+                _ => Value::Unknown,
+            },
+            B::Multiplication => match (left, right) {
+                (Value::Num(a), Value::Num(b)) => Value::Num(a * b),
+                _ => Value::Unknown,
+            },
+            _ => Value::Unknown,
+        }
+    }
+
+    /// `a === b` as a condition.
+    /// Prisma returns `null` for a missing row, so `=== undefined` never holds.
+    pub(crate) fn equality(&self, left: &Value<'a>, right: &Value<'a>, strict: bool) -> ICond {
+        match (left, right) {
+            (Value::Status(bind), Value::Str(s)) | (Value::Str(s), Value::Status(bind)) => {
+                ICond::Status {
+                    bind: *bind,
+                    negated: false,
+                    states: self.valid_states(*bind, std::slice::from_ref(s)),
+                }
+            }
+            (Value::Count(bind), Value::Num(n)) | (Value::Num(n), Value::Count(bind))
+                if *n == 0.0 =>
+            {
+                ICond::Matched(*bind).not()
+            }
+            (Value::Row(r), Value::Null) | (Value::Null, Value::Row(r)) => {
+                ICond::Matched(r.bind).not()
+            }
+            (Value::Row(r), Value::Undefined) | (Value::Undefined, Value::Row(r)) if !strict => {
+                ICond::Matched(r.bind).not()
+            }
+            _ => ICond::Opaque,
+        }
+    }
+
+    fn valid_states(&self, bind: usize, states: &[String]) -> Vec<String> {
+        let Some(entity) = self.binds[bind].entity else {
+            return Vec::new();
+        };
+        states
+            .iter()
+            .filter(|s| self.ents[entity].states.contains(s))
+            .cloned()
+            .collect()
+    }
+
+    /// What a value means as a branch condition.
+    pub(crate) fn to_cond(&self, v: &Value<'a>) -> ICond {
+        match v {
+            Value::Cond(c) => c.clone(),
+            Value::Row(r) => ICond::Matched(r.bind),
+            Value::Count(bind) => ICond::Matched(*bind),
+            _ => ICond::Opaque,
+        }
+    }
+
+    fn eval_tagged(&mut self, t: &'a TaggedTemplateExpression<'a>, awaited: bool) -> Value<'a> {
+        if self.pure > 0 {
+            return Value::Unknown;
+        }
+        let start = self.block.len();
+        let value = self.eval_tagged_inner(t);
+        self.detach_unawaited(start, awaited, t.span);
+        value
+    }
+
+    fn eval_tagged_inner(&mut self, t: &'a TaggedTemplateExpression<'a>) -> Value<'a> {
+        let mut text = String::new();
+        let mut params = Vec::new();
+        for (i, quasi) in t.quasi.quasis.iter().enumerate() {
+            text.push_str(quasi.value.raw.as_str());
+            if let Some(e) = t.quasi.expressions.get(i) {
+                params.push(self.eval(e));
+                text.push_str(&format!("${}", params.len()));
+            }
+        }
+        let dynamic = t
+            .quasi
+            .expressions
+            .iter()
+            .zip(&params)
+            .any(|(e, v)| matches!(v, Value::Sql(_)) || is_sql_fragment(e));
+        let tag = strip_parens(&t.tag);
+        if let Some(member) = tag.as_member_expression()
+            && let Some(prop) = prop_name(member)
+        {
+            if prop == "$executeRaw" || prop == "$queryRaw" {
+                let object = self.eval(member.object());
+                match object {
+                    Value::Db(_) if dynamic => self.havoc_all(
+                        t.span,
+                        "raw SQL assembled from fragments at run time: anything may happen to tracked rows here",
+                    ),
+                    Value::Db(h) => self.raw_sql(t.span, h, &text, &params),
+                    _ => self.havoc_all(
+                        t.span,
+                        "raw SQL on a client the extractor cannot identify: anything may happen to tracked rows here",
+                    ),
+                }
+                self.visited.insert((self.file(), t.span.start));
+                return Value::Unknown;
+            }
+            if prop == "sql" {
+                return Value::Sql(Rc::new(Sql {
+                    text,
+                    params,
+                    dynamic,
+                }));
+            }
+        }
+        if let Expression::Identifier(id) = tag
+            && id.name == "sql"
+        {
+            return Value::Sql(Rc::new(Sql {
+                text,
+                params,
+                dynamic,
+            }));
+        }
+        self.eval(&t.tag);
+        Value::Unknown
+    }
+
+    fn eval_new(&mut self, n: &'a NewExpression<'a>) -> Value<'a> {
+        if self.constructs_client(&n.callee) {
+            if self.pure == 0 {
+                self.eval_args(&n.arguments);
+            }
+            return Value::Db(Handle::Client);
+        }
+        let callee = self.eval(&n.callee);
+        if self.pure > 0 && !matches!(callee, Value::Class(_)) {
+            return Value::Unknown;
+        }
+        // At module level only a project class is built (its arguments are
+        // evaluated without running calls).
+        let args = self.eval_args(&n.arguments);
+        match callee {
+            Value::Class(class) => {
+                let mut fields = HashMap::new();
+                if let Some(ctor) = constructor(class) {
+                    for (i, param) in ctor.params.items.iter().enumerate() {
+                        if param.accessibility.is_some() || param.readonly {
+                            for id in param.pattern.get_binding_identifiers() {
+                                let v = args.get(i).cloned().unwrap_or(Value::Undefined);
+                                fields.insert(id.name.as_str().to_owned(), v);
+                            }
+                        }
+                    }
+                }
+                Value::Instance(Rc::new(Instance {
+                    class,
+                    fields: Some(fields),
+                }))
+            }
+            _ => {
+                let db = args.iter().any(|a| self.value_reaches_db(a));
+                if db {
+                    self.havoc_all(
+                        n.span,
+                        "passes database access to a constructor the extractor cannot follow: anything may happen to tracked rows here",
+                    );
+                }
+                Value::Unknown
+            }
+        }
+    }
+
+    fn constructs_client(&mut self, callee: &'a Expression<'a>) -> bool {
+        let Expression::Identifier(id) = strip_parens(callee) else {
+            return false;
+        };
+        if self.imported_name(self.file(), id).as_deref() == Some("PrismaClient") {
+            return true;
+        }
+        match self.lookup(id) {
+            Value::Class(class) => self.is_prisma_client(class),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn eval_args(&mut self, args: &'a [Argument<'a>]) -> Vec<Value<'a>> {
+        args.iter()
+            .map(|a| match a {
+                Argument::SpreadElement(s) => {
+                    self.eval(&s.argument);
+                    Value::Unknown
+                }
+                other => other
+                    .as_expression()
+                    .map_or(Value::Unknown, |e| self.eval(e)),
+            })
+            .collect()
+    }
+
+    fn eval_member(&mut self, m: &'a MemberExpression<'a>) -> Value<'a> {
+        match m {
+            MemberExpression::StaticMemberExpression(s) => {
+                let object = self.eval(&s.object);
+                self.member(&object, s.property.name.as_str())
+            }
+            MemberExpression::ComputedMemberExpression(c) => {
+                let object = self.eval(&c.object);
+                match self.eval(&c.expression) {
+                    Value::Str(key) => self.member(&object, &key),
+                    Value::Num(n) => match &object {
+                        Value::Array(items) if n >= 0.0 && n.fract() == 0.0 => {
+                            items.get(n as usize).cloned().unwrap_or(Value::Undefined)
+                        }
+                        reaching @ Value::Reaching(_) => reaching.clone(),
+                        _ => Value::Unknown,
+                    },
+                    _ => match object {
+                        Value::Db(h) | Value::DbDynamic(h, None) => Value::DbDynamic(h, None),
+                        Value::Delegate(h, model) => Value::DbDynamic(h, Some(model)),
+                        Value::DbDynamic(h, model) => Value::DbDynamic(h, model),
+                        reaching @ Value::Reaching(_) => reaching,
+                        // Some element, unknown which.
+                        Value::Array(items)
+                            if self.value_reaches_db(&Value::Array(items.clone())) =>
+                        {
+                            Value::Reaching(items)
+                        }
+                        _ => Value::Unknown,
+                    },
+                }
+            }
+            MemberExpression::PrivateFieldExpression(p) => {
+                let object = self.eval(&p.object);
+                self.member(&object, &format!("#{}", p.field.name))
+            }
+        }
+    }
+
+    /// `object.key`, without running anything.
+    pub(crate) fn member(&mut self, object: &Value<'a>, key: &str) -> Value<'a> {
+        match object {
+            Value::Object(o) => o.get(key),
+            Value::Array(items) if key == "length" => Value::Num(items.len() as f64),
+            Value::Name(n) => {
+                if self.writes.writes(key) || self.dirty.contains(&n.root) {
+                    return Value::Unknown;
+                }
+                Value::Name(n.child(key))
+            }
+            Value::Row(r) => {
+                if self.writes.writes(key) || self.dirty.contains(&ops::Root::Bind(r.bind)) {
+                    return Value::Unknown;
+                }
+                if key == self.ents[r.entity].status_field {
+                    return if r.has_status {
+                        Value::Status(r.bind)
+                    } else {
+                        Value::Unknown
+                    };
+                }
+                if let ops::IRow::Unique {
+                    field,
+                    value: Some(value),
+                } = &r.row
+                    && field == key
+                {
+                    return Value::Name(value.clone());
+                }
+                Value::Name(Name::bind(r.bind).child(key))
+            }
+            Value::WriteResult(bind) if key == "count" => Value::Count(*bind),
+            Value::Unresolved(_) | Value::DbDynamic(..) | Value::Reaching(_) => object.clone(),
+            Value::PrismaNs => match key {
+                "TransactionIsolationLevel" => {
+                    let levels = [
+                        "ReadUncommitted",
+                        "ReadCommitted",
+                        "RepeatableRead",
+                        "Snapshot",
+                        "Serializable",
+                    ];
+                    Value::Object(Rc::new(Obj {
+                        props: levels
+                            .iter()
+                            .map(|l| ((*l).to_owned(), Value::Str((*l).to_owned())))
+                            .collect(),
+                        opaque: false,
+                    }))
+                }
+                "empty" => Value::Sql(Rc::new(Sql {
+                    text: String::new(),
+                    params: Vec::new(),
+                    dynamic: true,
+                })),
+                name if self.p.schema.enum_def(name).is_some() => Value::Enum(name.to_owned()),
+                _ => Value::Unknown,
+            },
+            Value::Db(h) => match self.model_by_accessor(key) {
+                Some(model) => Value::Delegate(*h, model),
+                None => Value::Unknown,
+            },
+            Value::Instance(inst) => self.instance_member(inst, key),
+            Value::Class(class) => self.static_member(*class, key),
+            Value::Enum(name) => {
+                let known = self
+                    .p
+                    .schema
+                    .enum_def(name)
+                    .is_some_and(|e| e.values.iter().any(|(v, _)| v == key));
+                if known {
+                    Value::Str(key.to_owned())
+                } else {
+                    Value::Unknown
+                }
+            }
+            _ => Value::Unknown,
+        }
+    }
+
+    fn model_by_accessor(&self, key: &str) -> Option<usize> {
+        self.p
+            .schema
+            .models
+            .iter()
+            .position(|m| lower_first(&m.name) == key)
+    }
+
+    fn instance_member(&mut self, inst: &Rc<Instance<'a>>, key: &str) -> Value<'a> {
+        if let Some(fields) = &inst.fields
+            && let Some(v) = fields.get(key)
+        {
+            return v.clone();
+        }
+        let mut class = Some(inst.class);
+        while let Some(c) = class {
+            for element in &c.class.body.body {
+                match element {
+                    ClassElement::MethodDefinition(m)
+                        if !m.r#static
+                            && m.kind == MethodDefinitionKind::Method
+                            && m.key.is_specific_static_name(key) =>
+                    {
+                        return Value::Func(Rc::new(Func {
+                            bound: Vec::new(),
+                            file: c.file,
+                            kind: FuncKind::Function(&m.value),
+                            this: Value::Instance(inst.clone()),
+                            lexical_via: None,
+                            name: Some(format!("{}.{key}", c.name())),
+                            home: Some(c),
+                        }));
+                    }
+                    ClassElement::MethodDefinition(m)
+                        if !m.r#static
+                            && m.kind == MethodDefinitionKind::Get
+                            && m.key.is_specific_static_name(key) =>
+                    {
+                        return self.getter_value(c, &m.value, Value::Instance(inst.clone()));
+                    }
+                    ClassElement::PropertyDefinition(prop)
+                        if !prop.r#static && prop.key.is_specific_static_name(key) =>
+                    {
+                        if inst.fields.is_none()
+                            && let Some(ty) = &prop.type_annotation
+                        {
+                            return self.value_of_type(c.file, ty);
+                        }
+                        return match &prop.value {
+                            Some(init) => {
+                                let v = self.eval_pure_this(
+                                    c.file,
+                                    init,
+                                    Value::Instance(inst.clone()),
+                                );
+                                match v {
+                                    Value::Object(_) | Value::Array(_) => {
+                                        if self.value_reaches_db(&v) {
+                                            Value::Reaching(Rc::new(vec![v]))
+                                        } else {
+                                            Value::Unknown
+                                        }
+                                    }
+                                    other => other,
+                                }
+                            }
+                            None => Value::Unknown,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            if inst.fields.is_none()
+                && let Some(ctor) = constructor(c)
+            {
+                for param in &ctor.params.items {
+                    let is_property = param.accessibility.is_some() || param.readonly;
+                    let named = param
+                        .pattern
+                        .get_binding_identifier()
+                        .is_some_and(|id| id.name == key);
+                    if is_property && named {
+                        return match &param.type_annotation {
+                            Some(ty) => self.value_of_type(c.file, ty),
+                            None => Value::Unknown,
+                        };
+                    }
+                }
+            }
+            class = self.super_class(c);
+        }
+        Value::Unknown
+    }
+
+    fn static_member(&mut self, class: ClassRef<'a>, key: &str) -> Value<'a> {
+        for element in &class.class.body.body {
+            match element {
+                ClassElement::MethodDefinition(m)
+                    if m.r#static && m.key.is_specific_static_name(key) =>
+                {
+                    return Value::Func(Rc::new(Func {
+                        bound: Vec::new(),
+                        file: class.file,
+                        kind: FuncKind::Function(&m.value),
+                        this: Value::Class(class),
+                        lexical_via: None,
+                        name: Some(format!("{}.{key}", class.name())),
+                        home: Some(class),
+                    }));
+                }
+                ClassElement::PropertyDefinition(p)
+                    if p.r#static && p.key.is_specific_static_name(key) =>
+                {
+                    let v = match &p.value {
+                        Some(init) => self.eval_pure(class.file, init),
+                        None => Value::Unknown,
+                    };
+                    // Anything may change a shared object or array.
+                    return match v {
+                        Value::Object(_) | Value::Array(_) => {
+                            if self.value_reaches_db(&v) {
+                                Value::Reaching(Rc::new(vec![v]))
+                            } else {
+                                Value::Unknown
+                            }
+                        }
+                        other => other,
+                    };
+                }
+                ClassElement::MethodDefinition(m)
+                    if m.r#static
+                        && m.kind == MethodDefinitionKind::Get
+                        && m.key.is_specific_static_name(key) =>
+                {
+                    return self.getter_value(class, &m.value, Value::Class(class));
+                }
+                _ => {}
+            }
+        }
+        Value::Unknown
+    }
+
+    /// A getter's value: its `return` expression when that is all it does
+    /// (evaluated without running calls), else unknown, or `Reaching` when
+    /// it may reach the database.
+    fn getter_value(
+        &mut self,
+        class: ClassRef<'a>,
+        f: &'a Function<'a>,
+        this: Value<'a>,
+    ) -> Value<'a> {
+        let body = f
+            .body
+            .as_ref()
+            .map(|b| b.statements.as_slice())
+            .unwrap_or_default();
+        if let [Statement::ReturnStatement(r)] = body
+            && let Some(e) = &r.argument
+        {
+            let v = self.eval_pure_this(class.file, e, this.clone());
+            if !matches!(v, Value::Unknown) {
+                return v;
+            }
+        }
+        let getter = Value::Func(Rc::new(Func {
+            file: class.file,
+            kind: FuncKind::Function(f),
+            this,
+            lexical_via: None,
+            name: None,
+            home: Some(class),
+            bound: Vec::new(),
+        }));
+        if self.value_reaches_db(&getter) {
+            Value::Reaching(Rc::new(vec![getter]))
+        } else {
+            Value::Unknown
+        }
+    }
+
+    pub(crate) fn super_class(&mut self, class: ClassRef<'a>) -> Option<ClassRef<'a>> {
+        let heritage = class.class.heritage.as_ref()?;
+        let Expression::Identifier(id) = &heritage.expression else {
+            return None;
+        };
+        match self.lookup_in(class.file, id) {
+            Value::Class(parent) => Some(parent),
+            _ => None,
+        }
+    }
+
+    /// The value a constructor parameter or field of this type gets from the
+    /// Nest container.
+    pub(crate) fn value_of_type(
+        &mut self,
+        file: FileId,
+        ty: &'a TSTypeAnnotation<'a>,
+    ) -> Value<'a> {
+        let TSType::TSTypeReference(r) = &ty.type_annotation else {
+            return Value::Unknown;
+        };
+        let TSTypeName::IdentifierReference(id) = &r.type_name else {
+            return Value::Unknown;
+        };
+        if self.imported_name(file, id).as_deref() == Some("PrismaClient") {
+            return Value::Db(Handle::Client);
+        }
+        let unresolved = |ex: &Self| {
+            let (file, symbol) = ex.declaration(file, id)?;
+            Some(Value::Unresolved(Rc::new(Unresolved {
+                name: id.name.as_str().to_owned(),
+                file,
+                symbol,
+            })))
+        };
+        match self.lookup_in(file, id) {
+            Value::Class(class) => {
+                if self.is_prisma_client(class) {
+                    Value::Db(Handle::Client)
+                } else if class.class.r#abstract {
+                    unresolved(self).unwrap_or(Value::Unknown)
+                } else {
+                    Value::Instance(Rc::new(Instance {
+                        class,
+                        fields: None,
+                    }))
+                }
+            }
+            _ => {
+                let is_interface = self.declaration(file, id).is_some_and(|(f, s)| {
+                    matches!(
+                        self.p.files[f].semantic.symbol_declaration(s).kind(),
+                        oxc_ast::AstKind::TSInterfaceDeclaration(_)
+                            | oxc_ast::AstKind::TSTypeAliasDeclaration(_)
+                    )
+                });
+                if is_interface {
+                    unresolved(self).unwrap_or(Value::Unknown)
+                } else {
+                    Value::Unknown
+                }
+            }
+        }
+    }
+
+    /// The project file and symbol that declare what `id` names, following
+    /// imports; `None` for anything from a package.
+    pub(crate) fn declaration(
+        &self,
+        file: FileId,
+        id: &IdentifierReference<'a>,
+    ) -> Option<(FileId, SymbolId)> {
+        let symbol = self.symbol_of(file, id)?;
+        self.declaration_of(file, symbol, 0)
+    }
+
+    fn declaration_of(
+        &self,
+        file: FileId,
+        symbol: SymbolId,
+        depth: u32,
+    ) -> Option<(FileId, SymbolId)> {
+        if depth > 16 {
+            return None;
+        }
+        let Some(import) = self.p.files[file].imports.get(&symbol) else {
+            return Some((file, symbol));
+        };
+        let target = self.p.resolve(file, &import.specifier)?;
+        let name = match &import.name {
+            ImportName::Named(n) => n.clone(),
+            ImportName::Default => "default".into(),
+            ImportName::Namespace => return None,
+        };
+        self.exported_declaration(target, &name, depth + 1)
+    }
+
+    fn exported_declaration(
+        &self,
+        file: FileId,
+        name: &str,
+        depth: u32,
+    ) -> Option<(FileId, SymbolId)> {
+        if depth > 16 {
+            return None;
+        }
+        match self.p.files[file].exports.get(name)? {
+            Export::Local(symbol) => self.declaration_of(file, *symbol, depth + 1),
+            Export::From { specifier, name } => {
+                let target = self.p.resolve(file, specifier)?;
+                let name = match name {
+                    ImportName::Named(n) => n.clone(),
+                    ImportName::Default => "default".into(),
+                    ImportName::Namespace => return None,
+                };
+                self.exported_declaration(target, &name, depth + 1)
+            }
+        }
+    }
+
+    fn is_prisma_client(&mut self, class: ClassRef<'a>) -> bool {
+        let Some(heritage) = &class.class.heritage else {
+            return false;
+        };
+        let Expression::Identifier(id) = &heritage.expression else {
+            return false;
+        };
+        if self.imported_name(class.file, id).as_deref() == Some("PrismaClient") {
+            return true;
+        }
+        match self.super_class(class) {
+            Some(parent) => self.is_prisma_client(parent),
+            None => false,
+        }
+    }
+
+    /// The name an identifier was imported under, if it is an import that
+    /// does not resolve to a project file.
+    fn imported_name(&self, file: FileId, id: &IdentifierReference<'a>) -> Option<String> {
+        let symbol = self.symbol_of(file, id)?;
+        let import = self.p.files[file].imports.get(&symbol)?;
+        if self.p.resolve(file, &import.specifier).is_some() {
+            return None;
+        }
+        match &import.name {
+            ImportName::Named(n) => Some(n.clone()),
+            _ => None,
+        }
+    }
+
+    // ----- names ------------------------------------------------------------
+
+    fn symbol_of(&self, file: FileId, id: &IdentifierReference<'a>) -> Option<SymbolId> {
+        let scoping = self.p.files[file].semantic.scoping();
+        scoping.get_reference(id.reference_id.get()?).symbol_id()
+    }
+
+    pub(crate) fn lookup(&mut self, id: &IdentifierReference<'a>) -> Value<'a> {
+        self.lookup_in(self.file(), id)
+    }
+
+    pub(crate) fn lookup_in(&mut self, file: FileId, id: &IdentifierReference<'a>) -> Value<'a> {
+        let Some(symbol) = self.symbol_of(file, id) else {
+            return match id.name.as_str() {
+                "undefined" => Value::Undefined,
+                _ => Value::Unknown,
+            };
+        };
+        for frame in self.frames.iter().rev() {
+            if frame.file == file
+                && let Some(v) = frame.locals.get(&symbol)
+            {
+                return v.clone();
+            }
+        }
+        let scoping = self.p.files[file].semantic.scoping();
+        if scoping.symbol_scope_id(symbol) == scoping.root_scope_id() {
+            return self.module_value(file, symbol);
+        }
+        Value::Unknown
+    }
+
+    pub(crate) fn module_value(&mut self, file: FileId, symbol: SymbolId) -> Value<'a> {
+        let key = (file, symbol);
+        if let Some(v) = self.module_values.get(&key) {
+            return v.clone();
+        }
+        if !self.module_pending.insert(key) {
+            return Value::Unknown;
+        }
+        let value = self.compute_module_value(file, symbol);
+        self.module_pending.remove(&key);
+        self.module_values.insert(key, value.clone());
+        value
+    }
+
+    fn compute_module_value(&mut self, file: FileId, symbol: SymbolId) -> Value<'a> {
+        if let Some(import) = self.p.files[file].imports.get(&symbol).cloned() {
+            return match self.p.resolve(file, &import.specifier) {
+                Some(target) => match &import.name {
+                    ImportName::Named(name) => self.export_value(target, name, 0),
+                    ImportName::Default => self.export_value(target, "default", 0),
+                    ImportName::Namespace => Value::Unknown,
+                },
+                None => self.external_import(&import.name),
+            };
+        }
+        let semantic = &self.p.files[file].semantic;
+        let node = semantic.symbol_declaration(symbol);
+        match node.kind() {
+            oxc_ast::AstKind::Function(f) => Value::Func(Rc::new(Func {
+                home: None,
+                bound: Vec::new(),
+                file,
+                kind: FuncKind::Function(f),
+                this: Value::Unknown,
+                lexical_via: None,
+                name: f.id.as_ref().map(|id| id.name.as_str().to_owned()),
+            })),
+            oxc_ast::AstKind::Class(class) => Value::Class(ClassRef { file, class }),
+            oxc_ast::AstKind::VariableDeclarator(d) => {
+                let named =
+                    d.id.get_binding_identifier()
+                        .is_some_and(|id| id.symbol_id.get() == Some(symbol));
+                match (&d.init, named) {
+                    (Some(init), true) => {
+                        let v = self.eval_pure(file, init);
+                        let v = self.binding_value(file, symbol, v);
+                        match v {
+                            Value::Func(f) if f.name.is_none() => Value::Func(Rc::new(Func {
+                                home: None,
+                                bound: Vec::new(),
+                                file: f.file,
+                                kind: f.kind,
+                                this: f.this.clone(),
+                                lexical_via: None,
+                                name: d
+                                    .id
+                                    .get_binding_identifier()
+                                    .map(|id| id.name.as_str().to_owned()),
+                            })),
+                            other => other,
+                        }
+                    }
+                    _ => Value::Unknown,
+                }
+            }
+            oxc_ast::AstKind::TSEnumDeclaration(e) => {
+                let mut obj = Obj::default();
+                for member in &e.body.members {
+                    let name = member
+                        .id
+                        .static_name()
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let value = match &member.initializer {
+                        Some(Expression::StringLiteral(s)) => s
+                            .value
+                            .as_str()
+                            .map_or(Value::Unknown, |v| Value::Str(v.to_owned())),
+                        Some(Expression::NumericLiteral(n)) => Value::Num(n.value),
+                        _ => Value::Unknown,
+                    };
+                    obj.props.push((name, value));
+                }
+                Value::Object(Rc::new(obj))
+            }
+            _ => Value::Unknown,
+        }
+    }
+
+    fn export_value(&mut self, file: FileId, name: &str, depth: u32) -> Value<'a> {
+        if depth > 16 {
+            return Value::Unknown;
+        }
+        match self.p.files[file].exports.get(name).cloned() {
+            Some(Export::Local(symbol)) => self.module_value(file, symbol),
+            Some(Export::From { specifier, name }) => match self.p.resolve(file, &specifier) {
+                Some(target) => match name {
+                    ImportName::Named(n) => self.export_value(target, &n, depth + 1),
+                    ImportName::Default => self.export_value(target, "default", depth + 1),
+                    ImportName::Namespace => Value::Unknown,
+                },
+                None => self.external_import(&name),
+            },
+            None => {
+                for specifier in self.p.files[file].star_exports.clone() {
+                    if let Some(target) = self.p.resolve(file, &specifier) {
+                        let v = self.export_value(target, name, depth + 1);
+                        if !matches!(v, Value::Unknown) {
+                            return v;
+                        }
+                    }
+                }
+                Value::Unknown
+            }
+        }
+    }
+
+    /// What a package import means to the extractor: Prisma enums and the
+    /// `Prisma` / `$Enums` namespaces of the generated client.
+    fn external_import(&self, name: &ImportName) -> Value<'a> {
+        let ImportName::Named(name) = name else {
+            return Value::Unknown;
+        };
+        if self.p.schema.enum_def(name).is_some() {
+            return Value::Enum(name.clone());
+        }
+        let enums = || Obj {
+            props: self
+                .p
+                .schema
+                .enums
+                .iter()
+                .map(|e| (e.name.clone(), Value::Enum(e.name.clone())))
+                .collect(),
+            opaque: true,
+        };
+        match name.as_str() {
+            "$Enums" => Value::Object(Rc::new(enums())),
+            "Prisma" => Value::PrismaNs,
+            _ => Value::Unknown,
+        }
+    }
+
+    /// Evaluates a module-level initializer: literals, objects, arrays,
+    /// references and functions, but no calls.
+    pub(crate) fn eval_pure(&mut self, file: FileId, e: &'a Expression<'a>) -> Value<'a> {
+        self.eval_pure_this(file, e, Value::Unknown)
+    }
+
+    /// `eval_pure` for a class field initializer, where `this` is the instance.
+    fn eval_pure_this(
+        &mut self,
+        file: FileId,
+        e: &'a Expression<'a>,
+        this: Value<'a>,
+    ) -> Value<'a> {
+        if let Expression::CallExpression(call) = e
+            && let Some(m) = call.callee.as_member_expression()
+            && m.object().is_specific_id("Object")
+            && prop_name(m) == Some("freeze")
+            && let Some(arg) = call.arguments.first().and_then(|a| a.as_expression())
+        {
+            return self.eval_pure_this(file, arg, this);
+        }
+        self.pure += 1;
+        self.frames.push(Frame {
+            file,
+            locals: HashMap::new(),
+            this,
+            via: Rc::new(Vec::new()),
+            exit: 0,
+            returns: Vec::new(),
+            func: 0,
+            breakables: Vec::new(),
+            home: None,
+        });
+        let saved = std::mem::take(&mut self.block);
+        let v = self.eval(e);
+        self.block = saved;
+        self.frames.pop();
+        self.pure -= 1;
+        v
+    }
+
+    // ----- calls ------------------------------------------------------------
+
+    fn eval_call(&mut self, call: &'a CallExpression<'a>, awaited: bool) -> Value<'a> {
+        if self.pure > 0 {
+            return Value::Unknown;
+        }
+        let start = self.block.len();
+        let value = self.eval_call_inner(call);
+        self.detach_unawaited(start, awaited, call.span);
+        value
+    }
+
+    /// Statements started by a call whose promise is not awaited where it
+    /// starts may run after whatever follows: their place in the order is
+    /// not known.
+    fn detach_unawaited(&mut self, start: usize, awaited: bool, span: Span) {
+        if awaited || self.block.len() <= start {
+            return;
+        }
+        let ops: Vec<IOp> = self.block.drain(start..).collect();
+        if statements(&ops) == 0 {
+            self.block.extend(ops);
+            return;
+        }
+        self.havoc_all(
+            span,
+            "database work whose promise is not awaited where it starts: when it runs relative to what follows is not modeled, so anything may happen to tracked rows here",
+        );
+    }
+
+    fn eval_call_inner(&mut self, call: &'a CallExpression<'a>) -> Value<'a> {
+        let callee = strip_parens(&call.callee);
+        if let Some(member) = callee.as_member_expression()
+            && let Some(prop) = prop_name(member)
+        {
+            if matches!(member.object(), Expression::Super(_)) {
+                return self.super_call(call, prop);
+            }
+            if member.object().is_specific_id("Object") && prop == "freeze" {
+                return self
+                    .eval_args(&call.arguments)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Value::Undefined);
+            }
+            let object = self.eval(member.object());
+            return self.call_method(call, object, member.object(), prop);
+        }
+        let f = self.eval(callee);
+        self.call_value(call, f)
+    }
+
+    fn call_method(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        object: Value<'a>,
+        object_expr: &'a Expression<'a>,
+        prop: &'a str,
+    ) -> Value<'a> {
+        if matches!(prop, "all" | "allSettled" | "race" | "any")
+            && self.is_global(object_expr, "Promise")
+        {
+            return self.concurrent_call(call, prop);
+        }
+        match &object {
+            Value::Reaching(alts) => {
+                let alts = alts.clone();
+                self.reaching_call(call, &alts)
+            }
+            Value::PrismaNs if matches!(prop, "raw" | "join" | "sql") => {
+                self.eval_args(&call.arguments);
+                Value::Sql(Rc::new(Sql {
+                    text: String::new(),
+                    params: Vec::new(),
+                    dynamic: true,
+                }))
+            }
+            Value::Db(h) => self.client_call(call, *h, prop),
+            Value::DbDynamic(_, model) => self.dynamic_db_call(call, *model),
+            Value::Func(f) if matches!(prop, "bind" | "call" | "apply") => {
+                let f = f.clone();
+                self.function_method(call, &f, prop)
+            }
+            Value::Delegate(h, model) => self.prisma_call(call, *h, *model, prop),
+            Value::Array(items) if prop == "includes" => {
+                let args = self.eval_args(&call.arguments);
+                let states: Option<Vec<String>> = items
+                    .iter()
+                    .map(|i| i.as_str().map(str::to_owned))
+                    .collect();
+                match (args.first(), states) {
+                    (Some(Value::Status(bind)), Some(states)) => Value::Cond(ICond::Status {
+                        bind: *bind,
+                        negated: false,
+                        states: self.valid_states(*bind, &states),
+                    }),
+                    _ => Value::Cond(ICond::Opaque),
+                }
+            }
+            Value::Unresolved(dep) => {
+                let dep = dep.clone();
+                self.eval_args(&call.arguments);
+                if self.value_reaches_db(&object) {
+                    self.mark_implementations(&dep);
+                    self.havoc_all(
+                        call.span,
+                        format!(
+                            "calls `{}.{prop}` on an injected {}, and the extractor cannot tell which implementation runs: anything may happen to tracked rows here",
+                            self.p.span_text(self.file(), object_expr.span()),
+                            dep.name
+                        ),
+                    );
+                }
+                Value::Unknown
+            }
+            Value::Instance(_) | Value::Class(_) | Value::Object(_) => {
+                match self.member(&object, prop) {
+                    f @ Value::Func(_) => self.call_value(call, f),
+                    _ => self.unknown_call(call, Some((object_expr, prop))),
+                }
+            }
+            _ => self.unknown_call(call, Some((object_expr, prop))),
+        }
+    }
+
+    fn call_value(&mut self, call: &'a CallExpression<'a>, f: Value<'a>) -> Value<'a> {
+        match f {
+            Value::Reaching(alts) => self.reaching_call(call, &alts),
+            Value::DbDynamic(_, model) => self.dynamic_db_call(call, model),
+            Value::Func(func) => {
+                if let Some(wrapper) = self.wrapper_name(func.name.as_deref()) {
+                    return self.wrapper_call(call, func, wrapper);
+                }
+                let args = self.eval_args(&call.arguments);
+                self.call_func(&func, args, call.span)
+            }
+            _ => {
+                let callee_name = strip_parens(&call.callee)
+                    .get_identifier_reference()
+                    .map(|id| id.name.as_str());
+                if let Some(wrapper) = self.wrapper_name(callee_name) {
+                    return self.external_wrapper_call(call, wrapper);
+                }
+                self.unknown_call(call, None)
+            }
+        }
+    }
+
+    /// The configured transaction wrapper this function is, if any.
+    fn wrapper_name(&self, name: Option<&str>) -> Option<String> {
+        let name = name?;
+        let last = name.rsplit('.').next().unwrap_or(name);
+        self.p
+            .config
+            .transactions
+            .wrappers
+            .iter()
+            .find(|w| w.as_str() == name || w.as_str() == last)
+            .cloned()
+    }
+
+    /// Inlines a configured wrapper, then files the transaction it opened
+    /// under the wrapper's call site.
+    fn wrapper_call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        func: Rc<Func<'a>>,
+        wrapper: String,
+    ) -> Value<'a> {
+        let args = self.eval_args(&call.arguments);
+        let start = self.block.len();
+        let value = self.call_func(&func, args, call.span);
+        let site = self.site(call.span);
+        let opened: Vec<usize> = (start..self.block.len())
+            .filter(|&i| matches!(self.block[i], IOp::Tx { .. }))
+            .collect();
+        if let [index] = opened.as_slice()
+            && let IOp::Tx {
+                site: tx_site,
+                wrapper: tx_wrapper,
+                ..
+            } = &mut self.block[*index]
+        {
+            *tx_site = site;
+            *tx_wrapper = Some(wrapper);
+        }
+        value
+    }
+
+    /// A configured wrapper the extractor cannot read (a package): its
+    /// callback runs in a transaction of unknown isolation.
+    fn external_wrapper_call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        wrapper: String,
+    ) -> Value<'a> {
+        let args = self.eval_args(&call.arguments);
+        let Some(Value::Func(callback)) =
+            args.iter().find(|a| matches!(a, Value::Func(_))).cloned()
+        else {
+            return self.unknown_call(call, None);
+        };
+        let site = self.site(call.span);
+        self.run_transaction(&callback, "unknown".into(), Some(wrapper), site, call.span)
+    }
+
+    pub(crate) fn call_func(
+        &mut self,
+        func: &Rc<Func<'a>>,
+        args: Vec<Value<'a>>,
+        span: Span,
+    ) -> Value<'a> {
+        let key = func.key();
+        if self.frames.iter().any(|f| f.func == key) {
+            if self.value_reaches_db(&Value::Func(func.clone())) {
+                self.havoc_all(
+                    span,
+                    "a recursive call that reaches the database: anything may happen to tracked rows here",
+                );
+            }
+            return Value::Unknown;
+        }
+        let via = match &func.lexical_via {
+            Some(via) => via.clone(),
+            None => {
+                let mut via = self.frame().via.to_vec();
+                via.push(self.loc(span));
+                Rc::new(via)
+            }
+        };
+        let exit = self.fresh_id();
+        self.frames.push(Frame {
+            file: func.file,
+            locals: HashMap::new(),
+            this: func.this.clone(),
+            via,
+            exit,
+            returns: Vec::new(),
+            func: key,
+            breakables: Vec::new(),
+            home: func.home,
+        });
+        let args: Vec<Value<'a>> = func.bound.iter().cloned().chain(args).collect();
+        let params = match func.kind {
+            FuncKind::Function(f) => &f.params,
+            FuncKind::Arrow(a) => &a.params,
+        };
+        for (i, param) in params.items.iter().enumerate() {
+            let mut value = args.get(i).cloned().unwrap_or(Value::Undefined);
+            if matches!(value, Value::Undefined)
+                && let Some(init) = &param.initializer
+            {
+                value = self.eval(init);
+            }
+            if let Some(id) = param.pattern.get_binding_identifier()
+                && let Some(symbol) = id.symbol_id.get()
+                && self.written_through(func.file, symbol)
+            {
+                self.make_dirty(&value);
+            }
+            self.bind_pattern(&param.pattern, value);
+        }
+        if let Some(rest) = &params.rest {
+            self.bind_pattern(&rest.rest.argument, Value::Unknown);
+        }
+        let ops = self.capture(|x| x.run_body(func.kind));
+        let frame = self.frames.pop().expect("frame pushed above");
+        self.block.extend(ops::eliminate_exits(ops, exit));
+        let mut returns = frame.returns.into_iter();
+        let first = returns.next().unwrap_or(Value::Undefined);
+        returns.fold(first, |acc, v| self.merge(acc, v))
+    }
+
+    fn run_body(&mut self, kind: FuncKind<'a>) {
+        match kind {
+            FuncKind::Function(f) => {
+                if let Some(body) = &f.body {
+                    self.exec_block(&body.statements);
+                    if !ends_with_exit(&body.statements) {
+                        self.frame_mut().returns.push(Value::Undefined);
+                    }
+                }
+            }
+            FuncKind::Arrow(a) => self.run_arrow(a),
+        }
+    }
+
+    fn run_arrow(&mut self, a: &'a ArrowFunctionExpression<'a>) {
+        match &a.body {
+            ArrowFunctionBody::FunctionBody(body) => {
+                self.exec_block(&body.statements);
+                if !ends_with_exit(&body.statements) {
+                    self.frame_mut().returns.push(Value::Undefined);
+                }
+            }
+            other => {
+                let v = other.as_expression().map_or(Value::Unknown, |e| {
+                    self.awaited = true;
+                    self.eval(e)
+                });
+                self.frame_mut().returns.push(v);
+            }
+        }
+    }
+
+    /// A call the extractor cannot follow: harmless unless it can reach the
+    /// database.
+    pub(crate) fn unknown_call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        member: Option<(&'a Expression<'a>, &str)>,
+    ) -> Value<'a> {
+        if let Some((object, prop)) = member {
+            // `something.order.update(...)` on a client the extractor lost track of.
+            if let Some(model) = object
+                .as_member_expression()
+                .and_then(prop_name)
+                .and_then(|accessor| self.model_by_accessor(accessor))
+                && super::prisma::MODEL_METHODS.contains(&prop)
+            {
+                self.visited.insert((self.file(), call.span.start));
+                if let Some(entity) = self.model_entity[model] {
+                    let name = self.entity_name(entity).to_owned();
+                    self.havoc(
+                        entity,
+                        call.span,
+                        format!(
+                            "looks like a Prisma call on {name}, but the extractor cannot tell which client runs it: anything may happen to {name} rows here"
+                        ),
+                    );
+                }
+                self.eval_args(&call.arguments);
+                return Value::Unknown;
+            }
+            if prop.starts_with('$') && super::prisma::CLIENT_DB_METHODS.contains(&prop) {
+                self.visited.insert((self.file(), call.span.start));
+                self.havoc_all(
+                    call.span,
+                    format!(
+                        "`{prop}` on a client the extractor cannot identify: anything may happen to tracked rows here"
+                    ),
+                );
+                self.eval_args(&call.arguments);
+                return Value::Unknown;
+            }
+        }
+        let args = self.eval_args(&call.arguments);
+        // The callee counts too: `handlers[kind](id)` may run a closure that
+        // writes, and a receiver may be a service the extractor lost track of.
+        let callee_expr: &'a Expression<'a> = match member {
+            Some((object, _)) => object,
+            None => &call.callee,
+        };
+        let reaches = args.iter().any(|a| self.value_reaches_db(a))
+            || self.expr_reaches_db(callee_expr, false);
+        for arg in &args {
+            self.make_dirty(arg);
+        }
+        let fragment = args.iter().any(contains_sql);
+        if reaches {
+            let callee = self.p.span_text(self.file(), call.callee.span()).to_owned();
+            self.mark_sites(callee_expr);
+            for arg in &call.arguments {
+                if let Some(e) = arg.as_expression() {
+                    self.mark_sites(e);
+                }
+            }
+            self.havoc_all(
+                call.span,
+                format!(
+                    "passes database access to `{callee}`, which the extractor cannot follow: anything may happen to tracked rows here"
+                ),
+            );
+        }
+        if fragment {
+            // What it returns may be an SQL fragment built from them.
+            return Value::Sql(Rc::new(Sql {
+                text: String::new(),
+                params: Vec::new(),
+                dynamic: true,
+            }));
+        }
+        Value::Unknown
+    }
+
+    /// `Promise.all([...])` and friends: the statements its arguments start run
+    /// concurrently, in no fixed order.
+    fn concurrent_call(&mut self, call: &'a CallExpression<'a>, prop: &str) -> Value<'a> {
+        let mut args = Vec::new();
+        let ops = self.capture(|x| {
+            // The elements of a literal array are awaited by the combinator;
+            // anything else follows the usual rule.
+            args = match call.arguments.first() {
+                Some(Argument::ArrayExpression(list)) if call.arguments.len() == 1 => {
+                    let mut items = Vec::new();
+                    for element in &list.elements {
+                        match element.as_expression() {
+                            Some(e) => {
+                                x.awaited = true;
+                                items.push(x.eval(e));
+                            }
+                            None => items.push(Value::Unknown),
+                        }
+                    }
+                    vec![Value::Array(Rc::new(items))]
+                }
+                _ => x.eval_args(&call.arguments),
+            };
+        });
+        // `race` and `any` settle while statements still run.
+        let limit = if matches!(prop, "race" | "any") { 1 } else { 2 };
+        if statements(&ops) >= limit {
+            self.havoc_all(
+                call.span,
+                format!(
+                    "database statements that run concurrently (`Promise.{prop}`): their order is not modeled, anything may happen to tracked rows here"
+                ),
+            );
+        } else {
+            self.block.extend(ops);
+        }
+        if args.iter().any(|a| self.value_reaches_db(a)) {
+            self.havoc_all(
+                call.span,
+                format!(
+                    "passes database access to `Promise.{prop}`, which the extractor cannot follow: anything may happen to tracked rows here"
+                ),
+            );
+        }
+        Value::Unknown
+    }
+
+    /// A call on a value chosen at run time that may reach the database.
+    fn reaching_call(&mut self, call: &'a CallExpression<'a>, alts: &[Value<'a>]) -> Value<'a> {
+        self.eval_args(&call.arguments);
+        self.mark_sites(&call.callee);
+        for alt in alts {
+            self.mark_value_sites(alt);
+        }
+        self.havoc_all(
+            call.span,
+            "calls code chosen at run time (by a condition, a fallback or a reassignment) that reaches the database: anything may happen to tracked rows here",
+        );
+        Value::Unknown
+    }
+
+    /// `prisma[model].update(...)` or `prisma.order[method](...)`.
+    fn dynamic_db_call(&mut self, call: &'a CallExpression<'a>, model: Option<usize>) -> Value<'a> {
+        self.visited.insert((self.file(), call.span.start));
+        self.eval_args(&call.arguments);
+        match model.and_then(|m| self.model_entity[m]) {
+            Some(entity) => {
+                let name = self.entity_name(entity).to_owned();
+                self.havoc(
+                    entity,
+                    call.span,
+                    format!(
+                        "a Prisma method chosen at run time on {name}: anything may happen to {name} rows here"
+                    ),
+                );
+            }
+            None => self.havoc_all(
+                call.span,
+                "a Prisma model or method chosen at run time: anything may happen to tracked rows here",
+            ),
+        }
+        Value::Unknown
+    }
+
+    /// `f.bind(thisArg, ...)`, `f.call(thisArg, ...)`, `f.apply(thisArg, [...])`.
+    fn function_method(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        f: &Rc<Func<'a>>,
+        prop: &str,
+    ) -> Value<'a> {
+        let args = self.eval_args(&call.arguments);
+        let this = match f.kind {
+            FuncKind::Arrow(_) => f.this.clone(),
+            FuncKind::Function(_) => args.first().cloned().unwrap_or(Value::Undefined),
+        };
+        let rest: Vec<Value<'a>> = args.iter().skip(1).cloned().collect();
+        let mut bound = f.bound.clone();
+        if prop == "bind" {
+            bound.extend(rest.iter().cloned());
+        }
+        let rebound = Rc::new(Func {
+            file: f.file,
+            kind: f.kind,
+            this,
+            lexical_via: f.lexical_via.clone(),
+            name: f.name.clone(),
+            home: f.home,
+            bound,
+        });
+        match prop {
+            "bind" => Value::Func(rebound),
+            "call" => self.call_func(&rebound, rest, call.span),
+            _ => {
+                let list = match args.get(1) {
+                    Some(Value::Array(items)) => items.to_vec(),
+                    _ => vec![Value::Unknown; 8],
+                };
+                self.call_func(&rebound, list, call.span)
+            }
+        }
+    }
+
+    /// `super.method(...)`: the parent of the class that declares the running method.
+    fn super_call(&mut self, call: &'a CallExpression<'a>, prop: &str) -> Value<'a> {
+        let home = self.frame().home;
+        let parent = home.and_then(|home| self.super_class(home));
+        let this = self.frame().this.clone();
+        let mut class = parent;
+        while let Some(c) = class {
+            for element in &c.class.body.body {
+                if let ClassElement::MethodDefinition(m) = element
+                    && !m.r#static
+                    && m.kind == MethodDefinitionKind::Method
+                    && m.key.is_specific_static_name(prop)
+                {
+                    let f = Value::Func(Rc::new(Func {
+                        file: c.file,
+                        kind: FuncKind::Function(&m.value),
+                        this,
+                        lexical_via: None,
+                        name: Some(format!("{}.{prop}", c.name())),
+                        home: Some(c),
+                        bound: Vec::new(),
+                    }));
+                    return self.call_value(call, f);
+                }
+            }
+            class = self.super_class(c);
+        }
+        let reaches = match parent {
+            Some(p) => {
+                let inst = Value::Instance(Rc::new(Instance {
+                    class: p,
+                    fields: None,
+                }));
+                self.value_reaches_db(&inst)
+            }
+            None => false,
+        };
+        self.eval_args(&call.arguments);
+        if reaches {
+            self.havoc_all(
+                call.span,
+                format!("`super.{prop}` the extractor cannot find: anything may happen to tracked rows here"),
+            );
+        }
+        Value::Unknown
+    }
+
+    /// Whether `e` is the global `name` (not shadowed by a binding).
+    fn is_global(&self, e: &Expression<'a>, name: &str) -> bool {
+        match strip_parens(e) {
+            Expression::Identifier(id) => {
+                id.name == name && self.symbol_of(self.file(), id).is_none()
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn run_transaction(
+        &mut self,
+        callback: &Rc<Func<'a>>,
+        isolation: String,
+        wrapper: Option<String>,
+        site: ops::Site,
+        span: Span,
+    ) -> Value<'a> {
+        let id = self.fresh_id();
+        self.txs.push(id);
+        let mut value = Value::Unknown;
+        let body =
+            self.capture(|x| value = x.call_func(callback, vec![Value::Db(Handle::Tx(id))], span));
+        self.txs.pop();
+        self.emit(IOp::Tx {
+            isolation,
+            wrapper,
+            site,
+            body,
+        });
+        value
+    }
+}
+
+impl<'a> Value<'a> {
+    /// Merges adjacent text in a template; a template of only text is a string.
+    fn flatten_template(self) -> Value<'a> {
+        let Value::Template(parts) = self else {
+            return self;
+        };
+        let mut out: Vec<TPart<'a>> = Vec::new();
+        for part in parts.iter() {
+            let pieces: Vec<TPart<'a>> = match part {
+                TPart::Value(Value::Str(s)) => vec![TPart::Text(s.clone())],
+                TPart::Value(Value::Num(n)) => vec![TPart::Text(n.to_string())],
+                TPart::Value(Value::Template(inner)) => inner.iter().cloned().collect(),
+                other => vec![other.clone()],
+            };
+            for piece in pieces {
+                match (out.last_mut(), piece) {
+                    (Some(TPart::Text(prev)), TPart::Text(next)) => prev.push_str(&next),
+                    (_, piece) => out.push(piece),
+                }
+            }
+        }
+        if let [TPart::Text(s)] = out.as_slice() {
+            return Value::Str(s.clone());
+        }
+        Value::Template(Rc::new(out))
+    }
+}
+
+fn count_comparison<'a>(op: BinaryOperator, left: &Value<'a>, right: &Value<'a>) -> ICond {
+    use BinaryOperator as B;
+    // Normalize to `count <op> n`.
+    let (bind, op, n) = match (left, right) {
+        (Value::Count(b), Value::Num(n)) => (*b, op, *n),
+        (Value::Num(n), Value::Count(b)) => {
+            let flipped = match op {
+                B::GreaterThan => B::LessThan,
+                B::GreaterEqualThan => B::LessEqualThan,
+                B::LessThan => B::GreaterThan,
+                B::LessEqualThan => B::GreaterEqualThan,
+                other => other,
+            };
+            (*b, flipped, *n)
+        }
+        _ => return ICond::Opaque,
+    };
+    match (op, n) {
+        (B::GreaterThan, 0.0) => ICond::Matched(bind),
+        (B::GreaterEqualThan, 1.0) => ICond::Matched(bind),
+        (B::LessThan, 1.0) => ICond::Matched(bind).not(),
+        (B::LessEqualThan, 0.0) => ICond::Matched(bind).not(),
+        _ => ICond::Opaque,
+    }
+}
+
+fn ends_with_exit(stmts: &[Statement<'_>]) -> bool {
+    matches!(
+        stmts.last(),
+        Some(Statement::ReturnStatement(_) | Statement::ThrowStatement(_))
+    )
+}
+
+/// A piece of SQL that is not a value: `Prisma.raw(...)`, `Prisma.join(...)`,
+/// `Prisma.empty` or a nested `sql` template.
+fn is_sql_fragment(e: &Expression<'_>) -> bool {
+    match strip_parens(e) {
+        Expression::TaggedTemplateExpression(_) => true,
+        Expression::CallExpression(c) => strip_parens(&c.callee)
+            .as_member_expression()
+            .and_then(prop_name)
+            .is_some_and(|p| matches!(p, "raw" | "join" | "sql")),
+        other => other.as_member_expression().and_then(prop_name) == Some("empty"),
+    }
+}
+
+/// An object or array that holds objects or arrays.
+fn is_deep(v: &Value<'_>) -> bool {
+    let inner = |v: &Value<'_>| matches!(v, Value::Object(_) | Value::Array(_));
+    match v {
+        Value::Object(o) => o.props.iter().any(|(_, v)| inner(v)),
+        Value::Array(items) => items.iter().any(inner),
+        _ => false,
+    }
+}
+
+fn contains_sql(v: &Value<'_>) -> bool {
+    match v {
+        Value::Sql(_) => true,
+        Value::Object(o) => o.props.iter().any(|(_, v)| contains_sql(v)),
+        Value::Array(items) => items.iter().any(contains_sql),
+        _ => false,
+    }
+}
+
+/// Statements in `ops`, counting a loop as many.
+fn statements(ops: &[IOp]) -> usize {
+    ops.iter()
+        .map(|op| match op {
+            IOp::If {
+                then, otherwise, ..
+            } => statements(then) + statements(otherwise),
+            IOp::ForEach { body, .. } if !body.is_empty() => 2,
+            IOp::Throw { .. } | IOp::Exit(_) | IOp::ForEach { .. } => 0,
+            _ => 1,
+        })
+        .sum()
+}
+
+pub(crate) fn strip_parens<'b, 'a>(e: &'b Expression<'a>) -> &'b Expression<'a> {
+    match e {
+        Expression::ParenthesizedExpression(p) => strip_parens(&p.expression),
+        Expression::TSAsExpression(t) => strip_parens(&t.expression),
+        Expression::TSNonNullExpression(t) => strip_parens(&t.expression),
+        Expression::TSSatisfiesExpression(t) => strip_parens(&t.expression),
+        Expression::TSTypeAssertion(t) => strip_parens(&t.expression),
+        other => other,
+    }
+}
+
+pub(crate) fn constructor<'a>(class: ClassRef<'a>) -> Option<&'a Function<'a>> {
+    class
+        .class
+        .body
+        .body
+        .iter()
+        .find_map(|element| match element {
+            ClassElement::MethodDefinition(m) if m.kind == MethodDefinitionKind::Constructor => {
+                Some(&*m.value)
+            }
+            _ => None,
+        })
+}
+
+fn name_hint(pattern: &BindingPattern<'_>) -> Option<String> {
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => Some(id.name.as_str().to_owned()),
+        BindingPattern::ObjectPattern(p) => p
+            .properties
+            .first()
+            .and_then(|prop| prop.value.get_binding_identifier())
+            .map(|id| id.name.as_str().to_owned()),
+        _ => None,
+    }
+}
+
+/// The name of `object.name` or `object['name']`.
+pub(crate) fn prop_name<'a>(m: &MemberExpression<'a>) -> Option<&'a str> {
+    m.static_property_name().and_then(|s| s.as_str())
+}
+
+/// The static name of a property key.
+pub(crate) fn key_name(key: &PropertyKey<'_>) -> Option<String> {
+    key.static_name()
+        .and_then(|n| n.into_cow_str())
+        .map(|c| c.into_owned())
+}
+
+pub(crate) fn lower_first(name: &str) -> String {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}

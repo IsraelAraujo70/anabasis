@@ -1,65 +1,122 @@
-# IR, version 0
+# IR, version 1
 
 The IR is the boundary between the extractor (TypeScript + Prisma schema in) and
 the generator (TLA+ out). It is JSON. The extractor is tested up to the IR, the
 generator from the IR, so both halves can be wrong independently and caught
 independently.
 
-This document sets the shape, writes it out by hand for two corpus
-projects, and lists the decisions the corpus forced. Nothing here is
-implemented yet.
+`anabasis extract <project>` prints it. Every corpus project has its IR written
+by hand next to `expected.toml` (`expected-ir.json`), and `cargo test` checks
+that the extractor produces exactly that, byte for byte after parsing. The two
+examples at the end of this document are two of those files, and a test keeps
+them identical.
+
+## The contract, in IR terms
+
+> The model contains every behaviour the code can have. It may contain more,
+> never fewer.
+
+The extractor never drops what it does not understand. Each such place becomes
+one of:
+
+- an operation that can do anything: `havoc` (any number of creates, writes or
+  deletes of the entity, any status), or a single `write` / `create` whose
+  status is `"unknown"`; plus an `uncovered` entry with the file, line and why;
+- an `uncovered` entry alone, when the code is not in the model at all (a
+  write no recognized entry point reaches) or when leaving it out can only add
+  behaviours (a lock the extractor cannot read).
+
+`crates/anabasis/tests/unrecognized.rs` holds a project made of such patterns
+and fails if any of them comes out silently.
 
 ## What the corpus changed
 
 Building the corpus against a real Postgres turned up places where the original
-pattern table would have broken the contract (the model must contain every
-behaviour the code can have).
+pattern table would have broken the contract. These were open in v0 and are
+now the rule.
 
 1. **A transaction is not one atomic step.** Prisma's `$transaction(fn)` runs at
    the database default, `READ COMMITTED`. Each statement sees the latest
    committed data and a plain read takes no lock, so another transaction can
    commit between a read and the write that depends on it. Case
-   `02-order-ship-cancel` reproduces it: `ship` reads PAID inside its
-   transaction, `cancel` commits CANCELLED, `ship` writes SHIPPED. Modeling the
-   transaction as one step would remove that interleaving and pass the buggy
-   twin. The rule instead:
+   `02-order-ship-cancel` reproduces it. The rule:
    - every database statement is one atomic step, inside a transaction or not;
    - a transaction contributes only its locks (held until it ends) and its
      rollback on `throw`;
    - `Serializable` is the exception: one atomic step that may also abort.
-2. **The unit of interleaving is the database statement, not `await`.** Other
-   requests run between any two awaited queries. An `await` on something that
-   is not the database (an HTTP call to a provider) adds no interleaving the
-   model does not already have, so it is not in the IR.
+2. **The unit of interleaving is the database statement, not `await`.** An
+   `await` on something that is not the database (an HTTP call to a provider)
+   adds no interleaving, so it is not in the IR.
 3. **One row per entity.** All five v1 promises speak about one record at a
-   time, and the recognized operations never let one row's status decide
-   another's. So the model holds one row per entity and every operation
-   targets it or does nothing. The IR still records the row expression of every
-   operation (`"row": "id"`, or `"*"` for a bulk `updateMany` whose `where`
-   names no row), because lock keys are compared through it. When the id comes
-   from `@default(uuid())` (every corpus model), no execution can hold the id
-   before the `create` that makes it, so a `FOR UPDATE` always finds the row and
-   the model takes its row lock unconditionally. A client-supplied id would
-   break that: `FOR UPDATE` on a row that does not exist yet locks nothing.
+   time, so the model holds one row per entity and every operation targets it
+   or does nothing. The IR still names the row of every operation, because
+   whether two operations of one process touch the same row, and whether a
+   lock key is that row's, depends on it. When the id comes from
+   `@default(uuid())` (every corpus model), no execution can hold the id before
+   the `create` that makes it, so a `FOR UPDATE` always finds the row.
 4. **Locks are modeled only when recognized.** A lock only removes
-   interleavings, so dropping one keeps the model sound (it can cause a false
-   alarm, never a false pass). `SELECT ... FOR UPDATE` excludes every write to
-   the row. An advisory lock excludes only holders of the same key, and two keys
-   are the same only when the extractor can show it: `hashtext('account:' || id)`
-   and `hashtext(id)` are different locks (case `03-account-lock-keys`).
+   interleavings, so leaving one out keeps the model sound (a false alarm,
+   never a false pass). `SELECT ... FOR UPDATE` excludes every write to the
+   row. An advisory lock excludes only holders of the same key, and two keys
+   are the same only when the extractor can show it: `hashtext('account:' ||
+   id)` and `hashtext(id)` are different locks (case `03-account-lock-keys`).
 5. **Types are not runtime guarantees.** A `data` object the extractor cannot
-   see into (`data: dto`, `data: body`) may carry any `status` at run time,
-   whatever its TypeScript type says, unless a validation pipe strips it.
-   Opaque `data` therefore means "any status" and goes to `uncovered`.
-6. **Raw SQL that writes a tracked table means "any status".** v1 does not
-   read SQL beyond the lock patterns. Such a statement becomes a write of any
-   status, unguarded, and is listed in `uncovered` (case `06`).
-7. **Advisory locks come through `$executeRaw`.** `SELECT pg_advisory_xact_lock(...)`
-   through `$queryRaw` fails at run time in Prisma 7 (it cannot deserialize
-   `void`), so real code uses `$executeRaw`. Both are recognized.
+   see into (`data: dto`, a spread of the body) may carry any `status`, whatever
+   its TypeScript type says. It becomes a write of `"unknown"` and an
+   `uncovered` entry.
+6. **Raw SQL that writes a tracked table means "any status".** v1 reads SQL only
+   for the lock patterns and to find which tables a statement writes. An
+   `UPDATE` becomes a write of `"unknown"` to `"*"`, unguarded; any other write
+   (`INSERT`, `DELETE`, `MERGE`, ...) becomes `havoc`; both are listed in
+   `uncovered` (case `06`).
+7. **Advisory locks come through `$executeRaw`.** `SELECT
+   pg_advisory_xact_lock(...)` through `$queryRaw` fails at run time in Prisma 7
+   (it cannot deserialize `void`), so real code uses `$executeRaw`. Both are
+   recognized.
 
-The promises, stated so that the model checker can decide them, are in
-[`corpus/README.md`](../corpus/README.md#the-promises).
+The decision log of the whole project is in [`plan.md`](plan.md#decisions).
+
+## What changed from v0, and why
+
+v0 was a proposal written before the extractor existed. Writing the extractor
+and the fourteen expected IRs forced these changes.
+
+1. **`via` is the call stack, everywhere.** Every operation inlined from
+   another function carries `via`: the call sites from the entry point down to
+   the function that holds it, outermost first; it is left out when empty. v0
+   used it on some helper operations only, and once as a string. Traces need
+   the whole path, and a rule with exceptions cannot be checked.
+2. **`wrapper` on `transaction`.** A transaction opened through a wrapper
+   configured in `anabasis.toml` sits at the wrapper's call site and names it in
+   `wrapper` (v0 put the name in `via`). The isolation level is read from the
+   wrapper's own `$transaction` call.
+3. **No `return`.** An early `return` leaves the function it is in, and after
+   inlining that function is no longer visible in the IR: a `return` op would
+   mean "leave the process" or "leave the transaction" depending on where the
+   helper was inlined. The extractor restructures instead: whatever follows a
+   branch that returns moves into the branches that do not, and `if c then []
+   else [rest]` is written `if (not c) then [rest]`. `throw` stays: it ends the
+   process wherever it is, and rolls back the transactions it leaves.
+4. **`row` says which field and which value.** `{ "id": "event.orderId" }`, not
+   `"event.orderId"`. A row is selected by a unique field, and the same value
+   used as `id` and as `trackingCode` names two different rows. Values are
+   names rooted at the process inputs and binds (see below), so the same name
+   in two inlined helpers is the same value.
+5. **Advisory key parts name the field.** `{ "row": "Account", "field": "id" }`
+   instead of `{ "row": "Account" }`, for the same reason.
+6. **Reads.** `read` has a `where` (a `findFirst` can filter on the status).
+   `read_many` is a step of its own with a `bind`, at the point the code runs
+   it; `for_each` refers to it by `source` and names the element in `bind`. In
+   v0 the source sat inside the loop, which moved the read to the loop's start.
+7. **`havoc`.** New: code the extractor cannot follow may create, write or
+   delete rows of the entity, any number of times, with any status. A single
+   `write` of `"unknown"` cannot stand for that: a tx handed to an unknown
+   function may write twice.
+8. **`uncovered` is `{ at, why }`**, deduplicated by location and reason.
+9. **Empty `else` is left out**, and so is an empty `via` or an absent `bind`.
+10. **Every recognized entry point is a process**, even with an empty body (for
+    example a route that only enqueues a job). An empty body is a statement:
+    "this runs and touches no status". Processes are sorted by `at`.
 
 ## Shape
 
@@ -67,152 +124,246 @@ The promises, stated so that the model checker can decide them, are in
 { ir, entities[], processes[], transition_tables[], uncovered[] }
 ```
 
-**Entity**: a Prisma model with a `status` field typed by an enum.
-`states` in enum order with their schema location, `default` (from
-`@default`), and `terminal` (from `anabasis.toml`).
+**Entity**: a Prisma model with a field named `status` typed by an enum.
+`status` gives the field, the enum and its location; `states` lists the enum
+values in order with their locations; `default` comes from `@default` (or is
+`null`); `terminal` comes from `anabasis.toml`.
 
 **Process**: an entry point that can run at any time, any number of times, with
-any input, with up to N instances at once (N = 2 by default). `trigger` says
-what it is (`http`, `kafka`, `bullmq`, `cron`) for the report; the model treats
-them all alike, which covers duplicate and out-of-order delivery. `body` is the
-code that runs, with helpers and services inlined; an operation that came from
-a helper says so in `via`.
+any input, with up to N instances at once. `id` is `Class.method`. `trigger`
+says what it is, for the report; the model treats them all alike, which covers
+duplicate and out-of-order delivery:
 
-**Operations** (`body` items):
+| `kind` | From | Field |
+|---|---|---|
+| `http` | `@Controller` + `@Get`/`@Post`/... | `route`: `"POST /orders/:id/ship"` |
+| `kafka` | `@EventPattern`/`@MessagePattern` when the app uses `Transport.KAFKA` | `topic` |
+| `event` | the same on another transport | `pattern` |
+| `bullmq` | `@Processor(queue)` + its `process` method | `queue` |
+| `cron` | `@Cron` | `schedule`: the expression, or the `CronExpression` member |
+
+`body` is the code that runs, with services, helpers and wrappers inlined.
+
+**Transition table**: a module-level `const` whose name ends in `_PREDECESSORS`,
+mapping each status to the statuses it may come from. `entity` comes from its
+`Record<XStatus, XStatus[]>` type (or from the keys); `predecessors` lists the
+statuses in enum order. A table the extractor cannot read is listed in
+`uncovered`.
+
+**Uncovered**: `{ "at": "file:line:col", "why": "..." }`.
+
+`at` is always `file:line:column`, relative to the project root, 1-based, with
+the column counted in characters. For a statement it is where the call starts
+(after `await` and `return`); for `if` the keyword (a `case` keyword for a
+`switch` arm, the start of a `?:` or `&&`); for a process the method, after its
+decorators.
+
+## Operations
 
 | `op` | Fields | From |
 |---|---|---|
-| `create` | `entity`, `status`: `{ "default": true }` or a literal or `"unknown"` | `create`, `upsert` (its `create` part) |
-| `read` | `entity`, `row`, `bind`, `on_no_match` | `findUnique(OrThrow)`, `findFirst(OrThrow)` |
-| `read_many` | `entity`, `where` | `findMany`; used as the source of `for_each` |
-| `write` | `entity`, `row`, `where`, `to`, `on_no_match`, optional `bind` | `update`, `updateMany`, `upsert` (its `update` part), raw SQL |
+| `create` | `entity`, `status`: `{ "default": true }`, a status, or `"unknown"` | `create`, `upsert` (its `create` part) |
+| `read` | `entity`, `row`, `where`, `bind`, `on_no_match` | `findUnique(OrThrow)`, `findFirst(OrThrow)` |
+| `read_many` | `entity`, `where`, `bind` | `findMany`, when a loop walks it |
+| `write` | `entity`, `row`, `where`, `to`, `on_no_match`, optional `bind` | `update`, `updateMany`, the `update` part of `upsert`, raw `UPDATE` |
 | `lock` | `kind`: `row` (with `entity`, `row`) or `advisory` (with `key`) | `FOR UPDATE`, `pg_advisory_xact_lock` |
-| `transaction` | `isolation`, `via`, `body` | `$transaction(fn)`, configured wrappers |
-| `if` | `cond`, `then`, `else` | `if` / `?:` / `switch` arms |
-| `for_each` | `source`, `body` | `for ... of` over a `read_many` result |
-| `return`, `throw` | | |
+| `transaction` | `isolation`, optional `wrapper`, `body` | `$transaction(fn)`, configured wrappers |
+| `if` | `cond`, `then`, optional `else` | `if`, `?:`, `&&`/`\|\|`, `switch` arms |
+| `for_each` | optional `source`, `bind`, `body` | `for ... of` |
+| `throw` | | `throw` |
+| `havoc` | `entity` | what the extractor cannot follow |
 
-- `where` is what the statement's WHERE says about the status: `"any"`,
-  `{ "in": [...] }` or `{ "not_in": [...] }` (Prisma's literal, `in`, `notIn`
-  and `not` all map onto these).
-- `to` is a status literal or `"unknown"`.
-- `on_no_match` is `"throw"` (`findUniqueOrThrow`, `update`) or `"noop"`
+Every operation also has `at`, and `via` when it was inlined.
+
+- `row` is `"*"` (whatever rows the filters match: a bulk `updateMany`, raw
+  SQL) or `{ "<unique field>": "<name>" }`. `"?"` as the name means the
+  extractor could not name the value; it equals nothing.
+- `where` is what the statement's filter says about the status: `"any"`,
+  `{ "in": [...] }` or `{ "not_in": [...] }`. Prisma's literal, `equals`, `in`,
+  `notIn`, `not`, `AND`, `OR` and `NOT` all map onto these; a filter on
+  something the IR does not track is dropped, which only matches more rows.
+- `to` is a status or `"unknown"`.
+- `on_no_match` is `"throw"` (`update`, `findUniqueOrThrow`) or `"noop"`
   (`updateMany`, `findUnique`).
-- Writes that do not touch `status` are not in the IR.
-- `cond` is `{ "status": <bind>, "in" | "not_in": [...] }`,
-  `{ "matched": <bind of a write> }`, `"opaque"` (depends on data outside the
-  model, so both branches are possible), or `and` / `or` / `not` of those.
-- An advisory `key` is `{ "fn", "parts" }`, where a part is a string or
-  `{ "row": <entity> }` (the id of the row this process works on), or
-  `"unknown"`, which conflicts with nothing.
-- `at` is `file:line:column`, relative to the project root, 1-based. Every
-  operation has one; traces are translated through it.
+- `isolation` is Prisma's level as written, `"ReadCommitted"` when none is
+  given (the Postgres default), or `"unknown"` when it is not a literal. The
+  generator treats `"unknown"` as `ReadCommitted`, the weakest.
+- `for_each` runs its body any number of times, zero included; with a `source`,
+  an element that is the tracked row matched the `read_many`'s `where` when it
+  ran. `break` and `continue` end an iteration, which "any number of times"
+  already covers.
+- `key` is `"unknown"` or `{ "fn": <SQL function or null>, "parts": [...] }`, a
+  part being a string or `{ "row": <entity>, "field": <field>, "value": <name> }`:
+  the value of that field of the row named `value` in this process (the same
+  name as in a `row`). A part becomes a row part only when exactly one
+  (entity, field) of the same process selects a row by that value; otherwise
+  the key is `"unknown"`, which conflicts with nothing. Two keys of different
+  processes are equal when `fn`, the texts and each part's `row` and `field`
+  match and the named rows are the same row; inside a process, a lock protects
+  only statements on the row its key names.
+
+**Names.** A value the IR refers to is a name rooted at a process parameter
+(`id`, `event.orderId`, `job.data.trackingCode`) or at a bind (`order`,
+`due[].id`). Within one run of a process, the same name is the same value; a
+name rooted at a loop element or at a bind made inside a loop is new in every
+iteration. Binds are named after the variable in the code, with `#2`, `#3`
+added when a name repeats in a process; a loop element destructured in place
+is named after its source (`due[]`).
+
+**Conditions.** `cond` is `"opaque"` (depends on data outside the model, so both
+branches are possible), `{ "status": <bind>, "in" | "not_in": [...] }`,
+`{ "matched": <bind> }` (the read found its row, or the write matched one), or
+`and` / `or` / `not` of those. Negations are pushed down to the atoms (a
+negated status test flips `in` and `not_in`), tests of the same bind are
+merged, and one `"opaque"` stands for all of them in an `and` or `or`. A
+status test on a read that found no row sees no status: `in` is false and
+`not_in` true (in the code, `order?.status !== X` is true; without `?.` the
+access throws, which ends the same way for the guard).
+
+## What is in the IR
+
+The IR keeps what can change which status steps run, and nothing else:
+
+- every `create`, `write` and `havoc` of a tracked entity; writes that do not
+  touch `status` are not in it, and neither are statements on models without a
+  status enum (except writes nested into a tracked one);
+- a `read` or `read_many` only when something depends on it: a condition on its
+  status or match, or a loop over its rows;
+- locks (a transaction that only locks and reads is dropped);
+- an `if` only when a branch keeps something; a `for_each` or `transaction`
+  only when its body writes;
+- a `throw` only when a status step can follow it or it is inside a
+  transaction (its rollback matters); a `throw` at the end of a process outside
+  any transaction only ends it early.
+
+## Not understood
+
+Each of these becomes the operation shown plus an `uncovered` entry:
+
+| Pattern | IR |
+|---|---|
+| `data` the extractor cannot see into, a status it cannot evaluate | `write`/`create` of `"unknown"` |
+| raw SQL `UPDATE` on a tracked table | `write` of `"unknown"` to `"*"` |
+| other raw SQL writes, SQL built at run time or from fragments (`Prisma.raw`, `Prisma.join`), `CALL`/`DO` | `havoc` |
+| a model or method picked at run time (`prisma[model]`, `prisma.order[method]`) | `havoc` |
+| a function picked at run time from values that reach the database (`handlers[kind](id)`) | `havoc` of every entity |
+| statements started together: two or more under `Promise.all`/`allSettled`, any under `race`/`any` (it settles while they run) | `havoc` of every entity |
+| the client or a tx handed to a function the extractor cannot read, or a callback that reaches the database handed to a library (`Promise.all(ids.map(...))`) | `havoc` of every entity |
+| a call on an injected interface or abstract class whose implementations reach the database | `havoc` of every entity |
+| `try`/`catch` around database work (a catch that only rethrows is fine) | `havoc` of every entity |
+| `while`, `for (;;)`, `for ... in` around database work | `havoc` of every entity |
+| recursion that reaches the database | `havoc` of every entity |
+| `delete`, `deleteMany`, `createMany`, other model methods | `havoc` |
+| a nested write into a tracked model through a relation | `havoc` |
+| a statement on the client inside a transaction (it runs outside it) | `havoc` |
+| an object or array changed after it was built (`list.push(...)`, `delete where.status`), handed to other code, or copied while it holds other objects | treated as unknown: a `data` becomes a write of `"unknown"`, a filter `"any"`, a list in a test `"opaque"` |
+| a property written in memory anywhere in the project (`x.status = ...`, `delete x.id`, `Object.assign`, a computed key), or a read or input handed to code that may change it | values of that property are not trusted: a status test becomes `"opaque"`, a row name through it `"?"`, an object that could gain it unknown |
+| a value chosen at run time (a `?:`, a `??` fallback, a reassignment) that may be the client, a delegate or a function that reaches the database | `havoc` of every entity when called |
+| a `$transaction` started inside another one (it runs on its own connection) | `havoc` of every entity |
+| database work whose promise is not awaited where it starts (`const p = prisma.order.update(...)`, no `await`) | `havoc` of every entity |
+| a lock the extractor cannot read, or taken outside any transaction | nothing (`uncovered` only) |
+| a Prisma client extension | modeled as plain queries (`uncovered` only) |
+| a method or function field with a decorator v1 does not read (`@OnEvent`, `@Interval`, `@Process`, ...), a lifecycle hook, or module-level code (including callbacks it hands to `setInterval` and the like), that reaches the database | nothing (`uncovered` only, at the method) |
+| a write no recognized entry point reaches | nothing (`uncovered` only) |
 
 ## Example: `02-order-ship-cancel/buggy`
 
+The wrapper `runTransaction` is configured in `anabasis.toml`; the transaction
+is filed under its call site, at `ReadCommitted` (read from the wrapper).
+
+<!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 0,
+  "ir": 1,
   "entities": [
-    {
-      "name": "Order",
-      "status": { "field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3" },
+    { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
+      "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"],
       "states": [
-        { "name": "PENDING", "at": "prisma/schema.prisma:11:3" },
-        { "name": "PAID", "at": "prisma/schema.prisma:12:3" },
-        { "name": "SHIPPED", "at": "prisma/schema.prisma:13:3" },
-        { "name": "DELIVERED", "at": "prisma/schema.prisma:14:3" },
-        { "name": "CANCELLED", "at": "prisma/schema.prisma:15:3" }
-      ],
-      "default": "PENDING",
-      "terminal": ["DELIVERED", "CANCELLED"]
-    }
+        {"name": "PENDING", "at": "prisma/schema.prisma:11:3"},
+        {"name": "PAID", "at": "prisma/schema.prisma:12:3"},
+        {"name": "SHIPPED", "at": "prisma/schema.prisma:13:3"},
+        {"name": "DELIVERED", "at": "prisma/schema.prisma:14:3"},
+        {"name": "CANCELLED", "at": "prisma/schema.prisma:15:3"}
+      ] }
   ],
   "processes": [
-    {
-      "id": "OrdersController.create",
-      "trigger": { "kind": "http", "route": "POST /orders" },
+    { "id": "OrdersController.create", "trigger": {"kind": "http", "route": "POST /orders"},
       "at": "src/orders/orders.controller.ts:14:3",
       "body": [
-        { "op": "create", "entity": "Order", "status": { "default": true }, "at": "src/orders/orders.service.ts:11:12" }
-      ]
-    },
-    {
-      "id": "OrdersController.ship",
-      "trigger": { "kind": "http", "route": "POST /orders/:id/ship" },
+        { "op": "create", "entity": "Order", "status": {"default": true}, "at": "src/orders/orders.service.ts:11:12",
+          "via": ["src/orders/orders.controller.ts:15:12"] }
+      ] },
+    { "id": "OrdersController.ship", "trigger": {"kind": "http", "route": "POST /orders/:id/ship"},
       "at": "src/orders/orders.controller.ts:19:3",
       "body": [
-        {
-          "op": "transaction", "isolation": "ReadCommitted", "via": "runTransaction",
-          "at": "src/orders/orders.service.ts:16:12",
+        { "op": "transaction", "isolation": "ReadCommitted", "wrapper": "runTransaction",
+          "at": "src/orders/orders.service.ts:16:12", "via": ["src/orders/orders.controller.ts:20:12"],
           "body": [
-            { "op": "read", "entity": "Order", "row": "id", "bind": "order", "on_no_match": "throw",
-              "at": "src/orders/orders.service.ts:17:27" },
-            { "op": "if", "cond": { "status": "order", "not_in": ["PAID"] },
-              "then": [{ "op": "throw", "at": "src/orders/orders.service.ts:19:9" }], "else": [],
-              "at": "src/orders/orders.service.ts:18:7" },
-            { "op": "write", "entity": "Order", "row": "id", "where": "any", "to": "SHIPPED", "on_no_match": "throw",
-              "at": "src/orders/orders.service.ts:21:14" }
-          ]
-        }
-      ]
-    },
-    {
-      "id": "OrdersController.cancel",
-      "trigger": { "kind": "http", "route": "POST /orders/:id/cancel" },
+            { "op": "read", "entity": "Order", "row": {"id": "id"}, "where": "any", "bind": "order",
+              "on_no_match": "throw", "at": "src/orders/orders.service.ts:17:27",
+              "via": ["src/orders/orders.controller.ts:20:12"] },
+            { "op": "if", "cond": {"status": "order", "not_in": ["PAID"]}, "at": "src/orders/orders.service.ts:18:7",
+              "via": ["src/orders/orders.controller.ts:20:12"],
+              "then": [
+                { "op": "throw", "at": "src/orders/orders.service.ts:19:9",
+                  "via": ["src/orders/orders.controller.ts:20:12"] }
+              ] },
+            { "op": "write", "entity": "Order", "row": {"id": "id"}, "where": "any", "to": "SHIPPED",
+              "on_no_match": "throw", "at": "src/orders/orders.service.ts:21:14",
+              "via": ["src/orders/orders.controller.ts:20:12"] }
+          ] }
+      ] },
+    { "id": "OrdersController.cancel", "trigger": {"kind": "http", "route": "POST /orders/:id/cancel"},
       "at": "src/orders/orders.controller.ts:24:3",
       "body": [
-        {
-          "op": "transaction", "isolation": "ReadCommitted", "via": "runTransaction",
-          "at": "src/orders/orders.service.ts:27:12",
+        { "op": "transaction", "isolation": "ReadCommitted", "wrapper": "runTransaction",
+          "at": "src/orders/orders.service.ts:27:12", "via": ["src/orders/orders.controller.ts:25:12"],
           "body": [
-            { "op": "read", "entity": "Order", "row": "id", "bind": "order", "on_no_match": "throw",
-              "at": "src/orders/orders.service.ts:28:27" },
-            { "op": "if", "cond": { "status": "order", "not_in": ["PENDING", "PAID"] },
-              "then": [{ "op": "throw", "at": "src/orders/orders.service.ts:30:9" }], "else": [],
-              "at": "src/orders/orders.service.ts:29:7" },
-            { "op": "write", "entity": "Order", "row": "id", "where": "any", "to": "CANCELLED", "on_no_match": "throw",
-              "at": "src/orders/orders.service.ts:32:14" }
-          ]
-        }
-      ]
-    },
-    {
-      "id": "WebhooksController.payment",
-      "trigger": { "kind": "http", "route": "POST /webhooks/payments" },
+            { "op": "read", "entity": "Order", "row": {"id": "id"}, "where": "any", "bind": "order",
+              "on_no_match": "throw", "at": "src/orders/orders.service.ts:28:27",
+              "via": ["src/orders/orders.controller.ts:25:12"] },
+            { "op": "if", "cond": {"status": "order", "not_in": ["PENDING", "PAID"]},
+              "at": "src/orders/orders.service.ts:29:7", "via": ["src/orders/orders.controller.ts:25:12"],
+              "then": [
+                { "op": "throw", "at": "src/orders/orders.service.ts:30:9",
+                  "via": ["src/orders/orders.controller.ts:25:12"] }
+              ] },
+            { "op": "write", "entity": "Order", "row": {"id": "id"}, "where": "any", "to": "CANCELLED",
+              "on_no_match": "throw", "at": "src/orders/orders.service.ts:32:14",
+              "via": ["src/orders/orders.controller.ts:25:12"] }
+          ] }
+      ] },
+    { "id": "WebhooksController.payment", "trigger": {"kind": "http", "route": "POST /webhooks/payments"},
       "at": "src/webhooks/webhooks.controller.ts:22:3",
       "body": [
-        { "op": "if", "cond": "opaque", "else": [], "at": "src/webhooks/webhooks.controller.ts:23:5",
+        { "op": "if", "cond": "opaque", "at": "src/webhooks/webhooks.controller.ts:23:5",
           "then": [
-            { "op": "write", "entity": "Order", "row": "event.orderId", "where": { "in": ["PENDING"] }, "to": "PAID",
-              "on_no_match": "noop", "at": "src/webhooks/webhooks.controller.ts:24:13" }
+            { "op": "write", "entity": "Order", "row": {"id": "event.orderId"}, "where": {"in": ["PENDING"]},
+              "to": "PAID", "on_no_match": "noop", "at": "src/webhooks/webhooks.controller.ts:24:13" }
           ] }
-      ]
-    },
-    {
-      "id": "WebhooksController.carrier",
-      "trigger": { "kind": "http", "route": "POST /webhooks/carrier" },
+      ] },
+    { "id": "WebhooksController.carrier", "trigger": {"kind": "http", "route": "POST /webhooks/carrier"},
       "at": "src/webhooks/webhooks.controller.ts:34:3",
       "body": [
-        { "op": "if", "cond": "opaque", "else": [], "at": "src/webhooks/webhooks.controller.ts:35:5",
+        { "op": "if", "cond": "opaque", "at": "src/webhooks/webhooks.controller.ts:35:5",
           "then": [
-            { "op": "write", "entity": "Order", "row": "event.orderId", "where": { "in": ["SHIPPED"] }, "to": "DELIVERED",
-              "on_no_match": "noop", "at": "src/webhooks/webhooks.controller.ts:36:13" }
+            { "op": "write", "entity": "Order", "row": {"id": "event.orderId"}, "where": {"in": ["SHIPPED"]},
+              "to": "DELIVERED", "on_no_match": "noop", "at": "src/webhooks/webhooks.controller.ts:36:13" }
           ] }
-      ]
-    }
+      ] }
   ],
   "transition_tables": [],
   "uncovered": []
 }
 ```
 
-The fixed twin differs by one operation at the top of each transaction (at
-lines 17 and 29; the locations after it move down one line), which is what
-makes the read and the write one exclusive section:
+The fixed twin adds one operation at the top of each transaction (the
+locations after it move down one line), which makes the read and the write one
+exclusive section:
 
 ```json
-{ "op": "lock", "kind": "row", "entity": "Order", "row": "id", "at": "src/orders/orders.service.ts:17:13" }
+{ "op": "lock", "kind": "row", "entity": "Order", "row": {"id": "id"}, "at": "src/orders/orders.service.ts:17:13",
+  "via": ["src/orders/orders.controller.ts:20:12"] }
 ```
 
 What the checker should find on the buggy twin, as a trace: `create`,
@@ -223,127 +374,124 @@ without the checker, on the IR alone, at lines 21 and 32.
 
 ## Example: `03-account-lock-keys/buggy`
 
-The `if` arms that only write `failedLogins` are not in the IR.
+The arms that only write `failedLogins` are not in the IR. The early returns of
+`unlockIfExpired` and of the consumer became conditions on what follows them.
+`lockAccount` is inlined, so its lock carries the call that led to it.
 
+<!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 0,
+  "ir": 1,
   "entities": [
-    {
-      "name": "Account",
-      "status": { "field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3" },
+    { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
+      "default": "ACTIVE", "terminal": [],
       "states": [
-        { "name": "ACTIVE", "at": "prisma/schema.prisma:11:3" },
-        { "name": "LOCKED", "at": "prisma/schema.prisma:12:3" },
-        { "name": "SUSPENDED", "at": "prisma/schema.prisma:13:3" }
-      ],
-      "default": "ACTIVE",
-      "terminal": []
-    }
+        {"name": "ACTIVE", "at": "prisma/schema.prisma:11:3"},
+        {"name": "LOCKED", "at": "prisma/schema.prisma:12:3"},
+        {"name": "SUSPENDED", "at": "prisma/schema.prisma:13:3"}
+      ] }
   ],
   "processes": [
-    {
-      "id": "AccountsController.create",
-      "trigger": { "kind": "http", "route": "POST /accounts" },
+    { "id": "AccountsController.create", "trigger": {"kind": "http", "route": "POST /accounts"},
       "at": "src/accounts/accounts.controller.ts:9:3",
       "body": [
-        { "op": "create", "entity": "Account", "status": { "default": true }, "at": "src/accounts/accounts.service.ts:14:12" }
-      ]
-    },
-    {
-      "id": "AccountsController.failedLogin",
-      "trigger": { "kind": "http", "route": "POST /accounts/:id/failed-logins" },
+        { "op": "create", "entity": "Account", "status": {"default": true},
+          "at": "src/accounts/accounts.service.ts:14:12", "via": ["src/accounts/accounts.controller.ts:10:12"] }
+      ] },
+    { "id": "AccountsController.failedLogin", "trigger": {"kind": "http", "route": "POST /accounts/:id/failed-logins"},
       "at": "src/accounts/accounts.controller.ts:15:3",
       "body": [
-        {
-          "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:19:12",
+        { "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:19:12",
+          "via": ["src/accounts/accounts.controller.ts:16:11"],
           "body": [
-            { "op": "lock", "kind": "advisory", "key": { "fn": "hashtext", "parts": ["account:", { "row": "Account" }] },
-              "via": ["src/accounts/accounts.service.ts:20:13"], "at": "src/accounts/account-lock.ts:8:9" },
-            { "op": "read", "entity": "Account", "row": "id", "bind": "account", "on_no_match": "throw",
-              "at": "src/accounts/accounts.service.ts:21:29" },
-            { "op": "if", "cond": { "and": [{ "status": "account", "in": ["ACTIVE"] }, "opaque"] }, "else": [],
-              "at": "src/accounts/accounts.service.ts:23:7",
+            { "op": "lock", "kind": "advisory",
+              "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "id"}]},
+              "at": "src/accounts/account-lock.ts:8:9",
+              "via": ["src/accounts/accounts.controller.ts:16:11", "src/accounts/accounts.service.ts:20:13"] },
+            { "op": "read", "entity": "Account", "row": {"id": "id"}, "where": "any", "bind": "account",
+              "on_no_match": "throw", "at": "src/accounts/accounts.service.ts:21:29",
+              "via": ["src/accounts/accounts.controller.ts:16:11"] },
+            { "op": "if", "cond": {"and": [{"status": "account", "in": ["ACTIVE"]}, "opaque"]},
+              "at": "src/accounts/accounts.service.ts:23:7", "via": ["src/accounts/accounts.controller.ts:16:11"],
               "then": [
-                { "op": "write", "entity": "Account", "row": "id", "where": "any", "to": "LOCKED", "on_no_match": "throw",
-                  "at": "src/accounts/accounts.service.ts:24:16" }
+                { "op": "write", "entity": "Account", "row": {"id": "id"}, "where": "any", "to": "LOCKED",
+                  "on_no_match": "throw", "at": "src/accounts/accounts.service.ts:24:16",
+                  "via": ["src/accounts/accounts.controller.ts:16:11"] }
               ] }
-          ]
-        }
-      ]
-    },
-    {
-      "id": "AccountsController.reinstate",
-      "trigger": { "kind": "http", "route": "POST /accounts/:id/reinstate" },
+          ] }
+      ] },
+    { "id": "AccountsController.reinstate", "trigger": {"kind": "http", "route": "POST /accounts/:id/reinstate"},
       "at": "src/accounts/accounts.controller.ts:20:3",
       "body": [
-        {
-          "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:55:12",
+        { "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:55:12",
+          "via": ["src/accounts/accounts.controller.ts:21:12"],
           "body": [
-            { "op": "lock", "kind": "advisory", "key": { "fn": "hashtext", "parts": ["account:", { "row": "Account" }] },
-              "via": ["src/accounts/accounts.service.ts:56:13"], "at": "src/accounts/account-lock.ts:8:9" },
-            { "op": "read", "entity": "Account", "row": "id", "bind": "account", "on_no_match": "throw",
-              "at": "src/accounts/accounts.service.ts:57:29" },
-            { "op": "if", "cond": { "status": "account", "not_in": ["SUSPENDED"] }, "else": [],
-              "then": [{ "op": "throw", "at": "src/accounts/accounts.service.ts:59:9" }],
-              "at": "src/accounts/accounts.service.ts:58:7" },
-            { "op": "write", "entity": "Account", "row": "id", "where": "any", "to": "ACTIVE", "on_no_match": "throw",
-              "at": "src/accounts/accounts.service.ts:61:14" }
-          ]
-        }
-      ]
-    },
-    {
-      "id": "UnlockCron.unlockExpired",
-      "trigger": { "kind": "cron", "schedule": "EVERY_MINUTE" },
+            { "op": "lock", "kind": "advisory",
+              "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "id"}]},
+              "at": "src/accounts/account-lock.ts:8:9",
+              "via": ["src/accounts/accounts.controller.ts:21:12", "src/accounts/accounts.service.ts:56:13"] },
+            { "op": "read", "entity": "Account", "row": {"id": "id"}, "where": "any", "bind": "account",
+              "on_no_match": "throw", "at": "src/accounts/accounts.service.ts:57:29",
+              "via": ["src/accounts/accounts.controller.ts:21:12"] },
+            { "op": "if", "cond": {"status": "account", "not_in": ["SUSPENDED"]},
+              "at": "src/accounts/accounts.service.ts:58:7", "via": ["src/accounts/accounts.controller.ts:21:12"],
+              "then": [
+                { "op": "throw", "at": "src/accounts/accounts.service.ts:59:9",
+                  "via": ["src/accounts/accounts.controller.ts:21:12"] }
+              ] },
+            { "op": "write", "entity": "Account", "row": {"id": "id"}, "where": "any", "to": "ACTIVE",
+              "on_no_match": "throw", "at": "src/accounts/accounts.service.ts:61:14",
+              "via": ["src/accounts/accounts.controller.ts:21:12"] }
+          ] }
+      ] },
+    { "id": "UnlockCron.unlockExpired", "trigger": {"kind": "cron", "schedule": "EVERY_MINUTE"},
       "at": "src/accounts/unlock.cron.ts:15:3",
       "body": [
-        {
-          "op": "for_each", "at": "src/accounts/unlock.cron.ts:21:5",
-          "source": { "op": "read_many", "entity": "Account", "where": { "in": ["LOCKED"] }, "at": "src/accounts/unlock.cron.ts:17:23" },
+        { "op": "read_many", "entity": "Account", "where": {"in": ["LOCKED"]}, "bind": "due",
+          "at": "src/accounts/unlock.cron.ts:17:23" },
+        { "op": "for_each", "source": "due", "bind": "due[]", "at": "src/accounts/unlock.cron.ts:21:5",
           "body": [
-            {
-              "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:39:12",
+            { "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:39:12",
               "via": ["src/accounts/unlock.cron.ts:22:13"],
               "body": [
-                { "op": "lock", "kind": "advisory", "key": { "fn": "hashtext", "parts": ["account:", { "row": "Account" }] },
-                  "via": ["src/accounts/accounts.service.ts:40:13"], "at": "src/accounts/account-lock.ts:8:9" },
-                { "op": "read", "entity": "Account", "row": "id", "bind": "account", "on_no_match": "throw",
-                  "at": "src/accounts/accounts.service.ts:41:29" },
-                { "op": "if", "cond": { "or": [{ "status": "account", "not_in": ["LOCKED"] }, "opaque"] }, "else": [],
-                  "then": [{ "op": "return", "at": "src/accounts/accounts.service.ts:43:9" }],
-                  "at": "src/accounts/accounts.service.ts:42:7" },
-                { "op": "write", "entity": "Account", "row": "id", "where": "any", "to": "ACTIVE", "on_no_match": "throw",
-                  "at": "src/accounts/accounts.service.ts:45:13" }
-              ]
-            }
-          ]
-        }
-      ]
-    },
-    {
-      "id": "RiskDecisionsConsumer.onDecision",
-      "trigger": { "kind": "kafka", "topic": "risk.decisions" },
+                { "op": "lock", "kind": "advisory",
+                  "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "due[].id"}]},
+                  "at": "src/accounts/account-lock.ts:8:9",
+                  "via": ["src/accounts/unlock.cron.ts:22:13", "src/accounts/accounts.service.ts:40:13"] },
+                { "op": "read", "entity": "Account", "row": {"id": "due[].id"}, "where": "any", "bind": "account",
+                  "on_no_match": "throw", "at": "src/accounts/accounts.service.ts:41:29",
+                  "via": ["src/accounts/unlock.cron.ts:22:13"] },
+                { "op": "if", "cond": {"and": [{"status": "account", "in": ["LOCKED"]}, "opaque"]},
+                  "at": "src/accounts/accounts.service.ts:42:7", "via": ["src/accounts/unlock.cron.ts:22:13"],
+                  "then": [
+                    { "op": "write", "entity": "Account", "row": {"id": "due[].id"}, "where": "any", "to": "ACTIVE",
+                      "on_no_match": "throw", "at": "src/accounts/accounts.service.ts:45:13",
+                      "via": ["src/accounts/unlock.cron.ts:22:13"] }
+                  ] }
+              ] }
+          ] }
+      ] },
+    { "id": "RiskDecisionsConsumer.onDecision", "trigger": {"kind": "kafka", "topic": "risk.decisions"},
       "at": "src/risk/risk-decisions.consumer.ts:18:3",
       "body": [
-        { "op": "if", "cond": "opaque", "then": [{ "op": "return", "at": "src/risk/risk-decisions.consumer.ts:19:39" }], "else": [],
-          "at": "src/risk/risk-decisions.consumer.ts:19:5" },
-        {
-          "op": "transaction", "isolation": "ReadCommitted", "at": "src/risk/risk-decisions.consumer.ts:20:11",
-          "body": [
-            { "op": "lock", "kind": "advisory", "key": { "fn": "hashtext", "parts": [{ "row": "Account" }] },
-              "at": "src/risk/risk-decisions.consumer.ts:21:13" },
-            { "op": "read", "entity": "Account", "row": "decision.accountId", "bind": "account", "on_no_match": "throw",
-              "at": "src/risk/risk-decisions.consumer.ts:22:29" },
-            { "op": "if", "cond": { "status": "account", "in": ["SUSPENDED"] }, "else": [],
-              "then": [{ "op": "return", "at": "src/risk/risk-decisions.consumer.ts:23:55" }],
-              "at": "src/risk/risk-decisions.consumer.ts:23:7" },
-            { "op": "write", "entity": "Account", "row": "decision.accountId", "where": "any", "to": "SUSPENDED",
-              "on_no_match": "throw", "at": "src/risk/risk-decisions.consumer.ts:24:13" }
-          ]
-        }
-      ]
-    }
+        { "op": "if", "cond": "opaque", "at": "src/risk/risk-decisions.consumer.ts:19:5",
+          "then": [
+            { "op": "transaction", "isolation": "ReadCommitted", "at": "src/risk/risk-decisions.consumer.ts:20:11",
+              "body": [
+                { "op": "lock", "kind": "advisory",
+                  "key": {"fn": "hashtext", "parts": [{"row": "Account", "field": "id", "value": "decision.accountId"}]},
+                  "at": "src/risk/risk-decisions.consumer.ts:21:13" },
+                { "op": "read", "entity": "Account", "row": {"id": "decision.accountId"}, "where": "any",
+                  "bind": "account", "on_no_match": "throw", "at": "src/risk/risk-decisions.consumer.ts:22:29" },
+                { "op": "if", "cond": {"status": "account", "not_in": ["SUSPENDED"]},
+                  "at": "src/risk/risk-decisions.consumer.ts:23:7",
+                  "then": [
+                    { "op": "write", "entity": "Account", "row": {"id": "decision.accountId"}, "where": "any",
+                      "to": "SUSPENDED", "on_no_match": "throw", "at": "src/risk/risk-decisions.consumer.ts:24:13" }
+                  ] }
+              ] }
+          ] }
+      ] }
   ],
   "transition_tables": [],
   "uncovered": []
@@ -354,8 +502,9 @@ The fixed twin differs only in the consumer's lock, which now goes through
 `lockAccount` and so has the same key as everyone else:
 
 ```json
-{ "op": "lock", "kind": "advisory", "key": { "fn": "hashtext", "parts": ["account:", { "row": "Account" }] },
-  "via": ["src/risk/risk-decisions.consumer.ts:22:13"], "at": "src/accounts/account-lock.ts:8:9" }
+{ "op": "lock", "kind": "advisory",
+  "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "decision.accountId"}]},
+  "at": "src/accounts/account-lock.ts:8:9", "via": ["src/risk/risk-decisions.consumer.ts:22:13"] }
 ```
 
 `transition-is-guarded` holds on both twins (every status write is in a
@@ -367,29 +516,44 @@ reads LOCKED and writes SUSPENDED, `unlockExpired` writes ACTIVE at
 ## How the generator reads it (sketch for M2)
 
 One TLA+ module per entity. Variables: `status` (the states plus `"absent"`
-before the first `create`), a program counter and bound reads per process
+before the first `create`), a program counter and the binds of each process
 instance, the holder of each lock, and the last transition. Every `create`,
-`read`, `read_many`, `write` and `lock` is one action named after its `at`;
-`if` on `"opaque"` is a choice; leaving a `transaction` releases its locks, and
-a `throw` inside it after a write restores the status written. Promises:
+`read`, `read_many`, `write`, `lock` and `havoc` step is one action named after
+its `at`; an `opaque` condition is a choice; leaving a `transaction` releases
+its locks, and a `throw` inside it restores the status it wrote.
 
-- `terminal-is-final`, `follows-transition-table`: properties of each step's
-  transition.
-- `no-stale-transition`: an invariant on every write step, built from the
-  status conditions on the path to it.
-- `transition-is-guarded`: computed from the IR, no checker needed.
-- `no-dead-state`: from the set of transitions the checker reaches.
+- A process instance chooses, for each distinct row name it uses, whether that
+  name is the tracked row. Operations on other rows do nothing; a condition on
+  a read of another row is opaque for this one; a lock whose key part is
+  another row's value protects nothing here.
+- A `create` when the row already exists made another row: it does nothing.
+- `havoc` is a loop that may create, write any status, or delete, any number
+  of times, without guards.
+- Promises: `terminal-is-final` and `follows-transition-table` are properties
+  of each step's transition; `no-stale-transition` is an invariant on every
+  write step, built from the status conditions on the path to it;
+  `transition-is-guarded` is computed from the IR; `no-dead-state` from the
+  set of transitions the checker reaches.
 
-## Decisions
+## Limits of v1
 
-1. **The transaction rule above** replaces "a transaction is one atomic step"
-   from the original pattern table. Adopted on 2026-11-30.
-2. **Prisma schema parser:** our own, for `enum`, `model`, fields and
-   `@default`. `psl` on crates.io is an unrelated crate (the Public Suffix
-   List), and Prisma's parser lives only inside the `prisma-engines` monorepo.
-   Adopted on 2026-11-30.
-3. **Single-row model.** Enough for the five v1 promises. Promises over many
-   rows (M4 counters and sums) will need more than one row; that is a change to
-   the generator, not to the IR.
-
-The full decision log is in [`plan.md`](plan.md#decisions).
+- Only `status` fields are tracked, one row per entity.
+- An entry point is a controller route, an `@EventPattern`/`@MessagePattern`, a
+  BullMQ `process` or a `@Cron`. Anything else (lifecycle hooks, `@OnEvent`,
+  `@Interval`, code in `main.ts`) is not a process; the writes it holds are
+  listed in `uncovered` as unreached.
+- Values returned by library calls are assumed not to be the application's
+  services (a service fetched from `ModuleRef` is not followed).
+- An exported constant object changed from another module is not seen (a
+  change in its own module is).
+- Followed exactly: services injected by class, helpers, `bind`/`call`/`apply`,
+  `super`, entry points inherited from a parent class, class fields holding
+  arrow functions, getters that return a value, a client made with
+  `new PrismaClient()`.
+- The in-memory write rule is project-wide on purpose: one `x.status = ...`
+  anywhere (outside `this.`) turns every status test in the project opaque.
+  Sound, and coarse for code that does it.
+- A Prisma schema split over several files is refused with an error.
+- Raw SQL is read for locks and written tables only; a stored function that
+  writes a tracked table behind a `SELECT` is not seen.
+- The batch form `$transaction([...])` becomes `havoc`.
