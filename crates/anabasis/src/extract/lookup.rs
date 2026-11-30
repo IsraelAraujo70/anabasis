@@ -166,9 +166,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Whether the database guarantees the key is one of `keys`.
     fn key_is_covered(&self, key: &ChoiceKey, keys: &[String]) -> bool {
         match key {
-            ChoiceKey::Status(bind) => self.binds[*bind]
-                .entity
-                .is_some_and(|e| self.ents[e].states.iter().all(|s| keys.contains(s))),
+            // A nullable status column may hold null, which no table has.
+            ChoiceKey::Status(bind) => self.binds[*bind].entity.is_some_and(|e| {
+                let ent = &self.ents[e];
+                let required = ent.status_field.as_ref().is_some_and(|f| {
+                    self.p.schema.models[ent.model]
+                        .field(f)
+                        .is_some_and(|f| !f.optional)
+                });
+                required && ent.states.iter().all(|s| keys.contains(s))
+            }),
             ChoiceKey::Name(name) => match (&name.root, name.path.as_slice()) {
                 (Root::Bind(bind), [field]) => self.binds[*bind].entity.is_some_and(|e| {
                     let schema = &self.p.schema;
