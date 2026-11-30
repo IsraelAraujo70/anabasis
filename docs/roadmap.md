@@ -48,11 +48,12 @@ transition) fails conformance in a test.
 ## Next: v0.6, first contact with real code
 
 Status: in review ([`field-report.md`](field-report.md)). Four projects,
-every finding triaged; the false-alarm rate on modeled code is 14.3%, none
-made by the abstraction, and the target is set from it. The full check
-gives no verdict on any of the 57 entities within 120 s, so the next field
-run waits on the patterns the report ranks first (#57, #61, #64, #65), and
-has a target of its own: a verdict on half the entities.
+every finding triaged. On modeled code, 27.8% of the flagged writes (19.4%
+of findings) are false alarms, one made by the abstraction; the target set
+from it (at most 20% of writes, none from the abstraction) is not met yet.
+The full check gives no verdict on any of the 57 entities within 120 s, so
+the next field run waits on the patterns the report ranks first (#57, #61,
+#64, #65), with a target of its own: a verdict on half the entities.
 
 The corpus is written by us. The biggest open question is how many false
 alarms and how much "not covered" anabasis gives on a backend it has never

@@ -203,10 +203,11 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
   Prisma backends ([the field report](docs/field-report.md)) extraction
   takes under 0.1 s, but no entity's check finishes in 120 s: 93% of the
   processes in each slice are code the extractor does not follow (havoc).
-  A diagnostic without those processes finds 84 real bugs (43 writes, mostly
-  check-then-act races) and no false alarm made by the abstraction; 14.3% of
-  its findings on modeled code are code doing on purpose what a built-in
-  promise forbids. What to fix first is in the report's issues.
+  A diagnostic without those processes finds real bugs at 39 writes (mostly
+  check-then-act races); 27.8% of the writes it flags are false alarms, one
+  of them made by the abstraction, the rest code doing on purpose (or
+  harmlessly) what a built-in promise forbids. What to fix first is in the
+  report's issues.
 
 What comes after is in [`docs/roadmap.md`](docs/roadmap.md).
 

@@ -34,7 +34,7 @@ one() { # mode entity project out
 }
 export -f one seconds; export anabasis check_ir budget
 
-grep -v '^#' "$here/projects.tsv" | while IFS=$'\t' read -r slug repo commit licence dir schema; do
+grep -v '^#' "$here/projects.tsv" | while IFS=$'\t' read -r slug repo commit licence dir schema datasource; do
   if [ ${#only[@]} -gt 0 ] && [[ ! " ${only[*]} " =~ " $slug " ]]; then continue; fi
   src="$work/$slug"
   if [ ! -d "$src/.git" ]; then
@@ -46,6 +46,11 @@ grep -v '^#' "$here/projects.tsv" | while IFS=$'\t' read -r slug repo commit lic
   project="$src/$dir"
   if [ "$schema" != "$dir/prisma/schema.prisma" ] && [ "$schema" != "prisma/schema.prisma" -o "$dir" != "." ]; then
     mkdir -p "$project/prisma"; cp "$src/$schema" "$project/prisma/schema.prisma"
+  fi
+  if [ "$datasource" != "-" ]; then
+    # The project's own documented alternative (billku: "For PostgreSQL,
+    # change provider"); anabasis models Postgres only.
+    sed -i -E "/^datasource /,/^}/ s/provider *= *\"[a-z]+\"/provider = \"$datasource\"/" "$project/prisma/schema.prisma"
   fi
   cp "$here/$slug/anabasis.toml" "$project/anabasis.toml"
   out="$results/$slug"; rm -rf "$out"; mkdir -p "$out/check" "$out/diag"
