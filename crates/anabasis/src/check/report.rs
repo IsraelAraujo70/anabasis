@@ -440,7 +440,7 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
             (StmtKind::Havoc, _) => {
                 format!("runs code anabasis cannot follow, which leaves the row {to}")
             }
-            (StmtKind::Commit, _) => "reaches the end of its transaction".into(),
+            (StmtKind::Commit { .. }, _) => "reaches the end of its transaction".into(),
         };
         for m in &action.micro {
             match m {

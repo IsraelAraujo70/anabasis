@@ -74,7 +74,8 @@ every lock it took and its writes are invisible, so whatever another run did
 in that gap it could have done just before the last statement. One exception:
 a transaction that creates the row may hand the new id out before it commits,
 and a statement using that id can run only after the create; so such a
-transaction stops once more before its commit.
+transaction stops once more before its commit, and lets others run there even
+when it is `Serializable`.
 
 A run that reaches its end without running a statement on the entity did
 nothing to it and is not a step.
@@ -134,7 +135,9 @@ A `for_each` runs its body any number of times. When it walks a `read_many` of
 the entity, the tracked row is its element in at most one iteration (a list
 holds a row once), and only if the `read_many` found it, with the status it
 had then. Iterations that run no statement on the entity are left out: an
-iteration that comes back to the loop without one did nothing.
+iteration that comes back to the loop without one did nothing. Leaving a loop
+is not coming back to it: an enclosing loop may start a new iteration (after
+committing a transaction, say) and enter the inner loop again.
 
 ## The promises
 

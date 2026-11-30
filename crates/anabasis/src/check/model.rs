@@ -115,8 +115,11 @@ pub enum StmtKind {
     },
     Havoc,
     /// The end of a transaction that created the row: the transaction may
-    /// have handed the new id out, and others may run before it commits.
-    Commit,
+    /// have handed the new id out, and others may run before it commits,
+    /// even when it is `Serializable`.
+    Commit {
+        serializable: bool,
+    },
 }
 
 /// The statuses a create or write can set.
@@ -151,13 +154,12 @@ pub enum Micro {
         narrows: Vec<(String, Vec<String>)>,
         at: Loc,
     },
-    TxBegin {
-        atomic: bool,
-    },
     TxEnd {
         atomic: bool,
         commit: bool,
     },
+    /// A serializable transaction stops before its commit: others may run.
+    Pause,
     IterStart {
         resets: Vec<String>,
         /// The element is the tracked row: the field of its `read_many` and
@@ -376,10 +378,6 @@ enum G {
         at: Loc,
         then: usize,
         otherwise: usize,
-    },
-    TxBegin {
-        atomic: bool,
-        next: usize,
     },
     TxEnd {
         atomic: bool,
@@ -1174,21 +1172,19 @@ impl<'m> ProcCompiler<'m> {
                     });
                     if creates(body) {
                         self.stmts.push(Stmt {
-                            kind: StmtKind::Commit,
+                            kind: StmtKind::Commit {
+                                serializable: *atomic,
+                            },
                             at: self.stmts_at(body),
                             via: vec![],
                             in_tx: true,
-                            atomic: *atomic,
+                            atomic: false,
                             needs_born: false,
                         });
                         let stmt = self.stmts.len() - 1;
                         end = self.add(G::Stmt { stmt, next: end });
                     }
-                    let body = self.flatten(body, end, Some(*atomic));
-                    self.add(G::TxBegin {
-                        atomic: *atomic,
-                        next: body,
-                    })
+                    self.flatten(body, end, Some(*atomic))
                 }
                 SNode::Throw => self.add(G::Throw { tx }),
                 SNode::Loop {
@@ -1198,7 +1194,7 @@ impl<'m> ProcCompiler<'m> {
                 } => {
                     // (untracked)* [tracked (untracked)*]: a row is listed once.
                     let after = self.loop_of(untracked, resets, next, tx);
-                    let middle = match tracked {
+                    match tracked {
                         Some((field, filter, bodies)) => {
                             let mut options = vec![after];
                             for body in bodies {
@@ -1209,11 +1205,11 @@ impl<'m> ProcCompiler<'m> {
                                     next,
                                 }));
                             }
-                            self.add(G::Choice { options })
+                            let middle = self.add(G::Choice { options });
+                            self.loop_of(untracked, resets, middle, tx)
                         }
                         None => after,
-                    };
-                    self.loop_of(untracked, resets, middle, tx)
+                    }
                 }
             };
         }
@@ -1268,7 +1264,14 @@ impl<'m> ProcCompiler<'m> {
         match &self.graph[node] {
             G::End => out.push((micro, None)),
             G::Stmt { stmt, next } => {
-                out.push((micro.clone(), Some(node)));
+                let mut stop = micro.clone();
+                if matches!(
+                    self.stmts[*stmt].kind,
+                    StmtKind::Commit { serializable: true }
+                ) {
+                    stop.push(Micro::Pause);
+                }
+                out.push((stop, Some(node)));
                 if matches!(self.stmts[*stmt].kind, StmtKind::Havoc) {
                     // Code the extractor cannot follow may also do nothing.
                     self.walk(*next, micro, heads, out);
@@ -1290,11 +1293,6 @@ impl<'m> ProcCompiler<'m> {
                     });
                     self.walk(next, m, heads, out);
                 }
-            }
-            G::TxBegin { atomic, next } => {
-                let mut m = micro;
-                m.push(Micro::TxBegin { atomic: *atomic });
-                self.walk(*next, m, heads, out);
             }
             G::TxEnd { atomic, next } => {
                 let mut m = micro;
@@ -1321,10 +1319,15 @@ impl<'m> ProcCompiler<'m> {
                 if !heads.insert(node) {
                     return;
                 }
-                for next in iterate.iter().chain([exit]) {
+                for next in iterate {
                     self.walk(*next, micro.clone(), heads, out);
                 }
+                // Leaving the loop is not coming back to it: after an exit,
+                // an enclosing loop may start a new iteration (past a commit)
+                // and enter this one again. Cycles that run no statement still
+                // end, at the enclosing head.
                 heads.remove(&node);
+                self.walk(*exit, micro, heads, out);
             }
             G::IterStart {
                 resets,
@@ -1416,7 +1419,7 @@ impl<'m> ProcCompiler<'m> {
             }
             StmtKind::LockRow => vec![(Outcome::Locked, false), (Outcome::Miss, false)],
             StmtKind::LockKey { .. } => vec![(Outcome::Locked, false)],
-            StmtKind::Commit => vec![(Outcome::Hit, false)],
+            StmtKind::Commit { .. } => vec![(Outcome::Hit, false)],
             StmtKind::Havoc => vec![(Outcome::Changed, false)],
         }
     }
@@ -1465,10 +1468,7 @@ impl<'m> ProcCompiler<'m> {
 
     fn successors(&self, node: usize) -> Vec<usize> {
         match &self.graph[node] {
-            G::Stmt { next, .. }
-            | G::TxBegin { next, .. }
-            | G::TxEnd { next, .. }
-            | G::IterStart { next, .. } => vec![*next],
+            G::Stmt { next, .. } | G::TxEnd { next, .. } | G::IterStart { next, .. } => vec![*next],
             G::Branch {
                 then, otherwise, ..
             } => vec![*then, *otherwise],

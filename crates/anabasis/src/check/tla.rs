@@ -488,9 +488,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action) -> String {
                     )]);
                 }
             }
-            // A serializable transaction becomes atomic at its first
-            // statement (in `run`), not before.
-            Micro::TxBegin { .. } => {}
+            Micro::Pause => s.atomic = "NONE".into(),
             Micro::TxEnd { atomic, commit } => {
                 let (st, cm, rl) = (s.st.clone(), s.cm.clone(), s.rl.clone());
                 if *commit {
@@ -642,7 +640,7 @@ fn describe_kind(kind: &StmtKind) -> &'static str {
         StmtKind::LockRow => "row lock",
         StmtKind::LockKey { .. } => "advisory lock",
         StmtKind::Havoc => "havoc",
-        StmtKind::Commit => "commit",
+        StmtKind::Commit { .. } => "commit",
     }
 }
 
@@ -805,7 +803,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 s.set_local(&[(KNOWN.into(), "States".into())]);
             }
         }
-        (StmtKind::Create { .. }, Outcome::Miss) | (StmtKind::Commit, Outcome::Hit) => {}
+        (StmtKind::Create { .. }, Outcome::Miss) | (StmtKind::Commit { .. }, Outcome::Hit) => {}
         (kind, outcome) => unreachable!("{kind:?} has no outcome {outcome:?}"),
     }
 }

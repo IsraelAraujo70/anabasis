@@ -657,3 +657,99 @@ fn a_test_the_write_does_not_depend_on_guards_nothing() {
         vec![(17, String::new())]
     );
 }
+
+/// A serializable transaction that creates the row still lets others run
+/// between its last statement and its commit: it may hand the id out first.
+#[test]
+fn a_serializable_create_can_leak_its_id_before_it_commits() {
+    let step = |name: &str, line: u32, to: &str| {
+        process(
+            name,
+            line,
+            vec![tx(
+                "ReadCommitted",
+                line + 1,
+                vec![
+                    json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"id": "id"},
+                           "at": at(line + 2)}),
+                    read("doc", "id", line + 3),
+                    guard_throw("doc", &["NEW"], line + 4),
+                    write(by_id("id"), json!("any"), to, line + 6),
+                ],
+            )],
+        )
+    };
+    let ir = ir(
+        &["id"],
+        vec![
+            process(
+                "Doc.create",
+                1,
+                vec![tx("Serializable", 2, vec![create(3)])],
+            ),
+            step("Doc.finish", 10, "DONE"),
+            step("Doc.void", 20, "VOID"),
+        ],
+    );
+    let report = check(&ir);
+    assert_eq!(
+        offending(&report, Promise::NoStaleTransition),
+        vec![(16, "VOID -> DONE".into()), (26, "DONE -> VOID".into())],
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// One run that commits a transaction per outer iteration, with an inner
+/// loop inside each: others can act between two of its commits.
+#[test]
+fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
+    let states: Vec<Value> = ["NEW", "OPEN", "HELD", "VOID"]
+        .iter()
+        .enumerate()
+        .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
+        .collect();
+    let value = json!({
+        "ir": 2,
+        "entities": [{
+            "name": "Doc",
+            "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
+            "default": "NEW",
+            "terminal": ["VOID"],
+            "generated": ["id"],
+            "states": states,
+        }],
+        "processes": [
+            process("Doc.create", 1, vec![create(2)]),
+            // Starts once per row: every later run misses NEW and throws.
+            process("Doc.batch", 10, vec![
+                json!({"op": "write", "entity": "Doc", "row": {"id": "id"},
+                       "where": {"in": ["NEW"]}, "to": "OPEN", "on_no_match": "noop",
+                       "bind": "started", "at": at(11)}),
+                json!({"op": "if", "cond": {"not": {"matched": "started"}}, "at": at(12),
+                       "then": [{"op": "throw", "at": at(13)}]}),
+                json!({"op": "for_each", "bind": "g", "at": at(14), "body": [
+                    tx("ReadCommitted", 15, vec![
+                        json!({"op": "for_each", "bind": "i", "at": at(16), "body": [
+                            json!({"op": "if", "cond": "opaque", "at": at(17),
+                                   "then": [write(by_id("id"), json!({"in": ["OPEN"]}), "HELD", 18)],
+                                   "else": [write(by_id("id"), json!({"in": ["VOID"]}), "OPEN", 19)]}),
+                        ]}),
+                    ]),
+                ]}),
+            ]),
+            // Can act only on what a committed iteration left.
+            process("Doc.void", 30, vec![write(by_id("id"), json!({"in": ["HELD"]}), "VOID", 31)]),
+        ],
+        "transition_tables": [],
+        "uncovered": [],
+    });
+    let ir: Ir = serde_json::from_value(value).expect("IR");
+    let report = check(&ir);
+    assert_eq!(
+        offending(&report, Promise::TerminalIsFinal),
+        vec![(19, "VOID -> OPEN".into())],
+        "{}",
+        check::report::render(&report)
+    );
+}
