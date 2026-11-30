@@ -221,6 +221,54 @@ neutral domain.
 Done when: every issue of the milestone is closed, the corpus stays at zero
 false alarms, and everystate and TLC agree on every model.
 
+#### #42, write filters on a related row and fields read by `findMany`
+
+Status: corpus cases written (33, 34), extractor and model to come.
+
+A write whose `where` filters on a related row (`queue: { status: ACTIVE }`)
+reads that row; today the extractor drops the filter, which only matches more
+rows, so the fixed twins of both cases raise a false alarm. Fields of rows a
+`findMany` returns, tested after an aggregation in memory (`filter(...).length`,
+`some`, `every`, `reduce`), are dropped the same way.
+
+Acceptance:
+
+- `33-job-queue-paused`: the claim counts its run on the queue, then claims
+  the job with `updateMany`; the fixed twin adds `queue: { status: ACTIVE }`.
+  The promise `paused-queue-runs-nothing` (on `Queue`, no relation in it) is
+  violated on the buggy twin at the claim and holds on the fixed twin. The
+  claim stays in the promise's slice although its job write names no field
+  of the promise: its count decides whether the transaction rolls back.
+- `34-job-claim-parent-filter`: the same claim, and a pause that reads every
+  job of the queue with `findMany` and counts the running ones in memory. The
+  promise `no-job-runs-in-a-paused-queue` is on `Job` and reads its queue
+  through the to-one relation (`j.queue.status`); violated on the buggy twin
+  at the claim, holds on the fixed twin.
+- The related row is the one the `where` names by the foreign key
+  (`queueId` next to `queue: {...}`); without that equality it is `"?"`, and a
+  filter on a row that may not be the tracked one is opaque. Nothing is
+  dropped in silence: a relation filter the extractor cannot read (`some`,
+  `every`, `none`, a nested relation, a field outside the model) is havoc, or
+  "not covered" with file and line.
+- The filter on the related row is read at the statement's snapshot, not
+  under the written row's lock: Postgres does not lock the row an `EXISTS`
+  reads, and does not read it again when it waits for the written row. The
+  model reads it as a step of its own before the write (more interleavings,
+  never fewer), unless the transaction already holds that row's lock. Both
+  cases take the queue's lock first for this reason; without it, the claim
+  and the pause are a write skew a model must find.
+- An aggregation in memory over a `findMany` is a test on every row it
+  returned: on the tracked rows exactly, opaque for the rest.
+- Each new rule has a hand-written-IR test in `tests/model.rs`, seen failing
+  with the rule mutated (the relation filter dropped; the related row read
+  under the written row's lock instead of before it; the aggregation made
+  opaque on the tracked row). Both cases give the verdicts of their
+  `expected.toml` on everystate and TLC, with the same number of states, and
+  their traces conform (M5).
+
+Depends on #28 (stack-neutral IR) and #39 (several rows per entity and
+foreign keys).
+
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
 In the order of the goal above. Each adapter needs corpus cases (planted

@@ -1,0 +1,27 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user.paused-queue-runs-nothing]
+verdict = "holds"
+why = """
+The claim counts its run first, which locks the queue row, and its write asks the job's queue to be ACTIVE: in a paused queue it matches nothing and the count rolls back with it. A pause waits for a claim in flight on that lock and then sees its count."""
