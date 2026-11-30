@@ -127,3 +127,19 @@ pub fn entities(report: &serde_json::Value) -> Vec<String> {
         .map(|e| e["entity"].as_str().expect("a name").to_owned())
         .collect()
 }
+
+/// The version `docs/formats.md` gives the format whose field is `field`
+/// (the last column of its row in the table of versions).
+pub fn documented_version(field: &str) -> u64 {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/formats.md");
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let cell = format!("| `{field}` |");
+    let row = text
+        .lines()
+        .find(|l| l.starts_with('|') && l.contains(&cell))
+        .unwrap_or_else(|| panic!("docs/formats.md has no row for `{field}`"));
+    let last = row.trim_end_matches('|').rsplit('|').next().unwrap_or("");
+    last.trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("docs/formats.md, row of `{field}`: {last:?} ({e})"))
+}
