@@ -157,6 +157,36 @@ neutral domain.
   locks on a parent row, enum discriminators (#36).
 - Ambient transactions through async-local storage, and catch paths around
   non-database calls (#37).
+  Acceptance for #37 (cases 25-order-ambient-tx and
+  26-payment-provider-catch):
+  - `[transactions] ambient` in `anabasis.toml` names the injected clients
+    that route each call to the transaction a wrapper keeps in async-local
+    storage. A configured wrapper whose callback takes no client
+    (`runInTx(async () => ...)`) is a `transaction` in the IR around every
+    statement its callback sends through an ambient client, however deep in
+    repositories; a statement through such a client outside any wrapper is a
+    plain statement, and one through the plain client inside the wrapper
+    stays outside the transaction. A wrapper called while one is open joins
+    it. An ambient client handed to code the extractor cannot read is havoc
+    with a not-covered entry, as a transaction client is today.
+  - A `try/catch` whose `try` block reaches no database statement (no
+    Prisma call, no call to a function that makes one, no call that is
+    handed a client) is an `if` with an opaque condition whose `then` is the
+    catch body; the caught error is an unknown value. A `try` that can reach
+    the database keeps today's rule: havoc and a not-covered entry at the
+    `try`, unless the catch only rethrows. `tests/unrecognized.rs` holds a
+    `try` with a provider call and a database write, which stays havoc.
+  - Case 25 gives `stock-never-negative` violated at the decrement in the
+    buggy twin (the stock read before `runInTx` opens) and holds in the
+    fixed twin (lock, read and decrement in it); case 26 gives
+    `terminal-is-final`, `transition-is-guarded` and `no-stale-transition`
+    violated at the catch's `FAILED` write with `PAID -> FAILED` in the
+    buggy twin, and every promise holds in the fixed twin. Both scenarios
+    reproduce the bug on Postgres and conform (M5); everystate and TLC
+    agree on verdicts and state counts.
+  - `tests/model.rs` pins the verdicts both IR shapes must give: a lock
+    taken after the read protects nothing the code tested, and a catch path
+    is one more branch after the read.
 - `Decimal` and fixed-point fields in promises (#38).
 - Bounded models with several rows per entity and foreign keys, with
   symmetry (#39, with #23).

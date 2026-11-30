@@ -1,0 +1,42 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+The provider charges the card and sends its webhook, but its answer to the charge call times out. The webhook settles the payment as PAID first; the catch then writes FAILED by id alone, over the terminal PAID. Only the provider call can throw into the catch, so the catch is an alternative path after the read, not a havoc."""
+[[promises.terminal-is-final.at]]
+file = "src/payments/payments.service.ts"
+line = 27
+snippet = "await this.prisma.payment.update({ where: { id }, data: { status: 'FAILED' } });"
+transitions = ["PAID -> FAILED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = """
+The write's `where` has no status, and no lock protects the read whose status `charge` tested."""
+[[promises.transition-is-guarded.at]]
+file = "src/payments/payments.service.ts"
+line = 27
+snippet = "await this.prisma.payment.update({ where: { id }, data: { status: 'FAILED' } });"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = """
+`charge` tested PENDING on its read; the webhook moved the payment to PAID while the provider call was in flight, so the catch's write lands on a status the code no longer tested."""
+[[promises.no-stale-transition.at]]
+file = "src/payments/payments.service.ts"
+line = 27
+snippet = "await this.prisma.payment.update({ where: { id }, data: { status: 'FAILED' } });"
+transitions = ["PAID -> FAILED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

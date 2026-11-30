@@ -81,6 +81,20 @@ export class RoundTwoController {
     await this.repoOf.update({ where: { id }, data: { status: OrderStatus.SHIPPED } }); // expect: {"op": "write", "to": "SHIPPED"}
   }
 
+  /**
+   * The try holds a provider call and a database write: the catch may run
+   * after the write, so it is not one more path after the read (#37).
+   */
+  @Post(':id/notify')
+  async notify(@Param('id') id: string) {
+    try { // uncovered: any
+      await fetch(`https://carrier.invalid/orders/${id}`, { method: 'POST' });
+      await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    } catch {
+      await this.prisma.order.updateMany({ where: { id, status: OrderStatus.PAID }, data: { status: OrderStatus.CANCELLED } });
+    }
+  }
+
   /** A decorated field holding a handler. */
   @OnEvent('order.cancel')
   handle = async (id: string) => this.orders.setStatus(id, OrderStatus.CANCELLED); // uncovered: only
