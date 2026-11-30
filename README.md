@@ -54,6 +54,11 @@ cargo install --path crates/anabasis --locked
 npm install -g everystate@0.4.4
 ```
 
+If `npm install -g` fails with `EACCES` (Node from a system package), install
+Node with a version manager such as nvm, or point npm at a directory you own
+(`npm config set prefix ~/.local`, with `~/.local/bin` on your `PATH`).
+`ANABASIS_EVERYSTATE` can also name the everystate binary directly.
+
 **2. Initialize the project.** `init` writes `anabasis.d.ts` and a starter
 `anabasis.promises.ts` (add both to your `tsconfig` `include`; the sample
 already has them), and `anabasis.trace.ts`, which you can ignore until you

@@ -25,6 +25,7 @@ import sys
 import time
 
 DIRECTIVE = re.compile(r"^<!--\s*quickstart:\s*(run|output|patch|skip)\b\s*(.*?)\s*-->$")
+FENCE = re.compile(r"^\s*(```|~~~)")
 DURATION = re.compile(r"\b\d+(?:\.\d+)? s\b")
 
 
@@ -45,12 +46,13 @@ def blocks(readme: str):
             if pending:
                 sys.exit(f"README.md:{pending[2]}: directive with no block after it")
             pending = (m.group(1), m.group(2), i + 1)
-        elif line.startswith("```"):
+        elif FENCE.match(line):
+            fence = FENCE.match(line).group(1)
             if not pending:
                 sys.exit(f"README.md:{i + 1}: a quickstart block with no directive before it")
             body = []
             i += 1
-            while i < end and not lines[i].startswith("```"):
+            while i < end and not lines[i].strip().startswith(fence):
                 body.append(lines[i])
                 i += 1
             if i == end:
@@ -70,7 +72,19 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--readme", default="README.md")
     parser.add_argument("--budget", type=float, default=600.0, help="seconds")
+    parser.add_argument("--sample", default="examples/quickstart")
     args = parser.parse_args()
+
+    # The steps edit the sample; a second run on an edited one would read the
+    # fix as a missing bug and fail for the wrong reason.
+    dirty = subprocess.run(
+        ["git", "status", "--porcelain", "--", args.sample], capture_output=True, text=True
+    )
+    if dirty.returncode == 0 and dirty.stdout.strip():
+        sys.exit(
+            f"{args.sample} has changes, maybe from an earlier run; reset it with\n"
+            f"  git checkout {args.sample} && git clean -fd {args.sample}"
+        )
 
     with open(args.readme, encoding="utf-8") as f:
         readme = f.read()
@@ -84,6 +98,7 @@ def main() -> int:
             if not arg:
                 sys.exit(f"{where}: `skip` needs a reason")
             print(f"--- {where}: skipped ({arg})", flush=True)
+            last_output = None
         elif kind == "run":
             want = 0
             if arg:
@@ -91,14 +106,23 @@ def main() -> int:
                 if not m:
                     sys.exit(f"{where}: unknown `run` argument {arg!r}")
                 want = int(m.group(1))
+            if not body.strip():
+                sys.exit(f"{where}: empty `run` block")
             print(f"--- {where}: run\n{body}", flush=True)
             began = time.monotonic()
-            done = subprocess.run(
-                ["bash", "-euo", "pipefail", "-c", body],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
+            try:
+                done = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", body],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=max(1.0, args.budget - spent),
+                )
+            except subprocess.TimeoutExpired as e:
+                out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+                print(out, end="")
+                print(f"::error file={args.readme},line={line}::still running when the {args.budget:.0f} s budget ran out")
+                return 1
             took = time.monotonic() - began
             spent += took
             timings.append((where, body.strip().splitlines()[0], took))

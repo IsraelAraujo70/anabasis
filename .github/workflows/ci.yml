@@ -93,6 +93,7 @@ jobs:
   # README shows, or when the steps take more than 10 minutes.
   quickstart:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       # What the quickstart lists as needed before step 1.

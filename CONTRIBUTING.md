@@ -51,11 +51,13 @@ ANABASIS_TLC_JAR=/path/to/tla2tools.jar ANABASIS_REQUIRE_TLC=1 cargo test --lock
 cargo build
 cd corpus
 docker compose up -d --wait
-pnpm install
+pnpm install --frozen-lockfile
+pnpm typecheck
 pnpm test
 
-# quickstart: the README quickstart, command by command
+# quickstart: the README quickstart, command by command, then the sample's typecheck
 python3 .github/scripts/follow-quickstart.py
+(cd examples/quickstart && npm ci && npx prisma generate && npx tsc --noEmit)
 ```
 
 `cargo test` needs no database: it checks every corpus `expected.toml`
@@ -63,7 +65,9 @@ against the code, the extractor against every hand-written
 `expected-ir.json`, and `anabasis check` against every expected verdict, at
 exactly its locations. The corpus scenarios are slower; run them when you
 touch the corpus, the trace instrumentation or `conform`. The quickstart
-script edits `examples/quickstart` as the steps do; `git checkout
+script runs the steps for real: it installs `anabasis` from your checkout
+into `~/.cargo/bin` and everystate 0.4.4 globally, and edits
+`examples/quickstart`. It refuses to start on an edited sample; `git checkout
 examples/quickstart && git clean -fd examples/quickstart` puts it back.
 
 ## A new pattern enters with a corpus case

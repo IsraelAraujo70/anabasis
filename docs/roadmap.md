@@ -90,10 +90,12 @@ gets a verdict on their repository without help, and the release is tagged
 ### Quickstart (#19)
 
 Status: done. The README quickstart runs on `examples/quickstart`; the
-`quickstart` CI job follows it from the README and was seen failing with
-the sample's bug fixed, a command broken, a step changed, the README's
-output out of date, a diff that no longer applies, a block left without a
-directive and the time budget exceeded.
+`quickstart` CI job follows it from the README. It was seen failing in CI
+with the sample's bug fixed, and, running the same script on a copy of the
+repository, with a command broken, a step changed, the README's output out
+of date, a diff that no longer applies, a block left without a directive
+(fenced, indented or with tildes), a step still running when the budget
+ran out, and the budget exceeded.
 
 Acceptance:
 
