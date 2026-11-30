@@ -6,7 +6,8 @@
 //! a small subset: imports, then `promise<Model>(name, row => expression)`
 //! and `cut(function)` calls. An expression is comparisons of the row's
 //! status or `Int` fields with each other or with literals, joined by `&&`,
-//! `||` and `!`. Anything else is an error at its file:line.
+//! `||` and `!`; a `Decimal` field compares through its Decimal.js methods
+//! (`w.balance.gte(0)`). Anything else is an error at its file:line.
 
 use std::collections::BTreeSet;
 
@@ -18,7 +19,7 @@ use oxc_ast::ast::{
 use oxc_span::{GetSpan, Span};
 
 use crate::adapter::prisma::schema::Schema;
-use crate::ir::{CmpOp, Expr, Loc, Term, UserPromise};
+use crate::ir::{CmpOp, Expr, Loc, Term, UserPromise, Val, parse_decimal};
 use crate::project::{ImportName, Project, SourceFile};
 
 /// The promises file, at the project root.
@@ -281,6 +282,20 @@ impl<'a> Reader<'_, 'a> {
             model: &model_def.name,
         };
         let holds = self.expr(&row, body)?;
+        // The model of a promise counts every number in one unit.
+        let mut named = BTreeSet::new();
+        holds.fields(&mut named);
+        let scales: BTreeSet<u32> = named
+            .iter()
+            .filter(|f| model_def.field(f).is_some_and(|f| f.ty == "Int" || f.scale.is_some()))
+            .map(|f| self.scale(&row, f).unwrap_or(0))
+            .collect();
+        if scales.len() > 1 {
+            return Err(self.error(
+                body.span(),
+                "names numbers with different decimal places (an `Int` is 0): the model of a promise counts in one unit; write one promise per unit",
+            ));
+        }
         Ok(UserPromise {
             name,
             entity: model,
@@ -347,6 +362,43 @@ impl<'a> Reader<'_, 'a> {
             Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
                 Ok(Expr::Not(Box::new(self.expr(row, &u.argument)?)))
             }
+            Expression::CallExpression(call) => {
+                let method = call
+                    .callee
+                    .as_member_expression()
+                    .and_then(|m| m.static_property_name().map(|p| (m, p)));
+                let Some((member, op)) = method.and_then(|(m, p)| p.as_str().and_then(decimal_op).map(|op| (m, op)))
+                else {
+                    return Err(self.error(
+                        call.span,
+                        "not supported in a promise: a Decimal compares with .gt, .gte, .lt, .lte or .eq",
+                    ));
+                };
+                let [arg] = call.arguments.as_slice() else {
+                    return Err(self.error(call.span, "a comparison takes one argument"));
+                };
+                let Some(arg) = arg.as_expression() else {
+                    return Err(self.error(call.span, "a comparison takes one argument"));
+                };
+                let left = self.term(row, member.object())?;
+                if !matches!(&left, Term::Field { field } if self.scale(row, field).is_some()) {
+                    return Err(self.error(
+                        member.object().span(),
+                        "Decimal.js methods compare a `Decimal` field of the row",
+                    ));
+                }
+                let right = match arg.without_parentheses() {
+                    Expression::StringLiteral(lit) => {
+                        match parse_decimal(lit.value.as_str().unwrap_or_default()) {
+                            Some(Val::Int(n)) => Term::Int(n),
+                            Some(Val::Dec { dec }) => Term::Dec { dec },
+                            _ => return Err(self.error(lit.span, "not a decimal number")),
+                        }
+                    }
+                    other => self.term(row, other)?,
+                };
+                self.comparison(row, call.span, left, op, right)
+            }
             Expression::BinaryExpression(b) => {
                 let op = match b.operator {
                     BinaryOperator::StrictEquality | BinaryOperator::Equality => CmpOp::Eq,
@@ -367,6 +419,16 @@ impl<'a> Reader<'_, 'a> {
                 };
                 let left = self.term(row, &b.left)?;
                 let right = self.term(row, &b.right)?;
+                for t in [&left, &right] {
+                    if let Term::Field { field } = t
+                        && self.scale(row, field).is_some()
+                    {
+                        return Err(self.error(
+                            b.span,
+                            format!("`{field}` is a Decimal: compare it with its methods (`.gte(0)`, `.lt(...)`, `.eq(...)`)"),
+                        ));
+                    }
+                }
                 self.comparison(row, b.span, left, op, right)
             }
             other => Err(self.error(
@@ -374,6 +436,11 @@ impl<'a> Reader<'_, 'a> {
                 "not supported in a promise: use comparisons of the row's fields joined by &&, || and !",
             )),
         }
+    }
+
+    /// The decimal places of a `Decimal` field of the row's model.
+    fn scale(&self, row: &Row<'_>, field: &str) -> Option<u32> {
+        self.schema.model(row.model)?.field(field)?.scale
     }
 
     fn comparison(
@@ -387,10 +454,10 @@ impl<'a> Reader<'_, 'a> {
         let model = self.schema.model(row.model).expect("checked by the caller");
         let kind = |t: &Term| match t {
             Term::Field { field } => match model.field(field) {
-                Some(f) if f.ty == "Int" => Kind::Int,
+                Some(f) if f.ty == "Int" || f.ty == "Decimal" => Kind::Int,
                 _ => Kind::Status,
             },
-            Term::Int(_) => Kind::Int,
+            Term::Int(_) | Term::Dec { .. } => Kind::Int,
             Term::State(_) => Kind::Status,
         };
         let (lk, rk) = (kind(&left), kind(&right));
@@ -399,6 +466,37 @@ impl<'a> Reader<'_, 'a> {
         }
         if !matches!(left, Term::Field { .. }) && !matches!(right, Term::Field { .. }) {
             return Err(self.error(span, "compares two literals: name a field of the row"));
+        }
+        if lk == Kind::Int {
+            // Every literal must be a whole number of the units the model
+            // counts in, and two fields must count the same units.
+            let scales: Vec<u32> = [&left, &right]
+                .into_iter()
+                .filter_map(|t| match t {
+                    Term::Field { field } => Some(self.scale(row, field).unwrap_or(0)),
+                    _ => None,
+                })
+                .collect();
+            if scales.windows(2).any(|w| w[0] != w[1]) {
+                return Err(self.error(
+                    span,
+                    "compares fields with different decimal places: the model counts one unit per promise",
+                ));
+            }
+            let scale = scales[0];
+            for t in [&left, &right] {
+                let fits = match t {
+                    Term::Int(n) => crate::ir::scaled(*n, scale).is_some(),
+                    Term::Dec { dec } => dec.units(scale).is_some(),
+                    _ => true,
+                };
+                if !fits {
+                    return Err(self.error(
+                        span,
+                        format!("the literal is not a whole number of the field's units (it keeps {scale} decimal places)"),
+                    ));
+                }
+            }
         }
         if lk == Kind::Status {
             if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
@@ -434,14 +532,12 @@ impl<'a> Reader<'_, 'a> {
         let model = self.schema.model(row.model).expect("checked by the caller");
         match e {
             Expression::ParenthesizedExpression(p) => self.term(row, &p.expression),
-            Expression::NumericLiteral(n) => int(n.value)
-                .map(Term::Int)
-                .ok_or_else(|| self.error(n.span, "only integers are supported")),
+            Expression::NumericLiteral(n) => number(n.value)
+                .ok_or_else(|| self.error(n.span, "not a decimal number")),
             Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
                 match &u.argument {
-                    Expression::NumericLiteral(n) => int(-n.value)
-                        .map(Term::Int)
-                        .ok_or_else(|| self.error(n.span, "only integers are supported")),
+                    Expression::NumericLiteral(n) => number(-n.value)
+                        .ok_or_else(|| self.error(n.span, "not a decimal number")),
                     other => Err(self.error(other.span(), "only a number may be negated")),
                 }
             }
@@ -461,11 +557,11 @@ impl<'a> Reader<'_, 'a> {
                         ));
                     };
                     let is_status = key == "status" && self.schema.enum_def(&field.ty).is_some();
-                    if !is_status && field.ty != "Int" {
+                    if !is_status && field.ty != "Int" && field.ty != "Decimal" {
                         return Err(self.error(
                             m.span,
                             format!(
-                                "`{key}` is a {}: a promise may name the status and `Int` fields only",
+                                "`{key}` is a {}: a promise may name the status, `Int` and `Decimal` fields only",
                                 field.ty
                             ),
                         ));
@@ -579,8 +675,28 @@ enum Kind {
     Status,
 }
 
-fn int(v: f64) -> Option<i64> {
-    (v.fract() == 0.0 && v.abs() < 1e15).then_some(v as i64)
+/// The comparison a Decimal.js method makes.
+fn decimal_op(method: &str) -> Option<CmpOp> {
+    Some(match method {
+        "gt" | "greaterThan" => CmpOp::Gt,
+        "gte" | "greaterThanOrEqualTo" => CmpOp::Ge,
+        "lt" | "lessThan" => CmpOp::Lt,
+        "lte" | "lessThanOrEqualTo" => CmpOp::Le,
+        "eq" | "equals" => CmpOp::Eq,
+        _ => return None,
+    })
+}
+
+/// A number literal as an integer or an exact decimal, as JavaScript
+/// prints it (`0.1` is `"0.1"`, the decimal Decimal.js makes of it).
+fn number(v: f64) -> Option<Term> {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        return Some(Term::Int(v as i64));
+    }
+    match parse_decimal(&format!("{v}")) {
+        Some(Val::Dec { dec }) => Some(Term::Dec { dec }),
+        _ => None,
+    }
 }
 
 /// `a && b` or `a || b`, flattening nested joins of the same kind.

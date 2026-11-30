@@ -59,6 +59,14 @@ pub struct Model {
     pub values: (i64, i64),
     /// Literals the range could not be widened to.
     pub beyond: Vec<i64>,
+    /// The unit values count: `10^-scale`, the finest scale of the decimal
+    /// fields it tracks (0 when it tracks only integers), times `step`
+    /// (1, except in conform: see `conform::check_row`).
+    pub scale: u32,
+    pub step: i64,
+    /// Decimal literals of the code that are not a whole number of units:
+    /// tests on them are opaque and values made from them any value.
+    pub off_grid: Vec<String>,
     /// In enum order.
     pub states: Vec<String>,
     pub terminal: BTreeSet<String>,
@@ -346,25 +354,73 @@ pub fn compile(
     values: (i64, i64),
     target: Target<'_>,
 ) -> Model {
+    compile_in(ir, entity, instances, values, target, 1)
+}
+
+impl Model {
+    /// The unit its values count.
+    pub fn unit(&self) -> Unit {
+        Unit {
+            scale: self.scale,
+            step: self.step,
+        }
+    }
+}
+
+/// The unit a model counts in: `step` units of `10^-scale`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unit {
+    pub scale: u32,
+    pub step: i64,
+}
+
+impl Unit {
+    /// An integer literal in this unit, when it is a whole number of it.
+    pub fn int(self, n: i64) -> Option<i64> {
+        crate::ir::scaled(n, self.scale).and_then(|u| self.of_units(u))
+    }
+
+    /// A decimal literal in this unit, when it is a whole number of it.
+    pub fn dec(self, d: &crate::ir::Dec) -> Option<i64> {
+        d.units(self.scale).and_then(|u| self.of_units(u))
+    }
+
+    fn of_units(self, u: i64) -> Option<i64> {
+        (u % self.step == 0).then(|| u / self.step)
+    }
+}
+
+/// [`compile`], counting values in `step` units of the finest decimal
+/// scale: only conform uses a step other than 1, and only when every
+/// literal of the model is a whole number of steps.
+pub fn compile_in(
+    ir: &Ir,
+    entity: &Entity,
+    instances: u32,
+    values: (i64, i64),
+    target: Target<'_>,
+    step: i64,
+) -> Model {
     let status_field = entity.status.as_ref().map(|s| s.field.clone());
-    let (promise, nums) = match target {
-        Target::Status => (None, Vec::new()),
+    let (promise, nums, scale) = match target {
+        Target::Status => (None, Vec::new(), 0),
         Target::Promise(p) => {
             let mut named = BTreeSet::new();
             p.holds.fields(&mut named);
-            let nums = entity
+            let tracked: Vec<_> = entity
                 .fields
                 .iter()
                 .filter(|f| named.contains(&f.name))
-                .map(|f| f.name.clone())
                 .collect();
+            let scale = tracked.iter().filter_map(|f| f.scale).max().unwrap_or(0);
+            let nums = tracked.iter().map(|f| f.name.clone()).collect();
             let status_field = status_field.filter(|f| named.contains(f));
             let promise = PromiseModel {
                 name: p.name.clone(),
-                holds: p.holds.clone(),
+                holds: in_units(&p.holds, Unit { scale, step }),
                 status_field,
             };
-            (Some(promise), nums)
+            (Some(promise), nums, scale)
         }
     };
     let status_tracked = match &promise {
@@ -393,6 +449,7 @@ pub fn compile(
         promise: promise.is_some(),
         status: status_tracked,
         nums: &nums,
+        unit: Unit { scale, step },
     };
     for (i, process) in ir.processes.iter().enumerate() {
         let mut c = ProcCompiler::new(entity, &states, &mut keys, mode);
@@ -429,12 +486,20 @@ pub fn compile(
             widen(values, &lits)
         }
     };
+    let off_grid = if promise.is_some() {
+        off_grid(ir, Unit { scale, step })
+    } else {
+        Vec::new()
+    };
     Model {
         entity: entity.name.clone(),
         promise,
+        off_grid,
         nums,
         values,
         beyond,
+        scale,
+        step,
         has_inputs,
         terminal,
         tables,
@@ -513,6 +578,8 @@ struct Mode<'m> {
     status: bool,
     /// The numeric fields tracked.
     nums: &'m [String],
+    /// The unit values count (see `Model::scale`).
+    unit: Unit,
 }
 
 /// What makes two advisory keys equal: the function, then each part's text,
@@ -981,7 +1048,10 @@ impl<'m> ProcCompiler<'m> {
     /// The integer a value of the IR is in this variant.
     fn nexpr(&mut self, val: &Val, assign: &Assign) -> NExpr {
         let name = match val {
-            Val::Int(n) => return NExpr::Lit(*n),
+            Val::Int(n) => {
+                return self.mode.unit.int(*n).map_or(NExpr::Any, NExpr::Lit);
+            }
+            Val::Dec { dec } => return self.mode.unit.dec(dec).map_or(NExpr::Any, NExpr::Lit),
             Val::Name(n) if n == "?" => return NExpr::Any,
             Val::Name(n) => n,
         };
@@ -2202,6 +2272,77 @@ fn widen(declared: (i64, i64), lits: &[i64]) -> ((i64, i64), Vec<i64>) {
         .filter(|n| n.saturating_sub(1) < lo || n.saturating_add(1) > hi)
         .collect();
     ((lo, hi), beyond.into_iter().collect())
+}
+
+/// The promise with its literals in units of `10^-scale`. The promises
+/// file only accepts literals that are whole units of the fields they
+/// compare with (`promises.rs`), so nothing is lost.
+fn in_units(e: &Expr, unit: Unit) -> Expr {
+    use crate::ir::Term;
+    let term = |t: &Term| match t {
+        Term::Int(n) => Term::Int(unit.int(*n).expect("checked by the promises file or conform")),
+        Term::Dec { dec } => Term::Int(unit.dec(dec).expect("checked by the promises file or conform")),
+        other => other.clone(),
+    };
+    match e {
+        Expr::Cmp { left, op, right } => Expr::Cmp {
+            left: term(left),
+            op: *op,
+            right: term(right),
+        },
+        Expr::Not(e) => Expr::Not(Box::new(in_units(e, unit))),
+        Expr::And(es) => Expr::And(es.iter().map(|e| in_units(e, unit)).collect()),
+        Expr::Or(es) => Expr::Or(es.iter().map(|e| in_units(e, unit)).collect()),
+    }
+}
+
+/// Whether every literal of a promise is a whole number of units of
+/// `10^-scale`.
+pub fn promise_fits(e: &Expr, unit: Unit) -> bool {
+    use crate::ir::Term;
+    match e {
+        Expr::Cmp { left, right, .. } => [left, right].into_iter().all(|t| match t {
+            Term::Int(n) => unit.int(*n).is_some(),
+            Term::Dec { dec } => unit.dec(dec).is_some(),
+            _ => true,
+        }),
+        Expr::Not(e) => promise_fits(e, unit),
+        Expr::And(es) | Expr::Or(es) => es.iter().all(|e| promise_fits(e, unit)),
+    }
+}
+
+/// Every literal of the processes that is not a whole number of units
+/// of `10^-scale` (or does not fit): the model cannot hold it.
+fn off_grid(ir: &Ir, unit: Unit) -> Vec<String> {
+    fn walk(v: &serde_json::Value, unit: Unit, out: &mut BTreeSet<String>) {
+        match v {
+            serde_json::Value::Object(o) => {
+                if let (1, Some(Ok(d))) = (
+                    o.len(),
+                    o.get("dec").map(|d| serde_json::from_value::<crate::ir::Dec>(d.clone())),
+                ) {
+                    if unit.dec(&d).is_none() {
+                        out.insert(d.as_str().to_owned());
+                    }
+                    return;
+                }
+                o.values().for_each(|v| walk(v, unit, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, unit, out)),
+            serde_json::Value::Number(n) => {
+                if let Some(n) = n.as_i64()
+                    && unit.int(n).is_none()
+                {
+                    out.insert(n.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    let processes = serde_json::to_value(&ir.processes).expect("IR serializes");
+    walk(&processes, unit, &mut out);
+    out.into_iter().collect()
 }
 
 fn promise_ints(e: &Expr, out: &mut Vec<i64>) {

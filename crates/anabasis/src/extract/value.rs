@@ -68,6 +68,11 @@ pub enum Value<'a> {
     Reaching(Rc<Vec<Value<'a>>>),
     /// The `Prisma` namespace of the generated client.
     PrismaNs,
+    /// `Prisma.Decimal`, the Decimal.js class Prisma re-exports.
+    DecimalCtor,
+    /// A Decimal.js value made from this value (`new Prisma.Decimal(x)`):
+    /// the same number, with Decimal.js methods.
+    Decimal(Rc<Value<'a>>),
     /// A dependency typed by a project interface or abstract class: the
     /// extractor cannot tell which implementation the container injects.
     Unresolved(Rc<Unresolved>),
@@ -215,6 +220,8 @@ impl<'a> Value<'a> {
                 a.fields.is_none() && b.fields.is_none() && a.class.key() == b.class.key()
             }
             (Value::PrismaNs, Value::PrismaNs) => true,
+            (Value::DecimalCtor, Value::DecimalCtor) => true,
+            (Value::Decimal(a), Value::Decimal(b)) => a.same(b),
             _ => false,
         }
     }

@@ -91,8 +91,38 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
         ),
         (
             "promise<Stock>('a', (s) => s.units >= 0.5);",
-            "4:39",
-            "only integers",
+            "4:28",
+            "not a whole number of the field's units",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.price >= 0);",
+            "4:28",
+            "`price` is a Decimal: compare it with its methods",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.price.gte('0.001'));",
+            "4:28",
+            "not a whole number of the field's units (it keeps 2 decimal places)",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.price.gte('ten'));",
+            "4:40",
+            "not a decimal number",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.units.gte(0));",
+            "4:28",
+            "Decimal.js methods compare a `Decimal` field",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.price.isNegative());",
+            "4:28",
+            "a Decimal compares with .gt, .gte, .lt, .lte or .eq",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.price.gte(0) && s.units >= 0);",
+            "4:28",
+            "different decimal places",
         ),
         (
             "promise('a', (s: Stock) => s.units >= 0);",
@@ -361,4 +391,31 @@ fn a_field_written_through_an_alias_or_a_library_is_any_value() {
             "`{bump}`: {json}"
         );
     }
+}
+
+/// A `Decimal` field compares through its Decimal.js methods, against a
+/// number, a decimal string or another field, and the IR keeps the
+/// literal exact with the field's scale.
+#[test]
+fn a_decimal_field_compares_through_its_methods() {
+    let dir = project(
+        "decimal",
+        &format!(
+            "{HEADER}promise<Stock>('priced', (s) => s.price.greaterThanOrEqualTo('0.50') && !s.price.eq(99.9));\n"
+        ),
+    );
+    let ir: Ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let value = serde_json::to_value(&ir).expect("json");
+    assert_eq!(
+        value["promises"][0]["holds"],
+        serde_json::json!({"and": [
+            {"cmp": [{"field": "price"}, ">=", {"dec": "0.5"}]},
+            {"not": {"cmp": [{"field": "price"}, "=", {"dec": "99.9"}]}}
+        ]})
+    );
+    let stock = value["entities"]
+        .as_array()
+        .and_then(|es| es.iter().find(|e| e["name"] == "Stock"))
+        .expect("Stock");
+    assert_eq!(stock["fields"][0]["scale"], 2, "{stock}");
 }

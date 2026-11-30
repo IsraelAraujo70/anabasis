@@ -51,6 +51,8 @@ impl Name {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IVal {
     Int(i64),
+    /// A literal that is not an integer, exact.
+    Dec(crate::ir::Dec),
     Name(Name),
     Unknown,
 }

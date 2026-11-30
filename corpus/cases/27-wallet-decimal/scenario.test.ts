@@ -101,6 +101,4 @@ describe('two withdrawals of the whole balance', () => {
 // M5: both traces conform to their own twin's models; the buggy run, read
 // against the fixed twin's model, has statements the fixed IR files elsewhere
 // (the read moved into the transaction, behind the lock).
-// TODO(#38, phase B): enable once the extractor reads Decimal fields; until
-// then `anabasis.promises.ts` names a field v1 rejects and conform cannot run.
-it.skip('the traces conform to the models', () => expectConformance(CASE, 'outside'));
+it('the traces conform to the models', () => expectConformance(CASE, 'outside'));

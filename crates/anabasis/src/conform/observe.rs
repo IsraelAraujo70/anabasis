@@ -470,8 +470,8 @@ pub fn project(cx: &Context<'_>, entity: &str, id: &str) -> Projection {
             continue;
         };
         let step = match step {
-            Some(s) => s,
-            None => {
+            Some(s) if !s.off_grid => s,
+            _ => {
                 out.untold.push(e);
                 continue;
             }
@@ -500,6 +500,9 @@ struct Step {
     o: Option<&'static str>,
     v: Option<String>,
     n: Option<BTreeMap<String, i64>>,
+    /// A tracked number the trace shows is not a whole number of the
+    /// model's units: the step cannot be told, never rounded.
+    off_grid: bool,
 }
 
 /// What a statement saw or left of the row, as the model words it.
@@ -507,30 +510,47 @@ fn seen(
     row: &Value,
     status: bool,
     model: &Model,
-) -> (Option<String>, Option<BTreeMap<String, i64>>) {
+) -> (Option<String>, Option<BTreeMap<String, i64>>, bool) {
     let v = if status {
         row.get("status").and_then(Value::as_str).map(str::to_owned)
     } else {
         Some(PRESENT.to_owned())
     };
+    let mut off_grid = false;
     let n = if model.nums.is_empty() {
         None
     } else {
         model
             .nums
             .iter()
-            .map(|f| row.get(f).and_then(Value::as_i64).map(|x| (f.clone(), x)))
+            .map(|f| {
+                let units = match row.get(f)? {
+                    Value::Number(x) => x.as_i64().and_then(|x| model.unit().int(x)),
+                    // A decimal, written as text (`"10.5"`).
+                    Value::String(s) => match crate::ir::parse_decimal(s) {
+                        Some(crate::ir::Val::Int(x)) => model.unit().int(x),
+                        Some(crate::ir::Val::Dec { dec }) => model.unit().dec(&dec),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if units.is_none() {
+                    off_grid = true;
+                }
+                units.map(|x| (f.clone(), x))
+            })
             .collect()
     };
-    (v, n)
+    (v, n, off_grid)
 }
 
 fn hit(row: &Value, status: bool, model: &Model) -> Step {
-    let (v, n) = seen(row, status, model);
+    let (v, n, off_grid) = seen(row, status, model);
     Step {
         o: Some("hit"),
         v,
         n,
+        off_grid,
     }
 }
 
@@ -539,6 +559,7 @@ fn bare(o: Option<&'static str>) -> Step {
         o,
         v: None,
         n: None,
+        off_grid: false,
     }
 }
 
@@ -624,6 +645,7 @@ fn step_of(
                             o: Some("hit"),
                             v,
                             n: None,
+                            off_grid: false,
                         }
                     }
                     None => bare(None),

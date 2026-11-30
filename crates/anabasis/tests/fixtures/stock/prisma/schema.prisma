@@ -21,4 +21,5 @@ model Stock {
   id    String @id @default(uuid())
   label String
   units Int    @default(0)
+  price Decimal @default(0) @db.Decimal(10, 2)
 }

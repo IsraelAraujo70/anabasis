@@ -48,8 +48,10 @@ pub(crate) struct EntityInfo {
     /// `None` when the model has no status enum.
     pub status_field: Option<String>,
     pub states: Vec<String>,
-    /// The `Int` fields user promises name, in schema order.
+    /// The `Int` and `Decimal` fields user promises name, in schema order.
     pub nums: Vec<String>,
+    /// Of those, the `Decimal` ones: Decimal.js values in the code.
+    pub decimals: BTreeSet<String>,
     /// Unique fields whose value is made when the row is created and that no
     /// create seen so far sets (see `ir::Entity::generated`).
     pub generated: BTreeSet<String>,
@@ -204,7 +206,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 nums: model
                     .fields
                     .iter()
-                    .filter(|f| f.ty == "Int" && named.contains(&f.name))
+                    .filter(|f| (f.ty == "Int" || f.scale.is_some()) && named.contains(&f.name))
+                    .map(|f| f.name.clone())
+                    .collect(),
+                decimals: model
+                    .fields
+                    .iter()
+                    .filter(|f| f.scale.is_some() && named.contains(&f.name))
                     .map(|f| f.name.clone())
                     .collect(),
                 generated,
@@ -252,9 +260,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let fields = ent
                 .nums
                 .iter()
-                .map(|f| ir::NumField {
-                    name: f.clone(),
-                    at: loc(model.field(f).expect("a field of the model").at),
+                .map(|f| {
+                    let field = model.field(f).expect("a field of the model");
+                    ir::NumField {
+                        name: f.clone(),
+                        at: loc(field.at),
+                        scale: field.scale,
+                    }
                 })
                 .collect();
             let generated = model

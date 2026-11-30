@@ -318,23 +318,62 @@ fn check_row(
         Some(p) => Target::Promise(p),
         None => Target::Status,
     };
-    let entity = slice.entity();
     let declared = slice.values().unwrap_or(opts.values);
-    let compile = |instances, values| model::compile(slice.ir(), entity, instances, values, target);
-    let first = compile(slice.instances(), declared);
-    let cx = Context {
-        events,
-        mapping,
-        index,
-        ir,
-        database: opts.database,
-        model: &first,
-        failed,
-        root,
+    let entity = slice.entity();
+    let project = |model: &Model| {
+        let cx = Context {
+            events,
+            mapping,
+            index,
+            ir,
+            database: opts.database,
+            model,
+            failed,
+            root,
+        };
+        observe::project(&cx, &model.entity, id)
     };
-    let mut projection = observe::project(&cx, &entity.name, id);
-    let needed = observe::assign_instances(&mut projection.obs);
+    let mut first = model::compile(slice.ir(), entity, slice.instances(), declared, target);
+    let mut projection = project(&first);
     let mut widened = Vec::new();
+    // A decimal model counts units of its finest column, and a trace of
+    // real amounts (10.50 is 105000 units of 0.0001) would need a range
+    // too wide to explore. The model is linear (sums, differences and
+    // comparisons): when every value the trace shows and every literal of
+    // the model is a whole number of a coarser unit, the run in that unit
+    // is a run of the model in it, divided. A coarser model has fewer runs,
+    // never more, so this can only make a trace fail to conform, never
+    // conform falsely.
+    let mut step = 1;
+    if first.scale > 0 {
+        let g = projection
+            .obs
+            .iter()
+            .filter_map(|o| o.n.as_ref())
+            .flat_map(|n| n.values().copied())
+            .fold(0i64, |g, v| gcd(g, v.unsigned_abs() as i64));
+        let unit = model::Unit { scale: first.scale, step: g };
+        let fits = match target {
+            Target::Promise(p) => model::promise_fits(&p.holds, unit),
+            Target::Status => true,
+        };
+        if g > 1 && fits {
+            let model = model::compile_in(slice.ir(), entity, slice.instances(), declared, target, g);
+            if model.off_grid.len() == first.off_grid.len() {
+                widened.push(format!(
+                    "values count units of {} (check uses {})",
+                    crate::check::report::decimal(g, first.scale),
+                    crate::check::report::decimal(1, first.scale)
+                ));
+                projection = project(&model);
+                first = model;
+                step = g;
+            }
+        }
+    }
+    let compile =
+        |instances, values| model::compile_in(slice.ir(), entity, instances, values, target, step);
+    let needed = observe::assign_instances(&mut projection.obs);
     let instances = if needed > slice.instances() {
         widened.push(format!(
             "{needed} concurrent runs of one process (check uses {})",
@@ -355,7 +394,7 @@ fn check_row(
             values.0, values.1, first.values.0, first.values.1
         ));
     }
-    let model = if widened.is_empty() {
+    let model = if widened.iter().all(|w| w.starts_with("values count units")) {
         first
     } else {
         compile(instances, values)
@@ -657,4 +696,8 @@ impl Drop for WorkDir {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
+}
+
+fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 { a } else { gcd(b, a % b) }
 }

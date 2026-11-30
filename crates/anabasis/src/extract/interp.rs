@@ -850,13 +850,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // Equality is kept only against a literal or a tracked field: two
         // inputs compared for equality are as often strings as numbers.
         let anchored = |v: &IVal| match v {
-            IVal::Int(_) => true,
+            IVal::Int(_) | IVal::Dec(_) => true,
             IVal::Name(n) => matches!(n.root, ops::Root::Bind(b) if self.binds[b].entity.is_some()),
             IVal::Unknown => false,
         };
         match (self.num_val(left), self.num_val(right)) {
             (Some(l), Some(r))
-                if !matches!((&l, &r), (IVal::Int(_), IVal::Int(_)))
+                if !matches!(
+                    (&l, &r),
+                    (IVal::Int(_) | IVal::Dec(_), IVal::Int(_) | IVal::Dec(_))
+                )
                     && (!matches!(op, CmpOp::Eq | CmpOp::Ne) || anchored(&l) || anchored(&r)) =>
             {
                 ICond::Cmp {
@@ -878,6 +881,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         match v {
             Value::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => Some(IVal::Int(*n as i64)),
+            // `10.5`, as JavaScript prints it: what Decimal.js makes of it.
+            Value::Num(n) => match crate::ir::parse_decimal(&format!("{n}")) {
+                Some(crate::ir::Val::Dec { dec }) => Some(IVal::Dec(dec)),
+                _ => None,
+            },
+            // A Decimal made from a decimal string or a number is that number.
+            Value::Decimal(inner) => match &**inner {
+                Value::Str(s) => match crate::ir::parse_decimal(s) {
+                    Some(crate::ir::Val::Int(n)) => Some(IVal::Int(n)),
+                    Some(crate::ir::Val::Dec { dec }) => Some(IVal::Dec(dec)),
+                    _ => None,
+                },
+                other => self.num_val(other),
+            },
             Value::Name(name) => match &name.root {
                 ops::Root::Param(_) => Some(IVal::Name(name.clone())),
                 ops::Root::Bind(b) => match self.binds[*b].entity {
@@ -894,6 +911,68 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 },
             },
             _ => None,
+        }
+    }
+
+    /// `new Prisma.Decimal(x)`: the value `x`, with Decimal.js methods.
+    fn decimal_of(&mut self, args: &'a [Argument<'a>]) -> Value<'a> {
+        let args = self.eval_args(args);
+        match args.into_iter().next() {
+            Some(v @ (Value::Num(_) | Value::Str(_) | Value::Name(_))) => Value::Decimal(Rc::new(v)),
+            Some(Value::Decimal(inner)) => Value::Decimal(inner),
+            _ => Value::Unknown,
+        }
+    }
+
+    /// A tracked `Decimal` field of a read (`wallet.balance`): a Decimal.js
+    /// value.
+    fn is_decimal_field(&self, v: &Value<'a>) -> bool {
+        let Value::Name(name) = v else { return false };
+        let ops::Root::Bind(b) = name.root else { return false };
+        match (self.binds[b].entity, name.path.as_slice()) {
+            (Some(e), [field]) => self.ents[e].decimals.contains(field),
+            _ => false,
+        }
+    }
+
+    /// A method of a Decimal.js value: the comparisons are tests on the
+    /// number; anything else (`.plus`, `.mul`, `.toFixed`) is a value the
+    /// extractor does not follow.
+    fn decimal_method(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        number: Value<'a>,
+        object_expr: &'a Expression<'a>,
+        prop: &'a str,
+    ) -> Value<'a> {
+        let op = match prop {
+            "gt" | "greaterThan" => Some(CmpOp::Gt),
+            "gte" | "greaterThanOrEqualTo" => Some(CmpOp::Ge),
+            "lt" | "lessThan" => Some(CmpOp::Lt),
+            "lte" | "lessThanOrEqualTo" => Some(CmpOp::Le),
+            "eq" | "equals" => Some(CmpOp::Eq),
+            // `isNegative` and `isPositive` stay opaque: Decimal.js says
+            // `-0` is negative, and the model has one zero.
+            "isZero" => {
+                self.eval_args(&call.arguments);
+                return Value::Cond(self.num_cmp(&number, CmpOp::Eq, &Value::Num(0.0)));
+            }
+            _ => None,
+        };
+        let Some(op) = op else {
+            return self.unknown_call(call, Some((object_expr, prop)));
+        };
+        let args = self.eval_args(&call.arguments);
+        match args.as_slice() {
+            [arg] => {
+                // An argument is a Decimal, a decimal string or a number.
+                let arg = match arg {
+                    Value::Str(_) => Value::Decimal(Rc::new(arg.clone())),
+                    other => other.clone(),
+                };
+                Value::Cond(self.num_cmp(&number, op, &arg))
+            }
+            _ => Value::Cond(ICond::Opaque),
         }
     }
 
@@ -995,6 +1074,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let callee = self.eval(&n.callee);
         if self.pure > 0 && !matches!(callee, Value::Class(_)) {
             return Value::Unknown;
+        }
+        if matches!(callee, Value::DecimalCtor) {
+            return self.decimal_of(&n.arguments);
         }
         // At module level only a project class is built (its arguments are
         // evaluated without running calls).
@@ -1135,6 +1217,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Value::WriteResult(bind) if key == "count" => Value::Count(*bind),
             Value::Unresolved(_) | Value::DbDynamic(..) | Value::Reaching(_) => object.clone(),
+            Value::PrismaNs if key == "Decimal" => Value::DecimalCtor,
             Value::PrismaNs => match key {
                 "TransactionIsolationLevel" => {
                     let levels = crate::adapter::prisma::ISOLATION_LEVELS;
@@ -1809,6 +1892,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Reaching(alts) => {
                 let alts = alts.clone();
                 self.reaching_call(call, &alts)
+            }
+            Value::PrismaNs if prop == "Decimal" => self.decimal_of(&call.arguments),
+            Value::Decimal(inner) => {
+                let inner = (**inner).clone();
+                self.decimal_method(call, inner, object_expr, prop)
+            }
+            Value::Name(_) if self.is_decimal_field(&object) => {
+                self.decimal_method(call, object, object_expr, prop)
             }
             Value::PrismaNs if matches!(prop, "raw" | "join" | "sql") => {
                 self.eval_args(&call.arguments);

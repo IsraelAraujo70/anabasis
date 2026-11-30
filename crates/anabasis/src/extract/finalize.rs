@@ -356,6 +356,7 @@ impl Render<'_> {
     fn val(&mut self, v: &IVal) -> Val {
         match v {
             IVal::Int(n) => Val::Int(*n),
+            IVal::Dec(d) => Val::Dec { dec: d.clone() },
             IVal::Name(name) => Val::Name(self.render_name(name)),
             IVal::Unknown => Val::unknown(),
         }

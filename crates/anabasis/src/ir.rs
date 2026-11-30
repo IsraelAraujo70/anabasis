@@ -64,6 +64,10 @@ pub struct Entity {
 pub struct NumField {
     pub name: String,
     pub at: Loc,
+    /// For a decimal field, the places its column keeps: the model counts
+    /// its values in units of `10^-scale`. Absent for an integer field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -598,14 +602,93 @@ impl TryFrom<KeyRepr> for Key {
     }
 }
 
-/// An integer the IR can name: a literal, or a name rooted at the process
+/// A number the IR can name: a literal, or a name rooted at the process
 /// inputs and binds (`"qty"`, `"product.stock"`). `"?"` is a value the
-/// extractor could not name: any integer.
+/// extractor could not name: any value. A literal that is not an integer is
+/// `{"dec": "10.5"}`, exact, in canonical form (see [`Dec`]).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Val {
     Int(i64),
     Name(String),
+    Dec { dec: Dec },
+}
+
+/// An exact decimal literal that is not an integer: digits with one `.`,
+/// an optional leading `-`, no trailing zero after the point, and no
+/// leading zero before it but one (`"0.5"`, `"-10.25"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Dec(String);
+
+/// A decimal literal as code or a trace writes it (`"10.50"`, `-3`, `1e2`
+/// is not one), as an integer or a canonical [`Dec`]; `None` when it is not
+/// a plain decimal number.
+pub fn parse_decimal(text: &str) -> Option<Val> {
+    let t = text.trim();
+    let (neg, digits) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+    if (int.is_empty() && frac.is_empty())
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let int = int.trim_start_matches('0');
+    let frac = frac.trim_end_matches('0');
+    let sign = if neg && !(int.is_empty() && frac.is_empty()) { "-" } else { "" };
+    if frac.is_empty() {
+        let n: i64 = format!("{sign}{}", if int.is_empty() { "0" } else { int }).parse().ok()?;
+        return Some(Val::Int(n));
+    }
+    let int = if int.is_empty() { "0" } else { int };
+    Some(Val::Dec { dec: Dec(format!("{sign}{int}.{frac}")) })
+}
+
+impl Dec {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The value in units of `10^-scale`, when it is a whole number of them
+    /// and fits an `i64`.
+    pub fn units(&self, scale: u32) -> Option<i64> {
+        let (neg, rest) = match self.0.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, self.0.as_str()),
+        };
+        let (int, frac) = rest.split_once('.')?;
+        if frac.len() > scale as usize {
+            return None;
+        }
+        let digits = format!("{int}{frac}{}", "0".repeat(scale as usize - frac.len()));
+        let n: i64 = digits.parse().ok()?;
+        Some(if neg { -n } else { n })
+    }
+}
+
+impl TryFrom<String> for Dec {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, String> {
+        match parse_decimal(&value) {
+            Some(Val::Dec { dec }) if dec.0 == value => Ok(dec),
+            _ => Err(format!("{value:?} is not a canonical decimal that is not an integer")),
+        }
+    }
+}
+
+impl From<Dec> for String {
+    fn from(value: Dec) -> Self {
+        value.0
+    }
+}
+
+/// `n` in units of `10^-scale`, when it fits an `i64`.
+pub fn scaled(n: i64, scale: u32) -> Option<i64> {
+    10i64.checked_pow(scale).and_then(|f| n.checked_mul(f))
 }
 
 impl Val {
@@ -737,13 +820,14 @@ pub enum Expr {
     Or(Vec<Expr>),
 }
 
-/// A field of the row (the status, or a tracked `Int`), an integer, or a
+/// A field of the row (the status, or a tracked number), a number, or a
 /// status name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Term {
     Field { field: String },
     Int(i64),
+    Dec { dec: Dec },
     State(String),
 }
 

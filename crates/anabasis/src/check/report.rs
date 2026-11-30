@@ -399,6 +399,21 @@ pub fn promise_report(
             model.entity
         ));
     }
+    if model.scale > 0 {
+        let (lo, hi) = model.values;
+        notes.push(format!(
+            "values count units of {}, the places the decimal columns keep (the range {lo}..{hi} is {}..{}): an input with more places is rounded by the database when written, while a test in the code sees it unrounded, and the model does not follow that",
+            decimal(model.step, model.scale),
+            decimal(lo * model.step, model.scale),
+            decimal(hi * model.step, model.scale),
+        ));
+    }
+    if !model.off_grid.is_empty() {
+        notes.push(format!(
+            "the code uses {}, which is not a whole number of the model's units: tests on it go both ways and values made from it are any value",
+            model.off_grid.join(", ")
+        ));
+    }
     if !model.beyond.is_empty() {
         let (lo, hi) = model.values;
         notes.push(format!(
@@ -539,10 +554,20 @@ fn row_text(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
         let v = vals
             .and_then(|r| r.field(f))
             .and_then(Value::as_int)
-            .map_or("?".to_owned(), |n| n.to_string());
+            .map_or("?".to_owned(), |n| decimal(n * model.step, model.scale));
         parts.push(format!("{f} {v}"));
     }
     parts.join(", ")
+}
+
+/// `n` units of `10^-scale`, as a decimal: `-10500` at scale 4 is `-1.0500`.
+pub fn decimal(n: i64, scale: u32) -> String {
+    if scale == 0 {
+        return n.to_string();
+    }
+    let digits = format!("{:0>width$}", n.unsigned_abs(), width = scale as usize + 1);
+    let (int, frac) = digits.split_at(digits.len() - scale as usize);
+    format!("{}{int}.{frac}", if n < 0 { "-" } else { "" })
 }
 
 /// A counterexample, step by step, in the code's words. `last_to` is the

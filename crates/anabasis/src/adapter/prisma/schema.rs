@@ -57,6 +57,10 @@ pub struct FieldDef {
     pub default: Option<String>,
     /// The column name: `@map("...")`, or the field name.
     pub column: String,
+    /// For a `Decimal`, the number of decimal places the column keeps:
+    /// `@db.Decimal(p, s)` says `s`, `@db.Money` 2, and Prisma's default
+    /// on Postgres is `Decimal(65, 30)`. `None` for any other type.
+    pub scale: Option<u32>,
 }
 
 impl Schema {
@@ -239,6 +243,7 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
         unique: false,
         default: None,
         column: name.into(),
+        scale: (ty == "Decimal").then_some(30),
     };
     for (attr, args) in attributes(rest) {
         match attr {
@@ -250,6 +255,13 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
                     field.column = column;
                 }
             }
+            "db.Decimal" if field.scale.is_some() => {
+                field.scale = args
+                    .and_then(|a| a.split(',').nth(1))
+                    .and_then(|s| s.trim().parse().ok())
+                    .or(Some(0));
+            }
+            "db.Money" if field.scale.is_some() => field.scale = Some(2),
             _ => {}
         }
     }

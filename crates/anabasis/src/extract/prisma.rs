@@ -501,13 +501,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             "gte" => CmpOp::Ge,
                             _ => continue,
                         };
-                        if let Some(v) = self.num_val(value) {
+                        let v = self.field_val(entity, &field, value);
+                        if v != IVal::Unknown {
                             out.push((field.clone(), op, v));
                         }
                     }
                 }
                 other => {
-                    if let Some(v) = self.num_val(&other) {
+                    let v = self.field_val(entity, &field, &other);
+                    if v != IVal::Unknown {
                         out.push((field.clone(), CmpOp::Eq, v));
                     }
                 }
@@ -709,11 +711,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     // A missing required value makes Prisma refuse the create:
                     // any value covers it.
                     match model.field(&field).and_then(|f| f.default.as_deref()) {
-                        Some(d) => d.trim().parse::<i64>().map_or(IVal::Unknown, IVal::Int),
+                        Some(d) => match crate::ir::parse_decimal(d.trim().trim_matches('"')) {
+                            Some(crate::ir::Val::Int(n)) => IVal::Int(n),
+                            Some(crate::ir::Val::Dec { dec }) => IVal::Dec(dec),
+                            _ => IVal::Unknown,
+                        },
                         None => IVal::Unknown,
                     }
                 }
-                other => self.num_val(&other).unwrap_or(IVal::Unknown),
+                other => self.field_val(entity, &field, &other),
             };
             if val == IVal::Unknown {
                 self.uncover_value(entity, &field, span);
@@ -733,7 +739,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Undefined => continue,
                     Value::Object(inner) if !inner.opaque && inner.props.len() == 1 => {
                         let (key, v) = &inner.props[0];
-                        let val = self.num_val(v).unwrap_or(IVal::Unknown);
+                        let val = self.field_val(entity, &field, v);
                         match (key.as_str(), val) {
                             (_, IVal::Unknown) => IUpdate::Set(IVal::Unknown),
                             ("set", val) => IUpdate::Set(val),
@@ -742,7 +748,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             _ => IUpdate::Set(IVal::Unknown),
                         }
                     }
-                    other => IUpdate::Set(self.num_val(&other).unwrap_or(IVal::Unknown)),
+                    other => IUpdate::Set(self.field_val(entity, &field, &other)),
                 },
                 _ => IUpdate::Set(IVal::Unknown),
             };
@@ -752,6 +758,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
             out.push((field, update));
         }
         out
+    }
+
+    /// The number a value written to a tracked field is. A `Decimal` field
+    /// also takes a decimal string, as Prisma does.
+    fn field_val(&self, entity: usize, field: &str, v: &Value<'a>) -> IVal {
+        let v = match v {
+            Value::Str(_) if self.ents[entity].decimals.contains(field) => {
+                Value::Decimal(std::rc::Rc::new(v.clone()))
+            }
+            other => other.clone(),
+        };
+        self.num_val(&v).unwrap_or(IVal::Unknown)
     }
 
     fn uncover_value(&mut self, entity: usize, field: &str, span: Span) {

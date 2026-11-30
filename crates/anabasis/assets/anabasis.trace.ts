@@ -200,7 +200,8 @@ function replacer(_key: string, value: unknown): unknown {
   if (typeof value === 'bigint') return value.toString();
   if (value instanceof Uint8Array) return Buffer.from(value).toString('base64');
   if (value && typeof value === 'object' && (value as { constructor?: { name?: string } }).constructor?.name === 'Decimal') {
-    return String(value);
+    // Fixed notation: `String` writes 1e-7 for a small Decimal.
+    return (value as unknown as { toFixed(): string }).toFixed();
   }
   return value;
 }

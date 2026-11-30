@@ -200,6 +200,7 @@ fn term(model: &Model, t: &Term, st: &str, v: &str) -> String {
         Term::Field { field } if model.nums.contains(field) => format!("{v}.{field}"),
         Term::Field { .. } => st.to_owned(),
         Term::Int(n) => int(*n),
+        Term::Dec { .. } => unreachable!("a model's promise counts in units (model::in_units)"),
         Term::State(s) => string(s),
     }
 }
