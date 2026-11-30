@@ -219,3 +219,11 @@ impl<'a> Value<'a> {
         }
     }
 }
+
+/// The canonical name of a value used to select a row, if it has one.
+pub(crate) fn name_of(v: &Value<'_>) -> Option<Name> {
+    match v {
+        Value::Name(n) => Some(n.clone()),
+        _ => None,
+    }
+}

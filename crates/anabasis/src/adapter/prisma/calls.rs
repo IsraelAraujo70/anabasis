@@ -1,7 +1,8 @@
 //! Prisma calls: model delegates (`prisma.order.update(...)`) and the client's
-//! own methods (`$transaction`, raw SQL). This is the call layer of the
-//! Prisma data-access adapter (`crate::adapter::prisma` holds the rest): it
-//! lives in the extractor because it walks the interpreter's values.
+//! own methods (`$transaction`, raw SQL). The call layer of the Prisma
+//! data-access adapter: it walks the interpreter's values and emits the
+//! generic operations through it. Only [`super::Prisma`], the adapter's
+//! [`DataAccess`](crate::adapter::DataAccess) implementation, calls it.
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -9,14 +10,15 @@ use std::rc::Rc;
 use oxc_ast::ast::{Argument, CallExpression};
 use oxc_span::Span;
 
-use super::ops::{IOp, IRow, IUpdate, IVal, Name};
-use super::value::{Handle, Obj, RowVal, Value};
-use super::{BindKind, Extractor};
 use crate::adapter;
+use crate::extract::interp::lower_first;
+use crate::extract::ops::{Filter, ICond, IOp, IRow, IUpdate, IVal};
+use crate::extract::value::{Handle, Obj, RowVal, Value, name_of};
+use crate::extract::{BindKind, Extractor};
 use crate::ir::{CmpOp, CreateStatus, Isolation, OnNoMatch, To, Where};
 
 /// Methods of a model delegate.
-pub(crate) const MODEL_METHODS: [&str; 17] = [
+pub(super) const MODEL_METHODS: [&str; 17] = [
     "findUnique",
     "findUniqueOrThrow",
     "findFirst",
@@ -37,7 +39,7 @@ pub(crate) const MODEL_METHODS: [&str; 17] = [
 ];
 
 /// Model methods that can change a status or create a row.
-pub(crate) const WRITE_METHODS: [&str; 9] = [
+pub(super) const WRITE_METHODS: [&str; 9] = [
     "create",
     "createMany",
     "createManyAndReturn",
@@ -50,7 +52,7 @@ pub(crate) const WRITE_METHODS: [&str; 9] = [
 ];
 
 /// Client methods that run statements.
-pub(crate) const CLIENT_DB_METHODS: [&str; 5] = [
+pub(super) const CLIENT_DB_METHODS: [&str; 5] = [
     "$transaction",
     "$executeRaw",
     "$queryRaw",
@@ -58,64 +60,9 @@ pub(crate) const CLIENT_DB_METHODS: [&str; 5] = [
     "$queryRawUnsafe",
 ];
 
-/// A status filter while it is being built.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Filter {
-    Any,
-    In(BTreeSet<String>),
-    NotIn(BTreeSet<String>),
-}
-
-impl Filter {
-    pub fn and(self, other: Filter) -> Filter {
-        match (self, other) {
-            (Filter::Any, f) | (f, Filter::Any) => f,
-            (Filter::In(a), Filter::In(b)) => Filter::In(&a & &b),
-            (Filter::NotIn(a), Filter::NotIn(b)) => Filter::NotIn(&a | &b),
-            (Filter::In(a), Filter::NotIn(b)) | (Filter::NotIn(b), Filter::In(a)) => {
-                Filter::In(&a - &b)
-            }
-        }
-    }
-
-    pub fn or(self, other: Filter) -> Filter {
-        match (self, other) {
-            (Filter::Any, _) | (_, Filter::Any) => Filter::Any,
-            (Filter::In(a), Filter::In(b)) => Filter::In(&a | &b),
-            (Filter::NotIn(a), Filter::NotIn(b)) => Filter::NotIn(&a & &b),
-            (Filter::In(a), Filter::NotIn(b)) | (Filter::NotIn(b), Filter::In(a)) => {
-                Filter::NotIn(&b - &a)
-            }
-        }
-    }
-
-    pub fn negate(self) -> Filter {
-        match self {
-            Filter::Any => Filter::Any,
-            Filter::In(a) => Filter::NotIn(a),
-            Filter::NotIn(a) => Filter::In(a),
-        }
-    }
-
-    /// As IR, with states in enum order.
-    pub fn to_where(&self, states: &[String]) -> Where {
-        let ordered = |set: &BTreeSet<String>| {
-            let mut v: Vec<String> = set.iter().cloned().collect();
-            v.sort_by_key(|s| states.iter().position(|x| x == s));
-            v
-        };
-        match self {
-            Filter::Any => Where::Any,
-            Filter::In(set) => Where::In(ordered(set)),
-            Filter::NotIn(set) if set.is_empty() => Where::Any,
-            Filter::NotIn(set) => Where::NotIn(ordered(set)),
-        }
-    }
-}
-
 impl<'p, 'a> Extractor<'p, 'a> {
     /// `prisma.$transaction(...)`, raw SQL and the rest of the client's methods.
-    pub(crate) fn client_call(
+    pub(super) fn client_call(
         &mut self,
         call: &'a CallExpression<'a>,
         h: Handle,
@@ -230,7 +177,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// `prisma.<model>.<method>(args)`.
-    pub(crate) fn prisma_call(
+    pub(super) fn prisma_call(
         &mut self,
         call: &'a CallExpression<'a>,
         h: Handle,
@@ -274,7 +221,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let base = self
                     .pending_name
                     .take()
-                    .unwrap_or_else(|| super::interp::lower_first(&name));
+                    .unwrap_or_else(|| lower_first(&name));
                 let bind = self.new_bind(BindKind::Read, Some(entity), Some(base), None);
                 let on_no_match = if method.ends_with("OrThrow") {
                     OnNoMatch::Throw
@@ -303,7 +250,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let base = self
                     .pending_name
                     .take()
-                    .unwrap_or_else(|| super::interp::lower_first(&name));
+                    .unwrap_or_else(|| lower_first(&name));
                 let bind = self.new_bind(BindKind::ReadMany, Some(entity), Some(base), None);
                 self.emit(IOp::ReadMany {
                     entity,
@@ -399,7 +346,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             None,
                         );
                         self.emit(IOp::If {
-                            cond: super::ops::ICond::Opaque,
+                            cond: ICond::Opaque,
                             site: site.clone(),
                             then: vec![create_op],
                             otherwise: vec![IOp::Write {
@@ -438,7 +385,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// The row a `where` names and what it says about the status.
-    pub(crate) fn analyze_where(&self, entity: usize, w: &Value<'a>) -> (IRow, Where) {
+    fn analyze_where(&self, entity: usize, w: &Value<'a>) -> (IRow, Where) {
         let Value::Object(obj) = w else {
             return (IRow::All, Where::Any);
         };
@@ -470,7 +417,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// What a `where` says about tracked numeric fields: comparisons every
     /// row it matches satisfies. Only its top level and `AND` are read; a
     /// filter left out only matches more rows.
-    pub(crate) fn num_filter(&self, entity: usize, w: &Value<'a>) -> Vec<(String, CmpOp, IVal)> {
+    fn num_filter(&self, entity: usize, w: &Value<'a>) -> Vec<(String, CmpOp, IVal)> {
         let mut out = Vec::new();
         if let Value::Object(obj) = w {
             self.num_filter_in(entity, obj, &mut out);
@@ -998,10 +945,126 @@ fn nested_payloads<'a>(nested: &Obj<'a>) -> Vec<Value<'a>> {
     out
 }
 
-/// The canonical name of a value used to select a row, if it has one.
-pub(crate) fn name_of(v: &Value<'_>) -> Option<Name> {
-    match v {
-        Value::Name(n) => Some(n.clone()),
-        _ => None,
+impl<'p, 'a> Extractor<'p, 'a> {
+    /// `prisma[model].update(...)` or `prisma.order[method](...)`.
+    pub(super) fn dynamic_prisma_call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        model: Option<usize>,
+    ) -> Value<'a> {
+        self.visited.insert((self.file(), call.span.start));
+        self.eval_args(&call.arguments);
+        match model.and_then(|m| self.model_entity[m]) {
+            Some(entity) => {
+                let name = self.entity_name(entity).to_owned();
+                self.havoc(
+                    entity,
+                    call.span,
+                    format!(
+                        "a Prisma method chosen at run time on {name}: anything may happen to {name} rows here"
+                    ),
+                );
+            }
+            None => self.havoc_all(
+                call.span,
+                "a Prisma model or method chosen at run time: anything may happen to tracked rows here",
+            ),
+        }
+        Value::Unknown
+    }
+
+    /// `something.order.update(...)` or `something.$transaction(...)` on a
+    /// client the extractor lost track of.
+    pub(super) fn lost_prisma_call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        object: &'a oxc_ast::ast::Expression<'a>,
+        prop: &str,
+    ) -> Option<Value<'a>> {
+        let data = super::access::PRISMA;
+        if let Some(model) = object
+            .as_member_expression()
+            .and_then(crate::extract::interp::prop_name)
+            .and_then(|accessor| {
+                crate::adapter::DataAccess::model_accessor(&data, &self.p.schema, accessor)
+            })
+            && MODEL_METHODS.contains(&prop)
+        {
+            self.visited.insert((self.file(), call.span.start));
+            if let Some(entity) = self.model_entity[model] {
+                let name = self.entity_name(entity).to_owned();
+                self.havoc(
+                    entity,
+                    call.span,
+                    format!(
+                        "looks like a Prisma call on {name}, but the extractor cannot tell which client runs it: anything may happen to {name} rows here"
+                    ),
+                );
+            }
+            self.eval_args(&call.arguments);
+            return Some(Value::Unknown);
+        }
+        if prop.starts_with('$') && CLIENT_DB_METHODS.contains(&prop) {
+            self.visited.insert((self.file(), call.span.start));
+            self.havoc_all(
+                call.span,
+                format!(
+                    "`{prop}` on a client the extractor cannot identify: anything may happen to tracked rows here"
+                ),
+            );
+            self.eval_args(&call.arguments);
+            return Some(Value::Unknown);
+        }
+        None
+    }
+
+    /// `prisma.$executeRaw\`...\``, `prisma.$queryRaw\`...\``, and the
+    /// `Prisma.sql` / `sql` fragment tags.
+    pub(super) fn prisma_tagged(
+        &mut self,
+        tag: &'a oxc_ast::ast::Expression<'a>,
+        span: Span,
+        text: String,
+        params: Vec<Value<'a>>,
+        dynamic: bool,
+    ) -> Option<Value<'a>> {
+        let tag = crate::extract::interp::strip_parens(tag);
+        if let Some(member) = tag.as_member_expression()
+            && let Some(prop) = crate::extract::interp::prop_name(member)
+        {
+            if prop == "$executeRaw" || prop == "$queryRaw" {
+                let object = self.eval(member.object());
+                match object {
+                    Value::Db(_) if dynamic => self.havoc_all(
+                        span,
+                        "raw SQL assembled from fragments at run time: anything may happen to tracked rows here",
+                    ),
+                    Value::Db(h) => self.raw_sql(span, h, &text, &params),
+                    _ => self.havoc_all(
+                        span,
+                        "raw SQL on a client the extractor cannot identify: anything may happen to tracked rows here",
+                    ),
+                }
+                self.visited.insert((self.file(), span.start));
+                return Some(Value::Unknown);
+            }
+            if prop == "sql" {
+                return Some(Value::Sql(Rc::new(crate::extract::value::Sql {
+                    text,
+                    params,
+                    dynamic,
+                })));
+            }
+        }
+        if let oxc_ast::ast::Expression::Identifier(id) = tag
+            && id.name == "sql"
+        {
+            return Some(Value::Sql(Rc::new(crate::extract::value::Sql {
+                text,
+                params,
+                dynamic,
+            })));
+        }
+        None
     }
 }

@@ -1,8 +1,8 @@
 //! The Prisma data-access adapter: the schema ([`schema`]), Prisma's names
 //! for isolation levels and query operations, which database a project uses,
 //! and how the trace instrumentation (`anabasis.trace.ts`, a client
-//! extension) writes a query. The call layer the extractor runs over Prisma
-//! client calls is `crate::extract::prisma`.
+//! extension) writes a query; and [`Prisma`], the client behind
+//! [`DataAccess`](super::DataAccess), with its call layer in [`calls`].
 //!
 //! What it maps onto the generic IR:
 //!
@@ -22,7 +22,11 @@
 //! | `Prisma.TransactionIsolationLevel.X` or `'X'` | `X` in snake case (`ReadCommitted` is `read_committed`); anything else `unknown` |
 //! | the `datasource` `provider` | which database adapter applies |
 
+mod access;
+mod calls;
 pub mod schema;
+
+pub use access::{PRISMA, Prisma};
 
 use serde_json::Value;
 

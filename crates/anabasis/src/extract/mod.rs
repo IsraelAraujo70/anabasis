@@ -13,12 +13,11 @@
 
 mod escape;
 mod finalize;
-mod interp;
-mod ops;
-mod prisma;
+pub(crate) mod interp;
+pub(crate) mod ops;
 mod sql;
 mod taint;
-mod value;
+pub(crate) mod value;
 mod writes;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
