@@ -221,6 +221,84 @@ neutral domain.
 Done when: every issue of the milestone is closed, the corpus stays at zero
 false alarms, and everystate and TLC agree on every model.
 
+#### `Decimal` fields (#38)
+
+Status: corpus case written (phase A); extractor and model wait on the
+stack-neutral IR (#28).
+
+**The abstraction: scaled integers.** A `Decimal(p, s)` column holds an
+integer number of `10^-s` units, and Postgres adds and subtracts such
+values exactly, with no rounding. So the model keeps each tracked
+`Decimal` field as that integer, with the same machinery as an `Int`: the
+range `[check] values` counts units, and is widened to the literals of the
+model (`'10.50'` in a `Decimal(19, 4)` is 105000 units). Prisma's `Decimal`
+with no `@db.Decimal` is `Decimal(65, 30)` on Postgres. Sign only was
+rejected: it cannot follow `balance.lt(amount)` followed by `{ decrement:
+amount }` (positive minus positive is any sign), so the fixed twin of case
+27 would be a false alarm. Both (sign as a fallback when a literal does not
+fit the range) is left to refinement (CEGAR): one abstraction until a case
+needs two. Integers in a common unit add up across rows, which #40 needs
+for sums.
+
+Acceptance:
+
+- Corpus case `27-wallet-decimal`: the balance is a `Decimal(19, 4)`,
+  debits use `{ decrement: amount }` after a `balance.lt(amount)` test. The
+  buggy twin tests and debits in two transactions, the fixed one in one
+  transaction behind `FOR UPDATE`. `balance-never-negative` (`w =>
+  w.balance.gte(0)`) is violated at the buggy decrement and holds on the
+  fixed twin, on everystate and TLC, with the same number of states; its
+  scenario shows the balance at `-10.5000` and `0.0000` on Postgres, and
+  its traces conform (M5) to their own twins.
+- **Schema.** A `Decimal` field a promise names is tracked, with its scale
+  in the IR. Any other `Decimal` field stays untracked, as an `Int` does
+  today.
+- **Promises.** `.gt`, `.gte`, `.lt`, `.lte`, `.eq` and their long names
+  (`greaterThan`, `greaterThanOrEqualTo`, `lessThan`,
+  `lessThanOrEqualTo`, `equals`) on a `Decimal` field, against a number, a
+  decimal string (`'0.01'`) or another tracked field. A literal that is
+  not a whole number of the field's units (`'0.00001'` on scale 4) is an
+  error at its file:line, and so is `>=` on a `Decimal` (which `tsc`
+  rejects anyway).
+- **Code.** Recognized, and seen in the IR of case 27 or of a fixture:
+  - the same comparisons in a condition, a `cmp`; `.isZero()` is `= 0`.
+    `.isNegative()` and `.isPositive()` stay opaque: Decimal.js says
+    `-0` is negative, and the model has one zero;
+  - `new Prisma.Decimal(x)`, `new Decimal(x)` and `Prisma.Decimal(x)` are
+    the value `x`;
+  - `{ increment: v }`, `{ decrement: v }`, `{ set: v }` and a plain value
+    in `data`, with `v` a `Decimal`, a decimal string or a number;
+  - a filter on the field in a write's `where` (`{ balance: { gte: v } }`),
+    a `match`, as for an `Int`;
+  - `.plus` / `.add`, `.minus` / `.sub` and `.negated()` of values,
+    followed exactly as sums and differences wherever a value goes (a
+    `cmp`, a `set`, an `add` / `sub`, a `match`).
+- **Reported, never dropped.** `.mul`, `.div`, `.mod`, `.pow`, `.abs`,
+  `.toDecimalPlaces` and every rounding, `Number(d)`, `d.toNumber()`,
+  `parseFloat`, and arithmetic the extractor cannot read: in a value a
+  write uses, the field becomes `"?"` with an `uncovered` entry; in a
+  condition, the test is opaque. A model whose `Decimal` fields have
+  different scales counts in the finest unit, and a write into a coarser
+  field (Postgres may round it) is `"?"` with an `uncovered` entry.
+  `tests/unrecognized.rs` holds one line per pattern of this list.
+- **The grid is a bound, and said.** Values are whole numbers of the
+  column's units. An input with more decimal places is rounded by Postgres
+  when written, while a test in the code sees it unrounded; the model does
+  not follow that, as it does not follow values outside the range. Every
+  report of a model with a `Decimal` field says so, and `model.md` lists it
+  with the other passes that are not proofs.
+- **Conform.** A trace records a `Decimal` as its decimal string; conform
+  reads it into units exactly (no float). A value that is not a whole
+  number of units is reported, never rounded. Traces with amounts like
+  `10.50` (105000 units) must check in about the time case 09's do; the
+  model is linear with literal `0` only, so conform may divide every value
+  by their common divisor, which keeps every comparison.
+- **Model tests** in `tests/model.rs`, each seen failing with its rule
+  mutated: a decrement by a `Decimal` input after a `.lt` test, with and
+  without `FOR UPDATE`; `.plus` / `.minus` in a `cmp` and in a `set`; a
+  literal in units widening the range; a `"?"` value from `.mul` breaking
+  a promise that holds without it.
+
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
 In the order of the goal above. Each adapter needs corpus cases (planted

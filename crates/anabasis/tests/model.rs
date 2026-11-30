@@ -1904,3 +1904,193 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
     );
     assert!(report.conforms(), "{}", anabasis::conform::render(&report));
 }
+
+// ---------------------------------------------------------------------------
+// `Decimal` fields (#38). Sketched in phase A with the IR shape proposed in
+// docs/roadmap.md: a tracked field carries its `scale`, and a value may be
+// `{"plus": [a, b]}` or `{"minus": [a, b]}`. Enabled in phase B, once the
+// stack-neutral IR (#28) is on main and the shape is final; each must then be
+// seen failing with its rule mutated.
+
+/// `Purse`: a `Decimal(19, 4)` balance `bal`, no status.
+fn purse(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
+    let value = json!({
+        "ir": 3,
+        "entities": [{
+            "name": "Purse",
+            "status": null,
+            "default": null,
+            "terminal": [],
+            "generated": ["id"],
+            "states": [],
+            "fields": [{"name": "bal", "at": "prisma/schema.prisma:12:3", "scale": 4}],
+        }],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": promises,
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+fn purse_floor() -> Value {
+    json!({"name": "bal-floor", "entity": "Purse", "at": "anabasis.promises.ts:4:1",
+           "holds": {"cmp": [{"field": "bal"}, ">=", 0]}})
+}
+
+fn purse_open(line: u32) -> Value {
+    json!({"op": "create", "entity": "Purse", "status": {"default": true}, "set": {"bal": 0},
+           "at": at(line)})
+}
+
+fn purse_read(bind: &str, line: u32) -> Value {
+    json!({"op": "read", "entity": "Purse", "row": {"id": "id"}, "where": "any", "bind": bind,
+           "on_no_match": "throw", "at": at(line)})
+}
+
+fn purse_write(set: Value, line: u32) -> Value {
+    json!({"op": "write", "entity": "Purse", "row": {"id": "id"}, "where": "any",
+           "set": {"bal": set}, "on_no_match": "throw", "at": at(line)})
+}
+
+fn purse_lock(line: u32) -> Value {
+    json!({"op": "lock", "kind": "row", "entity": "Purse", "row": {"id": "id"}, "at": at(line)})
+}
+
+fn purse_deposit() -> Value {
+    process(
+        "Purse.deposit",
+        5,
+        vec![
+            throw_if(cmp(json!("amt"), "<=", json!(0)), 6),
+            purse_write(json!({"add": "amt"}), 8),
+        ],
+    )
+}
+
+/// Case 27 in miniature: `balance.lt(amount)` on a read, then `{ decrement:
+/// amount }`. Apart, a second debit lands in between; in one transaction
+/// behind `FOR UPDATE`, it cannot. Scaled integers follow both: sign only
+/// would make the locked debit a false alarm (positive minus positive).
+#[test]
+#[ignore = "#38 phase B: Decimal fields in the IR wait on #28"]
+fn a_decimal_debit_tested_on_a_read_races_unless_locked() {
+    let debit = |locked: bool| {
+        let check = vec![
+            purse_read("w", 12),
+            throw_if(cmp(json!("w.bal"), "<", json!("amt")), 13),
+        ];
+        let mut body = vec![throw_if(cmp(json!("amt"), "<=", json!(0)), 10)];
+        if locked {
+            let mut inner = vec![purse_lock(11)];
+            inner.extend(check);
+            inner.push(purse_write(json!({"sub": "amt"}), 15));
+            body.push(tx("ReadCommitted", 11, inner));
+        } else {
+            body.extend(check);
+            body.push(tx("ReadCommitted", 14, vec![purse_write(json!({"sub": "amt"}), 15)]));
+        }
+        process("Purse.withdraw", 9, body)
+    };
+    for (locked, expected) in [(false, (Verdict::Violated, vec![15])), (true, (Verdict::Holds, vec![]))] {
+        let ir = purse(
+            vec![purse_floor()],
+            vec![process("Purse.open", 1, vec![purse_open(2)]), purse_deposit(), debit(locked)],
+        );
+        let (report, s) = user_check(&ir);
+        assert_eq!(verdict_of(&s, "bal-floor"), expected, "locked: {locked}\n{}", check::report::render(&report));
+    }
+}
+
+/// `amount.plus(fee)` is followed exactly: a debit that tests the sum and
+/// takes the sum keeps the floor; one that tests the amount alone and takes
+/// the sum breaks it.
+#[test]
+#[ignore = "#38 phase B: Decimal fields in the IR wait on #28"]
+fn plus_and_minus_are_followed_exactly() {
+    let debit = |tested: Value| {
+        let total = json!({"plus": ["amt", "fee"]});
+        process(
+            "Purse.withdraw",
+            9,
+            vec![
+                throw_if(cmp(json!("amt"), "<=", json!(0)), 10),
+                throw_if(cmp(json!("fee"), "<", json!(0)), 10),
+                tx(
+                    "ReadCommitted",
+                    11,
+                    vec![
+                        purse_lock(11),
+                        purse_read("w", 12),
+                        throw_if(cmp(json!("w.bal"), "<", tested), 13),
+                        purse_write(json!({"sub": total}), 15),
+                    ],
+                ),
+            ],
+        )
+    };
+    for (tested, expected) in [
+        (json!({"plus": ["amt", "fee"]}), (Verdict::Holds, vec![])),
+        (json!("amt"), (Verdict::Violated, vec![15])),
+    ] {
+        let ir = purse(
+            vec![purse_floor()],
+            vec![process("Purse.open", 1, vec![purse_open(2)]), purse_deposit(), debit(tested.clone())],
+        );
+        let (report, s) = user_check(&ir);
+        assert_eq!(verdict_of(&s, "bal-floor"), expected, "tested {tested}\n{}", check::report::render(&report));
+    }
+}
+
+/// A value the extractor cannot follow (`.mul`, a rounding) is any value: a
+/// debit that is safe with `{ sub: amt }` breaks the floor once its amount
+/// becomes `"?"`.
+#[test]
+#[ignore = "#38 phase B: Decimal fields in the IR wait on #28"]
+fn a_decimal_value_the_extractor_cannot_follow_is_any_value() {
+    let debit = |set: Value| {
+        process(
+            "Purse.withdraw",
+            9,
+            vec![
+                throw_if(cmp(json!("amt"), "<=", json!(0)), 10),
+                tx(
+                    "ReadCommitted",
+                    11,
+                    vec![
+                        purse_lock(11),
+                        purse_read("w", 12),
+                        throw_if(cmp(json!("w.bal"), "<", json!("amt")), 13),
+                        purse_write(set, 15),
+                    ],
+                ),
+            ],
+        )
+    };
+    for (set, expected) in [
+        (json!({"sub": "amt"}), (Verdict::Holds, vec![])),
+        (json!({"sub": "?"}), (Verdict::Violated, vec![15])),
+    ] {
+        let ir = purse(
+            vec![purse_floor()],
+            vec![process("Purse.open", 1, vec![purse_open(2)]), purse_deposit(), debit(set.clone())],
+        );
+        let (report, s) = user_check(&ir);
+        assert_eq!(verdict_of(&s, "bal-floor"), expected, "set {set}\n{}", check::report::render(&report));
+    }
+}
+
+/// Every report of a model with a `Decimal` field says that values follow
+/// the column's grid: an input with more places is rounded on write, which
+/// the model does not follow.
+#[test]
+#[ignore = "#38 phase B: Decimal fields in the IR wait on #28"]
+fn a_decimal_model_states_its_grid() {
+    let ir = purse(
+        vec![purse_floor()],
+        vec![process("Purse.open", 1, vec![purse_open(2)]), purse_deposit()],
+    );
+    let (report, _) = user_check(&ir);
+    let text = check::report::render(&report);
+    assert!(text.contains("0.0001"), "the grid of `bal` is not stated:\n{text}");
+}
