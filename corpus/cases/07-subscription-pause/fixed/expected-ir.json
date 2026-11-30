@@ -1,0 +1,70 @@
+{
+  "ir": 1,
+  "entities": [
+    { "name": "Subscription",
+      "status": {"field": "status", "enum": "SubscriptionStatus", "at": "prisma/schema.prisma:22:3"},
+      "default": "TRIALING", "terminal": ["CANCELED"],
+      "states": [
+        {"name": "TRIALING", "at": "prisma/schema.prisma:11:3"},
+        {"name": "ACTIVE", "at": "prisma/schema.prisma:12:3"},
+        {"name": "PAST_DUE", "at": "prisma/schema.prisma:13:3"},
+        {"name": "PAUSED", "at": "prisma/schema.prisma:14:3"},
+        {"name": "CANCELED", "at": "prisma/schema.prisma:15:3"}
+      ] }
+  ],
+  "processes": [
+    { "id": "BillingWebhookController.handle", "trigger": {"kind": "http", "route": "POST /webhooks/billing"},
+      "at": "src/subscriptions/billing-webhook.controller.ts:16:3",
+      "body": [
+        { "op": "if", "cond": "opaque", "at": "src/subscriptions/billing-webhook.controller.ts:17:5",
+          "then": [
+            { "op": "write", "entity": "Subscription", "row": {"id": "event.subscriptionId"},
+              "where": {"in": ["ACTIVE"]}, "to": "PAST_DUE", "on_no_match": "noop",
+              "at": "src/subscriptions/billing-webhook.controller.ts:18:13" }
+          ],
+          "else": [
+            { "op": "write", "entity": "Subscription", "row": {"id": "event.subscriptionId"},
+              "where": {"in": ["PAST_DUE"]}, "to": "ACTIVE", "on_no_match": "noop",
+              "at": "src/subscriptions/billing-webhook.controller.ts:23:13" }
+          ] }
+      ] },
+    { "id": "BillingCron.endTrials", "trigger": {"kind": "cron", "schedule": "EVERY_HOUR"},
+      "at": "src/subscriptions/billing.cron.ts:13:3",
+      "body": [
+        { "op": "write", "entity": "Subscription", "row": "*", "where": {"in": ["TRIALING"]}, "to": "ACTIVE",
+          "on_no_match": "noop", "at": "src/subscriptions/billing.cron.ts:14:29" }
+      ] },
+    { "id": "BillingCron.invoiceDueSubscriptions", "trigger": {"kind": "cron", "schedule": "EVERY_HOUR"},
+      "at": "src/subscriptions/billing.cron.ts:23:3", "body": [] },
+    { "id": "SubscriptionsController.start", "trigger": {"kind": "http", "route": "POST /subscriptions"},
+      "at": "src/subscriptions/subscriptions.controller.ts:9:3",
+      "body": [
+        { "op": "create", "entity": "Subscription", "status": {"default": true},
+          "at": "src/subscriptions/subscriptions.service.ts:12:12",
+          "via": ["src/subscriptions/subscriptions.controller.ts:10:12"] }
+      ] },
+    { "id": "SubscriptionsController.pause", "trigger": {"kind": "http", "route": "POST /subscriptions/:id/pause"},
+      "at": "src/subscriptions/subscriptions.controller.ts:14:3",
+      "body": [
+        { "op": "write", "entity": "Subscription", "row": {"id": "id"}, "where": {"in": ["ACTIVE"]}, "to": "PAUSED",
+          "on_no_match": "throw", "at": "src/subscriptions/subscriptions.service.ts:19:12",
+          "via": ["src/subscriptions/subscriptions.controller.ts:15:12"] }
+      ] },
+    { "id": "SubscriptionsController.resume", "trigger": {"kind": "http", "route": "POST /subscriptions/:id/resume"},
+      "at": "src/subscriptions/subscriptions.controller.ts:19:3",
+      "body": [
+        { "op": "write", "entity": "Subscription", "row": {"id": "id"}, "where": {"in": ["PAUSED"]}, "to": "ACTIVE",
+          "on_no_match": "throw", "at": "src/subscriptions/subscriptions.service.ts:26:12",
+          "via": ["src/subscriptions/subscriptions.controller.ts:20:12"] }
+      ] },
+    { "id": "SubscriptionsController.cancel", "trigger": {"kind": "http", "route": "POST /subscriptions/:id/cancel"},
+      "at": "src/subscriptions/subscriptions.controller.ts:25:3",
+      "body": [
+        { "op": "write", "entity": "Subscription", "row": {"id": "id"}, "where": {"not_in": ["CANCELED"]},
+          "to": "CANCELED", "on_no_match": "noop", "at": "src/subscriptions/subscriptions.service.ts:33:29",
+          "via": ["src/subscriptions/subscriptions.controller.ts:26:12"] }
+      ] }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

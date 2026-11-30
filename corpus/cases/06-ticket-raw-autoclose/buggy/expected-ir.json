@@ -1,0 +1,62 @@
+{
+  "ir": 1,
+  "entities": [
+    { "name": "Ticket", "status": {"field": "status", "enum": "TicketStatus", "at": "prisma/schema.prisma:22:3"},
+      "default": "OPEN", "terminal": ["CLOSED", "SPAM"],
+      "states": [
+        {"name": "OPEN", "at": "prisma/schema.prisma:11:3"},
+        {"name": "WAITING_ON_CUSTOMER", "at": "prisma/schema.prisma:12:3"},
+        {"name": "RESOLVED", "at": "prisma/schema.prisma:13:3"},
+        {"name": "CLOSED", "at": "prisma/schema.prisma:14:3"},
+        {"name": "SPAM", "at": "prisma/schema.prisma:15:3"}
+      ] }
+  ],
+  "processes": [
+    { "id": "AutoCloseCron.closeIdleTickets", "trigger": {"kind": "cron", "schedule": "EVERY_HOUR"},
+      "at": "src/tickets/auto-close.cron.ts:14:3",
+      "body": [
+        { "op": "write", "entity": "Ticket", "row": "*", "where": "any", "to": "unknown", "on_no_match": "noop",
+          "at": "src/tickets/auto-close.cron.ts:15:12" }
+      ] },
+    { "id": "TicketsController.open", "trigger": {"kind": "http", "route": "POST /tickets"},
+      "at": "src/tickets/tickets.controller.ts:9:3",
+      "body": [
+        { "op": "create", "entity": "Ticket", "status": {"default": true},
+          "at": "src/tickets/tickets.service.ts:10:12", "via": ["src/tickets/tickets.controller.ts:10:12"] }
+      ] },
+    { "id": "TicketsController.agentReplied", "trigger": {"kind": "http", "route": "POST /tickets/:id/agent-replies"},
+      "at": "src/tickets/tickets.controller.ts:15:3",
+      "body": [
+        { "op": "write", "entity": "Ticket", "row": {"id": "id"}, "where": {"in": ["OPEN"]},
+          "to": "WAITING_ON_CUSTOMER", "on_no_match": "noop", "at": "src/tickets/tickets.service.ts:32:29",
+          "via": ["src/tickets/tickets.controller.ts:16:12", "src/tickets/tickets.service.ts:15:11"] }
+      ] },
+    { "id": "TicketsController.customerReplied",
+      "trigger": {"kind": "http", "route": "POST /tickets/:id/customer-replies"},
+      "at": "src/tickets/tickets.controller.ts:21:3",
+      "body": [
+        { "op": "write", "entity": "Ticket", "row": {"id": "id"}, "where": {"in": ["WAITING_ON_CUSTOMER", "RESOLVED"]},
+          "to": "OPEN", "on_no_match": "noop", "at": "src/tickets/tickets.service.ts:32:29",
+          "via": ["src/tickets/tickets.controller.ts:22:12", "src/tickets/tickets.service.ts:20:11"] }
+      ] },
+    { "id": "TicketsController.resolve", "trigger": {"kind": "http", "route": "POST /tickets/:id/resolve"},
+      "at": "src/tickets/tickets.controller.ts:27:3",
+      "body": [
+        { "op": "write", "entity": "Ticket", "row": {"id": "id"}, "where": {"in": ["OPEN", "WAITING_ON_CUSTOMER"]},
+          "to": "RESOLVED", "on_no_match": "noop", "at": "src/tickets/tickets.service.ts:32:29",
+          "via": ["src/tickets/tickets.controller.ts:28:12", "src/tickets/tickets.service.ts:24:11"] }
+      ] },
+    { "id": "TicketsController.markSpam", "trigger": {"kind": "http", "route": "POST /tickets/:id/spam"},
+      "at": "src/tickets/tickets.controller.ts:33:3",
+      "body": [
+        { "op": "write", "entity": "Ticket", "row": {"id": "id"}, "where": {"in": ["OPEN"]}, "to": "SPAM",
+          "on_no_match": "noop", "at": "src/tickets/tickets.service.ts:32:29",
+          "via": ["src/tickets/tickets.controller.ts:34:12", "src/tickets/tickets.service.ts:28:11"] }
+      ] }
+  ],
+  "transition_tables": [],
+  "uncovered": [
+    { "at": "src/tickets/auto-close.cron.ts:15:12",
+      "why": "raw SQL that writes the Ticket table: modeled as a write of any status" }
+  ]
+}

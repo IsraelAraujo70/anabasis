@@ -1,0 +1,36 @@
+//! `anabasis.toml`: what the schema and the code do not say on their own.
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Per entity (Prisma model name).
+    #[serde(default)]
+    pub entities: BTreeMap<String, EntityConfig>,
+    #[serde(default)]
+    pub transactions: TransactionConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntityConfig {
+    /// Statuses no transition may leave.
+    #[serde(default)]
+    pub terminal: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransactionConfig {
+    /// Functions that run their callback inside `prisma.$transaction`, by
+    /// name (`runTransaction`) or as `Class.method`.
+    #[serde(default)]
+    pub wrappers: Vec<String>,
+}
+
+pub fn parse(text: &str) -> Result<Config, toml::de::Error> {
+    toml::from_str(text)
+}

@@ -1,0 +1,116 @@
+{
+  "ir": 1,
+  "entities": [
+    { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
+      "default": "ACTIVE", "terminal": [],
+      "states": [
+        {"name": "ACTIVE", "at": "prisma/schema.prisma:11:3"},
+        {"name": "LOCKED", "at": "prisma/schema.prisma:12:3"},
+        {"name": "SUSPENDED", "at": "prisma/schema.prisma:13:3"}
+      ] }
+  ],
+  "processes": [
+    { "id": "AccountsController.create", "trigger": {"kind": "http", "route": "POST /accounts"},
+      "at": "src/accounts/accounts.controller.ts:9:3",
+      "body": [
+        { "op": "create", "entity": "Account", "status": {"default": true},
+          "at": "src/accounts/accounts.service.ts:14:12", "via": ["src/accounts/accounts.controller.ts:10:12"] }
+      ] },
+    { "id": "AccountsController.failedLogin", "trigger": {"kind": "http", "route": "POST /accounts/:id/failed-logins"},
+      "at": "src/accounts/accounts.controller.ts:15:3",
+      "body": [
+        { "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:19:12",
+          "via": ["src/accounts/accounts.controller.ts:16:11"],
+          "body": [
+            { "op": "lock", "kind": "advisory",
+              "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id"}]},
+              "at": "src/accounts/account-lock.ts:8:9",
+              "via": ["src/accounts/accounts.controller.ts:16:11", "src/accounts/accounts.service.ts:20:13"] },
+            { "op": "read", "entity": "Account", "row": {"id": "id"}, "where": "any", "bind": "account",
+              "on_no_match": "throw", "at": "src/accounts/accounts.service.ts:21:29",
+              "via": ["src/accounts/accounts.controller.ts:16:11"] },
+            { "op": "if", "cond": {"and": [{"status": "account", "in": ["ACTIVE"]}, "opaque"]},
+              "at": "src/accounts/accounts.service.ts:23:7", "via": ["src/accounts/accounts.controller.ts:16:11"],
+              "then": [
+                { "op": "write", "entity": "Account", "row": {"id": "id"}, "where": "any", "to": "LOCKED",
+                  "on_no_match": "throw", "at": "src/accounts/accounts.service.ts:24:16",
+                  "via": ["src/accounts/accounts.controller.ts:16:11"] }
+              ] }
+          ] }
+      ] },
+    { "id": "AccountsController.reinstate", "trigger": {"kind": "http", "route": "POST /accounts/:id/reinstate"},
+      "at": "src/accounts/accounts.controller.ts:20:3",
+      "body": [
+        { "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:55:12",
+          "via": ["src/accounts/accounts.controller.ts:21:12"],
+          "body": [
+            { "op": "lock", "kind": "advisory",
+              "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id"}]},
+              "at": "src/accounts/account-lock.ts:8:9",
+              "via": ["src/accounts/accounts.controller.ts:21:12", "src/accounts/accounts.service.ts:56:13"] },
+            { "op": "read", "entity": "Account", "row": {"id": "id"}, "where": "any", "bind": "account",
+              "on_no_match": "throw", "at": "src/accounts/accounts.service.ts:57:29",
+              "via": ["src/accounts/accounts.controller.ts:21:12"] },
+            { "op": "if", "cond": {"status": "account", "not_in": ["SUSPENDED"]},
+              "at": "src/accounts/accounts.service.ts:58:7", "via": ["src/accounts/accounts.controller.ts:21:12"],
+              "then": [
+                { "op": "throw", "at": "src/accounts/accounts.service.ts:59:9",
+                  "via": ["src/accounts/accounts.controller.ts:21:12"] }
+              ] },
+            { "op": "write", "entity": "Account", "row": {"id": "id"}, "where": "any", "to": "ACTIVE",
+              "on_no_match": "throw", "at": "src/accounts/accounts.service.ts:61:14",
+              "via": ["src/accounts/accounts.controller.ts:21:12"] }
+          ] }
+      ] },
+    { "id": "UnlockCron.unlockExpired", "trigger": {"kind": "cron", "schedule": "EVERY_MINUTE"},
+      "at": "src/accounts/unlock.cron.ts:15:3",
+      "body": [
+        { "op": "read_many", "entity": "Account", "where": {"in": ["LOCKED"]}, "bind": "due",
+          "at": "src/accounts/unlock.cron.ts:17:23" },
+        { "op": "for_each", "source": "due", "bind": "due[]", "at": "src/accounts/unlock.cron.ts:21:5",
+          "body": [
+            { "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:39:12",
+              "via": ["src/accounts/unlock.cron.ts:22:13"],
+              "body": [
+                { "op": "lock", "kind": "advisory",
+                  "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id"}]},
+                  "at": "src/accounts/account-lock.ts:8:9",
+                  "via": ["src/accounts/unlock.cron.ts:22:13", "src/accounts/accounts.service.ts:40:13"] },
+                { "op": "read", "entity": "Account", "row": {"id": "due[].id"}, "where": "any", "bind": "account",
+                  "on_no_match": "throw", "at": "src/accounts/accounts.service.ts:41:29",
+                  "via": ["src/accounts/unlock.cron.ts:22:13"] },
+                { "op": "if", "cond": {"and": [{"status": "account", "in": ["LOCKED"]}, "opaque"]},
+                  "at": "src/accounts/accounts.service.ts:42:7", "via": ["src/accounts/unlock.cron.ts:22:13"],
+                  "then": [
+                    { "op": "write", "entity": "Account", "row": {"id": "due[].id"}, "where": "any", "to": "ACTIVE",
+                      "on_no_match": "throw", "at": "src/accounts/accounts.service.ts:45:13",
+                      "via": ["src/accounts/unlock.cron.ts:22:13"] }
+                  ] }
+              ] }
+          ] }
+      ] },
+    { "id": "RiskDecisionsConsumer.onDecision", "trigger": {"kind": "kafka", "topic": "risk.decisions"},
+      "at": "src/risk/risk-decisions.consumer.ts:18:3",
+      "body": [
+        { "op": "if", "cond": "opaque", "at": "src/risk/risk-decisions.consumer.ts:19:5",
+          "then": [
+            { "op": "transaction", "isolation": "ReadCommitted", "at": "src/risk/risk-decisions.consumer.ts:20:11",
+              "body": [
+                { "op": "lock", "kind": "advisory",
+                  "key": {"fn": "hashtext", "parts": [{"row": "Account", "field": "id"}]},
+                  "at": "src/risk/risk-decisions.consumer.ts:21:13" },
+                { "op": "read", "entity": "Account", "row": {"id": "decision.accountId"}, "where": "any",
+                  "bind": "account", "on_no_match": "throw", "at": "src/risk/risk-decisions.consumer.ts:22:29" },
+                { "op": "if", "cond": {"status": "account", "not_in": ["SUSPENDED"]},
+                  "at": "src/risk/risk-decisions.consumer.ts:23:7",
+                  "then": [
+                    { "op": "write", "entity": "Account", "row": {"id": "decision.accountId"}, "where": "any",
+                      "to": "SUSPENDED", "on_no_match": "throw", "at": "src/risk/risk-decisions.consumer.ts:24:13" }
+                  ] }
+              ] }
+          ] }
+      ] }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

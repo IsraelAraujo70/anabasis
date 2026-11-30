@@ -1,0 +1,57 @@
+{
+  "ir": 1,
+  "entities": [
+    { "name": "Payment", "status": {"field": "status", "enum": "PaymentStatus", "at": "prisma/schema.prisma:23:3"},
+      "default": "PENDING", "terminal": ["FAILED", "REFUNDED"],
+      "states": [
+        {"name": "PENDING", "at": "prisma/schema.prisma:11:3"},
+        {"name": "AUTHORIZED", "at": "prisma/schema.prisma:12:3"},
+        {"name": "CAPTURED", "at": "prisma/schema.prisma:13:3"},
+        {"name": "FAILED", "at": "prisma/schema.prisma:14:3"},
+        {"name": "REFUNDED", "at": "prisma/schema.prisma:15:3"}
+      ] }
+  ],
+  "processes": [
+    { "id": "PaymentsController.create", "trigger": {"kind": "http", "route": "POST /payments"},
+      "at": "src/payments/payments.controller.ts:15:3",
+      "body": [
+        { "op": "create", "entity": "Payment", "status": {"default": true},
+          "at": "src/payments/payments.service.ts:9:12", "via": ["src/payments/payments.controller.ts:16:12"] }
+      ] },
+    { "id": "PaymentsController.refund", "trigger": {"kind": "http", "route": "POST /payments/:id/refund"},
+      "at": "src/payments/payments.controller.ts:21:3",
+      "body": [
+        { "op": "write", "entity": "Payment", "row": {"id": "id"}, "where": {"in": ["CAPTURED"]}, "to": "REFUNDED",
+          "on_no_match": "noop", "at": "src/payments/payments.service.ts:14:29",
+          "via": ["src/payments/payments.controller.ts:22:12"] }
+      ] },
+    { "id": "ProviderWebhookController.handle", "trigger": {"kind": "http", "route": "POST /webhooks/provider"},
+      "at": "src/payments/provider-webhook.controller.ts:19:3",
+      "body": [
+        { "op": "if", "cond": "opaque", "at": "src/payments/provider-webhook.controller.ts:21:7",
+          "then": [
+            { "op": "write", "entity": "Payment", "row": {"providerRef": "event.providerRef"},
+              "where": {"in": ["PENDING"]}, "to": "AUTHORIZED", "on_no_match": "noop",
+              "at": "src/payments/provider-webhook.controller.ts:22:15" }
+          ],
+          "else": [
+            { "op": "if", "cond": "opaque", "at": "src/payments/provider-webhook.controller.ts:27:7",
+              "then": [
+                { "op": "write", "entity": "Payment", "row": {"providerRef": "event.providerRef"},
+                  "where": {"in": ["AUTHORIZED"]}, "to": "CAPTURED", "on_no_match": "noop",
+                  "at": "src/payments/provider-webhook.controller.ts:28:15" }
+              ],
+              "else": [
+                { "op": "if", "cond": "opaque", "at": "src/payments/provider-webhook.controller.ts:33:7",
+                  "then": [
+                    { "op": "write", "entity": "Payment", "row": {"providerRef": "event.providerRef"},
+                      "where": {"not_in": ["CAPTURED", "FAILED"]}, "to": "FAILED", "on_no_match": "noop",
+                      "at": "src/payments/provider-webhook.controller.ts:35:15" }
+                  ] }
+              ] }
+          ] }
+      ] }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

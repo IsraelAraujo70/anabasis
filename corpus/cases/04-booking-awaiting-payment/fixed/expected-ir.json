@@ -1,0 +1,69 @@
+{
+  "ir": 1,
+  "entities": [
+    { "name": "Booking", "status": {"field": "status", "enum": "BookingStatus", "at": "prisma/schema.prisma:25:3"},
+      "default": "PENDING", "terminal": ["CANCELLED", "COMPLETED"],
+      "states": [
+        {"name": "PENDING", "at": "prisma/schema.prisma:11:3"},
+        {"name": "AWAITING_PAYMENT", "at": "prisma/schema.prisma:12:3"},
+        {"name": "CONFIRMED", "at": "prisma/schema.prisma:13:3"},
+        {"name": "CANCELLED", "at": "prisma/schema.prisma:14:3"},
+        {"name": "COMPLETED", "at": "prisma/schema.prisma:15:3"}
+      ] }
+  ],
+  "processes": [
+    { "id": "BookingsController.create", "trigger": {"kind": "http", "route": "POST /bookings"},
+      "at": "src/bookings/bookings.controller.ts:9:3",
+      "body": [
+        { "op": "create", "entity": "Booking", "status": {"default": true},
+          "at": "src/bookings/bookings.service.ts:21:12", "via": ["src/bookings/bookings.controller.ts:10:12"] }
+      ] },
+    { "id": "BookingsController.checkout", "trigger": {"kind": "http", "route": "POST /bookings/:id/checkout"},
+      "at": "src/bookings/bookings.controller.ts:14:3",
+      "body": [
+        { "op": "read", "entity": "Booking", "row": {"id": "id"}, "where": "any", "bind": "booking",
+          "on_no_match": "throw", "at": "src/bookings/bookings.service.ts:34:27",
+          "via": ["src/bookings/bookings.controller.ts:15:12"] },
+        { "op": "if", "cond": {"status": "booking", "not_in": ["PENDING"]},
+          "at": "src/bookings/bookings.service.ts:35:5", "via": ["src/bookings/bookings.controller.ts:15:12"],
+          "then": [
+            { "op": "throw", "at": "src/bookings/bookings.service.ts:36:7",
+              "via": ["src/bookings/bookings.controller.ts:15:12"] }
+          ] },
+        { "op": "if", "cond": "opaque", "at": "src/bookings/payment-gateway.ts:19:5",
+          "via": ["src/bookings/bookings.controller.ts:15:12", "src/bookings/bookings.service.ts:38:26"],
+          "then": [
+            { "op": "throw", "at": "src/bookings/payment-gateway.ts:19:23",
+              "via": ["src/bookings/bookings.controller.ts:15:12", "src/bookings/bookings.service.ts:38:26"] }
+          ] },
+        { "op": "write", "entity": "Booking", "row": {"id": "id"}, "where": {"in": ["PENDING"]},
+          "to": "AWAITING_PAYMENT", "on_no_match": "noop", "at": "src/bookings/bookings.service.ts:39:29",
+          "via": ["src/bookings/bookings.controller.ts:15:12"] }
+      ] },
+    { "id": "BookingsController.cancel", "trigger": {"kind": "http", "route": "POST /bookings/:id/cancel"},
+      "at": "src/bookings/bookings.controller.ts:20:3",
+      "body": [
+        { "op": "write", "entity": "Booking", "row": {"id": "id"}, "where": {"in": ["PENDING"]}, "to": "CANCELLED",
+          "on_no_match": "noop", "at": "src/bookings/bookings.service.ts:49:29",
+          "via": ["src/bookings/bookings.controller.ts:21:12"] }
+      ] },
+    { "id": "CompleteStaysCron.completeFinishedStays", "trigger": {"kind": "cron", "schedule": "0 3 * * *"},
+      "at": "src/bookings/complete-stays.cron.ts:11:3",
+      "body": [
+        { "op": "write", "entity": "Booking", "row": "*", "where": {"in": ["CONFIRMED"]}, "to": "COMPLETED",
+          "on_no_match": "noop", "at": "src/bookings/complete-stays.cron.ts:12:29" }
+      ] },
+    { "id": "PaymentWebhookController.handle", "trigger": {"kind": "http", "route": "POST /webhooks/payments"},
+      "at": "src/bookings/payment-webhook.controller.ts:16:3",
+      "body": [
+        { "op": "if", "cond": "opaque", "at": "src/bookings/payment-webhook.controller.ts:17:5",
+          "then": [
+            { "op": "write", "entity": "Booking", "row": {"paymentIntentId": "event.intentId"},
+              "where": {"in": ["AWAITING_PAYMENT"]}, "to": "CONFIRMED", "on_no_match": "noop",
+              "at": "src/bookings/payment-webhook.controller.ts:18:13" }
+          ] }
+      ] }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

@@ -1,0 +1,257 @@
+//! The extractor's own operation tree. It is the IR before clean-up: binds
+//! are ids, names are structured, early exits are still there, and nothing
+//! has been pruned yet. `finalize` turns it into `ir::Op`.
+
+use crate::ir::{CreateStatus, Loc, OnNoMatch, To, Where};
+
+pub type BindId = usize;
+pub type ExitId = u32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Root {
+    /// A parameter of the process handler.
+    Param(String),
+    Bind(BindId),
+}
+
+/// A value derived from the process inputs or a bind by property access.
+/// Within one run of a process, equal names are equal values.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Name {
+    pub root: Root,
+    pub path: Vec<String>,
+}
+
+impl Name {
+    pub fn param(name: &str) -> Name {
+        Name {
+            root: Root::Param(name.into()),
+            path: Vec::new(),
+        }
+    }
+
+    pub fn bind(bind: BindId) -> Name {
+        Name {
+            root: Root::Bind(bind),
+            path: Vec::new(),
+        }
+    }
+
+    pub fn child(&self, key: &str) -> Name {
+        let mut path = self.path.clone();
+        path.push(key.into());
+        Name {
+            root: self.root.clone(),
+            path,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IRow {
+    All,
+    Unique { field: String, value: Option<Name> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ICond {
+    Opaque,
+    Status {
+        bind: BindId,
+        negated: bool,
+        states: Vec<String>,
+    },
+    Matched(BindId),
+    Not(Box<ICond>),
+    And(Vec<ICond>),
+    Or(Vec<ICond>),
+}
+
+impl ICond {
+    pub fn not(self) -> ICond {
+        ICond::Not(Box::new(self))
+    }
+
+    pub fn binds(&self, out: &mut Vec<BindId>) {
+        match self {
+            ICond::Opaque => {}
+            ICond::Status { bind, .. } | ICond::Matched(bind) => out.push(*bind),
+            ICond::Not(c) => c.binds(out),
+            ICond::And(cs) | ICond::Or(cs) => cs.iter().for_each(|c| c.binds(out)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IKeyPart {
+    Text(String),
+    /// A runtime value; it becomes a row part if some statement of the same
+    /// process selects a row by it.
+    Value(Option<Name>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IKey {
+    Unknown,
+    Known {
+        func: Option<String>,
+        parts: Vec<IKeyPart>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Site {
+    pub at: Loc,
+    pub via: Vec<Loc>,
+}
+
+#[derive(Debug, Clone)]
+pub enum IOp {
+    Create {
+        entity: usize,
+        status: CreateStatus,
+        site: Site,
+    },
+    Read {
+        entity: usize,
+        row: IRow,
+        filter: Where,
+        bind: BindId,
+        on_no_match: OnNoMatch,
+        site: Site,
+    },
+    ReadMany {
+        entity: usize,
+        filter: Where,
+        bind: BindId,
+        site: Site,
+    },
+    Write {
+        entity: usize,
+        row: IRow,
+        filter: Where,
+        to: To,
+        on_no_match: OnNoMatch,
+        bind: BindId,
+        site: Site,
+    },
+    LockRow {
+        entity: usize,
+        row: IRow,
+        site: Site,
+    },
+    LockAdvisory {
+        key: IKey,
+        site: Site,
+    },
+    Tx {
+        isolation: String,
+        wrapper: Option<String>,
+        site: Site,
+        body: Vec<IOp>,
+    },
+    If {
+        cond: ICond,
+        site: Site,
+        then: Vec<IOp>,
+        otherwise: Vec<IOp>,
+    },
+    ForEach {
+        source: Option<BindId>,
+        bind: BindId,
+        site: Site,
+        body: Vec<IOp>,
+    },
+    Throw {
+        site: Site,
+    },
+    Havoc {
+        entity: usize,
+        site: Site,
+    },
+    /// `return`, `break` or `continue`: leaves the frame, switch or loop
+    /// body with this id. Eliminated before the IR is emitted.
+    Exit(ExitId),
+}
+
+impl IOp {
+    /// Whether an `Exit(target)` can be reached inside this op.
+    pub fn may_exit(&self, target: ExitId) -> bool {
+        match self {
+            IOp::Exit(t) => *t == target,
+            IOp::If {
+                then, otherwise, ..
+            } => block_may_exit(then, target) || block_may_exit(otherwise, target),
+            IOp::ForEach { body, .. } => block_may_exit(body, target),
+            _ => false,
+        }
+    }
+}
+
+pub fn block_may_exit(block: &[IOp], target: ExitId) -> bool {
+    block.iter().any(|op| op.may_exit(target))
+}
+
+/// Restructures `block` so that no `Exit(target)` is left: whatever follows
+/// a branch that may exit moves into the branches that do not.
+pub fn eliminate_exits(block: Vec<IOp>, target: ExitId) -> Vec<IOp> {
+    let mut out = Vec::with_capacity(block.len());
+    let mut rest = block.into_iter();
+    while let Some(op) = rest.next() {
+        match op {
+            IOp::Exit(t) if t == target => return out,
+            IOp::Throw { .. } => {
+                out.push(op);
+                return out;
+            }
+            IOp::If {
+                cond,
+                site,
+                then,
+                otherwise,
+            } if block_may_exit(&then, target) || block_may_exit(&otherwise, target) => {
+                let tail: Vec<IOp> = rest.collect();
+                let mut then = then;
+                then.extend(tail.iter().cloned());
+                let mut otherwise = otherwise;
+                otherwise.extend(tail);
+                out.push(IOp::If {
+                    cond,
+                    site,
+                    then: eliminate_exits(then, target),
+                    otherwise: eliminate_exits(otherwise, target),
+                });
+                return out;
+            }
+            IOp::ForEach {
+                source,
+                bind,
+                site,
+                body,
+            } if block_may_exit(&body, target) => {
+                // An exit inside the loop ends this iteration; the loop may
+                // stop after any iteration anyway. What follows the loop runs
+                // only if no iteration exited, which the model cannot know.
+                let tail = eliminate_exits(rest.collect(), target);
+                let loop_site = site.clone();
+                out.push(IOp::ForEach {
+                    source,
+                    bind,
+                    site,
+                    body: eliminate_exits(body, target),
+                });
+                if !tail.is_empty() {
+                    out.push(IOp::If {
+                        cond: ICond::Opaque,
+                        site: loop_site,
+                        then: Vec::new(),
+                        otherwise: tail,
+                    });
+                }
+                return out;
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}

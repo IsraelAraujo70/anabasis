@@ -1,0 +1,6 @@
+# A project made of patterns the v1 extractor does not understand. Each one
+# touches Order, and each must come out as "anything may happen" in the IR and
+# in `uncovered`, or in `uncovered` alone (see the `// uncovered:` markers).
+
+[entities.Order]
+terminal = ["DELIVERED", "CANCELLED"]

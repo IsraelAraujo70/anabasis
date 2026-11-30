@@ -1,0 +1,480 @@
+//! Can this reach the database? A conservative, syntactic answer for code
+//! the interpreter does not run: closures handed to a library, statements it
+//! does not model, recursive calls. Plus the last safety net: database calls
+//! no entry point reaches.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use oxc_ast::ast::{
+    CallExpression, ClassElement, Expression, IdentifierReference, Statement,
+    StaticMemberExpression, TSTypeName, TaggedTemplateExpression, ThisExpression,
+};
+use oxc_ast_visit::{Visit, walk};
+use oxc_span::Span;
+
+use super::interp::lower_first;
+use super::prisma::{CLIENT_DB_METHODS, MODEL_METHODS, WRITE_METHODS};
+use super::sql::{RawClass, classify};
+use super::value::{ClassRef, Func, FuncKind, Instance, Unresolved, Value};
+use super::{Extractor, Frame};
+use crate::ir::Uncovered;
+use crate::project::Project;
+
+impl<'p, 'a> Extractor<'p, 'a> {
+    pub(crate) fn value_reaches_db(&mut self, v: &Value<'a>) -> bool {
+        match v {
+            Value::Db(_) | Value::Delegate(..) => true,
+            Value::Instance(inst) => match &inst.fields {
+                Some(fields) => {
+                    let fields: Vec<Value<'a>> = fields.values().cloned().collect();
+                    fields.iter().any(|f| self.value_reaches_db(f))
+                        || self.class_reaches_db(inst.class)
+                }
+                None => self.class_reaches_db(inst.class),
+            },
+            Value::Func(f) => self.func_reaches_db(f),
+            Value::Unresolved(dep) => {
+                let dep = dep.clone();
+                self.unresolved_reaches_db(&dep)
+            }
+            Value::Object(o) => {
+                let o = o.clone();
+                o.props.iter().any(|(_, v)| self.value_reaches_db(v))
+            }
+            Value::Array(items) => {
+                let items = items.clone();
+                items.iter().any(|v| self.value_reaches_db(v))
+            }
+            _ => false,
+        }
+    }
+
+    /// An interface or abstract class reaches the database when one of its
+    /// implementations does, or when the extractor sees no implementation.
+    fn unresolved_reaches_db(&mut self, dep: &Unresolved) -> bool {
+        let implementations = self.implementations(dep);
+        if implementations.is_empty() {
+            return true;
+        }
+        implementations
+            .into_iter()
+            .any(|c| self.class_reaches_db(c))
+    }
+
+    /// The database calls of every implementation sit behind the `havoc` of
+    /// a call through the interface.
+    pub(crate) fn mark_implementations(&mut self, dep: &Unresolved) {
+        for class in self.implementations(dep) {
+            let instance = Value::Instance(Rc::new(Instance {
+                class,
+                fields: None,
+            }));
+            for element in &class.class.body.body {
+                if let ClassElement::MethodDefinition(m) = element {
+                    let f = Rc::new(Func {
+                        file: class.file,
+                        kind: FuncKind::Function(&m.value),
+                        this: instance.clone(),
+                        lexical_via: None,
+                        name: None,
+                    });
+                    self.mark_func(&f);
+                }
+            }
+        }
+    }
+
+    fn implementations(&mut self, dep: &Unresolved) -> Vec<ClassRef<'a>> {
+        let mut implementations = Vec::new();
+        for file in 0..self.p.files.len() {
+            for class in super::top_level_classes(self.p, file) {
+                let implements = class.implements.iter().any(|i| match &i.expression {
+                    TSTypeName::IdentifierReference(id) => {
+                        self.declaration(file, id) == Some((dep.file, dep.symbol))
+                    }
+                    _ => false,
+                });
+                let extends = match class.heritage.as_ref().map(|h| &h.expression) {
+                    Some(Expression::Identifier(id)) => {
+                        self.declaration(file, id) == Some((dep.file, dep.symbol))
+                    }
+                    _ => false,
+                };
+                if implements || extends {
+                    implementations.push(ClassRef { file, class });
+                }
+            }
+        }
+        implementations
+    }
+
+    pub(crate) fn stmt_reaches_db(&mut self, stmt: &'a Statement<'a>, mark: bool) -> bool {
+        let mut scan = Scan {
+            ex: self,
+            found: false,
+            mark,
+        };
+        scan.visit_statement(stmt);
+        scan.found
+    }
+
+    /// Counts the database calls inside `e` as reached: they sit behind a
+    /// `havoc` now.
+    pub(crate) fn mark_sites(&mut self, e: &'a Expression<'a>) {
+        let mut scan = Scan {
+            ex: self,
+            found: false,
+            mark: true,
+        };
+        scan.visit_expression(e);
+    }
+
+    fn func_reaches_db(&mut self, f: &Rc<Func<'a>>) -> bool {
+        let key = f.key();
+        match self.fn_taint.get(&key) {
+            Some(Some(done)) if f.lexical_via.is_none() => return *done,
+            Some(None) => return false,
+            _ => {}
+        }
+        self.fn_taint.insert(key, None);
+        let found = self.scan_func(f, false);
+        if f.lexical_via.is_none() {
+            self.fn_taint.insert(key, Some(found));
+        } else {
+            // A closure depends on where it was made: never cached.
+            self.fn_taint.remove(&key);
+        }
+        found
+    }
+
+    fn scan_func(&mut self, f: &Rc<Func<'a>>, mark: bool) -> bool {
+        self.frames.push(Frame {
+            file: f.file,
+            locals: HashMap::new(),
+            this: f.this.clone(),
+            via: Rc::new(Vec::new()),
+            exit: 0,
+            returns: Vec::new(),
+            func: f.key(),
+            breakables: Vec::new(),
+        });
+        let mut scan = Scan {
+            ex: self,
+            found: false,
+            mark,
+        };
+        match f.kind {
+            FuncKind::Function(func) => {
+                if let Some(body) = &func.body {
+                    scan.visit_function_body(body);
+                }
+            }
+            FuncKind::Arrow(arrow) => match &arrow.body {
+                oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
+                    scan.visit_function_body(body)
+                }
+                other => {
+                    if let Some(e) = other.as_expression() {
+                        scan.visit_expression(e);
+                    }
+                }
+            },
+        }
+        let found = scan.found;
+        self.frames.pop();
+        found
+    }
+
+    fn mark_func(&mut self, f: &Rc<Func<'a>>) {
+        let key = f.key();
+        if self.marked.insert(key) {
+            self.scan_func(f, true);
+        }
+    }
+
+    fn class_reaches_db(&mut self, class: ClassRef<'a>) -> bool {
+        let key = class.key();
+        match self.class_taint.get(&key) {
+            Some(Some(done)) => return *done,
+            Some(None) => return false,
+            None => {}
+        }
+        self.class_taint.insert(key, None);
+        let found = self.scan_class(class);
+        self.class_taint.insert(key, Some(found));
+        found
+    }
+
+    fn scan_class(&mut self, class: ClassRef<'a>) -> bool {
+        let instance = Value::Instance(Rc::new(Instance {
+            class,
+            fields: None,
+        }));
+        if let Some(ctor) = super::interp::constructor(class) {
+            for param in &ctor.params.items {
+                if let Some(ty) = &param.type_annotation {
+                    let v = self.value_of_type(class.file, ty);
+                    if self.value_reaches_db(&v) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for element in &class.class.body.body {
+            match element {
+                ClassElement::PropertyDefinition(p) => {
+                    if let Some(ty) = &p.type_annotation {
+                        let v = self.value_of_type(class.file, ty);
+                        if self.value_reaches_db(&v) {
+                            return true;
+                        }
+                    }
+                }
+                ClassElement::MethodDefinition(m) => {
+                    let f = Rc::new(Func {
+                        file: class.file,
+                        kind: FuncKind::Function(&m.value),
+                        this: instance.clone(),
+                        lexical_via: None,
+                        name: None,
+                    });
+                    if self.func_reaches_db(&f) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match self.super_class(class) {
+            Some(parent) => self.class_reaches_db(parent),
+            None => false,
+        }
+    }
+
+    /// The last net: a write to a tracked entity that no entry point reached
+    /// is not in the model, and the report must say so.
+    pub(crate) fn report_unreached_sites(&mut self) {
+        for file in 0..self.p.files.len() {
+            let mut finder = SiteFinder {
+                p: self.p,
+                sites: Vec::new(),
+            };
+            finder.visit_program(self.p.files[file].program);
+            for site in finder.sites {
+                if self.visited.contains(&(file, site.span.start)) {
+                    continue;
+                }
+                let why = match site.kind {
+                    SiteKind::Model { model, method } => {
+                        let Some(entity) = self.model_entity[model] else {
+                            continue;
+                        };
+                        if !WRITE_METHODS.contains(&method.as_str()) {
+                            continue;
+                        }
+                        format!(
+                            "writes {} but no recognized entry point reaches it (controller route, Kafka or BullMQ handler, cron): not in the model",
+                            self.ents[entity].name
+                        )
+                    }
+                    SiteKind::Raw(text) => {
+                        let tables: Vec<String> = self
+                            .ents
+                            .iter()
+                            .map(|e| self.p.schema.models[e.model].table.clone())
+                            .collect();
+                        let writes = match text {
+                            Some(text) => matches!(
+                                classify(&text, &tables),
+                                RawClass::Update(_) | RawClass::OtherWrite(_) | RawClass::Anything
+                            ),
+                            None => true,
+                        };
+                        if !writes || self.ents.is_empty() {
+                            continue;
+                        }
+                        "raw SQL that may write tracked tables, but no recognized entry point reaches it: not in the model".to_owned()
+                    }
+                };
+                let at = self.p.loc(file, site.span.start);
+                self.uncovered.insert(Uncovered { at, why });
+            }
+        }
+    }
+}
+
+struct Scan<'x, 'p, 'a> {
+    ex: &'x mut Extractor<'p, 'a>,
+    found: bool,
+    mark: bool,
+}
+
+impl<'a> Scan<'_, '_, 'a> {
+    fn hit(&mut self, v: &Value<'a>) {
+        if self.ex.value_reaches_db(v) {
+            self.found = true;
+            if self.mark
+                && let Value::Func(f) = v
+            {
+                self.ex.mark_func(f);
+            }
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.found && !self.mark
+    }
+}
+
+impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
+    fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+        if self.done() {
+            return;
+        }
+        let v = self.ex.lookup(it);
+        self.hit(&v);
+    }
+
+    fn visit_this_expression(&mut self, _it: &ThisExpression) {
+        if self.done() {
+            return;
+        }
+        let this = self.ex.frame().this.clone();
+        self.hit(&this);
+    }
+
+    fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+        if self.done() {
+            return;
+        }
+        if matches!(it.object, Expression::ThisExpression(_)) {
+            let this = self.ex.frame().this.clone();
+            let v = self.ex.member(&this, it.property.name.as_str());
+            self.hit(&v);
+            return;
+        }
+        walk::walk_static_member_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if self.done() {
+            return;
+        }
+        if db_call(self.ex.p, it).is_some() {
+            self.found = true;
+            if self.mark {
+                let file = self.ex.file();
+                self.ex.visited.insert((file, it.span.start));
+            }
+        }
+        walk::walk_call_expression(self, it);
+    }
+
+    fn visit_tagged_template_expression(&mut self, it: &TaggedTemplateExpression<'a>) {
+        if self.done() {
+            return;
+        }
+        if raw_tag(&it.tag) {
+            self.found = true;
+            if self.mark {
+                let file = self.ex.file();
+                self.ex.visited.insert((file, it.span.start));
+            }
+        }
+        walk::walk_tagged_template_expression(self, it);
+    }
+}
+
+enum SiteKind {
+    Model {
+        model: usize,
+        method: String,
+    },
+    /// Raw SQL; the text when it is a literal template.
+    Raw(Option<String>),
+}
+
+struct Site {
+    span: Span,
+    kind: SiteKind,
+}
+
+struct SiteFinder<'p, 'a> {
+    p: &'p Project<'a>,
+    sites: Vec<Site>,
+}
+
+impl<'a> Visit<'a> for SiteFinder<'_, 'a> {
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        match db_call(self.p, it) {
+            Some(DbCall::Model { model, method }) => self.sites.push(Site {
+                span: it.span,
+                kind: SiteKind::Model { model, method },
+            }),
+            Some(DbCall::Raw) => self.sites.push(Site {
+                span: it.span,
+                kind: SiteKind::Raw(None),
+            }),
+            Some(DbCall::Transaction) | None => {}
+        }
+        walk::walk_call_expression(self, it);
+    }
+
+    fn visit_tagged_template_expression(&mut self, it: &TaggedTemplateExpression<'a>) {
+        if raw_tag(&it.tag) {
+            let mut text = String::new();
+            for (i, quasi) in it.quasi.quasis.iter().enumerate() {
+                text.push_str(quasi.value.raw.as_str());
+                if i + 1 < it.quasi.quasis.len() {
+                    text.push_str(&format!("${}", i + 1));
+                }
+            }
+            self.sites.push(Site {
+                span: it.span,
+                kind: SiteKind::Raw(Some(text)),
+            });
+        }
+        walk::walk_tagged_template_expression(self, it);
+    }
+}
+
+enum DbCall {
+    Model { model: usize, method: String },
+    Raw,
+    Transaction,
+}
+
+/// `<x>.<model>.<method>(...)` or `<x>.$transaction/$executeRaw...(...)`,
+/// whatever `<x>` is.
+fn db_call(p: &Project<'_>, call: &CallExpression<'_>) -> Option<DbCall> {
+    let member = super::interp::strip_parens(&call.callee).as_member_expression()?;
+    let method = super::interp::prop_name(member)?;
+    if CLIENT_DB_METHODS.contains(&method) {
+        return Some(if method == "$transaction" {
+            DbCall::Transaction
+        } else {
+            DbCall::Raw
+        });
+    }
+    if !MODEL_METHODS.contains(&method) {
+        return None;
+    }
+    let accessor = super::interp::prop_name(member.object().as_member_expression()?)?;
+    let model = p
+        .schema
+        .models
+        .iter()
+        .position(|m| lower_first(&m.name) == accessor)?;
+    Some(DbCall::Model {
+        model,
+        method: method.to_owned(),
+    })
+}
+
+fn raw_tag(tag: &Expression<'_>) -> bool {
+    super::interp::strip_parens(tag)
+        .as_member_expression()
+        .and_then(super::interp::prop_name)
+        .is_some_and(|p| p == "$executeRaw" || p == "$queryRaw")
+}
