@@ -84,9 +84,9 @@ The decision log of the whole project is in [`plan.md`](plan.md#decisions).
    the id is `@default(uuid())`; v1 did not carry that fact, so the generator
    could not use it, and the fixed twin of case 02 raced in the model (a
    `FOR UPDATE` on a row not created yet locks nothing). `generated` lists the
-   unique fields whose `@default` is made at creation (`uuid()`, `cuid()`,
-   `nanoid()`, `ulid()`, `autoincrement()`, `sequence()`) and that no create in
-   the code sets: a create whose `data` sets the field, or that the extractor
+   unique fields whose `@default` is drawn at random at creation (`uuid()`,
+   `cuid()`, `nanoid()`, `ulid()`; not `autoincrement()` or `sequence()`, whose
+   next value anyone can guess) and that no create in the code sets: a create whose `data` sets the field, or that the extractor
    cannot see into, takes it off, and so does code the extractor cannot follow
    (`havoc`), which may create rows with any id.
 

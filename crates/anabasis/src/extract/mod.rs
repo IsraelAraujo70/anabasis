@@ -780,17 +780,11 @@ pub(crate) fn method_start(p: &Project<'_>, file: FileId, method: &MethodDefinit
     u32::try_from(i).unwrap_or(method.span.start)
 }
 
-/// A `@default(...)` whose value the database or Prisma makes when the row is
-/// created, so nobody can know it before.
+/// A `@default(...)` whose value Prisma or the database draws at random when
+/// the row is created, so nobody can know it before. `autoincrement()` and
+/// `sequence()` are not: the next number can be guessed.
 fn generated_default(default: &str) -> bool {
-    [
-        "uuid",
-        "cuid",
-        "nanoid",
-        "ulid",
-        "autoincrement",
-        "sequence",
-    ]
-    .iter()
-    .any(|f| default.starts_with(&format!("{f}(")))
+    ["uuid", "cuid", "nanoid", "ulid"]
+        .iter()
+        .any(|f| default.starts_with(&format!("{f}(")))
 }

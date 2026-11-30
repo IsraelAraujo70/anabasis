@@ -34,8 +34,14 @@ model Ticket {
 
 // Two generated keys; the upsert's create part sets `code`.
 model Invoice {
-  id     Int    @id @default(autoincrement())
+  id     String @id @default(cuid())
   code   String @unique @default(uuid())
+  status Status @default(OPEN)
+}
+
+// The next id can be guessed.
+model Counter {
+  id     Int    @id @default(autoincrement())
   status Status @default(OPEN)
 }
 

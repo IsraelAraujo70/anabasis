@@ -39,4 +39,9 @@ export class RowsController {
   createLabel() {
     return this.prisma.label.create({ data: {} });
   }
+
+  @Post('counters')
+  createCounter() {
+    return this.prisma.counter.create({ data: {} });
+  }
 }

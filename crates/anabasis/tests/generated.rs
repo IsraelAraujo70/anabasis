@@ -34,6 +34,8 @@ fn only_ids_no_create_can_set_are_generated() {
         ("Batch", vec![]),
         // A constant default is known to everyone.
         ("Label", vec![]),
+        // So is the next `autoincrement()`.
+        ("Counter", vec![]),
     ]
     .into();
     assert_eq!(got, want);

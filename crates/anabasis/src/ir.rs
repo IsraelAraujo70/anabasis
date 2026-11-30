@@ -35,10 +35,10 @@ pub struct Entity {
     pub default: Option<String>,
     /// From `anabasis.toml`.
     pub terminal: Vec<String>,
-    /// Unique fields whose value is made when the row is created
-    /// (`@default(uuid())`, `cuid()`, `autoincrement()`, ...) and that no
-    /// create in the code sets: no run can name the row by them before a
-    /// create made it. In schema order.
+    /// Unique fields whose value is drawn at random when the row is created
+    /// (`@default(uuid())`, `cuid()`, `nanoid()`, `ulid()`) and that no create
+    /// in the code sets: no run can name the row by them before a create made
+    /// it. In schema order.
     pub generated: Vec<String>,
 }
 

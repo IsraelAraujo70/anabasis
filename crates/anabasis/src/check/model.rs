@@ -39,6 +39,8 @@ pub struct Model {
     pub has_tx: bool,
     /// Some transaction is `Serializable`: one atomic step.
     pub has_atomic: bool,
+    /// Some statement names the row by a value made at its creation.
+    pub has_born: bool,
     pub keys: Vec<String>,
     pub instances: u32,
     pub procs: Vec<Proc>,
@@ -79,6 +81,11 @@ pub struct Stmt {
     pub at: Loc,
     pub via: Vec<Loc>,
     pub in_tx: bool,
+    /// In a `Serializable` transaction: one atomic step with the rest of it.
+    pub atomic: bool,
+    /// Names the tracked row by a value made when the row was created, so a
+    /// create of it must have run.
+    pub needs_born: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +114,9 @@ pub enum StmtKind {
         key: usize,
     },
     Havoc,
+    /// The end of a transaction that created the row: the transaction may
+    /// have handed the new id out, and others may run before it commits.
+    Commit,
 }
 
 /// The statuses a create or write can set.
@@ -154,9 +164,6 @@ pub enum Micro {
         /// that read's filter.
         element: Option<(String, Vec<String>)>,
     },
-    /// The run names the tracked row by a value made when the row was
-    /// created: a create must have run before.
-    RowExists,
     /// The statement this step runs.
     Run {
         stmt: usize,
@@ -233,11 +240,8 @@ pub fn compile(ir: &Ir, entity: &Entity, instances: u32) -> Model {
     }
     let stmts = || procs.iter().flat_map(|p| p.stmts.iter());
     let has_tx = stmts().any(|s| s.in_tx);
-    let has_atomic = procs
-        .iter()
-        .flat_map(|p| &p.actions)
-        .flat_map(|a| &a.micro)
-        .any(|m| matches!(m, Micro::TxBegin { atomic: true }));
+    let has_atomic = stmts().any(|s| s.atomic);
+    let has_born = stmts().any(|s| s.needs_born);
     let starts_absent =
         stmts().any(|s| matches!(s.kind, StmtKind::Create { .. } | StmtKind::Havoc));
     Model {
@@ -247,7 +251,8 @@ pub fn compile(ir: &Ir, entity: &Entity, instances: u32) -> Model {
         starts_absent,
         has_tx,
         has_atomic,
-        keys,
+        has_born,
+        keys: keys.into_iter().map(|(_, label)| label).collect(),
         instances,
         procs,
         states,
@@ -309,11 +314,18 @@ struct BindInfo {
 
 type Assign = BTreeMap<Class, bool>;
 
+/// What makes two advisory keys equal: the function, then each part's text,
+/// or the entity and field of the row it names.
+type KeyId = (
+    Option<String>,
+    Vec<(Option<String>, Option<(String, String)>)>,
+);
+
 struct ProcCompiler<'m> {
     entity: &'m Entity,
     generated: BTreeSet<String>,
     states: &'m [String],
-    keys: &'m mut Vec<String>,
+    keys: &'m mut Vec<(KeyId, String)>,
     binds: BTreeMap<String, BindInfo>,
     loops: usize,
     /// Loop id of each `for_each`, by its location and element.
@@ -347,12 +359,10 @@ enum SNode {
     Throw,
 }
 
-/// One way an iteration can go, and whether it names the tracked row by a
-/// value made when the row was created.
+/// One way an iteration can go.
 #[derive(Debug, Clone)]
 struct Body {
     nodes: Vec<SNode>,
-    needs_row: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -385,7 +395,6 @@ enum G {
     IterStart {
         resets: Vec<String>,
         element: Option<(String, Vec<String>)>,
-        needs_row: bool,
         next: usize,
     },
     Choice {
@@ -402,7 +411,7 @@ type Path = (Vec<Micro>, Option<usize>);
 type RawStep = (Option<usize>, usize, Vec<Micro>, Option<usize>);
 
 impl<'m> ProcCompiler<'m> {
-    fn new(entity: &'m Entity, states: &'m [String], keys: &'m mut Vec<String>) -> Self {
+    fn new(entity: &'m Entity, states: &'m [String], keys: &'m mut Vec<(KeyId, String)>) -> Self {
         ProcCompiler {
             entity,
             generated: entity.generated.iter().cloned().collect(),
@@ -650,11 +659,25 @@ impl<'m> ProcCompiler<'m> {
     }
 
     fn key_index(&mut self, key: &Key) -> usize {
-        let label = key_label(key);
-        match self.keys.iter().position(|k| *k == label) {
+        let Key::Known { func, parts } = key else {
+            unreachable!("only known keys are modeled")
+        };
+        // Equal keys: the same function, texts, and (entity, field) of each
+        // row part; the rows themselves are the tracked one by construction.
+        let id = (
+            func.clone(),
+            parts
+                .iter()
+                .map(|p| match p {
+                    KeyPart::Text(t) => (Some(t.clone()), None),
+                    KeyPart::Row { row, field, .. } => (None, Some((row.clone(), field.clone()))),
+                })
+                .collect::<Vec<_>>(),
+        );
+        match self.keys.iter().position(|(k, _)| *k == id) {
             Some(i) => i,
             None => {
-                self.keys.push(label);
+                self.keys.push((id, key_label(key)));
                 self.keys.len() - 1
             }
         }
@@ -765,7 +788,10 @@ impl<'m> ProcCompiler<'m> {
     /// A statement on a named row: kept when the row is tracked, dropped when
     /// it is not, and optional when it may be (a row chosen afresh, or a field
     /// of a read that may have found nothing).
-    fn on_row(&self, named: &Named, assign: &Assign, node: SNode, at: &Loc) -> Vec<SNode> {
+    fn on_row(&self, named: &Named, assign: &Assign, mut node: SNode, at: &Loc) -> Vec<SNode> {
+        if let (SNode::Stmt(stmt), Some(class)) = (&mut node, &named.class) {
+            stmt.needs_born = self.made_at_create(class);
+        }
         let maybe = |cond: PCond| {
             vec![SNode::If {
                 cond,
@@ -794,6 +820,33 @@ impl<'m> ProcCompiler<'m> {
             at: at.clone(),
             via: via.to_vec(),
             in_tx: false,
+            atomic: false,
+            needs_born: false,
+        })
+    }
+
+    /// Where the commit pause of a transaction is reported: its last statement.
+    fn stmts_at(&self, body: &[SNode]) -> Loc {
+        fn last(block: &[SNode]) -> Option<&Loc> {
+            block.iter().rev().find_map(|n| match n {
+                SNode::Stmt(s) => Some(&s.at),
+                SNode::If {
+                    then, otherwise, ..
+                } => last(otherwise).or_else(|| last(then)),
+                SNode::Tx { body, .. } => last(body),
+                SNode::Loop {
+                    untracked, tracked, ..
+                } => untracked
+                    .iter()
+                    .chain(tracked.iter().flat_map(|(_, _, b)| b))
+                    .find_map(|b| last(&b.nodes)),
+                SNode::Throw => None,
+            })
+        }
+        last(body).cloned().unwrap_or(Loc {
+            file: String::new(),
+            line: 0,
+            column: 0,
         })
     }
 
@@ -940,8 +993,14 @@ impl<'m> ProcCompiler<'m> {
                     if !mine {
                         continue;
                     }
+                    let born = rows
+                        .iter()
+                        .any(|n| n.class.as_ref().is_some_and(|c| self.made_at_create(c)));
                     let key = self.key_index(key);
-                    let node = Self::stmt(StmtKind::LockKey { key }, at, via);
+                    let mut node = Self::stmt(StmtKind::LockKey { key }, at, via);
+                    if let SNode::Stmt(stmt) = &mut node {
+                        stmt.needs_born = born;
+                    }
                     if through.is_empty() {
                         out.push(node);
                     } else {
@@ -1032,7 +1091,10 @@ impl<'m> ProcCompiler<'m> {
             .filter(|(_, info)| {
                 info.lp == Some(lp) && !matches!(info.kind, BindKind::Element { .. })
             })
-            .map(|(name, _)| bind_field(name))
+            .map(|(name, info)| match info.kind {
+                BindKind::ReadMany => listed_field(name),
+                _ => bind_field(name),
+            })
             .collect();
         let mut untracked = Vec::new();
         let mut tracked = Vec::new();
@@ -1050,10 +1112,7 @@ impl<'m> ProcCompiler<'m> {
                 if nodes.is_empty() {
                     continue;
                 }
-                let needs_row = own
-                    .iter()
-                    .any(|c| inner.get(c) == Some(&true) && self.made_at_create(c));
-                let body = Body { nodes, needs_row };
+                let body = Body { nodes };
                 if element {
                     tracked.push(body);
                 } else {
@@ -1088,6 +1147,7 @@ impl<'m> ProcCompiler<'m> {
                 SNode::Stmt(stmt) => {
                     let mut stmt = stmt.clone();
                     stmt.in_tx = tx.is_some();
+                    stmt.atomic = tx == Some(true);
                     self.stmts.push(stmt);
                     let stmt = self.stmts.len() - 1;
                     self.add(G::Stmt { stmt, next })
@@ -1108,10 +1168,22 @@ impl<'m> ProcCompiler<'m> {
                     })
                 }
                 SNode::Tx { atomic, body } => {
-                    let end = self.add(G::TxEnd {
+                    let mut end = self.add(G::TxEnd {
                         atomic: *atomic,
                         next,
                     });
+                    if creates(body) {
+                        self.stmts.push(Stmt {
+                            kind: StmtKind::Commit,
+                            at: self.stmts_at(body),
+                            via: vec![],
+                            in_tx: true,
+                            atomic: *atomic,
+                            needs_born: false,
+                        });
+                        let stmt = self.stmts.len() - 1;
+                        end = self.add(G::Stmt { stmt, next: end });
+                    }
                     let body = self.flatten(body, end, Some(*atomic));
                     self.add(G::TxBegin {
                         atomic: *atomic,
@@ -1134,7 +1206,6 @@ impl<'m> ProcCompiler<'m> {
                                 options.push(self.add(G::IterStart {
                                     resets: resets.clone(),
                                     element: Some((field.clone(), filter.clone())),
-                                    needs_row: body.needs_row,
                                     next,
                                 }));
                             }
@@ -1170,7 +1241,6 @@ impl<'m> ProcCompiler<'m> {
             iterate.push(self.add(G::IterStart {
                 resets: resets.to_vec(),
                 element: None,
-                needs_row: body.needs_row,
                 next,
             }));
         }
@@ -1259,7 +1329,6 @@ impl<'m> ProcCompiler<'m> {
             G::IterStart {
                 resets,
                 element,
-                needs_row,
                 next,
             } => {
                 let mut m = micro;
@@ -1267,9 +1336,6 @@ impl<'m> ProcCompiler<'m> {
                     resets: resets.clone(),
                     element: element.clone(),
                 });
-                if *needs_row {
-                    m.push(Micro::RowExists);
-                }
                 self.walk(*next, m, heads, out);
             }
             G::Choice { options } => {
@@ -1322,10 +1388,9 @@ impl<'m> ProcCompiler<'m> {
             }
         }
         let mut out = Vec::new();
+        // A field that holds `none` or `other` when the branch is taken says
+        // nothing about the status; the step checks that before narrowing.
         for (field, allowed) in fields.iter().zip(allowed) {
-            if allowed.contains(NO_ROW) || allowed.contains(UNKNOWN) {
-                continue;
-            }
             let statuses: Vec<String> = self
                 .states
                 .iter()
@@ -1351,6 +1416,7 @@ impl<'m> ProcCompiler<'m> {
             }
             StmtKind::LockRow => vec![(Outcome::Locked, false), (Outcome::Miss, false)],
             StmtKind::LockKey { .. } => vec![(Outcome::Locked, false)],
+            StmtKind::Commit => vec![(Outcome::Hit, false)],
             StmtKind::Havoc => vec![(Outcome::Changed, false)],
         }
     }
@@ -1438,22 +1504,6 @@ impl<'m> ProcCompiler<'m> {
         }
     }
 
-    /// Whether the transaction around a statement node is atomic.
-    fn tx_atomic(&self, node: usize) -> bool {
-        let mut seen = BTreeSet::new();
-        let mut stack = vec![node];
-        while let Some(n) = stack.pop() {
-            if !seen.insert(n) {
-                continue;
-            }
-            match &self.graph[n] {
-                G::TxEnd { atomic, .. } | G::Throw { tx: Some(atomic) } => return *atomic,
-                _ => stack.extend(self.successors(n)),
-            }
-        }
-        false
-    }
-
     /// What can follow one outcome of the statement at `node`.
     fn continuations(&self, node: usize, outcome: Outcome, throws: bool) -> Vec<Path> {
         let G::Stmt { stmt, next } = &self.graph[node] else {
@@ -1467,7 +1517,7 @@ impl<'m> ProcCompiler<'m> {
             let mut m = vec![run];
             if self.stmts[*stmt].in_tx {
                 m.push(Micro::TxEnd {
-                    atomic: self.tx_atomic(node),
+                    atomic: self.stmts[*stmt].atomic,
                     commit: false,
                 });
             }
@@ -1503,21 +1553,17 @@ impl<'m> ProcCompiler<'m> {
                 .collect();
             let block = self.specialize(body, &assign);
             if has_stmt(&block) {
-                let needs_row = top.iter().any(|c| assign[c] && self.made_at_create(c));
-                entries.push((self.flatten(&block, END, None), needs_row));
+                entries.push(self.flatten(&block, END, None));
             }
         }
         if entries.is_empty() {
             return None;
         }
         let mut steps: Vec<RawStep> = Vec::new();
-        for &(entry, needs_row) in &entries {
-            for (mut pre, target) in self.paths(entry) {
+        for &entry in &entries {
+            for (pre, target) in self.paths(entry) {
                 // A run that reaches its end without a statement did nothing.
                 let Some(t) = target else { continue };
-                if needs_row {
-                    pre.insert(0, Micro::RowExists);
-                }
                 let G::Stmt { stmt, .. } = &self.graph[t] else {
                     unreachable!("paths stop at statements")
                 };
@@ -1634,10 +1680,16 @@ impl<'m> ProcCompiler<'m> {
     }
 }
 
+/// A TLA+ field name for a bind: letters and digits as they are, `_` as
+/// `__`, anything else as `_<hex>_`, so two binds never share a field.
 fn bind_field(name: &str) -> String {
     let mut out = String::from("b_");
     for c in name.chars() {
-        out.push(if c.is_ascii_alphanumeric() { c } else { '_' });
+        match c {
+            c if c.is_ascii_alphanumeric() => out.push(c),
+            '_' => out.push_str("__"),
+            c => out.push_str(&format!("_{:x}_", c as u32)),
+        }
     }
     out
 }
@@ -1665,6 +1717,24 @@ pub fn key_label(key: &Key) -> String {
         Some(f) => format!("{f}({body})"),
         None => body,
     }
+}
+
+/// Whether a block creates the row (directly, not in a nested transaction).
+fn creates(block: &[SNode]) -> bool {
+    block.iter().any(|n| match n {
+        SNode::Stmt(s) => matches!(s.kind, StmtKind::Create { .. } | StmtKind::Havoc),
+        SNode::If {
+            then, otherwise, ..
+        } => creates(then) || creates(otherwise),
+        SNode::Loop {
+            untracked, tracked, ..
+        } => untracked
+            .iter()
+            .chain(tracked.iter().flat_map(|(_, _, b)| b))
+            .any(|b| creates(&b.nodes)),
+        SNode::Tx { body, .. } => creates(body),
+        SNode::Throw => false,
+    })
 }
 
 fn has_stmt(block: &[SNode]) -> bool {
@@ -1728,5 +1798,18 @@ pub fn kleene(cond: &PCond, vals: &BTreeMap<&str, &str>) -> Option<bool> {
             }
             if unknown { None } else { Some(false) }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bind_field;
+
+    #[test]
+    fn two_binds_never_share_a_field() {
+        let names = ["order_2", "order#2", "due[]", "due__", "a_b", "a__b"];
+        let fields: std::collections::BTreeSet<String> =
+            names.iter().map(|n| bind_field(n)).collect();
+        assert_eq!(fields.len(), names.len(), "{fields:?}");
     }
 }

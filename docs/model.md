@@ -51,13 +51,15 @@ answer, before the checker runs.
 
 **Generated ids.** A unique field the IR lists in `generated` (an
 `@default(uuid())` id no create sets) has no value before the create that
-makes the row. So a run that names the tracked row by such a field starts
-only after some create of it has run (committed or not: the creating
-transaction may hand the id out before it commits). Without this rule a
-`FOR UPDATE` could run before the row exists, lock nothing, and let the
-transaction race after the row appears, which cannot happen with a generated
-id (corpus case 02). For a field the client chooses, it can, and the model
-allows it.
+makes the row. So a statement that names the tracked row by such a field runs
+only once some create of it has run, committed or not (the variable `born`,
+which never goes back to false). The check is made at the statement itself,
+because the run may learn the id in the middle (from another table, or from
+its own create). Without this rule a `FOR UPDATE` could run before the row
+exists, lock nothing, and let the transaction race after the row appears,
+which cannot happen with a generated id (corpus case 02). For a field the
+client chooses, or an `autoincrement()` id anyone can guess, it can, and the
+model allows it.
 
 ## Steps
 
@@ -69,7 +71,10 @@ None of those touch shared state, except the commit or rollback at the end of
 a transaction, and folding that into the last statement adds no behaviour and
 loses none: between the last statement and `COMMIT`, the transaction holds
 every lock it took and its writes are invisible, so whatever another run did
-in that gap it could have done just before the last statement.
+in that gap it could have done just before the last statement. One exception:
+a transaction that creates the row may hand the new id out before it commits,
+and a statement using that id can run only after the create; so such a
+transaction stops once more before its commit.
 
 A run that reaches its end without running a statement on the entity did
 nothing to it and is not a step.
@@ -90,9 +95,11 @@ nothing to it and is not a step.
 - **Advisory locks** exclude only holders of the same key (`ir.md`), and are
   released when the transaction ends. Taking a key you hold succeeds.
 - **Transactions.** A `throw` inside one rolls it back: its writes are undone
-  and its locks released. `Serializable` is one atomic step: while it runs, no
-  other instance moves (on one row, a serializable transaction that commits is
-  equivalent to running alone; one that aborts is a failure, below). Any
+  and its locks released. `Serializable` is one atomic step from its first
+  statement to its end: meanwhile no other instance moves (on one row, a
+  serializable transaction that commits is equivalent to running alone; one
+  that aborts is a failure, below). Code before its first statement is not
+  part of it. Any
   other level, `RepeatableRead` and unknown ones included, is treated as
   `ReadCommitted`, which allows more interleavings.
 - **Failures.** A statement may also fail for reasons the code does not show
@@ -139,7 +146,8 @@ promises at that step, on the status the writer sees.
 - **`no-stale-transition`**: every run keeps `known`, the statuses the
   conditions it tested allow for the tracked row. Taking a branch narrows it
   (for each read of the tracked row in the condition: the statuses that read
-  could have had for the branch to be taken, with opaque parts free); so does
+  could have had for the branch to be taken, with opaque parts free; a read
+  that found no row narrows nothing); so does
   a `findFirstOrThrow` with a status filter, and the filter of the
   `read_many` a loop element came from. A transition is stale when the status
   it overwrites is not in `known`. A run's own write sets `known` to what it

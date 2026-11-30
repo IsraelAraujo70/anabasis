@@ -211,7 +211,7 @@ pub fn entity_report(
                     .map(|f| TransitionFinding {
                         from: f.event.from.clone(),
                         to: f.event.to.clone(),
-                        trace: translate(model, &f.trace),
+                        trace: translate(model, &f.trace, &f.event.to),
                     })
                     .collect();
                 transitions.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
@@ -349,8 +349,11 @@ fn view(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
     status_of(state, if mine { "status" } else { "committed" })
 }
 
-/// A counterexample, step by step, in the code's words.
-pub fn translate(model: &Model, trace: &[TraceState]) -> Vec<Step> {
+/// A counterexample, step by step, in the code's words. `last_to` is the
+/// status the last step wrote (the event's), which a rollback in the same
+/// step hides from the state after it.
+pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step> {
+    let steps_total = trace.len().saturating_sub(1);
     let mut steps = Vec::new();
     if let Some(first) = trace.first()
         && !model.starts_absent
@@ -371,7 +374,7 @@ pub fn translate(model: &Model, trace: &[TraceState]) -> Vec<Step> {
             ),
         });
     }
-    for pair in trace.windows(2) {
+    for (i, pair) in trace.windows(2).enumerate() {
         let (before, after) = (&pair[0], &pair[1]);
         let (pid, k, aid) = after.step();
         let Some(proc) = model.procs.iter().find(|p| p.pid == pid) else {
@@ -387,7 +390,26 @@ pub fn translate(model: &Model, trace: &[TraceState]) -> Vec<Step> {
         });
         let entity = &model.entity;
         let from = view(model, before, (pid, k));
-        let to = status_of(after, "status");
+        let rolled_back = action
+            .micro
+            .iter()
+            .any(|m| matches!(m, Micro::TxEnd { commit: false, .. }));
+        let to = if !rolled_back {
+            status_of(after, "status")
+        } else if i + 1 == steps_total && last_to != "-" {
+            last_to.to_owned()
+        } else {
+            match &stmt.kind {
+                StmtKind::Create {
+                    status: super::model::Vals::One(v),
+                }
+                | StmtKind::Write {
+                    to: super::model::Vals::One(v),
+                    ..
+                } => v.clone(),
+                _ => "some status".into(),
+            }
+        };
         let mut what = match (&stmt.kind, outcome) {
             (StmtKind::Create { .. }, Some(Outcome::Hit)) => {
                 format!("creates the {entity} row as {to}")
@@ -416,9 +438,9 @@ pub fn translate(model: &Model, trace: &[TraceState]) -> Vec<Step> {
                 format!("takes the advisory lock {}", model.keys[*key])
             }
             (StmtKind::Havoc, _) => {
-                let to = status_of(after, "status");
                 format!("runs code anabasis cannot follow, which leaves the row {to}")
             }
+            (StmtKind::Commit, _) => "reaches the end of its transaction".into(),
         };
         for m in &action.micro {
             match m {

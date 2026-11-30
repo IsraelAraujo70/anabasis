@@ -135,6 +135,9 @@ fn shared_vars(model: &Model) -> Vec<&'static str> {
     if model.has_atomic {
         vars.push("atomic");
     }
+    if model.has_born {
+        vars.push("born");
+    }
     vars.push("event");
     vars
 }
@@ -289,6 +292,14 @@ pub fn spec(model: &Model) -> String {
     if model.has_atomic {
         init.push("atomic = NONE".into());
     }
+    if model.has_born {
+        // Whether a create of the row has run: only then can anyone know an
+        // id made at creation.
+        init.push(format!(
+            "born = {}",
+            if model.starts_absent { "FALSE" } else { "TRUE" }
+        ));
+    }
     init.push("event = {}".into());
     init.push("step = [p |-> 0, k |-> 0, a |-> 0]".into());
     for proc in &model.procs {
@@ -334,6 +345,7 @@ fn bullets(items: &[String], indent: usize, op: &str) -> String {
 
 /// The values an action rebinds as it goes.
 struct Ssa {
+    born: String,
     st: String,
     cm: String,
     rl: String,
@@ -441,6 +453,7 @@ fn has_field(proc: &Proc, name: &str) -> bool {
 fn action_text(model: &Model, proc: &Proc, action: &Action) -> String {
     let stmt = &proc.stmts[action.stmt];
     let mut s = Ssa {
+        born: "born".into(),
         st: "status".into(),
         cm: "committed".into(),
         rl: "rowLock".into(),
@@ -468,18 +481,16 @@ fn action_text(model: &Model, proc: &Proc, action: &Action) -> String {
                     s.set_local(&[(
                         KNOWN.into(),
                         format!(
-                            "IF {l}.{field} = {} THEN {l}.{KNOWN} ELSE {l}.{KNOWN} \\cap {}",
-                            string(UNKNOWN),
+                            "IF {l}.{field} \\in {} THEN {l}.{KNOWN} ELSE {l}.{KNOWN} \\cap {}",
+                            set(&[UNKNOWN, NO_ROW]),
                             set(states)
                         ),
                     )]);
                 }
             }
-            Micro::TxBegin { atomic } => {
-                if *atomic {
-                    s.atomic = "me".into();
-                }
-            }
+            // A serializable transaction becomes atomic at its first
+            // statement (in `run`), not before.
+            Micro::TxBegin { .. } => {}
             Micro::TxEnd { atomic, commit } => {
                 let (st, cm, rl) = (s.st.clone(), s.cm.clone(), s.rl.clone());
                 if *commit {
@@ -518,10 +529,6 @@ fn action_text(model: &Model, proc: &Proc, action: &Action) -> String {
                     }
                 }
             }
-            Micro::RowExists => {
-                let st = s.st.clone();
-                s.guard(format!("{st} # {}", string(ABSENT)));
-            }
             Micro::Run { outcome, .. } => run(model, proc, stmt, *outcome, &mut s),
             Micro::Throw => {}
         }
@@ -551,6 +558,9 @@ fn action_text(model: &Model, proc: &Proc, action: &Action) -> String {
     }
     if model.has_atomic {
         finals.push(format!("atomic' = {}", s.atomic));
+    }
+    if model.has_born {
+        finals.push(format!("born' = {}", s.born));
     }
     finals.push(format!("event' = {}", s.ev));
     finals.push(format!(
@@ -632,6 +642,7 @@ fn describe_kind(kind: &StmtKind) -> &'static str {
         StmtKind::LockRow => "row lock",
         StmtKind::LockKey { .. } => "advisory lock",
         StmtKind::Havoc => "havoc",
+        StmtKind::Commit => "commit",
     }
 }
 
@@ -645,6 +656,12 @@ fn target(s: &mut Ssa, vals: &Vals) -> String {
 fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, s: &mut Ssa) {
     let at = string(&stmt.at.to_string());
     let all = |list: &[String]| list.len() == model.states.len();
+    if stmt.needs_born {
+        s.guard(s.born.clone());
+    }
+    if stmt.atomic {
+        s.atomic = "me".into();
+    }
     match (&stmt.kind, outcome) {
         (StmtKind::Create { status }, Outcome::Hit) => {
             let v = s.view(model);
@@ -659,6 +676,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             } else if model.has_tx {
                 s.cm = t.clone();
             }
+            s.born = "TRUE".into();
             s.ev = s.bind("ev", format!("{} \\cup ReachEv({t})", s.ev));
         }
         (
@@ -773,6 +791,9 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 from = s.bind("v", s.st.clone());
                 s.st = v.clone();
             }
+            if model.has_born {
+                s.born = s.bind("born", format!("{} \\/ {v} # {}", s.born, string(ABSENT)));
+            }
             s.ev = s.bind(
                 "ev",
                 format!(
@@ -784,7 +805,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 s.set_local(&[(KNOWN.into(), "States".into())]);
             }
         }
-        (StmtKind::Create { .. }, Outcome::Miss) => {}
+        (StmtKind::Create { .. }, Outcome::Miss) | (StmtKind::Commit, Outcome::Hit) => {}
         (kind, outcome) => unreachable!("{kind:?} has no outcome {outcome:?}"),
     }
 }

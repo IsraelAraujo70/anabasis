@@ -109,7 +109,7 @@ impl Walk<'_> {
         }
         if let Some((bind, rest)) = value.split_once('.')
             && rest == field
-            && let Some((row, _)) = self.binds.get(bind)
+            && let Some((row @ Row::Unique { .. }, _)) = self.binds.get(bind)
         {
             return self.ident(row);
         }
@@ -146,23 +146,27 @@ impl Walk<'_> {
         Some(Protect::Row(ident))
     }
 
-    fn tested_in(&self, cond: &Cond, out: &mut BTreeSet<String>) {
-        match cond {
-            Cond::Opaque => {}
-            Cond::Status { bind, .. } => {
-                out.insert(bind.clone());
+    /// The binds whose status taking the branch `value` of `cond` narrows:
+    /// some status of the bind's row could not have taken it, whatever the
+    /// opaque parts and the other binds were.
+    fn tested_in(&self, cond: &Cond, value: bool, out: &mut BTreeSet<String>) {
+        let mut binds = BTreeSet::new();
+        mentioned(cond, &mut binds);
+        for bind in binds {
+            let filter = self.binds.get(&bind).map(|(_, f)| f.clone());
+            let narrows = self.entity.states.iter().any(|s| {
+                // A read whose filter excludes the row's status found nothing.
+                let found = match &filter {
+                    Some(Where::In(set)) => set.contains(&s.name),
+                    Some(Where::NotIn(set)) => !set.contains(&s.name),
+                    _ => true,
+                };
+                let seen = found.then_some(s.name.as_str());
+                kleene(cond, &bind, seen) == Some(!value)
+            });
+            if narrows {
+                out.insert(bind);
             }
-            Cond::Matched(bind) => {
-                if self
-                    .binds
-                    .get(bind)
-                    .is_some_and(|(_, filter)| self.constrains(filter))
-                {
-                    out.insert(bind.clone());
-                }
-            }
-            Cond::Not(c) => self.tested_in(c, out),
-            Cond::And(cs) | Cond::Or(cs) => cs.iter().for_each(|c| self.tested_in(c, out)),
         }
     }
 
@@ -227,11 +231,18 @@ impl Walk<'_> {
                     otherwise,
                     ..
                 } => {
-                    let mut tested = BTreeSet::new();
-                    self.tested_in(cond, &mut tested);
-                    state.tested.extend(tested);
-                    self.block(then, &mut state.clone());
-                    self.block(otherwise, &mut state.clone());
+                    for (branch, value) in [(then, true), (otherwise, false)] {
+                        let mut inner = state.clone();
+                        self.tested_in(cond, value, &mut inner.tested);
+                        self.block(branch, &mut inner);
+                    }
+                    // What follows depends on the test only when the other
+                    // branch never reaches it.
+                    match (falls_through(then), falls_through(otherwise)) {
+                        (true, false) => self.tested_in(cond, true, &mut state.tested),
+                        (false, true) => self.tested_in(cond, false, &mut state.tested),
+                        _ => {}
+                    }
                 }
                 Op::ForEach { body, .. } => self.block(body, &mut state.clone()),
                 _ => {}
@@ -252,4 +263,64 @@ impl Walk<'_> {
                 })
         })
     }
+}
+
+fn mentioned(cond: &Cond, out: &mut BTreeSet<String>) {
+    match cond {
+        Cond::Opaque => {}
+        Cond::Status { bind, .. } | Cond::Matched(bind) => {
+            out.insert(bind.clone());
+        }
+        Cond::Not(c) => mentioned(c, out),
+        Cond::And(cs) | Cond::Or(cs) => cs.iter().for_each(|c| mentioned(c, out)),
+    }
+}
+
+/// `cond` when the read `bind` saw `seen` (`None`: it found no row) and
+/// everything else is unknown: `None` when that does not decide it.
+fn kleene(cond: &Cond, bind: &str, seen: Option<&str>) -> Option<bool> {
+    match cond {
+        Cond::Opaque => None,
+        Cond::Status {
+            bind: b,
+            negated,
+            states,
+        } if b == bind => Some(seen.is_some_and(|v| states.iter().any(|s| s == v)) != *negated),
+        Cond::Matched(b) if b == bind => Some(seen.is_some()),
+        Cond::Status { .. } | Cond::Matched(_) => None,
+        Cond::Not(c) => kleene(c, bind, seen).map(|v| !v),
+        Cond::And(cs) => {
+            let vals: Vec<_> = cs.iter().map(|c| kleene(c, bind, seen)).collect();
+            if vals.contains(&Some(false)) {
+                Some(false)
+            } else if vals.iter().all(|v| *v == Some(true)) {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        Cond::Or(cs) => {
+            let vals: Vec<_> = cs.iter().map(|c| kleene(c, bind, seen)).collect();
+            if vals.contains(&Some(true)) {
+                Some(true)
+            } else if vals.iter().all(|v| *v == Some(false)) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Whether running `ops` can reach what follows them (no `throw` on every
+/// path).
+fn falls_through(ops: &[Op]) -> bool {
+    !ops.iter().any(|op| match op {
+        Op::Throw { .. } => true,
+        Op::If {
+            then, otherwise, ..
+        } => !falls_through(then) && !falls_through(otherwise),
+        Op::Transaction { body, .. } => !falls_through(body),
+        _ => false,
+    })
 }

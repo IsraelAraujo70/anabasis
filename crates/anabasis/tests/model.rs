@@ -462,3 +462,198 @@ fn a_lock_guards_only_writes_to_its_row() {
         vec![(17, String::new())]
     );
 }
+
+fn guard_in_throw(bind: &str, banned: &[&str], line: u32) -> Value {
+    json!({"op": "if", "cond": {"status": bind, "in": banned}, "at": at(line),
+           "then": [{"op": "throw", "at": at(line + 1)}]})
+}
+
+/// `if (doc.status === 'VOID') throw` tests the status as much as
+/// `if (doc.status !== 'OPEN') throw` does.
+#[test]
+fn an_equality_test_that_throws_narrows_what_the_run_assumes() {
+    let ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Doc.void",
+                10,
+                vec![write(by_id("id"), json!({"in": ["NEW"]}), "VOID", 11)],
+            ),
+            process(
+                "Doc.finish",
+                20,
+                vec![
+                    read("doc", "id", 21),
+                    guard_in_throw("doc", &["VOID"], 22),
+                    write(by_id("id"), json!("any"), "DONE", 24),
+                ],
+            ),
+        ],
+    );
+    let report = check(&ir);
+    assert_eq!(
+        offending(&report, Promise::NoStaleTransition),
+        vec![(24, "VOID -> DONE".into())],
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Code before a serializable transaction is not part of it: others run in
+/// between.
+#[test]
+fn a_serializable_transaction_starts_at_its_first_statement() {
+    let ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create_as("OPEN", 2)]),
+            process(
+                "Doc.void",
+                10,
+                vec![write(by_id("id"), json!({"in": ["OPEN"]}), "VOID", 11)],
+            ),
+            process(
+                "Doc.finish",
+                20,
+                vec![
+                    read("doc", "id", 21),
+                    guard_throw("doc", &["OPEN"], 22),
+                    tx(
+                        "Serializable",
+                        24,
+                        vec![write(by_id("id"), json!("any"), "DONE", 25)],
+                    ),
+                ],
+            ),
+        ],
+    );
+    let report = check(&ir);
+    assert_eq!(
+        offending(&report, Promise::TerminalIsFinal),
+        vec![(25, "VOID -> DONE".into())],
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// The transaction that creates a row may hand its id out before it
+/// commits: a `FOR UPDATE` in that gap finds no committed row and locks
+/// nothing.
+#[test]
+fn an_id_can_leak_before_the_create_commits() {
+    let step = |name: &str, line: u32, to: &str| {
+        process(
+            name,
+            line,
+            vec![tx(
+                "ReadCommitted",
+                line + 1,
+                vec![
+                    json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"id": "id"},
+                           "at": at(line + 2)}),
+                    read("doc", "id", line + 3),
+                    guard_throw("doc", &["NEW"], line + 4),
+                    write(by_id("id"), json!("any"), to, line + 6),
+                ],
+            )],
+        )
+    };
+    let ir = ir(
+        &["id"],
+        vec![
+            process(
+                "Doc.create",
+                1,
+                vec![tx("ReadCommitted", 2, vec![create(3)])],
+            ),
+            step("Doc.finish", 10, "DONE"),
+            step("Doc.void", 20, "VOID"),
+        ],
+    );
+    let report = check(&ir);
+    assert_eq!(
+        offending(&report, Promise::NoStaleTransition),
+        vec![(16, "VOID -> DONE".into()), (26, "DONE -> VOID".into())],
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// An id made at creation can be learnt in the middle of a run, after the
+/// run created the row itself.
+#[test]
+fn an_id_made_at_creation_is_needed_only_when_it_is_used() {
+    let ir = ir(
+        &["id"],
+        vec![process(
+            "Doc.selfMade",
+            1,
+            vec![tx(
+                "ReadCommitted",
+                2,
+                vec![
+                    create_as("VOID", 3),
+                    write(by_id("job.docId"), json!("any"), "DONE", 4),
+                    json!({"op": "throw", "at": at(5)}),
+                ],
+            )],
+        )],
+    );
+    let report = check(&ir);
+    assert_eq!(
+        offending(&report, Promise::TerminalIsFinal),
+        vec![(4, "VOID -> DONE".into())],
+        "{}",
+        check::report::render(&report)
+    );
+    // The step that is rolled back still says what it wrote.
+    let last = report.entities[0]
+        .promises
+        .iter()
+        .find(|p| p.promise == Promise::TerminalIsFinal)
+        .and_then(|p| p.findings.first())
+        .and_then(|f| match f {
+            Finding::Write { transitions, .. } => transitions[0].trace.last().cloned(),
+            _ => None,
+        })
+        .expect("a counterexample");
+    assert!(
+        last.what.contains("VOID -> DONE") && last.what.contains("rolls back"),
+        "{}",
+        last.what
+    );
+}
+
+/// A test guards a write only when the write depends on it.
+#[test]
+fn a_test_the_write_does_not_depend_on_guards_nothing() {
+    let ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Doc.move",
+                10,
+                vec![tx(
+                    "ReadCommitted",
+                    11,
+                    vec![
+                        json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"id": "id"},
+                               "at": at(12)}),
+                        read("doc", "id", 13),
+                        json!({"op": "if", "cond": {"status": "doc", "in": ["OPEN"]}, "at": at(14),
+                               "then": [write(by_id("id"), json!("any"), "DONE", 15)]}),
+                        write(by_id("id"), json!("any"), "VOID", 17),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let report = check(&ir);
+    assert_eq!(
+        offending(&report, Promise::TransitionIsGuarded),
+        vec![(17, String::new())]
+    );
+}
