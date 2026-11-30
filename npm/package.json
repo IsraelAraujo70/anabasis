@@ -1,0 +1,32 @@
+{
+  "name": "anabasis",
+  "version": "0.0.0",
+  "description": "Derives TLA+ models from a NestJS + Prisma backend and model-checks promises about it",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IsraelAraujo70/anabasis.git",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/IsraelAraujo70/anabasis#readme",
+  "bugs": "https://github.com/IsraelAraujo70/anabasis/issues",
+  "keywords": ["tla-plus", "model-checking", "formal-verification", "prisma", "nestjs"],
+  "type": "module",
+  "bin": {
+    "anabasis": "bin/anabasis.js"
+  },
+  "files": ["bin/anabasis.js", "platforms.json"],
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "everystate": "0.4.4"
+  },
+  "optionalDependencies": {
+    "anabasis-darwin-arm64": "0.0.0",
+    "anabasis-darwin-x64": "0.0.0",
+    "anabasis-linux-arm64": "0.0.0",
+    "anabasis-linux-x64": "0.0.0",
+    "anabasis-win32-x64": "0.0.0"
+  }
+}

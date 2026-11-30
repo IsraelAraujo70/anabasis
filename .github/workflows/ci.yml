@@ -86,3 +86,29 @@ jobs:
       - run: pnpm run generate
       - run: pnpm typecheck
       - run: pnpm exec vitest run
+
+  # Follows the README quickstart command by command on examples/quickstart
+  # (#19): installs anabasis from source with no cache, as a newcomer would,
+  # and fails when a step fails, when the output stops matching what the
+  # README shows, or when the steps take more than 10 minutes.
+  quickstart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      # What the quickstart lists as needed before step 1.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: python3 .github/scripts/follow-quickstart.py --budget 600
+      # The sample is a real NestJS + Prisma app, and the promises file
+      # `anabasis init` wrote typechecks against its generated client.
+      - name: The sample typechecks
+        working-directory: examples/quickstart
+        env:
+          PRISMA_HIDE_UPDATE_MESSAGE: "1"
+        run: |
+          npm ci
+          npx prisma generate
+          npx tsc --noEmit

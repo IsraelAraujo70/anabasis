@@ -107,6 +107,98 @@ Done when: a person outside the project installs it, adds the Action and
 gets a verdict on their repository without help, and the release is tagged
 `v1.0.0`.
 
+### Quickstart (#19)
+
+Status: done. The README quickstart runs on `examples/quickstart`; the
+`quickstart` CI job follows it from the README. It was seen failing in CI
+with the sample's bug fixed, and, running the same script on a copy of the
+repository, with a command broken, a step changed, the README's output out
+of date, a diff that no longer applies, a block left without a directive
+(fenced, indented or with tildes), a step still running when the budget
+ran out, and the budget exceeded.
+
+Acceptance:
+
+- The README has a quickstart that goes from installing anabasis to a
+  first verdict, then to a fix and a passing check, with the output a
+  person should see. Until distribution lands it installs with `cargo
+  install --path`; it switches to the release binaries then.
+- It runs on `examples/quickstart/`, a small NestJS + Prisma backend
+  written from scratch for it (not a corpus case) with one planted bug
+  that a built-in promise finds, and on a person's own project with the
+  same commands and their own path.
+- A CI job takes the quickstart's commands out of the README itself (not
+  a copy), runs them in order on a clean runner with no Rust cache, and
+  fails when a command fails, when the verdicts or the counterexample
+  differ from the output the README shows, or when the commands take
+  more than 10 minutes.
+- The job is seen failing before it is trusted: with the bug fixed in the
+  sample (no verdict to find), with a quickstart command broken, and with
+  the README's output out of date.
+
+### Contributor path (#21)
+
+Status: done. `CONTRIBUTING.md`, the "False alarm" and "Unsupported
+pattern" issue forms with their labels (`false-alarm`,
+`unsupported-pattern`, `triage`), and four `good first issue` items:
+#49, #50, #51, #52.
+
+Acceptance:
+
+- `CONTRIBUTING.md` says how to build, run the test suite and the corpus,
+  that a new pattern enters only with a corpus case (both twins,
+  `expected.toml`, hand-written `expected-ir.json`, a scenario on
+  Postgres), what tests must check (observable behaviour, a new rule seen
+  failing with it broken), and the clean-origin rule.
+- `.github/ISSUE_TEMPLATE` has a form for an unsupported pattern and one
+  for a false alarm, each asking for what triage needs (the code, the
+  `anabasis` output, the version), and the labels they apply exist.
+- At least three real `good first issue` items are open, each with what
+  to change, where, and how to know it is done.
+
+### Distribution and the Action (#15, #16, #17)
+
+Status: in review. Nothing is published until the maintainer tags a
+release; until then each piece is proven by a dry run in CI.
+
+- **Binaries (#15).** `.github/workflows/release.yml` builds
+  `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (static, so any
+  glibc or musl distribution runs them), `x86_64-apple-darwin`,
+  `aarch64-apple-darwin` and `x86_64-pc-windows-msvc`, each on a runner of
+  its own architecture with no build cache, and packs each into an archive
+  with a SHA-256 next to it. On a `v*` tag it checks that the tag, the
+  crate and the npm package carry the same version, then creates the GitHub
+  Release with the archives and `SHA256SUMS`, and publishes the crate and
+  the npm packages. Run by `workflow_dispatch` it is always a dry run: the
+  same builds and tests, the archives uploaded only as workflow artifacts,
+  and no job that holds a secret or writes to the repository runs.
+  `cargo publish --dry-run` passes in it, so `cargo install anabasis
+  --locked` works once published.
+- **npm (#16).** `npm/` is the `anabasis` package: a launcher, an
+  `optionalDependencies` entry per platform (`anabasis-linux-x64`, ...,
+  each holding one binary), and everystate as a dependency pinned to the
+  exact version CI uses, which the launcher hands the binary through
+  `ANABASIS_EVERYSTATE`. `npm/scripts/pack.mjs` makes every package from
+  the dry run's artifacts and refuses a binary whose SHA-256 differs from
+  the one its build recorded. On every platform's runner a job installs
+  the tarballs into an empty directory, with no Rust and no global
+  everystate, and `npx anabasis check` reports the planted bug of
+  `corpus/cases/02-order-ship-cancel/buggy` and passes its fixed twin.
+- **Action (#17).** `action.yml` at the root, a composite action: installs
+  the npm package (everystate with it), runs `anabasis check --changed
+  origin/<base>` on pull requests and the full `check` elsewhere, fails
+  with a clear message on a shallow clone, and writes the report to the job
+  summary. A `format` input is passed through to `--format`, so SARIF needs
+  no change to the Action's interface. `.github/workflows/action.yml`
+  uses it (`uses: ./`) on every pull request against corpus cases.
+
+Done when: on the pull request, the dry run passes on all five targets,
+and each gate is seen failing where it should: a missing platform binary
+(`npx anabasis` exits non-zero naming the platform), a wrong checksum
+(`pack.mjs` refuses it), versions out of step (the version check
+refuses them), a buggy corpus case (the Action's step fails) and a shallow
+clone (the Action stops before checking).
+
 ## v1.x, the outside world and scale
 
 - Declared assumptions for providers, queues and webhooks ("may arrive
@@ -120,6 +212,34 @@ gets a verdict on their repository without help, and the release is tagged
 
 Done when: each item has its corpus case and the corpus stays at zero false
 alarms with the same verdicts on everystate and TLC.
+
+### v1.x, richer promises and real-backend patterns
+
+Real NestJS + Prisma backends state their invariants over more than one row
+and use patterns the extractor does not follow yet. This phase comes before
+the v2 adapters: depth on one stack before breadth across stacks. Each item
+is an issue in the milestone of the same name, with a corpus case in a
+neutral domain.
+
+- Precision: compare-and-set against a status read earlier, rows found only
+  after a write sets the lookup field, app-generated ids, mapper functions,
+  locks on a parent row, enum discriminators (#36).
+- Ambient transactions through async-local storage, and catch paths around
+  non-database calls (#37).
+- `Decimal` and fixed-point fields in promises (#38).
+- Bounded models with several rows per entity and foreign keys, with
+  symmetry (#39, with #23).
+- Promises over related rows: count, sum, for all, exists (#40).
+- Unique constraints (#41); write filters on a related row and fields read
+  by `findMany` (#42).
+- Promises about a step and about history (#43); constant lookup tables
+  beyond transition tables (#44).
+- Outbox causality and external calls as events (#45, with #22); time and
+  leases (#46).
+- A baseline of known findings, so CI fails only on new ones (#47).
+
+Done when: every issue of the milestone is closed, the corpus stays at zero
+false alarms, and everystate and TLC agree on every model.
 
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
@@ -137,7 +257,8 @@ supported.
 - **v2.x, document and key-value stores (research):** MongoDB
   (single-document atomicity, conditional updates, transactions), DynamoDB
   (conditional writes). Starts with a written note on how each one's
-  semantics map to the model, before any code.
+  semantics map to the model, before any code: [the
+  note](research/document-stores.md) (build both, DynamoDB first).
 
 ## Later
 
