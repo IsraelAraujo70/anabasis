@@ -220,15 +220,21 @@ fn complete(log: &Value, prefix: &str, name: &str) {
     // so code scanning shows it when every promise holds.
     for (group, at) in [("entities", "at"), ("promises", "at")] {
         for x in report[group].as_array().unwrap_or(&vec![]) {
-            for n in x["notes"].as_array().unwrap_or(&vec![]) {
-                let n = n.as_str().expect("a note");
-                let r = find("caveat", &x[at], &|r| {
-                    r["message"]["text"]
-                        .as_str()
-                        .is_some_and(|m| m.ends_with(n))
-                });
-                assert_eq!(r["level"], "note", "{name}");
+            let notes: Vec<&str> = x["notes"]
+                .as_array()
+                .map(|n| n.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            if notes.is_empty() {
+                continue;
             }
+            // All of them in one result: code scanning folds results with
+            // the same rule on the same line into one alert.
+            let r = find("caveat", &x[at], &|r| {
+                r["message"]["text"]
+                    .as_str()
+                    .is_some_and(|m| notes.iter().all(|n| m.contains(n)))
+            });
+            assert_eq!(r["level"], "note", "{name}");
         }
     }
     for u in report["uncovered"].as_array().expect("uncovered") {

@@ -58,6 +58,7 @@ runs:
           *) echo "::error title=anabasis::mode must be auto, changed or full, not '$MODE'"; exit 2 ;;
         esac
         if [ "$MODE" = changed ] && [ "$FORMAT" = sarif ]; then
+          echo "result=error" >> "$GITHUB_OUTPUT"
           echo "::error title=anabasis::format sarif needs the full check (mode full or auto): with changed, code scanning would close the alerts of the entities left unchecked"
           exit 2
         fi

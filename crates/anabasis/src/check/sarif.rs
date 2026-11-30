@@ -246,26 +246,27 @@ pub fn render(report: &Report, root: &Root) -> Value {
         }));
     }
 
+    // One caveat per promise or entity, its notes together: code scanning
+    // folds results with the same rule on the same line into one alert.
     for p in &report.promises {
-        for n in &p.notes {
+        if !p.notes.is_empty() {
             results.push(json!({
                 "ruleId": CAVEAT,
                 "ruleIndex": index(CAVEAT),
                 "level": "note",
-                "message": { "text": format!("{} on {} ({}): {n}", p.promise, p.entity, p.verdict) },
+                "message": { "text": format!("{} on {} ({}):\n{}", p.promise, p.entity, p.verdict, p.notes.join("\n")) },
                 "locations": [location(root, &p.at, None)],
                 "properties": { "entity": p.entity, "promise": p.promise },
             }));
         }
     }
     for e in &report.entities {
-        let Some(at) = &e.at else { continue };
-        for n in &e.notes {
+        if let (Some(at), false) = (&e.at, e.notes.is_empty()) {
             results.push(json!({
                 "ruleId": CAVEAT,
                 "ruleIndex": index(CAVEAT),
                 "level": "note",
-                "message": { "text": format!("{}: {n}", e.entity) },
+                "message": { "text": format!("{}:\n{}", e.entity, e.notes.join("\n")) },
                 "locations": [location(root, at, None)],
                 "properties": { "entity": e.entity },
             }));

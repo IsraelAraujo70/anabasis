@@ -102,8 +102,11 @@ pub fn snapshot(project: &Path, rev: &str) -> Result<Snapshot, Report> {
 /// repository it refuses to read) is an error, not a quiet `None`.
 pub fn toplevel(dir: &Path) -> Result<Option<PathBuf>, Report> {
     let run = |dir: &Path, flag: &str| -> Result<Option<String>, Report> {
+        // English messages, so "not a git repository" can be told apart
+        // whatever the user's locale.
         let out = match Command::new("git")
             .current_dir(dir)
+            .env("LC_ALL", "C")
             .args(["rev-parse", flag])
             .output()
         {

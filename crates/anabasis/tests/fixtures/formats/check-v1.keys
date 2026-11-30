@@ -10,6 +10,7 @@
 .entities[].promises[].findings
 .entities[].promises[].findings[].at
 .entities[].promises[].findings[].kind
+.entities[].promises[].findings[].state
 .entities[].promises[].findings[].transitions
 .entities[].promises[].findings[].transitions[].from
 .entities[].promises[].findings[].transitions[].to
@@ -19,6 +20,7 @@
 .entities[].promises[].findings[].transitions[].trace[].run
 .entities[].promises[].findings[].transitions[].trace[].via
 .entities[].promises[].findings[].transitions[].trace[].what
+.entities[].promises[].findings[].unreachable
 .entities[].promises[].promise
 .entities[].promises[].verdict
 .entities[].promises[].why
@@ -50,3 +52,5 @@
 .promises[].values
 .promises[].verdict
 .uncovered
+.uncovered[].at
+.uncovered[].why
