@@ -20,9 +20,10 @@ use oxc_resolver::{ResolveOptions, Resolver, TsconfigDiscovery};
 use oxc_semantic::{Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{SourceType, Span};
 
+use crate::adapter::prisma::schema::{self, Schema};
+use crate::adapter::{Database, prisma};
 use crate::config::{self, Config};
 use crate::ir::Loc;
-use crate::schema::{self, Schema};
 
 pub type FileId = usize;
 
@@ -63,6 +64,8 @@ pub enum Export {
 pub struct Project<'a> {
     pub root: PathBuf,
     pub schema: Schema,
+    /// The database the schema's datasource names: its adapter.
+    pub database: &'static dyn Database,
     pub schema_rel: String,
     pub config: Config,
     pub files: Vec<SourceFile<'a>>,
@@ -103,6 +106,14 @@ impl<'a> Project<'a> {
                 e.message
             )
             .with_source_code(NamedSource::new(SCHEMA_PATH, schema_text.clone()))
+        })?;
+
+        let database = prisma::database(&schema).map_err(|(why, line)| {
+            let labels = line
+                .map(|l| vec![LabeledSpan::at_offset(line_offset(&schema_text, l), "here")])
+                .unwrap_or_default();
+            miette!(labels = labels, "{why}")
+                .with_source_code(NamedSource::new(SCHEMA_PATH, schema_text.clone()))
         })?;
 
         // A schema split over several files would hide models from the reader.
@@ -197,6 +208,7 @@ impl<'a> Project<'a> {
         Ok(Project {
             root,
             schema,
+            database,
             schema_rel: SCHEMA_PATH.into(),
             config,
             files,

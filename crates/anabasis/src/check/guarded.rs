@@ -199,7 +199,7 @@ impl Walk<'_> {
                         Lock::Row { entity, row } if mine(entity) => {
                             self.ident(row).map(Protect::Row)
                         }
-                        Lock::Advisory { key } => self.protect(key),
+                        Lock::Key { key } => self.protect(key),
                         _ => None,
                     };
                     if let (Some(p), Some((locks, _))) = (protect, &mut state.tx) {
