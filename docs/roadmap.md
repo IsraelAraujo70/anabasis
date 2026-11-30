@@ -172,6 +172,70 @@ neutral domain.
 Done when: every issue of the milestone is closed, the corpus stays at zero
 false alarms, and everystate and TLC agree on every model.
 
+#### Promises over related rows (#40)
+
+Status: corpus cases written (phase A); the extractor and the model wait for
+the neutral IR (#28) and the multi-row model (#39).
+
+A promise reaches the rows of another model tied to its row with `rows`,
+declared in `anabasis.d.ts` next to `promise`, so `tsc` checks every field:
+
+```ts
+promise<Payment>('at-most-one-reversal', (p) =>
+  rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind === EntryKind.REVERSAL).count() <= 1,
+);
+promise<Transfer>('payouts-within-amount', (t) =>
+  rows<Payout>((o) => o.transferId === t.id).sum((o) => o.amount) <= t.amount,
+);
+promise<Batch>('completed-batch-has-only-done-jobs', (b) =>
+  b.status !== BatchStatus.COMPLETED || rows<Job>((j) => j.batchId === b.id).every((j) => j.status === JobStatus.DONE),
+);
+promise<Batch>('failed-batch-has-a-failed-job', (b) =>
+  b.status !== BatchStatus.FAILED || rows<Job>((j) => j.batchId === b.id).some((j) => j.status === JobStatus.FAILED),
+);
+```
+
+The accepted subset:
+
+- `rows<Model>(where)` appears only inside a promise's body, never inside
+  another `rows`. Its filter is the link, `child.field === row.id` (one
+  field of `Model` compared with the promise row's `id`), joined by `&&`
+  to an optional test of `Model`'s enum fields against enum members
+  (`===`, `!==`, `&&`, `||`, `!`).
+- On it: `.count()` and `.sum((c) => c.field)` (an `Int` field; `Decimal`
+  follows #38) compared with an integer literal or an `Int` field of the
+  promise's row; `.every(test)` and `.some(test)`, where `test` is a test of
+  enum fields as in the filter. Each one is a term of the existing grammar,
+  joined with the rest by `&&`, `||` and `!`.
+- Anything else is an error at its file:line: a filter without the link, or
+  with two; a link to a field other than `id`; a test of a non-enum field;
+  `sum` of a non-`Int` field; arithmetic on an aggregate; another method;
+  a `Model` that is not in the schema.
+
+Acceptance:
+
+- Cases 29 (`ledger-double-post`, `count` and `sum` over a ledger),
+  30 (`job-batch-complete`, `every` and `some` over jobs) and 31
+  (`transfer-lock-parent`, `sum` under a lock on the parent) give the
+  verdicts of their `expected.toml` on everystate and TLC, with the same
+  state counts, and their fixed twins pass. Each has twins, hand-written
+  `expected-ir.json` and a scenario on Postgres; their traces conform to
+  their own twin's models (M5).
+- Each form outside the subset above has a line in `tests/promises.rs`
+  that expects its error at its file:line.
+- The aggregate is evaluated on the committed child rows after every step,
+  as the user promises of M4 are; a write, create or havoc of a child row
+  is in the promise's slice, and a child whose link the model cannot pin
+  (an input, an opaque value) may be tied to the tracked row.
+- The child row bound covers the promise: `count() <= n` needs `n + 1`
+  child rows, so the bound is widened to it and the report says so, as the
+  value range is widened to the promise's literals.
+- Each new model rule has a hand-written-IR test in `tests/model.rs`, seen
+  failing with the rule mutated: the count over committed rows only, `sum`
+  past the value range, `every` on no rows, `some` after a child is
+  created, a child created after its parent's write, a child whose link
+  may name the tracked row.
+
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
 In the order of the goal above. Each adapter needs corpus cases (planted

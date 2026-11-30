@@ -1,0 +1,95 @@
+import { PrismaPg } from '@prisma/adapter-pg';
+import { describe, expect, it } from 'vitest';
+import {
+  compile,
+  connectSql,
+  databaseName,
+  databaseUrl,
+  Interleaver,
+  isQuery,
+  outcome,
+  settledOrBlocked,
+  traced,
+  traceRun,
+  untilHeld,
+} from '../../harness/src/index.js';
+import { PrismaClient as BuggyClient } from './buggy/src/generated/prisma/client.js';
+import { PrismaService as BuggyPrismaService } from './buggy/src/prisma/prisma.service.js';
+import { TransfersModule as BuggyTransfersModule } from './buggy/src/transfers/transfers.module.js';
+import { TransfersService as BuggyTransfersService } from './buggy/src/transfers/transfers.service.js';
+import { PrismaClient as FixedClient } from './fixed/src/generated/prisma/client.js';
+import { PrismaService as FixedPrismaService } from './fixed/src/prisma/prisma.service.js';
+import { TransfersModule as FixedTransfersModule } from './fixed/src/transfers/transfers.module.js';
+import { TransfersService as FixedTransfersService } from './fixed/src/transfers/transfers.service.js';
+
+const CASE = '31-transfer-lock-parent';
+
+async function boot(variant: 'buggy' | 'fixed', interleaver: Interleaver) {
+  const adapter = new PrismaPg({ connectionString: databaseUrl(CASE, variant) });
+  if (variant === 'buggy') {
+    const prisma = traced(CASE, variant, new BuggyClient({ adapter }).$extends(interleaver.extension()));
+    const app = await compile({ imports: [BuggyTransfersModule] }, BuggyPrismaService, prisma);
+    return { app, transfers: app.get(BuggyTransfersService) };
+  }
+  const prisma = traced(CASE, variant, new FixedClient({ adapter }).$extends(interleaver.extension()));
+  const app = await compile({ imports: [FixedTransfersModule] }, FixedPrismaService, prisma);
+  return { app, transfers: app.get(FixedTransfersService) };
+}
+
+// Interleaving: a payout of 60 out of a transfer of 100 sums what was paid
+// out so far (nothing) and is held right there; another payout of 60 runs;
+// then the first resumes.
+describe('two payouts of the same transfer race for what is left', () => {
+  it.each([
+    {
+      variant: 'buggy' as const,
+      // Nothing in the first payout locks anything the second one needs.
+      secondWhileFirstHeld: 'settled',
+      first: 'ok',
+      second: 'ok',
+      // 120 paid out of a transfer of 100.
+      paidOut: 120,
+    },
+    {
+      variant: 'fixed' as const,
+      // The first payout holds the transfer's lock, which the second asks for.
+      secondWhileFirstHeld: 'blocked',
+      first: 'ok',
+      // It sums again once it has the lock, and finds only 40 left.
+      second: 'ConflictException',
+      paidOut: 60,
+    },
+  ])('$variant', async ({ variant, ...expected }) => {
+    const interleaver = new Interleaver();
+    const { app, transfers } = await boot(variant, interleaver);
+    const sql = await connectSql(CASE, variant);
+    try {
+      const transfer = await traceRun(() => transfers.receive(100));
+
+      const firstHasSummed = interleaver.pauseAfter(isQuery('Payout', 'aggregate'));
+      const first = outcome(traceRun(() => transfers.payOut(transfer.id, 'recipient-1', 60)));
+      await untilHeld(firstHasSummed, first);
+
+      const second = outcome(traceRun(() => transfers.payOut(transfer.id, 'recipient-2', 60)));
+      const secondWhileFirstHeld = await settledOrBlocked(second, databaseName(CASE, variant));
+      firstHasSummed.release();
+
+      const [firstDone, secondDone] = await Promise.all([first, second]);
+      const [{ paidOut }] = await sql<{ paidOut: number }>`
+        SELECT coalesce(sum(amount), 0)::int AS "paidOut" FROM "Payout" WHERE "transferId" = ${transfer.id}`;
+      expect({
+        secondWhileFirstHeld,
+        first: firstDone.ok ? 'ok' : firstDone.error,
+        second: secondDone.ok ? 'ok' : secondDone.error,
+        paidOut,
+      }).toEqual(expected);
+    } finally {
+      await sql.end();
+      await app.close();
+    }
+  });
+});
+
+// Phase B of #40: the extractor reads `rows(...)` promises; until then
+// `anabasis conform` rejects this project's promises file.
+it.todo('the traces conform to the models');

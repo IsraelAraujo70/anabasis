@@ -57,6 +57,9 @@ committed row breaking them ([how they are checked](../docs/model.md#user-promis
 | `07-subscription-pause` | subscription billing | `pause()` stamps `pausedAt` but never sets PAUSED | no-dead-state | a paused customer is invoiced |
 | `08-stock-oversell` | inventory, on a model with no status | `reserve` reads the stock, tests it and decrements in three statements | `stock-never-negative` (user) | two reservations of the last unit leave the stock at -1 |
 | `09-wallet-close-deposit` | wallet | `close` tests a zero balance on a read and writes CLOSED in another statement | `closed-wallet-is-empty` (user), transition-is-guarded | a deposit lands in between: a closed wallet keeps the money |
+| `29-ledger-double-post` | payment ledger, provider webhook | `payment.failed` matches a payment already FAILED and writes a reversal on every delivery | `at-most-one-reversal`, `reversals-within-amount` (user, over related rows) | a redelivered failure gives the money back twice |
+| `30-job-batch-complete` | job batches | the settle counts the jobs and completes the batch in another statement, while adding a job reads the batch with a plain read | `completed-batch-has-only-done-jobs` (user, over related rows) | a job joins a batch that is being completed: a COMPLETED batch with a PENDING job |
+| `31-transfer-lock-parent` | transfer split into payouts | a payout sums the payouts so far and creates its own with no lock on the transfer | `payouts-within-amount` (user, over related rows) | two payouts both find room: more paid out than received |
 
 Between them the cases use every pattern of the v1 table: `update`,
 `updateMany` and `upsert` with `status` literals, `in`, `notIn` and `not`;

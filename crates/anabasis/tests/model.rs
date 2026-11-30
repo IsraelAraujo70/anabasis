@@ -1904,3 +1904,67 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
     );
     assert!(report.conforms(), "{}", anabasis::conform::render(&report));
 }
+
+// Promises over related rows (#40). Sketches for phase B: each becomes a
+// hand-written IR, with the multi-row model of #39 holding the child rows,
+// and is seen failing with its rule mutated. They wait for that IR's shape.
+
+/// Parent P created; two runs each create a child linked to P with kind
+/// REVERSAL inside a transaction and pause before the commit. Promise
+/// `rows(child.p === P.id && kind === REVERSAL).count() <= 1`: violated only
+/// at the second commit, never at a create still uncommitted (mutation:
+/// count uncommitted children too, and the first create's step is reported).
+#[test]
+#[ignore = "phase B of #40: needs the multi-row IR of #39"]
+fn a_count_over_related_rows_reads_committed_children() {
+    unimplemented!()
+}
+
+/// `sum(c.amount) <= P.amount` with P.amount 2 and two children of 2 each:
+/// the sum, 4, is past the value range [-2, 2], and is still compared exactly
+/// (mutation: clamp the sum to the range, and the violation disappears).
+#[test]
+#[ignore = "phase B of #40: needs the multi-row IR of #39"]
+fn a_sum_past_the_range_still_breaks_the_promise() {
+    unimplemented!()
+}
+
+/// `P.status !== COMPLETED || rows(c.p === P.id).every(c.status === DONE)`:
+/// holds on a COMPLETED parent with no children, and a create of a PENDING
+/// child after the parent's write breaks it at the create (mutation: check
+/// the promise only on writes of the parent).
+#[test]
+#[ignore = "phase B of #40: needs the multi-row IR of #39"]
+fn every_breaks_when_a_child_is_created_after_the_parent_write() {
+    unimplemented!()
+}
+
+/// `P.status !== FAILED || rows(...).some(c.status === FAILED)` on a parent
+/// that fails only after counting a FAILED child, which no step changes:
+/// holds; the same parent failing with no child read is violated at its
+/// write (mutation: evaluate `some` on no rows as true, and that violation
+/// disappears).
+#[test]
+#[ignore = "phase B of #40: needs the multi-row IR of #39"]
+fn some_holds_once_a_failed_child_was_read() {
+    unimplemented!()
+}
+
+/// A child created with its link from an input (`data: { parentId: body.id }`)
+/// may be tied to the tracked parent: it counts in the parent's aggregate
+/// (mutation: only children whose link is the tracked id count, and a real
+/// over-count is missed).
+#[test]
+#[ignore = "phase B of #40: needs the multi-row IR of #39"]
+fn a_child_whose_link_is_an_input_may_belong_to_the_tracked_row() {
+    unimplemented!()
+}
+
+/// `count() <= 1` with the declared child bound at 1: the bound is widened
+/// to 2 and the report says so (mutation: keep the bound, and the promise
+/// passes vacuously).
+#[test]
+#[ignore = "phase B of #40: needs the multi-row IR of #39"]
+fn the_child_bound_covers_the_count_a_promise_names() {
+    unimplemented!()
+}
