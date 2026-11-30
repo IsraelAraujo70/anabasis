@@ -7,7 +7,7 @@ const ON_SIGNAL: Record<string, OrderStatus> = { settle: OrderStatus.PAID, drop:
 ON_SIGNAL.drop = OrderStatus.DELIVERED;
 
 /** A table whose arrays are handed out through an alias that changes them. */
-const FIRST_OF: Record<string, OrderStatus[]> = { settle: [OrderStatus.PAID], drop: [OrderStatus.CANCELLED] };
+const FIRST_OF: Record<string, OrderStatus[]> = { early: [OrderStatus.PAID], late: [OrderStatus.CANCELLED] };
 
 /** Constant lookup tables (#44) the extractor must not trust. */
 @Controller('lookup-tables')
