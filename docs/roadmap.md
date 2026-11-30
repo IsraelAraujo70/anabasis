@@ -129,6 +129,58 @@ neutral domain.
 Done when: every issue of the milestone is closed, the corpus stays at zero
 false alarms, and everystate and TLC agree on every model.
 
+#### Unique constraints (#41)
+
+Status: phase A (corpus case written, extractor and model wait for #28,
+#39 and #40).
+
+Corpus case `32-refund-unique`: the provider posts `refund.created` (a
+`Refund` row, `providerRefundId @unique`) and `refund.succeeded` (a
+`Credit` row, money back to the customer), each at least once and possibly
+at the same time. Both twins check for a credit before inserting one. The
+buggy twin has no unique key on `Credit`, so two deliveries at once both
+pass the check and credit the refund twice; the fixed twin adds
+`@@unique([providerRefundId])` and inserts with `createMany({ skipDuplicates:
+true })`. The promise `credits-within-refund` on `Refund`: the sum of its
+credits' amounts is at most its amount.
+
+Done when:
+
+- The schema parser reads every unique key of a model: `@id`, `@unique`,
+  `@@id([...])` and `@@unique([...])`, composite ones included (a
+  `@@unique` or `@@id` with a `name:` or `map:` argument too). `@@index` is
+  not a key.
+- The IR lists each entity's unique keys, and a `create` names the value it
+  gives each field of a key (or `"?"`), with what happens when the key is
+  taken: `"throw"` for `create` and the create part of `upsert`, `"skip"`
+  for `createMany({ skipDuplicates: true })`, and `"throw"` for `createMany`
+  without it. A `createMany` whose `data` is a literal array becomes one
+  create per element; any other `data` stays `havoc` with an `uncovered`
+  entry.
+- The model follows Postgres: a create whose key a committed row holds
+  fails (the run stops and its transaction rolls back) or, with `"skip"`,
+  does nothing and the run goes on; a create whose key another run's
+  uncommitted row holds waits until that transaction ends. Two creates with
+  the same values and no key make two rows. A composite key conflicts only
+  when every field is equal. A value the IR cannot name (`"?"`) may or may
+  not conflict.
+- Until #37 lands, a `try`/`catch` around a create stays `havoc`; with #37,
+  a catch that only a unique violation can reach becomes the path the run
+  takes when the key is taken.
+- Each rule has a hand-written-IR test in `tests/model.rs`, seen failing
+  with the rule mutated: a taken key stops the run; `"skip"` goes on; no
+  key, two rows; a composite key with one field different does not
+  conflict; a create waits for an uncommitted row with its key and fails
+  once it commits, or succeeds once it rolls back.
+- `32-refund-unique` gives its verdicts on everystate and TLC with the same
+  state counts (buggy: `credits-within-refund` violated at the credit
+  insert; fixed: holds), its scenario shows the double credit on Postgres
+  in the buggy twin only, both traces conform (M5), and a replayed
+  `refund.created` fails on the unique key in both twins.
+- Conformance: a create that a trace shows failing on a unique key is the
+  model's failing create, not a run stopped for a reason the code does not
+  show (today's rule in the decision table).
+
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
 In the order of the goal above. Each adapter needs corpus cases (planted

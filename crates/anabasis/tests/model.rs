@@ -1904,3 +1904,129 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
     );
     assert!(report.conforms(), "{}", anabasis::conform::render(&report));
 }
+
+// Unique keys (#41). SKETCH for phase A: the IR shape below is a proposal
+// (`keys` on an entity; `key` and `on_conflict` on a create; the multi-row
+// entity of #39 and the sum promise of #40), so these tests are ignored
+// until #28, #39 and #40 settle it. Phase B rewrites them on the real shape
+// and sees each one fail with its rule mutated.
+
+/// `Refund` (amount `amt`, unique `ref`) and `Credit` (rows of a refund by
+/// `refund`, amount `amt`, unique `ref` when `credit_keyed`), with the
+/// promise `credits-within-refund`: sum of a refund's credits <= its amount.
+fn refunds(credit_keys: Vec<Vec<&str>>, processes: Vec<Value>) -> Ir {
+    let value = json!({
+        "ir": 4,
+        "entities": [
+            {"name": "Refund", "status": null, "default": null, "terminal": [], "generated": ["id"],
+             "states": [], "keys": [["id"], ["ref"]],
+             "fields": [{"name": "amt", "at": "prisma/schema.prisma:5:3"}]},
+            {"name": "Credit", "status": null, "default": null, "terminal": [], "generated": ["id"],
+             "states": [], "keys": std::iter::once(vec!["id"]).chain(credit_keys).collect::<Vec<_>>(),
+             "parent": {"entity": "Refund", "field": "refund"},
+             "fields": [{"name": "amt", "at": "prisma/schema.prisma:15:3"}]},
+        ],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": [{"name": "credits-within-refund", "entity": "Refund", "at": "anabasis.promises.ts:5:1",
+                      "holds": {"cmp": [{"sum": {"entity": "Credit", "field": "amt"}}, "<=", {"field": "amt"}]}}],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// `refund.created`: a refund of `amount` under the provider's `ref`.
+fn refund_created(line: u32) -> Value {
+    process("Refunds.created", line, vec![json!({
+        "op": "create", "entity": "Refund", "key": {"ref": "event.ref"}, "on_conflict": "throw",
+        "set": {"amt": "event.amount"}, "at": at(line + 1)})])
+}
+
+/// `refund.succeeded`: read the refund by `ref`, then insert its credit.
+fn refund_succeeded(line: u32, on_conflict: &str) -> Value {
+    process("Refunds.succeeded", line, vec![
+        json!({"op": "read", "entity": "Refund", "row": {"ref": "event.ref"}, "where": "any",
+               "bind": "refund", "on_no_match": "throw", "at": at(line + 1)}),
+        json!({"op": "create", "entity": "Credit", "key": {"ref": "refund.ref"}, "parent": "refund",
+               "on_conflict": on_conflict, "set": {"amt": "refund.amt"}, "at": at(line + 2)}),
+    ])
+}
+
+/// No key on `Credit`: two runs of `refund.succeeded` credit one refund twice.
+#[test]
+#[ignore = "phase B of #41: needs the IR of #28, #39 and #40"]
+fn two_creates_with_no_key_make_two_rows() {
+    let ir = refunds(vec![], vec![refund_created(1), refund_succeeded(10, "throw")]);
+    let (_, s) = user_check(&ir);
+    assert_eq!(verdict_of(&s, "credits-within-refund"), (Verdict::Violated, vec![12]));
+}
+
+/// A key on `Credit`: the second insert fails and its run stops.
+#[test]
+#[ignore = "phase B of #41: needs the IR of #28, #39 and #40"]
+fn a_create_whose_key_is_taken_stops_the_run() {
+    let ir = refunds(vec![vec!["ref"]], vec![refund_created(1), refund_succeeded(10, "throw")]);
+    let (_, s) = user_check(&ir);
+    assert_eq!(verdict_of(&s, "credits-within-refund"), (Verdict::Holds, vec![]));
+}
+
+/// `createMany({ skipDuplicates: true })`: the second insert does nothing
+/// and the run goes on to a step that breaks the promise only after it.
+#[test]
+#[ignore = "phase B of #41: needs the IR of #28, #39 and #40"]
+fn a_skipped_create_lets_the_run_go_on() {
+    let mut succeeded = refund_succeeded(10, "skip");
+    // After the skipped insert, a second credit with no key of its own.
+    succeeded["body"].as_array_mut().expect("body").push(json!({
+        "op": "create", "entity": "Credit", "parent": "refund", "on_conflict": "throw",
+        "set": {"amt": "refund.amt"}, "at": at(13)}));
+    let ir = refunds(vec![vec!["ref"]], vec![refund_created(1), succeeded]);
+    let (_, s) = user_check(&ir);
+    // With "skip" mutated to "throw", the run stops at 12 and 13 never runs twice.
+    assert_eq!(verdict_of(&s, "credits-within-refund"), (Verdict::Violated, vec![13]));
+}
+
+/// A composite key `@@unique([ref, kind])` conflicts only when both fields
+/// are equal: two credits of one refund with different kinds both land.
+#[test]
+#[ignore = "phase B of #41: needs the IR of #28, #39 and #40"]
+fn a_composite_key_with_one_field_different_does_not_conflict() {
+    let mut succeeded = refund_succeeded(10, "throw");
+    succeeded["body"][1]["key"] = json!({"ref": "refund.ref", "kind": "event.kind"});
+    let ir = refunds(vec![vec!["ref", "kind"]], vec![refund_created(1), succeeded]);
+    let (_, s) = user_check(&ir);
+    assert_eq!(verdict_of(&s, "credits-within-refund"), (Verdict::Violated, vec![12]));
+}
+
+/// Inside a transaction, a create whose key another run holds uncommitted
+/// waits: when that run rolls back (a throw after its insert), the waiting
+/// insert lands; when it commits, the waiting insert fails.
+#[test]
+#[ignore = "phase B of #41: needs the IR of #28, #39 and #40"]
+fn a_create_waits_for_an_uncommitted_row_with_its_key() {
+    let insert_then_maybe_throw = process("Refunds.succeeded", 10, vec![
+        json!({"op": "read", "entity": "Refund", "row": {"ref": "event.ref"}, "where": "any",
+               "bind": "refund", "on_no_match": "throw", "at": at(11)}),
+        tx("ReadCommitted", 12, vec![
+            json!({"op": "create", "entity": "Credit", "key": {"ref": "refund.ref"}, "parent": "refund",
+                   "on_conflict": "throw", "set": {"amt": "refund.amt"}, "at": at(13)}),
+            json!({"op": "if", "cond": "opaque", "at": at(14), "then": [{"op": "throw", "at": at(15)}]}),
+        ]),
+    ]);
+    let ir = refunds(vec![vec!["ref"]], vec![refund_created(1), insert_then_maybe_throw]);
+    let (_, s) = user_check(&ir);
+    // Mutation: a create that checks only committed rows lets both land.
+    assert_eq!(verdict_of(&s, "credits-within-refund"), (Verdict::Holds, vec![]));
+}
+
+/// `refund.created` replayed: the refund's own key stops the second create,
+/// so a refund's amount never changes under its credits.
+#[test]
+#[ignore = "phase B of #41: needs the IR of #28, #39 and #40"]
+fn a_replayed_parent_create_does_not_replace_the_row() {
+    let ir = refunds(vec![vec!["ref"]], vec![refund_created(1), refund_succeeded(10, "skip")]);
+    let (_, s) = user_check(&ir);
+    // Mutation: Refund without its `ref` key lets a second refund with the same
+    // `ref` and a smaller amount exist, and the read at 11 may find either.
+    assert_eq!(verdict_of(&s, "credits-within-refund"), (Verdict::Holds, vec![]));
+}
