@@ -1,5 +1,7 @@
 //! Prisma calls: model delegates (`prisma.order.update(...)`) and the client's
-//! own methods (`$transaction`, raw SQL).
+//! own methods (`$transaction`, raw SQL). This is the call layer of the
+//! Prisma data-access adapter (`crate::adapter::prisma` holds the rest): it
+//! lives in the extractor because it walks the interpreter's values.
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -10,7 +12,8 @@ use oxc_span::Span;
 use super::ops::{IOp, IRow, IUpdate, IVal, Name};
 use super::value::{Handle, Obj, RowVal, Value};
 use super::{BindKind, Extractor};
-use crate::ir::{CmpOp, CreateStatus, OnNoMatch, To, Where};
+use crate::adapter;
+use crate::ir::{CmpOp, CreateStatus, Isolation, OnNoMatch, To, Where};
 
 /// Methods of a model delegate.
 pub(crate) const MODEL_METHODS: [&str; 17] = [
@@ -182,14 +185,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return Value::Unknown;
         }
         let args = self.eval_args(&call.arguments);
+        let db = self.p.database;
         let isolation = match args.get(1) {
-            None | Some(Value::Undefined) => "ReadCommitted".to_owned(),
+            None | Some(Value::Undefined) => db.default_isolation(),
             Some(Value::Object(opts)) => match opts.get("isolationLevel") {
-                Value::Undefined => "ReadCommitted".to_owned(),
-                Value::Str(level) => level,
-                _ => "unknown".to_owned(),
+                Value::Undefined => db.default_isolation(),
+                Value::Str(level) => db.provided_isolation(adapter::prisma::isolation(&level)),
+                _ => Isolation::Unknown,
             },
-            Some(_) => "unknown".to_owned(),
+            Some(_) => Isolation::Unknown,
         };
         if !self.txs.is_empty() {
             for arg in &call.arguments {
