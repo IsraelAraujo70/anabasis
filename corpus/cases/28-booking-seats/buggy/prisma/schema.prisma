@@ -1,0 +1,40 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Show {
+  id       String     @id @default(uuid())
+  title    String
+  startsAt DateTime
+  seats    Seat[]
+  holds    SeatHold[]
+}
+
+model Seat {
+  id     String     @id @default(uuid())
+  showId String
+  show   Show       @relation(fields: [showId], references: [id])
+  label  String
+  holds  SeatHold[]
+}
+
+enum HoldStatus {
+  ACTIVE
+  RELEASED
+}
+
+model SeatHold {
+  id        String     @id @default(uuid())
+  showId    String
+  show      Show       @relation(fields: [showId], references: [id])
+  seatId    String
+  seat      Seat       @relation(fields: [seatId], references: [id])
+  holder    String
+  status    HoldStatus @default(ACTIVE)
+  createdAt DateTime   @default(now())
+}

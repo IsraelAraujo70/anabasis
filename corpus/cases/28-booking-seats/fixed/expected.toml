@@ -1,0 +1,27 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the rows breaking it.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user.one-active-hold-per-seat]
+verdict = "holds"
+why = """
+Every hold takes the row lock of the seat's show before it looks for an active hold, and keeps it until its create commits: a second hold of the seat waits, then finds the first one. The show is the seat's (`seat.showId`, which nothing writes after the seat is made), so two holds of one seat take the same lock."""

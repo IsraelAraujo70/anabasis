@@ -1904,3 +1904,180 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
     );
     assert!(report.conforms(), "{}", anabasis::conform::render(&report));
 }
+
+// Several rows per entity, foreign keys and symmetry (#39, #23). Sketches,
+// written before the IR shape is final (it waits for the stack-neutral IR,
+// #28): the IR below is the proposal in `docs/roadmap.md`, and each test is
+// ignored until the model has its rule. Entities: `Show` and `Seat` (rows
+// only), `Hold` (ACTIVE or GONE, with the keys `seatId` and `showId`).
+
+const SEVERAL_ROWS: &str = "#39: needs the several-row model (phase B)";
+
+/// `Show`, `Seat` (key `showId`) and `Hold` (keys `seatId`, `showId`), with
+/// the promise that no two holds of one seat are both ACTIVE.
+fn seats(processes: Vec<Value>) -> Ir {
+    let value = json!({
+        "ir": 3,
+        "entities": [
+            {"name": "Hold",
+             "status": {"field": "status", "enum": "HoldStatus", "at": "prisma/schema.prisma:30:3"},
+             "default": "ACTIVE", "terminal": ["GONE"], "generated": ["id"],
+             "states": [
+                 {"name": "ACTIVE", "at": "prisma/schema.prisma:24:3"},
+                 {"name": "GONE", "at": "prisma/schema.prisma:25:3"},
+             ],
+             "keys": [
+                 {"field": "seatId", "references": "Seat", "at": "prisma/schema.prisma:31:3"},
+                 {"field": "showId", "references": "Show", "at": "prisma/schema.prisma:32:3"},
+             ]},
+            {"name": "Seat", "status": null, "default": null, "terminal": [], "generated": ["id"], "states": [],
+             "keys": [{"field": "showId", "references": "Show", "at": "prisma/schema.prisma:15:3"}]},
+            {"name": "Show", "status": null, "default": null, "terminal": [], "generated": ["id"], "states": []},
+        ],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": [{
+            "name": "one-active-hold-per-seat", "entity": "Hold", "at": "anabasis.promises.ts:1:1",
+            "rows": ["a", "b"],
+            "holds": {"or": [
+                {"cmp": [{"field": "seatId", "row": "a"}, "!=", {"field": "seatId", "row": "b"}]},
+                {"cmp": [{"field": "status", "row": "a"}, "!=", "ACTIVE"]},
+                {"cmp": [{"field": "status", "row": "b"}, "!=", "ACTIVE"]},
+            ]},
+        }],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// A show and two seats of it.
+fn make_show() -> Value {
+    process("Shows.create", 1, vec![
+        json!({"op": "create", "entity": "Show", "bind": "show", "at": at(2)}),
+        json!({"op": "for_each", "bind": "labels[]", "at": at(3), "body": [
+            {"op": "create", "entity": "Seat", "set": {"showId": "show.id"}, "at": at(4)},
+        ]}),
+    ])
+}
+
+/// `hold(seatId)`: reads the seat, looks for an ACTIVE hold of it (the whole
+/// filter is kept, so the read is exact), throws when it finds one, creates
+/// one. `lock` is put first in the transaction around the test and the
+/// create, when given.
+fn hold(lock: Option<Value>) -> Value {
+    let look_and_create = vec![
+        json!({"op": "read", "entity": "Hold", "row": "*", "where": {"in": ["ACTIVE"]},
+               "match": [{"field": "seatId", "op": "=", "value": "seatId"}], "complete": true,
+               "bind": "taken", "on_no_match": "noop", "at": at(13)}),
+        json!({"op": "if", "cond": {"matched": "taken"}, "at": at(14),
+               "then": [{"op": "throw", "at": at(15)}]}),
+        json!({"op": "create", "entity": "Hold", "status": {"default": true},
+               "set": {"seatId": "seatId", "showId": "seat.showId"}, "at": at(17)}),
+    ];
+    let seat = json!({"op": "read", "entity": "Seat", "row": {"id": "seatId"}, "where": "any",
+                      "bind": "seat", "on_no_match": "throw", "at": at(11)});
+    let body = match lock {
+        None => [vec![seat], look_and_create].concat(),
+        Some(lock) => vec![seat, tx("ReadCommitted", 12, [vec![lock], look_and_create].concat())],
+    };
+    process("Holds.hold", 10, body)
+}
+
+fn release() -> Value {
+    process("Holds.release", 20, vec![
+        json!({"op": "write", "entity": "Hold", "row": {"id": "id"}, "where": {"in": ["ACTIVE"]},
+               "to": "GONE", "on_no_match": "noop", "at": at(21)}),
+    ])
+}
+
+fn lock_show(value: &str) -> Value {
+    json!({"op": "lock", "kind": "row", "entity": "Show", "row": {"id": value}, "at": at(12)})
+}
+
+/// Two holds of one seat both find no ACTIVE hold and both create one: the
+/// promise over two rows breaks at the create. One row per entity cannot
+/// show it, so this needs `[check] rows` of at least 2.
+#[test]
+#[ignore = "#39: needs the several-row model (phase B)"]
+fn two_rows_can_break_a_promise_over_pairs() {
+    let (report, summary) = user_check(&seats(vec![make_show(), hold(None), release()]));
+    assert_eq!(
+        verdict_of(&summary, "one-active-hold-per-seat"),
+        (Verdict::Violated, vec![17]),
+        "{}",
+        check::report::render(&report)
+    );
+    let _ = SEVERAL_ROWS;
+}
+
+/// The show's row lock, taken by the seat's own `showId`, makes the test and
+/// the create one hold at a time per show: the promise holds. This needs the
+/// lock on another entity's row (today left out), the key read from the
+/// seat, and the exact read (a read that could miss would race again).
+/// Mutations to see it fail: drop locks on another entity's row; let a
+/// complete read miss; give `seat.showId` a fresh value per read.
+#[test]
+#[ignore = "#39: needs the several-row model (phase B)"]
+fn a_lock_on_the_parent_row_serializes_the_holds_of_its_children() {
+    let (report, summary) = user_check(&seats(vec![make_show(), hold(Some(lock_show("seat.showId"))), release()]));
+    assert_eq!(
+        verdict_of(&summary, "one-active-hold-per-seat"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// The same lock keyed by an input the client chooses (`showId`), not by the
+/// seat's own show: two holds of one seat can lock two shows, and race.
+#[test]
+#[ignore = "#39: needs the several-row model (phase B)"]
+fn a_lock_keyed_by_an_unrelated_input_protects_nothing() {
+    let (report, summary) = user_check(&seats(vec![make_show(), hold(Some(lock_show("showId"))), release()]));
+    assert_eq!(
+        verdict_of(&summary, "one-active-hold-per-seat"),
+        (Verdict::Violated, vec![17]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A read whose whole filter the IR keeps (`complete`) finds a committed
+/// match when there is one: after a hold commits, a later hold of the same
+/// seat with no concurrent run always throws. Without `complete` the read
+/// may miss (a dropped filter), and the promise breaks even with the lock.
+#[test]
+#[ignore = "#39: needs the several-row model (phase B)"]
+fn a_read_whose_whole_filter_is_kept_is_exact() {
+    let mut ir = seats(vec![make_show(), hold(Some(lock_show("seat.showId"))), release()]);
+    let (_, exact) = user_check(&ir);
+    assert_eq!(verdict_of(&exact, "one-active-hold-per-seat").0, Verdict::Holds);
+    // The same read, without `complete`: it may also find nothing.
+    let mut value = serde_json::to_value(&ir).expect("IR to JSON");
+    value["processes"][1]["body"][1]["body"][1]["complete"] = json!(false);
+    ir = serde_json::from_value(value).expect("IR");
+    let (_, loose) = user_check(&ir);
+    assert_eq!(verdict_of(&loose, "one-active-hold-per-seat").0, Verdict::Violated);
+}
+
+/// Symmetry (#23): the runs of a process and the rows of an entity are
+/// interchangeable, so the checker may keep one state per permutation. The
+/// verdicts and the violation's location stay the same, the state count goes
+/// down, and TLC and everystate agree on both counts (`user_check`).
+#[test]
+#[ignore = "#23: needs symmetry in the generator (phase B)"]
+fn symmetry_keeps_the_verdict_and_shrinks_the_states() {
+    // Run `two_rows_can_break_a_promise_over_pairs` and the fixed variant with
+    // `Options { symmetry: false, .. }` and with symmetry on, rows = 3:
+    // same verdicts and locations, strictly fewer states with symmetry.
+    todo!("Options gains the row bound and a symmetry switch in phase B")
+}
+
+/// One row per entity cannot break a promise over two different rows: with
+/// `[check] rows = 1` the pass is a pass within that bound, and the report
+/// says so.
+#[test]
+#[ignore = "#39: needs the several-row model (phase B)"]
+fn a_promise_over_pairs_passes_within_one_row_and_says_so() {
+    todo!("check with rows = 1: Holds, and the report names the row bound")
+}
