@@ -45,6 +45,16 @@ export declare function promise<Row>(name: string, holds: (row: Row) => boolean)
  * the model, which gets smaller and less precise.
  */
 export declare function cut(fn: (...args: never[]) => unknown): void;
+
+/**
+ * A lease on `Row`: a run that writes the time it took the row into `takenAt`
+ * owns it for `ms` milliseconds, or until another run takes it:
+ * `lease<Job>('job-lease', (j) => j.leasedAt, LEASE_MS)`. Two promises follow,
+ * `<name>/after-expiry` (a run takes a row another run holds only once that
+ * lease ran out) and `<name>/fenced` (a run whose lease another run took
+ * writes the row no more). `ms` is a literal or an imported constant.
+ */
+export declare function lease<Row>(name: string, takenAt: (row: Row) => Date | null, ms: number): void;
 "#;
 
 /// What `anabasis init` writes to `anabasis.promises.ts` when there is none.

@@ -1,0 +1,27 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum JobStatus {
+  QUEUED
+  RUNNING
+  DONE
+}
+
+model Job {
+  id         String    @id @default(uuid())
+  kind       String
+  status     JobStatus @default(QUEUED)
+  /// When the worker running the job took it; its lease lasts LEASE_MS from here.
+  leasedAt   DateTime?
+  /// Fencing token: every take adds one, so a worker can tell its lease is gone.
+  leaseToken Int       @default(0)
+  result     String?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+}
