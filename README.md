@@ -30,14 +30,15 @@ Every design decision that conflicts with this contract loses.
 ## Status
 
 v1 targets NestJS + Prisma + Postgres and checks five built-in promises on every
-status enum ([definitions](corpus/README.md#the-promises)).
+status enum ([definitions](corpus/README.md#the-promises)). The scope, stack,
+milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
 
 - **M0, corpus**: done. Seven mini backends with planted bugs, their fixed
   twins, expected verdicts, and scenarios that reproduce every bug on a real
   Postgres. See [`corpus/`](corpus/README.md).
-- **IR**: proposed in [`docs/ir.md`](docs/ir.md), under review.
-- M1 extraction, M2 TLA+ and checking, M3 watch mode, M4 user promises and
-  slicing, M5 trace conformance: not started.
+- **M1, extraction** to the IR in [`docs/ir.md`](docs/ir.md): in progress.
+- M2 TLA+ and checking, M3 watch mode, M4 user promises and slicing, M5 trace
+  conformance: not started.
 
 ## Layout
 
@@ -45,6 +46,7 @@ status enum ([definitions](corpus/README.md#the-promises)).
 crates/anabasis   the CLI (commands are stubs until M1)
 crates/corpus     loads the corpus and checks that its expectations point at real code
 corpus/           the acceptance corpus (TypeScript, pnpm workspace)
+docs/plan.md      scope, stack, milestones, risks, decisions
 docs/ir.md        the intermediate representation
 ```
 

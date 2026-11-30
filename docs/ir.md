@@ -1,11 +1,11 @@
-# IR, version 0 (proposal for review)
+# IR, version 0
 
 The IR is the boundary between the extractor (TypeScript + Prisma schema in) and
 the generator (TLA+ out). It is JSON. The extractor is tested up to the IR, the
 generator from the IR, so both halves can be wrong independently and caught
 independently.
 
-This document proposes the shape, writes it out by hand for two corpus
+This document sets the shape, writes it out by hand for two corpus
 projects, and lists the decisions the corpus forced. Nothing here is
 implemented yet.
 
@@ -380,16 +380,16 @@ a `throw` inside it after a write restores the status written. Promises:
 - `transition-is-guarded`: computed from the IR, no checker needed.
 - `no-dead-state`: from the set of transitions the checker reaches.
 
-## Open decisions
+## Decisions
 
-1. **The transaction rule above.** It replaces "a transaction is one atomic
-   step" from the original pattern table. Recommendation: adopt it; the corpus
-   shows the original rule passes a real bug.
-2. **Prisma schema parser.** `psl` on crates.io is an unrelated crate (the
-   Public Suffix List). Prisma's own parser lives only inside the
-   `prisma-engines` monorepo, so reusing it means a git dependency on that
-   repository. Recommendation: write a small parser for `enum`, `model`, fields
-   and `@default`, which is all v1 reads.
+1. **The transaction rule above** replaces "a transaction is one atomic step"
+   from the original pattern table. Adopted on 2026-11-30.
+2. **Prisma schema parser:** our own, for `enum`, `model`, fields and
+   `@default`. `psl` on crates.io is an unrelated crate (the Public Suffix
+   List), and Prisma's parser lives only inside the `prisma-engines` monorepo.
+   Adopted on 2026-11-30.
 3. **Single-row model.** Enough for the five v1 promises. Promises over many
    rows (M4 counters and sums) will need more than one row; that is a change to
    the generator, not to the IR.
+
+The full decision log is in [`plan.md`](plan.md#decisions).
