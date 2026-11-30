@@ -113,7 +113,7 @@ fn prune(ops: Vec<IOp>, after: bool, in_tx: bool, refs: &HashSet<BindId>) -> (Ve
                     effect = true;
                 }
             }
-            IOp::LockRow { .. } | IOp::LockAdvisory { .. } => out.push(op),
+            IOp::LockRow { .. } | IOp::LockKey { .. } => out.push(op),
             IOp::Throw { .. } => {
                 if after || in_tx {
                     out.push(op);
@@ -488,8 +488,8 @@ impl Render<'_> {
                 at: site.at.clone(),
                 via: site.via.clone(),
             },
-            IOp::LockAdvisory { key, site } => Op::Lock {
-                lock: Lock::Advisory { key: self.key(key) },
+            IOp::LockKey { key, site } => Op::Lock {
+                lock: Lock::Key { key: self.key(key) },
                 at: site.at.clone(),
                 via: site.via.clone(),
             },
@@ -499,7 +499,7 @@ impl Render<'_> {
                 site,
                 body,
             } => Op::Transaction {
-                isolation: isolation.clone(),
+                isolation: *isolation,
                 wrapper: wrapper.clone(),
                 at: site.at.clone(),
                 via: site.via.clone(),
