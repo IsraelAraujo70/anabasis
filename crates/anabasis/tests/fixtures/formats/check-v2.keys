@@ -1,3 +1,13 @@
+.baseline
+.baseline.file
+.baseline.known
+.baseline.new
+.baseline.stale
+.baseline.stale[].entity
+.baseline.stale[].file
+.baseline.stale[].function
+.baseline.stale[].promise
+.baseline.stale[].transition
 .check
 .checker
 .entities
@@ -9,9 +19,12 @@
 .entities[].promises
 .entities[].promises[].findings
 .entities[].promises[].findings[].at
+.entities[].promises[].findings[].baseline
+.entities[].promises[].findings[].function
 .entities[].promises[].findings[].kind
 .entities[].promises[].findings[].state
 .entities[].promises[].findings[].transitions
+.entities[].promises[].findings[].transitions[].baseline
 .entities[].promises[].findings[].transitions[].from
 .entities[].promises[].findings[].transitions[].to
 .entities[].promises[].findings[].transitions[].trace
@@ -32,6 +45,7 @@
 .promises[].entity
 .promises[].findings
 .promises[].findings[].at
+.promises[].findings[].function
 .promises[].findings[].trace
 .promises[].findings[].trace[].at
 .promises[].findings[].trace[].process

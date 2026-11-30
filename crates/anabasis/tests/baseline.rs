@@ -8,9 +8,6 @@
 //!
 //! Each test copies a buggy corpus twin and edits the copy; the corpus itself
 //! carries no baseline, so `check` on a twin still exits 1.
-//!
-//! Phase A of #47: the tests that need the baseline are ignored until phase B
-//! implements it (after the versioned formats of PR #53 are on main).
 
 mod common;
 
@@ -18,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::{BIN, TempDir, edit, require_everystate};
+use common::{BIN, TempDir, copy_project, edit, require_everystate};
 use serde_json::Value;
 
 const BASELINE: &str = "anabasis.baseline.toml";
@@ -32,24 +29,6 @@ fn twin(test: &str, case: &str, variant: &str) -> (TempDir, PathBuf) {
     let to = dir.0.join("app");
     copy_project(&from, &to);
     (dir, to)
-}
-
-fn copy_project(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap_or_else(|e| panic!("{}: {e}", to.display()));
-    for entry in fs::read_dir(from).unwrap_or_else(|e| panic!("{}: {e}", from.display())) {
-        let entry = entry.expect("a directory entry");
-        let name = entry.file_name();
-        if name == "node_modules" || name == "generated" {
-            continue;
-        }
-        let path = entry.path();
-        let target = to.join(&name);
-        if entry.file_type().expect("a file type").is_dir() {
-            copy_project(&path, &target);
-        } else {
-            fs::copy(&path, &target).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        }
-    }
 }
 
 fn anabasis(project: &Path, args: &[&str]) -> Output {
@@ -229,7 +208,6 @@ fn without_a_baseline_a_buggy_twin_exits_1() {
 /// `--update-baseline` writes every finding, named without lines, and then
 /// `check` exits 0 and marks every finding known, with everystate and TLC.
 #[test]
-#[ignore = "phase B of #47"]
 fn a_baseline_with_every_finding_exits_0() {
     let (_dir, app) = twin("all-known", "02-order-ship-cancel", "buggy");
     let baseline = update(&app);
@@ -240,7 +218,8 @@ fn a_baseline_with_every_finding_exits_0() {
     assert_eq!(entries(&baseline), ORDER_FINDINGS);
     let text = fs::read_to_string(app.join(BASELINE)).expect("the baseline");
     assert!(
-        !text.contains("line"),
+        text.lines()
+            .all(|l| !l.starts_with("line") && !l.starts_with("column") && !l.contains(".ts:")),
         "no line numbers in the baseline:\n{text}"
     );
 
@@ -275,7 +254,6 @@ fn a_baseline_with_every_finding_exits_0() {
 
 /// Lines move, the finding stays known: code inserted above both writes.
 #[test]
-#[ignore = "phase B of #47"]
 fn moving_code_keeps_findings_known() {
     let (_dir, app) = twin("moved", "02-order-ship-cancel", "buggy");
     update(&app);
@@ -299,7 +277,6 @@ fn moving_code_keeps_findings_known() {
 /// A violation the baseline does not hold fails the check, and only it is
 /// new: the carrier webhook loses its status filter.
 #[test]
-#[ignore = "phase B of #47"]
 fn a_new_violation_exits_1() {
     let (_dir, app) = twin("new", "02-order-ship-cancel", "buggy");
     update(&app);
@@ -337,7 +314,6 @@ fn a_new_violation_exits_1() {
 /// The transition is part of the name: accepting `CANCELLED -> SHIPPED` at a
 /// write does not accept `DELIVERED -> SHIPPED` at the same write.
 #[test]
-#[ignore = "phase B of #47"]
 fn each_transition_is_accepted_on_its_own() {
     let (_dir, app) = twin("transition", "02-order-ship-cancel", "buggy");
     update(&app);
@@ -362,7 +338,6 @@ fn each_transition_is_accepted_on_its_own() {
 /// Entries count: one entry accepts one finding. A second write with the
 /// same name, in the same function, is new.
 #[test]
-#[ignore = "phase B of #47"]
 fn a_second_write_with_the_same_name_is_new() {
     let (_dir, app) = twin("twice", "02-order-ship-cancel", "buggy");
     update(&app);
@@ -381,7 +356,6 @@ fn a_second_write_with_the_same_name_is_new() {
 /// Renaming the function that holds a write renames its findings: the old
 /// entries are reported as no longer found and the findings are new.
 #[test]
-#[ignore = "phase B of #47"]
 fn a_renamed_function_is_new_and_its_entries_stale() {
     let (_dir, app) = twin("renamed", "02-order-ship-cancel", "buggy");
     update(&app);
@@ -418,7 +392,6 @@ fn a_renamed_function_is_new_and_its_entries_stale() {
 /// check; `--update-baseline` drops them and keeps the other entries'
 /// `reason`.
 #[test]
-#[ignore = "phase B of #47"]
 fn a_fixed_write_leaves_stale_entries_and_update_drops_them() {
     let (_dir, app) = twin("fixed", "02-order-ship-cancel", "buggy");
     update(&app);
@@ -466,7 +439,6 @@ fn a_fixed_write_leaves_stale_entries_and_update_drops_them() {
 
 /// A dead status is named by the status, not by its line in the schema.
 #[test]
-#[ignore = "phase B of #47"]
 fn a_dead_status_is_named_by_the_status() {
     let (_dir, app) = twin("dead", "04-booking-awaiting-payment", "buggy");
     let baseline = update(&app);
@@ -486,7 +458,6 @@ fn a_dead_status_is_named_by_the_status() {
 
 /// A user promise is named `promise/<name>`, as in SARIF.
 #[test]
-#[ignore = "phase B of #47"]
 fn a_user_promise_is_named_with_its_prefix() {
     let (_dir, app) = twin("user", "09-wallet-close-deposit", "buggy");
     let baseline = update(&app);
@@ -506,7 +477,6 @@ fn a_user_promise_is_named_with_its_prefix() {
 /// ones `new`, and every result carries the baseline's name of its finding as
 /// a fingerprint that survives moving code.
 #[test]
-#[ignore = "phase B of #47"]
 fn sarif_carries_the_baseline_state() {
     let (_dir, app) = twin("sarif", "02-order-ship-cancel", "buggy");
     update(&app);
@@ -584,7 +554,6 @@ fn sarif_carries_the_baseline_state() {
 /// `--update-baseline` needs every finding, so it refuses `--changed`; a
 /// baseline of an unknown version is an error, not an empty baseline.
 #[test]
-#[ignore = "phase B of #47"]
 fn bad_input_is_an_error() {
     let (_dir, app) = twin("errors", "02-order-ship-cancel", "buggy");
     let out = anabasis(&app, &["--update-baseline", "--changed", "HEAD"]);

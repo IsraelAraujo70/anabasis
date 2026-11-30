@@ -270,8 +270,9 @@ false alarms, and everystate and TLC agree on every model.
 
 ### Baseline of known findings (#47)
 
-Status: designed, tests written (`tests/baseline.rs`, ignored until it is
-implemented); waits on the versioned formats and SARIF of PR #53.
+Status: done. The file format and the reports are specified in
+[`formats.md`](formats.md#the-baseline-of-known-findings); this section
+keeps the design and the acceptance tests.
 
 A team adopting anabasis on a backend with findings it cannot fix at once
 still wants CI to fail on the next one. `anabasis.baseline.toml`, next to
@@ -365,7 +366,7 @@ entries of what it did not check.
   transitions), so code scanning keeps tracking an alert when its line
   moves. With a baseline, each result has `baselineState`: `unchanged` when
   all it holds is known, else `new`; a known result also has an `external`
-  suppression with the entry's `reason`. Stale entries go in the
+  suppression ("accepted in anabasis.baseline.toml"). Stale entries go in the
   invocation's notifications. The JSON report in the run's properties
   carries the `baseline` section.
 

@@ -9,6 +9,7 @@
 //! model of its own slice.
 
 pub mod adapter;
+pub mod baseline;
 pub mod check;
 mod config;
 pub mod conform;
@@ -32,14 +33,52 @@ pub fn extract(dir: &Path) -> Result<ir::Ir, Report> {
 }
 
 /// Extracts the project at `dir` and checks every promise with `checker`,
-/// keeping the generated models in `out` when given.
+/// keeping the generated models in `out` when given. Each finding is marked
+/// known or new when the project has a baseline ([`baseline`]).
 pub fn check_project(
     dir: &Path,
     checker: check::Checker,
     out: Option<PathBuf>,
 ) -> Result<check::Report, Report> {
-    let Loaded { ir, config, .. } = load(dir)?;
-    check::check(&ir, &options(checker, &config, out)?)
+    let known = baseline::read(dir)?;
+    let mut report = check_all(dir, checker, out)?;
+    if let Some(entries) = known {
+        baseline::apply(&mut report, &entries);
+    }
+    Ok(report)
+}
+
+/// Every finding, each named by the function that holds it.
+fn check_all(
+    dir: &Path,
+    checker: check::Checker,
+    out: Option<PathBuf>,
+) -> Result<check::Report, Report> {
+    let Loaded {
+        ir,
+        config,
+        functions,
+        ..
+    } = load(dir)?;
+    let mut report = check::check(&ir, &options(checker, &config, out)?)?;
+    functions.annotate(&mut report);
+    Ok(report)
+}
+
+/// Like [`check_project`], then rewrites the project's baseline so that it
+/// accepts every finding, keeping the reason of each entry still matched.
+/// The report is marked against the new baseline.
+pub fn update_baseline(
+    dir: &Path,
+    checker: check::Checker,
+    out: Option<PathBuf>,
+) -> Result<check::Report, Report> {
+    let old = baseline::read(dir)?.unwrap_or_default();
+    let mut report = check_all(dir, checker, out)?;
+    let entries = baseline::entries(&report, &old);
+    baseline::write(dir, entries.clone())?;
+    baseline::apply(&mut report, &entries);
+    Ok(report)
 }
 
 /// Like [`check_project`], but checks only the entities whose slice differs
@@ -52,7 +91,13 @@ pub fn check_changed(
     out: Option<PathBuf>,
     rev: &str,
 ) -> Result<check::Report, Report> {
-    let Loaded { ir, config, .. } = load(dir)?;
+    let known = baseline::read(dir)?;
+    let Loaded {
+        ir,
+        config,
+        functions,
+        ..
+    } = load(dir)?;
     let opts = options(checker, &config, out)?;
     let base = git::snapshot(dir, rev)?;
     let read = match &base.incomplete {
@@ -74,6 +119,10 @@ pub fn check_changed(
     let mut report = check::check_since(&ir, &opts, &baseline)?.report;
     report.since = Some(base.commit.clone());
     report.notes = notes;
+    functions.annotate(&mut report);
+    if let Some(entries) = known {
+        baseline::apply(&mut report, &entries);
+    }
     Ok(report)
 }
 
@@ -107,6 +156,7 @@ pub fn conform_project(
         ir,
         config,
         database,
+        ..
     } = load(dir)?;
     let root = dir
         .canonicalize()
@@ -164,11 +214,13 @@ fn instances(config: &config::Config) -> Result<u32, Report> {
     }
 }
 
-/// A project read: its IR, its configuration, and its database adapter.
+/// A project read: its IR, its configuration, its database adapter, and
+/// its named functions.
 struct Loaded {
     ir: ir::Ir,
     config: config::Config,
     database: &'static dyn adapter::Database,
+    functions: baseline::Functions,
 }
 
 fn load(dir: &Path) -> Result<Loaded, Report> {
@@ -177,8 +229,10 @@ fn load(dir: &Path) -> Result<Loaded, Report> {
     check_config(&project)?;
     let promises = promises::read(&project)?;
     let ir = extract::extract(&project, &promises)?;
+    let functions = baseline::Functions::of(&project);
     Ok(Loaded {
         ir,
+        functions,
         database: project.database,
         config: project.config,
     })
