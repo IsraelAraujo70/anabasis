@@ -59,15 +59,9 @@ impl Repo {
         self.git(&["commit", "--quiet", "--allow-empty", "-m", message]);
     }
 
-    /// `anabasis check --changed [rev] --format json`: the exit code and the report.
-    fn check_changed(&self, rev: Option<&str>) -> (i32, Value) {
-        let out = Command::new(BIN)
-            .arg("check")
-            .arg(self.project())
-            .args(["--format", "json", "--changed"])
-            .args(rev)
-            .output()
-            .expect("the binary runs");
+    /// `anabasis check --changed <rev> --format json`: the exit code and the report.
+    fn check_changed(&self, rev: &str) -> (i32, Value) {
+        let out = self.run(rev, "json");
         let report = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
             panic!(
                 "not JSON ({e}): {}{}",
@@ -76,6 +70,14 @@ impl Repo {
             )
         });
         (out.status.code().expect("an exit code"), report)
+    }
+
+    fn run(&self, rev: &str, format: &str) -> std::process::Output {
+        Command::new(BIN)
+            .args(["check", "--changed", rev, "--format", format])
+            .arg(self.project())
+            .output()
+            .expect("the binary runs")
     }
 }
 
@@ -87,7 +89,7 @@ fn plant(file: &Path, (_, from, to): (&str, &str, &str)) {
 fn a_clean_tree_checks_nothing() {
     common::require_everystate();
     let repo = Repo::new("clean");
-    let (code, report) = repo.check_changed(None);
+    let (code, report) = repo.check_changed("HEAD");
     assert_eq!(code, 0, "{report}");
     assert_eq!(entities(&report), Vec::<String>::new());
     assert_eq!(names(&report["unchanged"]), ["Order", "Invoice"]);
@@ -99,7 +101,7 @@ fn an_uncommitted_change_checks_only_the_entity_it_touches() {
     common::require_everystate();
     let repo = Repo::new("uncommitted");
     plant(&repo.file(UNGUARDED_SEND.0), UNGUARDED_SEND);
-    let (code, report) = repo.check_changed(None);
+    let (code, report) = repo.check_changed("HEAD");
     assert_eq!(code, 1, "{report}");
     assert_eq!(entities(&report), ["Invoice"]);
     assert_eq!(verdict(&report, "Invoice", "terminal-is-final"), "violated");
@@ -124,7 +126,7 @@ fn a_branch_is_compared_with_where_it_left_the_base() {
     repo.commit("main moves on, in Order");
     repo.git(&["checkout", "--quiet", "feature"]);
 
-    let (code, report) = repo.check_changed(Some("main"));
+    let (code, report) = repo.check_changed("main");
     assert_eq!(code, 1, "{report}");
     assert_eq!(entities(&report), ["Invoice"]);
     assert_eq!(names(&report["unchanged"]), ["Order"]);
@@ -140,7 +142,7 @@ fn a_base_without_the_project_checks_everything() {
     copy_fixture("two-entities", &repo.project());
     repo.commit("the project");
 
-    let (code, report) = repo.check_changed(Some("HEAD~1"));
+    let (code, report) = repo.check_changed("HEAD~1");
     assert_eq!(code, 0, "{report}");
     assert_eq!(entities(&report), ["Order", "Invoice"]);
     assert_eq!(names(&report["unchanged"]), Vec::<String>::new());
@@ -149,4 +151,40 @@ fn a_base_without_the_project_checks_everything() {
         notes.len() == 1 && notes[0].contains("every entity is checked"),
         "{notes:?}"
     );
+}
+
+/// A submodule is copied as an empty directory, so the base cannot show
+/// what code it held: removing it must not look like no change.
+#[test]
+fn a_base_with_a_submodule_checks_everything() {
+    common::require_everystate();
+    let repo = Repo::new("submodule");
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000,0123456789abcdef0123456789abcdef01234567,app/src/vendor",
+    ]);
+    repo.git(&["commit", "--quiet", "-m", "a submodule in the project"]);
+    repo.git(&["rm", "--quiet", "--cached", "app/src/vendor"]);
+    repo.git(&["commit", "--quiet", "-m", "the submodule is gone"]);
+
+    let (code, report) = repo.check_changed("HEAD~1");
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(entities(&report), ["Order", "Invoice"]);
+    let notes = names(&report["notes"]);
+    assert!(
+        notes.len() == 1 && notes[0].contains("app/src/vendor is a git submodule"),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn the_text_report_names_what_it_did_not_check() {
+    common::require_everystate();
+    let repo = Repo::new("text");
+    let out = repo.run("HEAD", "text");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("not checked: Order, Invoice"), "{text}");
 }

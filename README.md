@@ -61,6 +61,7 @@ anabasis check path/to/project --format json        # the same, every counterexa
 anabasis check path/to/project --out models/        # keep the generated .tla and .cfg
 anabasis check path/to/project --checker tlc        # TLC instead of everystate
 anabasis check path/to/project --changed origin/main # only entities this branch changed
+anabasis check path/to/project --changed HEAD        # only entities uncommitted edits changed
 anabasis watch path/to/project                      # check, then again on every save
 anabasis extract path/to/project                    # the IR, as JSON
 anabasis extract path/to/project --format mermaid   # a state diagram per entity, as Markdown
@@ -71,7 +72,9 @@ The project directory holds `prisma/schema.prisma` and `anabasis.toml`
 project). `check` exits 0 when every promise holds and 1 when one is violated;
 with `--changed` that is about the entities it checked (the branch's changes
 against where it left `origin/main`, uncommitted ones included), so CI needs
-that commit in its clone (`fetch-depth: 0`).
+that commit in its clone (`fetch-depth: 0`). On `main` itself, after a merge,
+`--changed origin/main` compares a commit with itself and checks nothing: run
+the full `check` there.
 It needs [everystate](https://github.com/mattzcarey/everystate)
 (`npm install -g everystate@0.4.4`, or `ANABASIS_EVERYSTATE`); `--checker tlc`
 needs Java and `ANABASIS_TLC_JAR` pointing at `tla2tools.jar`.

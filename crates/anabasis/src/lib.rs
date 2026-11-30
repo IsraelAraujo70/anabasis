@@ -62,20 +62,21 @@ pub fn check_changed(
         out,
     };
     let base = git::snapshot(dir, rev)?;
-    let mut notes = Vec::new();
-    let baseline = match load(&base.project).and_then(|(ir, config)| {
-        let slices = check::slices(&ir, instances(&config)?);
-        Ok(check::Baseline::unchecked(slices))
-    }) {
-        Ok(baseline) => baseline,
-        Err(e) => {
-            notes.push(format!(
-                "the project at {} cannot be read, so every entity is checked: {e}",
-                base.commit
-            ));
-            check::Baseline::default()
-        }
+    let read = match &base.incomplete {
+        Some(why) => Err(miette!("{why}")),
+        None => load(&base.project).and_then(|(ir, config)| {
+            let slices = check::slices(&ir, instances(&config)?);
+            Ok(check::Baseline::unchecked(slices))
+        }),
     };
+    let mut notes = Vec::new();
+    let baseline = read.unwrap_or_else(|e| {
+        notes.push(format!(
+            "the project at {} cannot be read, so every entity is checked: {e}",
+            base.commit
+        ));
+        check::Baseline::default()
+    });
     let mut report = check::check_since(&ir, &opts, &baseline)?.report;
     report.since = Some(base.commit.clone());
     report.notes = notes;

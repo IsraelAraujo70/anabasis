@@ -238,17 +238,6 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<EntityRep
     ))
 }
 
-/// The TLA+ module of each entity, as `check` writes it (before any run).
-pub fn modules(ir: &Ir, instances: u32) -> Vec<(String, String)> {
-    ir.entities
-        .iter()
-        .map(|entity| {
-            let model = model::compile(ir, entity, instances);
-            (tla::module_name(&model), tla::spec(&model))
-        })
-        .collect()
-}
-
 struct WorkDir {
     path: PathBuf,
     remove: bool,

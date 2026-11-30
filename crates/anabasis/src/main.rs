@@ -39,9 +39,9 @@ enum Command {
         #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
         format: ReportFormat,
         /// Check only the entities whose model may differ from the one at
-        /// the merge base of REF and HEAD (uncommitted changes included);
-        /// without REF, from HEAD. Needs the project in a git repository.
-        #[arg(long, value_name = "REF", num_args = 0..=1, default_missing_value = "HEAD")]
+        /// the merge base of REF and HEAD, uncommitted changes included
+        /// (`HEAD` for those alone). Needs the project in a git repository.
+        #[arg(long, value_name = "REF")]
         changed: Option<String>,
     },
     /// Check the project, then check again on every save, only the entities

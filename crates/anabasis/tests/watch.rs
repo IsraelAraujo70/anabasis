@@ -4,8 +4,9 @@
 
 mod common;
 
+use std::fs;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use serde_json::Value;
 /// The M3 bound, per entity checked.
 const PER_ENTITY: Duration = Duration::from_secs(10);
 
-/// `anabasis watch --format json` on a copy of `fixtures/two-entities`.
+/// `anabasis watch` on a copy of `fixtures/two-entities` in `<tmp>/app`.
 struct Watch {
     child: Child,
     lines: Receiver<String>,
@@ -26,14 +27,21 @@ struct Watch {
 }
 
 impl Watch {
+    /// With `--format json`.
     fn start(name: &str) -> Watch {
+        Watch::start_with(name, "json", |_| {})
+    }
+
+    /// `setup` gets the directory above the project before the watch starts.
+    fn start_with(name: &str, format: &str, setup: impl FnOnce(&Path)) -> Watch {
         common::require_everystate();
         let dir = TempDir::new(&format!("watch-{name}"));
-        copy_fixture("two-entities", &dir.0);
+        copy_fixture("two-entities", &dir.0.join("app"));
+        setup(&dir.0);
         let mut child = Command::new(BIN)
             .arg("watch")
-            .arg(&dir.0)
-            .args(["--format", "json"])
+            .arg(dir.0.join("app"))
+            .args(["--format", format])
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
@@ -51,16 +59,32 @@ impl Watch {
     }
 
     fn file(&self, rel: &str) -> PathBuf {
-        self.dir.0.join(rel)
+        self.dir.0.join("app").join(rel)
     }
 
-    /// The next cycle the watch prints.
-    fn next(&self) -> Value {
-        let line = self
-            .lines
+    fn line(&self) -> String {
+        self.lines
             .recv_timeout(Duration::from_secs(60))
-            .expect("the watch printed a cycle within 60 s");
+            .expect("the watch printed within 60 s")
+    }
+
+    /// The next cycle the watch prints, with `--format json`.
+    fn next(&self) -> Value {
+        let line = self.line();
         serde_json::from_str(&line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}"))
+    }
+
+    /// The text printed up to the first line that contains `needle`.
+    fn text_until(&self, needle: &str) -> String {
+        let mut text = String::new();
+        loop {
+            let line = self.line();
+            text.push_str(&line);
+            text.push('\n');
+            if line.contains(needle) {
+                return text;
+            }
+        }
     }
 }
 
@@ -138,6 +162,69 @@ fn a_save_that_does_not_parse_is_reported_and_the_watch_goes_on() {
     assert_eq!(
         verdict(&fixed["report"], "Order", "terminal-is-final"),
         "violated"
+    );
+}
+
+/// Import resolution may read a `tsconfig.json` above the project.
+#[test]
+fn a_tsconfig_above_the_project_is_watched() {
+    let watch = Watch::start_with("parent-tsconfig", "json", |dir| {
+        fs::write(dir.join("tsconfig.json"), "{}\n").expect("write tsconfig.json");
+    });
+    watch.next();
+    fs::write(
+        watch.dir.0.join("tsconfig.json"),
+        "{ \"compilerOptions\": {} }\n",
+    )
+    .expect("edit tsconfig.json");
+    let next = watch.next();
+    let changed = names(&next["changed"]);
+    assert!(
+        changed.len() == 1 && changed[0].ends_with("/tsconfig.json"),
+        "{next}"
+    );
+    assert_eq!(names(&next["checked"]), Vec::<String>::new());
+}
+
+/// The generated Prisma client is not the project's code, also while the
+/// schema that says where it is does not parse.
+#[test]
+fn a_broken_schema_does_not_bring_back_the_generated_client() {
+    let watch = Watch::start_with("broken-schema", "json", |dir| {
+        let generated = dir.join("app/src/generated/prisma");
+        fs::create_dir_all(&generated).expect("create the client directory");
+        fs::write(generated.join("client.ts"), "export {};\n").expect("write the client");
+    });
+    watch.next();
+    let schema = watch.file("prisma/schema.prisma");
+    edit(&schema, "enum OrderStatus {", "enum OrderStatus");
+    let broken = watch.next();
+    assert_eq!(
+        names(&broken["changed"]),
+        ["prisma/schema.prisma"],
+        "{broken}"
+    );
+    assert!(broken["error"].is_string(), "{broken}");
+}
+
+#[test]
+fn the_text_output_shows_what_was_checked_again() {
+    let watch = Watch::start_with("text", "text", |_| {});
+    let first = watch.text_until("Invoice (");
+    assert!(first.starts_with("watching "), "{first}");
+    assert!(first.contains("Order ("), "{first}");
+
+    let (file, from, to) = UNGUARDED_SEND;
+    edit(&watch.file(file), from, to);
+    let second = watch.text_until("Order (unchanged)");
+    assert!(second.contains(&format!("── changed: {file}")), "{second}");
+    assert!(
+        second.contains("terminal-is-final         violated"),
+        "{second}"
+    );
+    assert!(
+        second.contains("Order (unchanged): nothing violated"),
+        "{second}"
     );
 }
 

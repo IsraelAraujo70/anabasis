@@ -215,12 +215,17 @@ process puts its statements in the caller's slice.
 
 - `watch` keeps the slice and the report of every entity from the last
   cycle that read the project; a save that does not parse is reported and
-  leaves them as they were. An unchanged entity keeps its report.
+  leaves them as they were. An unchanged entity keeps its report. It watches
+  the sources, the schema, `anabasis.toml`, every `.json` file in the
+  project, and the `tsconfig*.json` and `package.json` of the directories
+  above it; a file a `tsconfig.json` extends from elsewhere (a sibling
+  directory) is not watched.
 - `check --changed REF` compares with the project at the merge base of REF
   and `HEAD` (where the branch left REF), read from a copy of the whole tree
   at that commit. Unchanged entities are not checked and not reported, only
   listed: the base's verdicts are not known. When the base cannot be read
-  (no project there, a parse error), every entity is checked.
+  (no project there, a parse error, a git submodule inside the project,
+  whose code the copy does not hold), every entity is checked.
 
 ## Limits
 
