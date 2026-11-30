@@ -69,7 +69,40 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
   ([`docs/formats.md`](docs/formats.md)) and a [`CHANGELOG.md`](CHANGELOG.md);
   `check --format sarif` puts each violation on its TypeScript line in
   GitHub code scanning, counterexample included.
-  What comes after is in [`docs/roadmap.md`](docs/roadmap.md).
+- **v1.0, distribution**: in review. Prebuilt binaries per platform on
+  GitHub Releases, `cargo install anabasis`, an npm package that brings the
+  binary and a pinned everystate, and a GitHub Action
+  ([what ends it](docs/roadmap.md#distribution-and-the-action-15-16-17)).
+  Nothing is published yet.
+
+What comes after is in [`docs/roadmap.md`](docs/roadmap.md).
+
+## Install
+
+Not published yet: these work once the first release is tagged.
+
+```sh
+npm install -D anabasis                 # the binary for your platform, and everystate pinned
+cargo install anabasis --locked         # or from source; then npm install -g everystate@0.4.4
+```
+
+Or take an archive from [GitHub Releases](https://github.com/IsraelAraujo70/anabasis/releases)
+and check it against `SHA256SUMS`. In CI, the Action runs `check --changed`
+on pull requests and the full `check` on everything else:
+
+```yaml
+on: [pull_request, push]
+jobs:
+  anabasis:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # --changed needs the base commit
+      - uses: IsraelAraujo70/anabasis@v1.0.0
+        with:
+          project: path/to/project
+```
 
 ## Usage
 
@@ -172,6 +205,8 @@ not or a query is outside the IR, 2 on an error.
 ```text
 crates/anabasis   the CLI, the extractor (`extract`), the model checking (`check`) and trace conformance (`conform`)
 crates/corpus     loads the corpus and checks that its expectations point at real code
+npm/              the npm package: a launcher, one package per platform binary
+action.yml        the GitHub Action
 corpus/           the acceptance corpus (TypeScript, pnpm workspace)
 docs/plan.md      scope, stack, milestones, risks, decisions
 docs/roadmap.md   the phases after M4, in order, with what ends each one

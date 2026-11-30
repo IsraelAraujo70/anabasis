@@ -6,6 +6,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+readme = "README.md"
+homepage = "https://github.com/IsraelAraujo70/anabasis"
+documentation = "https://github.com/IsraelAraujo70/anabasis#readme"
+keywords = ["tla-plus", "model-checking", "formal-verification", "prisma", "nestjs"]
+categories = ["command-line-utilities", "development-tools"]
+# Only what the binary needs: the tests read the corpus and stored traces,
+# which stay in the repository.
+include = ["src/**/*.rs", "assets/anabasis.trace.ts", "README.md", "LICENSE"]
 
 [dependencies]
 clap.workspace = true
