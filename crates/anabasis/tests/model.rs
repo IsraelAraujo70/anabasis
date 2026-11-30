@@ -1934,10 +1934,10 @@ fn a_lock_taken_after_the_read_protects_nothing_the_code_tested() {
             let mut inner = vec![lock.clone()];
             inner.extend(read);
             inner.push(write);
-            body.push(tx("ReadCommitted", 12, inner));
+            body.push(tx("read_committed", 12, inner));
         } else {
             body.extend(read);
-            body.push(tx("ReadCommitted", 12, vec![lock.clone(), write]));
+            body.push(tx("read_committed", 12, vec![lock.clone(), write]));
         }
         process("Acct.debit", 10, body)
     };
