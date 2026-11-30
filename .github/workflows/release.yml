@@ -1,0 +1,374 @@
+name: Release
+
+# A `v*` tag pushed to the repository builds every target, tests the npm
+# package on every platform, and then (only then) creates the GitHub Release
+# and publishes the crate and the npm packages.
+#
+# Anything else is a dry run: `workflow_dispatch`, and pull requests that
+# touch what this workflow packs. The same builds and tests run, the archives
+# and npm tarballs are uploaded only as workflow artifacts, and no job that
+# holds a secret or writes to the repository runs: those jobs require a push
+# of a tag.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - npm/**
+      - Cargo.toml
+      - Cargo.lock
+      - crates/anabasis/Cargo.toml
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            version=$(node npm/scripts/versions.mjs --tag "$GITHUB_REF_NAME")
+          else
+            version=$(node npm/scripts/versions.mjs)
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      # The gate refuses a tag that is not the version.
+      - name: A tag out of step with the version is refused
+        run: |
+          if node npm/scripts/versions.mjs --tag v0.0.0-not-this-one; then
+            echo "versions.mjs accepted a wrong tag" >&2
+            exit 1
+          fi
+
+  build:
+    needs: version
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: x86_64-pc-windows-msvc, os: windows-2025 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No build cache: a released binary is built from the tagged source only.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked --target "$TARGET" -p anabasis
+      # Every target is built on a runner of its own architecture, so each
+      # binary runs here before it is packed.
+      - name: The binary runs and reports its version
+        run: |
+          exe=target/$TARGET/release/anabasis
+          [ "$RUNNER_OS" = Windows ] && exe=$exe.exe
+          out=$("$exe" --version)
+          echo "$out"
+          [ "$out" = "anabasis $VERSION" ]
+      - name: Pack
+        run: |
+          sha() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+          name=anabasis; [ "$RUNNER_OS" = Windows ] && name=anabasis.exe
+          stem=anabasis-$VERSION-$TARGET
+          mkdir -p "dist/bin/$TARGET" "dist/archive/$stem"
+          cp "target/$TARGET/release/$name" "dist/bin/$TARGET/"
+          (cd "dist/bin/$TARGET" && sha "$name" > "$name.sha256")
+          cp "target/$TARGET/release/$name" LICENSE README.md "dist/archive/$stem/"
+          cd dist/archive
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a -bd "$stem.zip" "$stem" >/dev/null
+            sha "$stem.zip" > "$stem.zip.sha256"
+          else
+            tar czf "$stem.tar.gz" "$stem"
+            sha "$stem.tar.gz" > "$stem.tar.gz.sha256"
+          fi
+          rm -r "$stem"
+          cat ./*.sha256 "../bin/$TARGET/$name.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  # Collects the archives, checks each against the SHA-256 its build recorded,
+  # and writes SHA256SUMS: what the GitHub Release will carry.
+  checksums:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          path: dist
+          merge-multiple: true
+      - name: Verify and write SHA256SUMS
+        working-directory: dist/archive
+        run: |
+          sha256sum -c ./*.sha256
+          count=$(ls ./*.sha256 | wc -l)
+          [ "$count" = 5 ] || { echo "expected 5 archives, found $count" >&2; exit 1; }
+          cat ./*.sha256 > SHA256SUMS
+          rm ./*.sha256
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/archive/
+          if-no-files-found: error
+
+  # `cargo install anabasis` builds what `cargo publish` uploads: this packs
+  # the crate and builds it from the package alone.
+  crate:
+    needs: version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: cargo package --list --locked -p anabasis
+      - run: cargo publish --dry-run --locked -p anabasis
+
+  npm-pack:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          path: dist
+          merge-multiple: true
+      # The gate refuses a binary that is not the one its build recorded, and
+      # a missing one, before packing anything.
+      - name: A binary with the wrong checksum is refused
+        run: |
+          cp -r dist/bin "$RUNNER_TEMP/tampered"
+          printf 'x' >> "$RUNNER_TEMP/tampered/x86_64-unknown-linux-musl/anabasis"
+          if node npm/scripts/pack.mjs --binaries "$RUNNER_TEMP/tampered" --out "$RUNNER_TEMP/tampered-out"; then
+            echo "pack.mjs packed a tampered binary" >&2
+            exit 1
+          fi
+          [ ! -e "$RUNNER_TEMP/tampered-out" ] || { echo "pack.mjs left output behind" >&2; exit 1; }
+      - name: A missing binary is refused
+        run: |
+          cp -r dist/bin "$RUNNER_TEMP/partial"
+          rm -r "$RUNNER_TEMP/partial/aarch64-apple-darwin"
+          if node npm/scripts/pack.mjs --binaries "$RUNNER_TEMP/partial" --out "$RUNNER_TEMP/partial-out"; then
+            echo "pack.mjs packed a set with a binary missing" >&2
+            exit 1
+          fi
+      - run: node npm/scripts/pack.mjs --binaries dist/bin --out npm-dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-tarballs
+          path: npm-dist/*.tgz
+          if-no-files-found: error
+
+  # On a clean runner of each platform (no Rust toolchain used, no everystate
+  # installed): install the tarballs into an empty directory and check a
+  # corpus case through `npx`.
+  npm-test:
+    needs: [version, npm-pack]
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, os: ubuntu-24.04 }
+          - { platform: linux-arm64, os: ubuntu-24.04-arm }
+          - { platform: darwin-x64, os: macos-15-intel }
+          - { platform: darwin-arm64, os: macos-15 }
+          - { platform: win32-x64, os: windows-2025 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      CASE: corpus/cases/02-order-ship-cancel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: corpus/cases/02-order-ship-cancel
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/tarballs
+      - name: Nothing of anabasis or everystate is installed
+        run: |
+          for tool in anabasis everystate; do
+            if command -v "$tool"; then echo "$tool is already installed" >&2; exit 1; fi
+          done
+      - name: Install the tarballs into an empty directory
+        run: |
+          mkdir "$RUNNER_TEMP/clean" && cd "$RUNNER_TEMP/clean"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund \
+            "$RUNNER_TEMP/tarballs/anabasis-$VERSION.tgz" \
+            "$RUNNER_TEMP/tarballs/anabasis-$PLATFORM-$VERSION.tgz"
+          [ "$(npx anabasis --version)" = "anabasis $VERSION" ]
+      - name: npx anabasis check finds the planted bug
+        run: |
+          cd "$RUNNER_TEMP/clean"
+          set +e
+          npx anabasis check "$GITHUB_WORKSPACE/$CASE/buggy" > out.txt
+          code=$?
+          set -e
+          cat out.txt
+          [ "$code" = 1 ] || { echo "expected exit 1, got $code" >&2; exit 1; }
+          grep -E '^  terminal-is-final +violated' out.txt
+      - name: npx anabasis check passes the fixed twin
+        run: |
+          cd "$RUNNER_TEMP/clean"
+          npx anabasis check "$GITHUB_WORKSPACE/$CASE/fixed"
+      - name: Without the platform package, the launcher says so
+        run: |
+          mkdir "$RUNNER_TEMP/no-binary" && cd "$RUNNER_TEMP/no-binary"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund --omit=optional "$RUNNER_TEMP/tarballs/anabasis-$VERSION.tgz"
+          set +e
+          npx anabasis --version 2> err.txt
+          code=$?
+          set -e
+          cat err.txt
+          [ "$code" = 2 ] || { echo "expected exit 2, got $code" >&2; exit 1; }
+          grep -F "anabasis-$PLATFORM" err.txt
+
+  # Everything below runs only on a pushed `v*` tag, after every test above
+  # passed. The `release` environment holds the publishing secrets; require a
+  # reviewer on it to approve each release.
+  github-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [version, checksums, crate, npm-test]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/anabasis-*
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" release/* --verify-tag --generate-notes \
+              --title "anabasis $VERSION" --repo "$GITHUB_REPOSITORY"
+          fi
+
+  publish-crate:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [version, github-release]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: cargo publish (skipped when this version is already on crates.io)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          status=$(curl -s -o /dev/null -w '%{http_code}' -A 'anabasis-release (github actions)' \
+            "https://crates.io/api/v1/crates/anabasis/$VERSION")
+          if [ "$status" = 200 ]; then
+            echo "anabasis $VERSION is already on crates.io"
+          else
+            cargo publish --locked -p anabasis
+          fi
+
+  publish-npm:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [version, github-release]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-tarballs
+          path: npm-dist
+      # The platform packages first: `anabasis` names them, so they must exist
+      # when it appears. A version already published is skipped, so a rerun
+      # after a partial failure finishes the set.
+      - name: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          for name in anabasis-linux-x64 anabasis-linux-arm64 anabasis-darwin-x64 anabasis-darwin-arm64 anabasis-win32-x64 anabasis; do
+            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+              echo "$name@$VERSION is already published"
+            else
+              npm publish --provenance --access public "npm-dist/$name-$VERSION.tgz"
+            fi
+          done
