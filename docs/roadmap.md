@@ -270,7 +270,7 @@ false alarms, and everystate and TLC agree on every model.
 
 #### #44, constant lookup tables
 
-Status: phase A (corpus case and model tests written; extractor waits on #28).
+Status: done (case 36, `extract/lookup.rs`; how it reads in [`ir.md`](ir.md#constant-tables)).
 
 A module-level `const` typed `Record<K, V>` (or an object literal with only
 literal keys) whose values are statuses, enum members, numbers or arrays of
@@ -295,9 +295,11 @@ when all of these hold:
   has goes without that branch.
 - `for ... of` over a looked-up array runs once per element of that key's
   value; `.length` of it is that value's length, an integer for promises.
-- A table the extractor cannot read (spread, computed key, a value it cannot
-  evaluate, mutated anywhere) is `uncovered` with its file and line, and an
-  index into it is unknown, as any value the extractor cannot evaluate.
+- A table the extractor cannot trust (a spread, a value that runs code,
+  changed in memory anywhere, directly or through an alias of one of its
+  arrays) is not split on: an index into it is unknown, and the statement
+  that uses it is `uncovered` with its file and line, as any value the
+  extractor cannot evaluate.
 - Corpus case `36-workflow-plan`: `finish` writes `OUTCOME_STATUS[outcome]`
   and creates `NEXT_STEPS[step.type]`. The buggy twin creates them on any
   outcome and breaks `no-dependents-before-done` (`status = DONE or

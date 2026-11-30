@@ -1,6 +1,15 @@
 import { PrismaPg } from '@prisma/adapter-pg';
 import { describe, expect, it } from 'vitest';
-import { compile, connectSql, databaseUrl, history, type Sql, traced, traceRun } from '../../harness/src/index.js';
+import {
+  compile,
+  connectSql,
+  databaseUrl,
+  expectConformance,
+  history,
+  type Sql,
+  traced,
+  traceRun,
+} from '../../harness/src/index.js';
 import { PrismaClient as BuggyClient } from './buggy/src/generated/prisma/client.js';
 import { PrismaService as BuggyPrismaService } from './buggy/src/prisma/prisma.service.js';
 import { StepsModule as BuggyStepsModule } from './buggy/src/steps/steps.module.js';
@@ -177,6 +186,7 @@ describe('every step succeeds', () => {
   });
 });
 
-// M5 conformance needs the extractor to read OUTCOME_STATUS and NEXT_STEPS
-// (#44, phase B): until then the extracted IR writes an unknown status here.
-it.todo('the traces conform to the models');
+// M5: both traces conform to their own twin's models; the buggy run, read
+// against the fixed twin's model, leaves it where a failed step counts a
+// dependent the fixed model never creates.
+it('the traces conform to the models', () => expectConformance(CASE, 'leaves'));
