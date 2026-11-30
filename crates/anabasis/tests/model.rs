@@ -1030,7 +1030,7 @@ fn a_value_past_the_range_still_breaks_the_promise() {
     assert!(
         notes
             .iter()
-            .any(|n| n.contains("compares with -100, -50, outside the range")),
+            .any(|n| n.contains("compares with -100, -50, which the range")),
         "{notes:?}"
     );
 }
@@ -1200,4 +1200,72 @@ fn a_promise_no_row_in_the_range_keeps_is_an_error() {
         Err(e) => e.to_string(),
     };
     assert!(err.contains("nothing could be checked"), "{err}");
+}
+
+/// An uncommitted value that leaves the range cannot be followed to its
+/// commit, so the promise is checked on it there (line 12). From a balance
+/// of 3, the debit stays in the range and the commit breaks it (line 13).
+#[test]
+fn an_uncommitted_value_past_the_range_is_checked_where_it_leaves() {
+    let ir = acct(
+        vec![floor("bal-floor", 0)],
+        vec![
+            process("Acct.open", 1, vec![acct_create(json!(0), 2)]),
+            process(
+                "Acct.batch",
+                10,
+                vec![tx(
+                    "ReadCommitted",
+                    11,
+                    vec![
+                        acct_write(json!("any"), json!([]), json!({"sub": 5}), 12),
+                        acct_write(json!("any"), json!([]), json!({"add": 1}), 13),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Violated, vec![12, 13]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A declared range wider than the usual limit still widens to a literal at
+/// its edge: `amt > 50` needs 51 in `[0, 50]`.
+#[test]
+fn a_literal_at_the_edge_of_a_wide_declared_range_is_covered() {
+    let ir = acct(
+        vec![floor("bal-floor", 0)],
+        vec![
+            process("Acct.open", 1, vec![acct_create(json!(0), 2)]),
+            process(
+                "Acct.fee",
+                10,
+                vec![
+                    json!({"op": "if", "cond": cmp(json!("amt"), ">", json!(50)), "at": at(11),
+                            "then": [acct_write(json!("any"), json!([]), json!({"sub": 1}), 12)]}),
+                ],
+            ),
+        ],
+    );
+    let report = check::check(
+        &ir,
+        &Options {
+            checker: Checker::everystate(),
+            instances: check::DEFAULT_INSTANCES,
+            values: (0, 50),
+            out: None,
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        report.promises[0].verdict,
+        Verdict::Violated,
+        "{}",
+        check::report::render(&report)
+    );
 }

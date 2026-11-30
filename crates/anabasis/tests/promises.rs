@@ -271,3 +271,71 @@ fn init_writes_the_declarations_and_keeps_the_promises() {
     let ir = anabasis::extract(&fresh.0).unwrap_or_else(|e| panic!("{e:?}"));
     assert!(ir.promises.is_empty());
 }
+
+/// A type re-exported under another name is followed to the model it names.
+#[test]
+fn a_re_exported_model_type_is_the_model_it_names() {
+    let dir = project(
+        "re-export",
+        "import type { Shelf } from './src/types.js';\n\
+         import { promise } from './anabasis.js';\n\
+         promise<Shelf>('open', (o) => o.status === 'OPEN');\n",
+    );
+    fs::write(
+        dir.0.join("src/types.ts"),
+        "export type { Order as Shelf } from './generated/prisma/client.js';\n",
+    )
+    .expect("write types.ts");
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(ir.promises[0].entity, "Order");
+}
+
+/// A class field written by code the extractor cannot name as a writer (an
+/// aliased `Object.assign`, or `this` handed to a library) is any value.
+#[test]
+fn a_field_written_through_an_alias_or_a_library_is_any_value() {
+    let bumps = [
+        "const assign = Object.assign;\n    assign(this, { step: 1 });",
+        "set(this, 'step', 1);",
+        "const assign = Object.assign;\n    const self = this;\n    assign(self, { step: 1 });",
+    ];
+    for (i, bump) in bumps.iter().enumerate() {
+        let dir = project(
+            &format!("field-{i}"),
+            "import type { Stock } from './src/generated/prisma/client.js';\n\
+             import { promise } from './anabasis.js';\n\
+             promise<Stock>('units-never-negative', (s) => s.units >= 0);\n",
+        );
+        fs::write(
+            dir.0.join("src/step.controller.ts"),
+            format!(
+                "import {{ Controller, Injectable, Param, Post }} from '@nestjs/common';\n\
+                 import {{ set }} from 'lodash-es';\n\
+                 import {{ PrismaService }} from './prisma.service.js';\n\n\
+                 @Injectable()\n\
+                 export class Step {{\n  step = 0;\n  bump() {{\n    {bump}\n  }}\n}}\n\n\
+                 @Controller('step')\n\
+                 export class StepController {{\n\
+                 \x20 constructor(private readonly prisma: PrismaService, private readonly s: Step) {{}}\n\
+                 \x20 @Post(':id')\n\
+                 \x20 take(@Param('id') id: string) {{\n\
+                 \x20   return this.prisma.stock.update({{ where: {{ id }}, data: {{ units: {{ decrement: this.s.step }} }} }});\n\
+                 \x20 }}\n}}\n"
+            ),
+        )
+        .expect("write the controller");
+        let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+        let body = &ir
+            .processes
+            .iter()
+            .find(|p| p.id == "StepController.take")
+            .expect("take")
+            .body;
+        let json = serde_json::to_value(body).expect("JSON");
+        assert_eq!(
+            json[0]["set"]["units"],
+            serde_json::json!("?"),
+            "`{bump}`: {json}"
+        );
+    }
+}

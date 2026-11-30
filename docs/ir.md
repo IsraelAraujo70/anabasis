@@ -324,7 +324,7 @@ Each of these becomes the operation shown plus an `uncovered` entry:
 | a statement on the client inside a transaction (it runs outside it) | `havoc` |
 | an object or array changed after it was built (`list.push(...)`, `delete where.status`), handed to other code, or copied while it holds other objects | treated as unknown: a `data` becomes a write of `"unknown"`, a filter `"any"`, a list in a test `"opaque"` |
 | a property written in memory anywhere in the project (`x.status = ...`, `delete x.id`, `Object.assign`, a computed key), or a read or input handed to code that may change it | values of that property are not trusted: a status test becomes `"opaque"`, a row name through it `"?"`, an object that could gain it unknown |
-| a class field the code assigns anywhere (`this.step = ...`, `this.step++`), instance or static | not its initial value: unknown (a database handle it starts with is kept) |
+| a class field the code assigns anywhere (`this.step = ...`, `this.step++`), instance or static, or any field once `this` is handed to a call (`set(this, 'step', 1)`) or a writer like `Object.assign` is taken as a value | not its initial value: unknown (a database handle it starts with is kept) |
 | a value chosen at run time (a `?:`, a `??` fallback, a reassignment) that may be the client, a delegate or a function that reaches the database | `havoc` of every entity when called |
 | a `$transaction` started inside another one (it runs on its own connection) | `havoc` of every entity |
 | database work whose promise is not awaited where it starts (`const p = prisma.order.update(...)`, no `await`) | `havoc` of every entity |

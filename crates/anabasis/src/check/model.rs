@@ -55,7 +55,7 @@ pub struct Model {
     /// The numeric fields the model tracks (only for a user promise).
     pub nums: Vec<String>,
     /// The range values take: the declared one, widened to every literal of
-    /// the model and its promise (and one past it), up to [`MAX_SPAN`].
+    /// the model and its promise (and one past it), within a limit.
     pub values: (i64, i64),
     /// Literals the range could not be widened to.
     pub beyond: Vec<i64>,
@@ -2168,10 +2168,11 @@ pub fn key_label(key: &Key) -> String {
 }
 
 /// The range `declared` widened to each of `lits` and one past it, as far as
-/// [`MAX_SPAN`] allows; the literals left outside.
+/// [`MAX_SPAN`] (or the declared width and a little more, when that is wider)
+/// allows; the literals left without both neighbours in the range.
 fn widen(declared: (i64, i64), lits: &[i64]) -> ((i64, i64), Vec<i64>) {
     let (mut lo, mut hi) = declared;
-    let mut beyond = BTreeSet::new();
+    let limit = MAX_SPAN.max(declared.1.saturating_sub(declared.0).saturating_add(4));
     let mut sorted: Vec<i64> = lits.to_vec();
     // Nearest literals first, so a far one does not crowd out near ones.
     sorted.sort_by_key(|n| {
@@ -2179,12 +2180,16 @@ fn widen(declared: (i64, i64), lits: &[i64]) -> ((i64, i64), Vec<i64>) {
     });
     for n in sorted {
         let (l, h) = (lo.min(n.saturating_sub(1)), hi.max(n.saturating_add(1)));
-        if h.saturating_sub(l) <= MAX_SPAN {
+        if h.saturating_sub(l) <= limit {
             (lo, hi) = (l, h);
-        } else if n < lo || n > hi {
-            beyond.insert(n);
         }
     }
+    // A literal needs its neighbours too: `x > 30` is never true in ..30.
+    let beyond: BTreeSet<i64> = lits
+        .iter()
+        .copied()
+        .filter(|n| n.saturating_sub(1) < lo || n.saturating_add(1) > hi)
+        .collect();
     ((lo, hi), beyond.into_iter().collect())
 }
 

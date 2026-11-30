@@ -785,6 +785,20 @@ fn action_text(model: &Model, proc: &Proc, action: &Action) -> String {
             "ev",
             format!("{} \\cup PromEv({before}, {after}, {at})", s.ev),
         );
+        if has_vals(model) && model.has_tx {
+            // An uncommitted value that leaves the range cannot be followed to
+            // its commit: if it breaks the promise, that counts as breaking it
+            // here (the run may commit it as it is).
+            s.ev = s.bind(
+                "ev",
+                format!(
+                    "{ev} \\cup (IF InRange({vs}) THEN {{}} ELSE PromEv({before}, {st}, {vs}, {at}))",
+                    ev = s.ev,
+                    vs = s.vals,
+                    st = s.st
+                ),
+            );
+        }
         if has_vals(model) {
             // A value outside the range ends the exploration here, once the
             // step has said what it broke.

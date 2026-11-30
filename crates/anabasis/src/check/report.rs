@@ -402,7 +402,7 @@ pub fn promise_report(
     if !model.beyond.is_empty() {
         let (lo, hi) = model.values;
         notes.push(format!(
-            "the code or the promise compares with {}, outside the range {lo}..{hi}: a test against it may never go both ways; widen `[check] values` in anabasis.toml to cover it",
+            "the code or the promise compares with {}, which the range {lo}..{hi} does not cover with a value on each side: a test against it may never go both ways; widen `[check] values` in anabasis.toml to cover it",
             model
                 .beyond
                 .iter()

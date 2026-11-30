@@ -203,8 +203,10 @@ impl<'a> Reader<'_, 'a> {
                         .get()
                         .and_then(|rid| self.file.semantic.scoping().get_reference(rid).symbol_id())
                         .and_then(|symbol| self.file.imports.get(&symbol));
-                    match import.map(|i| &i.name) {
-                        Some(ImportName::Named(original)) => original.clone(),
+                    match import.map(|i| (&i.specifier, &i.name)) {
+                        Some((specifier, ImportName::Named(original))) => {
+                            self.exported_model(specifier, original, r.span)?
+                        }
                         Some(_) => {
                             return Err(self.error(
                                 r.span,
@@ -285,6 +287,46 @@ impl<'a> Reader<'_, 'a> {
             at: self.loc(call.span),
             holds,
         })
+    }
+
+    /// The name a type imported as `name` from `specifier` has where it is
+    /// declared, following re-exports through the project's files (the
+    /// generated client is not one of them: there the name is the model's).
+    fn exported_model(&self, specifier: &str, name: &str, span: Span) -> Result<String, Report> {
+        use crate::project::Export;
+        let mut file = self.project.resolve_from_root(specifier);
+        let mut name = name.to_owned();
+        for _ in 0..16 {
+            let Some(f) = file else {
+                return Ok(name);
+            };
+            let source = &self.project.files[f];
+            let next = match source.exports.get(&name) {
+                Some(Export::From {
+                    specifier,
+                    name: ImportName::Named(n),
+                }) => Some((specifier.clone(), n.clone())),
+                Some(Export::Local(symbol)) => match source.imports.get(symbol) {
+                    Some(crate::project::Import {
+                        specifier,
+                        name: ImportName::Named(n),
+                    }) => Some((specifier.clone(), n.clone())),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some((spec, n)) = next else {
+                return Err(self.error(
+                    span,
+                    format!(
+                        "`{name}` is not a Prisma model's type: import it from the generated client"
+                    ),
+                ));
+            };
+            file = self.project.resolve(f, &spec);
+            name = n;
+        }
+        Err(self.error(span, "too many re-exports to follow"))
     }
 
     fn expr(&self, row: &Row<'_>, e: &'a Expression<'a>) -> Result<Expr, Report> {

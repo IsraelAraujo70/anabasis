@@ -208,10 +208,13 @@ rules above with these changes.
   creates starts with any status and values that keep it.
 - **The range.** The declared range is widened to every integer literal of
   the model and its promise, and one past it (a test `qty < 5` needs 5, a
-  promise `units > 2` needs 3), as long as it stays at most 32 wide; a
-  literal it cannot reach is named in a note. A step whose new value leaves
-  the range is reported once as a note, and its state is not explored
-  further, after the promise has been checked on the exact value. A pass is a
+  promise `units > 2` needs 3), as long as it stays at most 32 wide (or the
+  declared width plus 4, when that is more); a literal it cannot cover with
+  a value on each side is named in a note. A step whose new value leaves the
+  range is reported once as a note, and its state is not explored further,
+  after the promise has been checked on the exact value: on the committed
+  row, and, when the value is uncommitted, on the row as the transaction
+  leaves it (the run cannot be followed to its commit, which may keep it). A pass is a
   pass within the range, as it is within the instance bound. When no row in
   the range keeps the promise, the model has no state: that is an error, not
   a pass.

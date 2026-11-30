@@ -27,6 +27,9 @@ pub(crate) struct WriteSet {
     props: HashSet<String>,
     /// Properties written through `this`.
     fields: HashSet<String>,
+    /// `this` handed to code that may write any of its fields
+    /// (`set(this, 'step', 1)`).
+    any_field: bool,
     /// Some write whose property the extractor cannot name.
     dynamic: bool,
 }
@@ -48,7 +51,7 @@ impl WriteSet {
     /// Whether a class field with this name may be written somewhere,
     /// through `this` or not.
     pub fn writes_field(&self, field: &str) -> bool {
-        self.writes(field) || self.fields.contains(field)
+        self.writes(field) || self.any_field || self.fields.contains(field)
     }
 }
 
@@ -154,17 +157,49 @@ impl<'a> Visit<'a> for Finder {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        // Writes whose property is data: Object.assign, defineProperty, Reflect.set.
-        if let Some(m) = it.callee.get_inner_expression().as_member_expression()
-            && let Some(name) = m.static_property_name().and_then(|n| n.as_str())
+        // `this` handed to any call (a library's `set`, an aliased
+        // `Object.assign`) may get any field written.
+        if it
+            .arguments
+            .iter()
+            .any(|a| matches!(a.as_expression(), Some(Expression::ThisExpression(_))))
         {
-            let object = m.object();
-            let writer = (object.is_specific_id("Object")
+            self.0.any_field = true;
+        }
+        walk::walk_call_expression(self, it);
+    }
+
+    fn visit_new_expression(&mut self, it: &oxc_ast::ast::NewExpression<'a>) {
+        if it
+            .arguments
+            .iter()
+            .any(|a| matches!(a.as_expression(), Some(Expression::ThisExpression(_))))
+        {
+            self.0.any_field = true;
+        }
+        walk::walk_new_expression(self, it);
+    }
+
+    fn visit_member_expression(&mut self, it: &MemberExpression<'a>) {
+        // Writes whose property is data: Object.assign, defineProperty,
+        // Reflect.set, called or taken as a value (`const assign =
+        // Object.assign`), also through `globalThis.Object`.
+        if let Some(name) = it.static_property_name().and_then(|n| n.as_str()) {
+            let object = it.object().get_inner_expression();
+            let is = |global: &str| {
+                object.is_specific_id(global)
+                    || object
+                        .as_member_expression()
+                        .and_then(|m| m.static_property_name())
+                        .and_then(|n| n.as_str())
+                        == Some(global)
+            };
+            let writer = (is("Object")
                 && matches!(
                     name,
                     "assign" | "defineProperty" | "defineProperties" | "setPrototypeOf"
                 ))
-                || (object.is_specific_id("Reflect")
+                || (is("Reflect")
                     && matches!(
                         name,
                         "set" | "defineProperty" | "deleteProperty" | "setPrototypeOf"
@@ -173,6 +208,6 @@ impl<'a> Visit<'a> for Finder {
                 self.0.dynamic = true;
             }
         }
-        walk::walk_call_expression(self, it);
+        walk::walk_member_expression(self, it);
     }
 }
