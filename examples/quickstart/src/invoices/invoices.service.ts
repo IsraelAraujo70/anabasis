@@ -25,7 +25,7 @@ export class InvoicesService {
   /** Records the customer's payment of an issued invoice. */
   async pay(id: string) {
     const paid = await this.prisma.invoice.updateMany({
-      where: { id, status: { not: InvoiceStatus.DRAFT } },
+      where: { id, status: InvoiceStatus.ISSUED },
       data: { status: InvoiceStatus.PAID },
     });
     if (paid.count === 0) {
