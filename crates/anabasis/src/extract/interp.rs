@@ -32,8 +32,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.bind_function_decl(f);
             }
         }
-        for stmt in stmts {
-            self.exec(stmt);
+        self.exec_seq(stmts);
+    }
+
+    /// Runs statements in order; at a statement that looks up a constant
+    /// table by an unknown key, the rest runs once per key (`lookup`).
+    pub(crate) fn exec_seq(&mut self, stmts: &'a [Statement<'a>]) {
+        for i in 0..stmts.len() {
+            if self.exec_split(&stmts[i..]) {
+                return;
+            }
+            self.exec(&stmts[i]);
         }
     }
 
@@ -53,6 +62,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Statement::BlockStatement(b) => self.exec_block(&b.body),
             Statement::IfStatement(s) => {
                 let test = self.eval(&s.test);
+                // A test on constants runs one side only.
+                if let Value::Bool(b) = test {
+                    if b {
+                        self.exec(&s.consequent);
+                    } else if let Some(alt) = &s.alternate {
+                        self.exec(alt);
+                    }
+                    return;
+                }
                 let cond = self.to_cond(&test);
                 let then = self.capture(|x| x.exec(&s.consequent));
                 let otherwise = self.capture(|x| {
@@ -208,7 +226,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return Value::Unknown;
         }
         match &value {
-            Value::Object(_) | Value::Array(_) if self.escapes(file, symbol, is_deep(&value)) => {
+            Value::Object(_) | Value::Array(_) if self.escapes(file, symbol, nesting(&value)) => {
                 if self.value_reaches_db(&value) {
                     Value::Reaching(Rc::new(vec![value]))
                 } else {
@@ -355,6 +373,24 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     fn exec_for_of(&mut self, s: &'a ForOfStatement<'a>) {
         let source = self.eval(&s.right);
+        // A constant array: one body per element, in order. A `break` or
+        // `continue` ends its own iteration only, which allows more runs
+        // than the code has, never fewer.
+        if let Value::Array(items) = &source
+            && items.len() <= super::lookup::MAX_UNROLL
+            && let ForStatementLeft::VariableDeclaration(d) = &s.left
+            && let Some(d) = d.declarations.first()
+        {
+            for item in items.iter() {
+                self.bind_pattern(&d.id, item.clone());
+                let exit = self.fresh_id();
+                self.frame_mut().breakables.push((exit, true));
+                let body = self.capture(|x| x.exec(&s.body));
+                self.frame_mut().breakables.pop();
+                self.block.extend(ops::eliminate_exits(body, exit));
+            }
+            return;
+        }
         let (source_bind, entity, has_status, nums) = match &source {
             Value::Rows {
                 bind,
@@ -514,7 +550,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Expression::UnaryExpression(u) => {
                 let v = self.eval(&u.argument);
                 match u.operator {
-                    UnaryOperator::LogicalNot => Value::Cond(self.to_cond(&v).not()),
+                    UnaryOperator::LogicalNot => match v {
+                        Value::Bool(b) => Value::Bool(!b),
+                        v => Value::Cond(self.to_cond(&v).not()),
+                    },
                     UnaryOperator::Void => Value::Undefined,
                     UnaryOperator::UnaryNegation => match v {
                         Value::Num(n) => Value::Num(-n),
@@ -666,6 +705,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     fn eval_conditional(&mut self, c: &'a ConditionalExpression<'a>, awaited: bool) -> Value<'a> {
         let test = self.eval(&c.test);
+        if let Value::Bool(b) = test {
+            let taken = if b { &c.consequent } else { &c.alternate };
+            return self.eval_forward(taken, awaited);
+        }
         let cond = self.to_cond(&test);
         let mut tv = Value::Unknown;
         let then = self.capture(|x| tv = x.eval_forward(&c.consequent, awaited));
@@ -780,6 +823,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     fn binary(&self, op: BinaryOperator, left: &Value<'a>, right: &Value<'a>) -> Value<'a> {
         use BinaryOperator as B;
+        let equality = match op {
+            B::StrictEquality => Some((true, false)),
+            B::Equality => Some((false, false)),
+            B::StrictInequality => Some((true, true)),
+            B::Inequality => Some((false, true)),
+            _ => None,
+        };
+        if let Some((strict, negated)) = equality
+            && let Some(equal) = super::lookup::const_equal(left, right, strict)
+        {
+            return Value::Bool(equal != negated);
+        }
         match op {
             B::StrictEquality => Value::Cond(self.equality(left, right, true)),
             B::Equality => Value::Cond(self.equality(left, right, false)),
@@ -1065,7 +1120,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             MemberExpression::ComputedMemberExpression(c) => {
                 let object = self.eval(&c.object);
-                match self.eval(&c.expression) {
+                let key = self.eval(&c.expression);
+                if let Some(v) = self.chosen_lookup(&object, &key) {
+                    return v;
+                }
+                match key {
                     Value::Str(key) => self.member(&object, &key),
                     Value::Num(n) => match &object {
                         Value::Array(items) if n >= 0.0 && n.fract() == 0.0 => {
@@ -2417,12 +2476,13 @@ fn is_sql_fragment(e: &Expression<'_>) -> bool {
 }
 
 /// An object or array that holds objects or arrays.
-fn is_deep(v: &Value<'_>) -> bool {
-    let inner = |v: &Value<'_>| matches!(v, Value::Object(_) | Value::Array(_));
+/// Levels of objects and arrays in a value: 0 for a primitive, 1 for an
+/// array of strings, 2 for an object of such arrays.
+fn nesting(v: &Value<'_>) -> u32 {
     match v {
-        Value::Object(o) => o.props.iter().any(|(_, v)| inner(v)),
-        Value::Array(items) => items.iter().any(inner),
-        _ => false,
+        Value::Object(o) => 1 + o.props.iter().map(|(_, v)| nesting(v)).max().unwrap_or(0),
+        Value::Array(items) => 1 + items.iter().map(nesting).max().unwrap_or(0),
+        _ => 0,
     }
 }
 

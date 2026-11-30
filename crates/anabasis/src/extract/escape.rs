@@ -33,16 +33,19 @@ const MUTATING_METHODS: [&str; 14] = [
 ];
 
 impl<'a> Extractor<'_, 'a> {
-    /// The object or array bound to `symbol` may be changed or aliased. A
-    /// `deep` value (one holding objects or arrays) also escapes through any
-    /// copy or element that exposes what it holds. Importers of an exported
-    /// binding count as references.
-    pub(crate) fn escapes(&self, file: FileId, symbol: SymbolId, deep: bool) -> bool {
+    /// The object or array bound to `symbol` may be changed or aliased.
+    /// `nest` is how many levels of objects or arrays the value has (1 for
+    /// an array of strings, 2 for an object of such arrays): each property
+    /// read goes one level down, a primitive cannot be changed, and a value
+    /// holding containers also escapes through any copy or element that
+    /// exposes what it holds. Importers of an exported binding count as
+    /// references.
+    pub(crate) fn escapes(&self, file: FileId, symbol: SymbolId, nest: u32) -> bool {
         let semantic = &self.p.files[file].semantic;
         let here = semantic
             .scoping()
             .get_resolved_references(symbol)
-            .any(|r| r.is_write() || value_escapes(self.p, semantic, r.node_id(), deep, 0));
+            .any(|r| r.is_write() || value_escapes(self.p, semantic, r.node_id(), nest, 0));
         if here {
             return true;
         }
@@ -77,7 +80,7 @@ impl<'a> Extractor<'_, 'a> {
                 if sem
                     .scoping()
                     .get_resolved_references(*local)
-                    .any(|r| r.is_write() || value_escapes(self.p, sem, r.node_id(), deep, 0))
+                    .any(|r| r.is_write() || value_escapes(self.p, sem, r.node_id(), nest, 0))
                 {
                     return true;
                 }
@@ -110,16 +113,15 @@ impl<'a> Extractor<'_, 'a> {
 
 /// Whether the value produced at `node` can be changed or aliased by what
 /// uses it.
-fn value_escapes(
-    p: &Project<'_>,
-    sem: &Semantic<'_>,
-    node: NodeId,
-    deep: bool,
-    depth: u32,
-) -> bool {
+fn value_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, nest: u32, depth: u32) -> bool {
     if depth > 32 {
         return true;
     }
+    // A primitive handed on cannot be changed through the copy.
+    if nest == 0 {
+        return false;
+    }
+    let deep = nest >= 2;
     let nodes = sem.nodes();
     let span = nodes.kind(node).span();
     let parent = nodes.parent_id(node);
@@ -134,21 +136,21 @@ fn value_escapes(
         | AstKind::TSTypeAssertion(_)
         | AstKind::AwaitExpression(_)
         | AstKind::ChainExpression(_)
-        | AstKind::LogicalExpression(_) => value_escapes(p, sem, parent, deep, depth + 1),
+        | AstKind::LogicalExpression(_) => value_escapes(p, sem, parent, nest, depth + 1),
         AstKind::ConditionalExpression(c) => {
-            c.test.span() != span && value_escapes(p, sem, parent, deep, depth + 1)
+            c.test.span() != span && value_escapes(p, sem, parent, nest, depth + 1)
         }
         AstKind::SequenceExpression(s) => {
             s.expressions.last().is_some_and(|e| e.span() == span)
-                && value_escapes(p, sem, parent, deep, depth + 1)
+                && value_escapes(p, sem, parent, nest, depth + 1)
         }
         AstKind::StaticMemberExpression(m) => {
-            m.object.span() == span && member_escapes(p, sem, parent, deep, depth + 1)
+            m.object.span() == span && member_escapes(p, sem, parent, nest, depth + 1)
         }
         AstKind::ComputedMemberExpression(m) => {
-            m.object.span() == span && member_escapes(p, sem, parent, deep, depth + 1)
+            m.object.span() == span && member_escapes(p, sem, parent, nest, depth + 1)
         }
-        AstKind::PrivateFieldExpression(_) => member_escapes(p, sem, parent, deep, depth + 1),
+        AstKind::PrivateFieldExpression(_) => member_escapes(p, sem, parent, nest, depth + 1),
         AstKind::CallExpression(c) => c.callee.span() != span && !safe_call(p, c),
         AstKind::ObjectProperty(prop) => {
             prop.value.span() == span
@@ -165,6 +167,21 @@ fn value_escapes(
         }
         // Iterating hands out the elements.
         AstKind::ForOfStatement(_) | AstKind::ForInStatement(_) => deep,
+        // `const next = TABLE[key]`: an alias, as safe as what its own
+        // references do with it.
+        AstKind::VariableDeclarator(d) if d.init.as_ref().is_some_and(|i| i.span() == span) => {
+            match d
+                .id
+                .get_binding_identifier()
+                .and_then(|id| id.symbol_id.get())
+            {
+                Some(alias) => sem
+                    .scoping()
+                    .get_resolved_references(alias)
+                    .any(|r| r.is_write() || value_escapes(p, sem, r.node_id(), nest, depth + 1)),
+                None => true,
+            }
+        }
         AstKind::TemplateLiteral(_) => matches!(
             nodes.kind(nodes.parent_id(parent)),
             AstKind::TaggedTemplateExpression(_)
@@ -190,12 +207,13 @@ fn member_escapes(
     p: &Project<'_>,
     sem: &Semantic<'_>,
     node: NodeId,
-    deep: bool,
+    nest: u32,
     depth: u32,
 ) -> bool {
     if member_written(sem, node, depth) {
         return true;
     }
+    let deep = nest >= 2;
     let nodes = sem.nodes();
     let span = nodes.kind(node).span();
     let parent = nodes.parent_id(node);
@@ -210,13 +228,14 @@ fn member_escapes(
             )
         }
         AstKind::StaticMemberExpression(m) if m.object.span() == span => {
-            member_escapes(p, sem, parent, deep, depth + 1)
+            member_escapes(p, sem, parent, nest.saturating_sub(1), depth + 1)
         }
         AstKind::ComputedMemberExpression(m) if m.object.span() == span => {
-            member_escapes(p, sem, parent, deep, depth + 1)
+            member_escapes(p, sem, parent, nest.saturating_sub(1), depth + 1)
         }
-        // A nested object handed on can be changed through the alias.
-        _ => value_escapes(p, sem, node, deep, depth + 1),
+        // A nested object handed on can be changed through the alias; the
+        // property read is one level down.
+        _ => value_escapes(p, sem, node, nest.saturating_sub(1), depth + 1),
     }
 }
 

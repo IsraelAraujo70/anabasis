@@ -1912,8 +1912,7 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
 // folds the rest of the run with that key's value, so a later test of the
 // looked-up value is decided per branch instead of being opaque. These tests
 // pin, on hand-written IR, what that split must keep: the value written and
-// the count of rows created stay together on each branch. Sketch of phase A,
-// in the current IR; ported to the neutral IR (#28) in phase B.
+// the count of rows created stay together on each branch (corpus case 36).
 
 /// `Step`: PENDING, RUNNING, DONE, FAILED (DONE and FAILED terminal), with
 /// the `Int` field `deps` (how many steps it created when it finished) and
@@ -1925,7 +1924,7 @@ fn steps(processes: Vec<Value>) -> Ir {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 3,
+        "ir": 4,
         "entities": [{
             "name": "Step",
             "status": {"field": "status", "enum": "StepStatus", "at": "prisma/schema.prisma:20:3"},
@@ -1993,7 +1992,7 @@ fn finish(gated: bool, outcome_status: &[Option<&str>]) -> Value {
     process(
         "StepsService.finish",
         26,
-        vec![tx("ReadCommitted", 27, split(by_outcome, 30))],
+        vec![tx("read_committed", 27, split(by_outcome, 30))],
     )
 }
 
@@ -2042,7 +2041,7 @@ fn a_lookup_joined_over_its_values_loses_the_tie_and_false_alarms() {
         "StepsService.finish",
         26,
         vec![tx(
-            "ReadCommitted",
+            "read_committed",
             27,
             split(
                 ["DONE", "FAILED", "PENDING"]

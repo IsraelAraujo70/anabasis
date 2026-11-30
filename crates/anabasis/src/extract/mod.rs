@@ -14,6 +14,7 @@
 mod escape;
 mod finalize;
 mod interp;
+mod lookup;
 mod ops;
 mod prisma;
 mod sql;
@@ -124,6 +125,8 @@ pub(crate) struct Extractor<'p, 'a> {
     pub pending_name: Option<String>,
     /// Whether the expression being evaluated is awaited (see `eval`).
     pub awaited: bool,
+    /// The keys the run is split on, and what each branch chose (`lookup`).
+    pub(crate) choices: lookup::Choices,
 }
 
 pub fn extract(project: &Project<'_>, promises: &Promises) -> Result<Ir, miette::Report> {
@@ -235,6 +238,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             next_id: 0,
             pending_name: None,
             awaited: false,
+            choices: lookup::Choices::default(),
         }
     }
 

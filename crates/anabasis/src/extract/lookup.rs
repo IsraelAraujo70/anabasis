@@ -1,0 +1,396 @@
+//! Constant lookup tables (#44): `OUTCOME_STATUS[outcome]`,
+//! `NEXT_STEPS[step.type]`.
+//!
+//! A module-level object whose values are plain data (strings, numbers,
+//! booleans, arrays and objects of them) is a table. Indexed by a literal it
+//! folds to that key's value, as any object does. Indexed by a value the IR
+//! does not hold (an input, a field of a read), the run is split on the key:
+//! the rest of the block runs once per key of the table, under an opaque
+//! `if`, with every lookup by that same key folded to the chosen key's value.
+//! So two lookups by the same key, and a later test of what they returned,
+//! stay tied to each other instead of each being "any value".
+//!
+//! A TypeScript type is no promise at run time: unless the database
+//! guarantees the key (a required enum field of a read, or a status, whose
+//! every value the table has), one more branch is the key missing from the
+//! table, where every lookup by it is `undefined`.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use oxc_ast::ast::{
+    ArrayExpressionElement, ComputedMemberExpression, Expression, ObjectPropertyKind, Statement,
+};
+
+use super::Extractor;
+use super::ops::{BindId, ICond, IOp, Name, Root};
+use super::value::Value;
+
+/// What a run is split on: the key's value.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ChoiceKey {
+    Name(Name),
+    Status(BindId),
+}
+
+/// Which key the current branch took.
+#[derive(Debug, Clone)]
+pub(crate) enum Choice {
+    Key(String),
+    /// None of these keys.
+    Miss(Rc<Vec<String>>),
+}
+
+/// Splits are nested at most this deep, on tables of at most this many keys;
+/// past that a lookup by an unknown key is an unknown value, as before.
+const MAX_DEPTH: u32 = 3;
+const MAX_KEYS: usize = 16;
+/// `for ... of` over a constant array is unrolled up to this length.
+pub(crate) const MAX_UNROLL: usize = 16;
+
+#[derive(Default)]
+pub(crate) struct Choices {
+    pub chosen: HashMap<ChoiceKey, Choice>,
+    pub depth: u32,
+}
+
+/// A split the statement asks for: the key, the table's keys, and whether
+/// the key may miss the table.
+struct Split {
+    at: oxc_span::Span,
+    key: ChoiceKey,
+    keys: Vec<String>,
+    miss: bool,
+}
+
+impl<'p, 'a> Extractor<'p, 'a> {
+    /// Runs `stmts` (the rest of a block, from the statement that looks up a
+    /// table) split on the first lookup by an unknown key. Returns false,
+    /// having run nothing, when there is none.
+    pub(crate) fn exec_split(&mut self, stmts: &'a [Statement<'a>]) -> bool {
+        if self.choices.depth >= MAX_DEPTH {
+            return false;
+        }
+        let Some(first) = stmts.first() else {
+            return false;
+        };
+        let mut lookups = Vec::new();
+        self.stmt_lookups(first, &mut lookups);
+        let Some(split) = lookups.into_iter().find_map(|c| self.split_of(c)) else {
+            return false;
+        };
+        let mut alternatives: Vec<Choice> = split.keys.iter().cloned().map(Choice::Key).collect();
+        if split.miss {
+            alternatives.push(Choice::Miss(Rc::new(split.keys.clone())));
+        }
+        self.choices.depth += 1;
+        let branches: Vec<Vec<IOp>> = alternatives
+            .into_iter()
+            .map(|choice| {
+                self.choices.chosen.insert(split.key.clone(), choice);
+                let ops = self.capture(|x| x.exec_seq(stmts));
+                self.choices.chosen.remove(&split.key);
+                ops
+            })
+            .collect();
+        self.choices.depth -= 1;
+        if branches.iter().all(Vec::is_empty) {
+            return true;
+        }
+        let site = self.site(split.at);
+        let mut chain = branches;
+        let mut rest = chain.pop().unwrap_or_default();
+        while let Some(then) = chain.pop() {
+            rest = vec![IOp::If {
+                cond: ICond::Opaque,
+                site: site.clone(),
+                then,
+                otherwise: rest,
+            }];
+        }
+        self.block.extend(rest);
+        true
+    }
+
+    /// The value of `table[key]` under the current choices, when `key` is a
+    /// value the run was split on.
+    pub(crate) fn chosen_lookup(&self, table: &Value<'a>, key: &Value<'a>) -> Option<Value<'a>> {
+        let choice = self.choices.chosen.get(&choice_key(key)?)?;
+        let Value::Object(obj) = table else {
+            return Some(Value::Unknown);
+        };
+        Some(match choice {
+            Choice::Key(k) => obj.get(k),
+            Choice::Miss(missed)
+                if !obj.opaque && obj.props.iter().all(|(k, _)| missed.contains(k)) =>
+            {
+                Value::Undefined
+            }
+            Choice::Miss(_) => Value::Unknown,
+        })
+    }
+
+    fn split_of(&mut self, c: &'a ComputedMemberExpression<'a>) -> Option<Split> {
+        if !pure_shape(&c.object) || !pure_shape(&c.expression) {
+            return None;
+        }
+        let (table, key) = self.silently(|x| (x.eval(&c.object), x.eval(&c.expression)));
+        let key = choice_key(&key)?;
+        if self.choices.chosen.contains_key(&key) {
+            return None;
+        }
+        let Value::Object(obj) = &table else {
+            return None;
+        };
+        if obj.opaque || obj.props.is_empty() || !obj.props.iter().all(|(_, v)| plain(v)) {
+            return None;
+        }
+        let mut keys: Vec<String> = Vec::new();
+        for (k, _) in &obj.props {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+        if keys.len() > MAX_KEYS {
+            return None;
+        }
+        let miss = !self.key_is_covered(&key, &keys);
+        Some(Split {
+            at: c.span,
+            key,
+            keys,
+            miss,
+        })
+    }
+
+    /// Whether the database guarantees the key is one of `keys`.
+    fn key_is_covered(&self, key: &ChoiceKey, keys: &[String]) -> bool {
+        match key {
+            ChoiceKey::Status(bind) => self.binds[*bind]
+                .entity
+                .is_some_and(|e| self.ents[e].states.iter().all(|s| keys.contains(s))),
+            ChoiceKey::Name(name) => match (&name.root, name.path.as_slice()) {
+                (Root::Bind(bind), [field]) => self.binds[*bind].entity.is_some_and(|e| {
+                    let schema = &self.p.schema;
+                    schema.models[self.ents[e].model]
+                        .field(field)
+                        .is_some_and(|f| {
+                            !f.optional
+                                && !f.list
+                                && schema
+                                    .enum_def(&f.ty)
+                                    .is_some_and(|d| d.values.iter().all(|(v, _)| keys.contains(v)))
+                        })
+                }),
+                _ => false,
+            },
+        }
+    }
+
+    /// Evaluates without keeping anything it emitted. Only for expressions
+    /// of `pure_shape`, which emit nothing.
+    fn silently<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let awaited = std::mem::replace(&mut self.awaited, false);
+        let mut out = None;
+        self.capture(|x| out = Some(f(x)));
+        self.awaited = awaited;
+        out.expect("ran")
+    }
+
+    /// The lookups `stmt` evaluates itself (not those of nested blocks or
+    /// functions, which split when they run), innermost first.
+    fn stmt_lookups(
+        &mut self,
+        stmt: &'a Statement<'a>,
+        out: &mut Vec<&'a ComputedMemberExpression<'a>>,
+    ) {
+        match stmt {
+            Statement::ExpressionStatement(s) => self.expr_lookups(&s.expression, out),
+            Statement::VariableDeclaration(d) => {
+                for d in &d.declarations {
+                    if let Some(init) = &d.init {
+                        self.expr_lookups(init, out);
+                    }
+                }
+            }
+            Statement::ReturnStatement(s) => {
+                if let Some(e) = &s.argument {
+                    self.expr_lookups(e, out);
+                }
+            }
+            Statement::ThrowStatement(s) => self.expr_lookups(&s.argument, out),
+            Statement::IfStatement(s) => self.expr_lookups(&s.test, out),
+            Statement::SwitchStatement(s) => self.expr_lookups(&s.discriminant, out),
+            Statement::ForOfStatement(s) => self.expr_lookups(&s.right, out),
+            _ => {}
+        }
+    }
+
+    fn expr_lookups(
+        &mut self,
+        e: &'a Expression<'a>,
+        out: &mut Vec<&'a ComputedMemberExpression<'a>>,
+    ) {
+        match e {
+            Expression::ComputedMemberExpression(c) => {
+                self.expr_lookups(&c.object, out);
+                self.expr_lookups(&c.expression, out);
+                out.push(c);
+            }
+            Expression::StaticMemberExpression(s) => self.expr_lookups(&s.object, out),
+            Expression::CallExpression(c) => {
+                self.expr_lookups(&c.callee, out);
+                for a in &c.arguments {
+                    if let Some(e) = a.as_expression() {
+                        self.expr_lookups(e, out);
+                    }
+                }
+            }
+            Expression::NewExpression(n) => {
+                for a in &n.arguments {
+                    if let Some(e) = a.as_expression() {
+                        self.expr_lookups(e, out);
+                    }
+                }
+            }
+            Expression::AwaitExpression(a) => self.expr_lookups(&a.argument, out),
+            Expression::ParenthesizedExpression(p) => self.expr_lookups(&p.expression, out),
+            Expression::TSAsExpression(t) => self.expr_lookups(&t.expression, out),
+            Expression::TSSatisfiesExpression(t) => self.expr_lookups(&t.expression, out),
+            Expression::TSNonNullExpression(t) => self.expr_lookups(&t.expression, out),
+            Expression::TSTypeAssertion(t) => self.expr_lookups(&t.expression, out),
+            Expression::ConditionalExpression(c) => {
+                self.expr_lookups(&c.test, out);
+                // A test the extractor decides picks the side that runs.
+                let taken = if pure_shape(&c.test) {
+                    match self.silently(|x| x.eval(&c.test)) {
+                        Value::Bool(b) => Some(b),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if taken != Some(false) {
+                    self.expr_lookups(&c.consequent, out);
+                }
+                if taken != Some(true) {
+                    self.expr_lookups(&c.alternate, out);
+                }
+            }
+            Expression::LogicalExpression(l) => {
+                self.expr_lookups(&l.left, out);
+                self.expr_lookups(&l.right, out);
+            }
+            Expression::BinaryExpression(b) => {
+                self.expr_lookups(&b.left, out);
+                self.expr_lookups(&b.right, out);
+            }
+            Expression::UnaryExpression(u) => self.expr_lookups(&u.argument, out),
+            Expression::AssignmentExpression(a) => self.expr_lookups(&a.right, out),
+            Expression::SequenceExpression(s) => {
+                for e in &s.expressions {
+                    self.expr_lookups(e, out);
+                }
+            }
+            Expression::ObjectExpression(o) => {
+                for p in &o.properties {
+                    match p {
+                        ObjectPropertyKind::ObjectProperty(p) => self.expr_lookups(&p.value, out),
+                        ObjectPropertyKind::SpreadProperty(s) => {
+                            self.expr_lookups(&s.argument, out)
+                        }
+                        ObjectPropertyKind::MethodProperty(_) => {}
+                    }
+                }
+            }
+            Expression::ArrayExpression(a) => {
+                for element in &a.elements {
+                    match element {
+                        ArrayExpressionElement::SpreadElement(s) => {
+                            self.expr_lookups(&s.argument, out)
+                        }
+                        other => {
+                            if let Some(e) = other.as_expression() {
+                                self.expr_lookups(e, out);
+                            }
+                        }
+                    }
+                }
+            }
+            Expression::TemplateLiteral(t) => {
+                for e in &t.expressions {
+                    self.expr_lookups(e, out);
+                }
+            }
+            Expression::ChainExpression(c) => {
+                if let Some(oxc_ast::ast::MemberExpression::ComputedMemberExpression(m)) =
+                    c.expression.as_member_expression()
+                {
+                    self.expr_lookups(&m.object, out);
+                    self.expr_lookups(&m.expression, out);
+                    out.push(m);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The key a run can be split on.
+fn choice_key(key: &Value<'_>) -> Option<ChoiceKey> {
+    match key {
+        Value::Name(n) => Some(ChoiceKey::Name(n.clone())),
+        Value::Status(b) => Some(ChoiceKey::Status(*b)),
+        _ => None,
+    }
+}
+
+/// Data a table may hold: nothing that runs or reaches the database.
+fn plain(v: &Value<'_>) -> bool {
+    match v {
+        Value::Str(_) | Value::Num(_) | Value::Bool(_) | Value::Null | Value::Undefined => true,
+        Value::Array(items) => items.iter().all(plain),
+        Value::Object(o) => !o.opaque && o.props.iter().all(|(_, v)| plain(v)),
+        _ => false,
+    }
+}
+
+/// An expression whose evaluation runs nothing: literals, names, property
+/// accesses and operators on them.
+pub(crate) fn pure_shape(e: &Expression<'_>) -> bool {
+    match e {
+        Expression::Identifier(_)
+        | Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_) => true,
+        Expression::StaticMemberExpression(s) => pure_shape(&s.object),
+        Expression::ComputedMemberExpression(c) => {
+            pure_shape(&c.object) && pure_shape(&c.expression)
+        }
+        Expression::ParenthesizedExpression(p) => pure_shape(&p.expression),
+        Expression::TSAsExpression(t) => pure_shape(&t.expression),
+        Expression::TSNonNullExpression(t) => pure_shape(&t.expression),
+        Expression::UnaryExpression(u) => pure_shape(&u.argument),
+        Expression::BinaryExpression(b) => pure_shape(&b.left) && pure_shape(&b.right),
+        Expression::LogicalExpression(l) => pure_shape(&l.left) && pure_shape(&l.right),
+        _ => false,
+    }
+}
+
+/// `a === b` (or `==`) when both sides are constants; `None` otherwise.
+pub(crate) fn const_equal(left: &Value<'_>, right: &Value<'_>, strict: bool) -> Option<bool> {
+    use Value as V;
+    Some(match (left, right) {
+        (V::Str(a), V::Str(b)) => a == b,
+        (V::Num(a), V::Num(b)) => a == b,
+        (V::Bool(a), V::Bool(b)) => a == b,
+        (V::Null, V::Null) | (V::Undefined, V::Undefined) => true,
+        (V::Null, V::Undefined) | (V::Undefined, V::Null) => !strict,
+        (V::Str(_) | V::Num(_) | V::Bool(_), V::Null | V::Undefined)
+        | (V::Null | V::Undefined, V::Str(_) | V::Num(_) | V::Bool(_)) => false,
+        // Mixed types: strict is false; loose may coerce.
+        (V::Str(_) | V::Num(_) | V::Bool(_), V::Str(_) | V::Num(_) | V::Bool(_)) if strict => false,
+        _ => return None,
+    })
+}
