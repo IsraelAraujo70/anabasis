@@ -342,8 +342,9 @@ by the same name stay tied, and so does a later test of what they returned.
 A TypeScript type is no promise at run time, so one more branch takes a key
 the table lacks, where the lookup is `undefined` (and Prisma leaves a field
 set to `undefined` alone: that write has no `to`). Only a key the database
-guarantees goes without it: a status, or a required enum field of a read,
-whose every value the table has.
+guarantees goes without it: a required status, or a required enum field of
+a read, whose every value the table has. That trusts the code to
+type-check: a read whose `select` leaves the field out cannot name it.
 
 On the way, an equality of two constants (`"DONE" === "DONE"`, `undefined
 === "DONE"`) is decided, and an `if` or `?:` on it runs one side only; a
