@@ -52,7 +52,7 @@ pub fn check_entities(
     out: Option<PathBuf>,
     names: &[String],
 ) -> Result<check::Report, Report> {
-    let (ir, config) = load(dir)?;
+    let Loaded { ir, config, .. } = load(dir)?;
     let opts = options(checker, &config, out)?;
     let slices = check::slices(&ir, opts.instances, opts.values);
     let known: std::collections::BTreeSet<&str> =
