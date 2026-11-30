@@ -66,11 +66,7 @@ impl Failure {
     /// A failure the model shows: a statement that found no row it must
     /// find (`update`, `findUniqueOrThrow`), or the code throwing.
     pub fn modeled(&self) -> bool {
-        match self.code.as_deref() {
-            Some("P2025") => true,
-            Some(_) => false,
-            None => !self.name.starts_with("Prisma"),
-        }
+        crate::adapter::prisma::failure_is_modeled(&self.name, self.code.as_deref())
     }
 }
 

@@ -2,6 +2,12 @@
 //! generator. `docs/ir.md` describes every field and the rules behind it; this
 //! module is its executable form.
 //!
+//! The IR names no framework, ORM or database: an entity is a kind of record
+//! with a state field, a transaction has a standard isolation level, a lock
+//! is on a row or on a key. What the stack supplies (NestJS entry points,
+//! Prisma's schema and calls, Postgres' SQL and semantics) is translated into
+//! these terms by the adapters in `crate::adapter`.
+//!
 //! The JSON shape is part of the contract (expected IRs in the corpus are
 //! compared against it), so the small enums below serialize through explicit
 //! representation types instead of serde's defaults.
@@ -12,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,8 +33,9 @@ pub struct Ir {
     pub uncovered: Vec<Uncovered>,
 }
 
-/// A Prisma model with a `status` field typed by an enum, or one a user
-/// promise names.
+/// A kind of record (a table, a model) whose rows have a state field taking
+/// one of a fixed list of values, or one a user promise names. The
+/// data-access adapter says which records and fields these are.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entity {
@@ -37,17 +44,17 @@ pub struct Entity {
     pub status: Option<StatusField>,
     /// In enum order.
     pub states: Vec<State>,
-    /// From `@default(...)` on the status field.
+    /// The state a create gives the row when it names none (the schema's
+    /// default).
     pub default: Option<String>,
     /// From `anabasis.toml`.
     pub terminal: Vec<String>,
     /// Unique fields whose value is drawn at random when the row is created
-    /// (`@default(uuid())`, `cuid()`, `nanoid()`, `ulid()`) and that no create
-    /// in the code sets: no run can name the row by them before a create made
-    /// it. In schema order.
+    /// and that no create in the code sets: no run can name the row by them
+    /// before a create made it. In schema order.
     pub generated: Vec<String>,
-    /// The `Int` fields some user promise names, in schema order. Only these
-    /// numeric fields are in the IR.
+    /// The integer fields some user promise names, in schema order. Only
+    /// these numeric fields are in the IR.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<NumField>,
 }
@@ -63,6 +70,7 @@ pub struct NumField {
 #[serde(deny_unknown_fields)]
 pub struct StatusField {
     pub field: String,
+    /// The name of the type that lists the states.
     #[serde(rename = "enum")]
     pub enum_name: String,
     pub at: Loc,
@@ -86,25 +94,24 @@ pub struct Process {
     pub body: Vec<Op>,
 }
 
+/// What starts a process, for the report: the model treats every kind alike
+/// (any time, any number of times, any input), which covers duplicate and
+/// out-of-order delivery.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Trigger {
-    Http {
-        route: String,
+    /// A request: `"POST /orders/:id/ship"`.
+    Http { route: String },
+    /// A message or job delivered from outside: a topic, a pattern, a queue.
+    Message {
+        /// The messaging system, as the framework adapter names it (`kafka`,
+        /// `bullmq`); absent when the framework does not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<String>,
+        channel: String,
     },
-    Kafka {
-        topic: String,
-    },
-    /// A microservice message on a transport other than Kafka.
-    Event {
-        pattern: String,
-    },
-    Bullmq {
-        queue: String,
-    },
-    Cron {
-        schedule: String,
-    },
+    /// A schedule: the expression, or the name of a constant for it.
+    Cron { schedule: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -170,7 +177,7 @@ pub enum Op {
         via: Vec<Loc>,
     },
     Transaction {
-        isolation: String,
+        isolation: Isolation,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wrapper: Option<String>,
         at: Loc,
@@ -213,13 +220,32 @@ pub enum Op {
     },
 }
 
+/// An exclusive lock held until the transaction around it ends.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Lock {
-    /// `SELECT ... FOR UPDATE` on one row.
+    /// On one row: excludes every write to it and every other lock on it.
     Row { entity: String, row: Row },
-    /// `pg_advisory_xact_lock`.
-    Advisory { key: Key },
+    /// On a key the code computes: excludes only holders of an equal key.
+    Key { key: Key },
+}
+
+/// A transaction's isolation level, in the SQL standard's names. The
+/// database adapter says which level a transaction gets when the code asks
+/// for none, and which one it really gets for each level the code asks for.
+/// Only `Serializable` changes the model: such a transaction is one atomic
+/// step. Every other level, `Unknown` included, lets each statement be its
+/// own step, which allows the most interleavings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Isolation {
+    ReadUncommitted,
+    ReadCommitted,
+    RepeatableRead,
+    Snapshot,
+    Serializable,
+    /// Not a literal the extractor could read.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -514,14 +540,15 @@ impl TryFrom<CondRepr> for Cond {
     }
 }
 
-/// An advisory lock key. Two keys conflict only when they are equal, and
-/// `Unknown` is equal to nothing.
+/// A lock key. Two keys conflict only when they are equal, and `Unknown` is
+/// equal to nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "KeyRepr", into = "KeyRepr")]
 pub enum Key {
     Unknown,
     Known {
-        /// The SQL function around the concatenated parts (`hashtext`), if any.
+        /// The function the database adapter found applied to the
+        /// concatenated parts (`hashtext`), if any: compared, never evaluated.
         func: Option<String>,
         parts: Vec<KeyPart>,
     },

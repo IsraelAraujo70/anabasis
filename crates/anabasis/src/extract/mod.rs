@@ -29,8 +29,10 @@ use oxc_ast::ast::{
     Expression, MethodDefinition, MethodDefinitionKind, Statement, TSType,
 };
 use oxc_semantic::SymbolId;
-use oxc_span::{GetSpan, Span};
+use oxc_span::Span;
 
+use crate::adapter::nestjs::NestJs;
+use crate::adapter::{self, Framework};
 use crate::ir::{self, Ir, Loc, Trigger, Uncovered};
 use crate::project::{FileId, ImportName, Project};
 use crate::promises::{Cut, CutTarget, Promises};
@@ -99,7 +101,8 @@ pub(crate) struct Extractor<'p, 'a> {
     class_taint: HashMap<usize, Option<bool>>,
     /// Functions whose database calls were already counted as reached.
     marked: HashSet<usize>,
-    kafka: bool,
+    /// The framework adapter: which methods are entry points.
+    pub(crate) framework: NestJs,
     /// Properties written in memory anywhere in the project.
     pub writes: writes::WriteSet,
     /// Roots of reads and inputs that code the extractor cannot follow may
@@ -170,17 +173,6 @@ pub(crate) fn top_level_classes<'a>(project: &Project<'a>, file: FileId) -> Vec<
     out
 }
 
-const HTTP_METHODS: [(&str, &str); 8] = [
-    ("Get", "GET"),
-    ("Post", "POST"),
-    ("Put", "PUT"),
-    ("Patch", "PATCH"),
-    ("Delete", "DELETE"),
-    ("Options", "OPTIONS"),
-    ("Head", "HEAD"),
-    ("All", "ALL"),
-];
-
 impl<'p, 'a> Extractor<'p, 'a> {
     fn new(p: &'p Project<'a>, promises: &Promises) -> Self {
         let mut ents = Vec::new();
@@ -219,7 +211,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
             });
         }
         let track_nums = ents.iter().any(|e| !e.nums.is_empty());
-        let kafka = p.files.iter().any(|f| f.text.contains("Transport.KAFKA"));
         Extractor {
             p,
             ents,
@@ -231,7 +222,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             fn_taint: HashMap::new(),
             class_taint: HashMap::new(),
             marked: HashSet::new(),
-            kafka,
+            framework: NestJs::new(p.files.iter().map(|f| f.text)),
             writes: writes::WriteSet::of(p),
             dirty: HashSet::new(),
             pure: 0,
@@ -250,7 +241,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn entities_ir(&mut self) -> Vec<ir::Entity> {
         let schema = &self.p.schema;
         let rel = &self.p.schema_rel;
-        let loc = |pos: crate::schema::Pos| Loc {
+        let loc = |pos: crate::adapter::prisma::schema::Pos| Loc {
             file: rel.clone(),
             line: pos.line,
             column: pos.column,
@@ -338,18 +329,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         processes: &mut Vec<ir::Process>,
         processed: &mut HashSet<(usize, String)>,
     ) {
-        let decorators = &class.class.decorators;
-        let controller = self
-            .decorator(class.file, decorators, &["@nestjs/common"], "Controller")
-            .map(route_prefix);
-        let processor = self
-            .decorator(
-                class.file,
-                decorators,
-                &["@nestjs/bullmq", "@nestjs/bull"],
-                "Processor",
-            )
-            .map(|args| first_string(args).unwrap_or_default());
+        let class_decorators = self.decorators(class.file, &class.class.decorators);
         // Entry points can be inherited: walk the class and its parents, the
         // nearest declaration of each method name winning.
         let mut seen = HashSet::new();
@@ -368,8 +348,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if !seen.insert(name.clone()) {
                     continue;
                 }
-                let trigger =
-                    self.trigger(declaring, method, controller.as_deref(), &name, &processor);
+                let method_decorators = self.decorators(declaring.file, &method.decorators);
+                let trigger = self
+                    .framework
+                    .trigger(&class_decorators, &name, &method_decorators);
                 if let Some(trigger) = trigger {
                     let process = self.run_process(class, declaring, method, &name, trigger);
                     processes.push(process);
@@ -380,76 +362,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
-    fn trigger(
-        &self,
-        class: ClassRef<'a>,
-        method: &'a MethodDefinition<'a>,
-        controller: Option<&str>,
-        name: &str,
-        processor: &Option<String>,
-    ) -> Option<Trigger> {
-        for dec in &method.decorators {
-            let Some((specifier, imported, args)) = self.decorator_parts(class.file, dec) else {
-                continue;
-            };
-            match (specifier.as_str(), imported.as_str()) {
-                ("@nestjs/common", http) if controller.is_some() => {
-                    if let Some((_, verb)) = HTTP_METHODS.iter().find(|(d, _)| *d == http) {
-                        let path = first_string(args).unwrap_or_default();
-                        let route = join_route(controller.unwrap_or_default(), &path);
-                        return Some(Trigger::Http {
-                            route: format!("{verb} {route}"),
-                        });
-                    }
-                }
-                ("@nestjs/microservices", "EventPattern" | "MessagePattern") => {
-                    let pattern = first_string(args).unwrap_or_else(|| {
-                        args.first()
-                            .map(|a| self.p.span_text(class.file, a.span()).to_owned())
-                            .unwrap_or_default()
-                    });
-                    return Some(if self.kafka {
-                        Trigger::Kafka { topic: pattern }
-                    } else {
-                        Trigger::Event { pattern }
-                    });
-                }
-                ("@nestjs/schedule", "Cron") => {
-                    let schedule = match args.first() {
-                        Some(Argument::StringLiteral(s)) => {
-                            s.value.as_str().unwrap_or_default().to_owned()
-                        }
-                        Some(Argument::StaticMemberExpression(m)) => {
-                            m.property.name.as_str().to_owned()
-                        }
-                        Some(other) => self.p.span_text(class.file, other.span()).to_owned(),
-                        None => String::new(),
-                    };
-                    return Some(Trigger::Cron { schedule });
-                }
-                _ => {}
-            }
-        }
-        match processor {
-            Some(queue) if name == "process" => Some(Trigger::Bullmq {
-                queue: queue.clone(),
-            }),
-            _ => None,
-        }
-    }
-
-    /// The arguments of a decorator imported as `name` from one of `packages`.
-    fn decorator(
+    /// The decorators the framework adapter can see: each one imported by
+    /// name from a package (others are left out).
+    fn decorators(
         &self,
         file: FileId,
         decorators: &'a [Decorator<'a>],
-        packages: &[&str],
-        name: &str,
-    ) -> Option<&'a [Argument<'a>]> {
-        decorators.iter().find_map(|dec| {
-            let (specifier, imported, args) = self.decorator_parts(file, dec)?;
-            (packages.contains(&specifier.as_str()) && imported == name).then_some(args)
-        })
+    ) -> Vec<adapter::Decorator<'a>> {
+        decorators
+            .iter()
+            .filter_map(|dec| self.decorator_parts(file, dec))
+            .map(|(package, name, args)| adapter::Decorator {
+                package,
+                name,
+                args,
+                source: self.p.files[file].text,
+            })
+            .collect()
     }
 
     /// `(package, imported name, arguments)` of a decorator.
@@ -815,57 +744,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
             predecessors,
         })
     }
-}
-
-fn route_prefix(args: &[Argument<'_>]) -> String {
-    if let Some(path) = first_string(args) {
-        return path;
-    }
-    if let Some(Argument::ObjectExpression(obj)) = args.first() {
-        for prop in &obj.properties {
-            if let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(prop) = prop
-                && prop.key.is_specific_static_name("path")
-                && let Expression::StringLiteral(s) = &prop.value
-            {
-                return s.value.as_str().unwrap_or_default().to_owned();
-            }
-        }
-    }
-    String::new()
-}
-
-fn first_string(args: &[Argument<'_>]) -> Option<String> {
-    match args.first()? {
-        Argument::StringLiteral(s) => s.value.as_str().map(str::to_owned),
-        Argument::ArrayExpression(a) => match a.elements.first()? {
-            oxc_ast::ast::ArrayExpressionElement::StringLiteral(s) => {
-                s.value.as_str().map(str::to_owned)
-            }
-            _ => None,
-        },
-        Argument::ObjectExpression(obj) => obj.properties.iter().find_map(|prop| {
-            let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(prop) = prop else {
-                return None;
-            };
-            if !prop.key.is_specific_static_name("name") {
-                return None;
-            }
-            match &prop.value {
-                Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
-                _ => None,
-            }
-        }),
-        _ => None,
-    }
-}
-
-fn join_route(prefix: &str, path: &str) -> String {
-    let parts: Vec<&str> = [prefix, path]
-        .iter()
-        .flat_map(|p| p.split('/'))
-        .filter(|s| !s.is_empty())
-        .collect();
-    format!("/{}", parts.join("/"))
 }
 
 /// Where a method starts, after its decorators.

@@ -17,9 +17,9 @@ use oxc_ast::ast::{
 };
 use oxc_span::{GetSpan, Span};
 
+use crate::adapter::prisma::schema::Schema;
 use crate::ir::{CmpOp, Expr, Loc, Term, UserPromise};
 use crate::project::{ImportName, Project, SourceFile};
-use crate::schema::Schema;
 
 /// The promises file, at the project root.
 pub const FILE: &str = "anabasis.promises.ts";
