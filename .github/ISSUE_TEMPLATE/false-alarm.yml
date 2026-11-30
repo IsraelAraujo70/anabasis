@@ -1,0 +1,58 @@
+name: False alarm
+description: anabasis check reports a violation the code cannot actually reach.
+title: "False alarm: "
+labels: ["false-alarm", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A false alarm is a counterexample that no real run of the code can follow. Thanks for reporting it: the corpus promises zero of them.
+
+        Shrink the code to the smallest NestJS + Prisma backend that still shows it, with generic names (orders, payments, bookings). Do not paste code you are not allowed to publish.
+  - type: input
+    id: version
+    attributes:
+      label: anabasis version
+      description: The output of `anabasis --version`, or the commit you built from.
+    validations:
+      required: true
+  - type: input
+    id: promise
+    attributes:
+      label: Promise reported as violated
+      description: For example `terminal-is-final on Order`, or the name of a promise from `anabasis.promises.ts`.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: The report
+      description: The output of `anabasis check <project>` for that promise, with the counterexample.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why no real run can do this
+      description: The step of the counterexample that cannot happen, and what in the code (or the database) prevents it.
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: Code
+      description: The schema (`prisma/schema.prisma`), `anabasis.toml`, and the TypeScript the counterexample goes through. A link to a public repository works too.
+    validations:
+      required: true
+  - type: dropdown
+    id: checker
+    attributes:
+      label: Checker
+      description: Does TLC give the same verdict (`--checker tlc`)?
+      options:
+        - Not tried
+        - Same verdict on TLC
+        - TLC disagrees
+    validations:
+      required: true
