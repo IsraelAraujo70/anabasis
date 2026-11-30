@@ -31,7 +31,7 @@ inputs:
 outputs:
   result:
     description: '`holds`, `violated`, `error`, or `shallow-clone`'
-    value: ${{ steps.check.outputs.result }}
+    value: ${{ steps.check.outputs.result || steps.plan.outputs.result }}
   report:
     description: Path of the file holding the report, in the requested format
     value: ${{ steps.check.outputs.report }}

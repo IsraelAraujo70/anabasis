@@ -269,6 +269,13 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/clean"
           npx anabasis check "$GITHUB_WORKSPACE/$CASE/fixed"
+      # npx puts node_modules/.bin (with everystate's Node shim) on PATH, which
+      # hides whether the launcher found everystate itself. Run it without.
+      - name: The launcher finds everystate on its own
+        run: |
+          cd "$RUNNER_TEMP/clean"
+          if command -v everystate; then echo "everystate is on PATH" >&2; exit 1; fi
+          node node_modules/anabasis/bin/anabasis.js check "$GITHUB_WORKSPACE/$CASE/fixed"
       - name: Without the platform package, the launcher says so
         run: |
           mkdir "$RUNNER_TEMP/no-binary" && cd "$RUNNER_TEMP/no-binary"

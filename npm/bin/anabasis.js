@@ -54,9 +54,20 @@ function anabasisBinary() {
 
 // The native binary inside the pinned everystate package. Its launcher
 // (`everystate.mjs`) is a Node script, which Windows cannot spawn directly.
+// The package's `exports` hide `package.json`, so its root is found from its
+// entry point.
 function everystateBinary() {
-  const dir = packageDir('everystate');
-  if (!dir) return null;
+  let dir;
+  try {
+    dir = path.dirname(require.resolve('everystate'));
+  } catch {
+    return null;
+  }
+  while (!fs.existsSync(path.join(dir, 'package.json'))) {
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
   const file = path.join(dir, 'native', platform, `everystate${exe}`);
   return fs.existsSync(file) ? file : null;
 }
