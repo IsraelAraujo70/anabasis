@@ -418,6 +418,86 @@ fn collect_sources(dir: &Path, skipped: &[PathBuf], out: &mut Vec<PathBuf>) -> R
     Ok(())
 }
 
+/// The files a load of a project reads, for `watch`.
+#[derive(Debug, Default)]
+pub struct Inputs {
+    /// The generated client's directories, from the last schema that parsed:
+    /// a schema broken in the middle of an edit does not bring them back.
+    skipped: Vec<PathBuf>,
+}
+
+impl Inputs {
+    /// The Prisma schema files, `anabasis.toml`, the sources, every `.json`
+    /// file in the project (a `tsconfig.json` may extend any of them), and
+    /// the `tsconfig*.json` and `package.json` files of the directories above
+    /// it up to the repository's root, which import resolution may read. Anything wrong here (an
+    /// unreadable directory, a schema that does not parse) only changes the
+    /// list; the load that follows reports it.
+    pub fn list(&mut self, root: &Path) -> Vec<PathBuf> {
+        let schema_path = root.join(SCHEMA_PATH);
+        if let Some(schema) = fs::read_to_string(&schema_path)
+            .ok()
+            .and_then(|text| schema::parse(&text).ok())
+        {
+            self.skipped = schema
+                .generator_outputs
+                .iter()
+                .filter_map(|out| schema_path.parent().map(|p| normalize(&p.join(out))))
+                .collect();
+        }
+        let mut out = vec![root.join(CONFIG_PATH)];
+        collect_prisma_files(&root.join("prisma"), &mut out);
+        collect_inputs(root, &self.skipped, &mut out);
+        // Up to the repository's root, or the file system's when there is
+        // none. Entries are told apart by name, so nothing else in those
+        // directories is ever `stat`ed.
+        let mut dir = root;
+        while !dir.join(".git").exists() {
+            let Some(parent) = dir.parent() else {
+                break;
+            };
+            dir = parent;
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            out.extend(
+                entries
+                    .flatten()
+                    .filter(|e| {
+                        let name = e.file_name();
+                        let name = name.to_string_lossy();
+                        name == "package.json"
+                            || (name.starts_with("tsconfig") && name.ends_with(".json"))
+                    })
+                    .map(|e| e.path()),
+            );
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+fn collect_inputs(dir: &Path, skipped: &[PathBuf], out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if path.is_dir() {
+            if !SKIPPED_DIRS.contains(&name) && !skipped.contains(&normalize(&path)) {
+                collect_inputs(&path, skipped, out);
+            }
+        } else if is_source(name) || name.ends_with(".json") {
+            out.push(path);
+        }
+    }
+}
+
 fn collect_prisma_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;

@@ -162,13 +162,18 @@ previous one red.
   transitions it lists, and the same number of states on both checkers. Each
   rule of the model also has a test of its own, and each of those tests was
   seen failing with its rule broken.
-- **M3, background.** `anabasis watch` (re-extracts on save, checks only the
-  affected entities) and `anabasis check --changed` for CI. Acceptance: under
-  10 s per entity on the corpus.
+- **M3, background.** *Done.* `anabasis watch` (re-extracts on save, checks
+  only the affected entities) and `anabasis check --changed` for CI
+  ([how](model.md#checking-again-only-what-changed)). Acceptance: under 10 s
+  per entity on the corpus. Each corpus entity takes 0.1 to 0.4 s, extraction
+  included, and a save reaches the report in under a second on the test
+  fixture; the tests also show a save rechecks only the entity it changed, a
+  save that does not parse leaves the watch running, and `--changed` compares
+  with the merge base.
 - **M4, user promises and slicing.** Promises about counters and abstracted
   values, backward slicing from the promise, a report of the slice size, manual
-  cuts. Open, to settle with Israel before implementing: where a promise is
-  written (a comment in the code, a dedicated `.ts` file, or the config file).
+  cuts. Promises are written in one dedicated, typed TypeScript file (see the
+  decision table).
 - **M5, trace conformance.** Instrumentation so integration tests write JSONL,
   and `everystate conform` checks that the real run is a behaviour of the
   extracted model. That closes the loop: the model contains the code, and the
@@ -225,7 +230,7 @@ previous one red.
 | Prisma schema parser: own or reused | Own | 2026-11-30 |
 | Project and binary name | `anabasis` | 2026-11-30 |
 | IR shape after writing the extractor | IR v1: `via` is the call stack, no `return` (early returns restructured), rows name their unique field, `read_many` is a step, new `havoc` op ([ir.md](ir.md#what-changed-from-v0-and-why)) | 2026-11-30, M1 |
-| Where user promises are written | Open, before M4 | |
+| Where user promises are written | One dedicated TypeScript file (proposed name `anabasis.promises.ts`), the only place: `promise<Entity>(name, row => expr)` typed against the generated Prisma client, so the project's own `tsc` catches a renamed or retyped field. anabasis reads it with oxc and accepts a small expression subset (comparisons, `&&`, `\|\|`, `!`, fields, literals); anything else is an error at file:line. Not code comments and not `anabasis.toml`: for agents a single typed place beats colocation (two places mean checking both, duplicates and two parsers), and the report plus `watch` / `--changed` give the feedback. How the `promise` type reaches the project (a types-only package or a `.d.ts` from `anabasis init`) is decided in M4 | 2026-11-30, with Israel |
 | How the checker reports every violation | A step that breaks a promise (or reaches a status, or leaves one, for the first time) records an event; the only invariant is "no event"; the checker reruns with what it found until nothing is new. Works on any checker with invariants and gives every offending transition with a trace ([model.md](model.md#running-the-checker)) | 2026-11-30, M2 |
 | When a transition is checked | When the write lands, not at commit; uncommitted writes are invisible to other runs. A write later rolled back can raise a false alarm | 2026-11-30, M2 |
 | Filters the IR drops | Every read and write may miss a row whose status matches, since a dropped filter may exclude it | 2026-11-30, M2 |
@@ -235,3 +240,6 @@ previous one red.
 | Ids made at creation | IR v2 adds `generated` per entity; a run names a row by such an id only after a create ran ([ir.md](ir.md#what-changed-from-v1-and-why)) | 2026-11-30, from case 02 fixed |
 | Entities nothing creates | Their row may start in any status | 2026-11-30, M2 |
 | Checker versions | everystate 0.4.4 runs the models; TLC 1.7.4 (`tla2tools.jar`, checksum pinned in CI) is the reference, and the tests require both to agree | 2026-11-30, M2 |
+| What makes an entity affected | Its slice of the IR changed (the entity, its tables, the processes its model keeps or that touch it, the instance bound); the whole project is re-extracted every time. Not a file dependency graph: a constant moved to another file changes the IR with no location there ([model.md](model.md#checking-again-only-what-changed)) | 2026-11-30, M3 |
+| How `watch` sees a save | Polls the size, modification time and inode of the files the loader may read (with the `tsconfig*.json` and `package.json` above the project), every 200 ms, until two polls agree; a change undone before that is none. No file system events: no dependency, and editors that save by renaming are seen the same way | 2026-11-30, M3 |
+| What `--changed` compares with | The merge base of REF and `HEAD`, from a copy of the whole tree made through a temporary index (the repository and its worktrees are not touched). Unchanged entities are listed, not reported; a base that cannot be read, or holds a submodule inside the project, means checking everything | 2026-11-30, M3 |

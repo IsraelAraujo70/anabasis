@@ -38,7 +38,33 @@ enum Command {
         /// Output format.
         #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
         format: ReportFormat,
+        /// Check only the entities whose model may differ from the one at
+        /// the merge base of REF and HEAD, uncommitted changes included
+        /// (`HEAD` for those alone). Needs the project in a git repository.
+        #[arg(long, value_name = "REF")]
+        changed: Option<String>,
     },
+    /// Check the project, then check again on every save, only the entities
+    /// whose model may have changed. Runs until stopped.
+    Watch {
+        /// Project root: the directory with `prisma/schema.prisma` and `anabasis.toml`.
+        project: PathBuf,
+        /// Model checker, as for `check`.
+        #[arg(long, value_enum, default_value_t = CheckerArg::Everystate)]
+        checker: CheckerArg,
+        /// Output format: `json` prints one object per check, on one line.
+        #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
+        format: ReportFormat,
+    },
+}
+
+impl CheckerArg {
+    fn checker(self) -> Result<anabasis::check::Checker, miette::Report> {
+        match self {
+            CheckerArg::Everystate => Ok(anabasis::check::Checker::everystate()),
+            CheckerArg::Tlc => anabasis::check::Checker::tlc(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -89,12 +115,12 @@ fn main() -> ExitCode {
             checker,
             out,
             format,
+            changed,
         } => {
-            let checker = match checker {
-                CheckerArg::Everystate => Ok(anabasis::check::Checker::everystate()),
-                CheckerArg::Tlc => anabasis::check::Checker::tlc(),
-            };
-            let report = checker.and_then(|c| anabasis::check_project(&project, c, out));
+            let report = checker.checker().and_then(|c| match &changed {
+                Some(rev) => anabasis::check_changed(&project, c, out, rev),
+                None => anabasis::check_project(&project, c, out),
+            });
             match report {
                 Ok(report) => {
                     match format {
@@ -115,6 +141,26 @@ fn main() -> ExitCode {
                         ExitCode::SUCCESS
                     }
                 }
+                Err(report) => {
+                    eprintln!("{report:?}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Command::Watch {
+            project,
+            checker,
+            format,
+        } => {
+            let format = match format {
+                ReportFormat::Text => anabasis::watch::Format::Text,
+                ReportFormat::Json => anabasis::watch::Format::Json,
+            };
+            match checker
+                .checker()
+                .and_then(|c| anabasis::watch::run(&project, c, format))
+            {
+                Ok(never) => match never {},
                 Err(report) => {
                     eprintln!("{report:?}");
                     ExitCode::from(2)
