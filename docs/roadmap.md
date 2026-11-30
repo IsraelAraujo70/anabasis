@@ -270,12 +270,15 @@ false alarms, and everystate and TLC agree on every model.
 
 #### Precision pack (#36)
 
-Status: phase A (corpus cases and acceptance) done; the extractor and model
-work waits on the neutral IR (#28). Each rule below turns correct code that
-anabasis reports today as a false alarm (or havoc, or an error) into a
-precise model, and none may drop a behaviour the code has.
+Status: done for compare-and-set, rows found only after a write,
+app-generated ids, mappers and enum discriminators (IR v5). Locks on a
+parent row wait for case `31-transfer-lock-parent` (#40).
 
-| Case | Pattern | Today on the fixed twin |
+Each rule below turns correct code that anabasis reported as a false alarm
+(or havoc, or an error) into a precise model, and none may drop a behaviour
+the code has.
+
+| Case | Pattern | Before #36, on the fixed twin |
 |---|---|---|
 | `20-order-cas-webhook` | a write filtered by `status: current.status`, the status a read saw | filter dropped: every promise but `no-dead-state` violated |
 | `21-payment-provider-ref` | a webhook finds the row by `providerRef`, which only the request's last write sets | the lookup may hit before the write: PAID -> PROCESSING |
