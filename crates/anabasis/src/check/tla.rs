@@ -1105,7 +1105,12 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
         (StmtKind::ReadMany { field, filter }, Outcome::Hit) => {
             let v = s.bind("v", s.view(model));
             s.guard(format!("{v} \\in {}", set(filter)));
-            s.seen = Some((v.clone(), s.vals.clone()));
+            let vv = if s.observe && has_vals(model) {
+                s.bind("vv", s.view_vals(model))
+            } else {
+                s.vals.clone()
+            };
+            s.seen = Some((v.clone(), vv));
             if let Some(f) = field {
                 s.set_local(&[(f.clone(), v)]);
             }

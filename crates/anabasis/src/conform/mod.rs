@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::check::model::{self, Model, Target};
 use crate::check::{Slice, slices, tla};
-use crate::ir::Ir;
+use crate::ir::{Ir, Row};
 use map::{Index, Mapping};
 use observe::{Context, Obs};
 use trace::{Event, EventKind};
@@ -55,9 +55,14 @@ pub struct Report {
 }
 
 impl Report {
-    /// Every run conforms and nothing in the trace is outside the IR.
+    /// Every run conforms, nothing in the trace is outside the IR, and every
+    /// statement that names a row could be told to be on it or not.
     pub fn conforms(&self) -> bool {
-        self.outside.is_empty() && self.rows.iter().all(|r| r.leaves.is_none())
+        self.outside.is_empty()
+            && self
+                .rows
+                .iter()
+                .all(|r| r.leaves.is_none() && r.untold.is_empty())
     }
 }
 
@@ -163,11 +168,45 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
         let entity = slice.entity().name.clone();
         let rows = observe::rows(events, &entity);
         if rows.is_empty() {
-            let lines: Vec<String> = mapping
+            let mine: Vec<&map::Mapped> = mapping
                 .runs
                 .iter()
                 .flat_map(|r| &r.queries)
-                .filter(|m| index.sites[m.sites[0]].entity.as_deref() == Some(entity.as_str()))
+                .filter(|m| {
+                    m.sites
+                        .iter()
+                        .any(|s| index.sites[*s].entity.as_deref() == Some(entity.as_str()))
+                })
+                .collect();
+            // A statement that names one row, with no row to check it on: the
+            // trace does not say which row it was, so it cannot be checked.
+            for m in &mine {
+                let named = m.sites.iter().any(|s| {
+                    let site = &index.sites[*s];
+                    site.entity.as_deref() == Some(entity.as_str())
+                        && matches!(
+                            &site.kind,
+                            map::SiteKind::Read {
+                                row: Row::Unique { .. }
+                            } | map::SiteKind::Write {
+                                row: Row::Unique { .. }
+                            } | map::SiteKind::LockRow {
+                                row: Row::Unique { .. }
+                            }
+                        )
+                });
+                if named && !failed.contains(&m.event) {
+                    report.outside.push(Outside {
+                        line: events[m.event].line,
+                        at: Some(index.sites[m.sites[0]].at.to_string()),
+                        why: format!(
+                            "a statement on one {entity} row, and the trace does not say which (no id in its result or its where)"
+                        ),
+                    });
+                }
+            }
+            let lines: Vec<String> = mine
+                .iter()
                 .map(|m| events[m.event].line.to_string())
                 .collect();
             if !lines.is_empty() {
@@ -180,7 +219,7 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
         }
         for id in rows {
             let row = check_row(
-                &slice, &id, events, &mapping, &index, ir, &failed, opts, &dir.path,
+                &slice, &id, events, &mapping, &index, ir, &failed, opts, &dir.path, root,
             )?;
             report.outside.extend(row.1);
             report.rows.push(row.0);
@@ -200,6 +239,7 @@ fn check_row(
     failed: &std::collections::BTreeSet<usize>,
     opts: &Options,
     dir: &Path,
+    root: &Path,
 ) -> Result<(RowReport, Vec<Outside>), Error> {
     let target = match slice.promise() {
         Some(p) => Target::Promise(p),
@@ -216,6 +256,7 @@ fn check_row(
         ir,
         model: &first,
         failed,
+        root,
     };
     let mut projection = observe::project(&cx, &entity.name, id);
     let needed = observe::assign_instances(&mut projection.obs);
@@ -474,6 +515,8 @@ pub fn render(report: &Report) -> String {
         };
         let verdict = if r.leaves.is_some() {
             "does not conform"
+        } else if !r.untold.is_empty() {
+            "inconclusive"
         } else {
             "conforms"
         };
@@ -486,7 +529,10 @@ pub fn render(report: &Report) -> String {
             let _ = writeln!(out, "  bounds widened to fit the trace: {w}");
         }
         for u in &r.untold {
-            let _ = writeln!(out, "  left out, the row cannot be told: {u}");
+            let _ = writeln!(
+                out,
+                "  inconclusive: the trace does not say whether this statement is on this row: {u}"
+            );
         }
         if let Some(l) = &r.leaves {
             let _ = writeln!(

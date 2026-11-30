@@ -60,7 +60,33 @@ impl Site {
 /// Every statement of every process of `ir`, and where its transactions start.
 pub struct Index {
     pub sites: Vec<Site>,
-    pub transactions: Vec<Loc>,
+    pub transactions: Vec<Transaction>,
+}
+
+/// A transaction of the IR: where it is filed, and which entities its code
+/// creates rows of (the model pauses at its commit for those).
+pub struct Transaction {
+    pub proc: usize,
+    pub at: Loc,
+    pub creates: BTreeSet<String>,
+}
+
+fn creates(ops: &[Op], out: &mut BTreeSet<String>) {
+    for op in ops {
+        match op {
+            Op::Create { entity, .. } => {
+                out.insert(entity.clone());
+            }
+            Op::Transaction { body, .. } | Op::ForEach { body, .. } => creates(body, out),
+            Op::If {
+                then, otherwise, ..
+            } => {
+                creates(then, out);
+                creates(otherwise, out);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Index {
@@ -115,7 +141,13 @@ impl Index {
                 } => (SiteKind::LockKey { key: key.clone() }, None, at, via),
                 Op::Havoc { entity, at, via } => (SiteKind::Havoc, Some(entity), at, via),
                 Op::Transaction { at, body, .. } => {
-                    self.transactions.push(at.clone());
+                    let mut made = BTreeSet::new();
+                    creates(body, &mut made);
+                    self.transactions.push(Transaction {
+                        proc,
+                        at: at.clone(),
+                        creates: made,
+                    });
                     self.walk(proc, body);
                     continue;
                 }
@@ -150,17 +182,21 @@ impl Index {
 /// a configured wrapper, which `via` does not hold).
 pub fn chain(q: &Query, root: &Path, index: &Index) -> Vec<Frame> {
     let mut out = Vec::new();
+    // No call site of its own: the transaction's frames alone would make
+    // its `$transaction` call look like the statement.
+    let site = q.site.as_ref().map(|s| frames(s, root)).unwrap_or_default();
+    if site.is_empty() {
+        return out;
+    }
     if let Some(tx) = &q.tx_site {
         let tx = frames(tx, root);
         let cut = tx
             .iter()
-            .position(|f| index.transactions.iter().any(|t| f.on(t)))
+            .position(|f| index.transactions.iter().any(|t| f.on(&t.at)))
             .unwrap_or(tx.len());
         out.extend(tx[..cut].iter().cloned());
     }
-    if let Some(site) = &q.site {
-        out.extend(frames(site, root));
-    }
+    out.extend(site);
     out
 }
 
@@ -368,16 +404,23 @@ pub fn changes(q: &Query, ir: &Ir) -> bool {
         return false;
     }
     let Some(model) = &q.model else {
-        let sql = raw_sql(&q.args).to_uppercase();
-        let sql = sql.trim_start();
-        let select = sql.starts_with("SELECT") || sql.starts_with("WITH");
-        let writes = ["INSERT", "UPDATE ", "DELETE", "MERGE", "CALL", "DO "]
-            .iter()
-            .any(|w| sql.contains(w));
+        let words = sql_words(&raw_sql(&q.args));
+        let select = matches!(words.first().map(String::as_str), Some("SELECT" | "WITH"));
+        let writes = words.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "CALL" | "DO" | "COPY" | "TRUNCATE"
+            )
+        });
         // `SELECT pg_advisory_xact_lock(...)` and `FOR UPDATE` take locks: a
         // lock the IR does not know only means fewer interleavings.
         return !(select && !writes);
     };
+    // A nested write (`data: { order: { update: ... } }`) may change rows of
+    // another model, an entity or not.
+    if q.args.get("data").is_some_and(nested) {
+        return true;
+    }
     let Some(entity) = ir.entities.iter().find(|e| e.name == *model) else {
         return false;
     };
@@ -393,6 +436,60 @@ pub fn changes(q: &Query, ir: &Ir) -> bool {
         }
         _ => true,
     }
+}
+
+/// The operations of a write through a relation (scalar updates such as
+/// `{ set }`, `{ push }` or `{ increment }` are not among them).
+const NESTED: [&str; 10] = [
+    "create",
+    "createMany",
+    "connectOrCreate",
+    "update",
+    "updateMany",
+    "upsert",
+    "delete",
+    "deleteMany",
+    "connect",
+    "disconnect",
+];
+
+/// Whether a `data` object holds a write through a relation.
+fn nested(data: &Value) -> bool {
+    data.as_object().is_some_and(|d| {
+        d.values().any(|v| {
+            v.as_object()
+                .is_some_and(|o| o.keys().any(|k| NESTED.contains(&k.as_str())))
+        })
+    })
+}
+
+/// The words of an SQL text, upper-cased, outside string literals and
+/// quoted identifiers (`"deletedAt"` and `'TODO '` hold no keyword).
+fn sql_words(sql: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    for c in sql.chars() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+        } else if c.is_alphanumeric() || c == '_' {
+            word.extend(c.to_uppercase());
+            continue;
+        }
+        if !word.is_empty() {
+            out.push(std::mem::take(&mut word));
+        }
+    }
+    if !word.is_empty() {
+        out.push(word);
+    }
+    out
 }
 
 /// The text of a raw query, as far as the trace holds it.

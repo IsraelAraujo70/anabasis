@@ -320,18 +320,26 @@ plumbing, such as a configured wrapper). A run's entry point is the one
 process every statement of the run fits; when two fit as well, conform stops
 with an error naming them.
 
-**Which steps a row sees.** Every row of an entity some query found or
-changed, by id, is checked on its own as the tracked row, against the model
-of every slice `check` builds (the entity's, and each user promise's). A
-statement is a step of that row when the model would make it one: a read,
-write or row lock of a row named by a unique field is a step when that row
-is this one (the row the query returned, else the value its `where` gives
-the field); a create, a `read_many`, a bulk write and code the extractor
-cannot follow are always steps (a create of another row is a miss); an
-advisory lock is a step when its key names this row, or names no row. A
-statement whose row cannot be told is left out and listed. A transaction's
-commit is where the model folds it, at its last statement; a transaction
-that creates the row also gets the pause the model takes before its commit.
+**Which steps a row sees.** Every row of an entity some query returned or
+named by id in its `where` (an `updateMany` returns only a count) is checked
+on its own as the tracked row, against the model of every slice `check`
+builds (the entity's, and each user promise's). A statement is a step of
+that row when the model would make it one: a read, write or row lock of a
+row named by a unique field is a step when that row is this one (the row
+the query returned, else the value its `where` gives the field, compared
+with the value the trace last showed the row had); a read with no unique
+filter is a step of the row it returned; a create, a `read_many`, a bulk
+write and code the extractor cannot follow are always steps (a create of
+another row is a miss); an advisory lock is a step when a parameter is the
+key its parts spell for this row (or each row part is a parameter), or when
+it names no row. A nested write is filed as the write plus a `havoc` of the
+other model at the same place: each model takes its own. A statement whose
+row the trace cannot tell (a field it never showed for the row) makes the
+verdict *inconclusive*, never a pass; with no row at all to place it on, it
+is outside. A transaction's commit is where the model folds it, at its last
+statement; a transaction whose code may create a row of the entity also
+gets the pause the model takes before its commit, on every path through
+it.
 
 **What a step observes.** In the module conform runs, `step` records, besides
 the process and its instance, the statement (its call path and location),
@@ -364,8 +372,9 @@ a slice has no step for although it changed a field that model tracks.
 
 **Failures.** A query that fails for a reason the code does not show (any
 Prisma error but a missing row, `P2025`, which the model has) leaves the
-trace with the whole transaction it ran in: as in the model, the run stopped
-before it. The report lists them.
+trace with the whole transaction it ran in, unless that transaction
+committed anyway: as in the model, the run stopped before it. The report
+lists them.
 
 **The report.** For each row and model: conforms, or the first step the
 model cannot take, with the run (`Process #instance`), the statement and the
@@ -391,12 +400,16 @@ Where a real run outside the model can still conform:
   the entry point whose statements it matches: code of the entry point
   before the call is not exercised.
 - Statements the traced client does not run (another client, plain `pg`,
-  database triggers) are not in the trace.
+  database triggers) are not in the trace, and neither is what an extension
+  added with `$extends` after `traceClient` does before the query (it sits
+  inside the recorder).
 
 Where a run of the model can fail to conform (a false alarm of conformance):
 the Node process seeing two queries return in an order the database did not
 use; a statement inside code the extractor cannot follow (a `try`/`catch`)
-that has no statement of its own in the IR; stacks without source maps.
+that has no statement of its own in the IR; stacks without source maps;
+work a run starts in the background (a timer, an event handler), whose
+queries inherit the run and fit no entry point.
 
 ## Limits
 

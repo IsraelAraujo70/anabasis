@@ -1456,3 +1456,244 @@ fn conform_observes_the_values_a_write_left() {
     let leaves = row.leaves.as_ref().expect("the fee took 2");
     assert!(leaves.code.ends_with("bal 0"), "{}", leaves.code);
 }
+
+/// A query inside the transaction `tx` of run `run`, opened at `tx_line`.
+fn traced_tx(
+    run: u64,
+    tx: u64,
+    tx_line: u32,
+    line: u32,
+    op: &str,
+    args: Value,
+    result: Value,
+) -> String {
+    json!({"anabasis": 1, "ev": "query", "run": run, "tx": tx, "model": "Doc", "op": op,
+           "args": args, "result": result,
+           "site": [format!("{TRACE_ROOT}/src/doc.ts:{line}:20")],
+           "txSite": [format!("{TRACE_ROOT}/src/doc.ts:{tx_line}:20")]})
+    .to_string()
+}
+
+fn commit(run: u64, tx: u64) -> String {
+    json!({"anabasis": 1, "ev": "commit", "run": run, "tx": tx}).to_string()
+}
+
+/// A nested write files a `havoc` of the other model at the write's own
+/// place; the write is still a step of its own entity's model.
+#[test]
+fn conform_keeps_a_write_that_also_writes_through_a_relation() {
+    let ir = ir(
+        &["id"],
+        vec![process(
+            "Doc.settle",
+            10,
+            vec![
+                json!({"op": "havoc", "entity": "Note", "at": at(12)}),
+                write(by_id("id"), json!("any"), "OPEN", 12),
+            ],
+        )],
+    );
+    let report = conform_lines(
+        &ir,
+        &[traced(
+            1,
+            12,
+            "Doc",
+            "update",
+            json!({"where": {"id": "d1"}, "data": {"status": "DONE", "note": {"update": {"x": 1}}}}),
+            doc("d1", "DONE"),
+        )],
+    );
+    let leaves = report.rows[0]
+        .leaves
+        .as_ref()
+        .expect("the write left DONE, the IR says OPEN");
+    assert!(leaves.code.ends_with("hit, status DONE"), "{}", leaves.code);
+}
+
+/// A row only `updateMany` by id touched returns a count, never the row: it
+/// is still checked. Two runs cannot both move it from NEW to OPEN.
+#[test]
+fn conform_checks_a_row_only_an_update_many_named() {
+    let ir = ir(
+        &[],
+        vec![process(
+            "Doc.hook",
+            10,
+            vec![write(by_id("id"), json!({"in": ["NEW"]}), "OPEN", 12)],
+        )],
+    );
+    let hook = |run| {
+        traced(
+            run,
+            12,
+            "Doc",
+            "updateMany",
+            json!({"where": {"id": "d2", "status": "NEW"}, "data": {"status": "OPEN"}}),
+            json!({"count": 1}),
+        )
+    };
+    let report = conform_lines(&ir, &[hook(1), hook(2)]);
+    assert_eq!(
+        report.rows.len(),
+        1,
+        "{}",
+        anabasis::conform::render(&report)
+    );
+    let leaves = report.rows[0]
+        .leaves
+        .as_ref()
+        .expect("the second hook must miss");
+    assert_eq!(leaves.step, 2);
+}
+
+/// The model pauses at the commit of a transaction whose code may create
+/// the row on every path through it, the create run or not.
+#[test]
+fn conform_takes_the_commit_pause_of_a_transaction_that_may_create() {
+    let ir = ir(
+        &[],
+        vec![process(
+            "Doc.ensure",
+            10,
+            vec![tx(
+                "ReadCommitted",
+                11,
+                vec![
+                    read("d", "id", 12),
+                    json!({"op": "if", "cond": {"status": "d", "not_in": ["NEW"]}, "at": at(13),
+                           "then": [create(14)]}),
+                ],
+            )],
+        )],
+    );
+    let mut lines = Vec::new();
+    for run in 1..=3 {
+        lines.push(traced_tx(
+            run,
+            run,
+            11,
+            12,
+            "findUniqueOrThrow",
+            json!({"where": {"id": "d1"}}),
+            doc("d1", "NEW"),
+        ));
+        lines.push(commit(run, run));
+    }
+    let report = conform_lines(&ir, &lines);
+    assert!(report.conforms(), "{}", anabasis::conform::render(&report));
+    assert_eq!(report.rows[0].steps, 6);
+}
+
+/// A read with no unique filter (`findFirst` by status) is a step of the
+/// row it returned, and the write through its id follows it.
+#[test]
+fn conform_follows_a_read_with_no_unique_filter() {
+    let ir = ir(
+        &["id"],
+        vec![process(
+            "Doc.sweep",
+            10,
+            vec![
+                json!({"op": "read", "entity": "Doc", "row": "*", "where": {"in": ["NEW"]}, "bind": "d",
+                       "on_no_match": "noop", "at": at(11)}),
+                json!({"op": "if", "cond": {"matched": "d"}, "at": at(12),
+                       "then": [write(by_id("d.id"), json!("any"), "OPEN", 13)]}),
+            ],
+        )],
+    );
+    let report = conform_lines(
+        &ir,
+        &[
+            traced(
+                1,
+                11,
+                "Doc",
+                "findFirst",
+                json!({"where": {"status": "NEW"}}),
+                doc("d1", "NEW"),
+            ),
+            traced(
+                1,
+                13,
+                "Doc",
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "OPEN"}}),
+                doc("d1", "OPEN"),
+            ),
+        ],
+    );
+    assert!(report.conforms(), "{}", anabasis::conform::render(&report));
+    assert_eq!(report.rows[0].steps, 2);
+}
+
+/// A statement that changed a tracked field, for which the model has no
+/// step, is outside: here the IR's write sets nothing the model tracks, but
+/// the code set the status.
+#[test]
+fn conform_reports_a_change_the_model_has_no_step_for() {
+    let ir = ir(
+        &[],
+        vec![process(
+            "Doc.touch",
+            10,
+            vec![
+                json!({"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": "any",
+                        "on_no_match": "noop", "at": at(12)}),
+            ],
+        )],
+    );
+    let report = conform_lines(
+        &ir,
+        &[traced(
+            1,
+            12,
+            "Doc",
+            "update",
+            json!({"where": {"id": "d1"}, "data": {"status": "DONE"}}),
+            doc("d1", "DONE"),
+        )],
+    );
+    assert!(!report.conforms());
+    assert!(
+        report
+            .outside
+            .iter()
+            .any(|o| o.why.contains("has no step for it")),
+        "{}",
+        anabasis::conform::render(&report)
+    );
+}
+
+/// A statement that names a row by a field the trace never showed for it
+/// cannot be placed: the verdict is inconclusive, not a pass.
+#[test]
+fn conform_is_inconclusive_when_a_statement_cannot_be_placed() {
+    let ir = ir(
+        &[],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.close",
+                10,
+                vec![write(json!({"code": "code"}), json!("any"), "VOID", 12)],
+            ),
+        ],
+    );
+    let report = conform_lines(
+        &ir,
+        &[
+            traced(1, 2, "Doc", "create", json!({"data": {}}), doc("d1", "NEW")),
+            traced(
+                2,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-9"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(!report.conforms(), "{}", anabasis::conform::render(&report));
+    assert_eq!(report.rows[0].untold.len(), 1);
+}
