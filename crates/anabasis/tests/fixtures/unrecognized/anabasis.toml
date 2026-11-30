@@ -4,3 +4,8 @@
 
 [entities.Order]
 terminal = ["DELIVERED", "CANCELLED"]
+
+[transactions]
+# An ambient wrapper whose body opens no transaction (see ambient.controller.ts).
+wrappers = ["runInTxBroken"]
+ambient = ["AmbientDb"]

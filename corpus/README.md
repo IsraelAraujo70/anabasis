@@ -3,7 +3,7 @@
 Small NestJS + Prisma + Postgres backends, written from scratch, each with one
 planted bug (`buggy/`) and the same code with the bug fixed (`fixed/`). It is
 the acceptance test for the whole project: every milestone is judged by what
-anabasis reports on these eighteen projects.
+anabasis reports on these projects.
 
 Each project holds:
 
@@ -57,6 +57,8 @@ committed row breaking them ([how they are checked](../docs/model.md#user-promis
 | `07-subscription-pause` | subscription billing | `pause()` stamps `pausedAt` but never sets PAUSED | no-dead-state | a paused customer is invoiced |
 | `08-stock-oversell` | inventory, on a model with no status | `reserve` reads the stock, tests it and decrements in three statements | `stock-never-negative` (user) | two reservations of the last unit leave the stock at -1 |
 | `09-wallet-close-deposit` | wallet | `close` tests a zero balance on a read and writes CLOSED in another statement | `closed-wallet-is-empty` (user), transition-is-guarded | a deposit lands in between: a closed wallet keeps the money |
+| `25-order-ambient-tx` | orders through repositories on an ambient client | the stock is read and tested before `runInTx` opens the transaction that locks the row | `stock-never-negative` (user) | two orders for the last unit leave the stock at -1 |
+| `26-payment-provider-catch` | payment provider call in a `try` | the catch writes FAILED by id, with no status in the `where` | terminal-is-final, transition-is-guarded, no-stale-transition | the webhook settles PAID while the call times out; the catch overwrites it and voids a paid charge |
 
 Between them the cases use every pattern of the v1 table: `update`,
 `updateMany` and `upsert` with `status` literals, `in`, `notIn` and `not`;

@@ -241,7 +241,7 @@ anabasis extract path/to/project --format mermaid   # a state diagram per entity
 ```
 
 The project directory holds `prisma/schema.prisma` and `anabasis.toml`
-(terminal statuses, transaction wrappers, `[check] instances`, `[check]
+(terminal statuses, transaction wrappers and ambient clients, `[check] instances`, `[check]
 values`; see any corpus project), and optionally `anabasis.promises.ts`:
 
 ```ts

@@ -95,6 +95,24 @@ export class RoundTwoController {
     }
   }
 
+  /**
+   * A try with no database statement: the catch is one more path (#37). The
+   * guard in the try may throw into the catch, so it guards nothing, and the
+   * catch may see `next` as it was before the try.
+   */
+  @Post(':id/provider')
+  async provider(@Param('id') id: string, @Body() body: { force: boolean }) {
+    const order = await this.prisma.order.findUniqueOrThrow({ where: { id } });
+    let next: OrderStatus = OrderStatus.CANCELLED;
+    try {
+      await fetch(`https://carrier.invalid/orders/${id}`, { method: 'POST' });
+      if (order.status !== OrderStatus.PAID && !body.force) throw new Error('not paid'); // expect: none
+      next = OrderStatus.SHIPPED;
+    } catch { // expect: {"op": "if", "cond": "opaque"}
+      await this.prisma.order.update({ where: { id }, data: { status: next } }); // uncovered: any
+    }
+  }
+
   /** A decorated field holding a handler. */
   @OnEvent('order.cancel')
   handle = async (id: string) => this.orders.setStatus(id, OrderStatus.CANCELLED); // uncovered: only

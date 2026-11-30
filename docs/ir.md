@@ -361,7 +361,8 @@ cannot map, and another adapter lists its own.
 | statements started together: two or more under `Promise.all`/`allSettled`, any under `race`/`any` (it settles while they run) | `havoc` of every entity |
 | the client or a tx handed to a function the extractor cannot read, or a callback that reaches the database handed to a library (`Promise.all(ids.map(...))`) | `havoc` of every entity |
 | a call on an injected interface or abstract class whose implementations reach the database | `havoc` of every entity |
-| `try`/`catch` around database work (a catch that only rethrows is fine) | `havoc` of every entity |
+| `try`/`catch` whose `try` block can reach the database (a catch that only rethrows is fine; a `try` that reaches none is an `if` on an opaque condition around the catch, see the TypeScript patterns below) | `havoc` of every entity |
+| a configured ambient wrapper whose body opens no `$transaction` the extractor can follow | `havoc` of every entity |
 | `while`, `for (;;)`, `for ... in` around database work | `havoc` of every entity |
 | recursion that reaches the database | `havoc` of every entity |
 | `delete`, `deleteMany`, `createMany`, other model methods | `havoc` |
@@ -420,6 +421,16 @@ decorators (`@OnEvent`, `@Interval`, `@Process`, ...) and the lifecycle hooks
 `beforeApplicationShutdown`, `onApplicationShutdown`) are not entry points:
 the database work they reach is `uncovered`.
 
+### TypeScript patterns
+
+Some patterns are the core's, not an adapter's, since they are plain
+TypeScript:
+
+| TypeScript | IR |
+|---|---|
+| `try { ... } catch (e) { ... }` whose `try` block reaches no database statement: no Prisma call, no function that makes one, no call that is handed a client | the catch body under an `if` with an opaque condition, at the `catch`; the caught error is an unknown value. What the `try` would emit (tests, throws, returns) leaves the IR: a throw in it goes to the catch, and the catch may run before any of it. Locals the `try` assigns are unknown afterwards, as every local assigned after its declaration is. Case `26-payment-provider-catch` |
+| a `try` that can reach the database | `havoc` (see [Not understood](#not-understood)) |
+
 ### Data access: Prisma
 
 | Prisma | IR |
@@ -437,6 +448,7 @@ the database work they reach is `uncovered`.
 | `data` on a tracked field: a value or `set`; `increment`; `decrement` (`multiply`, `divide`: `"?"`) | `set`: a value, `add`, `sub` |
 | `$transaction(fn)`, `$transaction(fn, { isolationLevel })` | `transaction`; the level from `Prisma.TransactionIsolationLevel.X` or `'X'` in snake case, through the database adapter; no level is the database default; a level that is not a literal is `unknown` |
 | a function configured as a transaction wrapper in `anabasis.toml` | `transaction` with `wrapper`, at the wrapper's call site; the level read from the wrapper's own `$transaction`, `unknown` when its code cannot be read |
+| an ambient wrapper: a configured wrapper whose callback takes no client, when `[transactions] ambient` names the injected clients (`Db`) that send each call to the transaction it keeps in async-local storage | `transaction` with `wrapper` around every statement its callback sends through an ambient client, however deep; outside one, an ambient client is the plain client. The wrapper's own body is read for its `$transaction` (and its level); the branch that joins a transaction already open, and the throws and returns around it that reach no database statement, leave the IR (dropping them only adds behaviours). Called while one is open, it joins it |
 | `$queryRaw`, `$executeRaw` and their `Unsafe` forms | the SQL text, with its parameters, handed to the database adapter |
 | `delete`, `deleteMany`, `createMany`, other model methods, nested writes, `$transaction([...])` | `havoc` (see [Not understood](#not-understood)) |
 | a client extension | plain queries, with an `uncovered` entry |

@@ -210,7 +210,9 @@ neutral domain.
 - Ambient transactions through async-local storage, and catch paths around
   non-database calls (#37).
   Acceptance for #37 (cases 25-order-ambient-tx and
-  26-payment-provider-catch):
+  26-payment-provider-catch). Status: done, in review; no new IR shape (an
+  ambient transaction is a `transaction` with `wrapper`, a catch path an
+  opaque `if`), so the IR stays v4:
   - `[transactions] ambient` in `anabasis.toml` names the injected clients
     that route each call to the transaction a wrapper keeps in async-local
     storage. A configured wrapper whose callback takes no client
@@ -218,16 +220,20 @@ neutral domain.
     statement its callback sends through an ambient client, however deep in
     repositories; a statement through such a client outside any wrapper is a
     plain statement, and one through the plain client inside the wrapper
-    stays outside the transaction. A wrapper called while one is open joins
-    it. An ambient client handed to code the extractor cannot read is havoc
-    with a not-covered entry, as a transaction client is today.
+    runs outside the transaction and is havoc, as inside any transaction. A
+    wrapper called while one is open joins it. An ambient client handed to
+    code the extractor cannot read, and an ambient wrapper whose body opens
+    no `$transaction` the extractor can follow, are havoc with a not-covered
+    entry (`tests/unrecognized.rs`).
   - A `try/catch` whose `try` block reaches no database statement (no
     Prisma call, no call to a function that makes one, no call that is
     handed a client) is an `if` with an opaque condition whose `then` is the
     catch body; the caught error is an unknown value. A `try` that can reach
     the database keeps today's rule: havoc and a not-covered entry at the
     `try`, unless the catch only rethrows. `tests/unrecognized.rs` holds a
-    `try` with a provider call and a database write, which stays havoc.
+    `try` with a provider call and a database write, which stays havoc, a
+    guard inside a database-free `try` (it guards nothing: its throw goes to
+    the catch) and a catch write of a status the `try` reassigns (unknown).
   - Case 25 gives `stock-never-negative` violated at the decrement in the
     buggy twin (the stock read before `runInTx` opens) and holds in the
     fixed twin (lock, read and decrement in it); case 26 gives

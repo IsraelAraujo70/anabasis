@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, BinaryOperator,
-    BindingPattern, CallExpression, ChainElement, ClassElement, ConditionalExpression, Expression,
-    ForOfStatement, ForStatementLeft, Function, IdentifierReference, LogicalExpression,
+    BindingPattern, CallExpression, CatchClause, ChainElement, ClassElement, ConditionalExpression,
+    Expression, ForOfStatement, ForStatementLeft, Function, IdentifierReference, LogicalExpression,
     LogicalOperator, MemberExpression, MethodDefinitionKind, NewExpression, ObjectExpression,
     ObjectPropertyKind, PropertyKey, Statement, SwitchStatement, TSType, TSTypeAnnotation,
     TSTypeName, TaggedTemplateExpression, TemplateLiteral, TryStatement, UnaryOperator,
@@ -425,10 +425,51 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.exec_block(&t.block.body);
             return;
         }
+        let block_db = t.block.body.iter().any(|s| self.stmt_reaches_db(s, false));
+        let finalizer_plain = t
+            .finalizer
+            .as_ref()
+            .is_none_or(|f| !finalizer_db && !super::taint::leaves_early(&f.body));
+        if let Some(handler) = &t.handler
+            && !block_db
+            && finalizer_plain
+        {
+            self.exec_catch_path(t, handler);
+            return;
+        }
         self.unsupported_stmt(
             stmt,
             "try/catch around database work: the extractor does not model which statements ran before the catch, so anything may happen to tracked rows here",
         );
+    }
+
+    /// A `try` that reaches no database statement: only its other calls (a
+    /// provider, a parser) can throw into the catch, so the catch is one more
+    /// path from where the `try` began, taken or not. What the `try` emits
+    /// (tests, throws, returns) leaves the IR: a throw in it goes to the
+    /// catch, and the catch may run before any of it. Locals it assigns are
+    /// already unknown: a local assigned after its declaration always is
+    /// (`binding_value`), so the catch never sees a value the `try` set.
+    fn exec_catch_path(&mut self, t: &'a TryStatement<'a>, handler: &'a CatchClause<'a>) {
+        self.capture(|x| x.exec_block(&t.block.body));
+        let then = self.capture(|x| {
+            if let Some(param) = &handler.param {
+                x.bind_pattern(&param.pattern, Value::Unknown);
+            }
+            x.exec_block(&handler.body.body);
+        });
+        if !then.is_empty() {
+            let site = self.site(handler.span);
+            self.emit(IOp::If {
+                cond: ICond::Opaque,
+                site,
+                then,
+                otherwise: Vec::new(),
+            });
+        }
+        if let Some(f) = &t.finalizer {
+            self.exec_block(&f.body);
+        }
     }
 
     // ----- expressions ------------------------------------------------------
@@ -955,7 +996,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         t.span,
                         "raw SQL assembled from fragments at run time: anything may happen to tracked rows here",
                     ),
-                    Value::Db(h) => self.raw_sql(t.span, h, &text, &params),
+                    Value::Db(h) => {
+                        let h = self.here(h);
+                        self.raw_sql(t.span, h, &text, &params)
+                    }
                     _ => self.havoc_all(
                         t.span,
                         "raw SQL on a client the extractor cannot identify: anything may happen to tracked rows here",
@@ -1075,7 +1119,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         _ => Value::Unknown,
                     },
                     _ => match object {
-                        Value::Db(h) | Value::DbDynamic(h, None) => Value::DbDynamic(h, None),
+                        Value::Db(h) | Value::DbDynamic(h, None) => {
+                            Value::DbDynamic(self.here(h), None)
+                        }
                         Value::Delegate(h, model) => Value::DbDynamic(h, Some(model)),
                         Value::DbDynamic(h, model) => Value::DbDynamic(h, model),
                         reaching @ Value::Reaching(_) => reaching,
@@ -1155,7 +1201,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 _ => Value::Unknown,
             },
             Value::Db(h) => match self.model_by_accessor(key) {
-                Some(model) => Value::Delegate(*h, model),
+                Some(model) => Value::Delegate(self.here(*h), model),
                 None => Value::Unknown,
             },
             Value::Instance(inst) => self.instance_member(inst, key),
@@ -1395,6 +1441,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         if self.imported_name(file, id).as_deref() == Some("PrismaClient") {
             return Value::Db(Handle::Client);
+        }
+        let name = id.name.as_str();
+        if self.p.config.transactions.ambient.iter().any(|a| a == name) {
+            return Value::Db(Handle::Ambient);
         }
         let unresolved = |ex: &Self| {
             let (file, symbol) = ex.declaration(file, id)?;
@@ -1818,7 +1868,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     dynamic: true,
                 }))
             }
-            Value::Db(h) => self.client_call(call, *h, prop),
+            Value::Db(h) => {
+                let h = self.here(*h);
+                self.client_call(call, h, prop)
+            }
             Value::DbDynamic(_, model) => self.dynamic_db_call(call, *model),
             Value::Func(f) if matches!(prop, "bind" | "call" | "apply") => {
                 let f = f.clone();
@@ -1874,6 +1927,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if let Some(wrapper) = self.wrapper_name(func.name.as_deref()) {
                     return self.wrapper_call(call, func, wrapper);
                 }
+                if self.ambient.is_none()
+                    && self
+                        .ambient_pending
+                        .as_ref()
+                        .is_some_and(|(work, _)| work.key() == func.key())
+                {
+                    // The ambient wrapper's own body runs its callback
+                    // outside a `$transaction` only to join one already
+                    // open, and none is.
+                    self.eval_args(&call.arguments);
+                    return Value::Unknown;
+                }
                 let args = self.eval_args(&call.arguments);
                 self.call_func(&func, args, call.span)
             }
@@ -1911,6 +1976,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         wrapper: String,
     ) -> Value<'a> {
         let args = self.eval_args(&call.arguments);
+        if let Some(work) = self.ambient_callback(&args) {
+            return self.ambient_wrapper_call(call, &func, args, &work, wrapper);
+        }
         let start = self.block.len();
         let value = self.call_func(&func, args, call.span);
         let site = self.site(call.span);
@@ -1927,6 +1995,100 @@ impl<'p, 'a> Extractor<'p, 'a> {
             *tx_site = site;
             *tx_wrapper = Some(wrapper);
         }
+        value
+    }
+
+    /// The callback of a call to a configured wrapper that is ambient: the
+    /// project names ambient clients, and the callback takes no client.
+    fn ambient_callback(&self, args: &[Value<'a>]) -> Option<Rc<Func<'a>>> {
+        if self.p.config.transactions.ambient.is_empty() {
+            return None;
+        }
+        args.iter().find_map(|a| match a {
+            Value::Func(f) => {
+                let params = match f.kind {
+                    FuncKind::Function(func) => &func.params,
+                    FuncKind::Arrow(arrow) => &arrow.params,
+                };
+                (params.items.is_empty() && params.rest.is_none()).then(|| f.clone())
+            }
+            _ => None,
+        })
+    }
+
+    /// An ambient wrapper: inside an open ambient transaction it joins it;
+    /// otherwise its body opens one with `$transaction`, and `work` runs in
+    /// it with ambient clients sent there. The body's other paths (the
+    /// branch that joins a transaction already open, which cannot be taken
+    /// here) and its throws and returns leave the IR when they reach no
+    /// database statement: dropping them only adds behaviours.
+    fn ambient_wrapper_call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        func: &Rc<Func<'a>>,
+        args: Vec<Value<'a>>,
+        work: &Rc<Func<'a>>,
+        wrapper: String,
+    ) -> Value<'a> {
+        if self.ambient.is_some() {
+            return self.call_func(work, Vec::new(), call.span);
+        }
+        let saved = self.ambient_pending.replace((work.clone(), false));
+        let mut value = Value::Unknown;
+        let mut body = self.capture(|x| value = x.call_func(func, args, call.span));
+        let opened = self.ambient_pending.as_ref().is_some_and(|(_, o)| *o);
+        self.ambient_pending = saved;
+        if !opened {
+            self.block.append(&mut body);
+            for arg in &call.arguments {
+                if let Some(e) = arg.as_expression() {
+                    self.mark_sites(e);
+                }
+            }
+            self.havoc_all(
+                call.span,
+                format!("the ambient wrapper `{wrapper}` opens no `$transaction` the extractor can follow: anything may happen to tracked rows here"),
+            );
+            return Value::Unknown;
+        }
+        let site = self.site(call.span);
+        match ops::only_transaction(body) {
+            Ok(IOp::Tx {
+                isolation, body, ..
+            }) => self.emit(IOp::Tx {
+                isolation,
+                wrapper: Some(wrapper),
+                site,
+                body,
+            }),
+            Ok(other) => self.emit(other),
+            Err(mut body) => self.block.append(&mut body),
+        }
+        value
+    }
+
+    /// The `$transaction` an ambient wrapper's body opens: `work` runs in it,
+    /// and ambient clients send their calls to it.
+    pub(crate) fn ambient_transaction(
+        &mut self,
+        work: &Rc<Func<'a>>,
+        isolation: Isolation,
+        site: ops::Site,
+        span: Span,
+    ) -> Value<'a> {
+        let id = self.fresh_id();
+        self.txs.push(id);
+        let saved = self.ambient.replace(id);
+        let mut value = Value::Unknown;
+        let body = self.capture(|x| value = x.call_func(work, Vec::new(), span));
+        self.ambient = saved;
+        self.txs.pop();
+        self.emit(IOp::Tx {
+            isolation,
+            wrapper: None,
+            site,
+            body,
+        });
         value
     }
 

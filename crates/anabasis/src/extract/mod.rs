@@ -120,6 +120,12 @@ pub(crate) struct Extractor<'p, 'a> {
     pub frames: Vec<Frame<'a>>,
     pub block: Vec<IOp>,
     pub txs: Vec<u32>,
+    /// The transaction an ambient wrapper has open, where ambient clients
+    /// send their calls.
+    pub ambient: Option<u32>,
+    /// The callback of the ambient wrapper whose body is being inlined, and
+    /// whether that body opened its transaction yet.
+    pub ambient_pending: Option<(Rc<value::Func<'a>>, bool)>,
     next_id: u32,
     pub pending_name: Option<String>,
     /// Whether the expression being evaluated is awaited (see `eval`).
@@ -232,6 +238,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             frames: Vec::new(),
             block: Vec::new(),
             txs: Vec::new(),
+            ambient: None,
+            ambient_pending: None,
             next_id: 0,
             pending_name: None,
             awaited: false,
@@ -418,6 +426,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.dirty.clear();
         self.block.clear();
         self.txs.clear();
+        self.ambient = None;
+        self.ambient_pending = None;
         self.pending_name = None;
         let exit = self.fresh_id();
         let this = Value::Instance(Rc::new(Instance {
@@ -555,6 +565,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
             source,
         });
         self.binds.len() - 1
+    }
+
+    /// Where a call through `h` goes from here: an ambient client follows the
+    /// open ambient transaction.
+    pub(crate) fn here(&self, h: Handle) -> Handle {
+        match (h, self.ambient) {
+            (Handle::Ambient, Some(tx)) => Handle::Tx(tx),
+            (Handle::Ambient, None) => Handle::Client,
+            (h, _) => h,
+        }
     }
 
     /// The handle a statement must use to run where the code puts it.

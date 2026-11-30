@@ -16,6 +16,10 @@ use crate::project::FileId;
 pub enum Handle {
     Client,
     Tx(u32),
+    /// A configured ambient client: the transaction an ambient wrapper has
+    /// open where the client is used, else the client. Resolved on each use
+    /// (`Extractor::here`), as the proxy resolves it on each property read.
+    Ambient,
 }
 
 #[derive(Clone)]
