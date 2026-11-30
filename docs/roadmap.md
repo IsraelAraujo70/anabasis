@@ -105,7 +105,10 @@ Acceptance, in detail:
   Prisma model with a `status` enum, isolation uses Prisma's names, the
   `advisory` lock is Postgres'). Split each into a generic meaning plus what
   the NestJS, Prisma and Postgres adapters supply, with no change in any
-  corpus verdict. Cheap now, expensive after other adapters exist.
+  corpus verdict. Cheap now, expensive after other adapters exist. Done
+  when the acceptance list in [`plan.md`](plan.md#milestones) (IR v4) holds.
+  Status: done (IR v4; the generic IR and the three adapters are in
+  [`ir.md`](ir.md#adapters)).
 - Contributor path: `CONTRIBUTING.md` ("a new pattern enters with a corpus
   case"), issue templates for "unsupported pattern" and "false alarm",
   labels, and a few `good first issue` items.

@@ -216,7 +216,7 @@ fn names(ops: &[Op], entity: &str) -> bool {
             ..
         } => e == entity,
         Op::Lock {
-            lock: Lock::Advisory { key },
+            lock: Lock::Key { key },
             ..
         } => match key {
             Key::Unknown => false,
