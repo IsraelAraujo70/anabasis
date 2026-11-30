@@ -74,7 +74,9 @@ pub struct Transaction {
 fn creates(ops: &[Op], out: &mut BTreeSet<String>) {
     for op in ops {
         match op {
-            Op::Create { entity, .. } => {
+            // The model pauses before the commit of a transaction whose
+            // body creates the row, and code it cannot follow may create.
+            Op::Create { entity, .. } | Op::Havoc { entity, .. } => {
                 out.insert(entity.clone());
             }
             Op::Transaction { body, .. } | Op::ForEach { body, .. } => creates(body, out),
@@ -405,16 +407,26 @@ pub fn changes(q: &Query, ir: &Ir) -> bool {
     }
     let Some(model) = &q.model else {
         let words = sql_words(&raw_sql(&q.args));
-        let select = matches!(words.first().map(String::as_str), Some("SELECT" | "WITH"));
-        let writes = words.iter().any(|w| {
-            matches!(
-                w.as_str(),
-                "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "CALL" | "DO" | "COPY" | "TRUNCATE"
-            )
-        });
-        // `SELECT pg_advisory_xact_lock(...)` and `FOR UPDATE` take locks: a
-        // lock the IR does not know only means fewer interleavings.
-        return !(select && !writes);
+        let select = matches!(words.first().map(|w| w.0.as_str()), Some("SELECT" | "WITH"));
+        let writes = words
+            .iter()
+            .enumerate()
+            .any(|(i, (w, _))| match w.as_str() {
+                // `FOR UPDATE` and `FOR NO KEY UPDATE` lock: a lock the IR does
+                // not know only means fewer interleavings.
+                "UPDATE" => {
+                    let before = |n: usize| i.checked_sub(n).map(|j| words[j].0.as_str());
+                    before(1) != Some("FOR") && (before(1), before(2)) != (Some("KEY"), Some("NO"))
+                }
+                "INSERT" | "DELETE" | "MERGE" | "CALL" | "DO" | "COPY" | "TRUNCATE" => true,
+                _ => false,
+            });
+        // A function a `SELECT` calls may write (`SELECT close_order($1)`):
+        // only the ones known not to are harmless.
+        let calls = words
+            .iter()
+            .any(|(w, call)| *call && !HARMLESS.contains(&w.as_str()));
+        return !(select && !writes && !calls);
     };
     // A nested write (`data: { order: { update: ... } }`) may change rows of
     // another model, an entity or not.
@@ -463,32 +475,99 @@ fn nested(data: &Value) -> bool {
     })
 }
 
+/// SQL words followed by `(` that call nothing that writes: keywords and
+/// built-in functions, advisory locks included.
+const HARMLESS: &[&str] = &[
+    "LIMIT",
+    "OFFSET",
+    "BY",
+    "THEN",
+    "ELSE",
+    "WHEN",
+    "CASE",
+    "SELECT",
+    "WITH",
+    "AS",
+    "IN",
+    "VALUES",
+    "EXISTS",
+    "ANY",
+    "ALL",
+    "FROM",
+    "JOIN",
+    "ON",
+    "WHERE",
+    "AND",
+    "OR",
+    "NOT",
+    "OVER",
+    "FILTER",
+    "USING",
+    "CAST",
+    "COALESCE",
+    "NULLIF",
+    "GREATEST",
+    "LEAST",
+    "LOWER",
+    "UPPER",
+    "LENGTH",
+    "CONCAT",
+    "COUNT",
+    "SUM",
+    "MIN",
+    "MAX",
+    "AVG",
+    "NOW",
+    "ROW",
+    "ARRAY",
+    "HASHTEXT",
+    "HASHTEXTEXTENDED",
+    "EXTRACT",
+    "DATE_TRUNC",
+    "PG_ADVISORY_XACT_LOCK",
+    "PG_ADVISORY_XACT_LOCK_SHARED",
+    "PG_ADVISORY_LOCK",
+    "PG_TRY_ADVISORY_XACT_LOCK",
+    "PG_TRY_ADVISORY_LOCK",
+];
+
 /// The words of an SQL text, upper-cased, outside string literals and
-/// quoted identifiers (`"deletedAt"` and `'TODO '` hold no keyword).
-fn sql_words(sql: &str) -> Vec<String> {
-    let mut out = Vec::new();
+/// quoted identifiers (`"deletedAt"` and `'TODO '` hold no keyword), each
+/// with whether a `(` follows it.
+fn sql_words(sql: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
     let mut word = String::new();
     let mut quote: Option<char> = None;
     for c in sql.chars() {
         if let Some(q) = quote {
             if c == q {
                 quote = None;
+                // A quoted name is a word of its own: `"close_order"(` calls it.
+                out.push(("\"".into(), false));
             }
             continue;
         }
-        if c == '\'' || c == '"' {
-            quote = Some(c);
-        } else if c.is_alphanumeric() || c == '_' {
+        if c.is_alphanumeric() || c == '_' {
             word.extend(c.to_uppercase());
             continue;
         }
         if !word.is_empty() {
-            out.push(std::mem::take(&mut word));
+            out.push((std::mem::take(&mut word), false));
+        }
+        if c == '(' {
+            if let Some(last) = out.last_mut().filter(|l| !l.0.is_empty()) {
+                last.1 = true;
+            }
+        } else if c == '\'' || c == '"' {
+            quote = Some(c);
+        } else if !c.is_whitespace() {
+            out.push((String::new(), false));
         }
     }
     if !word.is_empty() {
-        out.push(word);
+        out.push((word, false));
     }
+    out.retain(|(w, _)| !w.is_empty());
     out
 }
 

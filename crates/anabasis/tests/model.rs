@@ -1697,3 +1697,210 @@ fn conform_is_inconclusive_when_a_statement_cannot_be_placed() {
     assert!(!report.conforms(), "{}", anabasis::conform::render(&report));
     assert_eq!(report.rows[0].untold.len(), 1);
 }
+
+/// A query whose statements in the IR are all of another entity (here only
+/// a `havoc` of `Note`) and that changed the status: outside, not dropped.
+#[test]
+fn conform_reports_a_write_filed_under_another_entity() {
+    let ir = ir(
+        &[],
+        vec![process(
+            "Doc.settle",
+            10,
+            vec![json!({"op": "havoc", "entity": "Note", "at": at(12)})],
+        )],
+    );
+    let report = conform_lines(
+        &ir,
+        &[traced(
+            1,
+            12,
+            "Doc",
+            "update",
+            json!({"where": {"id": "d1"}, "data": {"status": "DONE"}}),
+            doc("d1", "DONE"),
+        )],
+    );
+    assert!(!report.conforms(), "{}", anabasis::conform::render(&report));
+    assert!(
+        report
+            .outside
+            .iter()
+            .any(|o| o.why.contains("has no step for it"))
+    );
+}
+
+/// A statement that changed a row named by a field no row the trace showed
+/// has (a row made by another client) is outside, though other rows exist.
+#[test]
+fn conform_reports_a_change_to_a_row_the_trace_never_identified() {
+    let ir = ir(
+        &[],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.close",
+                10,
+                vec![write(json!({"code": "code"}), json!("any"), "VOID", 12)],
+            ),
+        ],
+    );
+    let report = conform_lines(
+        &ir,
+        &[
+            traced(
+                1,
+                2,
+                "Doc",
+                "create",
+                json!({"data": {}}),
+                json!({"id": "d1", "status": "NEW", "code": "c-1"}),
+            ),
+            traced(
+                2,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-9"}, "data": {"status": "DONE"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(!report.conforms(), "{}", anabasis::conform::render(&report));
+    assert!(
+        report
+            .outside
+            .iter()
+            .any(|o| o.why.contains("never identified"))
+    );
+}
+
+/// A write by id that returns neither the row's id nor a count still says
+/// what it set: the row's `code` is `c-2` from then on, so the close by
+/// `c-2` is on it, and it left DONE where the model writes VOID.
+#[test]
+fn conform_follows_a_unique_field_a_write_changed() {
+    let ir = ir(
+        &[],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.close",
+                10,
+                vec![write(json!({"code": "code"}), json!("any"), "VOID", 12)],
+            ),
+        ],
+    );
+    let report = conform_lines(
+        &ir,
+        &[
+            traced(
+                1,
+                2,
+                "Doc",
+                "create",
+                json!({"data": {}}),
+                json!({"id": "d1", "status": "NEW", "code": "c-1"}),
+            ),
+            // A rename the IR has no statement for (it touches no status).
+            traced(
+                3,
+                40,
+                "Doc",
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"code": "c-2"}, "select": {"status": true}}),
+                json!({"status": "NEW"}),
+            ),
+            traced(
+                2,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-2"}, "data": {"status": "DONE"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    let leaves = report.rows[0].leaves.as_ref().expect("the close left DONE");
+    assert!(leaves.code.ends_with("hit, status DONE"), "{}", leaves.code);
+}
+
+/// Raw SQL the IR has no statement for: a `SELECT` that calls a function
+/// may write and is outside; a `SELECT ... FOR UPDATE` only locks.
+#[test]
+fn conform_reads_raw_sql_it_cannot_match() {
+    let ir = make_and_open();
+    let raw = |sql: &str| {
+        json!({"anabasis": 1, "ev": "query", "run": 1, "tx": null, "model": null, "op": "$queryRaw",
+               "args": {"strings": [sql, ")"], "values": ["d1"]}, "result": [],
+               "site": [format!("{TRACE_ROOT}/src/doc.ts:40:20")]})
+        .to_string()
+    };
+    let calls = conform_lines(&ir, &[raw("SELECT close_doc(")]);
+    assert!(!calls.conforms(), "{}", anabasis::conform::render(&calls));
+    let locks = conform_lines(&ir, &[raw(r#"SELECT id FROM "Doc" WHERE id = ("#)]);
+    assert!(locks.conforms(), "{}", anabasis::conform::render(&locks));
+    let locks = conform_lines(
+        &ir,
+        &[raw(
+            r#"SELECT id FROM "Doc" FOR NO KEY UPDATE SKIP LOCKED LIMIT ("#,
+        )],
+    );
+    assert!(locks.conforms(), "{}", anabasis::conform::render(&locks));
+    assert_eq!(locks.ignored.len(), 1);
+}
+
+/// After an error reached the database, Postgres aborts the transaction and
+/// its `COMMIT` rolls back: its writes leave the trace even though the
+/// recorder saw the commit resolve.
+#[test]
+fn conform_leaves_out_a_transaction_an_error_aborted() {
+    let ir = ir(
+        &[],
+        vec![process(
+            "Doc.open",
+            10,
+            vec![tx(
+                "ReadCommitted",
+                11,
+                vec![write(by_id("id"), json!("any"), "OPEN", 12)],
+            )],
+        )],
+    );
+    let mut failed = serde_json::from_str::<Value>(&traced_tx(
+        1,
+        1,
+        11,
+        13,
+        "create",
+        json!({"data": {}}),
+        Value::Null,
+    ))
+    .expect("JSON");
+    failed["error"] =
+        json!({"name": "PrismaClientKnownRequestError", "code": "P2002", "message": "unique"});
+    // The write left VOID, which the model cannot do: left out, it passes.
+    let report = conform_lines(
+        &ir,
+        &[
+            traced_tx(
+                1,
+                1,
+                11,
+                12,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "OPEN"}}),
+                doc("d1", "VOID"),
+            ),
+            failed.to_string(),
+            commit(1, 1),
+        ],
+    );
+    assert_eq!(
+        report.failed.len(),
+        2,
+        "{}",
+        anabasis::conform::render(&report)
+    );
+    assert!(report.conforms(), "{}", anabasis::conform::render(&report));
+}

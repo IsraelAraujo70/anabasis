@@ -327,16 +327,19 @@ builds (the entity's, and each user promise's). A statement is a step of
 that row when the model would make it one: a read, write or row lock of a
 row named by a unique field is a step when that row is this one (the row
 the query returned, else the value its `where` gives the field, compared
-with the value the trace last showed the row had); a read with no unique
+with the value the trace last showed the row had: in a row it returned, or
+in what a write naming the row by id set; a write nobody can attribute, or
+raw SQL that writes, makes the fields it may have set unknown); a read with no unique
 filter is a step of the row it returned; a create, a `read_many`, a bulk
 write and code the extractor cannot follow are always steps (a create of
 another row is a miss); an advisory lock is a step when a parameter is the
 key its parts spell for this row (or each row part is a parameter), or when
 it names no row. A nested write is filed as the write plus a `havoc` of the
 other model at the same place: each model takes its own. A statement whose
-row the trace cannot tell (a field it never showed for the row) makes the
-verdict *inconclusive*, never a pass; with no row at all to place it on, it
-is outside. A transaction's commit is where the model folds it, at its last
+row the trace cannot tell (a field it never showed for the row, or one that
+became unknown) makes the verdict *inconclusive*, never a pass; a statement
+on one row that found or changed a row no checked row is (a row another
+client made, named by a field) is outside. A transaction's commit is where the model folds it, at its last
 statement; a transaction whose code may create a row of the entity also
 gets the pause the model takes before its commit, on every path through
 it.
@@ -363,18 +366,23 @@ do not depend on the bounds.
 **What is outside.** A query that matches no statement of the IR is ignored
 when it cannot change what a model tracks (a read nothing depends on, a
 write of a model that is not an entity, an update that sets neither the
-status nor a tracked field, a raw `SELECT`, which may take a lock: a lock
-the model lacks only removes interleavings), and counted. Otherwise (a
-create, a write of the status or of a tracked field, raw SQL that writes, a
-query outside every run, a query with no call site in the project) it is
-*outside the IR*: the trace does not conform. So is a statement the model of
-a slice has no step for although it changed a field that model tracks.
+status nor a tracked field, a raw `SELECT` that calls no function but
+known built-ins and advisory locks, `FOR UPDATE` included: a lock the model
+lacks only removes interleavings), and counted. A raw `SELECT` that calls
+any other function may write through it. Otherwise (a
+create, a write of the status or of a tracked field, a nested write, raw SQL
+that writes, a query outside every run, a query with no call site in the
+project) it is *outside the IR*: the trace does not conform. So is a
+statement the model of a slice has no step for although it changed a field
+that model tracks, including one the IR files under another entity only.
 
 **Failures.** A query that fails for a reason the code does not show (any
 Prisma error but a missing row, `P2025`, which the model has) leaves the
-trace with the whole transaction it ran in, unless that transaction
-committed anyway: as in the model, the run stopped before it. The report
-lists them.
+trace with the whole transaction it ran in (Postgres aborts it, and its
+`COMMIT` rolls back): as in the model, the run stopped before it. Only an
+error that never reached the database (a validation error the code caught)
+leaves a transaction that then committed in the trace. The report lists
+them.
 
 **The report.** For each row and model: conforms, or the first step the
 model cannot take, with the run (`Process #instance`), the statement and the

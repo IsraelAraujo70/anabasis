@@ -70,6 +70,10 @@ pub struct Projection {
     pub missing: Vec<NoStep>,
     /// Statements whose row could not be told, left out.
     pub untold: Vec<usize>,
+    /// Statements on one named row of the entity, in the model, that found
+    /// or changed a row: each must be a step (or untold) of some row, or the
+    /// trace touched a row it never identified.
+    pub named: Vec<usize>,
 }
 
 /// The events of transactions that failed for a reason the model does not
@@ -77,13 +81,19 @@ pub struct Projection {
 /// statements that did: the run stopped before them.
 pub fn failed(events: &[Event]) -> BTreeSet<usize> {
     let mut bad_tx = BTreeSet::new();
+    // Transactions in which an error reached the database: Postgres aborts
+    // them, and their `COMMIT` rolls back.
+    let mut aborted = BTreeSet::new();
     let mut out = BTreeSet::new();
     for (i, e) in events.iter().enumerate() {
         match &e.kind {
             EventKind::Query(q) => {
-                if q.error.as_ref().is_some_and(|f| !f.modeled()) {
+                if let Some(f) = q.error.as_ref().filter(|f| !f.modeled()) {
                     out.insert(i);
                     bad_tx.extend(q.tx);
+                    if f.code.is_some() {
+                        aborted.extend(q.tx);
+                    }
                 }
             }
             EventKind::Rollback { tx, error: Some(f) } if !f.modeled() => {
@@ -92,10 +102,13 @@ pub fn failed(events: &[Event]) -> BTreeSet<usize> {
             _ => {}
         }
     }
-    // A transaction that committed anyway (the code caught an error that
-    // never reached the database) is not left out: only the failed query.
+    // A transaction that committed after the code caught an error that
+    // never reached the database (a validation error) is not left out: only
+    // the failed query.
     for e in events {
-        if let EventKind::Commit { tx } = &e.kind {
+        if let EventKind::Commit { tx } = &e.kind
+            && !aborted.contains(tx)
+        {
             bad_tx.remove(tx);
         }
     }
@@ -170,8 +183,10 @@ pub struct Context<'a> {
     pub root: &'a std::path::Path,
 }
 
-/// Field values the trace shows a row has (`None` for `null`).
-type Fields = Vec<(String, Option<String>)>;
+/// Field values the trace shows a row has after an event: `Some(None)` for
+/// `null`, `None` for a value a write nobody can attribute may have changed
+/// (`*` for every field, after raw SQL that writes).
+type Fields = Vec<(String, Option<Option<String>>)>;
 
 /// The tracked row: its id, and what the trace showed of its fields as it
 /// went (a unique field such as a payment reference may be set later).
@@ -183,24 +198,40 @@ struct Tracked<'a> {
 }
 
 impl<'a> Tracked<'a> {
-    fn new(events: &[Event], entity: &str, id: &'a str) -> Tracked<'a> {
+    fn new(events: &[Event], entity: &str, id: &'a str, ir: &Ir) -> Tracked<'a> {
         let mut facts = Vec::new();
+        // What `data` sets, as far as a value says; a value it computes
+        // (`{ increment }`) makes the field unknown.
         let known = |o: &Map<String, Value>| -> Fields {
             o.iter()
-                .filter_map(|(k, v)| match v {
-                    Value::Null => Some((k.clone(), None)),
-                    Value::Object(set) if set.len() == 1 => set
-                        .get("set")
-                        .and_then(scalar)
-                        .map(|x| (k.clone(), Some(x))),
-                    v => scalar(v).map(|x| (k.clone(), Some(x))),
+                .map(|(k, v)| {
+                    let value = match v {
+                        Value::Null => Some(None),
+                        Value::Object(set) if set.len() == 1 && set.contains_key("set") => {
+                            set.get("set").and_then(scalar).map(Some)
+                        }
+                        v => scalar(v).map(Some),
+                    };
+                    (k.clone(), value)
                 })
                 .collect()
         };
+        let unknown =
+            |o: &Map<String, Value>| -> Fields { o.keys().map(|k| (k.clone(), None)).collect() };
         for (e, event) in events.iter().enumerate() {
             let EventKind::Query(q) = &event.kind else {
                 continue;
             };
+            if q.error.is_some() {
+                continue;
+            }
+            if q.model.is_none() {
+                // Raw SQL that writes may change any field of any row.
+                if changes(q, ir) {
+                    facts.push((e, vec![("*".to_owned(), None)]));
+                }
+                continue;
+            }
             if q.model.as_deref() != Some(entity) {
                 continue;
             }
@@ -209,25 +240,36 @@ impl<'a> Tracked<'a> {
                 Some(v) => vec![v],
                 None => vec![],
             };
-            for r in rows {
+            for r in &rows {
                 if id_of(r).as_deref() == Some(id)
                     && let Some(o) = r.as_object()
                 {
                     facts.push((e, known(o)));
                 }
             }
-            // A write by id that changed a row says what it set.
-            let by_id = q
+            // A write that changed a row says what it set: on this row when
+            // its `where` or its result names it, on no row we can tell
+            // otherwise, which makes those fields unknown on every row.
+            let Some(data) = q.args.get("data").and_then(Value::as_object) else {
+                continue;
+            };
+            let changed = match &q.result {
+                Some(r) => count_of(r).map_or(!r.is_null(), |n| n > 0),
+                None => false,
+            };
+            if !changed || q.op.starts_with("find") {
+                continue;
+            }
+            let named = q
                 .args
                 .get("where")
                 .and_then(|w| w.get("id"))
-                .and_then(scalar);
-            let changed = q.result.as_ref().and_then(count_of).is_some_and(|n| n > 0);
-            if by_id.as_deref() == Some(id)
-                && changed
-                && let Some(d) = q.args.get("data").and_then(Value::as_object)
-            {
-                facts.push((e, known(d)));
+                .and_then(scalar)
+                .or_else(|| q.result.as_ref().and_then(id_of));
+            match named {
+                Some(n) if n == id => facts.push((e, known(data))),
+                Some(_) => {}
+                None => facts.push((e, unknown(data))),
             }
         }
         Tracked { id, facts }
@@ -243,7 +285,12 @@ impl<'a> Tracked<'a> {
             .iter()
             .rev()
             .filter(|(at, _)| *at < e)
-            .find_map(|(_, fs)| fs.iter().find(|(k, _)| k == field).map(|(_, v)| v.clone()))
+            .find_map(|(_, fs)| {
+                fs.iter()
+                    .find(|(k, _)| k == field || k == "*")
+                    .map(|(_, v)| v.clone())
+            })
+            .flatten()
     }
 
     /// Whether the row query `e` names by `field` is this one: the row it
@@ -263,7 +310,7 @@ impl<'a> Tracked<'a> {
 
 pub fn project(cx: &Context<'_>, entity: &str, id: &str) -> Projection {
     let model = cx.model;
-    let tracked = Tracked::new(cx.events, entity, id);
+    let tracked = Tracked::new(cx.events, entity, id, cx.ir);
     let status = model
         .promise
         .as_ref()
@@ -279,6 +326,7 @@ pub fn project(cx: &Context<'_>, entity: &str, id: &str) -> Projection {
         obs: Vec::new(),
         missing: Vec::new(),
         untold: Vec::new(),
+        named: Vec::new(),
     };
     // Transactions whose code creates a row of the entity: the model pauses
     // at their commit on every path through them, whether the create ran
@@ -353,6 +401,7 @@ pub fn project(cx: &Context<'_>, entity: &str, id: &str) -> Projection {
         };
         // A nested write files a `havoc` of the other entity at the same
         // place as the write itself: keep this entity's statements.
+        let all = sites;
         let sites: Vec<usize> = sites
             .iter()
             .copied()
@@ -364,6 +413,15 @@ pub fn project(cx: &Context<'_>, entity: &str, id: &str) -> Projection {
             })
             .collect();
         let Some(&first_site) = sites.first() else {
+            // Every statement there is of another entity: a write of this one
+            // is one the IR does not have.
+            if touches(q, model, entity, cx.ir) {
+                out.missing.push(NoStep {
+                    event: e,
+                    run,
+                    site: all[0],
+                });
+            }
             continue;
         };
         let first: &Site = &cx.index.sites[first_site];
@@ -384,6 +442,21 @@ pub fn project(cx: &Context<'_>, entity: &str, id: &str) -> Projection {
             continue;
         };
         let kinds: Vec<&SiteKind> = sites.iter().map(|s| &cx.index.sites[*s].kind).collect();
+        let one_row = kinds.iter().any(|k| {
+            matches!(
+                k,
+                SiteKind::Read {
+                    row: Row::Unique { .. }
+                } | SiteKind::Write {
+                    row: Row::Unique { .. }
+                } | SiteKind::LockRow {
+                    row: Row::Unique { .. }
+                }
+            )
+        }) && !kinds.contains(&&SiteKind::Create);
+        if one_row && found_something(q) {
+            out.named.push(e);
+        }
         let Some(step) = step_of(q, e, &kinds, &tracked, status, model) else {
             continue;
         };
@@ -592,6 +665,15 @@ fn step_of(
             (given.contains(&whole) || each).then(|| Some(bare(Some("locked"))))
         }
         SiteKind::Create | SiteKind::Havoc => unreachable!("handled above"),
+    }
+}
+
+/// Whether a query found or changed some row.
+fn found_something(q: &Query) -> bool {
+    match &q.result {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(r) => count_of(r).is_none_or(|n| n > 0),
     }
 }
 

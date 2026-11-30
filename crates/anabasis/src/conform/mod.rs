@@ -18,9 +18,10 @@ use serde_json::Value;
 
 use crate::check::model::{self, Model, Target};
 use crate::check::{Slice, slices, tla};
-use crate::ir::{Ir, Row};
+use crate::ir::Ir;
 use map::{Index, Mapping};
 use observe::{Context, Obs};
+use std::collections::BTreeSet;
 use trace::{Event, EventKind};
 
 #[derive(Debug, Clone)]
@@ -134,6 +135,11 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
         unchecked: Vec::new(),
     };
     for u in &mapping.unmapped {
+        // A query that failed for a reason the model does not show did
+        // nothing, matched or not.
+        if failed.contains(&u.event) {
+            continue;
+        }
         let EventKind::Query(q) = &events[u.event].kind else {
             unreachable!("only queries are mapped")
         };
@@ -167,8 +173,33 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
     for slice in slices(ir, opts.instances, opts.values) {
         let entity = slice.entity().name.clone();
         let rows = observe::rows(events, &entity);
+        // Statements on one named row that found or changed a row, and the
+        // ones some row's projection placed (as a step, or untold).
+        let mut named = BTreeSet::new();
+        let mut placed = BTreeSet::new();
         if rows.is_empty() {
-            let mine: Vec<&map::Mapped> = mapping
+            let model = slice_model(
+                &slice,
+                slice.instances(),
+                slice.values().unwrap_or(opts.values),
+            );
+            let cx = Context {
+                events,
+                mapping: &mapping,
+                index: &index,
+                ir,
+                model: &model,
+                failed: &failed,
+                root,
+            };
+            // No row to check on: the projection on no row still says which
+            // statements needed one, and which changed what no step has.
+            let none = observe::project(&cx, &entity, "");
+            named.extend(none.named);
+            report
+                .outside
+                .extend(missing(&none.missing, events, &index, ir, &slice, ""));
+            let lines: Vec<String> = mapping
                 .runs
                 .iter()
                 .flat_map(|r| &r.queries)
@@ -177,41 +208,11 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
                         .iter()
                         .any(|s| index.sites[*s].entity.as_deref() == Some(entity.as_str()))
                 })
-                .collect();
-            // A statement that names one row, with no row to check it on: the
-            // trace does not say which row it was, so it cannot be checked.
-            for m in &mine {
-                let named = m.sites.iter().any(|s| {
-                    let site = &index.sites[*s];
-                    site.entity.as_deref() == Some(entity.as_str())
-                        && matches!(
-                            &site.kind,
-                            map::SiteKind::Read {
-                                row: Row::Unique { .. }
-                            } | map::SiteKind::Write {
-                                row: Row::Unique { .. }
-                            } | map::SiteKind::LockRow {
-                                row: Row::Unique { .. }
-                            }
-                        )
-                });
-                if named && !failed.contains(&m.event) {
-                    report.outside.push(Outside {
-                        line: events[m.event].line,
-                        at: Some(index.sites[m.sites[0]].at.to_string()),
-                        why: format!(
-                            "a statement on one {entity} row, and the trace does not say which (no id in its result or its where)"
-                        ),
-                    });
-                }
-            }
-            let lines: Vec<String> = mine
-                .iter()
                 .map(|m| events[m.event].line.to_string())
                 .collect();
             if !lines.is_empty() {
                 report.unchecked.push(format!(
-                    "{}: no query found or changed a {entity} row by name, so the statements at trace lines {} are checked on no row",
+                    "{}: no query found, changed or named a {entity} row by id, so the statements at trace lines {} are checked on no row",
                     slice.key(),
                     lines.join(", ")
                 ));
@@ -223,9 +224,76 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
             )?;
             report.outside.extend(row.1);
             report.rows.push(row.0);
+            named.extend(row.2);
+            placed.extend(row.3);
+        }
+        for e in named.difference(&placed) {
+            let at = mapping
+                .runs
+                .iter()
+                .flat_map(|r| &r.queries)
+                .find(|m| m.event == *e)
+                .map(|m| index.sites[m.sites[0]].at.to_string());
+            report.outside.push(Outside {
+                line: events[*e].line,
+                at,
+                why: format!(
+                    "a statement found or changed a {entity} row the trace never identified (no id in its result or its where, and no row it showed has the value it names)"
+                ),
+            });
         }
     }
+    // A statement outside is reported once, whatever rows and models saw it.
+    let mut seen = BTreeSet::new();
+    report
+        .outside
+        .retain(|o| seen.insert((o.line, o.why.clone())));
     Ok(report)
+}
+
+/// What checking one row gives: its report, what is outside, the
+/// statements on one named row it saw, and those it placed.
+type RowCheck = (RowReport, Vec<Outside>, Vec<usize>, Vec<usize>);
+
+/// The model of `slice`, with the bounds given.
+fn slice_model(slice: &Slice, instances: u32, values: (i64, i64)) -> Model {
+    let target = match slice.promise() {
+        Some(p) => Target::Promise(p),
+        None => Target::Status,
+    };
+    model::compile(slice.ir(), slice.entity(), instances, values, target)
+}
+
+/// The statements that changed what the model of `slice` tracks on row
+/// `id`, with no step for them.
+fn missing(
+    list: &[observe::NoStep],
+    events: &[Event],
+    index: &Index,
+    ir: &Ir,
+    slice: &Slice,
+    id: &str,
+) -> Vec<Outside> {
+    let entity = &slice.entity().name;
+    list.iter()
+        .map(|m| {
+            let site = &index.sites[m.site];
+            let row = if id.is_empty() {
+                String::new()
+            } else {
+                format!(" {id}")
+            };
+            Outside {
+                line: events[m.event].line,
+                at: Some(site.at.to_string()),
+                why: format!(
+                    "{} changed {entity}{row} here, and the model of {} has no step for it",
+                    ir.processes[site.proc].id,
+                    slice.key()
+                ),
+            }
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -240,7 +308,7 @@ fn check_row(
     opts: &Options,
     dir: &Path,
     root: &Path,
-) -> Result<(RowReport, Vec<Outside>), Error> {
+) -> Result<RowCheck, Error> {
     let target = match slice.promise() {
         Some(p) => Target::Promise(p),
         None => Target::Status,
@@ -321,22 +389,12 @@ fn check_row(
         ir,
         &model,
     )?;
-    let outside = projection
-        .missing
+    let outside = missing(&projection.missing, events, index, ir, slice, id);
+    let placed: Vec<usize> = projection
+        .obs
         .iter()
-        .map(|m| {
-            let site = &index.sites[m.site];
-            Outside {
-                line: events[m.event].line,
-                at: Some(site.at.to_string()),
-                why: format!(
-                    "{} changed {} {id} here, and the model of {} has no step for it",
-                    ir.processes[site.proc].id,
-                    entity.name,
-                    slice.key()
-                ),
-            }
-        })
+        .map(|o| o.event)
+        .chain(projection.untold.iter().copied())
         .collect();
     Ok((
         RowReport {
@@ -354,6 +412,8 @@ fn check_row(
             leaves,
         },
         outside,
+        projection.named,
+        placed,
     ))
 }
 
