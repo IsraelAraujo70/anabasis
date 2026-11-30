@@ -161,7 +161,7 @@ pub fn render(report: &Report, root: &Root) -> Value {
                     "physicalLocation": physical(root, &p.at),
                     "message": { "text": format!("the promise {}", p.promise) },
                 }],
-                "codeFlows": [code_flow(root, "how it happens", &f.trace)],
+                "codeFlows": [code_flow(root, "how it happens", &f.trace, &p.at)],
                 "properties": { "entity": p.entity, "promise": p.promise },
             }));
         }
@@ -185,7 +185,14 @@ pub fn render(report: &Report, root: &Root) -> Value {
                         }
                         let flows: Vec<Value> = transitions
                             .iter()
-                            .map(|t| code_flow(root, &format!("{} -> {}", t.from, t.to), &t.trace))
+                            .map(|t| {
+                                code_flow(
+                                    root,
+                                    &format!("{} -> {}", t.from, t.to),
+                                    &t.trace,
+                                    e.at.as_ref().unwrap_or(at),
+                                )
+                            })
                             .collect();
                         let extra = json!({ "transitions": list });
                         (at, flows, extra)
@@ -364,13 +371,20 @@ fn location(root: &Root, at: &Loc, message: Option<String>) -> Value {
 
 /// A counterexample as one thread flow: SARIF threads would split the
 /// interleaving, which is the point of the trace, so each step names its run.
-fn code_flow(root: &Root, title: &str, trace: &[Step]) -> Value {
+/// A step with no place in the code (the row existing at the start) is put
+/// at `anchor`, the entity's status field or the promise: code scanning
+/// rejects a thread flow step without a physical location.
+fn code_flow(root: &Root, title: &str, trace: &[Step], anchor: &Loc) -> Value {
     let locations: Vec<Value> = trace
         .iter()
         .enumerate()
         .map(|(i, s)| {
             let mut step = json!({
-                "location": location(root, &s.at, Some(format!("{}. {}: {}", i + 1, who(s), s.what))),
+                "location": location(
+                    root,
+                    if placeless(&s.at) { anchor } else { &s.at },
+                    Some(format!("{}. {}: {}", i + 1, who(s), s.what)),
+                ),
                 "executionOrder": i + 1,
             });
             if !s.via.is_empty() {

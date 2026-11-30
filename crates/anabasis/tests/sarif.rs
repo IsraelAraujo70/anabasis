@@ -72,9 +72,6 @@ fn split(at: &Value) -> (String, u64, u64) {
 /// Whether the SARIF location `loc` points at the report's `at`.
 fn points_at(loc: &Value, prefix: &str, at: &Value) -> bool {
     let (file, line, column) = split(at);
-    if line == 0 {
-        return loc.get("physicalLocation").is_none();
-    }
     let p = &loc["physicalLocation"];
     p["artifactLocation"]["uri"] == format!("{prefix}{file}").replace(' ', "%20")
         && p["artifactLocation"]["uriBaseId"] == "SRCROOT"
@@ -82,9 +79,10 @@ fn points_at(loc: &Value, prefix: &str, at: &Value) -> bool {
         && p["region"]["startColumn"] == column.max(1)
 }
 
-/// Every step of `trace` is, in order, a step of `flow`, at its place, with
-/// its text, and the step's call path as its stack.
-fn flow_has(flow: &Value, prefix: &str, trace: &Value) -> bool {
+/// Every step of `trace` is, in order, a step of `flow`, at its place (a
+/// step with no place, at `anchor`: code scanning needs one), with its text,
+/// and the step's call path as its stack.
+fn flow_has(flow: &Value, prefix: &str, trace: &Value, anchor: &Value) -> bool {
     let steps = flow["threadFlows"][0]["locations"]
         .as_array()
         .expect("thread flow locations");
@@ -99,7 +97,12 @@ fn flow_has(flow: &Value, prefix: &str, trace: &Value) -> bool {
                 .as_array()
                 .map(|f| f.iter().map(|f| &f["location"]).collect())
                 .unwrap_or_default();
-            points_at(&s["location"], prefix, &t["at"])
+            let at = if split(&t["at"]).1 == 0 {
+                anchor
+            } else {
+                &t["at"]
+            };
+            points_at(&s["location"], prefix, at)
                 && s["location"]["message"]["text"]
                     .as_str()
                     .is_some_and(|m| m.ends_with(t["what"].as_str().expect("what")))
@@ -180,7 +183,10 @@ fn complete(log: &Value, prefix: &str, name: &str) {
                             t["to"].as_str().expect("to")
                         );
                         assert_eq!(flow["message"]["text"], title, "{name}");
-                        assert!(flow_has(flow, prefix, &t["trace"]), "{name}: {flow}");
+                        assert!(
+                            flow_has(flow, prefix, &t["trace"], e.get("at").unwrap_or(&f["at"])),
+                            "{name}: {flow}"
+                        );
                         assert!(message_has(&r, &t["trace"]), "{name}: {r}");
                         let text = r["message"]["text"].as_str().expect("a message");
                         assert!(text.contains(&title), "{name}: {text}");
@@ -203,7 +209,10 @@ fn complete(log: &Value, prefix: &str, name: &str) {
                 points_at(&r["relatedLocations"][0], prefix, &p["at"]),
                 "{r}"
             );
-            assert!(flow_has(&r["codeFlows"][0], prefix, &f["trace"]), "{r}");
+            assert!(
+                flow_has(&r["codeFlows"][0], prefix, &f["trace"], &p["at"]),
+                "{r}"
+            );
             assert!(message_has(&r, &f["trace"]), "{name}: {r}");
         }
     }

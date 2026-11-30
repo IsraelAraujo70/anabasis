@@ -75,8 +75,10 @@ under the `check` version.
 | everything else (verdicts that hold or do not apply, states, runs, time, slice sizes) | the whole JSON report in `runs[0].properties.report` |
 
 A counterexample's first step may have no place in the code (the row
-already exists when nothing creates it): that step's location has a message
-and no file.
+already exists when nothing creates it): code scanning rejects a thread
+flow step without a file, so that step sits at the entity's status field in
+`schema.prisma` (at the promise, for a user promise), with its message
+saying what it is.
 
 Paths are relative to the root of the git repository holding the project
 (`uriBaseId` `SRCROOT`, which `originalUriBaseIds` points at), so code
