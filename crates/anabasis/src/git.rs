@@ -96,6 +96,49 @@ pub fn snapshot(project: &Path, rev: &str) -> Result<Snapshot, Report> {
     Ok(snapshot)
 }
 
+/// The root of the outermost git repository holding `dir` (a submodule's
+/// superproject, when `dir` is in one); `None` when `dir` is in no
+/// repository or git is not installed. Any other failure of git (such as a
+/// repository it refuses to read) is an error, not a quiet `None`.
+pub fn toplevel(dir: &Path) -> Result<Option<PathBuf>, Report> {
+    let run = |dir: &Path, flag: &str| -> Result<Option<String>, Report> {
+        // English messages, so "not a git repository" can be told apart
+        // whatever the user's locale.
+        let out = match Command::new("git")
+            .current_dir(dir)
+            .env("LC_ALL", "C")
+            .args(["rev-parse", flag])
+            .output()
+        {
+            Ok(out) => out,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(miette!("cannot run git: {e}")),
+        };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() {
+            if stderr.contains("not a git repository") {
+                return Ok(None);
+            }
+            return Err(miette!(
+                "git rev-parse {flag} in {}: {}",
+                dir.display(),
+                stderr.trim()
+            ));
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        Ok((!text.is_empty()).then_some(text))
+    };
+    let Some(mut top) = run(dir, "--show-toplevel")?.map(PathBuf::from) else {
+        return Ok(None);
+    };
+    while let Some(sup) = run(&top, "--show-superproject-working-tree")? {
+        top = PathBuf::from(sup);
+    }
+    top.canonicalize()
+        .map(Some)
+        .map_err(|e| miette!("{}: {e}", top.display()))
+}
+
 /// Runs git in `dir` and returns its trimmed output.
 fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<String, Report> {
     let mut cmd = Command::new("git");
