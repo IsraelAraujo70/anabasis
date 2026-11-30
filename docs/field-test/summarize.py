@@ -76,7 +76,7 @@ def main():
     print("|---|---|---|---|---|---|")
     for p, name, n, pure, code, states, seconds, secs in per_entity:
         diag = "budget ran out" if code == 124 else f"{n - pure}, {states} states, {seconds:.1f} s"
-        print(f"| {p} | {name} | {n} | {pure} ({100 * pure // max(n, 1)}%) | budget ran out | {diag} |")
+        print(f"| {p} | {name} | {n} | {pure} ({round(100 * pure / max(n, 1))}%) | budget ran out | {diag} |")
     print("\n## Not covered, by pattern (distinct locations)\n")
     print("| Pattern | " + " | ".join(projects) + " | Total |")
     print("|---|" + "---|" * (len(projects) + 1))
@@ -107,8 +107,17 @@ def main():
     c = collections.Counter(r["pattern or why"] for r in rows if r["class"] == "unsupported")
     for name, k in c.most_common():
         print(f"- {name}: {k}")
-    bugs = {(r["project"], r["at"]) for r in rows if r["class"] == "bug"}
-    print(f"\ndistinct locations with a real bug: {len(bugs)}")
+    # A location (a write on modeled code) takes the class of its findings:
+    # a bug if any is one, else made by the model if any is, else intended.
+    by_loc = collections.defaultdict(set)
+    for r in rows:
+        if r["class"] != "unsupported":
+            by_loc[(r["project"], r["at"])].add(r["class"])
+    loc = collections.Counter(
+        "bug" if "bug" in c else "model" if "model" in c else "intended" for c in by_loc.values())
+    n = sum(loc.values())
+    print(f"\nlocations on modeled code: {n}; real bug {loc['bug']}, intended {loc['intended']}, model {loc['model']}; "
+          f"false alarms {loc['intended'] + loc['model']} of {n} ({100 * (loc['intended'] + loc['model']) / n:.1f}%)")
 
 
 main()

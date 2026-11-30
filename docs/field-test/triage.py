@@ -4,8 +4,9 @@ every finding gets a class.
 
 - A finding at a havoc is an unsupported pattern, named by the havoc's
   reason (what anabasis lists as not covered there).
-- Any other finding takes the class judgments.tsv gives its location:
-  bug, intended (a false alarm the code means) or model (a false alarm the
+- Any other finding takes the class judgments.tsv gives its location and
+  promise (or its location, for every promise): bug, intended (a false
+  alarm the code means, or a harmless one) or model (a false alarm the
   abstraction made).
 
 usage: python3 -I triage.py FINDINGS.tsv JUDGMENTS.tsv > triage.tsv
@@ -57,8 +58,8 @@ def main():
     for row in open(sys.argv[2]):
         if row.startswith("#") or not row.strip():
             continue
-        project, at, cls, why = row.rstrip("\n").split("\t")
-        judged[(project, at)] = (cls, why)
+        project, at, promise, cls, why = row.rstrip("\n").split("\t")
+        judged[(project, at, promise)] = (cls, why)
     out = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
     out.writerow(["project", "source", "entity", "promise", "at", "site", "class", "pattern or why"])
     missing = []
@@ -67,8 +68,10 @@ def main():
         if r["site"] == "havoc":
             first = r["uncovered"].split(" | ")[0]
             cls, why = "unsupported", pattern(first)
-        elif (r["project"], r["at"]) in judged:
-            cls, why = judged[(r["project"], r["at"])]
+        elif (r["project"], r["at"], r["promise"]) in judged:
+            cls, why = judged[(r["project"], r["at"], r["promise"])]
+        elif (r["project"], r["at"], "*") in judged:
+            cls, why = judged[(r["project"], r["at"], "*")]
         else:
             missing.append(r)
             continue

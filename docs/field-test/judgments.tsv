@@ -1,60 +1,63 @@
 # Triage of every location where a finding falls on code anabasis models (site modeled or opaque).
 # Findings at a havoc are unsupported patterns by construction (triage.py), named by the havoc's reason.
-# class: bug (a real bug: the behaviour happens on Postgres and the project would not want it),
-#        intended (false alarm: the behaviour happens, but the code means it; the built-in promise or our terminal guess does not fit),
+# class: bug (a real bug: the behaviour happens on the project's database and the project would not want it; the location is a bug when
+#             at least one transition anabasis lists happens through some real interleaving, even if anabasis's own trace for it does not),
+#        intended (false alarm: the behaviour happens, but the code means it, or it is harmless (a race that only writes the status again);
+#                  the built-in promise or our terminal guess does not fit),
 #        model (false alarm: the behaviour cannot happen; the abstraction added it)
-# project	at	class	why
-billku	src/credit-notes/credit-notes.service.ts:140:11	bug	applyToInvoice tests only `status === 'applied'`: a cancelled credit note can be applied (no race needed); two concurrent applies both pass the test
-billku	src/payment-gateway/payment-gateway.service.ts:242:12	bug	cancelPaymentLink never reads the status: a PAID or EXPIRED link becomes CANCELLED
-billku	src/payment-gateway/payment-gateway.service.ts:281:13	bug	the provider webhook writes its status with no guard, and any provider status it does not know maps to ACTIVE: a late or duplicate event overwrites PAID (the pattern of corpus case 01)
-billku	src/hr/hr.service.ts:179:27	bug	approvePayroll tests draft on a read, then writes without the status in the where: two approvals and a markPayrollPaid interleave to paid -> approved
-billku	src/hr/hr.service.ts:187:27	bug	markPayrollPaid tests approved on a read, then writes without the status in the where (check-then-act; low impact: the race only repeats paid)
-billku	src/purchase-orders/purchase-orders.service.ts:167:11	bug	receiveStock tests only `status === 'received'`: a cancelled purchase order can be received; two concurrent receives also add the stock twice (a write that keeps the status, which no built-in promise sees)
-billku	src/sales-orders/sales-orders.service.ts:195:11	bug	convertToInvoice tests only convertedInvoiceId: a cancelled sales order becomes fulfilled with an invoice
-billku	src/delete-requests/delete-requests.service.ts:180:12	bug	updateStatus tests pending on a read, then writes without the status in the where: an approval and a cancel can both land
-billku	src/marketplace/marketplace.service.ts:66:28	intended	syncOrders mirrors the status the marketplace reports, terminal or not
-billku	src/hr/hr.service.ts:195:12	intended	recordAttendance sets the day's attendance from the input, by design
-podkrepi	apps/api/src/affiliate/affiliate.service.ts:156:29	intended	an admin endpoint sets the affiliate status it is given
-podkrepi	apps/api/src/recurring-donation/recurring-donation.service.ts:128:26	intended	an admin CRUD update sets any status from the DTO
-vieterp-tpm	src/modules/approvals/approvals.service.ts:281:27	bug	check-then-act: tests UNDER_REVIEW/SUBMITTED on a read, writes APPROVED without the status in the where; races reject
-vieterp-tpm	src/modules/approvals/approvals.service.ts:330:27	bug	check-then-act: the reject twin of approvals.service.ts:281
-vieterp-tpm	src/modules/budgets/budgets.service.ts:371:13	bug	finds the approval UNDER_REVIEW, writes APPROVED by id alone: races the reject and the approvals endpoints
-vieterp-tpm	src/modules/budgets/budgets.service.ts:438:13	bug	the reject twin of budgets.service.ts:371
-vieterp-tpm	src/modules/cheques/cheques.service.ts:331:27	bug	check-then-act: tests ISSUED, writes CLEARED by id; a concurrent void lands first and is overwritten
-vieterp-tpm	src/modules/cheques/cheques.service.ts:368:27	bug	check-then-act: bounce, as cheques.service.ts:331
-vieterp-tpm	src/modules/cheques/cheques.service.ts:404:27	bug	check-then-act: void, as cheques.service.ts:331
-vieterp-tpm	src/modules/contracts/contracts.service.ts:354:27	bug	check-then-act: activate tests DRAFT, writes ACTIVE by id; races complete and cancel
-vieterp-tpm	src/modules/contracts/contracts.service.ts:385:27	bug	check-then-act: complete, as contracts.service.ts:354
-vieterp-tpm	src/modules/contracts/contracts.service.ts:418:27	bug	check-then-act: cancel, as contracts.service.ts:354
-vieterp-tpm	src/modules/deductions/deductions.service.ts:450:27	bug	check-then-act: match, tests the status on a read and writes by id
-vieterp-tpm	src/modules/deductions/deductions.service.ts:505:27	bug	check-then-act: approve, as deductions.service.ts:450
-vieterp-tpm	src/modules/deductions/deductions.service.ts:551:27	bug	check-then-act: resolve, as deductions.service.ts:450
-vieterp-tpm	src/modules/deductions/deductions.service.ts:600:27	bug	check-then-act: write-off, as deductions.service.ts:450
-vieterp-tpm	src/modules/deductions/deductions.service.ts:658:11	bug	createDispute never tests the deduction's status: a RESOLVED or WRITTEN_OFF deduction becomes DISPUTED
-vieterp-tpm	src/modules/deductions/deductions.service.ts:706:27	bug	check-then-act: tests not RESOLVED/CLOSED on a read, writes the DTO's status by id
-vieterp-tpm	src/modules/deductions/deductions.service.ts:760:27	bug	check-then-act: resolveDispute, as deductions.service.ts:706
-vieterp-tpm	src/modules/deductions/deductions.service.ts:780:13	bug	when no dispute is open, the deduction goes back to UNDER_REVIEW whatever its status: a deduction written off meanwhile is reopened
-vieterp-tpm	src/modules/documents/documents.service.ts:332:27	bug	check-then-act: POA approve tests PENDING, writes by id; races reject
-vieterp-tpm	src/modules/documents/documents.service.ts:374:27	bug	check-then-act: POA reject, as documents.service.ts:332
-vieterp-tpm	src/modules/documents/documents.service.ts:516:27	bug	check-then-act: POP verify, as documents.service.ts:332
-vieterp-tpm	src/modules/documents/documents.service.ts:558:27	bug	check-then-act: POP reject, as documents.service.ts:332
-vieterp-tpm	src/modules/notifications/notifications.service.ts:137:27	intended	markAsRead never tests the status; an archived notification read again is harmless
-vieterp-tpm	src/modules/notifications/notifications.service.ts:184:27	intended	dismiss, as notifications.service.ts:137
-vieterp-tpm	src/modules/notifications/notifications.service.ts:208:27	intended	archive, as notifications.service.ts:137
-vieterp-tpm	src/modules/operations/operations.service.ts:108:27	bug	check-then-act: processImport tests PENDING, writes PROCESSING by id: two runs process the same batch
-vieterp-tpm	src/modules/operations/operations.service.ts:226:27	bug	check-then-act: closeFiscalPeriod tests the status on a read, writes by id; a reopen interleaves to HARD_CLOSE -> OPEN
-vieterp-tpm	src/modules/operations/operations.service.ts:264:27	bug	check-then-act: reopenFiscalPeriod tests not HARD_CLOSE on a read, writes OPEN by id: a hard close that lands in between is reopened
-vieterp-tpm	src/modules/planning/planning.service.ts:227:27	bug	check-then-act: run scenario tests the status on a read, writes by id
-vieterp-tpm	src/modules/planning/planning.service.ts:266:27	bug	check-then-act: complete scenario, as planning.service.ts:227
-vieterp-tpm	src/modules/planning/planning.service.ts:301:27	bug	check-then-act: archive tests not ARCHIVED on a read, writes by id
-vieterp-tpm	src/modules/reconciliation/reconciliation.service.ts:139:27	bug	check-then-act: post accrual tests PENDING, writes POSTED by id; races void and reverse
-vieterp-tpm	src/modules/reconciliation/reconciliation.service.ts:202:11	bug	check-then-act: reverse tests POSTED on a read, creates the reversal and writes REVERSED by id: two reversals of one accrual
-vieterp-tpm	src/modules/reconciliation/reconciliation.service.ts:349:27	bug	check-then-act: post journal, as reconciliation.service.ts:139
-vieterp-tpm	src/modules/reconciliation/reconciliation.service.ts:430:11	bug	check-then-act: reverse journal, as reconciliation.service.ts:202: two reversal journals
-vieterp-tpm	src/modules/integrations/integrations.service.ts:121:27	intended	updateConnection sets the DTO's status, an admin CRUD
-vieterp-tpm	src/modules/integrations/integrations.service.ts:165:27	intended	as integrations.service.ts:121
-vieterp-tpm	src/modules/settings/settings.service.ts:131:27	intended	updateSOXControl sets the DTO's status, an admin CRUD
-vieterp-tpm	src/modules/claims/claims.service.ts:317:27	bug	check-then-act: approve tests PENDING on a read, writes APPROVED by id; races reject
-vieterp-tpm	src/modules/claims/claims.service.ts:359:27	bug	check-then-act: the reject twin of claims.service.ts:317
-vieterp-tpm	src/modules/settlements/settlements.service.ts:191:13	bug	tests APPROVED on a read outside the transaction, then writes SETTLED by id inside it, with no lock: a reject in between is overwritten
-vieterp-tpm	src/modules/settlements/settlements.service.ts:286:13	intended	deleting a settlement puts its claim back to APPROVED on purpose; our guess that SETTLED is terminal does not fit this undo
+# project	at	promise (* for every promise at that location)	class	why
+billku	src/credit-notes/credit-notes.service.ts:140:11	*	bug	applyToInvoice tests only `status === 'applied'`: a cancelled credit note can be applied (no race needed); two concurrent applies both pass the test
+billku	src/payment-gateway/payment-gateway.service.ts:242:12	*	bug	cancelPaymentLink never reads the status: a PAID or EXPIRED link becomes CANCELLED
+billku	src/payment-gateway/payment-gateway.service.ts:281:13	*	bug	the provider webhook writes its status with no guard, and any provider status it does not know maps to ACTIVE: a late pending or failed event turns PAID back to ACTIVE (the pattern of corpus case 01); a duplicate paid event also records a second payment, outside the promises
+billku	src/hr/hr.service.ts:179:27	*	bug	approvePayroll tests draft on a read, then writes without the status in the where: two approvals and a markPayrollPaid interleave to paid -> approved
+billku	src/hr/hr.service.ts:187:27	*	intended	markPayrollPaid tests approved on a read and writes by id: the guard is missing, but a race only writes paid again (and paidAt); harmless
+billku	src/purchase-orders/purchase-orders.service.ts:167:11	*	bug	receiveStock tests only `status === 'received'`: a cancelled purchase order can be received; two concurrent receives also add the stock twice (a write that keeps the status, which no built-in promise sees)
+billku	src/sales-orders/sales-orders.service.ts:195:11	*	bug	convertToInvoice tests only convertedInvoiceId: a cancelled sales order becomes fulfilled with an invoice
+billku	src/delete-requests/delete-requests.service.ts:180:12	*	bug	updateStatus tests pending on a read, then writes without the status in the where: an approval and a cancel can both land
+billku	src/marketplace/marketplace.service.ts:66:28	*	intended	syncOrders mirrors the status the marketplace reports, terminal or not
+billku	src/hr/hr.service.ts:195:12	*	intended	recordAttendance sets the day's attendance from the input, by design
+podkrepi	apps/api/src/affiliate/affiliate.service.ts:156:29	*	intended	an admin endpoint sets the affiliate status it is given
+podkrepi	apps/api/src/recurring-donation/recurring-donation.service.ts:128:26	*	intended	an admin CRUD update sets any status from the DTO
+vieterp-tpm	src/modules/approvals/approvals.service.ts:281:27	*	bug	check-then-act: tests UNDER_REVIEW/SUBMITTED on a read, writes APPROVED without the status in the where; races reject
+vieterp-tpm	src/modules/approvals/approvals.service.ts:330:27	*	bug	check-then-act: the reject twin of approvals.service.ts:281
+vieterp-tpm	src/modules/budgets/budgets.service.ts:371:13	*	bug	finds the approval UNDER_REVIEW, writes APPROVED by id alone: races the reject and the approvals endpoints
+vieterp-tpm	src/modules/budgets/budgets.service.ts:438:13	*	bug	the reject twin of budgets.service.ts:371
+vieterp-tpm	src/modules/cheques/cheques.service.ts:331:27	*	bug	check-then-act: tests ISSUED, writes CLEARED by id; a concurrent void lands first and is overwritten
+vieterp-tpm	src/modules/cheques/cheques.service.ts:368:27	*	bug	check-then-act: bounce, as cheques.service.ts:331
+vieterp-tpm	src/modules/cheques/cheques.service.ts:404:27	*	bug	check-then-act: void, as cheques.service.ts:331
+vieterp-tpm	src/modules/contracts/contracts.service.ts:354:27	*	bug	check-then-act: activate tests DRAFT, writes ACTIVE by id; races complete and cancel
+vieterp-tpm	src/modules/contracts/contracts.service.ts:385:27	*	bug	check-then-act: complete, as contracts.service.ts:354
+vieterp-tpm	src/modules/contracts/contracts.service.ts:418:27	*	bug	check-then-act: cancel, as contracts.service.ts:354
+vieterp-tpm	src/modules/deductions/deductions.service.ts:450:27	*	bug	check-then-act: match, tests the status on a read and writes by id
+vieterp-tpm	src/modules/deductions/deductions.service.ts:505:27	*	bug	check-then-act: approve, as deductions.service.ts:450
+vieterp-tpm	src/modules/deductions/deductions.service.ts:551:27	*	bug	check-then-act: resolve, as deductions.service.ts:450
+vieterp-tpm	src/modules/deductions/deductions.service.ts:600:27	*	bug	check-then-act: write-off, as deductions.service.ts:450
+vieterp-tpm	src/modules/deductions/deductions.service.ts:658:11	*	bug	createDispute never tests the deduction's status: a RESOLVED or WRITTEN_OFF deduction becomes DISPUTED
+vieterp-tpm	src/modules/deductions/deductions.service.ts:706:27	*	bug	check-then-act: tests not RESOLVED/CLOSED on a read, writes the DTO's status by id
+vieterp-tpm	src/modules/deductions/deductions.service.ts:760:27	*	bug	check-then-act: resolveDispute, as deductions.service.ts:706
+vieterp-tpm	src/modules/deductions/deductions.service.ts:780:13	*	bug	when no dispute is open, the deduction goes back to UNDER_REVIEW whatever its status: a deduction written off meanwhile is reopened
+vieterp-tpm	src/modules/documents/documents.service.ts:332:27	*	bug	check-then-act: POA approve tests PENDING, writes by id; races reject
+vieterp-tpm	src/modules/documents/documents.service.ts:374:27	*	bug	check-then-act: POA reject, as documents.service.ts:332
+vieterp-tpm	src/modules/documents/documents.service.ts:516:27	*	bug	check-then-act: POP verify, as documents.service.ts:332
+vieterp-tpm	src/modules/documents/documents.service.ts:558:27	*	bug	check-then-act: POP reject, as documents.service.ts:332
+vieterp-tpm	src/modules/notifications/notifications.service.ts:137:27	*	intended	markAsRead never tests the status; an archived notification read again is harmless
+vieterp-tpm	src/modules/notifications/notifications.service.ts:184:27	*	intended	dismiss, as notifications.service.ts:137
+vieterp-tpm	src/modules/notifications/notifications.service.ts:208:27	*	intended	archive, as notifications.service.ts:137
+vieterp-tpm	src/modules/operations/operations.service.ts:108:27	*	intended	processImport tests PENDING and writes PROCESSING by id; a race only writes PROCESSING again, and nothing consumes PROCESSING: harmless
+vieterp-tpm	src/modules/operations/operations.service.ts:226:27	*	bug	check-then-act: closeFiscalPeriod tests not HARD_CLOSE on a read and writes the requested close type by id: a soft close lands on top of a hard close that committed in between
+vieterp-tpm	src/modules/operations/operations.service.ts:264:27	*	bug	check-then-act: reopenFiscalPeriod tests not HARD_CLOSE on a read, writes OPEN by id: a hard close that lands in between is reopened
+vieterp-tpm	src/modules/planning/planning.service.ts:227:27	*	bug	check-then-act: run scenario tests the status on a read, writes by id
+vieterp-tpm	src/modules/planning/planning.service.ts:266:27	*	bug	check-then-act: complete scenario, as planning.service.ts:227
+vieterp-tpm	src/modules/planning/planning.service.ts:301:27	*	intended	archive tests not ARCHIVED and writes ARCHIVED by id; a race only writes ARCHIVED again: harmless
+vieterp-tpm	src/modules/reconciliation/reconciliation.service.ts:139:27	*	bug	check-then-act: post accrual tests PENDING, writes POSTED by id; two posts, or a post and a reverse, interleave
+vieterp-tpm	src/modules/reconciliation/reconciliation.service.ts:202:11	*	bug	check-then-act: reverse tests POSTED on a read, creates the reversal and writes REVERSED by id: two reversals of one accrual
+vieterp-tpm	src/modules/reconciliation/reconciliation.service.ts:349:27	*	bug	check-then-act: post journal tests the status on a read, writes POSTED by id: a journal reversed in between is posted again (REVERSED -> POSTED); the VOIDED -> POSTED that anabasis also lists cannot happen (no code writes VOIDED)
+vieterp-tpm	src/modules/reconciliation/reconciliation.service.ts:430:11	terminal-is-final	model	the only transition listed, VOIDED -> REVERSED, cannot happen: no code writes VOIDED to a journal; the model got it from the havoc of the nested `lines` create in a process the diagnostic kept
+vieterp-tpm	src/modules/reconciliation/reconciliation.service.ts:430:11	transition-is-guarded	model	the reversal journal is created as `REV-${journalNumber}` and journalNumber is @unique: a second concurrent reverse fails on that create before this write, a guard anabasis does not model (unique constraints, #41)
+vieterp-tpm	src/modules/integrations/integrations.service.ts:121:27	*	intended	updateConnection sets the DTO's status, an admin CRUD
+vieterp-tpm	src/modules/integrations/integrations.service.ts:165:27	*	intended	as integrations.service.ts:121
+vieterp-tpm	src/modules/settings/settings.service.ts:131:27	*	intended	updateSOXControl sets the DTO's status, an admin CRUD
+vieterp-tpm	src/modules/claims/claims.service.ts:317:27	*	bug	check-then-act: approve tests PENDING on a read, writes APPROVED by id; races reject
+vieterp-tpm	src/modules/claims/claims.service.ts:359:27	*	bug	check-then-act: the reject twin of claims.service.ts:317
+vieterp-tpm	src/modules/settlements/settlements.service.ts:191:13	*	bug	tests APPROVED on a read outside the transaction, then writes SETTLED by id inside it, with no lock: a reject in between is overwritten
+vieterp-tpm	src/modules/settlements/settlements.service.ts:286:13	*	intended	deleting a settlement puts its claim back to APPROVED on purpose; our guess that SETTLED is terminal does not fit this undo
