@@ -9,6 +9,25 @@ The order follows the risks in `plan.md`: first close v1 and prove the
 contract on real code (risks 1 and 2), then make it easy to adopt, then
 scale (risk 3), then widen the scope (risk 4) only with corpus cases.
 
+## Goal: a stack-agnostic core
+
+anabasis stays a tool for TypeScript backends, but its core (the IR, the
+model and the checker) knows no framework, ORM or database. Each of those
+enters as an adapter, and an adapter enters only with corpus cases, as any
+new pattern does. v1 ships one adapter of each kind: NestJS, Prisma,
+Postgres.
+
+The three kinds differ in cost and in risk to the contract:
+
+| Adapter | What it supplies | Cost |
+|---|---|---|
+| Framework (NestJS, Express, Fastify, Hono) | Where entry points are: routes, crons, consumers | Low: the IR already speaks of `http`, `cron`, `consumer` |
+| Data access (Prisma, TypeORM, Drizzle, Kysely, raw SQL) | The schema, and which calls read, write, lock or open a transaction | Medium |
+| Database (Postgres, MySQL, MongoDB, DynamoDB) | The concurrency semantics: isolation, locks, what is atomic | High: wrong semantics here is a silent false pass, so each database needs its rules in the model and corpus scenarios on the real database |
+
+Hence the order after v1: frameworks, then SQL data-access libraries, then
+other SQL databases, and document and key-value stores last, as research.
+
 ## Now: v0.5, close v1 (M5, trace conformance)
 
 Status: not started (the `m5-conform` branch has no commits yet).
@@ -51,6 +70,11 @@ target we set from the first run.
 - A quickstart: from `anabasis init` to the first verdict on your own
   project in under 10 minutes, tested in CI against a sample project.
 - Stable formats: version the IR and the JSON report, with a changelog.
+- A stack-neutral IR: today it names Prisma and Postgres (an entity is a
+  Prisma model with a `status` enum, isolation uses Prisma's names, the
+  `advisory` lock is Postgres'). Split each into a generic meaning plus what
+  the NestJS, Prisma and Postgres adapters supply, with no change in any
+  corpus verdict. Cheap now, expensive after other adapters exist.
 - Contributor path: `CONTRIBUTING.md` ("a new pattern enters with a corpus
   case"), issue templates for "unsupported pattern" and "false alarm",
   labels, and a few `good first issue` items.
@@ -73,15 +97,31 @@ gets a verdict on their repository without help, and the release is tagged
 Done when: each item has its corpus case and the corpus stays at zero false
 alarms with the same verdicts on everystate and TLC.
 
-## v2, beyond v1 scope
+## v2, adapters beyond NestJS, Prisma and Postgres
+
+In the order of the goal above. Each adapter needs corpus cases (planted
+bugs, fixed twins, scenarios on the real stack) before it counts as
+supported.
+
+- **v2.0, frameworks:** Express, Fastify, Hono. Done when the existing
+  corpus bugs, ported to each framework, give the same verdicts.
+- **v2.1, SQL data access:** TypeORM, Drizzle, Kysely, and raw SQL through
+  `pg`. Done when the same holds for each library on Postgres.
+- **v2.2, other SQL databases:** MySQL first (a different default isolation
+  and different locks). Done when the corpus scenarios run on MySQL and the
+  model agrees with them, conformance (M5) included.
+- **v2.x, document and key-value stores (research):** MongoDB
+  (single-document atomicity, conditional updates, transactions), DynamoDB
+  (conditional writes). Starts with a written note on how each one's
+  semantics map to the model, before any code.
+
+## Later
 
 Each needs a corpus case and its own plan before work starts.
 
 - Refinement against a spec of intent: a person writes a small spec; the
   checker proves every behaviour of the extracted model is allowed by it.
 - Liveness promises ("a PENDING payment is eventually settled or failed").
-- Other ORMs (TypeORM, Drizzle) and frameworks (Express, Fastify), behind
-  the same IR.
 
 ## Open questions for the maintainer
 
