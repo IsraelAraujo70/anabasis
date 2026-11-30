@@ -15,11 +15,12 @@ use oxc_ast::ast::{
 use oxc_semantic::SymbolId;
 use oxc_span::{GetSpan, Span};
 
-use super::ops::{self, ICond, IOp, Name};
+use super::ops::{self, ICond, IOp, IVal, Name};
 use super::value::{
     ClassRef, Func, FuncKind, Handle, Instance, Obj, RowVal, Sql, TPart, Unresolved, Value,
 };
 use super::{BindKind, Extractor, Frame};
+use crate::ir::CmpOp;
 use crate::project::{Export, FileId, ImportName};
 
 impl<'p, 'a> Extractor<'p, 'a> {
@@ -243,10 +244,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let mut found = Vec::new();
         keys(value, &mut found);
         found.iter().any(|k| self.writes.writes(k))
-            || self
-                .ents
-                .iter()
-                .any(|e| self.writes.writes(&e.status_field))
+            || self.ents.iter().any(|e| {
+                e.status_field
+                    .iter()
+                    .chain(&e.nums)
+                    .any(|f| self.writes.writes(f))
+            })
     }
 
     /// Code the extractor cannot follow may change this read or input in memory.
@@ -352,13 +355,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     fn exec_for_of(&mut self, s: &'a ForOfStatement<'a>) {
         let source = self.eval(&s.right);
-        let (source_bind, entity, has_status) = match &source {
+        let (source_bind, entity, has_status, nums) = match &source {
             Value::Rows {
                 bind,
                 entity,
                 has_status,
-            } => (Some(*bind), Some(*entity), *has_status),
-            _ => (None, None, false),
+                nums,
+            } => (Some(*bind), Some(*entity), *has_status, nums.clone()),
+            _ => (None, None, false, Rc::default()),
         };
         let pattern = match &s.left {
             ForStatementLeft::VariableDeclaration(d) => d.declarations.first().map(|d| &d.id),
@@ -376,6 +380,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 entity,
                 row: ops::IRow::All,
                 has_status,
+                nums,
             })),
             None => Value::Name(Name::bind(bind)),
         };
@@ -781,7 +786,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
             B::StrictInequality => Value::Cond(self.equality(left, right, true).not()),
             B::Inequality => Value::Cond(self.equality(left, right, false).not()),
             B::GreaterThan | B::GreaterEqualThan | B::LessThan | B::LessEqualThan => {
-                Value::Cond(count_comparison(op, left, right))
+                match count_comparison(op, left, right) {
+                    ICond::Opaque => {
+                        let op = match op {
+                            B::GreaterThan => CmpOp::Gt,
+                            B::GreaterEqualThan => CmpOp::Ge,
+                            B::LessThan => CmpOp::Lt,
+                            _ => CmpOp::Le,
+                        };
+                        Value::Cond(self.num_cmp(left, op, right))
+                    }
+                    cond => Value::Cond(cond),
+                }
             }
             B::Addition => match (left, right) {
                 (Value::Num(a), Value::Num(b)) => Value::Num(a + b),
@@ -824,7 +840,60 @@ impl<'p, 'a> Extractor<'p, 'a> {
             (Value::Row(r), Value::Undefined) | (Value::Undefined, Value::Row(r)) if !strict => {
                 ICond::Matched(r.bind).not()
             }
+            _ => self.num_cmp(left, CmpOp::Eq, right),
+        }
+    }
+
+    /// `left op right` on integers, when the project tracks numeric fields
+    /// and both sides are integers the IR can name (not two literals).
+    pub(crate) fn num_cmp(&self, left: &Value<'a>, op: CmpOp, right: &Value<'a>) -> ICond {
+        // Equality is kept only against a literal or a tracked field: two
+        // inputs compared for equality are as often strings as numbers.
+        let anchored = |v: &IVal| match v {
+            IVal::Int(_) => true,
+            IVal::Name(n) => matches!(n.root, ops::Root::Bind(b) if self.binds[b].entity.is_some()),
+            IVal::Unknown => false,
+        };
+        match (self.num_val(left), self.num_val(right)) {
+            (Some(l), Some(r))
+                if !matches!((&l, &r), (IVal::Int(_), IVal::Int(_)))
+                    && (!matches!(op, CmpOp::Eq | CmpOp::Ne) || anchored(&l) || anchored(&r)) =>
+            {
+                ICond::Cmp {
+                    left: l,
+                    op,
+                    right: r,
+                }
+            }
             _ => ICond::Opaque,
+        }
+    }
+
+    /// The integer a value is, as the IR can name it: a literal, an input
+    /// (or a field of an element of a list the IR does not track), or a
+    /// tracked numeric field of a read. `None` for anything else.
+    pub(crate) fn num_val(&self, v: &Value<'a>) -> Option<IVal> {
+        if !self.track_nums {
+            return None;
+        }
+        match v {
+            Value::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => Some(IVal::Int(*n as i64)),
+            Value::Name(name) => match &name.root {
+                ops::Root::Param(_) => Some(IVal::Name(name.clone())),
+                ops::Root::Bind(b) => match self.binds[*b].entity {
+                    Some(e) => match name.path.as_slice() {
+                        [field] if self.ents[e].nums.contains(field) => {
+                            Some(IVal::Name(name.clone()))
+                        }
+                        _ => None,
+                    },
+                    None if self.binds[*b].kind == BindKind::Element => {
+                        Some(IVal::Name(name.clone()))
+                    }
+                    None => None,
+                },
+            },
+            _ => None,
         }
     }
 
@@ -1042,12 +1111,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if self.writes.writes(key) || self.dirty.contains(&ops::Root::Bind(r.bind)) {
                     return Value::Unknown;
                 }
-                if key == self.ents[r.entity].status_field {
+                if self.ents[r.entity].status_field.as_deref() == Some(key) {
                     return if r.has_status {
                         Value::Status(r.bind)
                     } else {
                         Value::Unknown
                     };
+                }
+                // A tracked numeric field the read did not select is not
+                // there at run time.
+                if self.ents[r.entity].nums.iter().any(|f| f == key) && !r.nums.contains(key) {
+                    return Value::Unknown;
                 }
                 if let ops::IRow::Unique {
                     field,
@@ -1120,7 +1194,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if let Some(fields) = &inst.fields
             && let Some(v) = fields.get(key)
         {
-            return v.clone();
+            return self.unless_assigned(key, v.clone());
         }
         let mut class = Some(inst.class);
         while let Some(c) = class {
@@ -1156,7 +1230,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         {
                             return self.value_of_type(c.file, ty);
                         }
-                        return match &prop.value {
+                        let v = match &prop.value {
                             Some(init) => {
                                 let v = self.eval_pure_this(
                                     c.file,
@@ -1176,6 +1250,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             }
                             None => Value::Unknown,
                         };
+                        return self.unless_assigned(key, v);
                     }
                     _ => {}
                 }
@@ -1202,6 +1277,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
         Value::Unknown
     }
 
+    /// The value a class field starts with, unless the code assigns the
+    /// field somewhere: then any value (a database handle it starts with is
+    /// kept, so its statements are still followed).
+    fn unless_assigned(&mut self, key: &str, v: Value<'a>) -> Value<'a> {
+        if self.writes.writes_field(key) && !self.value_reaches_db(&v) {
+            Value::Unknown
+        } else {
+            v
+        }
+    }
+
     fn static_member(&mut self, class: ClassRef<'a>, key: &str) -> Value<'a> {
         for element in &class.class.body.body {
             match element {
@@ -1226,7 +1312,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         None => Value::Unknown,
                     };
                     // Anything may change a shared object or array.
-                    return match v {
+                    let v = match v {
                         Value::Object(_) | Value::Array(_) => {
                             if self.value_reaches_db(&v) {
                                 Value::Reaching(Rc::new(vec![v]))
@@ -1236,6 +1322,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         other => other,
                     };
+                    return self.unless_assigned(key, v);
                 }
                 ClassElement::MethodDefinition(m)
                     if m.r#static
@@ -1558,6 +1645,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             _ => Value::Unknown,
         }
+    }
+
+    /// What module `file` exports as `name`.
+    pub(crate) fn export_value_of(&mut self, file: FileId, name: &str) -> Value<'a> {
+        self.export_value(file, name, 0)
     }
 
     fn export_value(&mut self, file: FileId, name: &str, depth: u32) -> Value<'a> {
@@ -1925,7 +2017,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.block.extend(ops::eliminate_exits(ops, exit));
         let mut returns = frame.returns.into_iter();
         let first = returns.next().unwrap_or(Value::Undefined);
-        returns.fold(first, |acc, v| self.merge(acc, v))
+        let value = returns.fold(first, |acc, v| self.merge(acc, v));
+        // A cut function returns any value; a database handle it returns is
+        // kept, since "any value" is never one.
+        if self.is_cut(key) && !self.value_reaches_db(&value) {
+            return Value::Unknown;
+        }
+        value
     }
 
     fn run_body(&mut self, kind: FuncKind<'a>) {

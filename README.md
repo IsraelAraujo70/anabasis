@@ -29,8 +29,9 @@ Every design decision that conflicts with this contract loses.
 
 ## Status
 
-v1 targets NestJS + Prisma + Postgres and checks five built-in promises on every
-status enum ([definitions](corpus/README.md#the-promises)). The scope, stack,
+v1 targets NestJS + Prisma + Postgres. It checks five built-in promises on every
+status enum ([definitions](corpus/README.md#the-promises)), and the promises
+you write about counters, balances and statuses in `anabasis.promises.ts`. The scope, stack,
 milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
 
 - **M0, corpus**: done. Seven mini backends with planted bugs, their fixed
@@ -51,11 +52,17 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
   and `anabasis check --changed` in CI, only the entities whose part of the
   IR changed ([how](docs/model.md#checking-again-only-what-changed)). Each
   corpus entity takes under half a second.
-- M4 user promises and slicing, M5 trace conformance: not started.
+- **M4, user promises and slicing**: done. Promises live in one typed
+  TypeScript file the project's `tsc` checks; each is checked on a model of
+  its own slice, with numbers as exact integers in a declared range, and the
+  report gives the slice's size. `cut(fn)` trades precision for size
+  ([how](docs/model.md#user-promises)).
+- M5 trace conformance: not started.
 
 ## Usage
 
 ```sh
+anabasis init path/to/project                       # anabasis.d.ts and a starter anabasis.promises.ts
 anabasis check path/to/project                      # every promise, with counterexamples
 anabasis check path/to/project --format json        # the same, every counterexample included
 anabasis check path/to/project --out models/        # keep the generated .tla and .cfg
@@ -68,8 +75,22 @@ anabasis extract path/to/project --format mermaid   # a state diagram per entity
 ```
 
 The project directory holds `prisma/schema.prisma` and `anabasis.toml`
-(terminal statuses, transaction wrappers, `[check] instances`; see any corpus
-project). `check` exits 0 when every promise holds and 1 when one is violated;
+(terminal statuses, transaction wrappers, `[check] instances`, `[check]
+values`; see any corpus project), and optionally `anabasis.promises.ts`:
+
+```ts
+import type { Wallet } from './src/generated/prisma/client.js';
+import { WalletStatus } from './src/generated/prisma/enums.js';
+import { promise } from './anabasis.js';
+
+promise<Wallet>('balance-never-negative', (w) => w.balance >= 0);
+promise<Wallet>('closed-wallet-is-empty', (w) => w.status !== WalletStatus.CLOSED || w.balance === 0);
+```
+
+A promise compares the row's status and `Int` fields with each other or with
+literals, joined by `&&`, `||` and `!`; anything else is an error at its line.
+Include the file and `anabasis.d.ts` (from `anabasis init`) in your
+`tsconfig`, so a renamed field fails `tsc`. `check` exits 0 when every promise holds and 1 when one is violated;
 with `--changed` that is about the entities it checked (the branch's changes
 against where it left `origin/main`, uncommitted ones included), so CI needs
 that commit in its clone (`fetch-depth: 0`). On `main` itself, after a merge,
@@ -78,6 +99,19 @@ the full `check` there.
 It needs [everystate](https://github.com/mattzcarey/everystate)
 (`npm install -g everystate@0.4.4`, or `ANABASIS_EVERYSTATE`); `--checker tlc`
 needs Java and `ANABASIS_TLC_JAR` pointing at `tla2tools.jar`.
+
+```text
+$ anabasis check corpus/cases/09-wallet-close-deposit/buggy
+closed-wallet-is-empty on Wallet (anabasis.promises.ts:6:1; 2 concurrent runs each, values -2..2; 22 states, 3 everystate runs, 0.2 s)
+  slice: 4 processes, 5 statements (WalletsController.close 2, WalletsController.deposit 1, ...); 0 processes left out
+  violated
+    src/wallets/wallets.service.ts:51:14
+      how it happens:
+         1. WalletsController.open #1: creates the Wallet row: status ACTIVE, balance 0
+         2. WalletsController.close #1: reads the Wallet row: status ACTIVE, balance 0
+         3. WalletsController.deposit #1: changes the row from status ACTIVE, balance 0 to status ACTIVE, balance 1 (committed)
+         4. WalletsController.close #1: changes the row from status ACTIVE, balance 1 to status CLOSED, balance 1, commits
+```
 
 ```text
 $ anabasis check corpus/cases/02-order-ship-cancel/buggy

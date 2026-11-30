@@ -11,5 +11,12 @@
     "verbatimModuleSyntax": false,
     "types": ["node"]
   },
-  "include": ["harness/src", "cases/*/scenario.test.ts", "cases/*/*/src", "vitest.config.ts"]
+  "include": [
+    "harness/src",
+    "cases/*/scenario.test.ts",
+    "cases/*/*/src",
+    "cases/*/*/anabasis.promises.ts",
+    "cases/*/*/anabasis.d.ts",
+    "vitest.config.ts"
+  ]
 }

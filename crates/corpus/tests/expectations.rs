@@ -14,10 +14,10 @@ fn corpus() -> Vec<Project> {
 }
 
 #[test]
-fn the_corpus_has_five_to_eight_cases() {
+fn the_corpus_stays_small() {
     let cases: BTreeSet<_> = corpus().into_iter().map(|p| p.case).collect();
     assert!(
-        (5..=8).contains(&cases.len()),
+        (5..=12).contains(&cases.len()),
         "{} cases: {cases:?}",
         cases.len()
     );
@@ -34,7 +34,13 @@ fn every_project_gives_a_verdict_for_every_promise() {
 #[test]
 fn violations_say_where_and_why_and_other_verdicts_point_nowhere() {
     for project in corpus() {
-        for (promise, expectation) in &project.expected.promises {
+        let all = project
+            .expected
+            .promises
+            .iter()
+            .map(|(p, e)| (p.name().to_owned(), e))
+            .chain(project.expected.user.iter().map(|(n, e)| (n.clone(), e)));
+        for (promise, expectation) in all {
             let context = format!("{} {promise}", project.id());
             match expectation.verdict {
                 Verdict::Violated => {
@@ -67,6 +73,7 @@ fn buggy_twins_break_a_promise_and_fixed_twins_break_none() {
             .expected
             .promises
             .values()
+            .chain(project.expected.user.values())
             .filter(|e| e.verdict == Verdict::Violated)
             .count();
         match project.variant {
@@ -122,7 +129,14 @@ fn locations_point_at_the_code_they_describe() {
             .expected
             .promises
             .iter()
-            .flat_map(|(p, e)| e.at.iter().map(move |l| (p.name(), l)));
+            .flat_map(|(p, e)| e.at.iter().map(move |l| (p.name(), l)))
+            .chain(
+                project
+                    .expected
+                    .user
+                    .iter()
+                    .flat_map(|(n, e)| e.at.iter().map(move |l| (n.as_str(), l))),
+            );
         for (label, location) in promises {
             check_location(&project, label, location);
         }
@@ -163,6 +177,40 @@ fn check_location(project: &Project, label: &str, location: &Location) {
         line.trim(),
         location.snippet
     );
+}
+
+/// `expected.toml` gives a verdict for exactly the promises the project's
+/// `anabasis.promises.ts` declares, and both twins declare the same ones: the
+/// fix must not need different promises.
+#[test]
+fn user_promises_in_expected_toml_are_the_ones_the_project_declares() {
+    let projects = corpus();
+    for project in &projects {
+        let file = project.dir.join("anabasis.promises.ts");
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        let declared: BTreeSet<String> = text
+            .lines()
+            .filter_map(|l| {
+                let rest = l.trim_start().strip_prefix("promise<")?;
+                let (_, rest) = rest.split_once(">('")?;
+                Some(rest.split_once('\'')?.0.to_owned())
+            })
+            .collect();
+        let expected: BTreeSet<String> = project.expected.user.keys().cloned().collect();
+        assert_eq!(declared, expected, "{}", project.id());
+        for e in project.expected.user.values() {
+            assert!(
+                e.at.iter()
+                    .all(|l| l.transitions.is_empty() && l.state.is_none()),
+                "{}: a user promise lists places only",
+                project.id()
+            );
+        }
+    }
+    for pair in projects.chunks(2) {
+        let read = |p: &Project| fs::read_to_string(p.dir.join("anabasis.promises.ts")).ok();
+        assert_eq!(read(&pair[0]), read(&pair[1]), "{}", pair[0].case);
+    }
 }
 
 #[test]

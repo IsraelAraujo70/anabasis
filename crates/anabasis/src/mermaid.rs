@@ -15,7 +15,7 @@ const ANY: &str = "ANY_STATUS";
 
 pub fn render(ir: &Ir) -> String {
     let mut out = String::new();
-    for entity in &ir.entities {
+    for entity in ir.entities.iter().filter(|e| e.status.is_some()) {
         let _ = writeln!(
             out,
             "## {}\n\n```mermaid\n{}```\n",
@@ -139,9 +139,9 @@ impl Walk<'_> {
                         .collect();
                     for f in from {
                         match to {
-                            To::State(t) if *t != f => self.edge(&f, t),
-                            To::State(_) => {}
-                            To::Unknown => self.edge(&f, ANY),
+                            Some(To::State(t)) if *t != f => self.edge(&f, t),
+                            Some(To::State(_)) | None => {}
+                            Some(To::Unknown) => self.edge(&f, ANY),
                         }
                     }
                 }

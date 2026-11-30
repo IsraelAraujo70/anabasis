@@ -5,21 +5,30 @@
 //! in `uncovered` and carry an operation that can set any status (`havoc`, a
 //! write to `unknown`, a create of `unknown`); every line marked
 //! `// uncovered: only` must be listed in `uncovered`. No other line may be.
+//! `tests/fixtures/unrecognized-values` does the same for values of a
+//! numeric field a promise names: every line marked `// uncovered: value`
+//! must be listed and carry an operation that sets the field to any value.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anabasis::ir::{CreateStatus, Op, To};
+use anabasis::ir::{CreateStatus, Op, To, Update, Val};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Expect {
     Any,
     Only,
+    Value,
 }
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unrecognized")
+}
+
+/// Numeric values the extractor cannot evaluate.
+fn values_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unrecognized-values")
 }
 
 /// Statuses and ids overwritten in memory: same markers, another project.
@@ -51,6 +60,7 @@ fn markers(root: &Path) -> BTreeMap<(String, u32), Expect> {
                 let expect = match marker.trim() {
                     "any" => Expect::Any,
                     "only" => Expect::Only,
+                    "value" => Expect::Value,
                     other => panic!("{rel}:{}: unknown marker `{other}`", i + 1),
                 };
                 out.insert((rel.clone(), i as u32 + 1), expect);
@@ -66,7 +76,7 @@ fn any_status_ops(ops: &[Op], out: &mut BTreeSet<(String, u32)>) {
         match op {
             Op::Havoc { at, .. }
             | Op::Write {
-                to: To::Unknown,
+                to: Some(To::Unknown),
                 at,
                 ..
             }
@@ -89,10 +99,37 @@ fn any_status_ops(ops: &[Op], out: &mut BTreeSet<(String, u32)>) {
     }
 }
 
+/// Where the IR sets a numeric field to any value.
+fn any_value_ops(ops: &[Op], out: &mut BTreeSet<(String, u32)>) {
+    for op in ops {
+        match op {
+            Op::Create { set, at, .. } if set.values().any(Val::is_unknown) => {
+                out.insert((at.file.clone(), at.line));
+            }
+            Op::Write { set, at, .. }
+                if set
+                    .values()
+                    .any(|u| matches!(u, Update::Set(v) if v.is_unknown())) =>
+            {
+                out.insert((at.file.clone(), at.line));
+            }
+            Op::If {
+                then, otherwise, ..
+            } => {
+                any_value_ops(then, out);
+                any_value_ops(otherwise, out);
+            }
+            Op::ForEach { body, .. } | Op::Transaction { body, .. } => any_value_ops(body, out),
+            _ => {}
+        }
+    }
+}
+
 #[test]
 fn every_pattern_the_extractor_does_not_understand_is_reported() {
     check_uncovered(&fixture(), 40);
     check_uncovered(&memory_fixture(), 5);
+    check_uncovered(&values_fixture(), 6);
 }
 
 fn check_uncovered(root: &Path, at_least: usize) {
@@ -120,17 +157,23 @@ fn check_uncovered(root: &Path, at_least: usize) {
     );
 
     let mut any = BTreeSet::new();
+    let mut any_value = BTreeSet::new();
     for process in &ir.processes {
         any_status_ops(&process.body, &mut any);
+        any_value_ops(&process.body, &mut any_value);
     }
     let modeled_as_nothing: Vec<_> = markers
         .iter()
-        .filter(|(at, expect)| **expect == Expect::Any && !any.contains(*at))
+        .filter(|(at, expect)| match expect {
+            Expect::Any => !any.contains(*at),
+            Expect::Value => !any_value.contains(*at),
+            Expect::Only => false,
+        })
         .map(|(at, _)| at)
         .collect();
     assert!(
         modeled_as_nothing.is_empty(),
-        "listed as uncovered but missing its any-status operation in the IR: {modeled_as_nothing:?}"
+        "listed as uncovered but missing its any-status (or any-value) operation in the IR: {modeled_as_nothing:?}"
     );
 }
 
@@ -198,6 +241,7 @@ fn ops_by_line(ops: &[Op], out: &mut BTreeMap<(String, u32), Vec<serde_json::Val
 fn guards_filters_and_rows_are_never_stronger_than_the_code() {
     check_expectations(&fixture(), 14);
     check_expectations(&memory_fixture(), 4);
+    check_expectations(&values_fixture(), 2);
 }
 
 fn check_expectations(root: &Path, at_least: usize) {

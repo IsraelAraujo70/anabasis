@@ -1,7 +1,7 @@
 //! Symbolic values: what the interpreter knows about an expression without
 //! running it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use oxc_ast::ast::{ArrowFunctionExpression, Class, Function};
@@ -41,6 +41,8 @@ pub enum Value<'a> {
         bind: BindId,
         entity: usize,
         has_status: bool,
+        /// The tracked numeric fields the rows carry.
+        nums: Rc<BTreeSet<String>>,
     },
     /// What `update`/`updateMany` returned.
     WriteResult(BindId),
@@ -112,6 +114,8 @@ pub struct RowVal {
     pub entity: usize,
     pub row: IRow,
     pub has_status: bool,
+    /// The tracked numeric fields the row carries.
+    pub nums: Rc<BTreeSet<String>>,
 }
 
 #[derive(Clone, Copy)]

@@ -1,0 +1,35 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "n/a"
+why = "Product has no status enum."
+
+[promises.transition-is-guarded]
+verdict = "n/a"
+why = "Product has no status enum."
+
+[promises.no-stale-transition]
+verdict = "n/a"
+why = "Product has no status enum."
+
+[promises.no-dead-state]
+verdict = "n/a"
+why = "Product has no status enum."
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "Product has no status enum."
+
+[user.stock-never-negative]
+verdict = "violated"
+why = """
+Two reservations of the last unit both read stock 1 and both pass the test before either one decrements: the stock ends at -1. The read, the test and the decrement are three statements, and nothing keeps another reservation out between them."""
+[[user.stock-never-negative.at]]
+file = "src/products/products.service.ts"
+line = 31
+snippet = "this.prisma.product.update({ where: { id }, data: { stock: { decrement: quantity } } });"

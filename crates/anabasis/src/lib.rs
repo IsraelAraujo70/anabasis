@@ -4,7 +4,9 @@
 //! [`extract`] is milestone M1: project in, [`ir::Ir`] out. [`check`] is M2:
 //! IR in, a TLA+ model per entity, a model checker run on it, and a verdict
 //! per promise out. M3 checks again only what changed: [`check_changed`]
-//! against an earlier commit, [`watch`] on every save.
+//! against an earlier commit, [`watch`] on every save. M4 adds the promises
+//! a user writes in `anabasis.promises.ts` ([`promises`]), each checked on a
+//! model of its own slice.
 
 pub mod check;
 mod config;
@@ -13,6 +15,7 @@ mod git;
 pub mod ir;
 pub mod mermaid;
 mod project;
+pub mod promises;
 mod schema;
 pub mod watch;
 
@@ -35,14 +38,7 @@ pub fn check_project(
     out: Option<PathBuf>,
 ) -> Result<check::Report, Report> {
     let (ir, config) = load(dir)?;
-    check::check(
-        &ir,
-        &check::Options {
-            checker,
-            instances: instances(&config)?,
-            out,
-        },
-    )
+    check::check(&ir, &options(checker, &config, out)?)
 }
 
 /// Like [`check_project`], but checks only the entities whose slice differs
@@ -56,16 +52,13 @@ pub fn check_changed(
     rev: &str,
 ) -> Result<check::Report, Report> {
     let (ir, config) = load(dir)?;
-    let opts = check::Options {
-        checker,
-        instances: instances(&config)?,
-        out,
-    };
+    let opts = options(checker, &config, out)?;
     let base = git::snapshot(dir, rev)?;
     let read = match &base.incomplete {
         Some(why) => Err(miette!("{why}")),
         None => load(&base.project).and_then(|(ir, config)| {
-            let slices = check::slices(&ir, instances(&config)?);
+            let opts = options(opts.checker.clone(), &config, None)?;
+            let slices = check::slices(&ir, opts.instances, opts.values);
             Ok(check::Baseline::unchecked(slices))
         }),
     };
@@ -83,6 +76,30 @@ pub fn check_changed(
     Ok(report)
 }
 
+/// The check options `anabasis.toml` asks for.
+fn options(
+    checker: check::Checker,
+    config: &config::Config,
+    out: Option<PathBuf>,
+) -> Result<check::Options, Report> {
+    Ok(check::Options {
+        checker,
+        instances: instances(config)?,
+        values: values(config)?,
+        out,
+    })
+}
+
+fn values(config: &config::Config) -> Result<(i64, i64), Report> {
+    match config.check.values {
+        None => Ok(check::DEFAULT_VALUES),
+        Some([lo, hi]) if lo < hi && (hi - lo) <= 64 => Ok((lo, hi)),
+        Some([lo, hi]) => Err(miette!(
+            "anabasis.toml: [check] values = [{lo}, {hi}] must be a range with the first below the second, and at most 64 apart"
+        )),
+    }
+}
+
 fn instances(config: &config::Config) -> Result<u32, Report> {
     match config.check.instances.unwrap_or(check::DEFAULT_INSTANCES) {
         0 => Err(miette!(
@@ -96,8 +113,30 @@ fn load(dir: &Path) -> Result<(ir::Ir, config::Config), Report> {
     let allocator = Allocator::default();
     let project = project::Project::load(&allocator, dir)?;
     check_config(&project)?;
-    let ir = extract::extract(&project);
+    let promises = promises::read(&project)?;
+    let ir = extract::extract(&project, &promises)?;
     Ok((ir, project.config))
+}
+
+/// Writes `anabasis.d.ts` (the declarations the promises file is checked
+/// against) into the project at `dir`, and a starter `anabasis.promises.ts`
+/// when there is none. Returns the files written.
+pub fn init(dir: &Path) -> Result<Vec<PathBuf>, Report> {
+    let root = dir
+        .canonicalize()
+        .map_err(|e| miette!("cannot open project {}: {e}", dir.display()))?;
+    let mut written = Vec::new();
+    let decl = root.join(promises::DECLARATIONS_FILE);
+    std::fs::write(&decl, promises::DECLARATIONS)
+        .map_err(|e| miette!("cannot write {}: {e}", decl.display()))?;
+    written.push(decl);
+    let file = root.join(promises::FILE);
+    if !file.exists() {
+        std::fs::write(&file, promises::STARTER)
+            .map_err(|e| miette!("cannot write {}: {e}", file.display()))?;
+        written.push(file);
+    }
+    Ok(written)
 }
 
 /// `anabasis.toml` may only name entities and statuses that exist.

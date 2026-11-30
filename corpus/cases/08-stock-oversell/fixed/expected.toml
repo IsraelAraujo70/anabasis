@@ -1,0 +1,29 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "n/a"
+why = "Product has no status enum."
+
+[promises.transition-is-guarded]
+verdict = "n/a"
+why = "Product has no status enum."
+
+[promises.no-stale-transition]
+verdict = "n/a"
+why = "Product has no status enum."
+
+[promises.no-dead-state]
+verdict = "n/a"
+why = "Product has no status enum."
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "Product has no status enum."
+
+[user.stock-never-negative]
+verdict = "holds"

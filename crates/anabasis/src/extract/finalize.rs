@@ -3,10 +3,12 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use super::ops::{BindId, ICond, IKey, IKeyPart, IOp, IRow, Name, Root, Site};
+use super::ops::{
+    BindId, ICond, IKey, IKeyPart, IOp, IRow, IUpdate, IVal, Name, Root, Site, val_binds,
+};
 use super::prisma::Filter;
 use super::{BindInfo, BindKind, EntityInfo};
-use crate::ir::{self, Cond, Key, KeyPart, Lock, Op, Row};
+use crate::ir::{self, Cond, Key, KeyPart, Lock, Op, Row, Update, Val};
 
 pub(crate) fn finalize(
     mut ops: Vec<IOp>,
@@ -55,12 +57,18 @@ fn count(ops: &[IOp]) -> usize {
         .sum()
 }
 
-/// Binds something depends on: a condition, or a loop over a read.
+/// Binds something depends on: a condition, a loop over a read, or a value
+/// a create or write uses.
 fn referenced(ops: &[IOp]) -> HashSet<BindId> {
     let mut out = Vec::new();
     fn walk(ops: &[IOp], out: &mut Vec<BindId>) {
         for op in ops {
             match op {
+                IOp::Create { set, .. } => val_binds(set.iter().map(|(_, v)| v), out),
+                IOp::Write { set, matches, .. } => {
+                    val_binds(set.iter().map(|(_, u)| u.val()), out);
+                    val_binds(matches.iter().map(|(_, _, v)| v), out);
+                }
                 IOp::If {
                     cond,
                     then,
@@ -345,6 +353,14 @@ impl Render<'_> {
         out
     }
 
+    fn val(&mut self, v: &IVal) -> Val {
+        match v {
+            IVal::Int(n) => Val::Int(*n),
+            IVal::Name(name) => Val::Name(self.render_name(name)),
+            IVal::Unknown => Val::unknown(),
+        }
+    }
+
     fn row(&mut self, row: &IRow) -> Row {
         match row {
             IRow::All => Row::All,
@@ -388,10 +404,12 @@ impl Render<'_> {
             IOp::Create {
                 entity,
                 status,
+                set,
                 site,
             } => Op::Create {
                 entity: ent(entity),
                 status: status.clone(),
+                set: set.iter().map(|(f, v)| (f.clone(), self.val(v))).collect(),
                 at: site.at.clone(),
                 via: site.via.clone(),
             },
@@ -427,7 +445,9 @@ impl Render<'_> {
                 entity,
                 row,
                 filter,
+                matches,
                 to,
+                set,
                 on_no_match,
                 bind,
                 site,
@@ -435,7 +455,26 @@ impl Render<'_> {
                 entity: ent(entity),
                 row: self.row(row),
                 filter: self.filter(*entity, filter),
+                matches: matches
+                    .iter()
+                    .map(|(field, op, v)| ir::FieldCmp {
+                        field: field.clone(),
+                        op: *op,
+                        value: self.val(v),
+                    })
+                    .collect(),
                 to: to.clone(),
+                set: set
+                    .iter()
+                    .map(|(f, u)| {
+                        let u = match u {
+                            IUpdate::Set(v) => Update::Set(self.val(v)),
+                            IUpdate::Add(v) => Update::Add(self.val(v)),
+                            IUpdate::Sub(v) => Update::Sub(self.val(v)),
+                        };
+                        (f.clone(), u)
+                    })
+                    .collect(),
                 on_no_match: *on_no_match,
                 bind: self.refs.contains(bind).then(|| self.name(*bind)),
                 at: site.at.clone(),
@@ -566,6 +605,11 @@ impl Render<'_> {
                 }
             }
             ICond::Matched(bind) => Cond::Matched(self.name(*bind)),
+            ICond::Cmp { left, op, right } => Cond::Cmp {
+                left: self.val(left),
+                op: *op,
+                right: self.val(right),
+            },
             ICond::Not(inner) => Cond::Not(Box::new(self.cond_ir(inner))),
             ICond::And(items) => Cond::And(items.iter().map(|c| self.cond_ir(c)).collect()),
             ICond::Or(items) => Cond::Or(items.iter().map(|c| self.cond_ir(c)).collect()),
@@ -588,6 +632,10 @@ fn nnf(cond: ICond, negated: bool) -> ICond {
         },
         ICond::Matched(bind) if negated => ICond::Matched(bind).not(),
         ICond::Matched(bind) => ICond::Matched(bind),
+        // A field of a read that found no row makes a comparison and its
+        // flip both false, so a negation stays a negation.
+        cmp @ ICond::Cmp { .. } if negated => cmp.not(),
+        cmp @ ICond::Cmp { .. } => cmp,
         ICond::Not(inner) => nnf(*inner, !negated),
         ICond::And(items) => {
             let items = items.into_iter().map(|c| nnf(c, negated)).collect();

@@ -1,0 +1,2 @@
+# Values of a tracked numeric field the extractor cannot evaluate: each must
+# come out as "any value" in the IR and in `uncovered` (`// uncovered: value`).

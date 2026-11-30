@@ -3,7 +3,7 @@
 Small NestJS + Prisma + Postgres backends, written from scratch, each with one
 planted bug (`buggy/`) and the same code with the bug fixed (`fixed/`). It is
 the acceptance test for the whole project: every milestone is judged by what
-anabasis reports on these fourteen projects.
+anabasis reports on these eighteen projects.
 
 Each project holds:
 
@@ -14,7 +14,11 @@ Each project holds:
   file and line a counterexample may end at, what it must list as not covered,
   and real problems the v1 abstraction knows it cannot see;
 - `expected-ir.json`, the [IR](../docs/ir.md) `anabasis extract` must produce,
-  written and reviewed by hand (never copied from the extractor's output).
+  written and reviewed by hand (never copied from the extractor's output);
+- for the cases whose bug only a promise of the user's sees,
+  `anabasis.promises.ts` (the same in both twins) and the `anabasis.d.ts`
+  `anabasis init` writes; `expected.toml` gives each of those promises a
+  verdict under `[user.<name>]`, with every step that can break it.
 
 Each case has `scenario.test.ts`, which runs both twins against a real
 Postgres and shows the bug happening in `buggy/` and not in `fixed/`.
@@ -34,8 +38,11 @@ row; a write that leaves the status as it was is not one, and neither is a
 | `no-dead-state` | Every status is reachable, and every non-terminal status has a transition out. |
 | `follows-transition-table` | When the code declares a `*_PREDECESSORS` table, every transition it can make is in it. |
 
-`n/a` means the promise does not apply: the entity has no terminal status, or
-no table is declared.
+`n/a` means the promise does not apply: the entity has no terminal status, no
+table is declared, or the project has no entity with a status.
+
+Promises a user writes (`anabasis.promises.ts`) hold when no step leaves a
+committed row breaking them ([how they are checked](../docs/model.md#user-promises)).
 
 ## Cases
 
@@ -48,13 +55,18 @@ no table is declared.
 | `05-shipment-transition-table` | carrier scans on a BullMQ queue | one handler writes its own guard instead of using the table | follows-transition-table | IN_TRANSIT -> DELIVERED, which the table forbids |
 | `06-ticket-raw-autoclose` | support tickets | cron closes idle tickets with raw SQL and no status filter | terminal-is-final, transition-is-guarded | spam and unanswered tickets get closed |
 | `07-subscription-pause` | subscription billing | `pause()` stamps `pausedAt` but never sets PAUSED | no-dead-state | a paused customer is invoiced |
+| `08-stock-oversell` | inventory, on a model with no status | `reserve` reads the stock, tests it and decrements in three statements | `stock-never-negative` (user) | two reservations of the last unit leave the stock at -1 |
+| `09-wallet-close-deposit` | wallet | `close` tests a zero balance on a read and writes CLOSED in another statement | `closed-wallet-is-empty` (user), transition-is-guarded | a deposit lands in between: a closed wallet keeps the money |
 
 Between them the cases use every pattern of the v1 table: `update`,
 `updateMany` and `upsert` with `status` literals, `in`, `notIn` and `not`;
 interactive transactions directly and through a wrapper; `FOR UPDATE` and
 advisory locks; helpers that write status or take locks; controllers,
 webhooks, a Kafka consumer, a BullMQ processor and crons; and one raw SQL write
-that v1 does not model exactly.
+that v1 does not model exactly. Cases 08 and 09 add counters: `increment` and
+`decrement`, a numeric filter in a write's `where`, tests of a read's field
+and of inputs, a model with no status, and a promise over the status and a
+number together.
 
 ## How the scenarios work
 

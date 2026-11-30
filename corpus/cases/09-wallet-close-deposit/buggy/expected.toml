@@ -1,0 +1,40 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = """
+`close` reads the wallet and writes CLOSED in a READ COMMITTED transaction, with no status in the write's `where` and no lock before the read."""
+[[promises.transition-is-guarded.at]]
+file = "src/wallets/wallets.service.ts"
+line = 51
+snippet = "return tx.wallet.update({ where: { id }, data: { status: WalletStatus.CLOSED } });"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user.balance-never-negative]
+verdict = "holds"
+
+[user.closed-wallet-is-empty]
+verdict = "violated"
+why = """
+`close` reads a balance of 0, a deposit commits while it is held after the read (the deposit only asks for an ACTIVE wallet, which it still is), and `close` writes CLOSED: a closed wallet keeps the money."""
+[[user.closed-wallet-is-empty.at]]
+file = "src/wallets/wallets.service.ts"
+line = 51
+snippet = "return tx.wallet.update({ where: { id }, data: { status: WalletStatus.CLOSED } });"

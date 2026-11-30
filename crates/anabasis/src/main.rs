@@ -13,6 +13,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Write `anabasis.d.ts` (the declarations of `promise` and `cut`) and,
+    /// when there is none, a starter `anabasis.promises.ts` into a project.
+    Init {
+        /// Project root: the directory with `prisma/schema.prisma`.
+        project: PathBuf,
+    },
     /// Print what the extractor sees in a project: the IR as JSON, or one
     /// state diagram per entity as Markdown with Mermaid blocks.
     Extract {
@@ -91,6 +97,21 @@ enum Format {
 
 fn main() -> ExitCode {
     match Cli::parse().command {
+        Command::Init { project } => match anabasis::init(&project) {
+            Ok(written) => {
+                for path in written {
+                    println!("wrote {}", path.display());
+                }
+                println!(
+                    "Add anabasis.promises.ts and anabasis.d.ts to the `include` of your tsconfig, so tsc checks the promises."
+                );
+                ExitCode::SUCCESS
+            }
+            Err(report) => {
+                eprintln!("{report:?}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Extract { project, format } => match anabasis::extract(&project) {
             Ok(ir) => {
                 match format {

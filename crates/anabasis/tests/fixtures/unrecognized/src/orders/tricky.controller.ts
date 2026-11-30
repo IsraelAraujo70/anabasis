@@ -10,6 +10,8 @@ import { OrdersService } from './orders.service.js';
  */
 @Controller('tricky')
 export class TrickyController {
+  private nextStatus = OrderStatus.SHIPPED;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly orders: OrdersService,
@@ -154,5 +156,12 @@ export class TrickyController {
       if (force) return;
       throw err;
     }
+  }
+
+  /** A field the code assigns is not the status it starts with. */
+  @Post(':id/rotate')
+  async rotate(@Param('id') id: string) {
+    this.nextStatus = OrderStatus.CANCELLED;
+    await this.prisma.order.update({ where: { id }, data: { status: this.nextStatus } }); // uncovered: any
   }
 }

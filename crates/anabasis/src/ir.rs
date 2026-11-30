@@ -6,12 +6,13 @@
 //! compared against it), so the small enums below serialize through explicit
 //! representation types instead of serde's defaults.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,15 +21,20 @@ pub struct Ir {
     pub entities: Vec<Entity>,
     pub processes: Vec<Process>,
     pub transition_tables: Vec<TransitionTable>,
+    /// From `anabasis.promises.ts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub promises: Vec<UserPromise>,
     pub uncovered: Vec<Uncovered>,
 }
 
-/// A Prisma model with a `status` field typed by an enum.
+/// A Prisma model with a `status` field typed by an enum, or one a user
+/// promise names.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entity {
     pub name: String,
-    pub status: StatusField,
+    /// `None` for a model with no status enum (then `states` is empty).
+    pub status: Option<StatusField>,
     /// In enum order.
     pub states: Vec<State>,
     /// From `@default(...)` on the status field.
@@ -40,6 +46,17 @@ pub struct Entity {
     /// in the code sets: no run can name the row by them before a create made
     /// it. In schema order.
     pub generated: Vec<String>,
+    /// The `Int` fields some user promise names, in schema order. Only these
+    /// numeric fields are in the IR.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<NumField>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NumField {
+    pub name: String,
+    pub at: Loc,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -96,6 +113,9 @@ pub enum Op {
     Create {
         entity: String,
         status: CreateStatus,
+        /// The value of every tracked numeric field of the new row.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        set: BTreeMap<String, Val>,
         at: Loc,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         via: Vec<Loc>,
@@ -125,7 +145,16 @@ pub enum Op {
         row: Row,
         #[serde(rename = "where")]
         filter: Where,
-        to: To,
+        /// What the filter says about tracked numeric fields: every one must
+        /// hold for the row to match.
+        #[serde(default, rename = "match", skip_serializing_if = "Vec::is_empty")]
+        matches: Vec<FieldCmp>,
+        /// The status it sets; absent when it leaves the status alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<To>,
+        /// What it does to tracked numeric fields.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        set: BTreeMap<String, Update>,
         on_no_match: OnNoMatch,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bind: Option<String>,
@@ -371,6 +400,13 @@ pub enum Cond {
     },
     /// The read found its row, or the write matched at least one row.
     Matched(String),
+    /// Two integers compare so. A field of a read that found no row makes it
+    /// false (and its negation true).
+    Cmp {
+        left: Val,
+        op: CmpOp,
+        right: Val,
+    },
     Not(Box<Cond>),
     And(Vec<Cond>),
     Or(Vec<Cond>),
@@ -391,6 +427,9 @@ enum CondRepr {
     },
     Matched {
         matched: String,
+    },
+    Cmp {
+        cmp: (Val, CmpOp, Val),
     },
     Not {
         not: Box<CondRepr>,
@@ -424,6 +463,9 @@ impl From<Cond> for CondRepr {
                 not_in: states,
             },
             Cond::Matched(bind) => CondRepr::Matched { matched: bind },
+            Cond::Cmp { left, op, right } => CondRepr::Cmp {
+                cmp: (left, op, right),
+            },
             Cond::Not(inner) => CondRepr::Not {
                 not: Box::new((*inner).into()),
             },
@@ -454,6 +496,9 @@ impl TryFrom<CondRepr> for Cond {
                 states: not_in,
             },
             CondRepr::Matched { matched } => Cond::Matched(matched),
+            CondRepr::Cmp {
+                cmp: (left, op, right),
+            } => Cond::Cmp { left, op, right },
             CondRepr::Not { not } => Cond::Not(Box::new(Cond::try_from(*not)?)),
             CondRepr::And { and } => Cond::And(
                 and.into_iter()
@@ -522,6 +567,222 @@ impl TryFrom<KeyRepr> for Key {
             KeyRepr::Unknown(s) if s == UNKNOWN => Ok(Key::Unknown),
             KeyRepr::Unknown(s) => Err(format!("a key is \"unknown\" or an object, not {s:?}")),
             KeyRepr::Known { func, parts } => Ok(Key::Known { func, parts }),
+        }
+    }
+}
+
+/// An integer the IR can name: a literal, or a name rooted at the process
+/// inputs and binds (`"qty"`, `"product.stock"`). `"?"` is a value the
+/// extractor could not name: any integer.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Val {
+    Int(i64),
+    Name(String),
+}
+
+impl Val {
+    pub fn unknown() -> Val {
+        Val::Name("?".into())
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Val::Name(n) if n == "?")
+    }
+}
+
+/// What a write does to a numeric field: sets it, or adds or subtracts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "UpdateRepr", into = "UpdateRepr")]
+pub enum Update {
+    Set(Val),
+    Add(Val),
+    Sub(Val),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum UpdateRepr {
+    Add { add: Val },
+    Sub { sub: Val },
+    Set(Val),
+}
+
+impl From<Update> for UpdateRepr {
+    fn from(value: Update) -> Self {
+        match value {
+            Update::Set(v) => UpdateRepr::Set(v),
+            Update::Add(v) => UpdateRepr::Add { add: v },
+            Update::Sub(v) => UpdateRepr::Sub { sub: v },
+        }
+    }
+}
+
+impl TryFrom<UpdateRepr> for Update {
+    type Error = String;
+    fn try_from(value: UpdateRepr) -> Result<Self, String> {
+        Ok(match value {
+            UpdateRepr::Set(v) => Update::Set(v),
+            UpdateRepr::Add { add } => Update::Add(add),
+            UpdateRepr::Sub { sub } => Update::Sub(sub),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum CmpOp {
+    #[serde(rename = "=")]
+    Eq,
+    #[serde(rename = "!=")]
+    Ne,
+    #[serde(rename = "<")]
+    Lt,
+    #[serde(rename = "<=")]
+    Le,
+    #[serde(rename = ">")]
+    Gt,
+    #[serde(rename = ">=")]
+    Ge,
+}
+
+impl CmpOp {
+    /// `a op b` is `b flipped a`.
+    pub fn flipped(self) -> CmpOp {
+        match self {
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::Le => CmpOp::Ge,
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::Ge => CmpOp::Le,
+            other => other,
+        }
+    }
+
+    pub fn holds(self, a: i64, b: i64) -> bool {
+        match self {
+            CmpOp::Eq => a == b,
+            CmpOp::Ne => a != b,
+            CmpOp::Lt => a < b,
+            CmpOp::Le => a <= b,
+            CmpOp::Gt => a > b,
+            CmpOp::Ge => a >= b,
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            CmpOp::Eq => "=",
+            CmpOp::Ne => "!=",
+            CmpOp::Lt => "<",
+            CmpOp::Le => "<=",
+            CmpOp::Gt => ">",
+            CmpOp::Ge => ">=",
+        }
+    }
+}
+
+/// One condition of a filter on a numeric field: `field op value`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldCmp {
+    pub field: String,
+    pub op: CmpOp,
+    pub value: Val,
+}
+
+/// A promise from `anabasis.promises.ts`: what must hold for every row of
+/// `entity`, at every moment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserPromise {
+    pub name: String,
+    pub entity: String,
+    pub at: Loc,
+    pub holds: Expr,
+}
+
+/// A promise's expression: comparisons of the row's fields and literals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ExprRepr", into = "ExprRepr")]
+pub enum Expr {
+    Cmp { left: Term, op: CmpOp, right: Term },
+    Not(Box<Expr>),
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
+}
+
+/// A field of the row (the status, or a tracked `Int`), an integer, or a
+/// status name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Term {
+    Field { field: String },
+    Int(i64),
+    State(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum ExprRepr {
+    Cmp { cmp: (Term, CmpOp, Term) },
+    Not { not: Box<ExprRepr> },
+    And { and: Vec<ExprRepr> },
+    Or { or: Vec<ExprRepr> },
+}
+
+impl From<Expr> for ExprRepr {
+    fn from(value: Expr) -> Self {
+        match value {
+            Expr::Cmp { left, op, right } => ExprRepr::Cmp {
+                cmp: (left, op, right),
+            },
+            Expr::Not(e) => ExprRepr::Not {
+                not: Box::new((*e).into()),
+            },
+            Expr::And(es) => ExprRepr::And {
+                and: es.into_iter().map(Into::into).collect(),
+            },
+            Expr::Or(es) => ExprRepr::Or {
+                or: es.into_iter().map(Into::into).collect(),
+            },
+        }
+    }
+}
+
+impl TryFrom<ExprRepr> for Expr {
+    type Error = String;
+    fn try_from(value: ExprRepr) -> Result<Self, String> {
+        Ok(match value {
+            ExprRepr::Cmp {
+                cmp: (left, op, right),
+            } => Expr::Cmp { left, op, right },
+            ExprRepr::Not { not } => Expr::Not(Box::new(Expr::try_from(*not)?)),
+            ExprRepr::And { and } => Expr::And(
+                and.into_iter()
+                    .map(Expr::try_from)
+                    .collect::<Result<_, _>>()?,
+            ),
+            ExprRepr::Or { or } => Expr::Or(
+                or.into_iter()
+                    .map(Expr::try_from)
+                    .collect::<Result<_, _>>()?,
+            ),
+        })
+    }
+}
+
+impl Expr {
+    /// Every field the expression names.
+    pub fn fields(&self, out: &mut std::collections::BTreeSet<String>) {
+        match self {
+            Expr::Cmp { left, right, .. } => {
+                for t in [left, right] {
+                    if let Term::Field { field } = t {
+                        out.insert(field.clone());
+                    }
+                }
+            }
+            Expr::Not(e) => e.fields(out),
+            Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| e.fields(out)),
         }
     }
 }
