@@ -1,0 +1,204 @@
+# Changelog
+
+What changed in anabasis, newest first. Nothing is released yet: every
+entry below is on `main`, grouped by milestone, with its pull request. The
+output formats and their versions are in [`docs/formats.md`](docs/formats.md);
+a change to a format's version is always listed here, under **Formats**.
+
+## Unreleased
+
+### v0.6, first contact with real code (#12, #13, #14)
+
+**Formats**
+
+- Check report **v2**: a new field, `not_selected`, lists the slices
+  `check --entity` left out (absent when empty).
+
+**Added**
+
+- `check --entity NAME` (repeatable) checks only the named entities; the
+  others are listed as not selected, and the exit code speaks of the
+  checked ones. With `--changed` or `--format sarif` it is refused.
+- [`docs/field-report.md`](docs/field-report.md): anabasis on four public
+  NestJS + Prisma backends, every finding triaged, the false-alarm rate and
+  its target; [`docs/field-test/`](docs/field-test/) reruns it from
+  scratch, and `examples/check_ir` checks an IR from a file for its
+  diagnostic.
+
+### v1.0, stack-neutral IR (#56)
+
+**Formats**
+
+- IR **v4**: the IR names no framework, ORM or database. Isolation levels
+  use the SQL standard's names in snake case (`read_committed`, ...,
+  `unknown`); the `advisory` lock is `key`; the `kafka`, `bullmq` and
+  `event` triggers are `message`, with `transport` and `channel`. Renames
+  only: no corpus verdict moved. See
+  [`ir.md`](docs/ir.md#what-changed-from-v3-and-why).
+
+**Added**
+
+- NestJS, Prisma and Postgres enter as adapters
+  (`crates/anabasis/src/adapter/`).
+
+### v1.0, stable formats and SARIF (#53; issues #20, #18)
+
+**Formats**
+
+- The check report (`check --format json`) carries its version in a new
+  first field, `check`: **1**. Each entity's report also gives `at`, its
+  status field in `schema.prisma`.
+- The conform report (`conform --format json`) carries `conform`: **1**.
+- Each line of `watch --format json` carries `watch`: **1** (its report
+  carries `check`).
+- [`docs/formats.md`](docs/formats.md) writes down when a version goes up:
+  any change to a format's shape (a field added, removed, renamed or
+  retyped, a value added to a closed set, a changed meaning), not the
+  wording of free text.
+
+**Added**
+
+- `check --format sarif`: a SARIF 2.1.0 log for code scanning. Each
+  violation is an error at its TypeScript line (a dead status at its line in
+  `schema.prisma`) with every counterexample in the message and as a
+  `codeFlow`; every not-covered entry is a warning; every note on an entity
+  or a promise is a `note` result (rule `caveat`), so a pass with limits
+  still shows; the whole JSON report rides in the run's properties. Paths
+  start at the git repository's root (a submodule's superproject),
+  percent-encoded. `--changed` with `--format sarif` is refused: code
+  scanning would close the alerts of the entities not checked.
+- `tests/sarif.rs` validates the log of every corpus project against the
+  official schema and checks nothing of the report is missing;
+  `tests/formats.rs` checks every version field against `docs/formats.md`
+  and pins each format's key paths per version, so a shape change without
+  a bump fails.
+- `.github/workflows/sarif.yml` uploads the logs of three buggy corpus
+  cases and a fixture on every pull request from this repository.
+
+### M5, trace conformance (#34)
+
+- `anabasis init` also writes `anabasis.trace.ts`: `traceClient(prisma)`
+  records every query a test makes (call stack, transaction, what it found
+  or changed) and `traceRun(fn)` marks one run.
+- `anabasis conform <project> <trace>` checks with `everystate conform`
+  that every recorded run is a behaviour of the models `check` builds, and
+  names the first step that is not: the run, the statement's file:line, the
+  call path, and what the model allowed there. Exits 0, 1 or 2.
+- Every corpus scenario records the trace of both twins; CI checks each
+  against its own twin's models and the buggy runs against the fixed twins'.
+- Every checked row may start in any state (a test may make rows outside
+  traced code); bounds are widened to fit a trace and the report says so; a
+  query outside the IR that can change what a model tracks makes the trace
+  not conform (outside the IR), the others are counted as ignored; a
+  statement whose row the trace cannot tell makes the verdict inconclusive,
+  never a pass.
+- Fix: each TLC run gets its own temporary directory, so parallel runs do
+  not share the standard modules TLC extracts.
+- Two review rounds closed false conformances: a nested write's havoc of
+  the other model, filed at the write's own place, hid the entity's own
+  write; rows only an `updateMany` by id touched; stale unique-field
+  history; rows another client made.
+
+### Roadmap (#8)
+
+- `docs/roadmap.md`: the phases after M4 (v0.5 to v2), each with what ends
+  it, and a GitHub milestone per phase.
+
+### M4, user promises and slicing (#7)
+
+**Formats**
+
+- IR **v3**: `promises` (the user's promises, with entity, location and
+  expression), entities without a status (a model a promise names), `fields`
+  (the `Int` fields a promise names), integer comparisons in conditions
+  (`cmp`) and kept filters on tracked fields (`match`). See
+  [`ir.md`](docs/ir.md#what-changed-from-v2-and-why).
+
+**Added**
+
+- `anabasis.promises.ts`: `promise<Entity>(name, row => expr)` over the
+  status and `Int` fields, typed against the generated Prisma client, so
+  `tsc` catches a renamed field; anything outside the expression subset is an
+  error at its file:line.
+- `anabasis init` writes `anabasis.d.ts` (the declarations of `promise` and
+  `cut`) and a starter promises file.
+- Each promise is checked on a model built from its own backward slice, with
+  numbers as exact integers in `[check] values` (widened to every literal);
+  the report gives the slice size and the processes it grew through.
+- `cut(fn)`: a function's return value becomes any value, so reads that
+  only fed it leave the slice.
+- Corpus cases 08 (stock oversold by read-then-decrement) and 09 (wallet
+  closed while a deposit lands), with twins and Postgres scenarios.
+
+### M3, check again only what changed (#6)
+
+- `anabasis watch`: checks, then again on every save, only the entities
+  whose slice of the IR changed (polling size, mtime and inode every 200 ms).
+- `anabasis check --changed <ref>`: only the entities whose slice differs
+  from the merge base of `<ref>` and `HEAD`, uncommitted changes included,
+  from a copy of the tree made through a temporary index.
+- Every corpus entity checks in 0.1 to 0.4 s, extraction included.
+
+### M2, TLA+ and model checking (#5)
+
+**Formats**
+
+- IR **v2**: `generated` on every entity, the unique fields drawn at random
+  at creation that no create sets. See
+  [`ir.md`](docs/ir.md#what-changed-from-v1-and-why).
+
+**Added**
+
+- `anabasis check`: a TLA+ model per entity, run on everystate 0.4.4 (or
+  TLC 1.7.4 with `--checker tlc`), a verdict per built-in promise and a
+  counterexample per offending transition, in file:line steps. `--format
+  json` with every counterexample, `--out` to keep the `.tla` and `.cfg`.
+- The checker reports every violation (events, rerun until nothing is new);
+  a transition is checked when its write lands; only `Serializable` is
+  atomic; `[check] instances` sets the concurrent runs per process (2).
+- On the corpus: every planted bug found where `expected.toml` says, every
+  fixed twin passes, and TLC agrees with everystate on verdicts and state
+  counts.
+
+### M1, extraction (#4)
+
+**Formats**
+
+- IR **v1**: `via` is the call stack everywhere, `wrapper` on transactions,
+  no `return` (early returns restructured), rows name their unique field,
+  `read` has a `where`, `read_many` is a step, new `havoc` op, `uncovered`
+  is `{ at, why }`. See [`ir.md`](docs/ir.md#what-changed-from-v0-and-why).
+
+**Added**
+
+- `anabasis extract`: the IR as JSON, or a Mermaid state diagram per entity
+  with `--format mermaid`. Services and helpers are inlined down to the
+  status reads, writes and locks; what the extractor cannot follow becomes
+  `havoc` or a not-covered entry.
+- Every corpus project's hand-written `expected-ir.json` matches the
+  extractor's output; `tests/unrecognized.rs` fails if an unrecognized
+  pattern comes out silently.
+- Own Prisma schema parser.
+
+### Icon and logo (#3)
+
+- `assets/icon.svg` and `assets/logo.svg`.
+
+### Plan (#2)
+
+- `docs/plan.md`: how anabasis decides what to model, v1 scope, stack,
+  milestones with acceptance tests, risks, and the decision table.
+
+### M0, corpus (#1)
+
+**Formats**
+
+- IR **v0**: a proposal in `docs/ir.md`, before any extractor existed.
+
+**Added**
+
+- Seven NestJS + Prisma + Postgres backends, each with a planted bug and a
+  fixed twin, `expected.toml` and `anabasis.toml`, and a scenario per case
+  that reproduces the bug on a real Postgres (races forced by holding one
+  run after its read).
+- Cargo workspace, CLI skeleton, CI.

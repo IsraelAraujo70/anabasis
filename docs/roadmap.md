@@ -209,6 +209,50 @@ and each gate is seen failing where it should: a missing platform binary
 refuses them), a buggy corpus case (the Action's step fails) and a shallow
 clone (the Action stops before checking).
 
+### Stable formats and SARIF: acceptance
+
+Status: done (#20, #18). How each format is versioned and how a report
+maps to SARIF is in [`formats.md`](formats.md).
+
+Versioned formats (#20):
+
+- every JSON document anabasis prints opens with a field named after the
+  format whose value is its version: `ir` in the IR (`extract`), `check`
+  in the report of `check --format json`, `conform` in the report of
+  `conform --format json`, `watch` on each line of `watch --format json`;
+- the rule for when a version goes up is written once
+  ([`formats.md`](formats.md)), and every bump is a `CHANGELOG.md` entry;
+- tests read each format from the real binary and check its version field
+  against the number the docs state, and each test is seen failing with the
+  field removed or its number changed;
+- `CHANGELOG.md` lists the changes since M0, from PRs #1 to #34 and the
+  decision table.
+
+SARIF (#18):
+
+- `check --format sarif` prints one SARIF 2.1.0 log; it exits as `check`
+  does (0, 1, 2);
+- each violation is a result at its TypeScript file:line (a status no run
+  reaches or leaves points at its line in `schema.prisma`), with the
+  counterexample in the message text and as a `codeFlow` (one per offending
+  transition), and every not-covered entry is a `warning` at its line;
+- nothing the text report shows is missing: every verdict (holds and n/a
+  too), note, slice size and unchanged entity is in the log, the whole JSON
+  report rides in the run's `properties`, and a test checks that every
+  location and every trace step of the JSON report appears in the results;
+- paths are relative to the root of the git repository holding the
+  project (to the project when there is none), so code scanning finds the
+  file; `--changed` with `--format sarif` is refused, since code scanning
+  would close the alerts of the entities left unchecked;
+- a note on an entity or a promise (a pass with limits) is a `note`
+  result, so code scanning shows it even when nothing is violated;
+- a test validates the log of every corpus case against the official
+  SARIF 2.1.0 schema, and is seen failing on a broken log;
+- a workflow runs `check --format sarif` on buggy corpus cases on every
+  pull request and uploads the logs with `github/codeql-action/upload-sarif`;
+  the violations show as code-scanning alerts, and as annotations on the
+  lines a pull request changes, on this repository's pull request.
+
 ## v1.x, the outside world and scale
 
 - Declared assumptions for providers, queues and webhooks ("may arrive

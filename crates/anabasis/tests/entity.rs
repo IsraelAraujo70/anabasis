@@ -91,6 +91,18 @@ fn an_unknown_entity_is_an_error() {
 }
 
 #[test]
+fn sarif_needs_every_entity() {
+    let dir = buggy("sarif");
+    let out = check(&dir.0, &["--entity", "Order", "--format", "sarif"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("with --entity, the entities not checked"),
+        "{err}"
+    );
+}
+
+#[test]
 fn entity_and_changed_do_not_combine() {
     let dir = buggy("changed");
     let out = check(&dir.0, &["--entity", "Order", "--changed", "HEAD"]);
