@@ -74,6 +74,8 @@ now the rule.
    (it cannot deserialize `void`), so real code uses `$executeRaw`. Both are
    recognized.
 
+The decision log of the whole project is in [`plan.md`](plan.md#decisions).
+
 ## What changed from v0, and why
 
 v0 was a proposal written before the extractor existed. Writing the extractor
