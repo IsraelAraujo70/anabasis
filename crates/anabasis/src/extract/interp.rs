@@ -71,7 +71,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Statement::ReturnStatement(s) => {
                 let value = match &s.argument {
-                    Some(e) => self.eval(e),
+                    Some(e) => {
+                        // The caller awaits what is returned.
+                        self.awaited = true;
+                        self.eval(e)
+                    }
                     None => Value::Undefined,
                 };
                 let frame = self.frame_mut();
@@ -147,11 +151,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match pattern {
             BindingPattern::BindingIdentifier(id) => {
                 if let Some(symbol) = id.symbol_id.get() {
-                    let value = if self.is_mutated(self.file(), symbol) {
-                        Value::Unknown
-                    } else {
-                        value
-                    };
+                    let value = self.binding_value(self.file(), symbol, value);
                     self.frame_mut().locals.insert(symbol, value);
                 }
             }
@@ -190,6 +190,52 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
+    /// What a binding may be trusted to hold: a reassigned binding is opaque
+    /// (or `Reaching` if any value it gets reaches the database), and so is
+    /// an object or array that something may change.
+    pub(crate) fn binding_value(
+        &mut self,
+        file: FileId,
+        symbol: SymbolId,
+        value: Value<'a>,
+    ) -> Value<'a> {
+        if self.is_mutated(file, symbol) {
+            if self.value_reaches_db(&value) || self.assigned_values_reach_db(file, symbol) {
+                return Value::Reaching(Rc::new(vec![value]));
+            }
+            return Value::Unknown;
+        }
+        match &value {
+            Value::Object(_) | Value::Array(_) if self.escapes(file, symbol) => {
+                if self.value_reaches_db(&value) {
+                    Value::Reaching(Rc::new(vec![value]))
+                } else {
+                    Value::Unknown
+                }
+            }
+            Value::Name(_) | Value::Row(_) if self.written_through(file, symbol) => Value::Unknown,
+            _ => value,
+        }
+    }
+
+    /// Whether some assignment to `symbol` gives it a value that reaches the database.
+    fn assigned_values_reach_db(&mut self, file: FileId, symbol: SymbolId) -> bool {
+        let semantic = &self.p.files[file].semantic;
+        let rights: Vec<&'a Expression<'a>> = semantic
+            .scoping()
+            .get_resolved_references(symbol)
+            .filter(|r| r.is_write())
+            .filter_map(|r| {
+                let parent = semantic.nodes().parent_id(r.node_id());
+                match semantic.nodes().kind(parent) {
+                    oxc_ast::AstKind::AssignmentExpression(a) => Some(&a.right),
+                    _ => None,
+                }
+            })
+            .collect();
+        rights.into_iter().any(|e| self.expr_reaches_db(e, false))
+    }
+
     fn bind_function_decl(&mut self, f: &'a Function<'a>) {
         let Some(symbol) = f.id.as_ref().and_then(|id| id.symbol_id.get()) else {
             return;
@@ -217,7 +263,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let case = &s.cases[i];
             let cond = case.test.as_ref().map(|t| {
                 let test = self.eval(t);
-                self.equality(&disc, &test)
+                self.equality(&disc, &test, true)
             });
             let body = self.capture(|x| {
                 // Fall through into the following cases until a break.
@@ -303,10 +349,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .finalizer
             .as_ref()
             .is_some_and(|f| f.body.iter().any(|s| self.stmt_reaches_db(s, false)));
-        let rethrows = t
-            .handler
-            .as_ref()
-            .is_none_or(|h| matches!(h.body.body.last(), Some(Statement::ThrowStatement(_))));
+        let rethrows = t.handler.as_ref().is_none_or(|h| {
+            matches!(h.body.body.last(), Some(Statement::ThrowStatement(_)))
+                && !super::taint::leaves_early(&h.body.body)
+        });
         if !handler_db && !finalizer_db && rethrows {
             // A catch that only rethrows (and a finally that touches nothing)
             // gives the database the same history as the block alone.
@@ -322,6 +368,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     // ----- expressions ------------------------------------------------------
 
     pub(crate) fn eval(&mut self, e: &'a Expression<'a>) -> Value<'a> {
+        // Whether the value of `e` is awaited where it is produced; only the
+        // expression that produces it consumes the flag.
+        let awaited = std::mem::replace(&mut self.awaited, false);
         match e {
             Expression::BooleanLiteral(b) => Value::Bool(b.value),
             Expression::NullLiteral(_) => Value::Null,
@@ -360,22 +409,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Expression::ObjectExpression(o) => self.eval_object(o),
             Expression::ArrowFunctionExpression(f) => self.closure(FuncKind::Arrow(f), true),
             Expression::FunctionExpression(f) => self.closure(FuncKind::Function(f), false),
-            Expression::CallExpression(c) => self.eval_call(c),
+            Expression::CallExpression(c) => self.eval_call(c, awaited),
             Expression::NewExpression(n) => self.eval_new(n),
             Expression::AwaitExpression(a) => {
                 if self.pure > 0 {
                     return Value::Unknown;
                 }
+                self.awaited = true;
                 self.eval(&a.argument)
             }
-            Expression::ParenthesizedExpression(p) => self.eval(&p.expression),
-            Expression::TSAsExpression(t) => self.eval(&t.expression),
-            Expression::TSSatisfiesExpression(t) => self.eval(&t.expression),
-            Expression::TSTypeAssertion(t) => self.eval(&t.expression),
-            Expression::TSNonNullExpression(t) => self.eval(&t.expression),
-            Expression::TSInstantiationExpression(t) => self.eval(&t.expression),
+            Expression::ParenthesizedExpression(p) => self.eval_forward(&p.expression, awaited),
+            Expression::TSAsExpression(t) => self.eval_forward(&t.expression, awaited),
+            Expression::TSSatisfiesExpression(t) => self.eval_forward(&t.expression, awaited),
+            Expression::TSTypeAssertion(t) => self.eval_forward(&t.expression, awaited),
+            Expression::TSNonNullExpression(t) => self.eval_forward(&t.expression, awaited),
+            Expression::TSInstantiationExpression(t) => self.eval_forward(&t.expression, awaited),
             Expression::ChainExpression(c) => match &c.expression {
-                ChainElement::CallExpression(call) => self.eval_call(call),
+                ChainElement::CallExpression(call) => self.eval_call(call, awaited),
                 ChainElement::TSNonNullExpression(t) => self.eval(&t.expression),
                 other => match other.as_member_expression() {
                     Some(m) => self.eval_member(m),
@@ -388,8 +438,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Some(m) => self.eval_member(m),
                 None => Value::Unknown,
             },
-            Expression::ConditionalExpression(c) => self.eval_conditional(c),
-            Expression::LogicalExpression(l) => self.eval_logical(l),
+            Expression::ConditionalExpression(c) => self.eval_conditional(c, awaited),
+            Expression::LogicalExpression(l) => self.eval_logical(l, awaited),
             Expression::BinaryExpression(b) => {
                 let left = self.eval(&b.left);
                 let right = self.eval(&b.right);
@@ -430,12 +480,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Expression::SequenceExpression(s) => {
                 let mut last = Value::Undefined;
-                for e in &s.expressions {
+                for (i, e) in s.expressions.iter().enumerate() {
+                    self.awaited = awaited && i + 1 == s.expressions.len();
                     last = self.eval(e);
                 }
                 last
             }
-            Expression::TaggedTemplateExpression(t) => self.eval_tagged(t),
+            Expression::TaggedTemplateExpression(t) => self.eval_tagged(t, awaited),
             Expression::YieldExpression(y) => {
                 if let Some(arg) = &y.argument {
                     self.eval(arg);
@@ -537,13 +588,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }))
     }
 
-    fn eval_conditional(&mut self, c: &'a ConditionalExpression<'a>) -> Value<'a> {
+    fn eval_conditional(&mut self, c: &'a ConditionalExpression<'a>, awaited: bool) -> Value<'a> {
         let test = self.eval(&c.test);
         let cond = self.to_cond(&test);
         let mut tv = Value::Unknown;
-        let then = self.capture(|x| tv = x.eval(&c.consequent));
+        let then = self.capture(|x| tv = x.eval_forward(&c.consequent, awaited));
         let mut ev = Value::Unknown;
-        let otherwise = self.capture(|x| ev = x.eval(&c.alternate));
+        let otherwise = self.capture(|x| ev = x.eval_forward(&c.alternate, awaited));
         if !then.is_empty() || !otherwise.is_empty() {
             let site = self.site(c.span);
             self.emit(IOp::If {
@@ -553,13 +604,34 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 otherwise,
             });
         }
-        if tv.same(&ev) { tv } else { Value::Unknown }
+        self.merge(tv, ev)
     }
 
-    fn eval_logical(&mut self, l: &'a LogicalExpression<'a>) -> Value<'a> {
+    /// Evaluates `e` with the awaited flag of the expression that wraps it.
+    fn eval_forward(&mut self, e: &'a Expression<'a>, awaited: bool) -> Value<'a> {
+        self.awaited = awaited;
+        self.eval(e)
+    }
+
+    /// One of two values, chosen at run time.
+    pub(crate) fn merge(&mut self, a: Value<'a>, b: Value<'a>) -> Value<'a> {
+        if a.same(&b) {
+            return a;
+        }
+        if self.value_reaches_db(&a) || self.value_reaches_db(&b) {
+            Value::Reaching(Rc::new(vec![a, b]))
+        } else {
+            Value::Unknown
+        }
+    }
+
+    fn eval_logical(&mut self, l: &'a LogicalExpression<'a>, awaited: bool) -> Value<'a> {
         let left = self.eval(&l.left);
         let mut right = Value::Unknown;
-        let ops = self.capture(|x| right = x.eval(&l.right));
+        let ops = self.capture(|x| right = x.eval_forward(&l.right, awaited));
+        // As a value, `a || b` is one of its operands.
+        let reaching = (self.value_reaches_db(&left) || self.value_reaches_db(&right))
+            .then(|| Value::Reaching(Rc::new(vec![left.clone(), right.clone()])));
         let lc = self.to_cond(&left);
         let rc = self.to_cond(&right);
         let site = self.site(l.span);
@@ -573,6 +645,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         otherwise: Vec::new(),
                     });
                 }
+                if let Some(reaching) = reaching {
+                    return reaching;
+                }
                 Value::Cond(ICond::And(vec![lc, rc]))
             }
             LogicalOperator::Or => {
@@ -583,6 +658,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         then: ops,
                         otherwise: Vec::new(),
                     });
+                }
+                if let Some(reaching) = reaching {
+                    return reaching;
                 }
                 Value::Cond(ICond::Or(vec![lc, rc]))
             }
@@ -597,8 +675,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 match left {
                     Value::Null | Value::Undefined => right,
-                    Value::Unknown | Value::Name(_) => Value::Unknown,
-                    other => other,
+                    // Never nullish.
+                    Value::Str(_)
+                    | Value::Num(_)
+                    | Value::Bool(_)
+                    | Value::Template(_)
+                    | Value::Array(_)
+                    | Value::Object(_)
+                    | Value::Func(_)
+                    | Value::Instance(_)
+                    | Value::Class(_)
+                    | Value::Enum(_)
+                    | Value::Db(_)
+                    | Value::Delegate(..) => left,
+                    // A read finds no row, a property is missing: either side.
+                    other => self.merge(other, right),
                 }
             }
         }
@@ -607,8 +698,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn binary(&self, op: BinaryOperator, left: &Value<'a>, right: &Value<'a>) -> Value<'a> {
         use BinaryOperator as B;
         match op {
-            B::StrictEquality | B::Equality => Value::Cond(self.equality(left, right)),
-            B::StrictInequality | B::Inequality => Value::Cond(self.equality(left, right).not()),
+            B::StrictEquality => Value::Cond(self.equality(left, right, true)),
+            B::Equality => Value::Cond(self.equality(left, right, false)),
+            B::StrictInequality => Value::Cond(self.equality(left, right, true).not()),
+            B::Inequality => Value::Cond(self.equality(left, right, false).not()),
             B::GreaterThan | B::GreaterEqualThan | B::LessThan | B::LessEqualThan => {
                 Value::Cond(count_comparison(op, left, right))
             }
@@ -632,7 +725,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// `a === b` as a condition.
-    pub(crate) fn equality(&self, left: &Value<'a>, right: &Value<'a>) -> ICond {
+    /// Prisma returns `null` for a missing row, so `=== undefined` never holds.
+    pub(crate) fn equality(&self, left: &Value<'a>, right: &Value<'a>, strict: bool) -> ICond {
         match (left, right) {
             (Value::Status(bind), Value::Str(s)) | (Value::Str(s), Value::Status(bind)) => {
                 ICond::Status {
@@ -646,8 +740,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             {
                 ICond::Matched(*bind).not()
             }
-            (Value::Row(r), Value::Null | Value::Undefined)
-            | (Value::Null | Value::Undefined, Value::Row(r)) => ICond::Matched(r.bind).not(),
+            (Value::Row(r), Value::Null) | (Value::Null, Value::Row(r)) => {
+                ICond::Matched(r.bind).not()
+            }
+            (Value::Row(r), Value::Undefined) | (Value::Undefined, Value::Row(r)) if !strict => {
+                ICond::Matched(r.bind).not()
+            }
             _ => ICond::Opaque,
         }
     }
@@ -673,10 +771,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
-    fn eval_tagged(&mut self, t: &'a TaggedTemplateExpression<'a>) -> Value<'a> {
+    fn eval_tagged(&mut self, t: &'a TaggedTemplateExpression<'a>, awaited: bool) -> Value<'a> {
         if self.pure > 0 {
             return Value::Unknown;
         }
+        let start = self.block.len();
+        let value = self.eval_tagged_inner(t);
+        self.detach_unawaited(start, awaited, t.span);
+        value
+    }
+
+    fn eval_tagged_inner(&mut self, t: &'a TaggedTemplateExpression<'a>) -> Value<'a> {
         let mut text = String::new();
         let mut params = Vec::new();
         for (i, quasi) in t.quasi.quasis.iter().enumerate() {
@@ -823,6 +928,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         Value::Db(h) | Value::DbDynamic(h, None) => Value::DbDynamic(h, None),
                         Value::Delegate(h, model) => Value::DbDynamic(h, Some(model)),
                         Value::DbDynamic(h, model) => Value::DbDynamic(h, model),
+                        reaching @ Value::Reaching(_) => reaching,
                         _ => Value::Unknown,
                     },
                 }
@@ -859,7 +965,32 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Name(Name::bind(r.bind).child(key))
             }
             Value::WriteResult(bind) if key == "count" => Value::Count(*bind),
-            Value::Unresolved(_) | Value::DbDynamic(..) => object.clone(),
+            Value::Unresolved(_) | Value::DbDynamic(..) | Value::Reaching(_) => object.clone(),
+            Value::PrismaNs => match key {
+                "TransactionIsolationLevel" => {
+                    let levels = [
+                        "ReadUncommitted",
+                        "ReadCommitted",
+                        "RepeatableRead",
+                        "Snapshot",
+                        "Serializable",
+                    ];
+                    Value::Object(Rc::new(Obj {
+                        props: levels
+                            .iter()
+                            .map(|l| ((*l).to_owned(), Value::Str((*l).to_owned())))
+                            .collect(),
+                        opaque: false,
+                    }))
+                }
+                "empty" => Value::Sql(Rc::new(Sql {
+                    text: String::new(),
+                    params: Vec::new(),
+                    dynamic: true,
+                })),
+                name if self.p.schema.enum_def(name).is_some() => Value::Enum(name.to_owned()),
+                _ => Value::Unknown,
+            },
             Value::Db(h) => match self.model_by_accessor(key) {
                 Some(model) => Value::Delegate(*h, model),
                 None => Value::Unknown,
@@ -925,7 +1056,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         return match &prop.value {
                             Some(init) => {
-                                self.eval_pure_this(c.file, init, Value::Instance(inst.clone()))
+                                let v = self.eval_pure_this(
+                                    c.file,
+                                    init,
+                                    Value::Instance(inst.clone()),
+                                );
+                                match v {
+                                    Value::Object(_) | Value::Array(_) => {
+                                        if self.value_reaches_db(&v) {
+                                            Value::Reaching(Rc::new(vec![v]))
+                                        } else {
+                                            Value::Unknown
+                                        }
+                                    }
+                                    other => other,
+                                }
                             }
                             None => Value::Unknown,
                         };
@@ -1212,6 +1357,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 match (&d.init, named) {
                     (Some(init), true) => {
                         let v = self.eval_pure(file, init);
+                        let v = self.binding_value(file, symbol, v);
                         match v {
                             Value::Func(f) if f.name.is_none() => Value::Func(Rc::new(Func {
                                 home: None,
@@ -1305,27 +1451,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         match name.as_str() {
             "$Enums" => Value::Object(Rc::new(enums())),
-            "Prisma" => {
-                let levels = [
-                    "ReadUncommitted",
-                    "ReadCommitted",
-                    "RepeatableRead",
-                    "Snapshot",
-                    "Serializable",
-                ];
-                let mut obj = enums();
-                obj.props.push((
-                    "TransactionIsolationLevel".into(),
-                    Value::Object(Rc::new(Obj {
-                        props: levels
-                            .iter()
-                            .map(|l| ((*l).to_owned(), Value::Str((*l).to_owned())))
-                            .collect(),
-                        opaque: false,
-                    })),
-                ));
-                Value::Object(Rc::new(obj))
-            }
+            "Prisma" => Value::PrismaNs,
             _ => Value::Unknown,
         }
     }
@@ -1373,10 +1499,35 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     // ----- calls ------------------------------------------------------------
 
-    fn eval_call(&mut self, call: &'a CallExpression<'a>) -> Value<'a> {
+    fn eval_call(&mut self, call: &'a CallExpression<'a>, awaited: bool) -> Value<'a> {
         if self.pure > 0 {
             return Value::Unknown;
         }
+        let start = self.block.len();
+        let value = self.eval_call_inner(call);
+        self.detach_unawaited(start, awaited, call.span);
+        value
+    }
+
+    /// Statements started by a call whose promise is not awaited where it
+    /// starts may run after whatever follows: their place in the order is
+    /// not known.
+    fn detach_unawaited(&mut self, start: usize, awaited: bool, span: Span) {
+        if awaited || self.concurrent > 0 || self.block.len() <= start {
+            return;
+        }
+        let ops: Vec<IOp> = self.block.drain(start..).collect();
+        if statements(&ops) == 0 {
+            self.block.extend(ops);
+            return;
+        }
+        self.havoc_all(
+            span,
+            "database work whose promise is not awaited where it starts: when it runs relative to what follows is not modeled, so anything may happen to tracked rows here",
+        );
+    }
+
+    fn eval_call_inner(&mut self, call: &'a CallExpression<'a>) -> Value<'a> {
         let callee = strip_parens(&call.callee);
         if let Some(member) = callee.as_member_expression()
             && let Some(prop) = prop_name(member)
@@ -1411,6 +1562,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return self.concurrent_call(call, prop);
         }
         match &object {
+            Value::Reaching(alts) => {
+                let alts = alts.clone();
+                self.reaching_call(call, &alts)
+            }
+            Value::PrismaNs if matches!(prop, "raw" | "join" | "sql") => {
+                self.eval_args(&call.arguments);
+                Value::Sql(Rc::new(Sql {
+                    text: String::new(),
+                    params: Vec::new(),
+                    dynamic: true,
+                }))
+            }
             Value::Db(h) => self.client_call(call, *h, prop),
             Value::DbDynamic(_, model) => self.dynamic_db_call(call, *model),
             Value::Func(f) if matches!(prop, "bind" | "call" | "apply") => {
@@ -1461,6 +1624,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     fn call_value(&mut self, call: &'a CallExpression<'a>, f: Value<'a>) -> Value<'a> {
         match f {
+            Value::Reaching(alts) => self.reaching_call(call, &alts),
             Value::DbDynamic(_, model) => self.dynamic_db_call(call, model),
             Value::Func(func) => {
                 if let Some(wrapper) = self.wrapper_name(func.name.as_deref()) {
@@ -1595,7 +1759,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let ops = self.capture(|x| x.run_body(func.kind));
         let frame = self.frames.pop().expect("frame pushed above");
         self.block.extend(ops::eliminate_exits(ops, exit));
-        merge_returns(frame.returns)
+        let mut returns = frame.returns.into_iter();
+        let first = returns.next().unwrap_or(Value::Undefined);
+        returns.fold(first, |acc, v| self.merge(acc, v))
     }
 
     fn run_body(&mut self, kind: FuncKind<'a>) {
@@ -1621,9 +1787,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
             other => {
-                let v = other
-                    .as_expression()
-                    .map_or(Value::Unknown, |e| self.eval(e));
+                let v = other.as_expression().map_or(Value::Unknown, |e| {
+                    self.awaited = true;
+                    self.eval(e)
+                });
                 self.frame_mut().returns.push(v);
             }
         }
@@ -1701,7 +1868,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// concurrently, in no fixed order.
     fn concurrent_call(&mut self, call: &'a CallExpression<'a>, prop: &str) -> Value<'a> {
         let mut args = Vec::new();
+        self.concurrent += 1;
         let ops = self.capture(|x| args = x.eval_args(&call.arguments));
+        self.concurrent -= 1;
         if statements(&ops) >= 2 {
             self.havoc_all(
                 call.span,
@@ -1720,6 +1889,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 ),
             );
         }
+        Value::Unknown
+    }
+
+    /// A call on a value chosen at run time that may reach the database.
+    fn reaching_call(&mut self, call: &'a CallExpression<'a>, alts: &[Value<'a>]) -> Value<'a> {
+        self.eval_args(&call.arguments);
+        self.mark_sites(&call.callee);
+        for alt in alts {
+            self.mark_value_sites(alt);
+        }
+        self.havoc_all(
+            call.span,
+            "calls code chosen at run time (by a condition, a fallback or a reassignment) that reaches the database: anything may happen to tracked rows here",
+        );
         Value::Unknown
     }
 
@@ -1917,18 +2100,6 @@ fn count_comparison<'a>(op: BinaryOperator, left: &Value<'a>, right: &Value<'a>)
         (B::LessThan, 1.0) => ICond::Matched(bind).not(),
         (B::LessEqualThan, 0.0) => ICond::Matched(bind).not(),
         _ => ICond::Opaque,
-    }
-}
-
-fn merge_returns(returns: Vec<Value<'_>>) -> Value<'_> {
-    let mut iter = returns.into_iter();
-    let Some(first) = iter.next() else {
-        return Value::Undefined;
-    };
-    if iter.all(|v| v.same(&first)) {
-        first
-    } else {
-        Value::Unknown
     }
 }
 

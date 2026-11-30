@@ -60,6 +60,12 @@ pub enum Value<'a> {
     /// `prisma[name]` or `prisma.order[name]` with a name only known at run
     /// time: any model (`None`) or any method of one model.
     DbDynamic(Handle, Option<usize>),
+    /// One of several values chosen at run time (a condition, a fallback, a
+    /// reassignment), at least one of which reaches the database. Holds the
+    /// candidates the extractor saw, so their database calls count as reached.
+    Reaching(Rc<Vec<Value<'a>>>),
+    /// The `Prisma` namespace of the generated client.
+    PrismaNs,
     /// A dependency typed by a project interface or abstract class: the
     /// extractor cannot tell which implementation the container injects.
     Unresolved(Rc<Unresolved>),
@@ -197,6 +203,14 @@ impl<'a> Value<'a> {
             (Value::Db(a), Value::Db(b)) => a == b,
             (Value::Row(a), Value::Row(b)) => a.bind == b.bind,
             (Value::Rows { bind: a, .. }, Value::Rows { bind: b, .. }) => a == b,
+            (Value::Delegate(h1, m1), Value::Delegate(h2, m2)) => h1 == h2 && m1 == m2,
+            (Value::DbDynamic(h1, m1), Value::DbDynamic(h2, m2)) => h1 == h2 && m1 == m2,
+            (Value::Enum(a), Value::Enum(b)) => a == b,
+            (Value::Class(a), Value::Class(b)) => a.key() == b.key(),
+            (Value::Instance(a), Value::Instance(b)) => {
+                a.fields.is_none() && b.fields.is_none() && a.class.key() == b.class.key()
+            }
+            (Value::PrismaNs, Value::PrismaNs) => true,
             _ => false,
         }
     }

@@ -481,10 +481,12 @@ pub enum Key {
 #[serde(untagged)]
 pub enum KeyPart {
     Text(String),
-    /// The value of `field` of the `entity` row this process works on.
+    /// The value of `field` of a `row` (entity) row: the one whose `field`
+    /// is `value`, a name of this process (see `Row::Unique`).
     Row {
         row: String,
         field: String,
+        value: String,
     },
 }
 

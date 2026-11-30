@@ -15,10 +15,17 @@ enum OrderStatus {
   CANCELLED
 }
 
+model Tenant {
+  id        String     @id @default(uuid())
+  customers Customer[]
+}
+
 model Customer {
-  id     String  @id @default(uuid())
-  name   String
-  orders Order[]
+  id       String  @id @default(uuid())
+  name     String
+  orders   Order[]
+  tenantId String?
+  tenant   Tenant? @relation(fields: [tenantId], references: [id])
 }
 
 model Order {

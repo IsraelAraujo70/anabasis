@@ -71,6 +71,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match class {
             RawClass::Harmless => {}
             RawClass::AdvisoryLock(key) => {
+                if self.txs.is_empty() {
+                    self.uncover(
+                        span,
+                        "a lock taken outside any transaction is released when its statement ends: left out",
+                    );
+                    return;
+                }
                 if !self.handle_ok(h) {
                     self.uncover(
                         span,
@@ -101,6 +108,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     );
                     return;
                 };
+                if self.txs.is_empty() {
+                    self.uncover(
+                        span,
+                        "a lock taken outside any transaction is released when its statement ends: left out",
+                    );
+                    return;
+                }
                 if !self.handle_ok(h) {
                     self.uncover(
                         span,
@@ -214,10 +228,6 @@ pub(crate) fn classify(text: &str, tables: &[String]) -> RawClass {
         .cloned()
         .collect();
 
-    if let Some(lock) = advisory(&tokens) {
-        return lock;
-    }
-
     let writes: Vec<&str> = ["update", "insert", "delete", "merge", "truncate", "copy"]
         .into_iter()
         .filter(|kw| tokens.iter().any(|t| word(t, kw)))
@@ -236,6 +246,9 @@ pub(crate) fn classify(text: &str, tables: &[String]) -> RawClass {
         } else {
             RawClass::OtherWrite(mentioned)
         };
+    }
+    if let Some(lock) = advisory(&tokens) {
+        return lock;
     }
     if let Some(at) = tokens.iter().position(|t| word(t, "for")) {
         if let Some(lock) = row_lock(&tokens, at) {
@@ -574,6 +587,13 @@ mod tests {
         assert_eq!(
             classify("CALL close_everything()", &tables()),
             RawClass::Anything
+        );
+        assert_eq!(
+            classify(
+                r#"WITH _ AS (SELECT pg_advisory_xact_lock(hashtext($1))) UPDATE "Order" SET status = 'CANCELLED' WHERE id = $2"#,
+                &tables()
+            ),
+            RawClass::OtherWrite(vec!["Order".into()])
         );
     }
 }

@@ -11,6 +11,7 @@
 //! (`havoc`, or a write of any status) with an `uncovered` entry, or, for
 //! code no entry point reaches, an `uncovered` entry alone.
 
+mod escape;
 mod finalize;
 mod interp;
 mod ops;
@@ -99,19 +100,25 @@ pub(crate) struct Extractor<'p, 'a> {
     pub txs: Vec<u32>,
     next_id: u32,
     pub pending_name: Option<String>,
+    /// Whether the expression being evaluated is awaited (see `eval`).
+    pub awaited: bool,
+    /// Above zero inside `Promise.all(...)` and friends, which handle order.
+    pub concurrent: u32,
 }
 
 pub fn extract(project: &Project<'_>) -> Ir {
     let mut ex = Extractor::new(project);
     let entities = ex.entities_ir();
     let mut processes = Vec::new();
+    let mut processed = HashSet::new();
     for file in 0..project.files.len() {
         for class in top_level_classes(project, file) {
-            ex.extract_class(ClassRef { file, class }, &mut processes);
+            ex.extract_class(ClassRef { file, class }, &mut processes, &mut processed);
         }
     }
     processes.sort_by(|a, b| a.at.cmp(&b.at));
     let transition_tables = ex.transition_tables();
+    ex.report_unrecognized_entry_points(&processed);
     ex.report_unreached_sites();
     Ir {
         ir: ir::VERSION,
@@ -193,6 +200,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             txs: Vec::new(),
             next_id: 0,
             pending_name: None,
+            awaited: false,
+            concurrent: 0,
         }
     }
 
@@ -254,7 +263,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
         out
     }
 
-    fn extract_class(&mut self, class: ClassRef<'a>, processes: &mut Vec<ir::Process>) {
+    fn extract_class(
+        &mut self,
+        class: ClassRef<'a>,
+        processes: &mut Vec<ir::Process>,
+        processed: &mut HashSet<(usize, String)>,
+    ) {
         let decorators = &class.class.decorators;
         let controller = self
             .decorator(class.file, decorators, &["@nestjs/common"], "Controller")
@@ -290,6 +304,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if let Some(trigger) = trigger {
                     let process = self.run_process(class, declaring, method, &name, trigger);
                     processes.push(process);
+                    processed.insert((declaring.key(), name.clone()));
                 }
             }
             home = self.super_class(declaring);
@@ -719,7 +734,7 @@ fn join_route(prefix: &str, path: &str) -> String {
 }
 
 /// Where a method starts, after its decorators.
-fn method_start(p: &Project<'_>, file: FileId, method: &MethodDefinition<'_>) -> u32 {
+pub(crate) fn method_start(p: &Project<'_>, file: FileId, method: &MethodDefinition<'_>) -> u32 {
     let Some(last) = method.decorators.iter().map(|d| d.span.end).max() else {
         return method.span.start;
     };

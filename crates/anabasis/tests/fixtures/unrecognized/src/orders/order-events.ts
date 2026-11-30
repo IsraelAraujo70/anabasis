@@ -8,7 +8,7 @@ export class OrderEvents {
   constructor(private readonly prisma: PrismaService) {}
 
   @OnEvent('order.refunded')
-  async onRefund(event: { orderId: string }) {
+  async onRefund(event: { orderId: string }) { // uncovered: only
     await this.prisma.order.update({ where: { id: event.orderId }, data: { status: 'CANCELLED' } }); // uncovered: only
   }
 }

@@ -193,10 +193,14 @@ Every operation also has `at`, and `via` when it was inlined.
   ran. `break` and `continue` end an iteration, which "any number of times"
   already covers.
 - `key` is `"unknown"` or `{ "fn": <SQL function or null>, "parts": [...] }`, a
-  part being a string or `{ "row": <entity>, "field": <field> }`: the value of
-  that field of the row this process works on. A part becomes a row part only
-  when exactly one (entity, field) of the same process selects a row by that
-  value; otherwise the key is `"unknown"`, which conflicts with nothing.
+  part being a string or `{ "row": <entity>, "field": <field>, "value": <name> }`:
+  the value of that field of the row named `value` in this process (the same
+  name as in a `row`). A part becomes a row part only when exactly one
+  (entity, field) of the same process selects a row by that value; otherwise
+  the key is `"unknown"`, which conflicts with nothing. Two keys of different
+  processes are equal when `fn`, the texts and each part's `row` and `field`
+  match and the named rows are the same row; inside a process, a lock protects
+  only statements on the row its key names.
 
 **Names.** A value the IR refers to is a name rooted at a process parameter
 (`id`, `event.orderId`, `job.data.trackingCode`) or at a bind (`order`,
@@ -211,7 +215,10 @@ branches are possible), `{ "status": <bind>, "in" | "not_in": [...] }`,
 `{ "matched": <bind> }` (the read found its row, or the write matched one), or
 `and` / `or` / `not` of those. Negations are pushed down to the atoms (a
 negated status test flips `in` and `not_in`), tests of the same bind are
-merged, and one `"opaque"` stands for all of them in an `and` or `or`.
+merged, and one `"opaque"` stands for all of them in an `and` or `or`. A
+status test on a read that found no row sees no status: `in` is false and
+`not_in` true (in the code, `order?.status !== X` is true; without `?.` the
+access throws, which ends the same way for the guard).
 
 ## What is in the IR
 
@@ -249,8 +256,13 @@ Each of these becomes the operation shown plus an `uncovered` entry:
 | `delete`, `deleteMany`, `createMany`, other model methods | `havoc` |
 | a nested write into a tracked model through a relation | `havoc` |
 | a statement on the client inside a transaction (it runs outside it) | `havoc` |
-| a lock the extractor cannot read | nothing (`uncovered` only) |
+| an object or array changed after it was built (`data.status = X`, `list.push(...)`, `delete where.status`) or handed to other code | treated as unknown: a `data` becomes a write of `"unknown"`, a filter `"any"`, a list in a test `"opaque"` |
+| a value chosen at run time (a `?:`, a `??` fallback, a reassignment) that may be the client, a delegate or a function that reaches the database | `havoc` of every entity when called |
+| a `$transaction` started inside another one (it runs on its own connection) | `havoc` of every entity |
+| database work whose promise is not awaited where it starts (`const p = prisma.order.update(...)`, no `await`) | `havoc` of every entity |
+| a lock the extractor cannot read, or taken outside any transaction | nothing (`uncovered` only) |
 | a Prisma client extension | modeled as plain queries (`uncovered` only) |
+| a method with a decorator v1 does not read (`@OnEvent`, `@Interval`, `@Process`, ...), a lifecycle hook, or module-level code, that reaches the database | nothing (`uncovered` only, at the method) |
 | a write no recognized entry point reaches | nothing (`uncovered` only) |
 
 ## Example: `02-order-ship-cancel/buggy`
@@ -392,7 +404,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
           "via": ["src/accounts/accounts.controller.ts:16:11"],
           "body": [
             { "op": "lock", "kind": "advisory",
-              "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id"}]},
+              "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "id"}]},
               "at": "src/accounts/account-lock.ts:8:9",
               "via": ["src/accounts/accounts.controller.ts:16:11", "src/accounts/accounts.service.ts:20:13"] },
             { "op": "read", "entity": "Account", "row": {"id": "id"}, "where": "any", "bind": "account",
@@ -414,7 +426,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
           "via": ["src/accounts/accounts.controller.ts:21:12"],
           "body": [
             { "op": "lock", "kind": "advisory",
-              "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id"}]},
+              "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "id"}]},
               "at": "src/accounts/account-lock.ts:8:9",
               "via": ["src/accounts/accounts.controller.ts:21:12", "src/accounts/accounts.service.ts:56:13"] },
             { "op": "read", "entity": "Account", "row": {"id": "id"}, "where": "any", "bind": "account",
@@ -442,7 +454,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
               "via": ["src/accounts/unlock.cron.ts:22:13"],
               "body": [
                 { "op": "lock", "kind": "advisory",
-                  "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id"}]},
+                  "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "due[].id"}]},
                   "at": "src/accounts/account-lock.ts:8:9",
                   "via": ["src/accounts/unlock.cron.ts:22:13", "src/accounts/accounts.service.ts:40:13"] },
                 { "op": "read", "entity": "Account", "row": {"id": "due[].id"}, "where": "any", "bind": "account",
@@ -466,7 +478,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
             { "op": "transaction", "isolation": "ReadCommitted", "at": "src/risk/risk-decisions.consumer.ts:20:11",
               "body": [
                 { "op": "lock", "kind": "advisory",
-                  "key": {"fn": "hashtext", "parts": [{"row": "Account", "field": "id"}]},
+                  "key": {"fn": "hashtext", "parts": [{"row": "Account", "field": "id", "value": "decision.accountId"}]},
                   "at": "src/risk/risk-decisions.consumer.ts:21:13" },
                 { "op": "read", "entity": "Account", "row": {"id": "decision.accountId"}, "where": "any",
                   "bind": "account", "on_no_match": "throw", "at": "src/risk/risk-decisions.consumer.ts:22:29" },
@@ -489,7 +501,8 @@ The fixed twin differs only in the consumer's lock, which now goes through
 `lockAccount` and so has the same key as everyone else:
 
 ```json
-{ "op": "lock", "kind": "advisory", "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id"}]},
+{ "op": "lock", "kind": "advisory",
+  "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "decision.accountId"}]},
   "at": "src/accounts/account-lock.ts:8:9", "via": ["src/risk/risk-decisions.consumer.ts:22:13"] }
 ```
 
@@ -530,8 +543,8 @@ its locks, and a `throw` inside it restores the status it wrote.
   listed in `uncovered` as unreached.
 - Values returned by library calls are assumed not to be the application's
   services (a service fetched from `ModuleRef` is not followed).
-- Statements run in the order the code creates them: a promise kept and
-  awaited later, out of order, is not modeled (`Promise.all` and friends are).
+- An exported constant object changed from another module is not seen (a
+  change in its own module is).
 - Followed exactly: services injected by class, helpers, `bind`/`call`/`apply`,
   `super`, entry points inherited from a parent class, class fields holding
   arrow functions, a client made with `new PrismaClient()`.

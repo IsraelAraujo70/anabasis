@@ -23,7 +23,7 @@
           "via": ["src/accounts/accounts.controller.ts:16:11"],
           "body": [
             { "op": "lock", "kind": "advisory",
-              "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id"}]},
+              "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "id"}]},
               "at": "src/accounts/account-lock.ts:8:9",
               "via": ["src/accounts/accounts.controller.ts:16:11", "src/accounts/accounts.service.ts:20:13"] },
             { "op": "read", "entity": "Account", "row": {"id": "id"}, "where": "any", "bind": "account",
@@ -45,7 +45,7 @@
           "via": ["src/accounts/accounts.controller.ts:21:12"],
           "body": [
             { "op": "lock", "kind": "advisory",
-              "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id"}]},
+              "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "id"}]},
               "at": "src/accounts/account-lock.ts:8:9",
               "via": ["src/accounts/accounts.controller.ts:21:12", "src/accounts/accounts.service.ts:56:13"] },
             { "op": "read", "entity": "Account", "row": {"id": "id"}, "where": "any", "bind": "account",
@@ -73,7 +73,7 @@
               "via": ["src/accounts/unlock.cron.ts:22:13"],
               "body": [
                 { "op": "lock", "kind": "advisory",
-                  "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id"}]},
+                  "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "due[].id"}]},
                   "at": "src/accounts/account-lock.ts:8:9",
                   "via": ["src/accounts/unlock.cron.ts:22:13", "src/accounts/accounts.service.ts:40:13"] },
                 { "op": "read", "entity": "Account", "row": {"id": "due[].id"}, "where": "any", "bind": "account",
@@ -97,7 +97,7 @@
             { "op": "transaction", "isolation": "ReadCommitted", "at": "src/risk/risk-decisions.consumer.ts:20:11",
               "body": [
                 { "op": "lock", "kind": "advisory",
-                  "key": {"fn": "hashtext", "parts": [{"row": "Account", "field": "id"}]},
+                  "key": {"fn": "hashtext", "parts": [{"row": "Account", "field": "id", "value": "decision.accountId"}]},
                   "at": "src/risk/risk-decisions.consumer.ts:21:13" },
                 { "op": "read", "entity": "Account", "row": {"id": "decision.accountId"}, "where": "any",
                   "bind": "account", "on_no_match": "throw", "at": "src/risk/risk-decisions.consumer.ts:22:29" },

@@ -123,3 +123,101 @@ fn every_pattern_the_extractor_does_not_understand_is_reported() {
         "listed as uncovered but missing its any-status operation in the IR: {modeled_as_nothing:?}"
     );
 }
+
+/// `(file, line)` and the expectation of every `// expect: ...` marker:
+/// `none` (no operation at that line) or a JSON object the operation at that
+/// line must contain.
+fn expectations(root: &Path) -> BTreeMap<(String, u32), Option<serde_json::Value>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.join("src")];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("fixture dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .expect("inside fixture")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = fs::read_to_string(&path).expect("source");
+            for (i, line) in text.lines().enumerate() {
+                let Some((_, expect)) = line.split_once("// expect: ") else {
+                    continue;
+                };
+                let expect = match expect.trim() {
+                    "none" => None,
+                    json => Some(
+                        serde_json::from_str(json)
+                            .unwrap_or_else(|e| panic!("{rel}:{}: {e}", i + 1)),
+                    ),
+                };
+                out.insert((rel.clone(), i as u32 + 1), expect);
+            }
+        }
+    }
+    out
+}
+
+fn ops_by_line(ops: &[Op], out: &mut BTreeMap<(String, u32), Vec<serde_json::Value>>) {
+    for op in ops {
+        let json = serde_json::to_value(op).expect("json");
+        let at: anabasis::ir::Loc = serde_json::from_value(json["at"].clone()).expect("at");
+        out.entry((at.file.clone(), at.line))
+            .or_default()
+            .push(json);
+        match op {
+            Op::If {
+                then, otherwise, ..
+            } => {
+                ops_by_line(then, out);
+                ops_by_line(otherwise, out);
+            }
+            Op::ForEach { body, .. } | Op::Transaction { body, .. } => ops_by_line(body, out),
+            _ => {}
+        }
+    }
+}
+
+/// Where the code allows more than a pattern looks like at first sight, the
+/// IR must not model less: no guard that may be skipped, no filter stronger
+/// than the one that runs, no write lost to aliasing.
+#[test]
+fn guards_filters_and_rows_are_never_stronger_than_the_code() {
+    let root = fixture();
+    let expectations = expectations(&root);
+    assert!(
+        expectations.len() >= 11,
+        "the fixture lost markers: {}",
+        expectations.len()
+    );
+    let ir = anabasis::extract(&root).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut by_line = BTreeMap::new();
+    for process in &ir.processes {
+        ops_by_line(&process.body, &mut by_line);
+    }
+    let mut failures = Vec::new();
+    for (at, expect) in &expectations {
+        let found = by_line.get(at).cloned().unwrap_or_default();
+        match expect {
+            None if !found.is_empty() => {
+                failures.push(format!("{at:?}: expected no operation, got {found:?}"))
+            }
+            None => {}
+            Some(want) => {
+                let want = want.as_object().expect("an object");
+                let hit = found
+                    .iter()
+                    .any(|op| want.iter().all(|(k, v)| op.get(k) == Some(v)));
+                if !hit {
+                    failures.push(format!(
+                        "{at:?}: expected an operation with {want:?}, got {found:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}

@@ -191,6 +191,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
             },
             Some(_) => "unknown".to_owned(),
         };
+        if !self.txs.is_empty() {
+            for arg in &call.arguments {
+                if let Some(e) = arg.as_expression() {
+                    self.mark_sites(e);
+                }
+            }
+            self.havoc_all(
+                call.span,
+                "a `$transaction` started inside another transaction runs on its own connection and commits on its own: not modeled, anything may happen to tracked rows here",
+            );
+            return Value::Unknown;
+        }
         if h != Handle::Client {
             self.havoc_all(
                 call.span,
@@ -426,52 +438,83 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
         }
-        let filter = self.status_filter(entity, obj);
+        let (filter, _) = self.status_filter(entity, obj);
         (row, filter.to_where(&self.ents[entity].states))
     }
 
-    fn status_filter(&self, entity: usize, obj: &Obj<'a>) -> Filter {
+    /// The status filter of a `where`, and whether it is exact: an inexact
+    /// filter matches at least the rows the real one does, so it must never
+    /// be negated.
+    fn status_filter(&self, entity: usize, obj: &Obj<'a>) -> (Filter, bool) {
         let field = &self.ents[entity].status_field;
-        let mut filter = self.status_atom(entity, &obj.get(field));
+        let (mut filter, mut exact) = self.status_atom(entity, &obj.get(field));
+        if obj.opaque {
+            exact = false;
+        }
+        let and = |filter: &mut Filter, exact: &mut bool, (f, e): (Filter, bool)| {
+            *filter = std::mem::replace(filter, Filter::Any).and(f);
+            *exact &= e;
+        };
         match obj.get("AND") {
-            Value::Object(inner) => filter = filter.and(self.status_filter(entity, &inner)),
+            Value::Object(inner) => {
+                and(&mut filter, &mut exact, self.status_filter(entity, &inner))
+            }
             Value::Array(items) => {
                 for item in items.iter() {
-                    if let Value::Object(inner) = item {
-                        filter = filter.and(self.status_filter(entity, inner));
+                    match item {
+                        Value::Object(inner) => {
+                            and(&mut filter, &mut exact, self.status_filter(entity, inner))
+                        }
+                        _ => exact = false,
                     }
                 }
             }
-            _ => {}
+            Value::Undefined => {}
+            _ => exact = false,
         }
-        if let Value::Array(items) = obj.get("OR") {
-            let mut any = None::<Filter>;
-            for item in items.iter() {
-                let f = match item {
-                    Value::Object(inner) => self.status_filter(entity, inner),
-                    _ => Filter::Any,
-                };
-                any = Some(match any {
-                    Some(acc) => acc.or(f),
-                    None => f,
-                });
+        match obj.get("OR") {
+            Value::Array(items) => {
+                let mut any = None::<Filter>;
+                let mut all_exact = true;
+                for item in items.iter() {
+                    let (f, e) = match item {
+                        Value::Object(inner) => self.status_filter(entity, inner),
+                        _ => (Filter::Any, false),
+                    };
+                    all_exact &= e;
+                    any = Some(match any {
+                        Some(acc) => acc.or(f),
+                        None => f,
+                    });
+                }
+                if let Some(any) = any {
+                    and(&mut filter, &mut exact, (any, all_exact));
+                }
             }
-            if let Some(any) = any {
-                filter = filter.and(any);
+            Value::Undefined => {}
+            _ => exact = false,
+        }
+        match obj.get("NOT") {
+            // Negates only an exact filter on the status alone.
+            Value::Object(inner)
+                if !inner.opaque && inner.props.iter().all(|(k, _)| k == field) =>
+            {
+                let (f, e) = self.status_filter(entity, &inner);
+                if e {
+                    and(&mut filter, &mut exact, (f.negate(), true));
+                } else {
+                    exact = false;
+                }
             }
+            Value::Undefined => {}
+            _ => exact = false,
         }
-        // `NOT: { status }` negates only when the status is all it says.
-        if let Value::Object(inner) = obj.get("NOT")
-            && !inner.opaque
-            && inner.props.len() == 1
-            && inner.has(field)
-        {
-            filter = filter.and(self.status_filter(entity, &inner).negate());
-        }
-        filter
+        (filter, exact)
     }
 
-    fn status_atom(&self, entity: usize, v: &Value<'a>) -> Filter {
+    /// What one status filter value (`'PAID'`, `{ in: [...] }`, ...) allows,
+    /// and whether that is exact.
+    fn status_atom(&self, entity: usize, v: &Value<'a>) -> (Filter, bool) {
         let states = &self.ents[entity].states;
         let set = |items: &[Value<'a>]| -> Option<BTreeSet<String>> {
             items
@@ -484,28 +527,44 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 .collect()
         };
         match v {
-            Value::Str(s) if states.contains(s) => Filter::In([s.clone()].into()),
-            Value::Str(_) => Filter::In(BTreeSet::new()),
+            Value::Undefined => (Filter::Any, true),
+            Value::Str(s) if states.contains(s) => (Filter::In([s.clone()].into()), true),
+            Value::Str(_) => (Filter::In(BTreeSet::new()), true),
             Value::Object(o) if !o.opaque => {
-                let mut f = Filter::Any;
+                // A later property overrides an earlier one with the same key.
+                let mut effective: Vec<(&str, &Value<'a>)> = Vec::new();
                 for (key, value) in &o.props {
-                    let atom = match (key.as_str(), value) {
+                    effective.retain(|(k, _)| *k != key.as_str());
+                    effective.push((key.as_str(), value));
+                }
+                let mut f = Filter::Any;
+                let mut exact = true;
+                for (key, value) in effective {
+                    let (atom, e) = match (key, value) {
                         ("equals", v) => self.status_atom(entity, v),
-                        ("in", Value::Array(items)) => set(items).map_or(Filter::Any, Filter::In),
-                        ("notIn", Value::Array(items)) => {
-                            set(items).map_or(Filter::Any, Filter::NotIn)
-                        }
-                        ("not", Value::Str(s)) => Filter::NotIn([s.clone()].into()),
+                        ("in", Value::Array(items)) => match set(items) {
+                            Some(s) => (Filter::In(s), true),
+                            None => (Filter::Any, false),
+                        },
+                        ("notIn", Value::Array(items)) => match set(items) {
+                            Some(s) => (Filter::NotIn(s), true),
+                            None => (Filter::Any, false),
+                        },
+                        ("not", Value::Str(s)) => (Filter::NotIn([s.clone()].into()), true),
                         ("not", inner @ Value::Object(_)) => {
-                            self.status_atom(entity, inner).negate()
+                            match self.status_atom(entity, inner) {
+                                (inner, true) => (inner.negate(), true),
+                                (_, false) => (Filter::Any, false),
+                            }
                         }
-                        _ => Filter::Any,
+                        _ => (Filter::Any, false),
                     };
                     f = f.and(atom);
+                    exact &= e;
                 }
-                f
+                (f, exact)
             }
-            _ => Filter::Any,
+            _ => (Filter::Any, false),
         }
     }
 
@@ -604,30 +663,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return;
         }
         let obj = match data {
-            Value::Object(o) => o.clone(),
+            Value::Object(o) if !o.opaque => o.clone(),
             Value::Undefined | Value::Null => return,
-            _ => Rc::new(Obj {
-                props: Vec::new(),
-                opaque: true,
-            }),
-        };
-        if obj.opaque {
-            // Opaque data may carry nested writes into any related model.
-            for target in self.reachable_entities(model) {
-                if seen.insert(target) {
-                    let name = self.entity_name(target).to_owned();
-                    self.havoc(
-                        target,
-                        span,
-                        format!("`data` the extractor cannot see into may write related {name} rows: anything may happen to them here"),
-                    );
-                }
+            _ => {
+                // Opaque data may carry nested writes into any related model.
+                self.havoc_reachable(span, model, seen, "`data` the extractor cannot see into");
+                return;
             }
-            return;
-        }
+        };
         for (field, target) in relations {
-            let Value::Object(nested) = obj.get(&field) else {
-                continue;
+            let nested = match obj.get(&field) {
+                Value::Undefined | Value::Null => continue,
+                Value::Object(nested) if !nested.opaque => nested,
+                _ => {
+                    // A relation input the extractor cannot see into.
+                    self.havoc_target(span, target, &field, seen);
+                    self.havoc_reachable(
+                        span,
+                        target,
+                        seen,
+                        &format!("a relation input `{field}` the extractor cannot see into"),
+                    );
+                    continue;
+                }
             };
             let writes = [
                 "create",
@@ -640,30 +698,45 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 "deleteMany",
                 "set",
             ];
-            if let Some(entity) = self.model_entity[target]
-                && (nested.opaque || writes.iter().any(|w| nested.has(w)))
-                && seen.insert(entity)
-            {
-                let name = self.entity_name(entity).to_owned();
-                self.havoc(
-                    entity,
-                    span,
-                    format!("a nested write into {name} through `{field}` is not modeled: anything may happen to {name} rows here"),
-                );
+            if writes.iter().any(|w| nested.has(w)) {
+                self.havoc_target(span, target, &field, seen);
             }
-            for key in ["create", "update", "upsert", "connectOrCreate"] {
-                match nested.get(key) {
-                    Value::Array(items) => {
-                        for item in items.iter() {
-                            self.nested_writes_in(span, target, item, seen, depth + 1);
-                        }
-                    }
-                    Value::Object(inner) => {
-                        let inner = Value::Object(inner);
-                        self.nested_writes_in(span, target, &inner, seen, depth + 1);
-                    }
-                    _ => {}
-                }
+            for payload in nested_payloads(&nested) {
+                self.nested_writes_in(span, target, &payload, seen, depth + 1);
+            }
+        }
+    }
+
+    fn havoc_target(&mut self, span: Span, target: usize, field: &str, seen: &mut BTreeSet<usize>) {
+        if let Some(entity) = self.model_entity[target]
+            && seen.insert(entity)
+        {
+            let name = self.entity_name(entity).to_owned();
+            self.havoc(
+                entity,
+                span,
+                format!("a nested write into {name} through `{field}` is not modeled: anything may happen to {name} rows here"),
+            );
+        }
+    }
+
+    fn havoc_reachable(
+        &mut self,
+        span: Span,
+        model: usize,
+        seen: &mut BTreeSet<usize>,
+        what: &str,
+    ) {
+        for target in self.reachable_entities(model) {
+            if seen.insert(target) {
+                let name = self.entity_name(target).to_owned();
+                self.havoc(
+                    target,
+                    span,
+                    format!(
+                        "{what} may write related {name} rows: anything may happen to them here"
+                    ),
+                );
             }
         }
     }
@@ -691,6 +764,46 @@ impl<'p, 'a> Extractor<'p, 'a> {
         out.sort_unstable();
         out
     }
+}
+
+/// The data a nested relation write carries to the related model:
+/// `create`, `createMany.data`, `update` (or its `data`), `updateMany.data`,
+/// both halves of `upsert`, `connectOrCreate.create`.
+fn nested_payloads<'a>(nested: &Obj<'a>) -> Vec<Value<'a>> {
+    let each = |v: Value<'a>| -> Vec<Value<'a>> {
+        match v {
+            Value::Array(items) => items.to_vec(),
+            Value::Undefined => Vec::new(),
+            other => vec![other],
+        }
+    };
+    let field = |v: &Value<'a>, key: &str| match v {
+        Value::Object(o) => o.get(key),
+        other => other.clone(),
+    };
+    let mut out = Vec::new();
+    out.extend(each(nested.get("create")));
+    for item in each(nested.get("createMany")) {
+        out.extend(each(field(&item, "data")));
+    }
+    for item in each(nested.get("update")) {
+        let data = match &item {
+            Value::Object(o) if o.has("data") => o.get("data"),
+            other => other.clone(),
+        };
+        out.push(data);
+    }
+    for item in each(nested.get("updateMany")) {
+        out.push(field(&item, "data"));
+    }
+    for item in each(nested.get("upsert")) {
+        out.push(field(&item, "create"));
+        out.push(field(&item, "update"));
+    }
+    for item in each(nested.get("connectOrCreate")) {
+        out.push(field(&item, "create"));
+    }
+    out
 }
 
 /// The canonical name of a value used to select a row, if it has one.

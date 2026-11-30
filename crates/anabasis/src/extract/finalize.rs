@@ -526,10 +526,14 @@ impl Render<'_> {
                         .collect();
                     let mut owners = owners.into_iter();
                     match (owners.next(), owners.next()) {
-                        (Some((entity, field)), None) => out.push(KeyPart::Row {
-                            row: self.ents[entity].name.clone(),
-                            field,
-                        }),
+                        (Some((entity, field)), None) => {
+                            let value = self.render_name(name);
+                            out.push(KeyPart::Row {
+                                row: self.ents[entity].name.clone(),
+                                field,
+                                value,
+                            });
+                        }
                         _ => return Key::Unknown,
                     }
                 }
