@@ -13,7 +13,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Write `anabasis.d.ts` (the declarations of `promise` and `cut`),
+    /// Write `anabasis.d.ts` (the declarations of `promise`, `step` and `cut`),
     /// `anabasis.trace.ts` (the instrumentation for `conform`) and, when there
     /// is none, a starter `anabasis.promises.ts` into a project.
     Init {
