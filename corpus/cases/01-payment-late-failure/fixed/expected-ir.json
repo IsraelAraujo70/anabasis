@@ -1,8 +1,8 @@
 {
-  "ir": 1,
+  "ir": 2,
   "entities": [
     { "name": "Payment", "status": {"field": "status", "enum": "PaymentStatus", "at": "prisma/schema.prisma:23:3"},
-      "default": "PENDING", "terminal": ["FAILED", "REFUNDED"],
+      "default": "PENDING", "terminal": ["FAILED", "REFUNDED"], "generated": ["id"],
       "states": [
         {"name": "PENDING", "at": "prisma/schema.prisma:11:3"},
         {"name": "AUTHORIZED", "at": "prisma/schema.prisma:12:3"},

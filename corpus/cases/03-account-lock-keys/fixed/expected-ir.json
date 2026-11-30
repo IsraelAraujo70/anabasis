@@ -1,8 +1,8 @@
 {
-  "ir": 1,
+  "ir": 2,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
-      "default": "ACTIVE", "terminal": [],
+      "default": "ACTIVE", "terminal": [], "generated": ["id"],
       "states": [
         {"name": "ACTIVE", "at": "prisma/schema.prisma:11:3"},
         {"name": "LOCKED", "at": "prisma/schema.prisma:12:3"},

@@ -315,6 +315,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             "count" | "aggregate" | "groupBy" => Value::Unknown,
             "create" => {
                 let data = get("data");
+                self.created_with(entity, &data);
                 self.nested_writes(span, model, &data);
                 let status = match self.data_status(entity, &data, span) {
                     None => CreateStatus::Default,
@@ -357,6 +358,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let (row, filter) = self.analyze_where(entity, &get("where"));
                 let create = get("create");
                 let update = get("update");
+                self.created_with(entity, &create);
                 self.nested_writes(span, model, &create);
                 self.nested_writes(span, model, &update);
                 let status = match self.data_status(entity, &create, span) {
@@ -633,6 +635,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 );
                 Some(To::Unknown)
             }
+        }
+    }
+
+    /// A create with this `data`: a generated id it sets (or may set, when
+    /// the extractor cannot see into it) is no longer one nobody can know
+    /// before the row exists.
+    fn created_with(&mut self, entity: usize, data: &Value<'a>) {
+        let generated = &mut self.ents[entity].generated;
+        match data {
+            Value::Object(o) => generated.retain(|f| matches!(o.get(f), Value::Undefined)),
+            Value::Undefined => {}
+            _ => generated.clear(),
         }
     }
 

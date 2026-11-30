@@ -1,8 +1,8 @@
 {
-  "ir": 1,
+  "ir": 2,
   "entities": [
     { "name": "Ticket", "status": {"field": "status", "enum": "TicketStatus", "at": "prisma/schema.prisma:22:3"},
-      "default": "OPEN", "terminal": ["CLOSED", "SPAM"],
+      "default": "OPEN", "terminal": ["CLOSED", "SPAM"], "generated": ["id"],
       "states": [
         {"name": "OPEN", "at": "prisma/schema.prisma:11:3"},
         {"name": "WAITING_ON_CUSTOMER", "at": "prisma/schema.prisma:12:3"},

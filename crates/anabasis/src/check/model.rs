@@ -1,0 +1,1815 @@
+//! From the IR to the model of one entity: which statements of each process
+//! act on the tracked row, and every way a process instance can go from one
+//! database statement to the next.
+//!
+//! The model holds one row of the entity (the tracked row). Each process is
+//! specialized for every answer to "which of the rows it names is the tracked
+//! one": a statement on a row that is not the tracked one does nothing to it
+//! and leaves the model, and a test on such a row's status is opaque. What is
+//! left is a control-flow graph whose only interleaving points are database
+//! statements; tests, throws, commits and loop steps between two statements
+//! are folded into the step that runs the first one. `docs/model.md` gives the
+//! rules and why each keeps the contract.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::ir::{
+    Cond, CreateStatus, Entity, Ir, Key, KeyPart, Loc, Lock, OnNoMatch, Op, Row, To, Where,
+};
+
+/// The status of a row that does not exist (yet, or any more).
+pub const ABSENT: &str = "absent";
+/// A read or write that found no row.
+pub const NO_ROW: &str = "none";
+/// A value the model does not know: a row that may not be the tracked one,
+/// or a read that has not run.
+pub const UNKNOWN: &str = "other";
+
+pub struct Model {
+    pub entity: String,
+    /// In enum order.
+    pub states: Vec<String>,
+    pub terminal: BTreeSet<String>,
+    /// Per declared transition table: status to the statuses it may come from.
+    pub tables: Vec<BTreeMap<String, BTreeSet<String>>>,
+    /// The row starts absent and only a create makes it. When nothing in the
+    /// code creates it, it may start in any status.
+    pub starts_absent: bool,
+    /// Some process opens a transaction: uncommitted writes and row locks.
+    pub has_tx: bool,
+    /// Some transaction is `Serializable`: one atomic step.
+    pub has_atomic: bool,
+    /// Some statement names the row by a value made at its creation.
+    pub has_born: bool,
+    pub keys: Vec<String>,
+    pub instances: u32,
+    pub procs: Vec<Proc>,
+}
+
+pub struct Proc {
+    /// 1-based position in the IR's process list.
+    pub pid: usize,
+    pub id: String,
+    pub stmts: Vec<Stmt>,
+    /// Fields of the local record besides `pc`.
+    pub fields: Vec<Field>,
+    pub actions: Vec<Action>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    pub name: String,
+    pub kind: FieldKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind {
+    /// The status a read or write of the tracked row saw: a status, `none`
+    /// or `other`.
+    Bind,
+    /// The status of the tracked row when a `read_many` listed it, or `none`.
+    Listed,
+    /// What the tests on the way allow the tracked row's status to be.
+    Known,
+}
+
+pub const KNOWN: &str = "known";
+
+#[derive(Debug, Clone)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub at: Loc,
+    pub via: Vec<Loc>,
+    pub in_tx: bool,
+    /// In a `Serializable` transaction: one atomic step with the rest of it.
+    pub atomic: bool,
+    /// Names the tracked row by a value made when the row was created, so a
+    /// create of it must have run.
+    pub needs_born: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum StmtKind {
+    Create {
+        status: Vals,
+    },
+    Read {
+        field: Option<String>,
+        filter: Vec<String>,
+        throws: bool,
+    },
+    ReadMany {
+        field: Option<String>,
+        filter: Vec<String>,
+    },
+    Write {
+        field: Option<String>,
+        filter: Vec<String>,
+        to: Vals,
+        throws: bool,
+        bulk: bool,
+    },
+    LockRow,
+    LockKey {
+        key: usize,
+    },
+    Havoc,
+    /// The end of a transaction that created the row: the transaction may
+    /// have handed the new id out, and others may run before it commits,
+    /// even when it is `Serializable`.
+    Commit {
+        serializable: bool,
+    },
+}
+
+/// The statuses a create or write can set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Vals {
+    One(String),
+    Any,
+}
+
+/// What one run of a statement did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// A create made the tracked row, a read or `read_many` found it, or a
+    /// write changed it.
+    Hit,
+    /// A create made another row; a read, write or `read_many` did not find
+    /// the tracked row; a row lock found no row to lock.
+    Miss,
+    /// A lock was taken.
+    Locked,
+    /// Code the extractor cannot follow changed the row.
+    Changed,
+}
+
+#[derive(Debug, Clone)]
+pub enum Micro {
+    Branch {
+        cond: PCond,
+        value: bool,
+        /// Per field: the statuses the tracked row may have had for the
+        /// branch to be taken; narrows `known`.
+        narrows: Vec<(String, Vec<String>)>,
+        at: Loc,
+    },
+    TxEnd {
+        atomic: bool,
+        commit: bool,
+    },
+    /// A serializable transaction stops before its commit: others may run.
+    Pause,
+    IterStart {
+        resets: Vec<String>,
+        /// The element is the tracked row: the field of its `read_many` and
+        /// that read's filter.
+        element: Option<(String, Vec<String>)>,
+    },
+    /// The statement this step runs.
+    Run {
+        stmt: usize,
+        outcome: Outcome,
+    },
+    /// The run throws here (after rolling back, when in a transaction).
+    Throw,
+}
+
+#[derive(Debug, Clone)]
+pub struct Action {
+    pub id: usize,
+    /// The statement node the instance is at, or `None` when it is idle.
+    pub from: Option<usize>,
+    pub stmt: usize,
+    pub micro: Vec<Micro>,
+    /// The statement node it stops at, or `None` when the run ends.
+    pub to: Option<usize>,
+    /// Fields no later step reads, reset so equal states stay equal.
+    pub resets: Vec<String>,
+}
+
+/// A condition as the model evaluates it: atoms on fields of the local
+/// record, or opaque.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PCond {
+    Opaque,
+    Status {
+        field: String,
+        negated: bool,
+        states: Vec<String>,
+    },
+    Matched(String),
+    Not(Box<PCond>),
+    And(Vec<PCond>),
+    Or(Vec<PCond>),
+}
+
+impl PCond {
+    pub fn fields(&self, out: &mut BTreeSet<String>) {
+        match self {
+            PCond::Opaque => {}
+            PCond::Status { field, .. } | PCond::Matched(field) => {
+                out.insert(field.clone());
+            }
+            PCond::Not(c) => c.fields(out),
+            PCond::And(cs) | PCond::Or(cs) => cs.iter().for_each(|c| c.fields(out)),
+        }
+    }
+}
+
+/// Builds the model of `entity`, with `instances` concurrent runs per process.
+pub fn compile(ir: &Ir, entity: &Entity, instances: u32) -> Model {
+    let states: Vec<String> = entity.states.iter().map(|s| s.name.clone()).collect();
+    let tables = ir
+        .transition_tables
+        .iter()
+        .filter(|t| t.entity == entity.name)
+        .map(|t| {
+            t.predecessors
+                .iter()
+                .map(|(to, from)| (to.clone(), from.iter().cloned().collect()))
+                .collect()
+        })
+        .collect();
+    let mut keys = Vec::new();
+    let mut procs = Vec::new();
+    for (i, process) in ir.processes.iter().enumerate() {
+        let mut c = ProcCompiler::new(entity, &states, &mut keys);
+        c.index(&process.body, None);
+        if let Some(proc) = c.finish(i + 1, &process.id, &process.body) {
+            procs.push(proc);
+        }
+    }
+    let stmts = || procs.iter().flat_map(|p| p.stmts.iter());
+    let has_tx = stmts().any(|s| s.in_tx);
+    let has_atomic = stmts().any(|s| s.atomic);
+    let has_born = stmts().any(|s| s.needs_born);
+    let starts_absent =
+        stmts().any(|s| matches!(s.kind, StmtKind::Create { .. } | StmtKind::Havoc));
+    Model {
+        entity: entity.name.clone(),
+        terminal: entity.terminal.iter().cloned().collect(),
+        tables,
+        starts_absent,
+        has_tx,
+        has_atomic,
+        has_born,
+        keys: keys.into_iter().map(|(_, label)| label).collect(),
+        instances,
+        procs,
+        states,
+    }
+}
+
+/// Which row a statement names, as far as one process can tell.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Class {
+    /// A row named by a value fixed for the whole run.
+    Param { field: String, value: String },
+    /// A row named by a value that is new in every iteration of loop `lp`.
+    LoopParam {
+        lp: usize,
+        field: String,
+        value: String,
+    },
+    /// Whatever row a read with no unique filter returned.
+    Picked { bind: String, lp: Option<usize> },
+    /// The element of loop `lp`, which walks a `read_many` of the entity.
+    Element { lp: usize },
+}
+
+impl Class {
+    fn loop_id(&self) -> Option<usize> {
+        match self {
+            Class::Param { .. } => None,
+            Class::LoopParam { lp, .. } | Class::Element { lp } => Some(*lp),
+            Class::Picked { lp, .. } => *lp,
+        }
+    }
+}
+
+/// A resolved row name: a class (`None`: a row nobody can name again, chosen
+/// afresh at the statement), and the bind it was read through, when the
+/// statement uses a field of an earlier read's row (which may have found
+/// nothing).
+#[derive(Debug, Clone)]
+struct Named {
+    class: Option<Class>,
+    through: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum BindKind {
+    Read { row: Row },
+    Write { row: Row },
+    ReadMany,
+    Element { source: Option<String> },
+}
+
+#[derive(Debug, Clone)]
+struct BindInfo {
+    entity: String,
+    kind: BindKind,
+    /// Innermost loop the bind is made in.
+    lp: Option<usize>,
+}
+
+type Assign = BTreeMap<Class, bool>;
+
+/// What makes two advisory keys equal: the function, then each part's text,
+/// or the entity and field of the row it names.
+type KeyId = (
+    Option<String>,
+    Vec<(Option<String>, Option<(String, String)>)>,
+);
+
+struct ProcCompiler<'m> {
+    entity: &'m Entity,
+    generated: BTreeSet<String>,
+    states: &'m [String],
+    keys: &'m mut Vec<(KeyId, String)>,
+    binds: BTreeMap<String, BindInfo>,
+    loops: usize,
+    /// Loop id of each `for_each`, by its location and element.
+    loop_ids: BTreeMap<(Loc, String), usize>,
+    stmts: Vec<Stmt>,
+    graph: Vec<G>,
+    /// Values each field can hold right after the statement that sets it.
+    domains: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+enum SNode {
+    Stmt(Stmt),
+    If {
+        cond: PCond,
+        at: Loc,
+        then: Vec<SNode>,
+        otherwise: Vec<SNode>,
+    },
+    Loop {
+        resets: Vec<String>,
+        untracked: Vec<Body>,
+        /// Iterations whose element is the tracked row: at most one per run
+        /// of the loop, and only when the `read_many` listed it.
+        tracked: Option<(String, Vec<String>, Vec<Body>)>,
+    },
+    Tx {
+        atomic: bool,
+        body: Vec<SNode>,
+    },
+    Throw,
+}
+
+/// One way an iteration can go.
+#[derive(Debug, Clone)]
+struct Body {
+    nodes: Vec<SNode>,
+}
+
+#[derive(Debug, Clone)]
+enum G {
+    Stmt {
+        stmt: usize,
+        next: usize,
+    },
+    Branch {
+        cond: PCond,
+        at: Loc,
+        then: usize,
+        otherwise: usize,
+    },
+    TxEnd {
+        atomic: bool,
+        next: usize,
+    },
+    Throw {
+        tx: Option<bool>,
+    },
+    LoopHead {
+        iterate: Vec<usize>,
+        exit: usize,
+    },
+    IterStart {
+        resets: Vec<String>,
+        element: Option<(String, Vec<String>)>,
+        next: usize,
+    },
+    Choice {
+        options: Vec<usize>,
+    },
+    End,
+}
+
+const END: usize = 0;
+
+type Path = (Vec<Micro>, Option<usize>);
+
+/// A step before ids and resets: (from, statement, micro, to).
+type RawStep = (Option<usize>, usize, Vec<Micro>, Option<usize>);
+
+impl<'m> ProcCompiler<'m> {
+    fn new(entity: &'m Entity, states: &'m [String], keys: &'m mut Vec<(KeyId, String)>) -> Self {
+        ProcCompiler {
+            entity,
+            generated: entity.generated.iter().cloned().collect(),
+            states,
+            keys,
+            binds: BTreeMap::new(),
+            loops: 0,
+            loop_ids: BTreeMap::new(),
+            stmts: Vec::new(),
+            graph: vec![G::End],
+            domains: BTreeMap::new(),
+        }
+    }
+
+    fn mine(&self, entity: &str) -> bool {
+        entity == self.entity.name
+    }
+
+    /// Records every bind and loop of the body.
+    fn index(&mut self, ops: &[Op], lp: Option<usize>) {
+        for op in ops {
+            match op {
+                Op::Read {
+                    entity, row, bind, ..
+                } => {
+                    let kind = BindKind::Read { row: row.clone() };
+                    self.add_bind(bind, entity, kind, lp);
+                }
+                Op::ReadMany { entity, bind, .. } => {
+                    self.add_bind(bind, entity, BindKind::ReadMany, lp);
+                }
+                Op::Write {
+                    entity,
+                    row,
+                    bind: Some(bind),
+                    ..
+                } => {
+                    let kind = BindKind::Write { row: row.clone() };
+                    self.add_bind(bind, entity, kind, lp);
+                }
+                Op::ForEach {
+                    source,
+                    bind,
+                    at,
+                    body,
+                    ..
+                } => {
+                    self.loops += 1;
+                    let id = self.loops;
+                    self.loop_ids.insert((at.clone(), bind.clone()), id);
+                    let kind = BindKind::Element {
+                        source: source.clone(),
+                    };
+                    self.add_bind(bind, "", kind, Some(id));
+                    self.index(body, Some(id));
+                }
+                Op::If {
+                    then, otherwise, ..
+                } => {
+                    self.index(then, lp);
+                    self.index(otherwise, lp);
+                }
+                Op::Transaction { body, .. } => self.index(body, lp),
+                _ => {}
+            }
+        }
+    }
+
+    fn add_bind(&mut self, bind: &str, entity: &str, kind: BindKind, lp: Option<usize>) {
+        self.binds.insert(
+            bind.into(),
+            BindInfo {
+                entity: entity.into(),
+                kind,
+                lp,
+            },
+        );
+    }
+
+    /// The `read_many` of this entity a loop element comes from.
+    fn listed_source(&self, element: &str) -> Option<&str> {
+        let info = self.binds.get(element)?;
+        let BindKind::Element {
+            source: Some(source),
+        } = &info.kind
+        else {
+            return None;
+        };
+        let src = self.binds.get(source)?;
+        (matches!(src.kind, BindKind::ReadMany) && self.mine(&src.entity))
+            .then_some(source.as_str())
+    }
+
+    fn resolve(&self, field: &str, value: &str) -> Named {
+        let fresh = Named {
+            class: None,
+            through: None,
+        };
+        if value == "?" {
+            return fresh;
+        }
+        let root = self
+            .binds
+            .keys()
+            .filter(|b| value == b.as_str() || value.starts_with(&format!("{b}.")))
+            .max_by_key(|b| b.len());
+        let Some(root) = root else {
+            return Named {
+                class: Some(Class::Param {
+                    field: field.into(),
+                    value: value.into(),
+                }),
+                through: None,
+            };
+        };
+        let info = &self.binds[root];
+        let exact = value.len() > root.len() && &value[root.len() + 1..] == field;
+        if exact && self.mine(&info.entity) {
+            match &info.kind {
+                BindKind::Read {
+                    row: Row::Unique { field, value },
+                }
+                | BindKind::Write {
+                    row: Row::Unique { field, value },
+                } => {
+                    let base = self.resolve(field, value);
+                    return Named {
+                        class: base.class,
+                        through: Some(root.clone()),
+                    };
+                }
+                BindKind::Read { row: Row::All } => {
+                    return Named {
+                        class: Some(Class::Picked {
+                            bind: root.clone(),
+                            lp: info.lp,
+                        }),
+                        through: Some(root.clone()),
+                    };
+                }
+                _ => {}
+            }
+        }
+        if exact && self.listed_source(root).is_some() {
+            let lp = info.lp.expect("an element is made by its loop");
+            return Named {
+                class: Some(Class::Element { lp }),
+                through: None,
+            };
+        }
+        if matches!(
+            info.kind,
+            BindKind::Write { row: Row::All } | BindKind::ReadMany
+        ) {
+            // `updateMany` and `findMany` return no single row to name.
+            return fresh;
+        }
+        let class = match info.lp {
+            Some(lp) => Class::LoopParam {
+                lp,
+                field: field.into(),
+                value: value.into(),
+            },
+            None => Class::Param {
+                field: field.into(),
+                value: value.into(),
+            },
+        };
+        Named {
+            class: Some(class),
+            through: None,
+        }
+    }
+
+    fn named_row(&self, row: &Row) -> Option<Named> {
+        match row {
+            Row::All => None,
+            Row::Unique { field, value } => Some(self.resolve(field, value)),
+        }
+    }
+
+    /// Every class the statements on this entity name, by loop (`None`: the
+    /// whole run).
+    fn classes(&self, ops: &[Op], out: &mut BTreeMap<Option<usize>, BTreeSet<Class>>) {
+        for op in ops {
+            let mut named = Vec::new();
+            match op {
+                Op::Read {
+                    entity, row, bind, ..
+                } if self.mine(entity) => match self.named_row(row) {
+                    Some(n) => named.push(n),
+                    None => named.push(Named {
+                        class: Some(Class::Picked {
+                            bind: bind.clone(),
+                            lp: self.binds[bind].lp,
+                        }),
+                        through: None,
+                    }),
+                },
+                Op::Write { entity, row, .. } if self.mine(entity) => {
+                    named.extend(self.named_row(row));
+                }
+                Op::Lock {
+                    lock: Lock::Row { entity, row },
+                    ..
+                } if self.mine(entity) => named.extend(self.named_row(row)),
+                Op::Lock {
+                    lock: Lock::Advisory { key },
+                    ..
+                } => named.extend(self.key_rows(key).unwrap_or_default()),
+                Op::If {
+                    then, otherwise, ..
+                } => {
+                    self.classes(then, out);
+                    self.classes(otherwise, out);
+                }
+                Op::Transaction { body, .. } | Op::ForEach { body, .. } => self.classes(body, out),
+                _ => {}
+            }
+            for n in named {
+                if let Some(class) = n.class {
+                    out.entry(class.loop_id()).or_default().insert(class);
+                }
+            }
+        }
+    }
+
+    /// The rows an advisory key names, when every row part is a row of this
+    /// entity; `None` when the key can never be shown equal to another
+    /// (unknown, or naming another entity's row).
+    fn key_rows(&self, key: &Key) -> Option<Vec<Named>> {
+        let Key::Known { parts, .. } = key else {
+            return None;
+        };
+        let mut rows = Vec::new();
+        for part in parts {
+            if let KeyPart::Row { row, field, value } = part {
+                if !self.mine(row) {
+                    return None;
+                }
+                rows.push(self.resolve(field, value));
+            }
+        }
+        Some(rows)
+    }
+
+    fn key_index(&mut self, key: &Key) -> usize {
+        let Key::Known { func, parts } = key else {
+            unreachable!("only known keys are modeled")
+        };
+        // Equal keys: the same function, texts, and (entity, field) of each
+        // row part; the rows themselves are the tracked one by construction.
+        let id = (
+            func.clone(),
+            parts
+                .iter()
+                .map(|p| match p {
+                    KeyPart::Text(t) => (Some(t.clone()), None),
+                    KeyPart::Row { row, field, .. } => (None, Some((row.clone(), field.clone()))),
+                })
+                .collect::<Vec<_>>(),
+        );
+        match self.keys.iter().position(|(k, _)| *k == id) {
+            Some(i) => i,
+            None => {
+                self.keys.push((id, key_label(key)));
+                self.keys.len() - 1
+            }
+        }
+    }
+
+    fn statuses(&self, filter: &Where) -> Vec<String> {
+        self.states
+            .iter()
+            .filter(|s| match filter {
+                Where::Any => true,
+                Where::In(set) => set.contains(s),
+                Where::NotIn(set) => !set.contains(s),
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn vals_list(&self, vals: &Vals) -> Vec<String> {
+        match vals {
+            Vals::One(s) => vec![s.clone()],
+            Vals::Any => self.states.to_vec(),
+        }
+    }
+
+    /// Whether a class names its row by a value made when the row was
+    /// created, which no run can hold before that.
+    fn made_at_create(&self, class: &Class) -> bool {
+        match class {
+            Class::Param { field, .. } | Class::LoopParam { field, .. } => {
+                self.generated.contains(field)
+            }
+            Class::Picked { .. } | Class::Element { .. } => false,
+        }
+    }
+
+    /// Whether a row class is the tracked row under `assign` (`None`: the
+    /// row is chosen afresh at the statement).
+    fn tracked(assign: &Assign, named: &Named) -> Option<bool> {
+        named
+            .class
+            .as_ref()
+            .map(|c| assign.get(c).copied().unwrap_or(false))
+    }
+
+    /// The field holding what a bind saw of the tracked row, when the bind
+    /// can be the tracked row under `assign`.
+    fn field_of(&self, bind: &str, assign: &Assign) -> Option<String> {
+        let info = self.binds.get(bind)?;
+        match &info.kind {
+            BindKind::Read { row } if self.mine(&info.entity) => {
+                let tracked = match self.named_row(row) {
+                    Some(named) => Self::tracked(assign, &named) != Some(false),
+                    None => {
+                        let picked = Class::Picked {
+                            bind: bind.into(),
+                            lp: info.lp,
+                        };
+                        assign.get(&picked).copied().unwrap_or(false)
+                    }
+                };
+                tracked.then(|| bind_field(bind))
+            }
+            BindKind::Write { row } if self.mine(&info.entity) => {
+                let tracked = match self.named_row(row) {
+                    Some(named) => Self::tracked(assign, &named) != Some(false),
+                    None => true,
+                };
+                tracked.then(|| bind_field(bind))
+            }
+            BindKind::Element { .. } => {
+                let source = self.listed_source(bind)?;
+                let lp = info.lp?;
+                assign
+                    .get(&Class::Element { lp })
+                    .copied()
+                    .unwrap_or(false)
+                    .then(|| listed_field(source))
+            }
+            _ => None,
+        }
+    }
+
+    fn cond(&self, cond: &Cond, assign: &Assign) -> PCond {
+        match cond {
+            Cond::Opaque => PCond::Opaque,
+            Cond::Status {
+                bind,
+                negated,
+                states,
+            } => match self.field_of(bind, assign) {
+                Some(field) => PCond::Status {
+                    field,
+                    negated: *negated,
+                    states: states.clone(),
+                },
+                None => PCond::Opaque,
+            },
+            Cond::Matched(bind) => match self.field_of(bind, assign) {
+                Some(field) => PCond::Matched(field),
+                None => PCond::Opaque,
+            },
+            Cond::Not(c) => PCond::Not(Box::new(self.cond(c, assign))),
+            Cond::And(cs) => PCond::And(cs.iter().map(|c| self.cond(c, assign)).collect()),
+            Cond::Or(cs) => PCond::Or(cs.iter().map(|c| self.cond(c, assign)).collect()),
+        }
+    }
+
+    /// A statement on a named row: kept when the row is tracked, dropped when
+    /// it is not, and optional when it may be (a row chosen afresh, or a field
+    /// of a read that may have found nothing).
+    fn on_row(&self, named: &Named, assign: &Assign, mut node: SNode, at: &Loc) -> Vec<SNode> {
+        if let (SNode::Stmt(stmt), Some(class)) = (&mut node, &named.class) {
+            stmt.needs_born = self.made_at_create(class);
+        }
+        let maybe = |cond: PCond| {
+            vec![SNode::If {
+                cond,
+                at: at.clone(),
+                then: vec![node.clone()],
+                otherwise: vec![],
+            }]
+        };
+        match Self::tracked(assign, named) {
+            Some(false) => vec![],
+            None => maybe(PCond::Opaque),
+            Some(true) => match named
+                .through
+                .as_ref()
+                .and_then(|b| self.field_of(b, assign))
+            {
+                Some(field) => maybe(PCond::Or(vec![PCond::Matched(field), PCond::Opaque])),
+                None => vec![node.clone()],
+            },
+        }
+    }
+
+    fn stmt(kind: StmtKind, at: &Loc, via: &[Loc]) -> SNode {
+        SNode::Stmt(Stmt {
+            kind,
+            at: at.clone(),
+            via: via.to_vec(),
+            in_tx: false,
+            atomic: false,
+            needs_born: false,
+        })
+    }
+
+    /// Where the commit pause of a transaction is reported: its last statement.
+    fn stmts_at(&self, body: &[SNode]) -> Loc {
+        fn last(block: &[SNode]) -> Option<&Loc> {
+            block.iter().rev().find_map(|n| match n {
+                SNode::Stmt(s) => Some(&s.at),
+                SNode::If {
+                    then, otherwise, ..
+                } => last(otherwise).or_else(|| last(then)),
+                SNode::Tx { body, .. } => last(body),
+                SNode::Loop {
+                    untracked, tracked, ..
+                } => untracked
+                    .iter()
+                    .chain(tracked.iter().flat_map(|(_, _, b)| b))
+                    .find_map(|b| last(&b.nodes)),
+                SNode::Throw => None,
+            })
+        }
+        last(body).cloned().unwrap_or(Loc {
+            file: String::new(),
+            line: 0,
+            column: 0,
+        })
+    }
+
+    fn specialize(&mut self, ops: &[Op], assign: &Assign) -> Vec<SNode> {
+        let mut out = Vec::new();
+        for op in ops {
+            match op {
+                Op::Create {
+                    entity,
+                    status,
+                    at,
+                    via,
+                } if self.mine(entity) => {
+                    let status = match status {
+                        CreateStatus::State(s) => Vals::One(s.clone()),
+                        CreateStatus::Default => match &self.entity.default {
+                            Some(d) => Vals::One(d.clone()),
+                            None => Vals::Any,
+                        },
+                        CreateStatus::Unknown => Vals::Any,
+                    };
+                    out.push(Self::stmt(StmtKind::Create { status }, at, via));
+                }
+                Op::Read {
+                    entity,
+                    row,
+                    filter,
+                    bind,
+                    on_no_match,
+                    at,
+                    via,
+                } if self.mine(entity) => {
+                    let statuses = self.statuses(filter);
+                    let field = bind_field(bind);
+                    let mut domain = statuses.clone();
+                    domain.push(NO_ROW.into());
+                    self.domains.insert(field.clone(), domain);
+                    let node = Self::stmt(
+                        StmtKind::Read {
+                            field: Some(field),
+                            filter: statuses,
+                            throws: *on_no_match == OnNoMatch::Throw,
+                        },
+                        at,
+                        via,
+                    );
+                    match self.named_row(row) {
+                        Some(named) => out.extend(self.on_row(&named, assign, node, at)),
+                        None => {
+                            let picked = Class::Picked {
+                                bind: bind.clone(),
+                                lp: self.binds[bind].lp,
+                            };
+                            if assign.get(&picked).copied().unwrap_or(false) {
+                                out.push(node);
+                            }
+                        }
+                    }
+                }
+                Op::ReadMany {
+                    entity,
+                    filter,
+                    bind,
+                    at,
+                    via,
+                } if self.mine(entity) => {
+                    let statuses = self.statuses(filter);
+                    let field = listed_field(bind);
+                    self.domains.insert(field.clone(), statuses.clone());
+                    let kind = StmtKind::ReadMany {
+                        field: Some(field),
+                        filter: statuses,
+                    };
+                    out.push(Self::stmt(kind, at, via));
+                }
+                Op::Write {
+                    entity,
+                    row,
+                    filter,
+                    to,
+                    on_no_match,
+                    bind,
+                    at,
+                    via,
+                } if self.mine(entity) => {
+                    let to = match to {
+                        To::State(s) => Vals::One(s.clone()),
+                        To::Unknown => Vals::Any,
+                    };
+                    let bulk = *row == Row::All;
+                    let field = bind.as_ref().map(|b| bind_field(b));
+                    if let Some(field) = &field {
+                        let mut domain = self.vals_list(&to);
+                        domain.push(if bulk { UNKNOWN } else { NO_ROW }.into());
+                        self.domains.insert(field.clone(), domain);
+                    }
+                    let kind = StmtKind::Write {
+                        field,
+                        filter: self.statuses(filter),
+                        to,
+                        throws: *on_no_match == OnNoMatch::Throw && !bulk,
+                        bulk,
+                    };
+                    let node = Self::stmt(kind, at, via);
+                    match self.named_row(row) {
+                        Some(named) => out.extend(self.on_row(&named, assign, node, at)),
+                        None => out.push(node),
+                    }
+                }
+                Op::Lock {
+                    lock: Lock::Row { entity, row },
+                    at,
+                    via,
+                } if self.mine(entity) => {
+                    // A lock on a row nobody can name protects nothing: left out.
+                    if let Some(named) = self.named_row(row)
+                        && named.class.is_some()
+                    {
+                        let node = Self::stmt(StmtKind::LockRow, at, via);
+                        out.extend(self.on_row(&named, assign, node, at));
+                    }
+                }
+                Op::Lock {
+                    lock: Lock::Advisory { key },
+                    at,
+                    via,
+                } => {
+                    let Some(rows) = self.key_rows(key) else {
+                        continue;
+                    };
+                    let mut through = Vec::new();
+                    let mut mine = true;
+                    for named in &rows {
+                        if Self::tracked(assign, named) != Some(true) {
+                            mine = false;
+                        } else if let Some(f) = named
+                            .through
+                            .as_ref()
+                            .and_then(|b| self.field_of(b, assign))
+                        {
+                            through.push(PCond::Matched(f));
+                        }
+                    }
+                    if !mine {
+                        continue;
+                    }
+                    let born = rows
+                        .iter()
+                        .any(|n| n.class.as_ref().is_some_and(|c| self.made_at_create(c)));
+                    let key = self.key_index(key);
+                    let mut node = Self::stmt(StmtKind::LockKey { key }, at, via);
+                    if let SNode::Stmt(stmt) = &mut node {
+                        stmt.needs_born = born;
+                    }
+                    if through.is_empty() {
+                        out.push(node);
+                    } else {
+                        out.push(SNode::If {
+                            cond: PCond::And(through),
+                            at: at.clone(),
+                            then: vec![node],
+                            otherwise: vec![],
+                        });
+                    }
+                }
+                Op::Havoc { entity, at, via } if self.mine(entity) => {
+                    out.push(Self::stmt(StmtKind::Havoc, at, via));
+                }
+                Op::Transaction {
+                    isolation, body, ..
+                } => {
+                    let body = self.specialize(body, assign);
+                    if has_stmt(&body) {
+                        out.push(SNode::Tx {
+                            atomic: isolation == "Serializable",
+                            body,
+                        });
+                    } else {
+                        out.extend(body);
+                    }
+                }
+                Op::If {
+                    cond,
+                    at,
+                    then,
+                    otherwise,
+                    ..
+                } => {
+                    let then = self.specialize(then, assign);
+                    let otherwise = self.specialize(otherwise, assign);
+                    if !then.is_empty() || !otherwise.is_empty() {
+                        out.push(SNode::If {
+                            cond: self.cond(cond, assign),
+                            at: at.clone(),
+                            then,
+                            otherwise,
+                        });
+                    }
+                }
+                Op::ForEach {
+                    source,
+                    bind,
+                    at,
+                    body,
+                    ..
+                } => {
+                    if let Some(node) = self.specialize_loop(source, bind, at, body, assign) {
+                        out.push(node);
+                    }
+                }
+                Op::Throw { .. } => out.push(SNode::Throw),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn specialize_loop(
+        &mut self,
+        source: &Option<String>,
+        bind: &str,
+        at: &Loc,
+        body: &[Op],
+        assign: &Assign,
+    ) -> Option<SNode> {
+        let lp = self.loop_ids[&(at.clone(), bind.to_owned())];
+        let mut by_loop = BTreeMap::new();
+        self.classes(body, &mut by_loop);
+        let own: Vec<Class> = by_loop
+            .remove(&Some(lp))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| *c != Class::Element { lp })
+            .collect();
+        let listed = source
+            .as_ref()
+            .filter(|_| self.listed_source(bind).is_some())
+            .map(|s| listed_field(s));
+        let resets: Vec<String> = self
+            .binds
+            .iter()
+            .filter(|(_, info)| {
+                info.lp == Some(lp) && !matches!(info.kind, BindKind::Element { .. })
+            })
+            .map(|(name, info)| match info.kind {
+                BindKind::ReadMany => listed_field(name),
+                _ => bind_field(name),
+            })
+            .collect();
+        let mut untracked = Vec::new();
+        let mut tracked = Vec::new();
+        for element in [false, true] {
+            if element && listed.is_none() {
+                continue;
+            }
+            for bits in 0..(1u64 << own.len()) {
+                let mut inner = assign.clone();
+                for (i, class) in own.iter().enumerate() {
+                    inner.insert(class.clone(), bits & (1 << i) != 0);
+                }
+                inner.insert(Class::Element { lp }, element);
+                let nodes = self.specialize(body, &inner);
+                if nodes.is_empty() {
+                    continue;
+                }
+                let body = Body { nodes };
+                if element {
+                    tracked.push(body);
+                } else {
+                    untracked.push(body);
+                }
+            }
+        }
+        if untracked.is_empty() && tracked.is_empty() {
+            return None;
+        }
+        let tracked = listed.filter(|_| !tracked.is_empty()).map(|field| {
+            let filter = self.domains.get(&field).cloned().unwrap_or_default();
+            (field, filter, tracked)
+        });
+        Some(SNode::Loop {
+            resets,
+            untracked,
+            tracked,
+        })
+    }
+
+    fn add(&mut self, node: G) -> usize {
+        self.graph.push(node);
+        self.graph.len() - 1
+    }
+
+    /// Lays out a block before `next`; returns its entry node.
+    fn flatten(&mut self, block: &[SNode], next: usize, tx: Option<bool>) -> usize {
+        let mut next = next;
+        for node in block.iter().rev() {
+            next = match node {
+                SNode::Stmt(stmt) => {
+                    let mut stmt = stmt.clone();
+                    stmt.in_tx = tx.is_some();
+                    stmt.atomic = tx == Some(true);
+                    self.stmts.push(stmt);
+                    let stmt = self.stmts.len() - 1;
+                    self.add(G::Stmt { stmt, next })
+                }
+                SNode::If {
+                    cond,
+                    at,
+                    then,
+                    otherwise,
+                } => {
+                    let then = self.flatten(then, next, tx);
+                    let otherwise = self.flatten(otherwise, next, tx);
+                    self.add(G::Branch {
+                        cond: cond.clone(),
+                        at: at.clone(),
+                        then,
+                        otherwise,
+                    })
+                }
+                SNode::Tx { atomic, body } => {
+                    let mut end = self.add(G::TxEnd {
+                        atomic: *atomic,
+                        next,
+                    });
+                    if creates(body) {
+                        self.stmts.push(Stmt {
+                            kind: StmtKind::Commit {
+                                serializable: *atomic,
+                            },
+                            at: self.stmts_at(body),
+                            via: vec![],
+                            in_tx: true,
+                            atomic: false,
+                            needs_born: false,
+                        });
+                        let stmt = self.stmts.len() - 1;
+                        end = self.add(G::Stmt { stmt, next: end });
+                    }
+                    self.flatten(body, end, Some(*atomic))
+                }
+                SNode::Throw => self.add(G::Throw { tx }),
+                SNode::Loop {
+                    resets,
+                    untracked,
+                    tracked,
+                } => {
+                    // (untracked)* [tracked (untracked)*]: a row is listed once.
+                    let after = self.loop_of(untracked, resets, next, tx);
+                    match tracked {
+                        Some((field, filter, bodies)) => {
+                            let mut options = vec![after];
+                            for body in bodies {
+                                let next = self.flatten(&body.nodes, after, tx);
+                                options.push(self.add(G::IterStart {
+                                    resets: resets.clone(),
+                                    element: Some((field.clone(), filter.clone())),
+                                    next,
+                                }));
+                            }
+                            let middle = self.add(G::Choice { options });
+                            self.loop_of(untracked, resets, middle, tx)
+                        }
+                        None => after,
+                    }
+                }
+            };
+        }
+        next
+    }
+
+    /// Any number of iterations, each one of `bodies`, then `exit`.
+    fn loop_of(
+        &mut self,
+        bodies: &[Body],
+        resets: &[String],
+        exit: usize,
+        tx: Option<bool>,
+    ) -> usize {
+        if bodies.is_empty() {
+            return exit;
+        }
+        let head = self.add(G::LoopHead {
+            iterate: vec![],
+            exit,
+        });
+        let mut iterate = Vec::new();
+        for body in bodies {
+            let next = self.flatten(&body.nodes, head, tx);
+            iterate.push(self.add(G::IterStart {
+                resets: resets.to_vec(),
+                element: None,
+                next,
+            }));
+        }
+        if let G::LoopHead { iterate: slot, .. } = &mut self.graph[head] {
+            *slot = iterate;
+        }
+        head
+    }
+
+    /// Every local path from `node` to the next statement or the end of the
+    /// run.
+    fn paths(&self, node: usize) -> Vec<Path> {
+        let mut out = Vec::new();
+        self.walk(node, Vec::new(), &mut BTreeSet::new(), &mut out);
+        out
+    }
+
+    fn walk(
+        &self,
+        node: usize,
+        micro: Vec<Micro>,
+        heads: &mut BTreeSet<usize>,
+        out: &mut Vec<Path>,
+    ) {
+        match &self.graph[node] {
+            G::End => out.push((micro, None)),
+            G::Stmt { stmt, next } => {
+                let mut stop = micro.clone();
+                if matches!(
+                    self.stmts[*stmt].kind,
+                    StmtKind::Commit { serializable: true }
+                ) {
+                    stop.push(Micro::Pause);
+                }
+                out.push((stop, Some(node)));
+                if matches!(self.stmts[*stmt].kind, StmtKind::Havoc) {
+                    // Code the extractor cannot follow may also do nothing.
+                    self.walk(*next, micro, heads, out);
+                }
+            }
+            G::Branch {
+                cond,
+                at,
+                then,
+                otherwise,
+            } => {
+                for (value, next) in [(true, *then), (false, *otherwise)] {
+                    let mut m = micro.clone();
+                    m.push(Micro::Branch {
+                        cond: cond.clone(),
+                        value,
+                        narrows: self.narrows(cond, value),
+                        at: at.clone(),
+                    });
+                    self.walk(next, m, heads, out);
+                }
+            }
+            G::TxEnd { atomic, next } => {
+                let mut m = micro;
+                m.push(Micro::TxEnd {
+                    atomic: *atomic,
+                    commit: true,
+                });
+                self.walk(*next, m, heads, out);
+            }
+            G::Throw { tx } => {
+                let mut m = micro;
+                if let Some(atomic) = tx {
+                    m.push(Micro::TxEnd {
+                        atomic: *atomic,
+                        commit: false,
+                    });
+                }
+                m.push(Micro::Throw);
+                out.push((m, None));
+            }
+            G::LoopHead { iterate, exit } => {
+                // An iteration that comes back to the head without running a
+                // statement did nothing: skipping it is the same behaviour.
+                if !heads.insert(node) {
+                    return;
+                }
+                for next in iterate {
+                    self.walk(*next, micro.clone(), heads, out);
+                }
+                // Leaving the loop is not coming back to it: after an exit,
+                // an enclosing loop may start a new iteration (past a commit)
+                // and enter this one again. Cycles that run no statement still
+                // end, at the enclosing head.
+                heads.remove(&node);
+                self.walk(*exit, micro, heads, out);
+            }
+            G::IterStart {
+                resets,
+                element,
+                next,
+            } => {
+                let mut m = micro;
+                m.push(Micro::IterStart {
+                    resets: resets.clone(),
+                    element: element.clone(),
+                });
+                self.walk(*next, m, heads, out);
+            }
+            G::Choice { options } => {
+                for next in options {
+                    self.walk(*next, micro.clone(), heads, out);
+                }
+            }
+        }
+    }
+
+    /// For each field a condition tests: the statuses the tracked row may
+    /// have had for the condition to take `value`, when that rules some out
+    /// and a missing row could not have taken the branch.
+    fn narrows(&self, cond: &PCond, value: bool) -> Vec<(String, Vec<String>)> {
+        let mut fields = BTreeSet::new();
+        cond.fields(&mut fields);
+        let fields: Vec<String> = fields.into_iter().collect();
+        let domains: Vec<Vec<String>> = fields
+            .iter()
+            .map(|f| self.domains.get(f).cloned().unwrap_or_default())
+            .collect();
+        if domains.iter().any(Vec::is_empty) {
+            return vec![];
+        }
+        let mut allowed: Vec<BTreeSet<String>> = vec![BTreeSet::new(); fields.len()];
+        let mut combo = vec![0usize; fields.len()];
+        loop {
+            let vals: BTreeMap<&str, &str> = fields
+                .iter()
+                .zip(&combo)
+                .enumerate()
+                .map(|(j, (f, &c))| (f.as_str(), domains[j][c].as_str()))
+                .collect();
+            if kleene(cond, &vals).is_none_or(|v| v == value) {
+                for (j, &c) in combo.iter().enumerate() {
+                    allowed[j].insert(domains[j][c].clone());
+                }
+            }
+            let mut j = 0;
+            while j < combo.len() {
+                combo[j] += 1;
+                if combo[j] < domains[j].len() {
+                    break;
+                }
+                combo[j] = 0;
+                j += 1;
+            }
+            if j == combo.len() {
+                break;
+            }
+        }
+        let mut out = Vec::new();
+        // A field that holds `none` or `other` when the branch is taken says
+        // nothing about the status; the step checks that before narrowing.
+        for (field, allowed) in fields.iter().zip(allowed) {
+            let statuses: Vec<String> = self
+                .states
+                .iter()
+                .filter(|s| allowed.contains(*s))
+                .cloned()
+                .collect();
+            if statuses.len() < self.states.len() {
+                out.push((field.clone(), statuses));
+            }
+        }
+        out
+    }
+
+    /// Each outcome a statement can have, and whether the run throws right
+    /// after it.
+    fn outcomes(stmt: &Stmt) -> Vec<(Outcome, bool)> {
+        match &stmt.kind {
+            StmtKind::Create { .. } | StmtKind::ReadMany { .. } => {
+                vec![(Outcome::Hit, false), (Outcome::Miss, false)]
+            }
+            StmtKind::Read { throws, .. } | StmtKind::Write { throws, .. } => {
+                vec![(Outcome::Hit, false), (Outcome::Miss, *throws)]
+            }
+            StmtKind::LockRow => vec![(Outcome::Locked, false), (Outcome::Miss, false)],
+            StmtKind::LockKey { .. } => vec![(Outcome::Locked, false)],
+            StmtKind::Commit { .. } => vec![(Outcome::Hit, false)],
+            StmtKind::Havoc => vec![(Outcome::Changed, false)],
+        }
+    }
+
+    fn uses_defs(&self, node: usize) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut uses = BTreeSet::new();
+        let mut defs = BTreeSet::new();
+        match &self.graph[node] {
+            G::Stmt { stmt, .. } => match &self.stmts[*stmt].kind {
+                StmtKind::Read {
+                    field,
+                    filter,
+                    throws,
+                } => {
+                    defs.extend(field.clone());
+                    if *throws && filter.len() < self.states.len() {
+                        uses.insert(KNOWN.into());
+                    }
+                }
+                StmtKind::ReadMany { field, .. } => defs.extend(field.clone()),
+                StmtKind::Write { field, .. } => {
+                    uses.insert(KNOWN.into());
+                    defs.extend(field.clone());
+                }
+                _ => {}
+            },
+            G::Branch { cond, .. } => {
+                cond.fields(&mut uses);
+                if !self.narrows(cond, true).is_empty() || !self.narrows(cond, false).is_empty() {
+                    uses.insert(KNOWN.into());
+                }
+            }
+            G::IterStart {
+                resets, element, ..
+            } => {
+                defs.extend(resets.iter().cloned());
+                if let Some((field, _)) = element {
+                    uses.insert(field.clone());
+                    uses.insert(KNOWN.into());
+                }
+            }
+            _ => {}
+        }
+        (uses, defs)
+    }
+
+    fn successors(&self, node: usize) -> Vec<usize> {
+        match &self.graph[node] {
+            G::Stmt { next, .. } | G::TxEnd { next, .. } | G::IterStart { next, .. } => vec![*next],
+            G::Branch {
+                then, otherwise, ..
+            } => vec![*then, *otherwise],
+            G::LoopHead { iterate, exit } => iterate.iter().copied().chain([*exit]).collect(),
+            G::Choice { options } => options.clone(),
+            G::Throw { .. } | G::End => vec![],
+        }
+    }
+
+    /// The fields each node may read before they are set again.
+    fn liveness(&self) -> Vec<BTreeSet<String>> {
+        let n = self.graph.len();
+        let uds: Vec<_> = (0..n).map(|i| self.uses_defs(i)).collect();
+        let mut live = vec![BTreeSet::new(); n];
+        loop {
+            let mut changed = false;
+            for i in (0..n).rev() {
+                let mut out: BTreeSet<String> = BTreeSet::new();
+                for s in self.successors(i) {
+                    out.extend(live[s].iter().cloned());
+                }
+                let (uses, defs) = &uds[i];
+                let mut inn: BTreeSet<String> = out.difference(defs).cloned().collect();
+                inn.extend(uses.iter().cloned());
+                if inn != live[i] {
+                    live[i] = inn;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return live;
+            }
+        }
+    }
+
+    /// What can follow one outcome of the statement at `node`.
+    fn continuations(&self, node: usize, outcome: Outcome, throws: bool) -> Vec<Path> {
+        let G::Stmt { stmt, next } = &self.graph[node] else {
+            unreachable!("a statement node")
+        };
+        let run = Micro::Run {
+            stmt: *stmt,
+            outcome,
+        };
+        if throws {
+            let mut m = vec![run];
+            if self.stmts[*stmt].in_tx {
+                m.push(Micro::TxEnd {
+                    atomic: self.stmts[*stmt].atomic,
+                    commit: false,
+                });
+            }
+            m.push(Micro::Throw);
+            return vec![(m, None)];
+        }
+        let mut out = Vec::new();
+        if outcome == Outcome::Changed {
+            // Code the extractor cannot follow may change the row again.
+            out.push((vec![run.clone()], Some(node)));
+        }
+        for (mut m, to) in self.paths(*next) {
+            m.insert(0, run.clone());
+            out.push((m, to));
+        }
+        out
+    }
+
+    fn finish(mut self, pid: usize, id: &str, body: &[Op]) -> Option<Proc> {
+        let mut by_loop = BTreeMap::new();
+        self.classes(body, &mut by_loop);
+        let top: Vec<Class> = by_loop
+            .remove(&None)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let mut entries = Vec::new();
+        for bits in 0..(1u64 << top.len()) {
+            let assign: Assign = top
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.clone(), bits & (1 << i) != 0))
+                .collect();
+            let block = self.specialize(body, &assign);
+            if has_stmt(&block) {
+                entries.push(self.flatten(&block, END, None));
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        let mut steps: Vec<RawStep> = Vec::new();
+        for &entry in &entries {
+            for (pre, target) in self.paths(entry) {
+                // A run that reaches its end without a statement did nothing.
+                let Some(t) = target else { continue };
+                let G::Stmt { stmt, .. } = &self.graph[t] else {
+                    unreachable!("paths stop at statements")
+                };
+                for (outcome, throws) in Self::outcomes(&self.stmts[*stmt]) {
+                    for (post, to) in self.continuations(t, outcome, throws) {
+                        let mut micro = pre.clone();
+                        micro.extend(post);
+                        steps.push((None, *stmt, micro, to));
+                    }
+                }
+            }
+        }
+        // Steps from every statement node some step stops at.
+        let mut todo: Vec<usize> = steps.iter().filter_map(|s| s.3).collect();
+        let mut done = BTreeSet::new();
+        while let Some(t) = todo.pop() {
+            if !done.insert(t) {
+                continue;
+            }
+            let G::Stmt { stmt, .. } = &self.graph[t] else {
+                unreachable!("steps stop at statements")
+            };
+            for (outcome, throws) in Self::outcomes(&self.stmts[*stmt]) {
+                for (micro, to) in self.continuations(t, outcome, throws) {
+                    todo.extend(to);
+                    steps.push((Some(t), *stmt, micro, to));
+                }
+            }
+        }
+        // The local record holds only the fields some step reads.
+        let mut used = BTreeSet::new();
+        for (_, _, micro, _) in &steps {
+            for m in micro {
+                match m {
+                    Micro::Branch { cond, narrows, .. } => {
+                        cond.fields(&mut used);
+                        if !narrows.is_empty() {
+                            used.insert(KNOWN.to_owned());
+                        }
+                    }
+                    Micro::IterStart {
+                        element: Some((f, _)),
+                        ..
+                    } => {
+                        used.insert(f.clone());
+                        used.insert(KNOWN.to_owned());
+                    }
+                    Micro::Run { stmt, .. }
+                        if matches!(
+                            self.stmts[*stmt].kind,
+                            StmtKind::Write { .. } | StmtKind::Havoc
+                        ) =>
+                    {
+                        used.insert(KNOWN.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for stmt in &mut self.stmts {
+            if let StmtKind::Read { field, .. }
+            | StmtKind::ReadMany { field, .. }
+            | StmtKind::Write { field, .. } = &mut stmt.kind
+                && field.as_ref().is_some_and(|f| !used.contains(f))
+            {
+                *field = None;
+            }
+        }
+        let live = self.liveness();
+        let actions = steps
+            .into_iter()
+            .enumerate()
+            .map(|(i, (from, stmt, mut micro, to))| {
+                for m in &mut micro {
+                    if let Micro::IterStart { resets, .. } = m {
+                        resets.retain(|f| used.contains(f));
+                    }
+                }
+                let resets = used
+                    .iter()
+                    .filter(|f| to.is_none_or(|t| !live[t].contains(*f)))
+                    .cloned()
+                    .collect();
+                Action {
+                    id: i + 1,
+                    from,
+                    stmt,
+                    micro,
+                    to,
+                    resets,
+                }
+            })
+            .collect();
+        let fields = used
+            .into_iter()
+            .map(|name| {
+                let kind = if name == KNOWN {
+                    FieldKind::Known
+                } else if name.starts_with("m_") {
+                    FieldKind::Listed
+                } else {
+                    FieldKind::Bind
+                };
+                Field { name, kind }
+            })
+            .collect();
+        Some(Proc {
+            pid,
+            id: id.into(),
+            stmts: self.stmts,
+            fields,
+            actions,
+        })
+    }
+}
+
+/// A TLA+ field name for a bind: letters and digits as they are, `_` as
+/// `__`, anything else as `_<hex>_`, so two binds never share a field.
+fn bind_field(name: &str) -> String {
+    let mut out = String::from("b_");
+    for c in name.chars() {
+        match c {
+            c if c.is_ascii_alphanumeric() => out.push(c),
+            '_' => out.push_str("__"),
+            c => out.push_str(&format!("_{:x}_", c as u32)),
+        }
+    }
+    out
+}
+
+fn listed_field(name: &str) -> String {
+    let mut f = bind_field(name);
+    f.replace_range(0..1, "m");
+    f
+}
+
+/// How an advisory key reads in a report: `hashtext('account:' || Account.id)`.
+pub fn key_label(key: &Key) -> String {
+    let Key::Known { func, parts } = key else {
+        return "an unknown key".into();
+    };
+    let body = parts
+        .iter()
+        .map(|p| match p {
+            KeyPart::Text(t) => format!("'{t}'"),
+            KeyPart::Row { row, field, .. } => format!("{row}.{field}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" || ");
+    match func {
+        Some(f) => format!("{f}({body})"),
+        None => body,
+    }
+}
+
+/// Whether a block creates the row (directly, not in a nested transaction).
+fn creates(block: &[SNode]) -> bool {
+    block.iter().any(|n| match n {
+        SNode::Stmt(s) => matches!(s.kind, StmtKind::Create { .. } | StmtKind::Havoc),
+        SNode::If {
+            then, otherwise, ..
+        } => creates(then) || creates(otherwise),
+        SNode::Loop {
+            untracked, tracked, ..
+        } => untracked
+            .iter()
+            .chain(tracked.iter().flat_map(|(_, _, b)| b))
+            .any(|b| creates(&b.nodes)),
+        SNode::Tx { body, .. } => creates(body),
+        SNode::Throw => false,
+    })
+}
+
+fn has_stmt(block: &[SNode]) -> bool {
+    block.iter().any(|n| match n {
+        SNode::Stmt(_) => true,
+        SNode::If {
+            then, otherwise, ..
+        } => has_stmt(then) || has_stmt(otherwise),
+        SNode::Loop {
+            untracked, tracked, ..
+        } => {
+            untracked.iter().any(|b| has_stmt(&b.nodes))
+                || tracked
+                    .as_ref()
+                    .is_some_and(|(_, _, bs)| bs.iter().any(|b| has_stmt(&b.nodes)))
+        }
+        SNode::Tx { body, .. } => has_stmt(body),
+        SNode::Throw => false,
+    })
+}
+
+/// Three-valued evaluation of a condition on field values: `None` when the
+/// value depends on something the model does not know.
+pub fn kleene(cond: &PCond, vals: &BTreeMap<&str, &str>) -> Option<bool> {
+    match cond {
+        PCond::Opaque => None,
+        PCond::Status {
+            field,
+            negated,
+            states,
+        } => match vals.get(field.as_str()).copied() {
+            None | Some(UNKNOWN) => None,
+            Some(NO_ROW) => Some(*negated),
+            Some(s) => Some(states.iter().any(|x| x == s) != *negated),
+        },
+        PCond::Matched(field) => match vals.get(field.as_str()).copied() {
+            None | Some(UNKNOWN) => None,
+            Some(NO_ROW) => Some(false),
+            Some(_) => Some(true),
+        },
+        PCond::Not(c) => kleene(c, vals).map(|v| !v),
+        PCond::And(cs) => {
+            let mut unknown = false;
+            for c in cs {
+                match kleene(c, vals) {
+                    Some(false) => return Some(false),
+                    None => unknown = true,
+                    Some(true) => {}
+                }
+            }
+            if unknown { None } else { Some(true) }
+        }
+        PCond::Or(cs) => {
+            let mut unknown = false;
+            for c in cs {
+                match kleene(c, vals) {
+                    Some(true) => return Some(true),
+                    None => unknown = true,
+                    Some(false) => {}
+                }
+            }
+            if unknown { None } else { Some(false) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bind_field;
+
+    #[test]
+    fn two_binds_never_share_a_field() {
+        let names = ["order_2", "order#2", "due[]", "due__", "a_b", "a__b"];
+        let fields: std::collections::BTreeSet<String> =
+            names.iter().map(|n| bind_field(n)).collect();
+        assert_eq!(fields.len(), names.len(), "{fields:?}");
+    }
+}

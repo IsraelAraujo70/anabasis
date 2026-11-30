@@ -1,8 +1,8 @@
 {
-  "ir": 1,
+  "ir": 2,
   "entities": [
     { "name": "Booking", "status": {"field": "status", "enum": "BookingStatus", "at": "prisma/schema.prisma:25:3"},
-      "default": "PENDING", "terminal": ["CANCELLED", "COMPLETED"],
+      "default": "PENDING", "terminal": ["CANCELLED", "COMPLETED"], "generated": ["id"],
       "states": [
         {"name": "PENDING", "at": "prisma/schema.prisma:11:3"},
         {"name": "AWAITING_PAYMENT", "at": "prisma/schema.prisma:12:3"},

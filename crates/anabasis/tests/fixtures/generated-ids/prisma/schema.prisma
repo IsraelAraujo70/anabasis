@@ -1,0 +1,58 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Status {
+  OPEN
+  CLOSED
+}
+
+// Created only with the default id: nobody can name a row before it exists.
+// `ref` comes from the client.
+model Order {
+  id     String @id @default(uuid())
+  ref    String @unique
+  status Status @default(OPEN)
+}
+
+// Created with an id the request chose.
+model Payment {
+  id     String @id @default(uuid())
+  status Status @default(OPEN)
+}
+
+// Created from data the extractor cannot see into.
+model Ticket {
+  id     String @id @default(cuid())
+  status Status @default(OPEN)
+}
+
+// Two generated keys; the upsert's create part sets `code`.
+model Invoice {
+  id     String @id @default(cuid())
+  code   String @unique @default(uuid())
+  status Status @default(OPEN)
+}
+
+// The next id can be guessed.
+model Counter {
+  id     Int    @id @default(autoincrement())
+  status Status @default(OPEN)
+}
+
+// Rows also written by code the extractor cannot follow.
+model Batch {
+  id     String @id @default(uuid())
+  status Status @default(OPEN)
+}
+
+// A default that is not made at creation.
+model Label {
+  id     String @id @default("main")
+  status Status @default(OPEN)
+}

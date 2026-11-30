@@ -11,7 +11,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +35,11 @@ pub struct Entity {
     pub default: Option<String>,
     /// From `anabasis.toml`.
     pub terminal: Vec<String>,
+    /// Unique fields whose value is drawn at random when the row is created
+    /// (`@default(uuid())`, `cuid()`, `nanoid()`, `ulid()`) and that no create
+    /// in the code sets: no run can name the row by them before a create made
+    /// it. In schema order.
+    pub generated: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
