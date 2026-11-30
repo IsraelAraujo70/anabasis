@@ -1,0 +1,127 @@
+name: Action
+
+# Uses the Action of this repository (`uses: ./`) on corpus cases, the way a
+# project would, with the npm package built from this commit in place of the
+# published one.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: action-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked -p anabasis
+      # The release builds a static musl binary; this one is the runner's own
+      # build, put where pack.mjs looks for the linux-x64 binary.
+      - name: Pack the npm package from this build
+        run: |
+          mkdir -p bins/x86_64-unknown-linux-musl
+          cp target/debug/anabasis bins/x86_64-unknown-linux-musl/
+          (cd bins/x86_64-unknown-linux-musl && sha256sum anabasis > anabasis.sha256)
+          node npm/scripts/pack.mjs --binaries bins --out npm-dist --only linux-x64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: action-npm
+          path: npm-dist/*.tgz
+          if-no-files-found: error
+          retention-days: 3
+
+  use:
+    needs: package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: action-npm
+          path: ${{ runner.temp }}/npm
+      - id: tarballs
+        run: echo "specs=$(ls "$RUNNER_TEMP"/npm/*.tgz | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+
+      # What a project's workflow runs: `--changed` on a pull request, the
+      # full check on main.
+      - name: Default mode on a fixed twin
+        id: auto
+        uses: ./
+        with:
+          project: corpus/cases/02-order-ship-cancel/fixed
+          package: ${{ steps.tarballs.outputs.specs }}
+
+      - name: Full check on a fixed twin
+        id: fixed
+        uses: ./
+        with:
+          project: corpus/cases/09-wallet-close-deposit/fixed
+          mode: full
+          package: ${{ steps.tarballs.outputs.specs }}
+
+      # The step must fail on a planted bug.
+      - name: Full check on a buggy twin
+        id: buggy
+        continue-on-error: true
+        uses: ./
+        with:
+          project: corpus/cases/02-order-ship-cancel/buggy
+          mode: full
+          format: json
+          package: ${{ steps.tarballs.outputs.specs }}
+
+      - name: The results are the expected ones
+        env:
+          AUTO: ${{ steps.auto.outputs.result }}
+          FIXED: ${{ steps.fixed.outputs.result }}
+          BUGGY: ${{ steps.buggy.outputs.result }}
+          BUGGY_OUTCOME: ${{ steps.buggy.outcome }}
+          BUGGY_REPORT: ${{ steps.buggy.outputs.report }}
+        run: |
+          echo "auto=$AUTO fixed=$FIXED buggy=$BUGGY ($BUGGY_OUTCOME)"
+          [ "$AUTO" = holds ] && [ "$FIXED" = holds ]
+          [ "$BUGGY" = violated ] && [ "$BUGGY_OUTCOME" = failure ]
+          node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$BUGGY_REPORT"
+
+  # `--changed` needs the base commit; a shallow clone must stop the Action
+  # before it checks anything.
+  shallow:
+    needs: package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: action-npm
+          path: ${{ runner.temp }}/npm
+      - id: tarballs
+        run: echo "specs=$(ls "$RUNNER_TEMP"/npm/*.tgz | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+      - name: Changed mode on a shallow clone
+        id: shallow
+        continue-on-error: true
+        uses: ./
+        with:
+          project: corpus/cases/02-order-ship-cancel/fixed
+          mode: changed
+          package: ${{ steps.tarballs.outputs.specs }}
+      - name: The Action refused the shallow clone
+        env:
+          RESULT: ${{ steps.shallow.outputs.result }}
+          OUTCOME: ${{ steps.shallow.outcome }}
+        run: '[ "$RESULT" = shallow-clone ] && [ "$OUTCOME" = failure ]'
