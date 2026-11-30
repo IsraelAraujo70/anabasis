@@ -47,8 +47,11 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
   violation in file:line steps. On the corpus it finds every planted bug where
   `expected.toml` says, passes every fixed twin, and TLC agrees with it on
   every model.
-- M3 watch mode, M4 user promises and slicing, M5 trace conformance: not
-  started.
+- **M3, background**: done. `anabasis watch` checks again on every save,
+  and `anabasis check --changed` in CI, only the entities whose part of the
+  IR changed ([how](docs/model.md#checking-again-only-what-changed)). Each
+  corpus entity takes under half a second.
+- M4 user promises and slicing, M5 trace conformance: not started.
 
 ## Usage
 
@@ -57,20 +60,25 @@ anabasis check path/to/project                      # every promise, with counte
 anabasis check path/to/project --format json        # the same, every counterexample included
 anabasis check path/to/project --out models/        # keep the generated .tla and .cfg
 anabasis check path/to/project --checker tlc        # TLC instead of everystate
+anabasis check path/to/project --changed origin/main # only entities this branch changed
+anabasis watch path/to/project                      # check, then again on every save
 anabasis extract path/to/project                    # the IR, as JSON
 anabasis extract path/to/project --format mermaid   # a state diagram per entity, as Markdown
 ```
 
 The project directory holds `prisma/schema.prisma` and `anabasis.toml`
 (terminal statuses, transaction wrappers, `[check] instances`; see any corpus
-project). `check` exits 0 when every promise holds and 1 when one is violated.
+project). `check` exits 0 when every promise holds and 1 when one is violated;
+with `--changed` that is about the entities it checked (the branch's changes
+against where it left `origin/main`, uncommitted ones included), so CI needs
+that commit in its clone (`fetch-depth: 0`).
 It needs [everystate](https://github.com/mattzcarey/everystate)
 (`npm install -g everystate@0.4.4`, or `ANABASIS_EVERYSTATE`); `--checker tlc`
 needs Java and `ANABASIS_TLC_JAR` pointing at `tla2tools.jar`.
 
 ```text
 $ anabasis check corpus/cases/02-order-ship-cancel/buggy
-Order (5 processes, 2 concurrent runs each; 57 states, 11 everystate runs)
+Order (5 processes, 2 concurrent runs each; 57 states, 11 everystate runs, 0.2 s)
   terminal-is-final         violated
     src/orders/orders.service.ts:21:14  CANCELLED -> SHIPPED, DELIVERED -> SHIPPED
       how CANCELLED -> SHIPPED happens:

@@ -1,0 +1,152 @@
+//! `check --changed`: only the entities whose slice differs from the one at
+//! the merge base are checked, and the others are listed as unchanged. Each
+//! test makes a git repository holding a copy of `fixtures/two-entities`.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use common::{BIN, TempDir, UNGUARDED_SEND, copy_fixture, edit, entities, names, verdict};
+use serde_json::Value;
+
+struct Repo {
+    dir: TempDir,
+}
+
+impl Repo {
+    /// A repository whose first commit holds the fixture in `app/`.
+    fn new(name: &str) -> Repo {
+        let repo = Repo::empty(name);
+        copy_fixture("two-entities", &repo.project());
+        repo.commit("the project");
+        repo
+    }
+
+    fn empty(name: &str) -> Repo {
+        let repo = Repo {
+            dir: TempDir::new(&format!("changed-{name}")),
+        };
+        repo.git(&["init", "--quiet", "--initial-branch=main"]);
+        repo
+    }
+
+    fn project(&self) -> PathBuf {
+        self.dir.0.join("app")
+    }
+
+    fn file(&self, rel: &str) -> PathBuf {
+        self.project().join(rel)
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(&self.dir.0)
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn commit(&self, message: &str) {
+        self.git(&["add", "--all"]);
+        self.git(&["commit", "--quiet", "--allow-empty", "-m", message]);
+    }
+
+    /// `anabasis check --changed [rev] --format json`: the exit code and the report.
+    fn check_changed(&self, rev: Option<&str>) -> (i32, Value) {
+        let out = Command::new(BIN)
+            .arg("check")
+            .arg(self.project())
+            .args(["--format", "json", "--changed"])
+            .args(rev)
+            .output()
+            .expect("the binary runs");
+        let report = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "not JSON ({e}): {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code().expect("an exit code"), report)
+    }
+}
+
+fn plant(file: &Path, (_, from, to): (&str, &str, &str)) {
+    edit(file, from, to);
+}
+
+#[test]
+fn a_clean_tree_checks_nothing() {
+    common::require_everystate();
+    let repo = Repo::new("clean");
+    let (code, report) = repo.check_changed(None);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(entities(&report), Vec::<String>::new());
+    assert_eq!(names(&report["unchanged"]), ["Order", "Invoice"]);
+    assert!(report["since"].is_string(), "{report}");
+}
+
+#[test]
+fn an_uncommitted_change_checks_only_the_entity_it_touches() {
+    common::require_everystate();
+    let repo = Repo::new("uncommitted");
+    plant(&repo.file(UNGUARDED_SEND.0), UNGUARDED_SEND);
+    let (code, report) = repo.check_changed(None);
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(entities(&report), ["Invoice"]);
+    assert_eq!(verdict(&report, "Invoice", "terminal-is-final"), "violated");
+    assert_eq!(names(&report["unchanged"]), ["Order"]);
+}
+
+/// A branch is compared with the commit it left `main` at, so what `main`
+/// changed since is not the branch's change.
+#[test]
+fn a_branch_is_compared_with_where_it_left_the_base() {
+    common::require_everystate();
+    let repo = Repo::new("branch");
+    repo.git(&["checkout", "--quiet", "-b", "feature"]);
+    plant(&repo.file(UNGUARDED_SEND.0), UNGUARDED_SEND);
+    repo.commit("drop the guard of send");
+    repo.git(&["checkout", "--quiet", "main"]);
+    edit(
+        &repo.file("src/orders.controller.ts"),
+        "where: { id, status: 'OPEN' },\n      data: { status: 'PAID' },",
+        "where: { id },\n      data: { status: 'PAID' },",
+    );
+    repo.commit("main moves on, in Order");
+    repo.git(&["checkout", "--quiet", "feature"]);
+
+    let (code, report) = repo.check_changed(Some("main"));
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(entities(&report), ["Invoice"]);
+    assert_eq!(names(&report["unchanged"]), ["Order"]);
+}
+
+/// When the base has no project to compare with (or one that cannot be
+/// read), nothing is assumed unchanged.
+#[test]
+fn a_base_without_the_project_checks_everything() {
+    common::require_everystate();
+    let repo = Repo::empty("no-base");
+    repo.commit("nothing yet");
+    copy_fixture("two-entities", &repo.project());
+    repo.commit("the project");
+
+    let (code, report) = repo.check_changed(Some("HEAD~1"));
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(entities(&report), ["Order", "Invoice"]);
+    assert_eq!(names(&report["unchanged"]), Vec::<String>::new());
+    let notes = names(&report["notes"]);
+    assert!(
+        notes.len() == 1 && notes[0].contains("every entity is checked"),
+        "{notes:?}"
+    );
+}

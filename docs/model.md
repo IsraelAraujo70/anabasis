@@ -187,6 +187,41 @@ everystate runs the models (`-json`); TLC (`tla2tools.jar`) is the reference,
 and the tests check that both give the same verdicts, places, transitions and
 number of states on every model.
 
+## Checking again only what changed
+
+`anabasis watch` and `anabasis check --changed` (M3) skip an entity whose
+model cannot have changed. They decide it on the IR, not on files: the
+extractor runs on the whole project every time (it takes milliseconds), and
+each entity gets a *slice*, the part of the IR its check reads:
+
+- the entity itself (states, terminal statuses, generated ids);
+- its transition tables;
+- every process its model keeps, which includes a process that touches
+  nothing of the entity but takes an advisory lock with a constant key (it
+  may block the entity's writers);
+- every process with a statement on the entity, which
+  `transition-is-guarded` reads;
+- the bound on concurrent runs.
+
+The check of an entity runs on its slice alone (the model is compiled from
+it), so two equal slices give the same report from the same checker. An
+entity is checked again when its slice differs from the earlier one in any
+way, locations included: a line added above a write moves the location the
+report names. A comment that moves no statement changes no slice.
+
+Files are the wrong unit for this: a constant moved to another file changes
+the IR without any location in that file, and a helper inlined into a
+process puts its statements in the caller's slice.
+
+- `watch` keeps the slice and the report of every entity from the last
+  cycle that read the project; a save that does not parse is reported and
+  leaves them as they were. An unchanged entity keeps its report.
+- `check --changed REF` compares with the project at the merge base of REF
+  and `HEAD` (where the branch left REF), read from a copy of the whole tree
+  at that commit. Unchanged entities are not checked and not reported, only
+  listed: the base's verdicts are not known. When the base cannot be read
+  (no project there, a parse error), every entity is checked.
+
 ## Limits
 
 Where the model says more than the code does (false alarms):

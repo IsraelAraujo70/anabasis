@@ -418,6 +418,55 @@ fn collect_sources(dir: &Path, skipped: &[PathBuf], out: &mut Vec<PathBuf>) -> R
     Ok(())
 }
 
+/// The files a load of the project at `root` reads, for `watch`: the Prisma
+/// schema files, `anabasis.toml`, the sources, and the `tsconfig*.json` and
+/// `package.json` files import resolution may read. Anything wrong here (an
+/// unreadable directory, a schema that does not parse) only shortens or
+/// lengthens the list; the load that follows reports it.
+pub fn inputs(root: &Path) -> Vec<PathBuf> {
+    let schema_path = root.join(SCHEMA_PATH);
+    let skipped: Vec<PathBuf> = fs::read_to_string(&schema_path)
+        .ok()
+        .and_then(|text| schema::parse(&text).ok())
+        .map(|schema| {
+            schema
+                .generator_outputs
+                .iter()
+                .filter_map(|out| schema_path.parent().map(|p| normalize(&p.join(out))))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = vec![root.join(CONFIG_PATH)];
+    collect_prisma_files(&root.join("prisma"), &mut out);
+    collect_inputs(root, &skipped, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn collect_inputs(dir: &Path, skipped: &[PathBuf], out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if path.is_dir() {
+            if !SKIPPED_DIRS.contains(&name) && !skipped.contains(&normalize(&path)) {
+                collect_inputs(&path, skipped, out);
+            }
+        } else if is_source(name)
+            || name == "package.json"
+            || (name.starts_with("tsconfig") && name.ends_with(".json"))
+        {
+            out.push(path);
+        }
+    }
+}
+
 fn collect_prisma_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;

@@ -3,15 +3,18 @@
 //!
 //! [`extract`] is milestone M1: project in, [`ir::Ir`] out. [`check`] is M2:
 //! IR in, a TLA+ model per entity, a model checker run on it, and a verdict
-//! per promise out.
+//! per promise out. M3 checks again only what changed: [`check_changed`]
+//! against an earlier commit, [`watch`] on every save.
 
 pub mod check;
 mod config;
 mod extract;
+mod git;
 pub mod ir;
 pub mod mermaid;
 mod project;
 mod schema;
+pub mod watch;
 
 use std::path::{Path, PathBuf};
 
@@ -32,20 +35,60 @@ pub fn check_project(
     out: Option<PathBuf>,
 ) -> Result<check::Report, Report> {
     let (ir, config) = load(dir)?;
-    let instances = config.check.instances.unwrap_or(check::DEFAULT_INSTANCES);
-    if instances == 0 {
-        return Err(miette!(
-            "anabasis.toml: [check] instances must be at least 1"
-        ));
-    }
     check::check(
         &ir,
         &check::Options {
             checker,
-            instances,
+            instances: instances(&config)?,
             out,
         },
     )
+}
+
+/// Like [`check_project`], but checks only the entities whose slice differs
+/// from the one at the merge base of `rev` and `HEAD`, in the git repository
+/// holding `dir`; the report lists the others as unchanged. The project is
+/// read from the working tree, uncommitted changes included.
+pub fn check_changed(
+    dir: &Path,
+    checker: check::Checker,
+    out: Option<PathBuf>,
+    rev: &str,
+) -> Result<check::Report, Report> {
+    let (ir, config) = load(dir)?;
+    let opts = check::Options {
+        checker,
+        instances: instances(&config)?,
+        out,
+    };
+    let base = git::snapshot(dir, rev)?;
+    let mut notes = Vec::new();
+    let baseline = match load(&base.project).and_then(|(ir, config)| {
+        let slices = check::slices(&ir, instances(&config)?);
+        Ok(check::Baseline::unchecked(slices))
+    }) {
+        Ok(baseline) => baseline,
+        Err(e) => {
+            notes.push(format!(
+                "the project at {} cannot be read, so every entity is checked: {e}",
+                base.commit
+            ));
+            check::Baseline::default()
+        }
+    };
+    let mut report = check::check_since(&ir, &opts, &baseline)?.report;
+    report.since = Some(base.commit.clone());
+    report.notes = notes;
+    Ok(report)
+}
+
+fn instances(config: &config::Config) -> Result<u32, Report> {
+    match config.check.instances.unwrap_or(check::DEFAULT_INSTANCES) {
+        0 => Err(miette!(
+            "anabasis.toml: [check] instances must be at least 1"
+        )),
+        n => Ok(n),
+    }
 }
 
 fn load(dir: &Path) -> Result<(ir::Ir, config::Config), Report> {

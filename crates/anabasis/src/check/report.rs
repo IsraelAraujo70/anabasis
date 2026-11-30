@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -72,6 +73,16 @@ impl fmt::Display for Verdict {
 pub struct Report {
     pub checker: String,
     pub entities: Vec<EntityReport>,
+    /// Entities not checked because nothing they depend on changed since
+    /// `since` (`check --changed`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unchanged: Vec<String>,
+    /// The commit `unchanged` is relative to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// About the run as a whole.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     pub uncovered: Vec<Uncovered>,
 }
 
@@ -112,6 +123,8 @@ pub struct EntityReport {
     /// Distinct states of the model, from the last (complete) run.
     pub states: u64,
     pub runs: usize,
+    /// Wall time of the check, from the IR to the report.
+    pub seconds: f64,
     pub notes: Vec<String>,
     pub promises: Vec<PromiseReport>,
 }
@@ -167,6 +180,7 @@ pub fn entity_report(
     model: &Model,
     exploration: &Exploration,
     unguarded: &[Loc],
+    elapsed: Duration,
 ) -> EntityReport {
     let mut notes = Vec::new();
     if !model.starts_absent {
@@ -323,6 +337,7 @@ pub fn entity_report(
         instances: model.instances,
         states: exploration.distinct,
         runs: exploration.runs,
+        seconds: elapsed.as_secs_f64(),
         notes,
         promises,
     }
@@ -464,11 +479,14 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
 /// The report as text, for people.
 pub fn render(report: &Report) -> String {
     let mut out = String::new();
+    for note in &report.notes {
+        let _ = writeln!(out, "note: {note}\n");
+    }
     for e in &report.entities {
         let _ = writeln!(
             out,
-            "{} ({} processes, {} concurrent runs each; {} states, {} {} runs)",
-            e.entity, e.processes, e.instances, e.states, e.runs, report.checker
+            "{} ({} processes, {} concurrent runs each; {} states, {} {} runs, {:.1} s)",
+            e.entity, e.processes, e.instances, e.states, e.runs, report.checker, e.seconds
         );
         for note in &e.notes {
             let _ = writeln!(out, "  note: {note}");
@@ -525,6 +543,18 @@ pub fn render(report: &Report) -> String {
             }
         }
         out.push('\n');
+    }
+    if !report.unchanged.is_empty() {
+        let since = report
+            .since
+            .as_deref()
+            .map(|s| format!(" since {s}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "Unchanged{since}, not checked: {}\n",
+            report.unchanged.join(", ")
+        );
     }
     if !report.uncovered.is_empty() {
         let _ = writeln!(
