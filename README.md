@@ -57,7 +57,8 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
   its own slice, with numbers as exact integers in a declared range, and the
   report gives the slice's size. `cut(fn)` trades precision for size
   ([how](docs/model.md#user-promises)).
-- M5 trace conformance: not started.
+- M5 trace conformance: not started. What comes after it is in
+  [`docs/roadmap.md`](docs/roadmap.md).
 
 ## Usage
 
@@ -132,6 +133,7 @@ crates/anabasis   the CLI, the extractor (`extract`) and the model checking (`ch
 crates/corpus     loads the corpus and checks that its expectations point at real code
 corpus/           the acceptance corpus (TypeScript, pnpm workspace)
 docs/plan.md      scope, stack, milestones, risks, decisions
+docs/roadmap.md   the phases after M4, in order, with what ends each one
 docs/ir.md        the intermediate representation
 docs/model.md     the TLA+ model built from it, and why it keeps the contract
 ```
