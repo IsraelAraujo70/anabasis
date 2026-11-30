@@ -272,8 +272,8 @@ fn mentioned(cond: &Cond, out: &mut BTreeSet<String>) {
         Cond::Status { bind, .. } | Cond::Matched(bind) => {
             out.insert(bind.clone());
         }
-        // A test on a number says nothing about the status.
-        Cond::Cmp { .. } => {}
+        // A test on a number or on time says nothing about the status.
+        Cond::Cmp { .. } | Cond::Elapsed { .. } => {}
         Cond::Not(c) => mentioned(c, out),
         Cond::And(cs) | Cond::Or(cs) => cs.iter().for_each(|c| mentioned(c, out)),
     }
@@ -290,7 +290,7 @@ fn kleene(cond: &Cond, bind: &str, seen: Option<&str>) -> Option<bool> {
             states,
         } if b == bind => Some(seen.is_some_and(|v| states.iter().any(|s| s == v)) != *negated),
         Cond::Matched(b) if b == bind => Some(seen.is_some()),
-        Cond::Status { .. } | Cond::Matched(_) | Cond::Cmp { .. } => None,
+        Cond::Status { .. } | Cond::Matched(_) | Cond::Cmp { .. } | Cond::Elapsed { .. } => None,
         Cond::Not(c) => kleene(c, bind, seen).map(|v| !v),
         Cond::And(cs) => {
             let vals: Vec<_> = cs.iter().map(|c| kleene(c, bind, seen)).collect();
