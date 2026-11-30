@@ -71,6 +71,8 @@ pub(crate) struct Frame<'a> {
     pub func: usize,
     /// Enclosing switches and loops: (exit id, is a loop).
     pub breakables: Vec<(ExitId, bool)>,
+    /// The class that declares the running method, for `super`.
+    pub home: Option<ClassRef<'a>>,
 }
 
 pub(crate) struct Extractor<'p, 'a> {
@@ -265,21 +267,32 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 "Processor",
             )
             .map(|args| first_string(args).unwrap_or_default());
-        for element in &class.class.body.body {
-            let ClassElement::MethodDefinition(method) = element else {
-                continue;
-            };
-            if method.r#static || method.kind != MethodDefinitionKind::Method {
-                continue;
+        // Entry points can be inherited: walk the class and its parents, the
+        // nearest declaration of each method name winning.
+        let mut seen = HashSet::new();
+        let mut home = Some(class);
+        while let Some(declaring) = home {
+            for element in &declaring.class.body.body {
+                let ClassElement::MethodDefinition(method) = element else {
+                    continue;
+                };
+                if method.r#static || method.kind != MethodDefinitionKind::Method {
+                    continue;
+                }
+                let Some(name) = interp::key_name(&method.key) else {
+                    continue;
+                };
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                let trigger =
+                    self.trigger(declaring, method, controller.as_deref(), &name, &processor);
+                if let Some(trigger) = trigger {
+                    let process = self.run_process(class, declaring, method, &name, trigger);
+                    processes.push(process);
+                }
             }
-            let Some(name) = interp::key_name(&method.key) else {
-                continue;
-            };
-            let trigger = self.trigger(class, method, controller.as_deref(), &name, &processor);
-            if let Some(trigger) = trigger {
-                let process = self.run_process(class, method, &name, trigger);
-                processes.push(process);
-            }
+            home = self.super_class(declaring);
         }
     }
 
@@ -383,6 +396,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn run_process(
         &mut self,
         class: ClassRef<'a>,
+        home: ClassRef<'a>,
         method: &'a MethodDefinition<'a>,
         name: &str,
         trigger: Trigger,
@@ -397,7 +411,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             fields: None,
         }));
         self.frames = vec![Frame {
-            file: class.file,
+            file: home.file,
             locals: HashMap::new(),
             this,
             via: Rc::new(Vec::new()),
@@ -405,13 +419,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
             returns: Vec::new(),
             func: std::ptr::from_ref(&*method.value) as usize,
             breakables: Vec::new(),
+            home: Some(home),
         }];
         let mut params = Vec::new();
         for param in &method.value.params.items {
             for id in param.pattern.get_binding_identifiers() {
                 let pname = id.name.as_str().to_owned();
                 if let Some(symbol) = id.symbol_id.get() {
-                    let v = if self.is_mutated(class.file, symbol) {
+                    let v = if self.is_mutated(home.file, symbol) {
                         Value::Unknown
                     } else {
                         Value::Name(Name::param(&pname))
@@ -432,7 +447,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             trigger,
             at: self
                 .p
-                .loc(class.file, method_start(self.p, class.file, method)),
+                .loc(home.file, method_start(self.p, home.file, method)),
             body,
         }
     }

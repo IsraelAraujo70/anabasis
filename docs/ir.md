@@ -235,7 +235,10 @@ Each of these becomes the operation shown plus an `uncovered` entry:
 |---|---|
 | `data` the extractor cannot see into, a status it cannot evaluate | `write`/`create` of `"unknown"` |
 | raw SQL `UPDATE` on a tracked table | `write` of `"unknown"` to `"*"` |
-| other raw SQL writes, SQL built at run time, `CALL`/`DO` | `havoc` |
+| other raw SQL writes, SQL built at run time or from fragments (`Prisma.raw`, `Prisma.join`), `CALL`/`DO` | `havoc` |
+| a model or method picked at run time (`prisma[model]`, `prisma.order[method]`) | `havoc` |
+| a function picked at run time from values that reach the database (`handlers[kind](id)`) | `havoc` of every entity |
+| two or more statements started together (`Promise.all`, `allSettled`, `race`, `any`): their order is not fixed | `havoc` of every entity |
 | the client or a tx handed to a function the extractor cannot read, or a callback that reaches the database handed to a library (`Promise.all(ids.map(...))`) | `havoc` of every entity |
 | a call on an injected interface or abstract class whose implementations reach the database | `havoc` of every entity |
 | `try`/`catch` around database work (a catch that only rethrows is fine) | `havoc` of every entity |
@@ -525,6 +528,12 @@ its locks, and a `throw` inside it restores the status it wrote.
   listed in `uncovered` as unreached.
 - Values returned by library calls are assumed not to be the application's
   services (a service fetched from `ModuleRef` is not followed).
+- Statements run in the order the code creates them: a promise kept and
+  awaited later, out of order, is not modeled (`Promise.all` and friends are).
+- Followed exactly: services injected by class, helpers, `bind`/`call`/`apply`,
+  `super`, entry points inherited from a parent class, class fields holding
+  arrow functions, a client made with `new PrismaClient()`.
+- A Prisma schema split over several files is refused with an error.
 - Raw SQL is read for locks and written tables only; a stored function that
   writes a tracked table behind a `SELECT` is not seen.
 - The batch form `$transaction([...])` becomes `havoc`.

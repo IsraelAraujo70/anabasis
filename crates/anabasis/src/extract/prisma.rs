@@ -124,7 +124,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.visited.insert((self.file(), call.span.start));
                 let args = self.eval_args(&call.arguments);
                 match args.first() {
-                    Some(Value::Sql(sql)) => {
+                    Some(Value::Sql(sql)) if !sql.dynamic => {
                         let sql = sql.clone();
                         self.raw_sql(call.span, h, &sql.text, &sql.params);
                     }

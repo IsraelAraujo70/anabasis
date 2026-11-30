@@ -195,6 +195,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return;
         };
         let func = Func {
+            home: None,
+            bound: Vec::new(),
             file: self.file(),
             kind: FuncKind::Function(f),
             this: Value::Unknown,
@@ -525,6 +527,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // Module-level arrows are named functions: their call sites go in `via`.
         let lexical_via = (self.pure == 0).then(|| self.frame().via.clone());
         Value::Func(Rc::new(Func {
+            home: None,
+            bound: Vec::new(),
             file: self.file(),
             kind,
             this,
@@ -682,6 +686,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 text.push_str(&format!("${}", params.len()));
             }
         }
+        let dynamic = t
+            .quasi
+            .expressions
+            .iter()
+            .zip(&params)
+            .any(|(e, v)| matches!(v, Value::Sql(_)) || is_sql_fragment(e));
         let tag = strip_parens(&t.tag);
         if let Some(member) = tag.as_member_expression()
             && let Some(prop) = prop_name(member)
@@ -689,6 +699,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
             if prop == "$executeRaw" || prop == "$queryRaw" {
                 let object = self.eval(member.object());
                 match object {
+                    Value::Db(_) if dynamic => self.havoc_all(
+                        t.span,
+                        "raw SQL assembled from fragments at run time: anything may happen to tracked rows here",
+                    ),
                     Value::Db(h) => self.raw_sql(t.span, h, &text, &params),
                     _ => self.havoc_all(
                         t.span,
@@ -699,19 +713,33 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 return Value::Unknown;
             }
             if prop == "sql" {
-                return Value::Sql(Rc::new(Sql { text, params }));
+                return Value::Sql(Rc::new(Sql {
+                    text,
+                    params,
+                    dynamic,
+                }));
             }
         }
         if let Expression::Identifier(id) = tag
             && id.name == "sql"
         {
-            return Value::Sql(Rc::new(Sql { text, params }));
+            return Value::Sql(Rc::new(Sql {
+                text,
+                params,
+                dynamic,
+            }));
         }
         self.eval(&t.tag);
         Value::Unknown
     }
 
     fn eval_new(&mut self, n: &'a NewExpression<'a>) -> Value<'a> {
+        if self.constructs_client(&n.callee) {
+            if self.pure == 0 {
+                self.eval_args(&n.arguments);
+            }
+            return Value::Db(Handle::Client);
+        }
         if self.pure > 0 {
             return Value::Unknown;
         }
@@ -748,6 +776,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
+    fn constructs_client(&mut self, callee: &'a Expression<'a>) -> bool {
+        let Expression::Identifier(id) = strip_parens(callee) else {
+            return false;
+        };
+        if self.imported_name(self.file(), id).as_deref() == Some("PrismaClient") {
+            return true;
+        }
+        match self.lookup(id) {
+            Value::Class(class) => self.is_prisma_client(class),
+            _ => false,
+        }
+    }
+
     pub(crate) fn eval_args(&mut self, args: &'a [Argument<'a>]) -> Vec<Value<'a>> {
         args.iter()
             .map(|a| match a {
@@ -778,7 +819,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         _ => Value::Unknown,
                     },
-                    _ => Value::Unknown,
+                    _ => match object {
+                        Value::Db(h) | Value::DbDynamic(h, None) => Value::DbDynamic(h, None),
+                        Value::Delegate(h, model) => Value::DbDynamic(h, Some(model)),
+                        Value::DbDynamic(h, model) => Value::DbDynamic(h, model),
+                        _ => Value::Unknown,
+                    },
                 }
             }
             MemberExpression::PrivateFieldExpression(p) => {
@@ -813,7 +859,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Name(Name::bind(r.bind).child(key))
             }
             Value::WriteResult(bind) if key == "count" => Value::Count(*bind),
-            Value::Unresolved(_) => object.clone(),
+            Value::Unresolved(_) | Value::DbDynamic(..) => object.clone(),
             Value::Db(h) => match self.model_by_accessor(key) {
                 Some(model) => Value::Delegate(*h, model),
                 None => Value::Unknown,
@@ -860,11 +906,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             && m.key.is_specific_static_name(key) =>
                     {
                         return Value::Func(Rc::new(Func {
+                            bound: Vec::new(),
                             file: c.file,
                             kind: FuncKind::Function(&m.value),
                             this: Value::Instance(inst.clone()),
                             lexical_via: None,
                             name: Some(format!("{}.{key}", c.name())),
+                            home: Some(c),
                         }));
                     }
                     ClassElement::PropertyDefinition(prop)
@@ -876,7 +924,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             return self.value_of_type(c.file, ty);
                         }
                         return match &prop.value {
-                            Some(init) => self.eval_pure(c.file, init),
+                            Some(init) => {
+                                self.eval_pure_this(c.file, init, Value::Instance(inst.clone()))
+                            }
                             None => Value::Unknown,
                         };
                     }
@@ -912,11 +962,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     if m.r#static && m.key.is_specific_static_name(key) =>
                 {
                     return Value::Func(Rc::new(Func {
+                        bound: Vec::new(),
                         file: class.file,
                         kind: FuncKind::Function(&m.value),
                         this: Value::Class(class),
                         lexical_via: None,
                         name: Some(format!("{}.{key}", class.name())),
+                        home: Some(class),
                     }));
                 }
                 ClassElement::PropertyDefinition(p)
@@ -1144,6 +1196,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let node = semantic.symbol_declaration(symbol);
         match node.kind() {
             oxc_ast::AstKind::Function(f) => Value::Func(Rc::new(Func {
+                home: None,
+                bound: Vec::new(),
                 file,
                 kind: FuncKind::Function(f),
                 this: Value::Unknown,
@@ -1160,6 +1214,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         let v = self.eval_pure(file, init);
                         match v {
                             Value::Func(f) if f.name.is_none() => Value::Func(Rc::new(Func {
+                                home: None,
+                                bound: Vec::new(),
                                 file: f.file,
                                 kind: f.kind,
                                 this: f.this.clone(),
@@ -1277,24 +1333,35 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Evaluates a module-level initializer: literals, objects, arrays,
     /// references and functions, but no calls.
     pub(crate) fn eval_pure(&mut self, file: FileId, e: &'a Expression<'a>) -> Value<'a> {
+        self.eval_pure_this(file, e, Value::Unknown)
+    }
+
+    /// `eval_pure` for a class field initializer, where `this` is the instance.
+    fn eval_pure_this(
+        &mut self,
+        file: FileId,
+        e: &'a Expression<'a>,
+        this: Value<'a>,
+    ) -> Value<'a> {
         if let Expression::CallExpression(call) = e
             && let Some(m) = call.callee.as_member_expression()
             && m.object().is_specific_id("Object")
             && prop_name(m) == Some("freeze")
             && let Some(arg) = call.arguments.first().and_then(|a| a.as_expression())
         {
-            return self.eval_pure(file, arg);
+            return self.eval_pure_this(file, arg, this);
         }
         self.pure += 1;
         self.frames.push(Frame {
             file,
             locals: HashMap::new(),
-            this: Value::Unknown,
+            this,
             via: Rc::new(Vec::new()),
             exit: 0,
             returns: Vec::new(),
             func: 0,
             breakables: Vec::new(),
+            home: None,
         });
         let saved = std::mem::take(&mut self.block);
         let v = self.eval(e);
@@ -1314,6 +1381,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if let Some(member) = callee.as_member_expression()
             && let Some(prop) = prop_name(member)
         {
+            if matches!(member.object(), Expression::Super(_)) {
+                return self.super_call(call, prop);
+            }
             if member.object().is_specific_id("Object") && prop == "freeze" {
                 return self
                     .eval_args(&call.arguments)
@@ -1335,8 +1405,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
         object_expr: &'a Expression<'a>,
         prop: &'a str,
     ) -> Value<'a> {
+        if matches!(prop, "all" | "allSettled" | "race" | "any")
+            && self.is_global(object_expr, "Promise")
+        {
+            return self.concurrent_call(call, prop);
+        }
         match &object {
             Value::Db(h) => self.client_call(call, *h, prop),
+            Value::DbDynamic(_, model) => self.dynamic_db_call(call, *model),
+            Value::Func(f) if matches!(prop, "bind" | "call" | "apply") => {
+                let f = f.clone();
+                self.function_method(call, &f, prop)
+            }
             Value::Delegate(h, model) => self.prisma_call(call, *h, *model, prop),
             Value::Array(items) if prop == "includes" => {
                 let args = self.eval_args(&call.arguments);
@@ -1381,6 +1461,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     fn call_value(&mut self, call: &'a CallExpression<'a>, f: Value<'a>) -> Value<'a> {
         match f {
+            Value::DbDynamic(_, model) => self.dynamic_db_call(call, model),
             Value::Func(func) => {
                 if let Some(wrapper) = self.wrapper_name(func.name.as_deref()) {
                     return self.wrapper_call(call, func, wrapper);
@@ -1492,7 +1573,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             returns: Vec::new(),
             func: key,
             breakables: Vec::new(),
+            home: func.home,
         });
+        let args: Vec<Value<'a>> = func.bound.iter().cloned().chain(args).collect();
         let params = match func.kind {
             FuncKind::Function(f) => &f.params,
             FuncKind::Arrow(a) => &a.params,
@@ -1588,9 +1671,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         let args = self.eval_args(&call.arguments);
-        let reaches = args.iter().any(|a| self.value_reaches_db(a));
+        // The callee counts too: `handlers[kind](id)` may run a closure that
+        // writes, and a receiver may be a service the extractor lost track of.
+        let callee_expr: &'a Expression<'a> = match member {
+            Some((object, _)) => object,
+            None => &call.callee,
+        };
+        let reaches = args.iter().any(|a| self.value_reaches_db(a))
+            || self.expr_reaches_db(callee_expr, false);
         if reaches {
             let callee = self.p.span_text(self.file(), call.callee.span()).to_owned();
+            self.mark_sites(callee_expr);
             for arg in &call.arguments {
                 if let Some(e) = arg.as_expression() {
                     self.mark_sites(e);
@@ -1604,6 +1695,151 @@ impl<'p, 'a> Extractor<'p, 'a> {
             );
         }
         Value::Unknown
+    }
+
+    /// `Promise.all([...])` and friends: the statements its arguments start run
+    /// concurrently, in no fixed order.
+    fn concurrent_call(&mut self, call: &'a CallExpression<'a>, prop: &str) -> Value<'a> {
+        let mut args = Vec::new();
+        let ops = self.capture(|x| args = x.eval_args(&call.arguments));
+        if statements(&ops) >= 2 {
+            self.havoc_all(
+                call.span,
+                format!(
+                    "database statements that run concurrently (`Promise.{prop}`): their order is not modeled, anything may happen to tracked rows here"
+                ),
+            );
+        } else {
+            self.block.extend(ops);
+        }
+        if args.iter().any(|a| self.value_reaches_db(a)) {
+            self.havoc_all(
+                call.span,
+                format!(
+                    "passes database access to `Promise.{prop}`, which the extractor cannot follow: anything may happen to tracked rows here"
+                ),
+            );
+        }
+        Value::Unknown
+    }
+
+    /// `prisma[model].update(...)` or `prisma.order[method](...)`.
+    fn dynamic_db_call(&mut self, call: &'a CallExpression<'a>, model: Option<usize>) -> Value<'a> {
+        self.visited.insert((self.file(), call.span.start));
+        self.eval_args(&call.arguments);
+        match model.and_then(|m| self.model_entity[m]) {
+            Some(entity) => {
+                let name = self.entity_name(entity).to_owned();
+                self.havoc(
+                    entity,
+                    call.span,
+                    format!(
+                        "a Prisma method chosen at run time on {name}: anything may happen to {name} rows here"
+                    ),
+                );
+            }
+            None => self.havoc_all(
+                call.span,
+                "a Prisma model or method chosen at run time: anything may happen to tracked rows here",
+            ),
+        }
+        Value::Unknown
+    }
+
+    /// `f.bind(thisArg, ...)`, `f.call(thisArg, ...)`, `f.apply(thisArg, [...])`.
+    fn function_method(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        f: &Rc<Func<'a>>,
+        prop: &str,
+    ) -> Value<'a> {
+        let args = self.eval_args(&call.arguments);
+        let this = match f.kind {
+            FuncKind::Arrow(_) => f.this.clone(),
+            FuncKind::Function(_) => args.first().cloned().unwrap_or(Value::Undefined),
+        };
+        let rest: Vec<Value<'a>> = args.iter().skip(1).cloned().collect();
+        let mut bound = f.bound.clone();
+        if prop == "bind" {
+            bound.extend(rest.iter().cloned());
+        }
+        let rebound = Rc::new(Func {
+            file: f.file,
+            kind: f.kind,
+            this,
+            lexical_via: f.lexical_via.clone(),
+            name: f.name.clone(),
+            home: f.home,
+            bound,
+        });
+        match prop {
+            "bind" => Value::Func(rebound),
+            "call" => self.call_func(&rebound, rest, call.span),
+            _ => {
+                let list = match args.get(1) {
+                    Some(Value::Array(items)) => items.to_vec(),
+                    _ => vec![Value::Unknown; 8],
+                };
+                self.call_func(&rebound, list, call.span)
+            }
+        }
+    }
+
+    /// `super.method(...)`: the parent of the class that declares the running method.
+    fn super_call(&mut self, call: &'a CallExpression<'a>, prop: &str) -> Value<'a> {
+        let home = self.frame().home;
+        let parent = home.and_then(|home| self.super_class(home));
+        let this = self.frame().this.clone();
+        let mut class = parent;
+        while let Some(c) = class {
+            for element in &c.class.body.body {
+                if let ClassElement::MethodDefinition(m) = element
+                    && !m.r#static
+                    && m.kind == MethodDefinitionKind::Method
+                    && m.key.is_specific_static_name(prop)
+                {
+                    let f = Value::Func(Rc::new(Func {
+                        file: c.file,
+                        kind: FuncKind::Function(&m.value),
+                        this,
+                        lexical_via: None,
+                        name: Some(format!("{}.{prop}", c.name())),
+                        home: Some(c),
+                        bound: Vec::new(),
+                    }));
+                    return self.call_value(call, f);
+                }
+            }
+            class = self.super_class(c);
+        }
+        let reaches = match parent {
+            Some(p) => {
+                let inst = Value::Instance(Rc::new(Instance {
+                    class: p,
+                    fields: None,
+                }));
+                self.value_reaches_db(&inst)
+            }
+            None => false,
+        };
+        self.eval_args(&call.arguments);
+        if reaches {
+            self.havoc_all(
+                call.span,
+                format!("`super.{prop}` the extractor cannot find: anything may happen to tracked rows here"),
+            );
+        }
+        Value::Unknown
+    }
+
+    /// Whether `e` is the global `name` (not shadowed by a binding).
+    fn is_global(&self, e: &Expression<'a>, name: &str) -> bool {
+        match strip_parens(e) {
+            Expression::Identifier(id) => {
+                id.name == name && self.symbol_of(self.file(), id).is_none()
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn run_transaction(
@@ -1701,6 +1937,33 @@ fn ends_with_exit(stmts: &[Statement<'_>]) -> bool {
         stmts.last(),
         Some(Statement::ReturnStatement(_) | Statement::ThrowStatement(_))
     )
+}
+
+/// A piece of SQL that is not a value: `Prisma.raw(...)`, `Prisma.join(...)`,
+/// `Prisma.empty` or a nested `sql` template.
+fn is_sql_fragment(e: &Expression<'_>) -> bool {
+    match strip_parens(e) {
+        Expression::TaggedTemplateExpression(_) => true,
+        Expression::CallExpression(c) => strip_parens(&c.callee)
+            .as_member_expression()
+            .and_then(prop_name)
+            .is_some_and(|p| matches!(p, "raw" | "join" | "sql")),
+        other => other.as_member_expression().and_then(prop_name) == Some("empty"),
+    }
+}
+
+/// Statements in `ops`, counting a loop as many.
+fn statements(ops: &[IOp]) -> usize {
+    ops.iter()
+        .map(|op| match op {
+            IOp::If {
+                then, otherwise, ..
+            } => statements(then) + statements(otherwise),
+            IOp::ForEach { body, .. } if !body.is_empty() => 2,
+            IOp::Throw { .. } | IOp::Exit(_) | IOp::ForEach { .. } => 0,
+            _ => 1,
+        })
+        .sum()
 }
 
 pub(crate) fn strip_parens<'b, 'a>(e: &'b Expression<'a>) -> &'b Expression<'a> {

@@ -103,6 +103,17 @@ impl<'a> Project<'a> {
             .with_source_code(NamedSource::new(SCHEMA_PATH, schema_text.clone()))
         })?;
 
+        // A schema split over several files would hide models from the reader.
+        let mut others = Vec::new();
+        collect_prisma_files(&root.join("prisma"), &mut others);
+        others.retain(|p| p != &schema_path);
+        if let Some(other) = others.first() {
+            return Err(miette!(
+                "{} is part of a multi-file Prisma schema, which anabasis does not read yet: only {SCHEMA_PATH} is supported",
+                relative(&root, other)
+            ));
+        }
+
         let config_path = root.join(CONFIG_PATH);
         let config = match fs::read_to_string(&config_path) {
             Ok(text) => config::parse(&text).map_err(|e| {
@@ -405,6 +416,20 @@ fn collect_sources(dir: &Path, skipped: &[PathBuf], out: &mut Vec<PathBuf>) -> R
         }
     }
     Ok(())
+}
+
+fn collect_prisma_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_prisma_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "prisma") {
+            out.push(path.canonicalize().unwrap_or(path));
+        }
+    }
 }
 
 /// TypeScript the application runs: not declarations, not tests.

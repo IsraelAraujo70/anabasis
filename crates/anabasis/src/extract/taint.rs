@@ -24,7 +24,7 @@ use crate::project::Project;
 impl<'p, 'a> Extractor<'p, 'a> {
     pub(crate) fn value_reaches_db(&mut self, v: &Value<'a>) -> bool {
         match v {
-            Value::Db(_) | Value::Delegate(..) => true,
+            Value::Db(_) | Value::Delegate(..) | Value::DbDynamic(..) => true,
             Value::Instance(inst) => match &inst.fields {
                 Some(fields) => {
                     let fields: Vec<Value<'a>> = fields.values().cloned().collect();
@@ -73,6 +73,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             for element in &class.class.body.body {
                 if let ClassElement::MethodDefinition(m) = element {
                     let f = Rc::new(Func {
+                        home: Some(class),
+                        bound: Vec::new(),
                         file: class.file,
                         kind: FuncKind::Function(&m.value),
                         this: instance.clone(),
@@ -107,6 +109,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         implementations
+    }
+
+    pub(crate) fn expr_reaches_db(&mut self, e: &'a Expression<'a>, mark: bool) -> bool {
+        let mut scan = Scan {
+            ex: self,
+            found: false,
+            mark,
+        };
+        scan.visit_expression(e);
+        scan.found
     }
 
     pub(crate) fn stmt_reaches_db(&mut self, stmt: &'a Statement<'a>, mark: bool) -> bool {
@@ -158,6 +170,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             returns: Vec::new(),
             func: f.key(),
             breakables: Vec::new(),
+            home: f.home,
         });
         let mut scan = Scan {
             ex: self,
@@ -233,6 +246,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 ClassElement::MethodDefinition(m) => {
                     let f = Rc::new(Func {
+                        home: Some(class),
+                        bound: Vec::new(),
                         file: class.file,
                         kind: FuncKind::Function(&m.value),
                         this: instance.clone(),
@@ -314,11 +329,19 @@ impl<'a> Scan<'_, '_, 'a> {
     fn hit(&mut self, v: &Value<'a>) {
         if self.ex.value_reaches_db(v) {
             self.found = true;
-            if self.mark
-                && let Value::Func(f) = v
-            {
-                self.ex.mark_func(f);
+            if self.mark {
+                self.mark_value(v);
             }
+        }
+    }
+
+    /// Counts the database calls of every function inside `v` as reached.
+    fn mark_value(&mut self, v: &Value<'a>) {
+        match v {
+            Value::Func(f) => self.ex.mark_func(f),
+            Value::Object(o) => o.props.iter().for_each(|(_, v)| self.mark_value(v)),
+            Value::Array(items) => items.iter().for_each(|v| self.mark_value(v)),
+            _ => {}
         }
     }
 
@@ -342,6 +365,20 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
         }
         let this = self.ex.frame().this.clone();
         self.hit(&this);
+    }
+
+    fn visit_super(&mut self, _it: &oxc_ast::ast::Super) {
+        if self.done() {
+            return;
+        }
+        let home = self.ex.frame().home;
+        if let Some(parent) = home.and_then(|home| self.ex.super_class(home)) {
+            let inst = Value::Instance(Rc::new(Instance {
+                class: parent,
+                fields: None,
+            }));
+            self.hit(&inst);
+        }
     }
 
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {

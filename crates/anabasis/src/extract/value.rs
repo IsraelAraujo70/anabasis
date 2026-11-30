@@ -57,6 +57,9 @@ pub enum Value<'a> {
     Enum(String),
     /// `Prisma.sql\`...\``.
     Sql(Rc<Sql<'a>>),
+    /// `prisma[name]` or `prisma.order[name]` with a name only known at run
+    /// time: any model (`None`) or any method of one model.
+    DbDynamic(Handle, Option<usize>),
     /// A dependency typed by a project interface or abstract class: the
     /// extractor cannot tell which implementation the container injects.
     Unresolved(Rc<Unresolved>),
@@ -147,6 +150,10 @@ pub struct Func<'a> {
     pub lexical_via: Option<Rc<Vec<Loc>>>,
     /// The declared name, for configured transaction wrappers.
     pub name: Option<String>,
+    /// For a method, the class that declares it (what `super` refers to).
+    pub home: Option<ClassRef<'a>>,
+    /// Leading arguments fixed by `.bind`.
+    pub bound: Vec<Value<'a>>,
 }
 
 impl Func<'_> {
@@ -161,6 +168,9 @@ impl Func<'_> {
 pub struct Sql<'a> {
     pub text: String,
     pub params: Vec<Value<'a>>,
+    /// Built from other fragments (`Prisma.raw`, `Prisma.join`, nested
+    /// `Prisma.sql`): the text is not the statement that runs.
+    pub dynamic: bool,
 }
 
 impl<'a> Value<'a> {
