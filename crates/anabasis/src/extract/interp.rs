@@ -151,6 +151,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     pub(crate) fn bind_pattern(&mut self, pattern: &'a BindingPattern<'a>, value: Value<'a>) {
+        // A random id kept in a variable or a parameter may be used before
+        // the create that writes it: it is generated only written straight
+        // into the create's `data`.
+        let value = forget_random(value);
         match pattern {
             BindingPattern::BindingIdentifier(id) => {
                 if let Some(symbol) = id.symbol_id.get() {
@@ -2078,7 +2082,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.block.extend(ops::eliminate_exits(ops, exit));
         let mut returns = frame.returns.into_iter();
         let first = returns.next().unwrap_or(Value::Undefined);
-        let value = returns.fold(first, |acc, v| self.merge(acc, v));
+        let value = forget_random(returns.fold(first, |acc, v| self.merge(acc, v)));
         // A cut function returns any value; a database handle it returns is
         // kept, since "any value" is never one.
         if self.is_cut(key) && !self.value_reaches_db(&value) {
@@ -2579,4 +2583,34 @@ fn is_id_generator(specifier: &str, name: &str) -> bool {
             | ("ulid", "ulid")
             | ("@paralleldrive/cuid2", "createId")
     )
+}
+
+/// `v` with every random id it holds (`uuidv7()`) made an ordinary unknown
+/// value: one the code may hand on before a create writes it.
+fn forget_random(v: Value<'_>) -> Value<'_> {
+    match v {
+        Value::RandomId => Value::Unknown,
+        Value::Object(o) if o.props.iter().any(|(_, v)| holds_random(v)) => {
+            let mut o = (*o).clone();
+            o.props = o
+                .props
+                .into_iter()
+                .map(|(k, v)| (k, forget_random(v)))
+                .collect();
+            Value::Object(Rc::new(o))
+        }
+        Value::Array(items) if items.iter().any(holds_random) => {
+            Value::Array(Rc::new(items.iter().cloned().map(forget_random).collect()))
+        }
+        other => other,
+    }
+}
+
+fn holds_random(v: &Value<'_>) -> bool {
+    match v {
+        Value::RandomId => true,
+        Value::Object(o) => o.props.iter().any(|(_, v)| holds_random(v)),
+        Value::Array(items) => items.iter().any(holds_random),
+        _ => false,
+    }
 }

@@ -519,7 +519,17 @@ fn seen(
         model
             .nums
             .iter()
-            .map(|f| row.get(f).and_then(Value::as_i64).map(|x| (f.clone(), x)))
+            .map(|f| {
+                let v = row.get(f)?;
+                // An enum field's value is its index, as in the model.
+                let x = match model.enums.get(f) {
+                    Some(values) => {
+                        values.iter().position(|e| Some(e.as_str()) == v.as_str())? as i64
+                    }
+                    None => v.as_i64()?,
+                };
+                Some((f.clone(), x))
+            })
             .collect()
     };
     (v, n)

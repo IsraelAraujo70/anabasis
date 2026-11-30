@@ -549,7 +549,16 @@ fn row_text(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
         let v = vals
             .and_then(|r| r.field(f))
             .and_then(Value::as_int)
-            .map_or("?".to_owned(), |n| n.to_string());
+            .map_or("?".to_owned(), |n| {
+                // An enum field holds the index of its value.
+                match model.enums.get(f) {
+                    Some(values) => usize::try_from(n)
+                        .ok()
+                        .and_then(|i| values.get(i).cloned())
+                        .unwrap_or_else(|| format!("(no value {n})")),
+                    None => n.to_string(),
+                }
+            });
         parts.push(format!("{f} {v}"));
     }
     parts.join(", ")

@@ -132,7 +132,21 @@ fn the_ir_carries_its_version() {
         0,
     );
     let keys = opens_with_version(&keys, "ir");
-    same_shape("ir", &[ir, wallet, keys]);
+    // 20, 21, 24: a compare-and-set, a field only a write sets, an enum field.
+    let precise: Vec<Value> = [
+        "20-order-cas-webhook",
+        "21-payment-provider-ref",
+        "24-ledger-entry-type",
+    ]
+    .iter()
+    .map(|c| {
+        let text = run(&["extract".as_ref(), corpus(c, "fixed").as_os_str()], 0);
+        opens_with_version(&text, "ir")
+    })
+    .collect();
+    let mut docs = vec![ir, wallet, keys];
+    docs.extend(precise);
+    same_shape("ir", &docs);
 }
 
 #[test]

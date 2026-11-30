@@ -56,3 +56,50 @@ model Label {
   id     String @id @default("main")
   status Status @default(OPEN)
 }
+
+// #36: ids the application makes.
+// `id: uuidv7()` written in the create's own `data`.
+model Voucher {
+  id     String @id
+  status Status @default(OPEN)
+}
+
+// The same id through a local helper: its body is not trusted.
+model Coupon {
+  id     String @id
+  status Status @default(OPEN)
+}
+
+// The id kept in a variable first: the run may use it before the create.
+model Stamp {
+  id     String @id
+  status Status @default(OPEN)
+}
+
+// A name-based UUID: anyone with the name makes the same one.
+model Token {
+  id     String @id
+  status Status @default(OPEN)
+}
+
+// #36: fields only a write gives a value.
+// Set by an update, never by a create.
+model Charge {
+  id          String  @id @default(uuid())
+  providerRef String? @unique
+  status      Status  @default(OPEN)
+}
+
+// A create sets it too.
+model Refund {
+  id          String  @id @default(uuid())
+  providerRef String? @unique
+  status      Status  @default(OPEN)
+}
+
+// Raw SQL writes the table: it may set the field.
+model Transfer {
+  id          String  @id @default(uuid())
+  providerRef String? @unique
+  status      Status  @default(OPEN)
+}
