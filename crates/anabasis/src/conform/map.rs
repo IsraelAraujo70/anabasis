@@ -7,6 +7,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::trace::{Event, EventKind, Frame, Query, frames};
+use crate::adapter::{Database, prisma};
 use crate::ir::{Ir, Key, Loc, Lock, Op, Row};
 
 /// What a statement of the IR does, as far as conformance cares.
@@ -137,7 +138,7 @@ impl Index {
                     via,
                 ),
                 Op::Lock {
-                    lock: Lock::Advisory { key },
+                    lock: Lock::Key { key },
                     at,
                     via,
                 } => (SiteKind::LockKey { key: key.clone() }, None, at, via),
@@ -286,7 +287,13 @@ pub struct Mapping {
 
 /// Maps every query of `events` to its statement, and every run to its entry
 /// point. An error names a run whose entry point cannot be told.
-pub fn map(events: &[Event], ir: &Ir, root: &Path, index: &Index) -> Result<Mapping, String> {
+pub fn map(
+    events: &[Event],
+    ir: &Ir,
+    root: &Path,
+    index: &Index,
+    database: &dyn Database,
+) -> Result<Mapping, String> {
     let mut by_run: BTreeMap<u64, Vec<(usize, Candidates)>> = BTreeMap::new();
     let mut unmapped = Vec::new();
     for (e, event) in events.iter().enumerate() {
@@ -301,7 +308,7 @@ pub fn map(events: &[Event], ir: &Ir, root: &Path, index: &Index) -> Result<Mapp
                 event: e,
                 at: path.last().map(Frame::loc),
                 outside_run: run.is_none(),
-                changes: changes(q, ir),
+                changes: changes(q, ir, database),
             }),
         }
     }
@@ -385,59 +392,27 @@ pub fn map(events: &[Event], ir: &Ir, root: &Path, index: &Index) -> Result<Mapp
     Ok(Mapping { runs, unmapped })
 }
 
-const READS: [&str; 9] = [
-    "findUnique",
-    "findUniqueOrThrow",
-    "findFirst",
-    "findFirstOrThrow",
-    "findMany",
-    "count",
-    "aggregate",
-    "groupBy",
-    "findRaw",
-];
-
 /// Whether a query can change what some model of `ir` tracks: anything but
 /// a read, a write of a model that is not an entity, or an update that sets
 /// neither the status nor a tracked number. Raw SQL other than a plain
 /// `SELECT` can.
-pub fn changes(q: &Query, ir: &Ir) -> bool {
-    if READS.contains(&q.op.as_str()) {
+pub fn changes(q: &Query, ir: &Ir, database: &dyn Database) -> bool {
+    if prisma::is_read(&q.op) {
         return false;
     }
     let Some(model) = &q.model else {
-        let words = sql_words(&raw_sql(&q.args));
-        let select = matches!(words.first().map(|w| w.0.as_str()), Some("SELECT" | "WITH"));
-        let writes = words
-            .iter()
-            .enumerate()
-            .any(|(i, (w, _))| match w.as_str() {
-                // `FOR UPDATE` and `FOR NO KEY UPDATE` lock: a lock the IR does
-                // not know only means fewer interleavings.
-                "UPDATE" => {
-                    let before = |n: usize| i.checked_sub(n).map(|j| words[j].0.as_str());
-                    before(1) != Some("FOR") && (before(1), before(2)) != (Some("KEY"), Some("NO"))
-                }
-                "INSERT" | "DELETE" | "MERGE" | "CALL" | "DO" | "COPY" | "TRUNCATE" => true,
-                _ => false,
-            });
-        // A function a `SELECT` calls may write (`SELECT close_order($1)`):
-        // only the ones known not to are harmless.
-        let calls = words
-            .iter()
-            .any(|(w, call)| *call && !HARMLESS.contains(&w.as_str()));
-        return !(select && !writes && !calls);
+        return database.may_change(&prisma::raw_text(&q.args));
     };
     // A nested write (`data: { order: { update: ... } }`) may change rows of
     // another model, an entity or not.
-    if q.args.get("data").is_some_and(nested) {
+    if q.args.get("data").is_some_and(prisma::nested) {
         return true;
     }
     let Some(entity) = ir.entities.iter().find(|e| e.name == *model) else {
         return false;
     };
     match q.op.as_str() {
-        "update" | "updateMany" | "updateManyAndReturn" => {
+        op if prisma::is_update(op) => {
             let data = q.args.get("data").and_then(Value::as_object);
             data.is_none_or(|d| {
                 d.keys().any(|k| {
@@ -447,144 +422,5 @@ pub fn changes(q: &Query, ir: &Ir) -> bool {
             })
         }
         _ => true,
-    }
-}
-
-/// The operations of a write through a relation (scalar updates such as
-/// `{ set }`, `{ push }` or `{ increment }` are not among them).
-const NESTED: [&str; 10] = [
-    "create",
-    "createMany",
-    "connectOrCreate",
-    "update",
-    "updateMany",
-    "upsert",
-    "delete",
-    "deleteMany",
-    "connect",
-    "disconnect",
-];
-
-/// Whether a `data` object holds a write through a relation.
-fn nested(data: &Value) -> bool {
-    data.as_object().is_some_and(|d| {
-        d.values().any(|v| {
-            v.as_object()
-                .is_some_and(|o| o.keys().any(|k| NESTED.contains(&k.as_str())))
-        })
-    })
-}
-
-/// SQL words followed by `(` that call nothing that writes: keywords and
-/// built-in functions, advisory locks included.
-const HARMLESS: &[&str] = &[
-    "LIMIT",
-    "OFFSET",
-    "BY",
-    "THEN",
-    "ELSE",
-    "WHEN",
-    "CASE",
-    "SELECT",
-    "WITH",
-    "AS",
-    "IN",
-    "VALUES",
-    "EXISTS",
-    "ANY",
-    "ALL",
-    "FROM",
-    "JOIN",
-    "ON",
-    "WHERE",
-    "AND",
-    "OR",
-    "NOT",
-    "OVER",
-    "FILTER",
-    "USING",
-    "CAST",
-    "COALESCE",
-    "NULLIF",
-    "GREATEST",
-    "LEAST",
-    "LOWER",
-    "UPPER",
-    "LENGTH",
-    "CONCAT",
-    "COUNT",
-    "SUM",
-    "MIN",
-    "MAX",
-    "AVG",
-    "NOW",
-    "ROW",
-    "ARRAY",
-    "HASHTEXT",
-    "HASHTEXTEXTENDED",
-    "EXTRACT",
-    "DATE_TRUNC",
-    "PG_ADVISORY_XACT_LOCK",
-    "PG_ADVISORY_XACT_LOCK_SHARED",
-    "PG_ADVISORY_LOCK",
-    "PG_TRY_ADVISORY_XACT_LOCK",
-    "PG_TRY_ADVISORY_LOCK",
-];
-
-/// The words of an SQL text, upper-cased, outside string literals and
-/// quoted identifiers (`"deletedAt"` and `'TODO '` hold no keyword), each
-/// with whether a `(` follows it.
-fn sql_words(sql: &str) -> Vec<(String, bool)> {
-    let mut out: Vec<(String, bool)> = Vec::new();
-    let mut word = String::new();
-    let mut quote: Option<char> = None;
-    for c in sql.chars() {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-                // A quoted name is a word of its own: `"close_order"(` calls it.
-                out.push(("\"".into(), false));
-            }
-            continue;
-        }
-        if c.is_alphanumeric() || c == '_' {
-            word.extend(c.to_uppercase());
-            continue;
-        }
-        if !word.is_empty() {
-            out.push((std::mem::take(&mut word), false));
-        }
-        if c == '(' {
-            if let Some(last) = out.last_mut().filter(|l| !l.0.is_empty()) {
-                last.1 = true;
-            }
-        } else if c == '\'' || c == '"' {
-            quote = Some(c);
-        } else if !c.is_whitespace() {
-            out.push((String::new(), false));
-        }
-    }
-    if !word.is_empty() {
-        out.push((word, false));
-    }
-    out.retain(|(w, _)| !w.is_empty());
-    out
-}
-
-/// The text of a raw query, as far as the trace holds it.
-pub fn raw_sql(args: &Value) -> String {
-    match args {
-        Value::String(s) => s.clone(),
-        Value::Array(items) => items.first().map(raw_sql).unwrap_or_default(),
-        Value::Object(o) => match (o.get("strings"), o.get("query"), o.get("sql")) {
-            (Some(Value::Array(parts)), _, _) => parts
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join("?"),
-            (_, Some(q), _) | (_, _, Some(q)) => raw_sql(q),
-            _ => String::new(),
-        },
-        _ => String::new(),
     }
 }
