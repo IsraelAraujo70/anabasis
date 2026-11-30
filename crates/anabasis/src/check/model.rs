@@ -14,8 +14,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    CmpOp, Cond, CreateStatus, Entity, Expr, Ir, Key, KeyPart, Loc, Lock, OnNoMatch, Op, Row, To,
-    Update, UserPromise, Val, Where,
+    CmpOp, Cond, CreateStatus, Entity, Expr, Ir, Isolation, Key, KeyPart, Loc, Lock, OnNoMatch, Op,
+    Row, To, Update, UserPromise, Val, Where,
 };
 
 /// The status of a row that does not exist (yet, or any more).
@@ -832,7 +832,7 @@ impl<'m> ProcCompiler<'m> {
                     ..
                 } if self.mine(entity) => named.extend(self.named_row(row)),
                 Op::Lock {
-                    lock: Lock::Advisory { key },
+                    lock: Lock::Key { key },
                     ..
                 } => named.extend(self.key_rows(key).unwrap_or_default()),
                 Op::If {
@@ -1309,7 +1309,7 @@ impl<'m> ProcCompiler<'m> {
                     }
                 }
                 Op::Lock {
-                    lock: Lock::Advisory { key },
+                    lock: Lock::Key { key },
                     at,
                     via,
                 } => {
@@ -1360,7 +1360,7 @@ impl<'m> ProcCompiler<'m> {
                     let body = self.specialize(body, assign);
                     if has_stmt(&body) {
                         out.push(SNode::Tx {
-                            atomic: isolation == "Serializable",
+                            atomic: *isolation == Isolation::Serializable,
                             body,
                         });
                     } else {

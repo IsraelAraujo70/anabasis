@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 
 use super::map::{Index, Mapping, Site, SiteKind, changes};
 use super::trace::{Event, EventKind, Query};
+use crate::adapter::{Database, prisma};
 use crate::check::model::{Model, PRESENT, StmtKind};
 use crate::ir::{Ir, Key, KeyPart, Row};
 
@@ -79,10 +80,10 @@ pub struct Projection {
 /// The events of transactions that failed for a reason the model does not
 /// show (a serialization failure, a deadlock, a unique violation), and of
 /// statements that did: the run stopped before them.
-pub fn failed(events: &[Event]) -> BTreeSet<usize> {
+pub fn failed(events: &[Event], database: &dyn Database) -> BTreeSet<usize> {
     let mut bad_tx = BTreeSet::new();
-    // Transactions in which an error reached the database: Postgres aborts
-    // them, and their `COMMIT` rolls back.
+    // Transactions in which an error reached the database: a database that
+    // aborts them on error rolls back their `COMMIT`.
     let mut aborted = BTreeSet::new();
     let mut out = BTreeSet::new();
     for (i, e) in events.iter().enumerate() {
@@ -91,7 +92,7 @@ pub fn failed(events: &[Event]) -> BTreeSet<usize> {
                 if let Some(f) = q.error.as_ref().filter(|f| !f.modeled()) {
                     out.insert(i);
                     bad_tx.extend(q.tx);
-                    if f.code.is_some() {
+                    if f.code.is_some() && database.error_aborts_transaction() {
                         aborted.extend(q.tx);
                     }
                 }
@@ -177,6 +178,8 @@ pub struct Context<'a> {
     pub mapping: &'a Mapping,
     pub index: &'a Index,
     pub ir: &'a Ir,
+    /// The database the trace ran on.
+    pub database: &'a dyn Database,
     pub model: &'a Model,
     pub failed: &'a BTreeSet<usize>,
     /// The project root, for the stacks of transactions.
@@ -198,7 +201,13 @@ struct Tracked<'a> {
 }
 
 impl<'a> Tracked<'a> {
-    fn new(events: &[Event], entity: &str, id: &'a str, ir: &Ir) -> Tracked<'a> {
+    fn new(
+        events: &[Event],
+        entity: &str,
+        id: &'a str,
+        ir: &Ir,
+        database: &dyn Database,
+    ) -> Tracked<'a> {
         let mut facts = Vec::new();
         // What `data` sets, as far as a value says; a value it computes
         // (`{ increment }`) makes the field unknown.
@@ -227,7 +236,7 @@ impl<'a> Tracked<'a> {
             }
             if q.model.is_none() {
                 // Raw SQL that writes may change any field of any row.
-                if changes(q, ir) {
+                if changes(q, ir, database) {
                     facts.push((e, vec![("*".to_owned(), None)]));
                 }
                 continue;
@@ -310,7 +319,7 @@ impl<'a> Tracked<'a> {
 
 pub fn project(cx: &Context<'_>, entity: &str, id: &str) -> Projection {
     let model = cx.model;
-    let tracked = Tracked::new(cx.events, entity, id, cx.ir);
+    let tracked = Tracked::new(cx.events, entity, id, cx.ir, cx.database);
     let status = model
         .promise
         .as_ref()
@@ -415,7 +424,7 @@ pub fn project(cx: &Context<'_>, entity: &str, id: &str) -> Projection {
         let Some(&first_site) = sites.first() else {
             // Every statement there is of another entity: a write of this one
             // is one the IR does not have.
-            if touches(q, model, entity, cx.ir) {
+            if touches(q, model, entity, cx.ir, cx.database) {
                 out.missing.push(NoStep {
                     event: e,
                     run,
@@ -432,7 +441,7 @@ pub fn project(cx: &Context<'_>, entity: &str, id: &str) -> Projection {
             .find(|p| p.id == cx.ir.processes[proc].id);
         let in_model = pid_proc.is_some_and(|p| p.stmts.iter().any(|s| s.key() == key));
         let Some(p) = pid_proc.filter(|_| in_model) else {
-            if touches(q, model, entity, cx.ir) {
+            if touches(q, model, entity, cx.ir, cx.database) {
                 out.missing.push(NoStep {
                     event: e,
                     run,
@@ -699,12 +708,12 @@ fn values(args: &Value) -> Vec<String> {
 }
 
 /// Whether a query changed something the model tracks on `entity`.
-fn touches(q: &Query, model: &Model, entity: &str, ir: &Ir) -> bool {
+fn touches(q: &Query, model: &Model, entity: &str, ir: &Ir, database: &dyn Database) -> bool {
     match q.model.as_deref() {
-        None => changes(q, ir),
+        None => changes(q, ir, database),
         Some(m) if m != entity => false,
         Some(_) => match q.op.as_str() {
-            "update" | "updateMany" | "updateManyAndReturn" => {
+            op if prisma::is_update(op) => {
                 let status = model
                     .promise
                     .as_ref()
@@ -717,7 +726,7 @@ fn touches(q: &Query, model: &Model, entity: &str, ir: &Ir) -> bool {
                             .any(|k| (status && k == "status") || model.nums.contains(k))
                     })
             }
-            op => changes(q, ir) && !op.starts_with("find"),
+            op => changes(q, ir, database) && !op.starts_with("find"),
         },
     }
 }

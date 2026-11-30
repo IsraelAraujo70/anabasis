@@ -341,7 +341,7 @@ is filed under its call site, at `ReadCommitted` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 3,
+  "ir": 4,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -363,7 +363,7 @@ is filed under its call site, at `ReadCommitted` (read from the wrapper).
     { "id": "OrdersController.ship", "trigger": {"kind": "http", "route": "POST /orders/:id/ship"},
       "at": "src/orders/orders.controller.ts:19:3",
       "body": [
-        { "op": "transaction", "isolation": "ReadCommitted", "wrapper": "runTransaction",
+        { "op": "transaction", "isolation": "read_committed", "wrapper": "runTransaction",
           "at": "src/orders/orders.service.ts:16:12", "via": ["src/orders/orders.controller.ts:20:12"],
           "body": [
             { "op": "read", "entity": "Order", "row": {"id": "id"}, "where": "any", "bind": "order",
@@ -383,7 +383,7 @@ is filed under its call site, at `ReadCommitted` (read from the wrapper).
     { "id": "OrdersController.cancel", "trigger": {"kind": "http", "route": "POST /orders/:id/cancel"},
       "at": "src/orders/orders.controller.ts:24:3",
       "body": [
-        { "op": "transaction", "isolation": "ReadCommitted", "wrapper": "runTransaction",
+        { "op": "transaction", "isolation": "read_committed", "wrapper": "runTransaction",
           "at": "src/orders/orders.service.ts:27:12", "via": ["src/orders/orders.controller.ts:25:12"],
           "body": [
             { "op": "read", "entity": "Order", "row": {"id": "id"}, "where": "any", "bind": "order",
@@ -448,7 +448,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 3,
+  "ir": 4,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],
@@ -468,10 +468,10 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
     { "id": "AccountsController.failedLogin", "trigger": {"kind": "http", "route": "POST /accounts/:id/failed-logins"},
       "at": "src/accounts/accounts.controller.ts:15:3",
       "body": [
-        { "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:19:12",
+        { "op": "transaction", "isolation": "read_committed", "at": "src/accounts/accounts.service.ts:19:12",
           "via": ["src/accounts/accounts.controller.ts:16:11"],
           "body": [
-            { "op": "lock", "kind": "advisory",
+            { "op": "lock", "kind": "key",
               "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "id"}]},
               "at": "src/accounts/account-lock.ts:8:9",
               "via": ["src/accounts/accounts.controller.ts:16:11", "src/accounts/accounts.service.ts:20:13"] },
@@ -490,10 +490,10 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
     { "id": "AccountsController.reinstate", "trigger": {"kind": "http", "route": "POST /accounts/:id/reinstate"},
       "at": "src/accounts/accounts.controller.ts:20:3",
       "body": [
-        { "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:55:12",
+        { "op": "transaction", "isolation": "read_committed", "at": "src/accounts/accounts.service.ts:55:12",
           "via": ["src/accounts/accounts.controller.ts:21:12"],
           "body": [
-            { "op": "lock", "kind": "advisory",
+            { "op": "lock", "kind": "key",
               "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "id"}]},
               "at": "src/accounts/account-lock.ts:8:9",
               "via": ["src/accounts/accounts.controller.ts:21:12", "src/accounts/accounts.service.ts:56:13"] },
@@ -518,10 +518,10 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
           "at": "src/accounts/unlock.cron.ts:17:23" },
         { "op": "for_each", "source": "due", "bind": "due[]", "at": "src/accounts/unlock.cron.ts:21:5",
           "body": [
-            { "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:39:12",
+            { "op": "transaction", "isolation": "read_committed", "at": "src/accounts/accounts.service.ts:39:12",
               "via": ["src/accounts/unlock.cron.ts:22:13"],
               "body": [
-                { "op": "lock", "kind": "advisory",
+                { "op": "lock", "kind": "key",
                   "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "due[].id"}]},
                   "at": "src/accounts/account-lock.ts:8:9",
                   "via": ["src/accounts/unlock.cron.ts:22:13", "src/accounts/accounts.service.ts:40:13"] },
@@ -538,14 +538,14 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
               ] }
           ] }
       ] },
-    { "id": "RiskDecisionsConsumer.onDecision", "trigger": {"kind": "kafka", "topic": "risk.decisions"},
+    { "id": "RiskDecisionsConsumer.onDecision", "trigger": {"kind": "message", "transport": "kafka", "channel": "risk.decisions"},
       "at": "src/risk/risk-decisions.consumer.ts:18:3",
       "body": [
         { "op": "if", "cond": "opaque", "at": "src/risk/risk-decisions.consumer.ts:19:5",
           "then": [
-            { "op": "transaction", "isolation": "ReadCommitted", "at": "src/risk/risk-decisions.consumer.ts:20:11",
+            { "op": "transaction", "isolation": "read_committed", "at": "src/risk/risk-decisions.consumer.ts:20:11",
               "body": [
-                { "op": "lock", "kind": "advisory",
+                { "op": "lock", "kind": "key",
                   "key": {"fn": "hashtext", "parts": [{"row": "Account", "field": "id", "value": "decision.accountId"}]},
                   "at": "src/risk/risk-decisions.consumer.ts:21:13" },
                 { "op": "read", "entity": "Account", "row": {"id": "decision.accountId"}, "where": "any",
@@ -569,7 +569,7 @@ The fixed twin differs only in the consumer's lock, which now goes through
 `lockAccount` and so has the same key as everyone else:
 
 ```json
-{ "op": "lock", "kind": "advisory",
+{ "op": "lock", "kind": "key",
   "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "decision.accountId"}]},
   "at": "src/accounts/account-lock.ts:8:9", "via": ["src/risk/risk-decisions.consumer.ts:22:13"] }
 ```

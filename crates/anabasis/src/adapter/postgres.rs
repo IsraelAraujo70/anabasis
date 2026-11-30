@@ -1,0 +1,599 @@
+//! The Postgres database adapter: its SQL, as far as the model needs it
+//! (advisory locks, `SELECT ... FOR UPDATE` on one row, which tables a
+//! statement writes), its isolation levels, and what a failed statement does
+//! to its transaction.
+//!
+//! What it maps onto the generic IR:
+//!
+//! | Postgres | IR |
+//! |---|---|
+//! | `SELECT pg_advisory_xact_lock(<key>)` | a `key` lock; a function around the key (`hashtext`) is its `fn` |
+//! | `SELECT ... FROM t WHERE <unique column> = $n FOR UPDATE` (or `FOR NO KEY UPDATE`) | a `row` lock |
+//! | session, shared and `try` advisory locks, other row locks | left out, with an `uncovered` entry (a lock only removes interleavings) |
+//! | `UPDATE` of a tracked table | a write of any status to `"*"` |
+//! | other writes to a tracked table, `CALL`, `DO` | `havoc` |
+//! | no level asked for | `read_committed`, the server default |
+//! | `READ UNCOMMITTED` | `read_committed`: Postgres runs it so |
+
+use super::{Database, KeyExpr, KeyItem, RawStatement};
+use crate::ir::Isolation;
+
+/// Postgres, as Prisma's `postgresql` provider reaches it.
+#[derive(Debug)]
+pub struct Postgres;
+
+pub static POSTGRES: Postgres = Postgres;
+
+impl Database for Postgres {
+    fn name(&self) -> &'static str {
+        "postgresql"
+    }
+
+    fn default_isolation(&self) -> Isolation {
+        Isolation::ReadCommitted
+    }
+
+    fn provided_isolation(&self, asked: Isolation) -> Isolation {
+        match asked {
+            Isolation::ReadUncommitted => Isolation::ReadCommitted,
+            // Postgres has no level by that name.
+            Isolation::Snapshot => Isolation::Unknown,
+            other => other,
+        }
+    }
+
+    fn classify(&self, sql: &str, tables: &[String]) -> RawStatement {
+        classify(sql, tables)
+    }
+
+    fn may_change(&self, sql: &str) -> bool {
+        may_change(sql)
+    }
+
+    fn error_aborts_transaction(&self) -> bool {
+        // Any error inside a transaction aborts it: later statements fail
+        // and its `COMMIT` rolls back.
+        true
+    }
+}
+
+/// Whether a raw statement may change data: anything but a plain `SELECT`
+/// (or `WITH`) that calls no function that may write.
+fn may_change(sql: &str) -> bool {
+    let words = sql_words(sql);
+    let select = matches!(words.first().map(|w| w.0.as_str()), Some("SELECT" | "WITH"));
+    let writes = words
+        .iter()
+        .enumerate()
+        .any(|(i, (w, _))| match w.as_str() {
+            // `FOR UPDATE` and `FOR NO KEY UPDATE` lock: a lock the IR does
+            // not know only means fewer interleavings.
+            "UPDATE" => {
+                let before = |n: usize| i.checked_sub(n).map(|j| words[j].0.as_str());
+                before(1) != Some("FOR") && (before(1), before(2)) != (Some("KEY"), Some("NO"))
+            }
+            "INSERT" | "DELETE" | "MERGE" | "CALL" | "DO" | "COPY" | "TRUNCATE" => true,
+            _ => false,
+        });
+    // A function a `SELECT` calls may write (`SELECT close_order($1)`):
+    // only the ones known not to are harmless.
+    let calls = words
+        .iter()
+        .any(|(w, call)| *call && !HARMLESS.contains(&w.as_str()));
+    !(select && !writes && !calls)
+}
+
+/// SQL words followed by `(` that call nothing that writes: keywords and
+/// built-in functions, advisory locks included.
+const HARMLESS: &[&str] = &[
+    "LIMIT",
+    "OFFSET",
+    "BY",
+    "THEN",
+    "ELSE",
+    "WHEN",
+    "CASE",
+    "SELECT",
+    "WITH",
+    "AS",
+    "IN",
+    "VALUES",
+    "EXISTS",
+    "ANY",
+    "ALL",
+    "FROM",
+    "JOIN",
+    "ON",
+    "WHERE",
+    "AND",
+    "OR",
+    "NOT",
+    "OVER",
+    "FILTER",
+    "USING",
+    "CAST",
+    "COALESCE",
+    "NULLIF",
+    "GREATEST",
+    "LEAST",
+    "LOWER",
+    "UPPER",
+    "LENGTH",
+    "CONCAT",
+    "COUNT",
+    "SUM",
+    "MIN",
+    "MAX",
+    "AVG",
+    "NOW",
+    "ROW",
+    "ARRAY",
+    "HASHTEXT",
+    "HASHTEXTEXTENDED",
+    "EXTRACT",
+    "DATE_TRUNC",
+    "PG_ADVISORY_XACT_LOCK",
+    "PG_ADVISORY_XACT_LOCK_SHARED",
+    "PG_ADVISORY_LOCK",
+    "PG_TRY_ADVISORY_XACT_LOCK",
+    "PG_TRY_ADVISORY_LOCK",
+];
+
+/// The words of an SQL text, upper-cased, outside string literals and
+/// quoted identifiers (`"deletedAt"` and `'TODO '` hold no keyword), each
+/// with whether a `(` follows it.
+fn sql_words(sql: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    for c in sql.chars() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+                // A quoted name is a word of its own: `"close_order"(` calls it.
+                out.push(("\"".into(), false));
+            }
+            continue;
+        }
+        if c.is_alphanumeric() || c == '_' {
+            word.extend(c.to_uppercase());
+            continue;
+        }
+        if !word.is_empty() {
+            out.push((std::mem::take(&mut word), false));
+        }
+        if c == '(' {
+            if let Some(last) = out.last_mut().filter(|l| !l.0.is_empty()) {
+                last.1 = true;
+            }
+        } else if c == '\'' || c == '"' {
+            quote = Some(c);
+        } else if !c.is_whitespace() {
+            out.push((String::new(), false));
+        }
+    }
+    if !word.is_empty() {
+        out.push((word, false));
+    }
+    out.retain(|(w, _)| !w.is_empty());
+    out
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Token {
+    Word(String),
+    Quoted(String),
+    Str(String),
+    Param(usize),
+    Punct(char),
+    Concat,
+    Cast,
+}
+
+/// Classifies one raw statement. `tables` are the tracked tables.
+fn classify(text: &str, tables: &[String]) -> RawStatement {
+    let mut tokens = tokenize(text);
+    while tokens.last() == Some(&Token::Punct(';')) {
+        tokens.pop();
+    }
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.eq_ignore_ascii_case(w));
+    let mentioned: Vec<String> = tables
+        .iter()
+        .filter(|table| {
+            tokens.iter().any(|t| match t {
+                Token::Quoted(q) => q == *table,
+                Token::Word(w) => w.eq_ignore_ascii_case(table),
+                _ => false,
+            })
+        })
+        .cloned()
+        .collect();
+
+    let writes: Vec<&str> = ["update", "insert", "delete", "merge", "truncate", "copy"]
+        .into_iter()
+        .filter(|kw| tokens.iter().any(|t| word(t, kw)))
+        .collect();
+    let first = tokens.first();
+    if first.is_some_and(|t| ["call", "do", "execute"].iter().any(|kw| word(t, kw))) {
+        return RawStatement::Anything;
+    }
+    if !writes.is_empty() && !is_locking_select(&tokens) {
+        if mentioned.is_empty() {
+            return RawStatement::Harmless;
+        }
+        let update_only = writes == ["update"] && first.is_some_and(|t| word(t, "update"));
+        return if update_only {
+            RawStatement::Update(mentioned)
+        } else {
+            RawStatement::OtherWrite(mentioned)
+        };
+    }
+    if let Some(lock) = advisory(&tokens) {
+        return lock;
+    }
+    if let Some(at) = tokens.iter().position(|t| word(t, "for")) {
+        if let Some(lock) = row_lock(&tokens, at) {
+            return lock;
+        }
+        if tokens[at..]
+            .iter()
+            .any(|t| word(t, "update") || word(t, "share"))
+        {
+            return RawStatement::OtherLock(
+                "a row lock the extractor cannot read (only `SELECT ... FROM <table> WHERE <unique column> = $n FOR UPDATE` is modeled): left out",
+            );
+        }
+    }
+    if first.is_some_and(|t| word(t, "select") || word(t, "with") || word(t, "values")) {
+        return RawStatement::Harmless;
+    }
+    if mentioned.is_empty() {
+        RawStatement::Harmless
+    } else {
+        RawStatement::OtherWrite(mentioned)
+    }
+}
+
+fn is_locking_select(tokens: &[Token]) -> bool {
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.eq_ignore_ascii_case(w));
+    tokens.first().is_some_and(|t| word(t, "select"))
+        && tokens
+            .windows(2)
+            .any(|w| word(&w[0], "for") && (word(&w[1], "update") || word(&w[1], "no")))
+        && !tokens.iter().any(|t| {
+            ["insert", "delete", "merge", "truncate"]
+                .iter()
+                .any(|kw| word(t, kw))
+        })
+}
+
+fn advisory(tokens: &[Token]) -> Option<RawStatement> {
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.eq_ignore_ascii_case(w));
+    let func = tokens.iter().find_map(|t| match t {
+        Token::Word(w)
+            if w.to_ascii_lowercase().starts_with("pg_")
+                && w.to_ascii_lowercase().contains("advisory") =>
+        {
+            Some(w.to_ascii_lowercase())
+        }
+        _ => None,
+    })?;
+    if func != "pg_advisory_xact_lock" {
+        return Some(RawStatement::OtherLock(
+            "an advisory lock other than `pg_advisory_xact_lock` (session, shared or try variant): left out",
+        ));
+    }
+    // Exactly `SELECT pg_advisory_xact_lock( <key> )`, optionally aliased.
+    if !(tokens.len() >= 4
+        && word(&tokens[0], "select")
+        && word(&tokens[1], &func)
+        && tokens[2] == Token::Punct('('))
+    {
+        return Some(RawStatement::KeyLock(None));
+    }
+    let close = matching(tokens, 2)?;
+    let tail = &tokens[close + 1..];
+    let alias_ok = match tail {
+        [] => true,
+        [Token::Word(a), Token::Word(_) | Token::Quoted(_)] => a.eq_ignore_ascii_case("as"),
+        [Token::Word(_) | Token::Quoted(_)] => true,
+        _ => false,
+    };
+    if !alias_ok {
+        return Some(RawStatement::KeyLock(None));
+    }
+    Some(RawStatement::KeyLock(key_expr(&tokens[3..close])))
+}
+
+/// `hashtext(<concat>)` or `<concat>`, where `<concat>` joins string literals
+/// and parameters with `||`.
+fn key_expr(tokens: &[Token]) -> Option<KeyExpr> {
+    if let [
+        Token::Word(f),
+        Token::Punct('('),
+        inner @ ..,
+        Token::Punct(')'),
+    ] = tokens
+        && matching(tokens, 1) == Some(tokens.len() - 1)
+    {
+        return Some(KeyExpr {
+            func: Some(f.to_ascii_lowercase()),
+            parts: concat(inner)?,
+        });
+    }
+    Some(KeyExpr {
+        func: None,
+        parts: concat(tokens)?,
+    })
+}
+
+fn concat(tokens: &[Token]) -> Option<Vec<KeyItem>> {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    loop {
+        match tokens.get(i)? {
+            Token::Str(s) => parts.push(KeyItem::Text(s.clone())),
+            Token::Param(n) => parts.push(KeyItem::Param(*n)),
+            _ => return None,
+        }
+        i += 1;
+        if tokens.get(i) == Some(&Token::Cast) {
+            // `$1::text`
+            i += 2;
+        }
+        match tokens.get(i) {
+            None => return Some(parts),
+            Some(Token::Concat) => i += 1,
+            Some(_) => return None,
+        }
+    }
+}
+
+fn row_lock(tokens: &[Token], for_at: usize) -> Option<RawStatement> {
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.eq_ignore_ascii_case(w));
+    let lock = &tokens[for_at..];
+    let plain = matches!(lock, [f, u] if word(f, "for") && word(u, "update"));
+    let no_key = matches!(lock, [f, n, k, u] if word(f, "for") && word(n, "no") && word(k, "key") && word(u, "update"));
+    if !(plain || no_key) || !word(tokens.first()?, "select") {
+        return None;
+    }
+    let from = tokens.iter().position(|t| word(t, "from"))?;
+    let where_at = tokens.iter().position(|t| word(t, "where"))?;
+    let table = match &tokens[from + 1..where_at] {
+        [t] | [t, _] | [t, _, _] => ident(t)?,
+        [_, Token::Punct('.'), t, ..] => ident(t)?,
+        _ => return None,
+    };
+    match &tokens[where_at + 1..for_at] {
+        [column, Token::Punct('='), Token::Param(n)]
+        | [Token::Param(n), Token::Punct('='), column] => Some(RawStatement::RowLock {
+            table,
+            column: ident(column)?,
+            param: *n,
+        }),
+        [
+            _,
+            Token::Punct('.'),
+            column,
+            Token::Punct('='),
+            Token::Param(n),
+        ] => Some(RawStatement::RowLock {
+            table,
+            column: ident(column)?,
+            param: *n,
+        }),
+        _ => None,
+    }
+}
+
+fn ident(t: &Token) -> Option<String> {
+    match t {
+        Token::Word(w) => Some(w.clone()),
+        Token::Quoted(q) => Some(q.clone()),
+        _ => None,
+    }
+}
+
+fn matching(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, t) in tokens.iter().enumerate().skip(open) {
+        match t {
+            Token::Punct('(') => depth += 1,
+            Token::Punct(')') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn tokenize(text: &str) -> Vec<Token> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '-' && chars.get(i + 1) == Some(&'-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+        } else if c == '\'' || c == '"' {
+            let mut s = String::new();
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == c {
+                    if chars.get(i + 1) == Some(&c) {
+                        s.push(c);
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                s.push(chars[i]);
+                i += 1;
+            }
+            i += 1;
+            tokens.push(if c == '\'' {
+                Token::Str(s)
+            } else {
+                Token::Quoted(s)
+            });
+        } else if c == '$' && chars.get(i + 1).is_some_and(char::is_ascii_digit) {
+            let start = i + 1;
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let n: String = chars[start..i].iter().collect();
+            tokens.push(Token::Param(n.parse().unwrap_or(0)));
+        } else if c == '|' && chars.get(i + 1) == Some(&'|') {
+            tokens.push(Token::Concat);
+            i += 2;
+        } else if c == ':' && chars.get(i + 1) == Some(&':') {
+            tokens.push(Token::Cast);
+            i += 2;
+        } else if c.is_alphanumeric() || c == '_' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+            {
+                i += 1;
+            }
+            tokens.push(Token::Word(chars[start..i].iter().collect()));
+        } else {
+            tokens.push(Token::Punct(c));
+            i += 1;
+        }
+    }
+    tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_level_postgres_runs_stronger_is_recorded_as_the_one_it_runs() {
+        let pg = &POSTGRES;
+        assert_eq!(pg.default_isolation(), Isolation::ReadCommitted);
+        let provided = |asked| pg.provided_isolation(asked);
+        assert_eq!(
+            provided(Isolation::ReadUncommitted),
+            Isolation::ReadCommitted
+        );
+        assert_eq!(provided(Isolation::ReadCommitted), Isolation::ReadCommitted);
+        assert_eq!(
+            provided(Isolation::RepeatableRead),
+            Isolation::RepeatableRead
+        );
+        assert_eq!(provided(Isolation::Serializable), Isolation::Serializable);
+        assert_eq!(provided(Isolation::Snapshot), Isolation::Unknown);
+        assert_eq!(provided(Isolation::Unknown), Isolation::Unknown);
+    }
+
+    fn tables() -> Vec<String> {
+        vec!["Order".into(), "Ticket".into()]
+    }
+
+    #[test]
+    fn advisory_lock_keys_keep_their_shape() {
+        let class = classify("SELECT pg_advisory_xact_lock(hashtext($1))", &tables());
+        assert_eq!(
+            class,
+            RawStatement::KeyLock(Some(KeyExpr {
+                func: Some("hashtext".into()),
+                parts: vec![KeyItem::Param(1)],
+            }))
+        );
+        let class = classify(
+            "select pg_advisory_xact_lock(hashtext('account:' || $1::text));",
+            &tables(),
+        );
+        assert_eq!(
+            class,
+            RawStatement::KeyLock(Some(KeyExpr {
+                func: Some("hashtext".into()),
+                parts: vec![KeyItem::Text("account:".into()), KeyItem::Param(1)],
+            }))
+        );
+        assert!(matches!(
+            classify("SELECT pg_advisory_lock($1)", &tables()),
+            RawStatement::OtherLock(_)
+        ));
+    }
+
+    #[test]
+    fn for_update_on_a_single_row_is_a_row_lock_and_anything_else_is_not() {
+        assert_eq!(
+            classify(
+                r#"SELECT id FROM "Order" WHERE id = $1 FOR UPDATE"#,
+                &tables()
+            ),
+            RawStatement::RowLock {
+                table: "Order".into(),
+                column: "id".into(),
+                param: 1
+            }
+        );
+        assert!(matches!(
+            classify(
+                r#"SELECT id FROM "Order" WHERE id = $1 AND status = 'PAID' FOR UPDATE"#,
+                &tables()
+            ),
+            RawStatement::OtherLock(_)
+        ));
+        assert!(matches!(
+            classify(
+                r#"SELECT id FROM "Order" WHERE id = $1 FOR UPDATE SKIP LOCKED"#,
+                &tables()
+            ),
+            RawStatement::OtherLock(_)
+        ));
+    }
+
+    #[test]
+    fn writes_to_tracked_tables_are_found_and_others_are_harmless() {
+        assert_eq!(
+            classify(
+                r#"UPDATE "Ticket" SET status = 'CLOSED' WHERE "updatedAt" < now() - interval '7 days'"#,
+                &tables()
+            ),
+            RawStatement::Update(vec!["Ticket".into()])
+        );
+        assert_eq!(
+            classify(r#"DELETE FROM "Order" WHERE id = $1"#, &tables()),
+            RawStatement::OtherWrite(vec!["Order".into()])
+        );
+        assert_eq!(
+            classify(r#"UPDATE "Audit" SET seen = true"#, &tables()),
+            RawStatement::Harmless
+        );
+        assert_eq!(
+            classify(r#"SELECT * FROM "Order""#, &tables()),
+            RawStatement::Harmless
+        );
+        assert_eq!(
+            classify("CALL close_everything()", &tables()),
+            RawStatement::Anything
+        );
+        assert_eq!(
+            classify(
+                r#"WITH _ AS (SELECT pg_advisory_xact_lock(hashtext($1))) UPDATE "Order" SET status = 'CANCELLED' WHERE id = $2"#,
+                &tables()
+            ),
+            RawStatement::OtherWrite(vec!["Order".into()])
+        );
+    }
+}
