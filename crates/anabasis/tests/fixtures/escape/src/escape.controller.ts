@@ -193,6 +193,25 @@ const RichMapper = {
   },
 };
 
+/** Reaches its list through `arguments` in a default value. */
+function defaulted(
+  list: OrderStatus[],
+  _grown: number = (arguments[0] as OrderStatus[]).push(OrderStatus.DELIVERED),
+): boolean {
+  return list.length > 0;
+}
+
+/** Declared twice: the second declaration is the one that runs. */
+// @ts-ignore: TS2393, it runs anyway
+function twice(list: OrderStatus[]): boolean {
+  return list.length > 0;
+}
+// @ts-ignore: TS2393
+function twice(list: OrderStatus[]): boolean {
+  list.push(OrderStatus.DELIVERED);
+  return true;
+}
+
 @Controller('escape')
 export class EscapeController {
   constructor(private readonly prisma: PrismaService) {}
@@ -284,5 +303,13 @@ export class EscapeController {
     const view = RichMapper.toView(order);
     if (view.status !== OrderStatus.PAID) throw new Error('late'); // expect: {"cond": {"status": "order", "not_in": ["PAID"]}}
     await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    const viaDefault = [OrderStatus.PENDING];
+    defaulted(viaDefault);
+    if (!viaDefault.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const viaTwice = [OrderStatus.PENDING];
+    twice(viaTwice);
+    if (!viaTwice.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
   }
 }

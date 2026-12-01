@@ -438,7 +438,13 @@ fn function_at<'a>(p: &Project<'a>, file: FileId, symbol: SymbolId) -> Option<Ca
     match sem.symbol_declaration(symbol).kind() {
         // An overloaded function is declared first by a signature with no
         // body (TypeScript puts the implementation last): nothing is known.
-        AstKind::Function(f) if f.body.is_some() && !sem.scoping().symbol_is_mutated(symbol) => {
+        // A name declared twice (the last declaration wins) or reassigned
+        // is not what its first declaration says.
+        AstKind::Function(f)
+            if f.body.is_some()
+                && !sem.scoping().symbol_is_mutated(symbol)
+                && sem.scoping().symbol_redeclarations(symbol).len() <= 1 =>
+        {
             Some(fn_callee(file, f))
         }
         AstKind::VariableDeclarator(d) if !sem.scoping().symbol_is_mutated(symbol) => {
@@ -648,6 +654,8 @@ fn reads_this_or_arguments(f: &oxc_ast::ast::Function<'_>) -> (bool, bool) {
         }
     }
     let mut v = Reads(false, false);
+    // Default values of parameters run in the function too.
+    walk::walk_formal_parameters(&mut v, &f.params);
     if let Some(body) = &f.body {
         walk::walk_function_body(&mut v, body);
     }
