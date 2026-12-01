@@ -212,6 +212,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                     )),
                                 }
                             }
+                            // A class expression the extractor cannot resolve
+                            // (`cond ? A : B`) may be the home of any class.
+                            if let ProvideDecl::Class(e) = &how
+                                && self.token_of(file, e).is_none()
+                            {
+                                graph.incomplete.push((
+                                    file,
+                                    oxc_span::GetSpan::span(*e),
+                                    "a `useClass` the extractor cannot resolve".into(),
+                                ));
+                            }
                             let token = self.token_of(file, token);
                             token.map(|t| (t, self.provide(file, how)))
                         }
@@ -250,8 +261,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                 }
                 for e in decl.declares {
-                    if let Some(t) = self.token_of(file, e) {
-                        module.declares.push(t);
+                    match self.token_of(file, e) {
+                        Some(t) => module.declares.push(t),
+                        None => graph.incomplete.push((
+                            file,
+                            oxc_span::GetSpan::span(e),
+                            "a controller the extractor cannot resolve".into(),
+                        )),
                     }
                 }
                 // A module class with a static method may build dynamic

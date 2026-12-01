@@ -1089,3 +1089,55 @@ fn a_configured_ambient_client_stays_ambient_whatever_the_module_binds() {
     fs::write(&module, bound).expect("write");
     assert_eq!(ir(dir.path()), factory);
 }
+
+#[test]
+fn a_use_class_the_extractor_cannot_resolve_leaves_the_graph_incomplete() {
+    let app = format!(
+        "{APP_HEAD}
+export class DrySweeper extends Sweeper {{}}
+
+@Module({{
+  providers: [
+    {{ provide: 'SWEEPER', useClass: process.env.DRY ? DrySweeper : Sweeper }},
+    {{ provide: Repo, useClass: ArchivingRepo }},
+  ],
+}})
+export class AppModule {{}}
+
+@Module({{ providers: [Sweeper, {{ provide: Repo, useClass: CancellingRepo }}] }})
+export class ToolsModule {{}}
+"
+    );
+    let body = sweeper_run("use-class-expr", &app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn a_controller_the_extractor_cannot_resolve_leaves_the_graph_incomplete() {
+    let app = r#"import { Controller, Module, Param, Post } from '@nestjs/common';
+import { ArchivingRepo, CancellingRepo, Repo } from './repos.js';
+
+@Controller('sweep')
+export class Sweeper {
+  constructor(private readonly repo: Repo) {}
+
+  @Post(':id')
+  async run(@Param('id') id: string) {
+    await this.repo.close(id);
+  }
+}
+
+export class AdminSweeper extends Sweeper {}
+
+@Module({
+  controllers: [process.env.ADMIN ? AdminSweeper : Sweeper],
+  providers: [{ provide: Repo, useClass: ArchivingRepo }],
+})
+export class AppModule {}
+
+@Module({ controllers: [Sweeper], providers: [{ provide: Repo, useClass: CancellingRepo }] })
+export class ToolsModule {}
+"#;
+    let body = sweeper_run("controller-expr", app);
+    assert!(only_havoc(&body), "{body:#}");
+}

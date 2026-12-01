@@ -729,7 +729,8 @@ framework runs too), for a parameter with a decorator other than `@Inject`, `@Op
 package's `@InjectRepository()` may name another token), for a constructor
 parameter of a parent class when a subclass has a constructor of its own
 (`super(...)` passes it), and when part of the graph cannot be read: a
-spread of providers, an import or export it cannot resolve (an export
+spread of providers, an import, export, `useClass` or controller it
+cannot resolve (an export
 written as `{ provide }` exports its token), a value or factory provider
 whose code calls a function of the project, a class decorator that may declare a
 module the adapter cannot read (an alias or re-export of `@Module`), a
