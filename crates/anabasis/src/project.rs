@@ -16,7 +16,7 @@ use oxc_ast::ast::{
     Program, Statement,
 };
 use oxc_parser::Parser;
-use oxc_resolver::{ResolveOptions, Resolver, TsconfigDiscovery};
+use oxc_resolver::{ResolveError, ResolveOptions, Resolver, TsconfigDiscovery};
 use oxc_semantic::{Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{SourceType, Span};
 
@@ -238,10 +238,22 @@ impl<'a> Project<'a> {
     /// Resolves from a file, not a directory: only then does the resolver
     /// look for the `tsconfig.json` that owns the file (following
     /// `references`, as in a solution-style root, and `extends`, where a
-    /// monorepo keeps its `paths`) and apply its aliases.
+    /// monorepo keeps its `paths`) and apply its aliases. A tsconfig that
+    /// does not load (it extends a package that is not installed, say)
+    /// costs its aliases, not every import of the file.
     fn resolve_at(&self, file: &Path, specifier: &str) -> Option<FileId> {
-        self.resolver
-            .resolve_file(file, specifier)
+        let resolved = match self.resolver.resolve_file(file, specifier) {
+            Err(
+                ResolveError::TsconfigNotFound(_)
+                | ResolveError::TsconfigLoadFailed { .. }
+                | ResolveError::TsconfigCircularExtend(_)
+                | ResolveError::TsconfigSelfReference(_),
+            ) => self
+                .resolver
+                .resolve(file.parent().unwrap_or(&self.root), specifier),
+            other => other,
+        };
+        resolved
             .ok()
             .and_then(|r| r.path().canonicalize().ok())
             .and_then(|p| self.by_path.get(&p).copied())

@@ -108,3 +108,31 @@ fn an_alias_that_does_not_resolve_is_still_not_covered() {
         .collect();
     assert_eq!(uncovered, want);
 }
+
+#[test]
+fn a_tsconfig_that_does_not_load_costs_its_aliases_not_its_relative_imports() {
+    let tmp = TempDir::new("monorepo-broken-extends");
+    copy_project(&case(), &tmp.0);
+    // A package config extending a preset that is not installed.
+    edit(
+        &tmp.0.join("libs/payments/tsconfig.json"),
+        r#""extends": "../../tsconfig.base.json","#,
+        r#""extends": "@tsconfig/not-installed/tsconfig.json","#,
+    );
+    let ir = anabasis::extract(&tmp.0).unwrap_or_else(|e| panic!("{e:?}"));
+    // The library's barrel still reaches its service by a relative path, so
+    // every route reaches its calls; only `@shop/db`, an alias, is lost
+    // there, and each call is "anything may happen" at its line.
+    assert!(
+        ir.processes.iter().all(|p| !p.body.is_empty()),
+        "{:?}",
+        ir.processes
+    );
+    let lines: BTreeSet<u32> = ir
+        .uncovered
+        .iter()
+        .inspect(|u| assert!(u.why.contains("cannot tell which client"), "{}", u.why))
+        .map(|u| u.at.line)
+        .collect();
+    assert_eq!(lines, BTreeSet::from([9, 13, 22, 26, 31, 39]));
+}
