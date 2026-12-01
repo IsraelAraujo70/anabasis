@@ -68,7 +68,7 @@ pub fn run(dir: &Path, checker: Checker, format: Format) -> Result<Infallible, E
 
 enum Outcome {
     Checked {
-        report: Report,
+        report: Box<Report>,
         checked: Vec<String>,
     },
     Failed(Error),
@@ -76,15 +76,22 @@ enum Outcome {
 
 fn cycle(root: &Path, checker: &Checker, baseline: &mut Baseline) -> Outcome {
     let run = || -> Result<check::Incremental, Error> {
-        let crate::Loaded { ir, config, .. } = crate::load(root)?;
+        let crate::Loaded {
+            ir,
+            config,
+            functions,
+            ..
+        } = crate::load(root)?;
         let opts = crate::options(checker.clone(), &config, None)?;
-        check::check_since(&ir, &opts, baseline)
+        let mut result = check::check_since(&ir, &opts, baseline)?;
+        functions.annotate(&mut result.report);
+        Ok(result)
     };
     match run() {
         Ok(result) => {
             *baseline = result.baseline;
             Outcome::Checked {
-                report: result.report,
+                report: Box::new(result.report),
                 checked: result.checked,
             }
         }

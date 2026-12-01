@@ -47,6 +47,26 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
+/// Copies the project at `from` (a corpus twin) to `to`, without
+/// `node_modules` or the generated Prisma client.
+pub fn copy_project(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap_or_else(|e| panic!("{}: {e}", to.display()));
+    for entry in fs::read_dir(from).unwrap_or_else(|e| panic!("{}: {e}", from.display())) {
+        let entry = entry.expect("a directory entry");
+        let name = entry.file_name();
+        if name == "node_modules" || name == "generated" {
+            continue;
+        }
+        let path = entry.path();
+        let target = to.join(&name);
+        if entry.file_type().expect("a file type").is_dir() {
+            copy_project(&path, &target);
+        } else {
+            fs::copy(&path, &target).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        }
+    }
+}
+
 /// Replaces the only occurrence of `from` in `file` with `to`.
 pub fn edit(file: &Path, from: &str, to: &str) {
     edits(file, &[(from, to)]);
