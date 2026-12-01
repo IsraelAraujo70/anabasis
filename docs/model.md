@@ -437,7 +437,9 @@ The runs of a process are interchangeable: a model starts every run idle,
 and no action names one. So are the slots and the ids of a model of several
 rows. `[check] symmetry` (on by default) declares them so (`SYMMETRY`, the
 permutations of each process's runs, of the slots and of the ids, all at
-once), and the checker keeps one state per permutation. No event and no
+once), and the checker keeps one state per permutation (the variables
+outside the fingerprint hold text, so they never split one:
+[Running the checker](#running-the-checker)). No event and no
 constant names a run, a slot or an id, so every event a permuted state has,
 the original has too. everystate and TLC give the same verdicts and the same
 state counts with it (`tests/model.rs`, and the corpus suite runs with it).
@@ -448,8 +450,8 @@ explored), 2 concurrent runs of each process, everystate:
 
 | Rows | Without symmetry | With symmetry | Factor |
 |---|---|---|---|
-| 2 | 4,548 states | 737 states | 6.2 |
-| 3 | 1,060,410 states (114 s) | 20,592 states (11.6 s) | 51.5 |
+| 2 | 4,548 states | 689 states | 6.6 |
+| 3 | 1,060,410 states (114 s) | 20,352 states (11.6 s) | 52.1 |
 
 Case `30-job-batch-complete` (#40) does not land on this model: its
 promises count related rows, and their models hold one Batch row and
@@ -951,18 +953,87 @@ the IR to carry them first (see the decision table in `plan.md`).
 
 ## Running the checker
 
-The promises are not TLA+ properties. A step that does something new records
-it in the variable `event`: a transition that breaks a promise, the first time
-a status is reached, the first transition out of a status. The only invariant
-is `event = {}`. A run of the checker stops at the first such step, with the
-shortest trace to it; anabasis adds what it found to `Seen` (a module of its
-own) and runs the checker again, until a run explores the whole state space
-and finds nothing new. That gives every offending transition at every write,
-each with a trace, from any checker that checks invariants.
+The promises are not TLA+ properties. A step records what it does in the
+variable `event`: a transition that breaks a promise, a status reached, a
+way out of a status.
 
-The fingerprint (`VIEW`) is every variable but `step`, which only says which
-action ran and is there to translate the trace. A state with an event differs
-from every state without one, so no event is lost to the fingerprint.
+A user promise is first *probed*: the only invariant is `event = {}`, with
+`event` in the fingerprint, and the run stops at the first step that does
+an event. A promise that holds has no such step, so the probe explores
+everything and the check ends there, in one run that keeps no trace. A
+model of an entity's built-in promises always has events (the statuses it
+reaches) and skips the probe.
+
+When there is an event, one run of the checker explores the whole state
+space, and the action constraint `Report`, which every step goes through (to a
+state seen before too), prints the events of the step that no earlier step
+did, with the states from the initial one to it. The run keeps those states
+in `trail`, a ghost variable outside the fingerprint, and register 1
+(`TLCSet`) holds the events printed so far. That gives every offending
+transition at every write, each with a shortest trace, from one run of any
+checker that has an action constraint and `PrintT` (#91).
+
+The fingerprint (`VIEW`) is every variable but `step` (which action ran),
+`event` (what it did) and `trail`. A step that does an event into a state
+seen before still goes through `Report`, so no event is lost to the
+fingerprint.
+
+A step that only exists to report is not followed further: a value
+computed outside the range, a count code anabasis cannot follow left at any
+value, a message with no free slot. Such a step is taken only when it does
+an event, carries `Halt` in `event`, and `Report` drops the state once it
+printed what was new. Its guard reads the event set with `Halt` in it
+(`ev` never holds `Halt`, so `ev ∪ {Halt} # {Halt}` is `ev # {}`), so the
+condition is evaluated once per step: a checker does not keep a `LET`'s
+value, and this is where the time of a step goes.
+
+A promise with a field only a filter brought in may be checked again
+without it ([refinement](#refinement), the wider model). Which model is
+kept, and its refinement, read only the events, so these runs print the
+events without keeping `trail`, and the model that is kept runs once more
+with it for the traces.
+
+With symmetry, the checker picks which permutation of a state stands for
+it by comparing every variable, those outside the fingerprint too. A
+variable outside it that a permutation changes could then make two
+permutations of one state count as two states. So no variable outside the
+fingerprint holds a run: `trail` holds the states as text (`ToString`), and
+`step` the run's number (`RunNo`).
+
+**Before #91** the only invariant was `event = {}`, with `event` in the
+fingerprint: a run stopped at the first step that did an event no earlier
+run found, anabasis added it to a module `Seen`, and ran again until a run
+found nothing. A run stops at the first step, in the order the checker
+explores, that does an event not in `Seen`; that step is the first step
+that does the event at all (an earlier one would have stopped the run), and
+the steps explored before it are the ones the single run explores before
+it. So one run reports the same events with the same counterexamples, and
+`one_run_reports_what_the_rerun_loop_finds` (`check/run.rs`) checks it on
+every model of the corpus against that loop.
+
+The state counts changed on 8 of the 66 corpus projects (cases 28, 29, 30
+and 36), all down: case 28's `one-active-hold-per-seat`, fixed, 737 to 689
+states; case 30's `Job`, 21 to 20. Before, `step` held the run as a model
+value, so two permutations of a state reached by different runs could count
+twice. Every verdict, place, transition and counterexample of the corpus is
+the same as before, on everystate and on TLC.
+
+### Speed
+
+`check` checks its models (an entity's built-in promises, each user
+promise) side by side: as many at once as there are cores and, on Linux,
+2 GB of available memory for each (`ANABASIS_JOBS` sets the number). Each
+checker runs on one worker: everystate evaluates `TLCGet` (the budget of
+distinct states) and `PrintT` and `TLCSet` (`Report`) in its sequential
+search, so more workers only cost (12.5 s with 4 against 11.4 s with 1 on
+the probe of case 28's fixed twin with 3 rows). TLC gets a heap of 1.5 GB.
+
+Checker runs on the corpus (66 projects, 110 models) went from 441 to 145:
+from 1 to 16 per model (4.0 on average; 11 for case 02's `Order`) to 1 (76
+models: every entity, and every promise that holds) or 2 (33 promises with
+a violation; 3 for the one that [refinement](#refinement) checks again).
+The time a project of production size takes is under
+[Performance](#performance).
 
 everystate runs the models (`-json`); TLC (`tla2tools.jar`) is the reference,
 and the tests check that both give the same verdicts, places, transitions and
@@ -1016,11 +1087,23 @@ summary has the time.
 | When | Time | Checker runs | Machine |
 |---|---|---|---|
 | #92, before #91 (one worker, a run per event) | 58–72 s (4 runs: 67.0, 58.3, 62.6, 71.9) | 368 | 4 vCPU sandbox |
-| after #91 | to be measured when #91 is on main | | |
+| #92, before #91, GitHub runner | 97.0 s | 368 | `ubuntu-latest`, 4 vCPU |
+| after #91, GitHub runner | 29.2 s and 35.5 s (one run on each of two pushes) | 168 | `ubuntu-latest`, 4 vCPU |
+| before #91, Boat sandbox on 4 CPUs (`taskset`) | median 54.8 s (5 runs: 53.6 to 55.6) | 368 | 8 vCPU, load 1 to 3 |
+| after #91, same sandbox, runs interleaved with the line above | median 14.7 s (5 runs: 14.4 to 15.4) | 168 | 8 vCPU, load 1 to 3 |
 
-Most of it is the four models of a promise over two rows, 11 to 12 s each:
-their first exploration carries the amount the filters brought in, then the
-promise is checked again without it (the note says so).
+Every run gives the planted verdicts (the job fails otherwise). Before
+#91 the check runs on one core (CPU 97%) and its time is the sum of its
+100 models; most of it is the four models of a promise over two rows, 10 to
+12 s each: their first exploration carries the amount the filters brought
+in, then the promise is checked again without it (the note says so). After
+#91 the models run side by side (CPU 331% of 400%): the floor is the
+largest of the longest model (10.3 s) and the CPU of all of them over 4
+cores (49.6 s / 4 = 12.4 s), so 14.7 s is 3.7 times faster, under the
+4 times the cores allow. The CPU of all models went down too (58.4 s to
+49.6 s): one run per model instead of one per event. On the GitHub runner
+those four models take about 26 s each when they run together, against 10 s
+in the sandbox.
 
 ## Checking again only what changed
 

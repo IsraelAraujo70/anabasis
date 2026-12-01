@@ -15,7 +15,7 @@ mod value;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, fs};
 
@@ -473,24 +473,20 @@ pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremen
     let mut unchanged = Vec::new();
     let mut checked = Vec::new();
     let mut baseline = Baseline::default();
-    for slice in slices_with(ir, opts.instances, opts.values, opts.rows, opts.symmetry) {
-        let slice = slice.budgeted(&opts.budget);
+    let all: Vec<Slice> = slices_with(ir, opts.instances, opts.values, opts.rows, opts.symmetry)
+        .into_iter()
+        .map(|slice| slice.budgeted(&opts.budget))
+        .collect();
+    let changed: Vec<&Slice> = all.iter().filter(|slice| !reusable(since, slice)).collect();
+    let mut fresh =
+        check_slices(&changed, &opts.checker, &dir.path, &opts.budget, end)?.into_iter();
+    for slice in all {
         let key = slice.key();
         let report = match since.entries.get(&key) {
-            // A model too large then may fit now (a larger budget, or
-            // time the other models no longer take): never reused.
-            Some((earlier, report))
-                if *earlier == slice && !report.as_ref().is_some_and(SliceReport::too_large) =>
-            {
-                report.clone()
-            }
+            Some((_, report)) if reusable(since, &slice) => report.clone(),
             _ => {
                 checked.push(key.clone());
-                let budget = run::Budget {
-                    states: opts.budget.states,
-                    deadline: end.min(Instant::now() + Duration::from_secs(opts.budget.seconds)),
-                };
-                Some(check_slice(&slice, &opts.checker, &dir.path, budget)?)
+                fresh.next()
             }
         };
         match &report {
@@ -525,6 +521,117 @@ pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremen
     })
 }
 
+/// Whether `since` has `slice`'s report to keep. A model too large then may
+/// fit now (a larger budget, or time the other models no longer take): never
+/// reused.
+fn reusable(since: &Baseline, slice: &Slice) -> bool {
+    matches!(
+        since.entries.get(&slice.key()),
+        Some((earlier, report))
+            if earlier == slice && !report.as_ref().is_some_and(SliceReport::too_large)
+    )
+}
+
+/// How many models are checked at once: `ANABASIS_JOBS`, else one per core
+/// as long as each gets [`run::MEMORY_PER_CHECKER_MB`] of the memory
+/// available now (Linux; elsewhere one per core).
+fn jobs(cores: usize) -> usize {
+    if let Some(n) = env::var("ANABASIS_JOBS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+    {
+        return n;
+    }
+    let available_mb = fs::read_to_string("/proc/meminfo").ok().and_then(|text| {
+        text.lines()
+            .find_map(|l| l.strip_prefix("MemAvailable:"))
+            .and_then(|rest| {
+                rest.trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .map(|kb| kb / 1024)
+    });
+    match available_mb {
+        Some(mb) => cores.min((mb / run::MEMORY_PER_CHECKER_MB).max(1) as usize),
+        None => cores,
+    }
+}
+
+/// Checks `slices` in parallel, [`jobs`] at a time. Each model's deadline
+/// starts when it does, and none goes past `end`, the whole check's.
+fn check_slices(
+    slices: &[&Slice],
+    checker: &Checker,
+    dir: &Path,
+    budget: &Budget,
+    end: Instant,
+) -> Result<Vec<SliceReport>, Error> {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // Two models whose names spell the same module would write the same
+    // files: then one at a time.
+    let mut modules = BTreeSet::new();
+    let distinct = slices.iter().all(|slice| {
+        // Lowercase: on a filesystem that ignores case, two names that
+        // differ only in case are one file.
+        modules.insert(
+            tla::module_name_of(
+                &slice.entity().name,
+                slice.promise().map(|p| p.name.as_str()),
+            )
+            .to_ascii_lowercase(),
+        )
+    });
+    let threads = if distinct { jobs(cores) } else { 1 }
+        .min(slices.len())
+        .max(1);
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let mut results: Vec<Option<Result<SliceReport, Error>>> =
+        std::iter::repeat_with(|| None).take(slices.len()).collect();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    while !failed.load(Ordering::Relaxed) {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(slice) = slices.get(i) else { break };
+                        let budget = run::Budget {
+                            states: budget.states,
+                            deadline: end.min(Instant::now() + Duration::from_secs(budget.seconds)),
+                        };
+                        let report = check_slice(slice, checker, dir, budget);
+                        if report.is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                        }
+                        done.push((i, report));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for handle in handles {
+            for (i, report) in handle.join().expect("a check thread panicked") {
+                results[i] = Some(report);
+            }
+        }
+    });
+    // The first error in the slices' order; slices after a failure may not
+    // have run.
+    let mut out = Vec::with_capacity(slices.len());
+    for result in results {
+        match result {
+            Some(report) => out.push(report?),
+            None => break,
+        }
+    }
+    Ok(out)
+}
+
 fn check_slice(
     slice: &Slice,
     checker: &Checker,
@@ -543,8 +650,12 @@ fn check_slice(
             slice.rows,
         );
         model.symmetry = slice.symmetry;
+        // With a field only a filter brought in, this model may be dropped
+        // for a wider one (below): which one, and its refinement, read only
+        // the events, so its traces wait until it is kept.
+        let sliced = !model.sliced.is_empty();
         let (mut exploration, mut refinements, mut given_up) =
-            explore_refined(&mut model, dir, checker, promise, budget)?;
+            explore_refined(&mut model, dir, checker, promise, budget, !sliced)?;
         // A field only a filter brought in (a version counter) may leave the
         // range, and a value out of the range is not followed: the steps
         // after it would be lost. Then the promise is checked again without
@@ -567,7 +678,14 @@ fn check_slice(
             );
             model.symmetry = slice.symmetry;
             (exploration, refinements, given_up) =
-                explore_refined(&mut model, dir, checker, promise, budget)?;
+                explore_refined(&mut model, dir, checker, promise, budget, true)?;
+        } else if sliced && exploration.over.is_none() && !exploration.found.is_empty() {
+            // Kept: its traces, from the model as refinement left it.
+            let traced = run::explore(&model, dir, checker, budget, true)
+                .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
+            exploration.runs += traced.runs;
+            exploration.over = traced.over;
+            exploration.found = traced.found;
         }
         if let Some(over) = exploration.over {
             let mut report =
@@ -609,7 +727,7 @@ fn check_slice(
         1,
     );
     model.symmetry = slice.symmetry;
-    let exploration = run::explore(&model, dir, checker, budget)
+    let exploration = run::explore(&model, dir, checker, budget, true)
         .map_err(|e| miette!("checking {}: {e}", entity.name))?;
     let unguarded = guarded::unguarded(&slice.ir.processes, entity);
     let mut report =
@@ -629,6 +747,7 @@ fn explore_refined(
     checker: &Checker,
     promise: &UserPromise,
     budget: run::Budget,
+    traces: bool,
 ) -> Result<(run::Exploration, Vec<report::Refinement>, Option<String>), Error> {
     // Refinement (`docs/model.md`): a violation only an uncommitted value
     // outside the followed range raised may be a run the model stopped
@@ -637,7 +756,7 @@ fn explore_refined(
     // value at all: a stop there could hide what the run does next, which
     // the unrefined model covered by its violation. Otherwise, after at
     // most `MAX_REFINEMENTS` rounds, the unrefined verdict stands.
-    let mut first = run::explore(model, dir, checker, budget)
+    let mut first = run::explore(model, dir, checker, budget, traces)
         .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
     if first.over.is_some() {
         return Ok((first, Vec::new(), None));
@@ -657,7 +776,7 @@ fn explore_refined(
             at: suspects.clone(),
         });
         model.follow = to;
-        match run::explore(model, dir, checker, budget) {
+        match run::explore(model, dir, checker, budget, traces) {
             Err(e) => {
                 // The first line only: the rest is the checker's output.
                 failed = Some(e.to_string().lines().next().unwrap_or("").to_owned());

@@ -58,7 +58,8 @@ impl fmt::Display for ParseError {
     }
 }
 
-pub fn parse(text: &str) -> Result<Value, ParseError> {
+#[cfg(test)]
+fn parse(text: &str) -> Result<Value, ParseError> {
     let mut p = Parser {
         s: text.as_bytes(),
         i: 0,
@@ -69,6 +70,16 @@ pub fn parse(text: &str) -> Result<Value, ParseError> {
         return Err(p.err("trailing text"));
     }
     Ok(v)
+}
+
+/// The value `text` starts with, and the length of its text.
+pub fn parse_prefix(text: &str) -> Result<(Value, usize), ParseError> {
+    let mut p = Parser {
+        s: text.as_bytes(),
+        i: 0,
+    };
+    let v = p.value()?;
+    Ok((v, p.i))
 }
 
 struct Parser<'s> {
