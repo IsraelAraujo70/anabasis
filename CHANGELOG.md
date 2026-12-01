@@ -28,8 +28,8 @@ No format changes: the IR stays at its version, the split uses opaque `if`s.
   names; a plain `break` passes labeled blocks by.
 - A default (`x = f()` in a parameter or a destructuring) runs, under an
   opaque `if`, on any value that may be `undefined`, an input included.
-- An array of a constant table changed through an exported alias, or by a
-  callback that receives it (`forEach`, `map`), makes the table untrusted.
+- An array a callback receives (`forEach`, `map`) may be changed by it:
+  objects passed that way are no longer trusted.
 
 ## 0.7.0
 
