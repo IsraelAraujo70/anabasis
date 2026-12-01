@@ -274,6 +274,15 @@ No format changes: the IR stays at its version, the split uses opaque `if`s.
   run took writes the row no more), checked on an abstract clock that only
   moves forward. Corpus case `40-job-lease`.
 
+## 0.7.2
+
+The npm platform packages are scoped, `@israelaraujo70/anabasis-<platform>`:
+npm's spam filter refused the name `anabasis-win32-x64`, so 0.7.1 never got
+its `anabasis` package on npm (four of its platform packages did, unscoped,
+and stay there unused). Users still run `npm install anabasis`. The release
+workflow no longer checks the crates.io token against `/api/v1/me`, which
+answers 403 to every scoped API token, valid or not.
+
 ## 0.7.1
 
 The first release that reaches crates.io and npm. 0.7.0 built and was

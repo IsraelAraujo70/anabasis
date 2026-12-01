@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Makes the npm tarballs: one `anabasis-<platform>` package per binary, and
+// Makes the npm tarballs: one `@israelaraujo70/anabasis-<platform>` package per
+// binary (scoped: npm's spam filter refuses some unscoped names), and
 // the `anabasis` package that depends on them.
 //
 //   node npm/scripts/pack.mjs --binaries <dir> --out <dir> [--only <platform>]...
@@ -76,10 +77,10 @@ for (const { platform, name, file } of verified) {
   fs.copyFileSync(path.join(root, 'LICENSE'), path.join(dir, 'LICENSE'));
   fs.writeFileSync(
     path.join(dir, 'README.md'),
-    `# anabasis-${platform}\n\nThe \`anabasis\` binary for ${platform} (${targets[platform]}). Install \`anabasis\`, not this package.\n`,
+    `# @israelaraujo70/anabasis-${platform}\n\nThe \`anabasis\` binary for ${platform} (${targets[platform]}). Install \`anabasis\`, not this package.\n`,
   );
   const manifest = {
-    name: `anabasis-${platform}`,
+    name: `@israelaraujo70/anabasis-${platform}`,
     version,
     description: `The anabasis binary for ${platform}`,
     license: pkg.license,
