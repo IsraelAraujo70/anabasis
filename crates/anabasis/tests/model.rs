@@ -119,12 +119,14 @@ fn offending(report: &Report, promise: Promise) -> Vec<(u32, String)> {
         for p in e.promises.iter().filter(|p| p.promise == promise) {
             for f in &p.findings {
                 match f {
-                    Finding::Write { at, transitions } => {
+                    Finding::Write {
+                        at, transitions, ..
+                    } => {
                         for t in transitions {
                             out.push((at.line, format!("{} -> {}", t.from, t.to)));
                         }
                     }
-                    Finding::Unguarded { at } => out.push((at.line, String::new())),
+                    Finding::Unguarded { at, .. } => out.push((at.line, String::new())),
                     Finding::State { state, .. } => out.push((0, state.clone())),
                 }
             }

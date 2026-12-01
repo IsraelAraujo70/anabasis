@@ -389,6 +389,7 @@ pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremen
             since: None,
             notes: Vec::new(),
             uncovered: ir.uncovered.clone(),
+            baseline: None,
         },
         checked,
         baseline,

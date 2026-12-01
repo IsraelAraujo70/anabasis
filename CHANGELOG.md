@@ -16,9 +16,9 @@ a change to a format's version is always listed here, under **Formats**.
   `create` and a write set relations in `set`; a `read` carries `match`
   and `exact`; a promise over two rows carries `rows`, and its field terms
   `row`. See [`ir.md`](docs/ir.md#what-changed-from-v5-and-why).
-- Check report **v2**: every entity and user promise report gains `growth`
+- Check report **v3**: every entity and user promise report gains `growth`
   (row bound, symmetry, local states per run of each process).
-- Watch line **v2**: it holds a check report v2.
+- Watch line **v2**: it holds a check report v3.
 
 **Added**
 
@@ -31,6 +31,28 @@ a change to a format's version is always listed here, under **Formats**.
   `28-booking-seats` goes from 1,060,410 to 20,592 states with 3 rows.
 - The report says where the states grew.
 - Corpus case `28-booking-seats`.
+
+### v1.x, baseline of known findings (#47)
+
+**Formats**
+
+- The check report goes to **2**: write findings, unguarded writes and
+  user-promise findings carry `function`, the chain of named functions that
+  holds the write; with a baseline, a top-level `baseline` (`file`, `known`, `new`,
+  `stale`) and a `baseline` mark (`known` or `new`) on each transition and
+  finding.
+- New file format, `anabasis.baseline.toml`, version **1** (`baseline`).
+- SARIF: every `error` result has `partialFingerprints["anabasisFinding/v1"]`,
+  its name without the line and its rank among results of that name; with a baseline, `baselineState` and an
+  `external` suppression on known results.
+
+**Added**
+
+- `anabasis.baseline.toml` and `check --update-baseline`: `check` exits 0
+  while only accepted findings remain and 1 on a new one, and the report
+  still lists the known ones. A finding is named by promise, entity, file,
+  function and transition, without its line. See
+  [`docs/formats.md`](docs/formats.md#the-baseline-of-known-findings).
 
 ### v1.x, declared assumptions about providers (#22)
 
