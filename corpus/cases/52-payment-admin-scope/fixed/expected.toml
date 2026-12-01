@@ -1,0 +1,27 @@
+# What `anabasis check` must report for this project, with the scope its
+# anabasis.toml declares. The corpus tests check every `line` and `snippet`
+# against the source, so they cannot drift. Without the scope, the back
+# office override breaks terminal-is-final and transition-is-guarded on both
+# twins (tests/scope.rs).
+
+[[uncovered]]
+file = "src/admin/admin-payments.service.ts"
+line = 23
+snippet = "return await this.prisma.payment.update({"
+why = "The status comes from the request body (`override.status as PaymentStatus`): any status. The write is out of the declared scope, so no verdict reads it, and the report lists AdminPaymentsController.overrideStatus as an excluded writer."
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

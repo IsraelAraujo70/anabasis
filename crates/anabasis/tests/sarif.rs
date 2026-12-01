@@ -220,10 +220,26 @@ fn complete(log: &Value, prefix: &str, name: &str) {
     // so code scanning shows it when every promise holds.
     for (group, at) in [("entities", "at"), ("promises", "at")] {
         for x in report[group].as_array().unwrap_or(&vec![]) {
-            let notes: Vec<&str> = x["notes"]
+            let mut notes: Vec<String> = x["notes"]
                 .as_array()
-                .map(|n| n.iter().filter_map(Value::as_str).collect())
+                .map(|n| {
+                    n.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
                 .unwrap_or_default();
+            // A declared scope (#102) is a caveat on every verdict: its
+            // counts and each entry point it left out.
+            if let Some(scope) = x.get("scope") {
+                notes.push(format!(
+                    "the verdicts are for the {} entry point(s) in scope; {} are out of scope",
+                    scope["in_scope"], scope["out_of_scope"]
+                ));
+                for e in scope["excluded"].as_array().expect("excluded") {
+                    notes.push(format!(": {} (", e["process"].as_str().expect("process")));
+                }
+            }
             if notes.is_empty() {
                 continue;
             }
@@ -232,7 +248,7 @@ fn complete(log: &Value, prefix: &str, name: &str) {
             let r = find("caveat", &x[at], &|r| {
                 r["message"]["text"]
                     .as_str()
-                    .is_some_and(|m| notes.iter().all(|n| m.contains(n)))
+                    .is_some_and(|m| notes.iter().all(|n| m.contains(n.as_str())))
             });
             assert_eq!(r["level"], "note", "{name}");
         }

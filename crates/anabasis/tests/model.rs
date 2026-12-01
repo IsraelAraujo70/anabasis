@@ -86,6 +86,7 @@ fn run(ir: &Ir, checker: Checker) -> Report {
             rows: check::DEFAULT_ROWS,
             symmetry: check::DEFAULT_SYMMETRY,
             budget: check::Budget::HOUR,
+            scope: check::Scope::default(),
             out: None,
         },
     )
@@ -377,6 +378,7 @@ fn havoc_only_processes_do_not_grow_the_model() {
                 rows: check::DEFAULT_ROWS,
                 symmetry: check::DEFAULT_SYMMETRY,
                 budget: check::Budget::HOUR,
+                scope: check::Scope::default(),
                 out: Some(dir.clone()),
             },
         )
@@ -1320,6 +1322,7 @@ fn a_promise_no_row_in_the_range_keeps_is_an_error() {
             rows: check::DEFAULT_ROWS,
             symmetry: check::DEFAULT_SYMMETRY,
             budget: check::Budget::HOUR,
+            scope: check::Scope::default(),
             out: None,
         },
     );
@@ -1587,6 +1590,7 @@ fn a_literal_at_the_edge_of_a_wide_declared_range_is_covered() {
             rows: check::DEFAULT_ROWS,
             symmetry: check::DEFAULT_SYMMETRY,
             budget: check::Budget::HOUR,
+            scope: check::Scope::default(),
             out: None,
         },
     )
@@ -2351,6 +2355,7 @@ fn rows_check(ir: &Ir, rows: u32, symmetry: bool) -> (Report, Vec<(String, Verdi
                 rows,
                 symmetry,
                 budget: check::Budget::HOUR,
+                scope: check::Scope::default(),
                 out: std::env::var_os("ANABASIS_OUT").map(Into::into),
             },
         )
@@ -5436,6 +5441,7 @@ fn a_count_no_term_stands_for_is_any_value_each_time() {
                 rows: check::DEFAULT_ROWS,
                 symmetry: check::DEFAULT_SYMMETRY,
                 budget: check::Budget::HOUR,
+                scope: check::Scope::default(),
                 out: None,
             },
         )
