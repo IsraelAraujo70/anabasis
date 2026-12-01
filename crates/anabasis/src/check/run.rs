@@ -273,22 +273,26 @@ fn output_until(cmd: &mut Command, deadline: Instant) -> std::io::Result<Option<
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
-    Ok(status.map(|status| Output {
+    // Past the deadline the output is not read: a process the kill missed
+    // may hold the pipes open, so the threads are left to it.
+    let Some(status) = status else {
+        return Ok(None);
+    };
+    Ok(Some(Output {
         status,
-        stdout,
-        stderr,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
     }))
 }
 
 /// Kills the process `pid` and every process it started.
 fn kill_tree(pid: u32) {
-    // The process group `output_until` gave it.
+    // The process group `output_until` gave it, with the shell's own
+    // `kill` (slim images have no `kill` program); `dash` takes no `--`.
     #[cfg(unix)]
     let mut kill = {
-        let mut c = Command::new("kill");
-        c.args(["-KILL", "--", &format!("-{pid}")]);
+        let mut c = Command::new("sh");
+        c.args(["-c", "kill -KILL -\"$1\"", "sh", &pid.to_string()]);
         c
     };
     #[cfg(windows)]
@@ -526,6 +530,25 @@ mod tests {
         assert!(out.is_none());
         assert!(
             start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// A process that left the group (`setsid`) survives the kill and holds
+    /// the pipes: the deadline still ends the wait.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_out_of_the_group_does_not_hold_the_run() {
+        let start = Instant::now();
+        let out = output_until(
+            Command::new("sh").args(["-c", "setsid sleep 3 & wait"]),
+            start + Duration::from_millis(200),
+        )
+        .expect("sh runs");
+        assert!(out.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
             "{:?}",
             start.elapsed()
         );

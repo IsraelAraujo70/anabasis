@@ -118,7 +118,10 @@ pub fn check_entities(
         ..
     } = load(dir)?;
     let opts = options(checker, &config, out)?;
-    let slices = check::slices(&ir, opts.instances, opts.values);
+    let slices: Vec<check::Slice> = check::slices(&ir, opts.instances, opts.values)
+        .into_iter()
+        .map(|s| s.budgeted(&opts.budget))
+        .collect();
     let known: std::collections::BTreeSet<&str> =
         slices.iter().map(|s| s.entity().name.as_str()).collect();
     if let Some(unknown) = names.iter().find(|n| !known.contains(n.as_str())) {
@@ -164,7 +167,11 @@ pub fn check_changed(
         Some(why) => Err(miette!("{why}")),
         None => load(&base.project).and_then(|Loaded { ir, config, .. }| {
             let opts = options(opts.checker.clone(), &config, None)?;
-            let slices = check::slices(&ir, opts.instances, opts.values);
+            // The base's budget: a slice under another budget is checked.
+            let slices = check::slices(&ir, opts.instances, opts.values)
+                .into_iter()
+                .map(|s| s.budgeted(&opts.budget))
+                .collect();
             Ok(check::Baseline::unchecked(slices))
         }),
     };

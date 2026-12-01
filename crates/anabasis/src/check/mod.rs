@@ -142,9 +142,20 @@ pub struct Slice {
     /// Rows of the entity, for a promise over two rows; 1 otherwise.
     rows: u32,
     symmetry: bool,
+    /// The budget's limits (seconds, total, states): a model over one budget
+    /// may fit another, or a pass under one may be over another.
+    budget: (u64, u64, u64),
 }
 
 impl Slice {
+    /// The slice checked under `budget`.
+    pub fn budgeted(self, budget: &Budget) -> Slice {
+        Slice {
+            budget: (budget.seconds, budget.total, budget.states),
+            ..self
+        }
+    }
+
     pub fn entity(&self) -> &Entity {
         &self.ir.entities[0]
     }
@@ -245,6 +256,7 @@ pub fn slices_with(
                 values: None,
                 rows: 1,
                 symmetry,
+                budget: (0, 0, 0),
             }
         })
         .collect();
@@ -346,6 +358,7 @@ pub fn slices_with(
             values: Some(values),
             rows: model.rows,
             symmetry,
+            budget: (0, 0, 0),
         });
     }
     out
@@ -461,6 +474,7 @@ pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremen
     let mut checked = Vec::new();
     let mut baseline = Baseline::default();
     for slice in slices_with(ir, opts.instances, opts.values, opts.rows, opts.symmetry) {
+        let slice = slice.budgeted(&opts.budget);
         let key = slice.key();
         let report = match since.entries.get(&key) {
             // A model too large then may fit now (a larger budget, or

@@ -167,6 +167,11 @@ fn a_model_too_large_is_checked_again_next_time() {
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert!(!again.report.too_large());
     assert_eq!(again.checked.len(), first.checked.len());
+    // A pass under one budget is not one under a smaller budget.
+    let tighter = check::check_since(&ir, &opts(states(3)), &again.baseline)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(tighter.report.too_large());
+    assert_eq!(tighter.checked.len(), first.checked.len());
 }
 
 #[test]

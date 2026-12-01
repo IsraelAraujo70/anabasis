@@ -998,8 +998,10 @@ again once the bounds are lowered (`[check] instances`, `rows`, `values`).
 too large. `--update-baseline` and `--format sarif` refuse to run then
 (the baseline would drop the entries of the models it could not see, and
 code scanning would close their alerts as fixed), and their baseline
-entries are not stale. `watch` and `--changed` never reuse the report of a
-model that was too large: it is checked again, since it may fit now.
+entries are not stale. A slice holds the budget's limits, so a change to
+`[check.budget]` checks every model again under `watch` and `--changed`,
+and `watch` never reuses the report of a model that was too large: it may
+fit now.
 
 ### Performance
 
