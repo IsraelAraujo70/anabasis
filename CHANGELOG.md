@@ -25,6 +25,28 @@ a change to a format's version is always listed here, under **Formats**.
   counts in the coarsest unit the trace allows; corpus case
   `27-wallet-decimal`.
 
+### v1.x, refinement (#24)
+
+**Formats**
+
+- check report **v3** (was 2, from #47): a user promise's report may carry
+  `refinements`, each round of a refinement its verdict came from (`from` and
+  `to`, the range computed values were followed in before and after, and
+  `at`, the statements that asked for it: a violation only an uncommitted
+  value outside the range raised, in the first round; where the previous
+  round stopped at a value, in the next ones). Each round is also a
+  note. A watch line, which holds a check report, keeps `watch`: **1**: its
+  report says `check`: **3**.
+
+**Added**
+
+- Refinement of a user promise's model: a violation that only an
+  uncommitted value outside the range raised is checked again with
+  computed values followed further, at most three times, and the refined
+  verdict is kept only from a model that follows every run to its end
+  ([`model.md`](docs/model.md#refinement)). Corpus case
+  `42-cegar-voucher-top-up` was a false alarm and now passes.
+
 ### v1.x, baseline of known findings (#47)
 
 **Formats**
