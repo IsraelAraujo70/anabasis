@@ -1213,6 +1213,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 c.file,
                                 &prop.decorators,
                                 Some(ty),
+                                c,
                                 inst.class,
                                 true,
                             );
@@ -1256,6 +1257,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             c.file,
                             &param.decorators,
                             param.type_annotation.as_deref(),
+                            c,
                             inst.class,
                             false,
                         );

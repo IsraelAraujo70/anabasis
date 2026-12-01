@@ -483,10 +483,12 @@ re-exports), plus those of `@Global()` modules; a class in several modules
 gets every one of them. The graph says nothing, and the declared type
 decides, for a class no module holds (a factory may build it), for a token
 whose provider is `useExisting`, `useValue` or `useFactory` (not followed
-yet), for a field without `@Inject` (the code fills it), and when part of
-the graph cannot be read: a spread of providers, an import that is not a
-module it reads, a module class with a static method (it can build dynamic
-modules). A token imported from a package (`APP_GUARD`) is a token like any
+yet), for a field without `@Inject` (the code fills it), for a constructor
+parameter of a parent class when a subclass has a constructor of its own
+(`super(...)` passes it), and when part of the graph cannot be read: a
+spread of providers, an import that is not a module it reads (one through a
+barrel's `export *` included), a module class with a static method or a
+parent class (it can build dynamic modules). A token imported from a package (`APP_GUARD`) is a token like any
 other, and dynamic modules of packages (`ConfigModule.forRoot()`) are
 assumed not to bind the project's own tokens. Methods with other
 decorators (`@OnEvent`, `@Interval`, `@Process`, ...) and the lifecycle hooks

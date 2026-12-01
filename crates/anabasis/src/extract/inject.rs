@@ -26,14 +26,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// class `into`, with these decorators and this declared type.
     /// A field (`field`) is injected only when a decorator names its
     /// token; otherwise the code fills it, and its declared type decides.
+    ///
+    /// `declaring` is the class that declares it, `into` the class of the
+    /// instance (it or a subclass). A constructor parameter of a class above
+    /// a constructor of its own is what that constructor's `super(...)`
+    /// passes, not the container's: the declared type decides.
     pub(crate) fn injected(
         &mut self,
         file: FileId,
         decorators: &'a [Decorator<'a>],
         ty: Option<&'a TSTypeAnnotation<'a>>,
+        declaring: ClassRef<'a>,
         into: ClassRef<'a>,
         field: bool,
     ) -> Value<'a> {
+        if !field && self.constructor_below(declaring, into) {
+            return match ty {
+                Some(ty) => self.value_of_type(file, ty),
+                None => Value::Unknown,
+            };
+        }
         let decs = self.decorators(file, decorators);
         let named = self.framework.injection_token(&decs);
         let token = match named {
@@ -50,6 +62,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Some(ty) => self.value_of_type(file, ty),
             None => Value::Unknown,
         }
+    }
+
+    /// Whether a class from `into` up to `declaring` (not included) has a
+    /// constructor of its own.
+    fn constructor_below(&mut self, declaring: ClassRef<'a>, into: ClassRef<'a>) -> bool {
+        let mut class = Some(into);
+        while let Some(c) = class {
+            if c.key() == declaring.key() {
+                return false;
+            }
+            if super::interp::constructor(c).is_some() {
+                return true;
+            }
+            class = self.super_class(c);
+        }
+        false
     }
 
     /// What the container injects for `token` into `into`, when the adapter
@@ -174,9 +202,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 // A module class with a static method may build dynamic
                 // modules (`register`, `forRoot`) whose providers the graph
                 // does not show.
-                let builds = class.body.body.iter().any(
-                    |e| matches!(e, oxc_ast::ast::ClassElement::MethodDefinition(m) if m.r#static),
-                );
+                // A module class that extends another may inherit them.
+                let builds = class.heritage.is_some()
+                    || class.body.body.iter().any(|e| {
+                        matches!(e, oxc_ast::ast::ClassElement::MethodDefinition(m) if m.r#static)
+                    });
                 if builds {
                     graph.incomplete.push((
                         file,
@@ -276,6 +306,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let scoping = self.p.files[file].semantic.scoping();
         let symbol = scoping.get_reference(id.reference_id.get()?).symbol_id()?;
         let import = self.p.files[file].imports.get(&symbol)?;
+        // A project file the declaration lookup did not follow (a barrel's
+        // `export *`) is not a package.
+        if self.p.resolve(file, &import.specifier).is_some() {
+            return None;
+        }
         let name = match &import.name {
             crate::project::ImportName::Named(n) => n.clone(),
             crate::project::ImportName::Default => "default".into(),

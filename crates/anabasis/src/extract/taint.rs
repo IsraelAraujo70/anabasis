@@ -31,9 +31,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Some(fields) => {
                     let fields: Vec<Value<'a>> = fields.values().cloned().collect();
                     fields.iter().any(|f| self.value_reaches_db(f))
-                        || self.class_reaches_db(inst.class)
+                        || self.class_reaches_db(inst.class, inst.class)
                 }
-                None => self.class_reaches_db(inst.class),
+                None => self.class_reaches_db(inst.class, inst.class),
             },
             Value::Func(f) => self.func_reaches_db(f),
             Value::Unresolved(dep) => {
@@ -61,7 +61,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         implementations
             .into_iter()
-            .any(|c| self.class_reaches_db(c))
+            .any(|c| self.class_reaches_db(c, c))
     }
 
     /// The database calls of every implementation sit behind the `havoc` of
@@ -228,20 +228,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
-    fn class_reaches_db(&mut self, class: ClassRef<'a>) -> bool {
-        let key = class.key();
+    /// Whether `class`, as the declaring class of an instance of `into`
+    /// (itself or a subclass), reaches the database: its dependencies are
+    /// those the container gives `into`.
+    fn class_reaches_db(&mut self, class: ClassRef<'a>, into: ClassRef<'a>) -> bool {
+        let key = (class.key(), into.key());
         match self.class_taint.get(&key) {
             Some(Some(done)) => return *done,
             Some(None) => return false,
             None => {}
         }
         self.class_taint.insert(key, None);
-        let found = self.scan_class(class);
+        let found = self.scan_class(class, into);
         self.class_taint.insert(key, Some(found));
         found
     }
 
-    fn scan_class(&mut self, class: ClassRef<'a>) -> bool {
+    fn scan_class(&mut self, class: ClassRef<'a>, into: ClassRef<'a>) -> bool {
         let instance = Value::Instance(Rc::new(Instance {
             class,
             fields: None,
@@ -254,6 +257,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         &param.decorators,
                         param.type_annotation.as_deref(),
                         class,
+                        into,
                         false,
                     );
                     if self.value_reaches_db(&v) {
@@ -266,7 +270,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             match element {
                 ClassElement::PropertyDefinition(p) => {
                     if let Some(ty) = &p.type_annotation {
-                        let v = self.injected(class.file, &p.decorators, Some(ty), class, true);
+                        let v =
+                            self.injected(class.file, &p.decorators, Some(ty), class, into, true);
                         if self.value_reaches_db(&v) {
                             return true;
                         }
@@ -290,7 +295,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         match self.super_class(class) {
-            Some(parent) => self.class_reaches_db(parent),
+            Some(parent) => self.class_reaches_db(parent, into),
             None => false,
         }
     }

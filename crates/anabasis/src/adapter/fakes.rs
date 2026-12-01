@@ -439,12 +439,20 @@ fn repos_only() -> String {
 /// A project with the repositories and `src/app.ts`, and the IR of
 /// `Sweeper.run` (a cron) under NestJS.
 fn sweeper_run(name: &str, app: &str) -> Json {
+    process_with(name, app, &[], "Sweeper.run")
+}
+
+/// The IR of `process` in a project with the repositories, `src/app.ts` and
+/// `more` files.
+fn process_with(name: &str, app: &str, more: &[(&str, &str)], process: &str) -> Json {
     let repos = repos_only();
-    let dir = Dir::new(name, &[("src/repos.ts", &repos), ("src/app.ts", app)]);
+    let mut files = vec![("src/repos.ts", repos.as_str()), ("src/app.ts", app)];
+    files.extend_from_slice(more);
+    let dir = Dir::new(name, &files);
     let allocator = Allocator::default();
     let project = Project::load(&allocator, dir.path()).expect("load");
     let ir = bodies(&project, nest(&project));
-    ir["Sweeper.run"].clone()
+    ir[process].clone()
 }
 
 fn only_havoc(body: &Json) -> bool {
@@ -583,4 +591,106 @@ export class AppModule {{}}
     );
     let body = sweeper_run("package-token", &app);
     assert_eq!(write_to(&body), Some("CANCELLED"), "{body:#}");
+}
+
+#[test]
+fn a_module_imported_through_a_barrel_leaves_the_graph_incomplete() {
+    let orders = r#"import { Module } from '@nestjs/common';
+import { ArchivingRepo, Repo } from '../repos.js';
+
+@Module({ providers: [{ provide: Repo, useClass: ArchivingRepo }], exports: [Repo] })
+export class OrdersModule {}
+"#;
+    let app = format!(
+        "{APP_HEAD}
+import {{ OrdersModule }} from './orders/index.js';
+
+@Global()
+@Module({{ providers: [{{ provide: Repo, useClass: CancellingRepo }}], exports: [Repo] }})
+export class SharedModule {{}}
+
+@Module({{ imports: [OrdersModule], providers: [Sweeper] }})
+export class AppModule {{}}
+"
+    );
+    let body = process_with(
+        "barrel",
+        &app,
+        &[
+            ("src/orders/orders.module.ts", orders),
+            (
+                "src/orders/index.ts",
+                "export * from './orders.module.js';\n",
+            ),
+        ],
+        "Sweeper.run",
+    );
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn a_parent_constructor_parameter_is_what_super_passes() {
+    let app = r#"import { Inject, Module } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
+import { ArchivingRepo, CancellingRepo, Repo } from './repos.js';
+
+export abstract class Base {
+  constructor(@Inject('REPO') protected readonly repo: Repo) {}
+}
+
+export class Sweeper extends Base {
+  constructor(@Inject('ARCHIVE') archive: Repo) {
+    super(archive);
+  }
+
+  @Cron('* * * * *')
+  async run(id: string) {
+    await this.repo.close(id);
+  }
+}
+
+@Module({
+  providers: [Sweeper, { provide: 'REPO', useClass: CancellingRepo }, { provide: 'ARCHIVE', useClass: ArchivingRepo }],
+})
+export class AppModule {}
+"#;
+    let body = sweeper_run("super-param", app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn inherited_dependencies_reach_the_database_through_the_subclass_module() {
+    let app = r#"import { Inject, Module } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
+import { later } from 'some-scheduler';
+import { CancellingRepo } from './repos.js';
+
+export class Quiet {
+  async close(id: string) {}
+}
+
+export class Base {
+  constructor(@Inject('REPO') protected readonly repo: Quiet) {}
+
+  async close(id: string) {
+    await this.repo.close(id);
+  }
+}
+
+export class Sub extends Base {}
+
+export class Runner {
+  constructor(private readonly sub: Sub) {}
+
+  @Cron('* * * * *')
+  async run(id: string) {
+    later(() => this.sub.close(id));
+  }
+}
+
+@Module({ providers: [Runner, Sub, { provide: 'REPO', useClass: CancellingRepo }] })
+export class AppModule {}
+"#;
+    let body = process_with("inherited", app, &[], "Runner.run");
+    assert!(only_havoc(&body), "{body:#}");
 }

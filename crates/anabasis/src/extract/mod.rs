@@ -121,7 +121,7 @@ pub(crate) struct Extractor<'p, 'a> {
     module_values: HashMap<(FileId, SymbolId), Value<'a>>,
     module_pending: HashSet<(FileId, SymbolId)>,
     fn_taint: HashMap<usize, Option<bool>>,
-    class_taint: HashMap<usize, Option<bool>>,
+    class_taint: HashMap<(usize, usize), Option<bool>>,
     /// Functions whose database calls were already counted as reached.
     marked: HashSet<usize>,
     /// The framework adapter: entry points and dependency injection.
