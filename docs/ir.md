@@ -593,7 +593,9 @@ parameter of a parent class when a subclass has a constructor of its own
 (`super(...)` passes it), and when part of the graph cannot be read: a
 spread of providers, an import or export it cannot resolve (an export
 written as `{ provide }` exports its token), a value or factory provider
-whose code calls a function of the project, an import that is not a module it reads (one through a
+whose code calls a function of the project, a package call handed a module
+of the project (`ConditionalModule.registerWhen(OrdersModule, ...)`), an
+import that is not a module it reads (one through a
 barrel's `export *` included), a module class with a static method or a
 parent class (it can build dynamic modules). A token imported from a package (`APP_GUARD`) is a token like any
 other, and dynamic modules of packages (`ConfigModule.forRoot()`) are

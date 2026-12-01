@@ -792,3 +792,70 @@ export class AppModule {{}}
     let text = body.to_string();
     assert!(text.contains("\"ARCHIVED\""), "{body:#}");
 }
+
+#[test]
+fn a_project_module_handed_to_a_package_call_leaves_the_graph_incomplete() {
+    let app = format!(
+        "{APP_HEAD}
+import {{ ConditionalModule }} from '@nestjs/config';
+
+@Module({{ providers: [{{ provide: Repo, useClass: ArchivingRepo }}], exports: [Repo] }})
+export class OrdersModule {{}}
+
+@Global()
+@Module({{ providers: [{{ provide: Repo, useClass: CancellingRepo }}], exports: [Repo] }})
+export class SharedModule {{}}
+
+@Module({{
+  imports: [SharedModule, ConditionalModule.registerWhen(OrdersModule, 'ORDERS_ENABLED')],
+  providers: [Sweeper],
+}})
+export class AppModule {{}}
+"
+    );
+    let body = sweeper_run("conditional-module", &app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn an_inherited_handler_is_checked_with_every_subclass_dependencies() {
+    let app = r#"import { Module } from '@nestjs/common';
+import { OnEvent } from '@nestjs/event-emitter';
+import { CancellingRepo, Repo } from './repos.js';
+
+export class Quiet extends Repo {
+  async close(id: string) {}
+}
+
+export class Base {
+  constructor(protected readonly repo: Repo) {}
+
+  @OnEvent('order.expired')
+  async expire(id: string) {
+    await this.repo.close(id);
+  }
+}
+
+export class Sub extends Base {}
+
+@Module({ providers: [Base, { provide: Repo, useClass: Quiet }] })
+export class QuietModule {}
+
+@Module({ providers: [Sub, { provide: Repo, useClass: CancellingRepo }] })
+export class AppModule {}
+"#;
+    let repos = repos_only();
+    let dir = Dir::new(
+        "inherited-handler",
+        &[("src/repos.ts", repos.as_str()), ("src/app.ts", app)],
+    );
+    let allocator = Allocator::default();
+    let project = Project::load(&allocator, dir.path()).expect("load");
+    let promises = crate::promises::read(&project).expect("promises");
+    let ir = extract_with(&project, &promises, nest(&project)).expect("extract");
+    assert!(
+        ir.uncovered.iter().any(|u| u.why.contains("Base.expire")),
+        "{:#?}",
+        ir.uncovered
+    );
+}

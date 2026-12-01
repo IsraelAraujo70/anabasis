@@ -307,6 +307,39 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// (`@OnEvent`, `@Interval`, `@Process`, ...), its lifecycle hooks, and
     /// module-level statements.
     /// When it reaches the database, it is not in the model.
+    /// An instance of `class` or of any class that extends it: an inherited
+    /// method runs on each, with the dependencies the container gives each.
+    fn any_instance(&mut self, class: ClassRef<'a>) -> Value<'a> {
+        let mut out = vec![Value::Instance(Rc::new(Instance {
+            class,
+            fields: None,
+        }))];
+        for file in 0..self.p.files.len() {
+            for c in super::top_level_classes(self.p, file) {
+                let cref = ClassRef { file, class: c };
+                let mut parent = self.super_class(cref);
+                let mut depth = 0;
+                while let Some(p) = parent
+                    && depth < 32
+                {
+                    if p.key() == class.key() {
+                        out.push(Value::Instance(Rc::new(Instance {
+                            class: cref,
+                            fields: None,
+                        })));
+                        break;
+                    }
+                    parent = self.super_class(p);
+                    depth += 1;
+                }
+            }
+        }
+        match out.len() {
+            1 => out.pop().unwrap_or(Value::Unknown),
+            _ => Value::OneOf(Rc::new(out)),
+        }
+    }
+
     pub(crate) fn report_unrecognized_entry_points(
         &mut self,
         processed: &HashSet<(usize, String)>,
@@ -330,16 +363,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             let f = Rc::new(Func {
                                 file,
                                 kind,
-                                this: Value::Instance(Rc::new(Instance {
-                                    class: cref,
-                                    fields: None,
-                                })),
+                                this: self.any_instance(cref),
                                 lexical_via: None,
                                 name: None,
                                 home: Some(cref),
                                 bound: Vec::new(),
                             });
-                            if self.func_reaches_db(&f) {
+                            if self.scan_func(&f, false) {
                                 let text = self.p.span_text(file, dec.span);
                                 let label =
                                     text.split('(').next().unwrap_or(text).trim().to_owned();
@@ -381,16 +411,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let f = Rc::new(Func {
                         file,
                         kind: FuncKind::Function(&m.value),
-                        this: Value::Instance(Rc::new(Instance {
-                            class: cref,
-                            fields: None,
-                        })),
+                        this: self.any_instance(cref),
                         lexical_via: None,
                         name: None,
                         home: Some(cref),
                         bound: Vec::new(),
                     });
-                    if self.func_reaches_db(&f) {
+                    // Not through the cache: it holds the method with an
+                    // instance of its own class only.
+                    if self.scan_func(&f, false) {
                         let at = self.p.loc(file, super::method_start(self.p, file, m));
                         self.uncovered.insert(Uncovered {
                             at,

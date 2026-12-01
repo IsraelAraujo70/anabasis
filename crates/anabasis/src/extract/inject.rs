@@ -420,9 +420,52 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Expression::StaticMemberExpression(m) => &m.object,
             other => other,
         };
-        match strip_parens(root) {
+        let from_project = match strip_parens(root) {
             Expression::Identifier(id) => self.declaration(file, id).is_some(),
             _ => true,
+        };
+        // A package's call handed a project module (`ConditionalModule.
+        // registerWhen(OrdersModule, ...)`) may import it.
+        from_project
+            || call.arguments.iter().any(|a| {
+                let mut ids = Ids(Vec::new());
+                if let Some(e) = a.as_expression() {
+                    oxc_ast_visit::Visit::visit_expression(&mut ids, e);
+                }
+                ids.0.into_iter().any(|r| {
+                    let scoping = self.p.files[file].semantic.scoping();
+                    scoping
+                        .get_reference(r)
+                        .symbol_id()
+                        .and_then(|s| self.declaration_of(file, s, 0))
+                        .is_some_and(|(f, s)| self.is_module_class(f, s))
+                })
+            })
+    }
+
+    /// Whether the declaration is a class the framework reads as a module.
+    fn is_module_class(&self, file: FileId, symbol: oxc_semantic::SymbolId) -> bool {
+        match self.p.files[file]
+            .semantic
+            .symbol_declaration(symbol)
+            .kind()
+        {
+            AstKind::Class(c) => {
+                let decs = self.decorators(file, &c.decorators);
+                self.framework.module(&decs).is_some()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The references inside an expression.
+struct Ids(Vec<oxc_semantic::ReferenceId>);
+
+impl<'b> oxc_ast_visit::Visit<'b> for Ids {
+    fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'b>) {
+        if let Some(r) = it.reference_id.get() {
+            self.0.push(r);
         }
     }
 }
