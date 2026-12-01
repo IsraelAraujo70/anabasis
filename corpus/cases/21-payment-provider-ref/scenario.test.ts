@@ -43,14 +43,15 @@ class HeldProvider {
   }
 }
 
-async function boot(variant: 'buggy' | 'fixed', provider: HeldProvider) {
+/** `trace` names the trace file: a run the gate does not read goes elsewhere. */
+async function boot(variant: 'buggy' | 'fixed', provider: HeldProvider, trace: string = variant) {
   const adapter = new PrismaPg({ connectionString: databaseUrl(CASE, variant) });
   if (variant === 'buggy') {
-    const prisma = traced(CASE, variant, new BuggyClient({ adapter }));
+    const prisma = traced(CASE, trace, new BuggyClient({ adapter }));
     const app = await compile({ imports: [BuggyPaymentsModule] }, BuggyPrismaService, prisma, [[BuggyProvider, provider]]);
     return { app, payments: app.get(BuggyPayments), webhook: app.get(BuggyWebhook) };
   }
-  const prisma = traced(CASE, variant, new FixedClient({ adapter }));
+  const prisma = traced(CASE, trace, new FixedClient({ adapter }));
   const app = await compile({ imports: [FixedPaymentsModule] }, FixedPrismaService, prisma, [[FixedProvider, provider]]);
   return { app, payments: app.get(FixedPayments), webhook: app.get(FixedWebhook) };
 }
@@ -118,7 +119,8 @@ describe('the success webhook beats the answer to charge', () => {
 describe('a webhook with no providerRef', () => {
   it.each([null, undefined])('finds no payment (%s)', async (providerRef) => {
     const provider = new HeldProvider();
-    const { app, payments, webhook } = await boot('fixed', provider);
+    // Its own trace: these runs are not the race the conformance gate reads.
+    const { app, payments, webhook } = await boot('fixed', provider, 'fixed-no-ref');
     const sql = await connectSql(CASE, 'fixed');
     try {
       const payment = await traceRun(() => payments.create({ orderRef: 'order-2', amountCents: 100 }));
