@@ -44,6 +44,7 @@
 .entities[].runs
 .entities[].seconds
 .entities[].states
+.not_selected
 .promises
 .promises[].at
 .promises[].entity

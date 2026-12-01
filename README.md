@@ -199,6 +199,15 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
   binary and a pinned everystate, and a GitHub Action
   ([what ends it](docs/roadmap.md#distribution-and-the-action-15-16-17)).
   Nothing is published yet.
+- **v0.6, first contact with real code**: in review. On four public NestJS +
+  Prisma backends ([the field report](docs/field-report.md)) extraction
+  takes under 0.1 s, but no entity's check finishes in 120 s: 93% of the
+  processes in the slices are code the extractor does not follow (havoc).
+  A diagnostic without those processes finds real bugs at 39 writes (mostly
+  check-then-act races); 27.8% of the writes it flags are false alarms, one
+  of them made by the abstraction, the rest code doing on purpose (or
+  harmlessly) what a built-in promise forbids. What to fix first is in the
+  report's issues.
 
 What comes after is in [`docs/roadmap.md`](docs/roadmap.md).
 
@@ -240,6 +249,7 @@ anabasis check path/to/project --out models/        # keep the generated .tla an
 anabasis check path/to/project --checker tlc        # TLC instead of everystate
 anabasis check path/to/project --changed origin/main # only entities this branch changed
 anabasis check path/to/project --changed HEAD        # only entities uncommitted edits changed
+anabasis check path/to/project --entity Order       # only this entity (repeat for more)
 anabasis check path/to/project --update-baseline     # accept today's findings: CI fails only on new ones
 anabasis watch path/to/project                      # check, then again on every save
 anabasis conform path/to/project trace.jsonl        # every run a test recorded is a behaviour of the models
@@ -362,6 +372,7 @@ corpus/           the acceptance corpus (TypeScript, pnpm workspace)
 examples/         the sample backend the quickstart runs on
 docs/plan.md      scope, stack, milestones, risks, decisions
 docs/roadmap.md   the phases after M4, in order, with what ends each one
+docs/field-report.md  anabasis on four public backends, every finding triaged (docs/field-test/ reruns it)
 docs/ir.md        the intermediate representation
 docs/formats.md   the output formats, their versions, and the SARIF mapping
 CHANGELOG.md      what changed, milestone by milestone

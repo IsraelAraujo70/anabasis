@@ -222,7 +222,7 @@ impl Output {
                         watch: VERSION,
                         changed,
                         checked: Some(checked),
-                        report: Some(report),
+                        report: Some(report.as_ref()),
                         error: None,
                     },
                     Outcome::Failed(e) => JsonCycle {
