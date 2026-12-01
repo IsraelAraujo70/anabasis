@@ -1843,7 +1843,8 @@ fn whole_row(arg: &Value<'_>) -> bool {
 }
 
 /// The rows of a `createMany`'s `data` when the code writes each out: an
-/// array of objects the extractor sees whole (or one object). `None` for
+/// array of objects (or one object). Each is read as a `create`'s `data`
+/// (a field a spread may override is a value nobody knows). `None` for
 /// anything else.
 fn literal_rows<'a>(data: &Value<'a>) -> Option<Vec<Value<'a>>> {
     let rows = match data {
@@ -1852,7 +1853,7 @@ fn literal_rows<'a>(data: &Value<'a>) -> Option<Vec<Value<'a>>> {
         _ => return None,
     };
     rows.iter()
-        .all(|r| matches!(r, Value::Object(o) if !o.opaque))
+        .all(|r| matches!(r, Value::Object(_)))
         .then_some(rows)
 }
 

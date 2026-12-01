@@ -346,9 +346,9 @@ fn a_wider_key_lets_a_second_credit_in() {
     assert_eq!(v, "violated");
 }
 
-/// `data` the extractor cannot see into is code it cannot follow: rows
-/// built at run time, and a row with a spread of something it cannot read,
-/// which may set any field (the amount, the refund).
+/// Rows built at run time are code the extractor cannot follow, and a row
+/// with a spread of something it cannot read may set any field (the amount,
+/// the refund): both leave the promise open.
 #[test]
 fn rows_the_extractor_cannot_see_into_are_havoc() {
     for (name, data) in [
