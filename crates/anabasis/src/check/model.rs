@@ -3428,6 +3428,7 @@ impl<'m> ProcCompiler<'m> {
                     if *on_conflict == OnConflict::Skip && !counted.is_empty() {
                         out.push(SNode::If {
                             cond: PCond::Opaque,
+                            at: at.clone(),
                             then: counted,
                             otherwise: vec![],
                         });
