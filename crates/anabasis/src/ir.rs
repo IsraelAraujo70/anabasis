@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +57,21 @@ pub struct Entity {
     /// these numeric fields are in the IR.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<NumField>,
+    /// Foreign keys to other entities: a field whose value is the id of a
+    /// row of `entity`. In schema order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<Relation>,
+}
+
+/// A field of an entity whose value names a row of another entity: the row
+/// whose `references` field (its id) equals it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Relation {
+    pub field: String,
+    pub entity: String,
+    pub references: String,
+    pub at: Loc,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -132,6 +147,14 @@ pub enum Op {
         row: Row,
         #[serde(rename = "where")]
         filter: Where,
+        /// What the filter says about tracked fields (numbers and
+        /// relations): every one must hold for a row to match.
+        #[serde(default, rename = "match", skip_serializing_if = "Vec::is_empty")]
+        matches: Vec<FieldCmp>,
+        /// Every part of the filter is in `where` and `match`: the read
+        /// finds a row whenever one matches.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact: bool,
         bind: String,
         on_no_match: OnNoMatch,
         at: Loc,
@@ -724,6 +747,10 @@ pub struct UserPromise {
     pub name: String,
     pub entity: String,
     pub at: Loc,
+    /// The names of the rows the promise speaks of, when it speaks of two
+    /// different rows at once (`(a, b) => ...`); empty for one row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<String>,
     pub holds: Expr,
 }
 
@@ -742,7 +769,12 @@ pub enum Expr {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Term {
-    Field { field: String },
+    /// `row` names which row, in a promise over two rows.
+    Field {
+        field: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        row: Option<String>,
+    },
     Int(i64),
     State(String),
 }
@@ -803,7 +835,7 @@ impl Expr {
         match self {
             Expr::Cmp { left, right, .. } => {
                 for t in [left, right] {
-                    if let Term::Field { field } = t {
+                    if let Term::Field { field, .. } = t {
                         out.insert(field.clone());
                     }
                 }

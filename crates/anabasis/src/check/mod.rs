@@ -29,6 +29,12 @@ use model::Target;
 pub const DEFAULT_INSTANCES: u32 = 2;
 /// The range of values when `anabasis.toml` does not say.
 pub const DEFAULT_VALUES: (i64, i64) = (-2, 2);
+/// Rows of the entity in the model of a promise over two rows, when
+/// `anabasis.toml` does not say.
+pub const DEFAULT_ROWS: u32 = 2;
+/// Whether the checker treats runs and rows as interchangeable, when
+/// `anabasis.toml` does not say.
+pub const DEFAULT_SYMMETRY: bool = true;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -36,6 +42,11 @@ pub struct Options {
     pub instances: u32,
     /// The range numeric values and inputs take in user promises' models.
     pub values: (i64, i64),
+    /// Rows of the entity in the model of a promise over two rows.
+    pub rows: u32,
+    /// Let the checker treat the runs of a process, and the rows, as
+    /// interchangeable.
+    pub symmetry: bool,
     /// Where to keep the generated `.tla` and `.cfg`; a temporary directory
     /// that is removed afterwards when `None`.
     pub out: Option<PathBuf>,
@@ -83,6 +94,9 @@ pub struct Slice {
     instances: u32,
     /// For a user promise only.
     values: Option<(i64, i64)>,
+    /// Rows of the entity, for a promise over two rows; 1 otherwise.
+    rows: u32,
+    symmetry: bool,
 }
 
 impl Slice {
@@ -121,11 +135,29 @@ impl Slice {
     pub fn processes(&self) -> &[crate::ir::Process] {
         &self.ir.processes
     }
+
+    /// Rows of the entity in the model: more than one for a promise over
+    /// two rows.
+    pub fn rows(&self) -> u32 {
+        self.rows
+    }
 }
 
 /// The slice of every entity with a status (in the IR's order), then of
-/// every user promise (in the promises file's order).
+/// every user promise (in the promises file's order), with the default
+/// row bound and symmetry.
 pub fn slices(ir: &Ir, instances: u32, values: (i64, i64)) -> Vec<Slice> {
+    slices_with(ir, instances, values, DEFAULT_ROWS, DEFAULT_SYMMETRY)
+}
+
+/// [`slices`] with a row bound and a choice of symmetry.
+pub fn slices_with(
+    ir: &Ir,
+    instances: u32,
+    values: (i64, i64),
+    rows: u32,
+    symmetry: bool,
+) -> Vec<Slice> {
     let mut out: Vec<Slice> = ir
         .entities
         .iter()
@@ -137,7 +169,7 @@ pub fn slices(ir: &Ir, instances: u32, values: (i64, i64)) -> Vec<Slice> {
             // a statement on the entity. A process neither keeps can change
             // nothing in this entity's report.
             let kept: BTreeSet<usize> =
-                model::compile(ir, entity, instances, values, Target::Status)
+                model::compile(ir, entity, instances, values, Target::Status, 1)
                     .procs
                     .iter()
                     .map(|p| p.pid - 1)
@@ -165,6 +197,8 @@ pub fn slices(ir: &Ir, instances: u32, values: (i64, i64)) -> Vec<Slice> {
                 },
                 instances,
                 values: None,
+                rows: 1,
+                symmetry,
             }
         })
         .collect();
@@ -175,21 +209,39 @@ pub fn slices(ir: &Ir, instances: u32, values: (i64, i64)) -> Vec<Slice> {
         // The backward slice: the model keeps a process for what it does to
         // the fields the promise names (or for a lock that may block those
         // who do), and nothing else reads the IR.
-        let kept: BTreeSet<usize> =
-            model::compile(ir, entity, instances, values, Target::Promise(promise))
-                .procs
-                .iter()
-                .map(|p| p.pid - 1)
-                .collect();
+        let model = model::compile(ir, entity, instances, values, Target::Promise(promise), rows);
+        let kept: BTreeSet<usize> = model.procs.iter().map(|p| p.pid - 1).collect();
+        // A promise over two rows also reads the entities its relations
+        // reach (a lock on a parent row, a relation read through), and
+        // whether anything writes those relations.
+        let mut entities = vec![entity.clone()];
+        let mut writers = BTreeSet::new();
+        if model.multi() {
+            let mut todo: Vec<&str> = entity.relations.iter().map(|r| r.entity.as_str()).collect();
+            while let Some(name) = todo.pop() {
+                if entities.iter().any(|e| e.name == name) {
+                    continue;
+                }
+                if let Some(e) = ir.entities.iter().find(|e| e.name == name) {
+                    todo.extend(e.relations.iter().map(|r| r.entity.as_str()));
+                    entities.push(e.clone());
+                }
+            }
+            for (i, p) in ir.processes.iter().enumerate() {
+                if entities[1..].iter().any(|e| changes(&p.body, &e.name)) {
+                    writers.insert(i);
+                }
+            }
+        }
         out.push(Slice {
             ir: Ir {
                 ir: ir.ir,
-                entities: vec![entity.clone()],
+                entities,
                 processes: ir
                     .processes
                     .iter()
                     .enumerate()
-                    .filter(|(i, _)| kept.contains(i))
+                    .filter(|(i, _)| kept.contains(i) || writers.contains(i))
                     .map(|(_, p)| p.clone())
                     .collect(),
                 transition_tables: Vec::new(),
@@ -198,9 +250,23 @@ pub fn slices(ir: &Ir, instances: u32, values: (i64, i64)) -> Vec<Slice> {
             },
             instances,
             values: Some(values),
+            rows: model.rows,
+            symmetry,
         });
     }
     out
+}
+
+/// Whether some statement in `ops` writes or may change rows of `entity`.
+fn changes(ops: &[Op], entity: &str) -> bool {
+    ops.iter().any(|op| match op {
+        Op::Write { entity: e, .. } | Op::Havoc { entity: e, .. } => e == entity,
+        Op::Transaction { body, .. } | Op::ForEach { body, .. } => changes(body, entity),
+        Op::If {
+            then, otherwise, ..
+        } => changes(then, entity) || changes(otherwise, entity),
+        _ => false,
+    })
 }
 
 /// Whether some statement in `ops` is on a row of `entity`.
@@ -278,7 +344,7 @@ pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremen
     let mut unchanged = Vec::new();
     let mut checked = Vec::new();
     let mut baseline = Baseline::default();
-    for slice in slices(ir, opts.instances, opts.values) {
+    for slice in slices_with(ir, opts.instances, opts.values, opts.rows, opts.symmetry) {
         let key = slice.key();
         let report = match since.entries.get(&key) {
             Some((earlier, report)) if *earlier == slice => report.clone(),
@@ -319,13 +385,15 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
     let start = Instant::now();
     let entity = slice.entity();
     if let (Some(promise), Some(values)) = (slice.promise(), slice.values) {
-        let model = model::compile(
+        let mut model = model::compile(
             &slice.ir,
             entity,
             slice.instances,
             values,
             Target::Promise(promise),
+            slice.rows,
         );
+        model.symmetry = slice.symmetry;
         let exploration = run::explore(&model, dir, checker)
             .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
         // No state at all: no row in the range keeps the promise, so nothing
@@ -347,13 +415,15 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
             start.elapsed(),
         )));
     }
-    let model = model::compile(
+    let mut model = model::compile(
         &slice.ir,
         entity,
         slice.instances,
         DEFAULT_VALUES,
         Target::Status,
+        1,
     );
+    model.symmetry = slice.symmetry;
     let exploration =
         run::explore(&model, dir, checker).map_err(|e| miette!("checking {}: {e}", entity.name))?;
     let unguarded = guarded::unguarded(&slice.ir.processes, entity);

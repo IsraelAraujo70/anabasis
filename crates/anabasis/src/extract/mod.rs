@@ -53,6 +53,9 @@ pub(crate) struct EntityInfo {
     /// Unique fields whose value is made when the row is created and that no
     /// create seen so far sets (see `ir::Entity::generated`).
     pub generated: BTreeSet<String>,
+    /// Foreign keys to other entities, in schema order: the field and the
+    /// entity it names a row of.
+    pub rels: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,15 +180,41 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn new(p: &'p Project<'a>, promises: &Promises) -> Self {
         let mut ents = Vec::new();
         let mut model_entity = vec![None; p.schema.models.len()];
+        let named_of = |model: &str| {
+            let mut named = BTreeSet::new();
+            for promise in promises.promises.iter().filter(|u| u.entity == model) {
+                promise.holds.fields(&mut named);
+            }
+            named
+        };
+        // A model whose rows a foreign key a promise names point at is an
+        // entity, and so are the models its own foreign keys point at: the
+        // model needs their rows to relate the promise's rows (a lock on the
+        // parent row, a filter through it).
+        let mut related: BTreeSet<String> = BTreeSet::new();
+        let mut todo: Vec<String> = Vec::new();
+        for model in &p.schema.models {
+            let named = named_of(&model.name);
+            for (fk, target, _) in model.relations() {
+                if named.contains(&fk.name) {
+                    todo.push(target.to_owned());
+                }
+            }
+        }
+        while let Some(name) = todo.pop() {
+            if !related.insert(name.clone()) {
+                continue;
+            }
+            if let Some(model) = p.schema.model(&name) {
+                todo.extend(model.relations().into_iter().map(|(_, t, _)| t.to_owned()));
+            }
+        }
         for (index, model) in p.schema.models.iter().enumerate() {
             let status = model
                 .field("status")
                 .and_then(|f| Some((f, p.schema.enum_def(&f.ty)?)));
-            let mut named = BTreeSet::new();
-            for promise in promises.promises.iter().filter(|u| u.entity == model.name) {
-                promise.holds.fields(&mut named);
-            }
-            if status.is_none() && named.is_empty() {
+            let named = named_of(&model.name);
+            if status.is_none() && named.is_empty() && !related.contains(&model.name) {
                 continue;
             }
             model_entity[index] = Some(ents.len());
@@ -208,7 +237,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .map(|f| f.name.clone())
                     .collect(),
                 generated,
+                rels: Vec::new(),
             });
+        }
+        let is_entity = |name: &str| ents.iter().any(|e: &EntityInfo| e.name == name);
+        let rels: Vec<Vec<(String, String)>> = ents
+            .iter()
+            .map(|e| {
+                p.schema.models[e.model]
+                    .relations()
+                    .into_iter()
+                    .filter(|(_, target, refd)| {
+                        is_entity(target)
+                            && p.schema
+                                .model(target)
+                                .and_then(|m| m.field(refd))
+                                .is_some_and(|f| f.id || f.unique)
+                    })
+                    .map(|(fk, target, _)| (fk.name.clone(), target.to_owned()))
+                    .collect()
+            })
+            .collect();
+        for (e, r) in ents.iter_mut().zip(rels) {
+            e.rels = r;
         }
         let track_nums = ents.iter().any(|e| !e.nums.is_empty());
         Extractor {
@@ -262,6 +313,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 .filter(|f| ent.generated.contains(&f.name))
                 .map(|f| f.name.clone())
                 .collect();
+            let relations: Vec<ir::Relation> = model
+                .relations()
+                .into_iter()
+                .filter(|(fk, ..)| ent.rels.iter().any(|(f, _)| *f == fk.name))
+                .map(|(fk, target, refd)| ir::Relation {
+                    field: fk.name.clone(),
+                    entity: target.to_owned(),
+                    references: refd.to_owned(),
+                    at: loc(fk.at),
+                })
+                .collect();
             let Some(status_field) = &ent.status_field else {
                 out.push(ir::Entity {
                     name: ent.name.clone(),
@@ -271,6 +333,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     terminal: Vec::new(),
                     generated,
                     fields,
+                    relations,
                 });
                 continue;
             };
@@ -309,6 +372,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 terminal,
                 generated,
                 fields,
+                relations,
             });
             if field.optional {
                 self.uncovered.insert(Uncovered {

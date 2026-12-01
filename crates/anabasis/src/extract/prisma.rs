@@ -270,6 +270,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match method {
             "findUnique" | "findUniqueOrThrow" | "findFirst" | "findFirstOrThrow" => {
                 let (row, filter) = self.analyze_where(entity, &get("where"));
+                let mut matches = self.num_filter(entity, &get("where"));
+                matches.extend(self.rel_filter(entity, &get("where")));
+                // Only a read of no unique field can find one row among
+                // several: then whether it finds one matters.
+                let exact = row == IRow::All
+                    && !self.ents[entity].rels.is_empty()
+                    && self.where_exact(entity, &get("where"), &matches);
                 let (has_status, nums) = self.selected(entity, &arg);
                 let base = self
                     .pending_name
@@ -285,6 +292,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     entity,
                     row: row.clone(),
                     filter,
+                    matches,
+                    exact,
                     bind,
                     on_no_match,
                     site,
@@ -328,7 +337,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Some(To::State(s)) => CreateStatus::State(s),
                     Some(To::Unknown) => CreateStatus::Unknown,
                 };
-                let set = self.create_nums(entity, &data, span);
+                let mut set = self.create_nums(entity, &data, span);
+                set.extend(self.create_rels(entity, &data, span));
                 self.emit(IOp::Create {
                     entity,
                     status,
@@ -343,7 +353,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let data = get("data");
                 self.nested_writes(span, model, &data);
                 let to = self.data_status(entity, &data, span);
-                let set = self.data_nums(entity, &data, span);
+                let mut set = self.data_nums(entity, &data, span);
+                set.extend(self.data_rels(entity, &data, span));
                 if to.is_none() && set.is_empty() {
                     return Value::Unknown;
                 }
@@ -524,6 +535,118 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             _ => {}
         }
+    }
+
+    /// What a `where` says about relations: a plain value or `equals`, at
+    /// the top level. A filter left out only matches more rows.
+    pub(crate) fn rel_filter(&self, entity: usize, w: &Value<'a>) -> Vec<(String, CmpOp, IVal)> {
+        let mut out = Vec::new();
+        let Value::Object(obj) = w else {
+            return out;
+        };
+        for (field, _) in &self.ents[entity].rels {
+            let value = match obj.get(field) {
+                Value::Object(inner) if !inner.opaque && inner.props.len() == 1 => {
+                    inner.get("equals")
+                }
+                other => other,
+            };
+            if let Some(v) = self.rel_val(&value) {
+                out.push((field.clone(), CmpOp::Eq, v));
+            }
+        }
+        out
+    }
+
+    /// Whether `where` says nothing but what `filter` and `matches` keep: its
+    /// keys are the status (read exactly), and fields every one of whose
+    /// conditions is in `matches`.
+    fn where_exact(&self, entity: usize, w: &Value<'a>, matches: &[(String, CmpOp, IVal)]) -> bool {
+        let Value::Object(obj) = w else {
+            return matches!(w, Value::Undefined);
+        };
+        if obj.opaque {
+            return false;
+        }
+        let ent = &self.ents[entity];
+        obj.props.iter().all(|(key, value)| {
+            if ent.status_field.as_deref() == Some(key.as_str()) {
+                return self.status_atom(entity, value).1;
+            }
+            let kept = matches.iter().filter(|(f, ..)| f == key).count();
+            match value {
+                Value::Object(inner) => !inner.opaque && kept == inner.props.len() && kept > 0,
+                _ => kept == 1,
+            }
+        })
+    }
+
+    /// A value naming a row of another entity, as the IR can name it: an
+    /// input, a relation or unique field of a read, or a field of an
+    /// element of a list the IR does not track.
+    pub(crate) fn rel_val(&self, v: &Value<'a>) -> Option<IVal> {
+        let Value::Name(name) = v else {
+            return None;
+        };
+        match &name.root {
+            super::ops::Root::Param(_) => Some(IVal::Name(name.clone())),
+            super::ops::Root::Bind(b) => match self.binds[*b].entity {
+                Some(e) => match name.path.as_slice() {
+                    [field]
+                        if self.ents[e].rels.iter().any(|(f, _)| f == field)
+                            || self.p.schema.models[self.ents[e].model]
+                                .unique_fields()
+                                .any(|u| u.name == *field) =>
+                    {
+                        Some(IVal::Name(name.clone()))
+                    }
+                    _ => None,
+                },
+                None if self.binds[*b].kind == BindKind::Element => Some(IVal::Name(name.clone())),
+                None => None,
+            },
+        }
+    }
+
+    /// The value a create gives each relation: what `data` says.
+    fn create_rels(&mut self, entity: usize, data: &Value<'a>, span: Span) -> Vec<(String, IVal)> {
+        let mut out = Vec::new();
+        for (field, _) in self.ents[entity].rels.clone() {
+            let value = match data {
+                Value::Object(o) => o.get(&field),
+                _ => Value::Unknown,
+            };
+            let val = self.rel_val(&value).unwrap_or(IVal::Unknown);
+            if val == IVal::Unknown {
+                self.uncover_value(entity, &field, span);
+            }
+            out.push((field, val));
+        }
+        out
+    }
+
+    /// What a write's `data` sets each relation it touches to.
+    fn data_rels(&mut self, entity: usize, data: &Value<'a>, span: Span) -> Vec<(String, IUpdate)> {
+        let mut out = Vec::new();
+        for (field, _) in self.ents[entity].rels.clone() {
+            let value = match data {
+                Value::Undefined => continue,
+                Value::Object(o) => match o.get(&field) {
+                    Value::Undefined => continue,
+                    Value::Object(inner) if !inner.opaque && inner.props.len() == 1 => {
+                        inner.get("set")
+                    }
+                    other => other,
+                },
+                _ => Value::Unknown,
+            };
+            let val = self.rel_val(&value).unwrap_or(IVal::Unknown);
+            if val == IVal::Unknown {
+                self.uncover_value(entity, &field, span);
+            }
+            out.push((field, IUpdate::Set(val)));
+        }
+        out
     }
 
     /// The status filter of a `where`, and whether it is exact: an inexact

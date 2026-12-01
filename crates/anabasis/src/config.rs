@@ -24,6 +24,12 @@ pub struct CheckConfig {
     /// The range of integers user promises' models use, both ends included
     /// (default `[-2, 2]`).
     pub values: Option<[i64; 2]>,
+    /// Rows of the entity in the model of a promise over two rows
+    /// (default 2).
+    pub rows: Option<u32>,
+    /// Let the checker treat the runs of a process, and the rows of a
+    /// model, as interchangeable (default true).
+    pub symmetry: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
