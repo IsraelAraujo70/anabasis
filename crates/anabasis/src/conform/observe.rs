@@ -513,13 +513,24 @@ fn seen(
     } else {
         Some(PRESENT.to_owned())
     };
-    let n = if model.nums.is_empty() {
+    // A lease's time field holds a level no trace shows: not observed.
+    let observed: Vec<&String> = model
+        .nums
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| model.lease.as_ref().is_none_or(|l| l.field != *i))
+        .map(|(_, f)| f)
+        .collect();
+    let n = if observed.is_empty() {
         None
     } else {
-        model
-            .nums
+        observed
             .iter()
-            .map(|f| row.get(f).and_then(Value::as_i64).map(|x| (f.clone(), x)))
+            .map(|f| {
+                row.get(f.as_str())
+                    .and_then(Value::as_i64)
+                    .map(|x| ((*f).clone(), x))
+            })
             .collect()
     };
     (v, n)
@@ -713,6 +724,15 @@ fn touches(q: &Query, model: &Model, entity: &str, ir: &Ir, database: &dyn Datab
         None => changes(q, ir, database),
         Some(m) if m != entity => false,
         Some(_) => match q.op.as_str() {
+            // A fenced lease's model has a step for every write of the row.
+            op if prisma::is_update(op)
+                && model
+                    .lease
+                    .as_ref()
+                    .is_some_and(|l| l.kind == crate::ir::LeaseKind::Fenced) =>
+            {
+                true
+            }
             op if prisma::is_update(op) => {
                 let status = model
                     .promise

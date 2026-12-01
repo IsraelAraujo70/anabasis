@@ -1,0 +1,4 @@
+# Times a lease's model does not follow: a comparison of times becomes
+# opaque and is listed in `uncovered` (`// uncovered: only`); a value written
+# into the lease's field other than the clock or null becomes any instant
+# (`// uncovered: value`). `// expect:` pins what the model does follow.

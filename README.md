@@ -272,6 +272,12 @@ promise<Wallet>('closed-wallet-is-empty', (w) => w.status !== WalletStatus.CLOSE
 
 A promise compares the row's status and `Int` fields with each other or with
 literals, joined by `&&`, `||` and `!`; anything else is an error at its line.
+`lease<Job>('job-lease', (j) => j.leasedAt, LEASE_MS)` declares a lease on a
+`DateTime` field: a run that writes the clock there takes the row over only
+once the lease another run holds ran out (`job-lease/after-expiry`), and a
+run whose lease was taken over writes the row no more (`job-lease/fenced`),
+checked on an abstract clock ([how](docs/model.md#leases)).
+
 
 A provider, a queue or a webhook has no code to read, so by default what it
 says can be anything, any number of times. The same file can declare one,

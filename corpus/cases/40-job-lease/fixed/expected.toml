@@ -1,0 +1,28 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts: `lease<Job>('job-lease', ...)`
+# declares `job-lease/after-expiry` and `job-lease/fenced`.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user."job-lease/after-expiry"]
+verdict = "holds"
+
+[user."job-lease/fenced"]
+verdict = "holds"
