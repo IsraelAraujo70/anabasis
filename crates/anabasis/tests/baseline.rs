@@ -178,6 +178,13 @@ fn stale(report: &Value) -> Vec<String> {
 }
 
 const SERVICE: &str = "src/orders/orders.service.ts";
+
+fn sarif_schema() -> jsonschema::Validator {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sarif-schema-2.1.0.json");
+    let schema: Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("the SARIF schema")).expect("JSON");
+    jsonschema::draft4::new(&schema).expect("the schema compiles")
+}
 const WEBHOOKS: &str = "src/webhooks/webhooks.controller.ts";
 
 /// The findings of `02-order-ship-cancel/buggy`, as `expected.toml` lists
@@ -549,6 +556,23 @@ fn sarif_carries_the_baseline_state() {
         fingerprints(&known),
         "moving code keeps fingerprints"
     );
+    let invalid: Vec<String> = sarif_schema()
+        .iter_errors(&log)
+        .map(|e| format!("{}: {e}", e.instance_path()))
+        .collect();
+    assert!(invalid.is_empty(), "{invalid:?}");
+
+    // Two writes of one name in one function: two fingerprints.
+    edit(
+        &app.join(SERVICE),
+        "      return tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });",
+        "      await tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });\n      return tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });",
+    );
+    let (log, _) = sarif(&app);
+    let all = fingerprints(&errors(&log));
+    let mut unique = all.clone();
+    unique.dedup();
+    assert_eq!(all, unique, "no two results share a fingerprint");
 }
 
 /// `--update-baseline` needs every finding, so it refuses `--changed`; a
@@ -572,4 +596,116 @@ fn bad_input_is_an_error() {
     )
     .expect("write");
     assert_eq!(code(&anabasis(&app, &[])), 2, "an entry without its entity");
+}
+
+/// `--update-baseline` replaces a file this anabasis cannot read (the error
+/// `check` gives sends the user to it), and says the reasons are lost.
+#[test]
+fn update_replaces_an_unreadable_baseline() {
+    let (_dir, app) = twin("unreadable", "02-order-ship-cancel", "buggy");
+    fs::write(app.join(BASELINE), "baseline = 99\n").expect("write");
+    let baseline = update(&app);
+    assert_eq!(entries(&baseline), ORDER_FINDINGS);
+    let text = String::from_utf8(anabasis(&app, &["--update-baseline"]).stdout).expect("UTF-8");
+    assert!(
+        !text.contains("could not be read"),
+        "the new file reads: {text}"
+    );
+    fs::write(app.join(BASELINE), "baseline = 99\n").expect("write");
+    let text = String::from_utf8(anabasis(&app, &["--update-baseline"]).stdout).expect("UTF-8");
+    assert!(text.contains("could not be read"), "{text}");
+}
+
+/// `ship`'s body moved into a private method the extractor cannot follow:
+/// the call becomes "anything may happen", listed as not covered.
+fn make_ship_opaque(app: &Path) {
+    edit(
+        &app.join(SERVICE),
+        "  ship(id: string) {\n    return runTransaction(",
+        "  ship(id: string) {\n    return this.#doShip(id);\n  }\n\n  #doShip(id: string) {\n    return runTransaction(",
+    );
+}
+
+/// A finding at code the extractor cannot follow is named `opaque`: an entry
+/// made when the code was readable does not accept it, and an entry for it
+/// says, in the file, that it accepts whatever that code does.
+#[test]
+fn a_finding_at_code_not_followed_is_opaque() {
+    let (_dir, app) = twin("opaque", "02-order-ship-cancel", "buggy");
+    update(&app);
+    make_ship_opaque(&app);
+    let (json, code) = report(&app, &[]);
+    assert_eq!(
+        code, 1,
+        "readable entries do not accept opaque findings: {json}"
+    );
+    let fresh = new(&json);
+    let at_call: Vec<String> = marks(&json)
+        .into_iter()
+        .filter(|m| m.contains(&format!("{SERVICE}:16:")))
+        .collect();
+    assert!(!at_call.is_empty());
+    assert_eq!(
+        fresh, at_call,
+        "every finding at the call is new, and only those"
+    );
+
+    let baseline = update(&app);
+    let opaque: Vec<&toml::Value> = baseline["finding"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .filter(|e| e.get("opaque").and_then(toml::Value::as_bool) == Some(true))
+        .collect();
+    assert!(!opaque.is_empty());
+    assert!(
+        opaque.iter().all(|e| key(e).contains("OrdersService.ship")),
+        "{opaque:?}"
+    );
+    assert_eq!(report(&app, &[]).1, 0);
+
+    // The same entries without the mark accept nothing at that call.
+    let text = fs::read_to_string(app.join(BASELINE)).expect("the baseline");
+    fs::write(app.join(BASELINE), text.replace("opaque = true\n", "")).expect("write");
+    assert_eq!(report(&app, &[]).1, 1);
+}
+
+/// A write in a named function inside a method is named by the whole chain,
+/// so two methods with a local `apply` keep apart.
+#[test]
+fn nested_functions_are_named_by_the_chain() {
+    let (_dir, app) = twin("chain", "02-order-ship-cancel", "buggy");
+    for method in ["ship", "cancel"] {
+        edit(
+            &app.join(SERVICE),
+            &format!(
+                "  {method}(id: string) {{\n    return runTransaction(this.prisma, async (tx) => {{"
+            ),
+            &format!("  {method}(id: string) {{\n    const apply = async (tx: Tx) => {{"),
+        );
+    }
+    edit(
+        &app.join(SERVICE),
+        "      return tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });\n    });",
+        "      return tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });\n    };\n    return runTransaction(this.prisma, apply);",
+    );
+    edit(
+        &app.join(SERVICE),
+        "      return tx.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });\n    });",
+        "      return tx.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });\n    };\n    return runTransaction(this.prisma, apply);",
+    );
+    edit(
+        &app.join(SERVICE),
+        "import { runTransaction } from '../common/transaction.js';",
+        "import { runTransaction, type Tx } from '../common/transaction.js';",
+    );
+    let baseline = update(&app);
+    let renamed: Vec<String> = ORDER_FINDINGS
+        .iter()
+        .map(|k| {
+            k.replace("OrdersService.ship", "OrdersService.ship/apply")
+                .replace("OrdersService.cancel", "OrdersService.cancel/apply")
+        })
+        .collect();
+    assert_eq!(entries(&baseline), renamed);
 }

@@ -73,8 +73,19 @@ pub fn update_baseline(
     checker: check::Checker,
     out: Option<PathBuf>,
 ) -> Result<check::Report, Report> {
-    let old = baseline::read(dir)?.unwrap_or_default();
+    // A file this anabasis cannot read is replaced, its reasons lost: the
+    // error it gives `check` sends the user here.
+    let (old, lost) = match baseline::read(dir) {
+        Ok(old) => (old.unwrap_or_default(), None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
     let mut report = check_all(dir, checker, out)?;
+    if let Some(e) = lost {
+        report.notes.push(format!(
+            "the old {} could not be read, so its reasons are lost: {e}",
+            baseline::FILE
+        ));
+    }
     let entries = baseline::entries(&report, &old);
     baseline::write(dir, entries.clone())?;
     baseline::apply(&mut report, &entries);

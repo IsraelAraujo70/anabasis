@@ -82,12 +82,25 @@ leaves it known:
 | a dead status (`no-dead-state`) | `promise`, `entity`, `state`, `dead` (`unreachable` or `dead-end`) |
 | a step breaking a user promise | `promise` (`promise/<name>`), `entity`, `file`, `function` |
 
-`function` is the innermost named function around the write in the source:
-`Class.method` for a method or a class field holding a function, the name
-of a function or of the variable holding one, the key of an object's
-method; anonymous callbacks are skipped (a write inside
-`$transaction(async (tx) => ...)` belongs to the method around it), and
-`(top level)` when there is none. An entry accepts one finding: two
+`function` is the chain of named functions around the write in the source,
+outermost first, joined by `/`: `Class.method` for a method or a class
+field holding a function (`Class.static name`, `Class.get name`,
+`Class.set name`, `Class.#name` when it is one of those), the name of a
+function or of the variable holding one (through parentheses and `as`),
+the key of an object's method, `(default)` for an anonymous default
+export. Anonymous callbacks are skipped: a write inside
+`$transaction(async (tx) => ...)` in `ship` is `OrdersService.ship`, one in
+`const apply = async (tx) => ...` inside `ship` is
+`OrdersService.ship/apply`. With no named function around it, `(top
+level)`.
+
+A finding at the place of a not-covered entry is at code the extractor
+cannot follow, modeled as "anything may happen" there. Its entry carries
+`opaque = true`, part of its name: an entry without it does not accept the
+finding, and the mark tells whoever reviews the file that the entry
+accepts whatever that code does, now and after it changes. When the code
+becomes readable, its findings are no longer opaque and need entries of
+their own. An entry accepts one finding: two
 findings of the same name need two entries, and the ones past the count,
 in source order, are new. A field missing or extra for the entry's kind, an
 unknown promise, an unknown field or another version is an error (exit 2)
@@ -99,7 +112,8 @@ fail the check: fixing a bug never breaks CI. With `--changed`, entries
 about entities and user promises not checked are not stale.
 `--update-baseline` writes one entry per finding, sorted, keeps the
 `reason` of each entry that still matches, drops the stale ones, and exits
-0 once written; it refuses `--changed`, whose partial check would drop the
+0 once written (a file it cannot read, of another version say, is replaced,
+and a note says its reasons are lost); it refuses `--changed`, whose partial check would drop the
 entries of what it did not check. `watch` reads no baseline.
 
 In the JSON report (`check` 2) a top-level `baseline` gives the `file`, the
@@ -135,7 +149,7 @@ under the `check` version.
 | a not-covered entry | a `warning` result, rule `not-covered`, at its line |
 | a note on an entity or a user promise (a row that may start in any state, a value that left the range) | a `note` result, rule `caveat`, at the entity's status field in `schema.prisma` or at the promise, so code scanning shows it even when every promise holds; also in the messages of that entity's or promise's results, and in the notifications |
 | notes about the run, where the paths start | the invocation's `toolExecutionNotifications` |
-| a violation's name in the baseline, without its line (#47) | `partialFingerprints["anabasisFinding/v1"]` on every `error` result, with or without a baseline: promise, entity, file and function (a dead status: promise, entity, status, kind), so code scanning keeps tracking an alert when its line moves; a write's result holds all its transitions, so the transition is left out |
+| a violation's name in the baseline, without its line (#47) | `partialFingerprints["anabasisFinding/v1"]` on every `error` result, with or without a baseline: promise, entity, file, function and `opaque` when it is (a dead status: promise, entity, status, kind), then `:n`, its rank among the results of that name in source order, so code scanning keeps tracking an alert when its line moves and never folds two results into one; a write's result holds all its transitions, so the transition is left out |
 | with a baseline: whether the baseline accepts a violation | `baselineState` on every `error` result: `unchanged` when every finding it holds is known, else `new`; a known result also has an `external` suppression |
 | with a baseline: entries no finding matched | the invocation's `toolExecutionNotifications` |
 | everything else (verdicts that hold or do not apply, states, runs, time, slice sizes, the baseline's counts) | the whole JSON report in `runs[0].properties.report` |

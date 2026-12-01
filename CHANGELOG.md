@@ -12,13 +12,13 @@ a change to a format's version is always listed here, under **Formats**.
 **Formats**
 
 - The check report goes to **2**: write findings, unguarded writes and
-  user-promise findings carry `function`, the named function that holds the
-  write; with a baseline, a top-level `baseline` (`file`, `known`, `new`,
+  user-promise findings carry `function`, the chain of named functions that
+  holds the write; with a baseline, a top-level `baseline` (`file`, `known`, `new`,
   `stale`) and a `baseline` mark (`known` or `new`) on each transition and
   finding.
 - New file format, `anabasis.baseline.toml`, version **1** (`baseline`).
 - SARIF: every `error` result has `partialFingerprints["anabasisFinding/v1"]`,
-  its name without the line; with a baseline, `baselineState` and an
+  its name without the line and its rank among results of that name; with a baseline, `baselineState` and an
   `external` suppression on known results.
 
 **Added**

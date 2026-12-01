@@ -320,9 +320,12 @@ column, so that code moving above it leaves it known:
 | a dead status (`no-dead-state`) | promise, entity, status, `unreachable` or `dead-end` (not its line in the schema) |
 | a step that breaks a user promise | `promise/<name>`, entity, file, function |
 
-`function` is the named function that holds the write in the source
-(`Class.method`, or a function's name; `(top level)` for none), not the
-entry point: one write inlined into several entry points is one finding.
+`function` is the chain of named functions that holds the write in the
+source (`Class.method`, `Class.method/inner`; `(top level)` for none), not
+the entry point: one write inlined into several entry points is one
+finding. A finding at code the extractor cannot follow (a not-covered
+entry at the same place) is named `opaque = true`, so an ordinary entry
+never accepts it and the file shows what such an entry accepts.
 The transition is part of the name, so accepting `CANCELLED -> SHIPPED` at a
 write does not accept `DELIVERED -> SHIPPED` at the same write. Entries
 count: two writes of the same name in one function need two entries, and

@@ -14,7 +14,7 @@ use std::path::Path;
 
 use miette::{Report as Error, miette};
 use oxc_ast::AstKind;
-use oxc_ast::ast::PropertyKey;
+use oxc_ast::ast::{MethodDefinitionKind, PropertyKey};
 use serde::{Deserialize, Serialize};
 
 use crate::check::report::{Finding, Mark, Promise, Report};
@@ -49,6 +49,11 @@ pub struct Entry {
     /// `unreachable` or `dead-end`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dead: Option<String>,
+    /// The finding is at code the extractor cannot follow (a not-covered
+    /// entry at the same place), modeled as "anything may happen": the entry
+    /// accepts whatever that code does, now and after it changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opaque: bool,
     /// Why the finding is accepted; not part of its name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -73,6 +78,7 @@ impl Entry {
             self.function.as_deref(),
             self.state.as_deref(),
             self.dead.as_deref(),
+            self.opaque.then_some("opaque"),
         ];
         parts.into_iter().flatten().collect::<Vec<_>>().join(" ")
     }
@@ -92,6 +98,9 @@ impl fmt::Display for Entry {
             .into_iter()
             .filter_map(|p| p.as_deref()),
         );
+        if self.opaque {
+            parts.push("(opaque)");
+        }
         f.write_str(&parts.join(" "))
     }
 }
@@ -164,6 +173,9 @@ fn invalid(e: &Entry) -> Option<String> {
             return Some(format!("{} {verb} `{field}`", e.promise));
         }
     }
+    if e.opaque && !shape.file_and_function {
+        return Some(format!("{} takes no `opaque`", e.promise));
+    }
     if e.entity.is_empty() {
         return Some("`entity` is empty".into());
     }
@@ -229,7 +241,9 @@ fn function_of(function: Option<&String>) -> String {
 
 /// Every finding of `report`, named, with its mark, in report order.
 fn findings(report: &mut Report) -> Vec<(Entry, Pos, &mut Option<Mark>)> {
-    let mut out = Vec::new();
+    let opaque: std::collections::BTreeSet<Pos> =
+        report.uncovered.iter().map(|u| pos(&u.at)).collect();
+    let mut out: Vec<(Entry, Pos, &mut Option<Mark>)> = Vec::new();
     for p in &mut report.promises {
         let promise = format!("promise/{}", p.promise);
         for f in &mut p.findings {
@@ -241,6 +255,7 @@ fn findings(report: &mut Report) -> Vec<(Entry, Pos, &mut Option<Mark>)> {
                 transition: None,
                 state: None,
                 dead: None,
+                opaque: false,
                 reason: None,
             };
             out.push((name, pos(&f.at), &mut f.baseline));
@@ -258,6 +273,7 @@ fn findings(report: &mut Report) -> Vec<(Entry, Pos, &mut Option<Mark>)> {
                     transition: None,
                     state: None,
                     dead: None,
+                    opaque: false,
                     reason: None,
                 };
                 match f {
@@ -311,6 +327,10 @@ fn findings(report: &mut Report) -> Vec<(Entry, Pos, &mut Option<Mark>)> {
                 }
             }
         }
+    }
+    // A finding at a not-covered entry is at code the extractor cannot follow.
+    for (name, at, _) in &mut out {
+        name.opaque = opaque.contains(at);
     }
     out
 }
@@ -394,6 +414,15 @@ pub fn apply(report: &mut Report, entries: &[Entry]) {
 /// its name.
 type Named = ((u32, u32), (u32, u32), String);
 
+/// A property's name as written: `#name` for a private one; `None` when it
+/// is computed at run time.
+fn key_name(key: &PropertyKey<'_>) -> Option<String> {
+    match key {
+        PropertyKey::PrivateIdentifier(p) => Some(format!("#{}", p.name)),
+        key => key.static_name()?.into_cow_str().map(|c| c.into_owned()),
+    }
+}
+
 /// The named functions of a project's source files, to name the function
 /// that holds a write.
 #[derive(Debug, Clone, Default)]
@@ -414,32 +443,56 @@ impl Functions {
                     AstKind::ArrowFunctionExpression(a) => (a.span, None),
                     _ => continue,
                 };
+                // What the function is the value of, through parentheses
+                // and type assertions.
+                let mut parent = nodes.parent_node(node.id());
+                while matches!(
+                    parent.kind(),
+                    AstKind::ParenthesizedExpression(_)
+                        | AstKind::TSAsExpression(_)
+                        | AstKind::TSSatisfiesExpression(_)
+                        | AstKind::TSNonNullExpression(_)
+                ) {
+                    parent = nodes.parent_node(parent.id());
+                }
                 let class = || {
-                    nodes.ancestors(node.id()).find_map(|n| match n.kind() {
+                    nodes.ancestors(parent.id()).find_map(|n| match n.kind() {
                         AstKind::Class(c) => {
                             Some(c.name().map_or("(class)".to_owned(), |n| n.to_string()))
                         }
                         _ => None,
                     })
                 };
-                let member = |key: &PropertyKey<'_>| {
-                    let key = key.static_name()?.into_cow_str()?.into_owned();
+                let member = |prefix: &str, key: &PropertyKey<'_>| {
+                    let key = key_name(key)?;
                     Some(match class() {
-                        Some(c) => format!("{c}.{key}"),
-                        None => key,
+                        Some(c) => format!("{c}.{prefix}{key}"),
+                        None => format!("{prefix}{key}"),
                     })
                 };
-                let name = match nodes.parent_kind(node.id()) {
-                    AstKind::MethodDefinition(m) => member(&m.key),
-                    AstKind::PropertyDefinition(p) => member(&p.key),
-                    AstKind::ObjectProperty(p) => p
-                        .key
-                        .static_name()
-                        .and_then(|n| n.into_cow_str())
-                        .map(|n| n.into_owned()),
+                let name = match parent.kind() {
+                    AstKind::MethodDefinition(m) => {
+                        let mut prefix = String::new();
+                        if m.r#static {
+                            prefix.push_str("static ");
+                        }
+                        match m.kind {
+                            MethodDefinitionKind::Get => prefix.push_str("get "),
+                            MethodDefinitionKind::Set => prefix.push_str("set "),
+                            MethodDefinitionKind::Method | MethodDefinitionKind::Constructor => {}
+                        }
+                        member(&prefix, &m.key)
+                    }
+                    AstKind::PropertyDefinition(p) => {
+                        member(if p.r#static { "static " } else { "" }, &p.key)
+                    }
+                    AstKind::ObjectProperty(p) => key_name(&p.key),
                     AstKind::VariableDeclarator(d) => own
                         .clone()
                         .or(d.id.get_identifier_name().map(|n| n.to_string())),
+                    AstKind::ExportDefaultDeclaration(_) => {
+                        Some(own.unwrap_or_else(|| "(default)".to_owned()))
+                    }
                     _ => own,
                 };
                 if let Some(name) = name {
@@ -453,17 +506,28 @@ impl Functions {
         Functions { by_file }
     }
 
-    /// The innermost named function holding `at`, or [`TOP_LEVEL`].
+    /// The named functions holding `at`, outermost first, joined by `/`
+    /// (`OrdersService.ship/apply`), or [`TOP_LEVEL`].
     pub fn name(&self, at: &Loc) -> String {
         let here = (at.line, at.column);
-        self.by_file
+        let mut around: Vec<&Named> = self
+            .by_file
             .get(&at.file)
-            .and_then(|list| {
+            .map(|list| {
                 list.iter()
                     .filter(|(start, end, _)| *start <= here && here <= *end)
-                    .max_by_key(|(start, ..)| *start)
+                    .collect()
             })
-            .map_or_else(|| TOP_LEVEL.to_owned(), |(.., name)| name.clone())
+            .unwrap_or_default();
+        if around.is_empty() {
+            return TOP_LEVEL.to_owned();
+        }
+        around.sort_by_key(|(start, ..)| *start);
+        around
+            .iter()
+            .map(|(.., name)| name.as_str())
+            .collect::<Vec<_>>()
+            .join("/")
     }
 
     /// Names the function of every write finding and user finding.

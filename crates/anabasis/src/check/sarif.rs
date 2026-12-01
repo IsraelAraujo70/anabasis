@@ -178,6 +178,7 @@ pub fn render(report: &Report, root: &Root) -> Value {
             mark(
                 results.last_mut().expect("just pushed"),
                 &name,
+                Some(&f.at),
                 report,
                 &[f.baseline],
             );
@@ -298,9 +299,24 @@ pub fn render(report: &Report, root: &Root) -> Value {
                         vec![*baseline],
                     ),
                 };
-                mark(&mut result, &name, report, &marks);
+                let place = match f {
+                    Finding::Write { at, .. } | Finding::Unguarded { at, .. } => Some(at),
+                    Finding::State { .. } => None,
+                };
+                mark(&mut result, &name, place, report, &marks);
                 results.push(result);
             }
+        }
+    }
+    // Two violations of one name (two writes in one function) get the
+    // fingerprint of their name and their rank in source order, so code
+    // scanning never folds a new alert into a known one.
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for r in &mut results {
+        if let Some(Value::String(name)) = r["partialFingerprints"].get_mut(FINGERPRINT) {
+            let n = seen.entry(name.clone()).or_default();
+            *n += 1;
+            let _ = write!(name, ":{n}");
         }
     }
     for u in &report.uncovered {
@@ -403,8 +419,19 @@ fn function(f: Option<&String>) -> &str {
 /// the transition) and, with a baseline, its `baselineState`: `unchanged`
 /// when every finding it holds is known, else `new`; a known result is
 /// suppressed, as accepted outside the code.
-fn mark(result: &mut Value, name: &[&str], report: &Report, marks: &[Option<Mark>]) {
-    result["partialFingerprints"] = json!({ FINGERPRINT: name.join(" ") });
+fn mark(
+    result: &mut Value,
+    name: &[&str],
+    at: Option<&Loc>,
+    report: &Report,
+    marks: &[Option<Mark>],
+) {
+    let mut name = name.join(" ");
+    // As in the baseline: a finding at code the extractor cannot follow.
+    if at.is_some_and(|at| report.uncovered.iter().any(|u| &u.at == at)) {
+        name.push_str(" opaque");
+    }
+    result["partialFingerprints"] = json!({ FINGERPRINT: name });
     let Some(b) = &report.baseline else {
         return;
     };
