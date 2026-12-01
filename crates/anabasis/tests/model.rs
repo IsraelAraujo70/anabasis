@@ -384,8 +384,8 @@ fn opaque_steps(line: u32, steps: u32) -> Vec<Value> {
 /// A test the model cannot read leaves no mark on a step, so the ways past
 /// it are one (`docs/model.md`, "Paths"): the steps of a process grow with
 /// the square of its statements, not with 2 to the number of such tests.
-/// Seen failing with every way enumerated: 1,382 steps with 8 havocs,
-/// 20,742 with 12 (the bound below is 1,000).
+/// Seen failing with the opaque tests kept in the steps: 4,853 steps with 8
+/// havocs, 110,577 with 12 (the bound below is 1,000).
 #[test]
 fn tests_the_model_cannot_read_do_not_multiply_the_steps() {
     let steps = |n: u32| {
@@ -420,8 +420,8 @@ fn tests_the_model_cannot_read_do_not_multiply_the_steps() {
 /// Havoc-only processes that may also throw run as one too: a throw outside
 /// a transaction only ends the run. The model does not grow with their
 /// number, and every place is reported with a trace that ends in its own
-/// process. Seen failing without the throw in `havoc_only`: 31,104 states
-/// with 2 processes, more than the budget with 6.
+/// process. Seen failing without the throw in `havoc_only`: 36 states with
+/// one process, 216 with two, and no end in 25 minutes with six.
 #[test]
 fn havoc_only_processes_that_throw_run_as_one() {
     let body = |line| opaque_steps(line, 2);
