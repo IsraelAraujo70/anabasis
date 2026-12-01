@@ -454,6 +454,10 @@ neutral domain.
     and TLC, the corpus verdicts do not change, each resolution rule has a
     test seen failing with the rule mutated, and `tests/unrecognized.rs`
     has a line for each case that must stay `havoc`.
+- Liveness promises (#26): answered, they are `promise`s on the committed
+  row until repairs can be certain ([why](model.md#promises-about-what-happens-later));
+  corpus case `41-payment-failed-refunded` kills a run between two
+  autocommit writes on Postgres.
 
 Done when: every issue of the milestone is closed, the corpus stays at zero
 false alarms, and everystate and TLC agree on every model.
@@ -1230,7 +1234,10 @@ Each needs a corpus case and its own plan before work starts.
 
 - Refinement against a spec of intent: a person writes a small spec; the
   checker proves every behaviour of the extracted model is allowed by it.
-- Liveness promises ("a PENDING payment is eventually settled or failed").
+- Liveness promises that credit repairs ("a PENDING payment is eventually
+  settled or failed" by a reconciler): need certain repairs first, exact
+  reads and writes in one-row models and declared retries (#86)
+  ([why](model.md#promises-about-what-happens-later)).
 
 ## Open questions for the maintainer
 

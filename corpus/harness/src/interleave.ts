@@ -13,12 +13,38 @@ export interface Pause {
   readonly reached: Promise<void>;
   /** Lets the held caller continue. */
   release(): void;
+  /**
+   * Makes the held caller fail with `Crash`, as if its process died right
+   * after the query: what the query did stays (committed, or rolled back
+   * with its transaction), and nothing after it runs, as long as the code
+   * under test does not catch the error (a `try` around the query would see
+   * a thrown error, not a dead process).
+   */
+  crash(): void;
+}
+
+/**
+ * What a crashed caller fails with (see `Pause.crash`). It carries the code
+ * Postgres gives a session it terminates (`57P01`), as a run whose process
+ * dies looks to the database: a failure the code does not show, which
+ * `anabasis conform` leaves out with its transaction. Build the client as
+ * every scenario does, `traced(..., client.$extends(interleaver.extension()))`:
+ * the recorder then sees each query before the interleaver holds its caller,
+ * so the trace has the query as it returned and `Crash` only on the
+ * rollback. The other way round, the query itself would carry the error and
+ * be left out although it ran.
+ */
+export class Crash extends Error {
+  readonly code = '57P01';
+  constructor() {
+    super('the run died here (a crash forced by the scenario)');
+  }
 }
 
 interface PendingPause {
   match: (event: QueryEvent) => boolean;
   arrived: () => void;
-  gate: Promise<void>;
+  gate: Promise<'release' | 'crash'>;
 }
 
 /**
@@ -31,14 +57,14 @@ interface PendingPause {
 export class Interleaver {
   private readonly pending: PendingPause[] = [];
 
-  /** The next query that matches holds its caller until `release()`. One-shot. */
+  /** The next query that matches holds its caller until `release()` or `crash()`. One-shot. */
   pauseAfter(match: (event: QueryEvent) => boolean): Pause {
     let arrived!: () => void;
-    let release!: () => void;
+    let open!: (how: 'release' | 'crash') => void;
     const reached = new Promise<void>((resolve) => (arrived = resolve));
-    const gate = new Promise<void>((resolve) => (release = resolve));
+    const gate = new Promise<'release' | 'crash'>((resolve) => (open = resolve));
     this.pending.push({ match, arrived, gate });
-    return { reached, release };
+    return { reached, release: () => open('release'), crash: () => open('crash') };
   }
 
   /** Query extension for `client.$extends(...)`. It covers model operations and raw queries. */
@@ -59,7 +85,7 @@ export class Interleaver {
           const pause = take({ model: params.model, operation: params.operation, args: params.args });
           if (pause) {
             pause.arrived();
-            await pause.gate;
+            if ((await pause.gate) === 'crash') throw new Crash();
           }
           return result;
         },

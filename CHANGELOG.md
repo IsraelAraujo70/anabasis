@@ -7,6 +7,18 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### v1.x, liveness promises (#26)
+
+**Added**
+
+- Corpus case `41-payment-failed-refunded`: FAILED and its refund in two
+  autocommit statements; the scenario kills the run between them on
+  Postgres (`Pause.crash()` in the harness) and the provider's redelivery
+  cannot repair it. No format changed.
+- Liveness promises answered in [`model.md`](docs/model.md#promises-about-what-happens-later):
+  with runs that may die and nothing that has to start, they are
+  `promise`s on the committed row.
+
 ### v1.x, unique constraints (#41)
 
 **Formats**
