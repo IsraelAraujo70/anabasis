@@ -170,6 +170,12 @@ pub(crate) struct Extractor<'p, 'a> {
     pub frames: Vec<Frame<'a>>,
     pub block: Vec<IOp>,
     pub txs: Vec<u32>,
+    /// The transaction an ambient wrapper has open, where ambient clients
+    /// send their calls.
+    pub ambient: Option<u32>,
+    /// The callback of the ambient wrapper whose body is being inlined, and
+    /// whether that body opened its transaction yet.
+    pub ambient_pending: Option<(Rc<value::Func<'a>>, bool)>,
     next_id: u32,
     /// Grows at every database statement and loop iteration: a clock read
     /// with an older value was taken before a statement that came after it.
@@ -391,6 +397,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             frames: Vec::new(),
             block: Vec::new(),
             txs: Vec::new(),
+            ambient: None,
+            ambient_pending: None,
             next_id: 0,
             clock: 0,
             pending_name: None,
@@ -607,6 +615,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.dirty.clear();
         self.block.clear();
         self.txs.clear();
+        self.ambient = None;
+        self.ambient_pending = None;
         self.pending_name = None;
         self.callback_outcome = None;
         let exit = self.fresh_id();
@@ -839,6 +849,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
             whole_row: true,
         });
         self.binds.len() - 1
+    }
+
+    /// Where a call through `h` goes from here: an ambient client follows the
+    /// open ambient transaction.
+    pub(crate) fn here(&self, h: Handle) -> Handle {
+        match (h, self.ambient) {
+            (Handle::Ambient, Some(tx)) => Handle::Tx(tx),
+            (Handle::Ambient, None) => Handle::Client,
+            (h, _) => h,
+        }
     }
 
     /// The handle a statement must use to run where the code puts it.
