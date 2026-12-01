@@ -11,11 +11,11 @@ a change to a format's version is always listed here, under **Formats**.
 
 **Formats**
 
-- IR **v10**: a promise term may be a count or a sum of related rows,
+- IR **v11**: a promise term may be a count or a sum of related rows,
   `{"count": R}` / `{"sum": R}` with `R` = `{"entity", "link", "where",
   "field"}`, and the code's `count` and `aggregate({ _sum })` of a tracked
   model are the new operation `aggregate`. See
-  [`ir.md`](docs/ir.md#what-changed-from-v9-and-why).
+  [`ir.md`](docs/ir.md#what-changed-from-v10-and-why).
 
 **Added**
 
@@ -27,6 +27,22 @@ a change to a format's version is always listed here, under **Formats**.
   pending until their transaction commits, in a step of its own. `conform`
   lists these promises as not checked. Corpus cases `29-ledger-double-post`,
   `30-job-batch-complete`, `31-transfer-lock-parent`.
+### v1.x, promises about a step and about history (#43)
+
+**Formats**
+
+- IR **v10** (on top of #38's v9): a promise may have `"kind": "step"` (every step that changes
+  the committed row), a field term in a step names `"row": "before"` or
+  `"after"`, and `holds` gains `{"ever": e}` (the row's past). `fields` also
+  holds the `Int` fields a write's filter tests when the write changes what
+  a promise names. See [`ir.md`](docs/ir.md#what-changed-from-v9-and-why).
+
+**Added**
+
+- `step<Row>(name, (before, after) => ...)` and `ever(row, (r) => ...)` in
+  `anabasis.promises.ts`, checked with one history boolean per `ever`, only
+  in the models that use it ([how](docs/model.md#steps-and-history)).
+- Corpus case `35-job-step-history`.
 
 ### v1.x, `Decimal` fields in promises (#38)
 

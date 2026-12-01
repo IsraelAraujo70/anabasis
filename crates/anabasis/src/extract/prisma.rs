@@ -389,6 +389,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 {
                     return Value::Unknown;
                 }
+                if to.is_some() || !set.is_empty() {
+                    self.want_filter_fields(entity, &get("where"));
+                }
                 let filter = if same_as.is_some() {
                     Where::Any
                 } else {
@@ -439,6 +442,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 };
                 let to = self.data_status(entity, &update, span);
                 let mut set = self.data_nums(entity, &update, span);
+                if to.is_some() || !set.is_empty() {
+                    self.want_filter_fields(entity, &get("where"));
+                }
                 set.extend(self.data_rels(entity, &update, span));
                 let sets = self.sets_later(entity, &update);
                 let leased = !self.ents[entity].times.is_empty();
@@ -609,6 +615,40 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.num_filter_in(entity, obj, &mut out);
         }
         out
+    }
+
+    /// A write of a promised entity that changes the status or a tracked
+    /// field: the `Int` fields its `where` tests that are not tracked yet
+    /// (top level and `AND`, as `num_filter` reads them) decide what the
+    /// promise sees, so the next extraction tracks them.
+    fn want_filter_fields(&mut self, entity: usize, w: &Value<'a>) {
+        if !self.ents[entity].promised {
+            return;
+        }
+        let model = &self.p.schema.models[self.ents[entity].model];
+        let mut found = BTreeSet::new();
+        let mut stack = vec![w.clone()];
+        while let Some(v) = stack.pop() {
+            let Value::Object(obj) = v else { continue };
+            for f in &model.fields {
+                if f.ty == "Int"
+                    && !f.optional
+                    && !f.list
+                    && !self.ents[entity].nums.contains(&f.name)
+                    && obj.props.iter().any(|(k, _)| *k == f.name)
+                {
+                    found.insert(f.name.clone());
+                }
+            }
+            match obj.get("AND") {
+                Value::Array(items) => stack.extend(items.iter().cloned()),
+                other => stack.push(other),
+            }
+        }
+        if !found.is_empty() {
+            let name = self.ents[entity].name.clone();
+            self.wanted.entry(name).or_default().extend(found);
+        }
     }
 
     fn num_filter_in(&self, entity: usize, obj: &Obj<'a>, out: &mut Vec<(String, CmpOp, IVal)>) {

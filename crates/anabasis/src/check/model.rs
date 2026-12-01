@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     Callback, CmpOp, Cond, CreateStatus, Entity, Expr, Ir, Isolation, Key, KeyPart, LeaseKind, Loc,
-    Lock, OnNoMatch, Op, Provider, Row, Rule, To, Update, UserPromise, Val, Where,
+    Lock, OnNoMatch, Op, PromiseKind, Provider, Row, Rule, To, Update, UserPromise, Val, Where,
 };
 
 /// The status of a row that does not exist (yet, or any more).
@@ -53,10 +53,14 @@ pub enum Target<'p> {
 #[derive(Debug, Clone)]
 pub struct PromiseModel {
     pub name: String,
+    pub kind: PromiseKind,
     /// The names of its two rows, for a promise over two rows.
     pub rows: Vec<String>,
     /// `None` for a lease, which is checked on steps (see [`LeaseModel`]).
     pub holds: Option<Expr>,
+    /// Each `ever` of `holds` (what it asks about), inner ones first: the
+    /// model keeps one boolean per entry, per row, in `hist`.
+    pub evers: Vec<Expr>,
     /// The entity's status field, when the promise names it.
     pub status_field: Option<String>,
 }
@@ -110,6 +114,9 @@ pub struct Model {
     pub lease: Option<LeaseModel>,
     /// The numeric fields the model tracks (only for a user promise).
     pub nums: Vec<String>,
+    /// Of those, the ones the promise does not name: a filter of a write it
+    /// depends on brought them in.
+    pub sliced: Vec<String>,
     /// The range values take: the declared one, widened to every literal of
     /// the model and its promise (and one past it), within a limit.
     pub values: (i64, i64),
@@ -622,6 +629,20 @@ impl Unit {
     }
 }
 
+/// The same model as [`compile`], for a user promise, with only the fields
+/// it names: the fields only a filter brings in (see `promise_fields`) are
+/// left out, and those filters with them, which only adds behaviours.
+pub fn compile_named_only(
+    ir: &Ir,
+    entity: &Entity,
+    instances: u32,
+    values: (i64, i64),
+    target: Target<'_>,
+    rows: u32,
+) -> Model {
+    compile_with(ir, entity, instances, values, target, rows, 1, true)
+}
+
 /// [`compile`], counting values in `step` units of the finest decimal
 /// scale: only conform uses a step other than 1, and only when every
 /// literal of the model is a whole number of steps.
@@ -633,6 +654,20 @@ pub fn compile_in(
     target: Target<'_>,
     rows: u32,
     step: i64,
+) -> Model {
+    compile_with(ir, entity, instances, values, target, rows, step, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_with(
+    ir: &Ir,
+    entity: &Entity,
+    instances: u32,
+    values: (i64, i64),
+    target: Target<'_>,
+    rows: u32,
+    step: i64,
+    named_only: bool,
 ) -> Model {
     // A promise over related rows: its model is the one of the IR rewritten
     // so that the related rows are numbers on the promise's row.
@@ -659,16 +694,23 @@ pub fn compile_in(
         .iter()
         .any(|e| e.fields.iter().any(|f| f.scale.is_some()));
     let mut decimal = false;
+    let mut sliced = Vec::new();
     let (promise, nums, lease, scale) = match target {
         Target::Status => (None, Vec::new(), None, 0),
         Target::Promise(UserPromise {
             name,
+            kind,
             rows,
             rule: Rule::Holds(holds),
             ..
         }) => {
-            let mut named = BTreeSet::new();
-            holds.fields(&mut named);
+            let mut own = BTreeSet::new();
+            holds.fields(&mut own);
+            let named = if named_only {
+                own.clone()
+            } else {
+                promise_fields(ir, entity, holds)
+            };
             let tracked: Vec<_> = entity
                 .fields
                 .iter()
@@ -680,16 +722,27 @@ pub fn compile_in(
                 .max()
                 .map_or(0, crate::ir::unit_scale);
             decimal = decimal_project;
+            sliced = tracked
+                .iter()
+                .filter(|f| !own.contains(&f.name))
+                .map(|f| f.name.clone())
+                .collect();
             let nums = tracked.iter().map(|f| f.name.clone()).collect();
             // The related rows' numbers move with writes the parent's status
             // decides (a reversal only when the payment left PENDING): such
             // a model keeps the status.
             let status_field =
                 status_field.filter(|f| named.contains(f) || !related.is_empty());
+            // The `ever`s of the expression the model checks, in its unit.
+            let holds = in_units(holds, Unit { scale, step });
+            let mut evers = Vec::new();
+            holds.evers(&mut evers);
             let promise = PromiseModel {
                 name: name.clone(),
+                kind: *kind,
                 rows: rows.clone(),
-                holds: Some(in_units(holds, Unit { scale, step })),
+                holds: Some(holds),
+                evers,
                 status_field,
             };
             (Some(promise), nums, None, scale)
@@ -722,8 +775,10 @@ pub fn compile_in(
             lease.need = lease.level(l.ms);
             let promise = PromiseModel {
                 name: name.clone(),
+                kind: PromiseKind::Always,
                 rows: Vec::new(),
                 holds: None,
+                evers: Vec::new(),
                 status_field,
             };
             // The lease's time field holds a level, which NaN must not
@@ -933,6 +988,7 @@ pub fn compile_in(
         off_grid,
         lease,
         nums,
+        sliced,
         values,
         follow: values,
         beyond,
@@ -3577,6 +3633,7 @@ fn in_units(e: &Expr, unit: Unit) -> Expr {
         },
         Expr::Outcome { .. } => e.clone(),
         Expr::Not(e) => Expr::Not(Box::new(in_units(e, unit))),
+        Expr::Ever(e) => Expr::Ever(Box::new(in_units(e, unit))),
         Expr::And(es) => Expr::And(es.iter().map(|e| in_units(e, unit)).collect()),
         Expr::Or(es) => Expr::Or(es.iter().map(|e| in_units(e, unit)).collect()),
     }
@@ -3593,7 +3650,7 @@ pub fn promise_fits(e: &Expr, unit: Unit) -> bool {
             _ => true,
         }),
         Expr::Outcome { .. } => true,
-        Expr::Not(e) => promise_fits(e, unit),
+        Expr::Not(e) | Expr::Ever(e) => promise_fits(e, unit),
         Expr::And(es) | Expr::Or(es) => es.iter().all(|e| promise_fits(e, unit)),
     }
 }
@@ -3643,9 +3700,57 @@ fn promise_ints(e: &Expr, out: &mut Vec<i64>) {
             }
         }
         Expr::Outcome { .. } => {}
-        Expr::Not(e) => promise_ints(e, out),
+        Expr::Not(e) | Expr::Ever(e) => promise_ints(e, out),
         Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| promise_ints(e, out)),
     }
+}
+
+/// The fields a promise's model tracks: those it names, and every `Int`
+/// field the filter (`match`) of a write tests when the write changes one
+/// of them or the status the promise names, until the set closes. Such a
+/// filter decides what the promise sees; left out, it would only match more
+/// rows, and the model would show changes the code cannot make.
+fn promise_fields(ir: &Ir, entity: &Entity, holds: &Expr) -> BTreeSet<String> {
+    fn walk(ops: &[Op], entity: &str, status: Option<&str>, set: &mut BTreeSet<String>) -> bool {
+        let mut grew = false;
+        for op in ops {
+            match op {
+                Op::Write {
+                    entity: e,
+                    matches,
+                    to,
+                    set: writes,
+                    ..
+                } if e == entity => {
+                    let changes = (to.is_some() && status.is_some_and(|f| set.contains(f)))
+                        || writes.keys().any(|f| set.contains(f));
+                    if changes {
+                        for m in matches {
+                            grew |= set.insert(m.field.clone());
+                        }
+                    }
+                }
+                Op::Transaction { body, .. } | Op::ForEach { body, .. } => {
+                    grew |= walk(body, entity, status, set);
+                }
+                Op::If {
+                    then, otherwise, ..
+                } => {
+                    grew |= walk(then, entity, status, set);
+                    grew |= walk(otherwise, entity, status, set);
+                }
+                _ => {}
+            }
+        }
+        grew
+    }
+    let mut set = BTreeSet::new();
+    holds.fields(&mut set);
+    let status = entity.status.as_ref().map(|s| s.field.as_str());
+    while ir.processes.iter().fold(false, |g, p| {
+        walk(&p.body, &entity.name, status, &mut set) | g
+    }) {}
+    set
 }
 
 /// The integer literals of a process's statements and tests.

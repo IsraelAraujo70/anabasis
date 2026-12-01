@@ -20,7 +20,7 @@ fn project(name: &str, promises: &str) -> TempDir {
 }
 
 const HEADER: &str = "import type { Order, Stock } from './src/generated/prisma/client.js';\n\
-                      import { cut, promise } from './anabasis.js';\n\
+                      import { cut, ever, promise, step } from './anabasis.js';\n\
                       import { StockService } from './src/stock.service.js';\n";
 
 /// Every way out of the subset, the message it gives and where: line 4 is
@@ -138,6 +138,65 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
             "promise('a', (s: Stock) => s.units >= 0);",
             "4:1",
             "write the model as the type argument",
+        ),
+        (
+            "step<Order>('a', (o) => o.status === 'OPEN');",
+            "4:18",
+            "the function takes the row before and the row after",
+        ),
+        (
+            "step<Order>('a', (b, a, x) => b.status === 'OPEN');",
+            "4:18",
+            "the function takes the row before and the row after",
+        ),
+        (
+            "promise<Order>('a', (o) => ever((p) => p.status === 'PAID'));",
+            "4:28",
+            "`ever` takes the row and one function of it",
+        ),
+        (
+            "promise<Order>('a', (o) => ever(o, (p) => o.status === 'PAID'));",
+            "4:43",
+            "`o` is not a row parameter here",
+        ),
+        (
+            "promise<Order>('a', (o) => ever(o, o.status === 'PAID'));",
+            "4:36",
+            "`ever` takes the row and one function of it",
+        ),
+        (
+            "promise<Order>('a', (o) => ever(q, (p) => p.status === 'PAID'));",
+            "4:33",
+            "`ever` asks about the row: `ever(o, ...)`",
+        ),
+        // In a step, the history is the one up to the row before.
+        (
+            "step<Order>('a', (b, a) => b.status === a.status || ever(a, (p) => p.status === 'PAID'));",
+            "4:58",
+            "in a step, `ever` asks about the row before",
+        ),
+        // The model of two rows keeps no history.
+        (
+            "promise<Order>('a', (x, y) => x.status !== 'PAID' || !ever(x, (p) => p.status === 'PAID'));",
+            "4:55",
+            "a promise over two rows cannot ask `ever`",
+        ),
+        (
+            "step<Order>('a', (b, a) => b.status === b.status);",
+            "4:28",
+            "compare the status or enum field with one of its values",
+        ),
+        // A step that changes nothing these name (a write of another field)
+        // is not in the model, and either one could be broken by it.
+        (
+            "step<Order>('a', (b, a) => b.status !== 'PAID');",
+            "4:18",
+            "a step promise must hold when the row is the same before and after",
+        ),
+        (
+            "step<Stock>('a', (b, a) => a.units > b.units);",
+            "4:18",
+            "a step promise must hold when the row is the same before and after",
         ),
         ("cut(nothing);", "4:5", "import `nothing`"),
         (
@@ -275,12 +334,32 @@ fn the_subset_is_accepted() {
         "good",
         &format!(
             "{HEADER}promise<Stock>('a', (s) => !(s.units < -1) && (s.units <= 100 || 3 > s.units));\n\
-             promise<Order>('b', (o) => o.status !== 'PAID' || o.status === 'OPEN');\n"
+             promise<Order>('b', (o) => o.status !== 'PAID' || o.status === 'OPEN');\n\
+             step<Order>('c', (b, a) => b.status === a.status || !ever(b, (p) => p.status === 'PAID'));\n\
+             promise<Order>('d', (o) => !ever(o, (p) => p.status !== 'OPEN' && ever(p, (q) => q.status === 'OPEN')));\n\
+             step<Order>('e', (b, a) => b.status === 'PAID' || a.status !== 'PAID');\n"
         ),
+    );
+    let step = serde_json::to_value(ir_promise_of(&dir, "c")).expect("JSON");
+    assert_eq!(
+        step,
+        serde_json::json!({"name": "c", "entity": "Order", "kind": "step", "at": "anabasis.promises.ts:6:1",
+        "holds": {"or": [
+            {"cmp": [{"field": "status", "row": "before"}, "=", {"field": "status", "row": "after"}]},
+            {"not": {"ever": {"cmp": [{"field": "status"}, "=", "PAID"]}}}
+        ]}})
+    );
+    let nested = serde_json::to_value(ir_promise_of(&dir, "d")).expect("JSON")["holds"].clone();
+    assert_eq!(
+        nested,
+        serde_json::json!({"not": {"ever": {"and": [
+            {"cmp": [{"field": "status"}, "!=", "OPEN"]},
+            {"ever": {"cmp": [{"field": "status"}, "=", "OPEN"]}}
+        ]}}})
     );
     let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
     let names: Vec<&str> = ir.promises.iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(names, ["a", "b"]);
+    assert_eq!(names, ["a", "b", "c", "d", "e"]);
     assert_eq!(
         serde_json::to_value(&ir.promises[0]).expect("JSON")["holds"],
         serde_json::json!({"and": [
@@ -291,6 +370,14 @@ fn the_subset_is_accepted() {
             ]}
         ]})
     );
+}
+
+fn ir_promise_of(dir: &TempDir, name: &str) -> anabasis::ir::UserPromise {
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    ir.promises
+        .into_iter()
+        .find(|p| p.name == name)
+        .unwrap_or_else(|| panic!("no promise {name}"))
 }
 
 /// The promises file is read, not run: it is no process and leaves nothing
@@ -559,6 +646,126 @@ fn a_callback_that_is_not_an_entry_point_is_not_covered() {
     );
     assert_eq!(ir.providers.len(), 1);
     assert!(ir.processes.iter().all(|p| p.callback.is_none()));
+}
+
+/// In a step, two fields compare only as one field before and after: the
+/// status against another enum field (a string against an index in the
+/// model) is an error at its place, and so is a field against itself on the
+/// same row.
+#[test]
+fn a_step_compares_two_fields_only_as_one_field_before_and_after() {
+    let with_kind = |name: &str, line: &str| {
+        let dir = project(name, &format!("{HEADER}{line}\n"));
+        let schema = dir.0.join("prisma/schema.prisma");
+        let text = fs::read_to_string(&schema)
+            .expect("the schema")
+            .replace(
+                "enum OrderStatus {",
+                "enum OrderKind {\n  RETAIL\n  BULK\n}\n\nenum OrderStatus {",
+            )
+            .replace(
+                "  status OrderStatus @default(OPEN)\n",
+                "  status OrderStatus @default(OPEN)\n  kind   OrderKind   @default(RETAIL)\n",
+            );
+        fs::write(&schema, text).expect("write the schema");
+        dir
+    };
+
+    let dir = with_kind(
+        "step-same-field",
+        "step<Order>('a', (b, a) => b.kind === a.kind || a.kind !== 'BULK');",
+    );
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        serde_json::to_value(&ir.promises[0]).expect("JSON")["holds"],
+        serde_json::json!({"or": [
+            {"cmp": [{"field": "kind", "row": "before"}, "=", {"field": "kind", "row": "after"}]},
+            {"cmp": [{"field": "kind", "row": "after"}, "!=", "BULK"]}
+        ]})
+    );
+
+    for (i, line) in [
+        "step<Order>('a', (b, a) => b.status === a.kind || a.status === 'OPEN');",
+        "step<Order>('a', (b, a) => b.kind === b.kind || a.kind === 'BULK');",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = with_kind(&format!("step-two-fields-{i}"), line);
+        let err = match anabasis::extract(&dir.0) {
+            Ok(_) => panic!("`{line}` was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.starts_with(&format!("{FILE}:4:28:"))
+                && err.contains("compare the status or enum field with one of its values"),
+            "`{line}`: got `{err}`"
+        );
+    }
+}
+
+/// Only the model of two rows holds foreign keys: a promise over one row, a
+/// step or an `ever` that names one is an error at the field (it would read
+/// as nothing the model tracks), and a promise over two rows may compare
+/// them, and the statuses of its two rows.
+#[test]
+fn a_foreign_key_is_named_only_by_a_promise_over_two_rows() {
+    let with_key = |name: &str, line: &str| {
+        let dir = project(name, &format!("{HEADER}{line}\n"));
+        let schema = dir.0.join("prisma/schema.prisma");
+        let text = fs::read_to_string(&schema)
+            .expect("the schema")
+            .replace(
+                "  status OrderStatus @default(OPEN)\n}",
+                "  status  OrderStatus @default(OPEN)\n  stockId String\n  stock   Stock       @relation(fields: [stockId], references: [id])\n}",
+            )
+            .replace(
+                "  units Int    @default(0)\n}",
+                "  units  Int     @default(0)\n  orders Order[]\n}",
+            );
+        assert!(text.contains("stockId String"), "{text}");
+        fs::write(&schema, text).expect("write the schema");
+        dir
+    };
+
+    for (i, (line, at)) in [
+        (
+            "promise<Order>('a', (o) => o.stockId !== o.stockId || o.status === 'OPEN');",
+            "4:28",
+        ),
+        ("step<Order>('a', (b, a) => b.stockId === a.stockId);", "4:28"),
+        (
+            "promise<Order>('a', (o) => o.status !== 'PAID' || !ever(o, (p) => p.stockId === p.stockId));",
+            "4:67",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = with_key(&format!("fk-refused-{i}"), line);
+        let err = match anabasis::extract(&dir.0) {
+            Ok(_) => panic!("`{line}` was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.starts_with(&format!("{FILE}:{at}:"))
+                && err.contains("is a foreign key: only a promise over two rows may name one"),
+            "`{line}`: got `{err}`"
+        );
+    }
+
+    let dir = with_key(
+        "fk-two-rows",
+        "promise<Order>('a', (x, y) => x.stockId !== y.stockId || x.status !== 'PAID' || y.status !== 'PAID');\n\
+         promise<Order>('b', (x, y) => x.status === y.status || x.status !== 'PAID');",
+    );
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let names: Vec<&str> = ir.promises.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(
+        serde_json::to_value(&ir.promises[1]).expect("JSON")["holds"]["or"][0],
+        serde_json::json!({"cmp": [{"field": "status", "row": "x"}, "=", {"field": "status", "row": "y"}]})
+    );
 }
 
 /// With no decimal field tracked, the models have no NaN, so a Decimal.js

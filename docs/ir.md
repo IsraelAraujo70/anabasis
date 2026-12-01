@@ -1,4 +1,4 @@
-# IR, version 10
+# IR, version 11
 
 The version is the `ir` field; when it goes up is in
 [`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
@@ -86,12 +86,12 @@ part each adapter supplies.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
 
-## What changed from v9, and why
+## What changed from v10, and why
 
 A promise may now count and total the rows of another model tied to its
 row (#40, corpus cases `29-ledger-double-post`, `30-job-batch-complete`,
 `31-transfer-lock-parent`), and the code's own counts and sums of them are
-followed. These are additions: every v9 IR is a v10 IR with the version
+followed. These are additions: every v10 IR is a v11 IR with the version
 changed.
 
 1. **Count and sum terms.** A promise term may be `{"count": R}` or
@@ -107,6 +107,19 @@ changed.
    whose whole filter is in `where` and `match` (else it is no operation,
    and a test of its number is opaque). `bind` names the number;
    `paid._sum.amount ?? 0` is that name (a sum over no rows is 0).
+
+## What changed from v9, and why
+
+Promises about a step and about a row's past (#43). Added fields only: every
+v9 IR reads the same, with `"ir"` bumped (readers deny unknown fields).
+
+| v9 | v10 | Why |
+|---|---|---|
+| `"ir": 9` | `"ir": 10` | the shape grew |
+| a promise is about the row at every moment | `"kind": "step"` (absent means `always`): about every step that changes the committed row | `step<Row>(name, (before, after) => ...)` in `anabasis.promises.ts` |
+| a field term's `row` names one of two rows | in a step, `"row": "before" \| "after"` | a step names the row before and after it |
+| `holds` has `cmp`, `not`, `and`, `or` and provider terms | also `{"ever": e}`: `e` held on the committed row at some moment since the create, up to the moment the enclosing expression is about; fields inside name that moment's row | the row's past, without a variable in the code |
+| `fields` are the `Int` fields promises name | also the `Int` fields the `where` of a write tests, when the write changes the status or a field of an entity a promise names, until the set closes | that filter decides what the promise sees (corpus case 35) |
 
 ## What changed from v8, and why
 
@@ -302,8 +315,9 @@ criterion.
 2. **Entities without a status.** A model a promise names is an entity even
    with no status enum: `status` is `null` and `states` is empty, and the five
    built-in promises do not apply to it.
-3. **`fields` on every entity**: the `Int` fields some promise names. Only
-   these numbers are in the IR. A write that touches one of them (and not the
+3. **`fields` on every entity**: the `Int` fields some promise names (and,
+   since v10, those a write's filter tests when the write changes what a
+   promise names). Only these numbers are in the IR. A write that touches one of them (and not the
    status) is a `write` with no `to`; a create says the value of each.
 4. **Integers in conditions and filters.** A comparison of integers the IR
    can name is a condition (`cmp`), and a write's filter on a tracked field is
@@ -391,19 +405,30 @@ keeps `scale` places; `times` lists the time fields a lease names, in schema
 order (left out when empty); `relations` lists its foreign keys to other
 entities (see "What changed from v7").
 
-**Promise**: `{ "name", "entity", "at", "rows", "holds" }`, from
-`anabasis.promises.ts`. `rows` (left out for a promise on one row) names
-the two rows of a promise over two different rows. `holds` is `{"cmp": [a,
-op, b]}`, `{"not": e}`, `{"and": [...]}` or `{"or": [...]}`, where a term is
-`{"field": "<name>"}` (the status, a tracked field or a relation; with
-`"row"`, on that row), an integer, a decimal literal (`{"dec": "0.5"}`),
+**Promise**: `{ "name", "entity", "kind"?, "at", "rows"?, "holds" }`, from
+`anabasis.promises.ts`. `kind` is absent for `promise` (the row at every
+moment) and `"step"` for `step` (every step that changes what its model
+holds of the committed row; it must hold when the row is the same before
+and after). `rows` (left out for a promise on one row) names the two rows
+of a promise over two different rows. `holds` is `{"cmp": [a, op, b]}`,
+`{"not": e}`, `{"and": [...]}`, `{"or": [...]}` or `{"ever": e}`, where a
+term is `{"field": "<name>"}` (the status, a tracked field or a relation;
+with `"row"`, on that row: one of `rows`, or in a step, outside `ever`,
+`"before"` or `"after"`), an integer, a decimal literal (`{"dec": "0.5"}`),
 or a status or enum value name, or a count or a sum of related rows
-(`{"count": R}`, `{"sum": R}`; see "What changed from v9"), and `op`
-is one of `=`, `!=`, `<`, `<=`, `>`, `>=` (the status and an enum field are
-compared with one of their values, by `=` and `!=` only, and a relation
-with a relation, by `=` and `!=`); or `{"provider": <name>, "in" |
-"not_in": [...]}`, what that provider did with the row against its outcomes
-(`null`: nothing yet; not in a promise over two rows).
+(`{"count": R}`, `{"sum": R}`, in a promise over one row, outside `ever`;
+see "What changed from v10"), and
+`op` is one of `=`, `!=`, `<`, `<=`, `>`, `>=` (the status and an enum field
+are compared with one of their values, or with themselves on the other row
+of a step or of a promise over two rows, by `=` and `!=` only, and a
+relation, which only a promise over two rows names, with a relation, by `=`
+and `!=`); or `{"provider": <name>, "in" | "not_in": [...]}`, what that provider
+did with the row against its outcomes (`null`: nothing yet; in a promise
+over one row only, outside `ever`). `{"ever": e}` (from `ever(row, ...)`,
+in a promise over one row) holds when `e` held on the committed row at some
+moment since it was created, up to the moment the enclosing expression is
+about (now, in a `promise`; the row before the step, in a `step`); inside
+it, fields name that moment's row.
 
 **Provider**: `{ "name", "entity", "outcomes", "honest", "at" }`, from
 `anabasis.promises.ts`: an outside system that does one thing per row of
@@ -787,7 +812,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 10,
+  "ir": 11,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -894,7 +919,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 10,
+  "ir": 11,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],
@@ -1035,8 +1060,10 @@ the IR, and why each of its rules keeps the contract.
 
 Most of these are limits of the v1 adapters, not of the IR.
 
-- Only `status` fields and the `Int` fields promises name are tracked, one row
-  per entity.
+- Only `status` fields and the `Int` fields promises name (or filters of the
+  writes that change them test) are tracked, one row per entity. A test in
+  an `if` on an untracked field stays opaque, even when it decides such a
+  write.
 - A tracked field of the row an `update` returns, or of an element of a
   `findMany`, is not a value the IR names: tests on it are opaque.
 - A read's filter on a tracked field is dropped (the read may find a row the

@@ -163,6 +163,7 @@ fn replace_terms(e: &Expr, numbers: &[Number<'_>]) -> Expr {
         },
         Expr::Outcome { .. } => e.clone(),
         Expr::Not(x) => Expr::Not(Box::new(replace_terms(x, numbers))),
+        Expr::Ever(x) => Expr::Ever(Box::new(replace_terms(x, numbers))),
         Expr::And(xs) => Expr::And(xs.iter().map(|x| replace_terms(x, numbers)).collect()),
         Expr::Or(xs) => Expr::Or(xs.iter().map(|x| replace_terms(x, numbers)).collect()),
     }
@@ -843,7 +844,9 @@ fn holds(e: &Expr, row: &BTreeMap<String, String>) -> bool {
                 _ => false,
             }
         }
-        Expr::Outcome { .. } => false,
+        // A filter tests the related row as it is: the parser takes no
+        // `ever` there.
+        Expr::Outcome { .. } | Expr::Ever(_) => false,
         Expr::Not(x) => !holds(x, row),
         Expr::And(xs) => xs.iter().all(|x| holds(x, row)),
         Expr::Or(xs) => xs.iter().any(|x| holds(x, row)),

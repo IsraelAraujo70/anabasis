@@ -189,19 +189,25 @@ fn user_promises_in_expected_toml_are_the_ones_the_project_declares() {
     for project in &projects {
         let file = project.dir.join("anabasis.promises.ts");
         let text = fs::read_to_string(&file).unwrap_or_default();
-        // `promise<M>('name', ...)` declares `name`; `lease<M>('name', ...)`
-        // declares the two promises of a lease.
-        let declared: BTreeSet<String> = text
+        // `promise<M>('name', ...)` and `step<M>('name', ...)` declare `name`
+        // (written on the next line when the call is split); `lease<M>('name',
+        // ...)` declares the two promises of a lease.
+        let joined = text.replace(">(\n", ">(");
+        let declared: BTreeSet<String> = joined
             .lines()
             .flat_map(|l| {
                 let line = l.trim_start();
-                let (rest, suffixes): (_, &[&str]) = match line.strip_prefix("promise<") {
+                let (rest, suffixes): (_, &[&str]) = match line
+                    .strip_prefix("promise<")
+                    .or_else(|| line.strip_prefix("step<"))
+                {
                     Some(rest) => (Some(rest), &[""]),
                     None => (line.strip_prefix("lease<"), &["/after-expiry", "/fenced"]),
                 };
                 let name = rest
-                    .and_then(|r| r.split_once(">('"))
-                    .and_then(|(_, r)| r.split_once('\''))
+                    .and_then(|r| r.split_once(">("))
+                    .and_then(|(_, r)| r.trim_start().strip_prefix('\''))
+                    .and_then(|r| r.split_once('\''))
                     .map(|(name, _)| name);
                 suffixes
                     .iter()
