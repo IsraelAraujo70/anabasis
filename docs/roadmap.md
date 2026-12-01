@@ -1229,6 +1229,30 @@ production size, and never hang it.
   entities, 224 processes) with a limit of 120 s and the planted verdicts;
   its time is in [`model.md`](model.md#performance), before #91 and after.
 
+### v1.x, check fits in CI
+
+`anabasis check` should take one to two minutes on a production-sized
+project, in a CI job.
+
+**One run per model, models side by side (#91): done** ([how](model.md#running-the-checker)).
+- One checker run finds every event: an action constraint prints each event
+  the first time a step does it, with its trace, instead of a loop of runs
+  that each stopped at the first new event. A user promise is probed first:
+  one that holds ends after a run with no trace kept.
+  Corpus: 441 checker runs to 145. The `performance` job: 97.0 s to
+  29.2 to 35.5 s on the GitHub runner (median 54.8 s to 14.7 s over 5 interleaved
+  runs on a 4-CPU sandbox, [details](model.md#performance)).
+- Models are checked side by side, as many as there are cores and 2 GB of
+  available memory each (`ANABASIS_JOBS` overrides it). TLC runs with a
+  1.5 GB heap.
+- Every verdict, place, transition and counterexample of the corpus is the
+  same as before, on everystate and on TLC. State counts went down on 8
+  projects: a run named by a model value outside the fingerprint could make
+  symmetry count one state twice.
+- `one_run_reports_what_the_rerun_loop_finds` runs the old loop and the
+  single run on every corpus model and compares events and counterexamples;
+  it fails when `Report` does not record what it printed.
+
 ### `check --entity` builds one entity, and havoc-only processes collapse (#101)
 
 Status: done in the PR that closes #101.

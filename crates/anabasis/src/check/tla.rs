@@ -5,12 +5,11 @@
 //! path rebinds the values it changes (`LET l2 == [l1 EXCEPT ...]`), so the
 //! action reads top to bottom like the code it came from.
 //!
-//! The promises are not TLA+ properties. A step that does something new (a
-//! transition that breaks a promise, a status reached for the first time, a
-//! first way out of a status) records it in `event`, and the only invariant is
-//! `event = {}`. Each run of the checker stops at the first new event; the
-//! driver adds it to `Seen` (a module of its own) and runs again until a run
-//! finds nothing new. See `docs/model.md`.
+//! The promises are not TLA+ properties. A step records what it does (a
+//! transition that breaks a promise, a status reached, a way out of a status)
+//! in `event`, and the action constraint `Report` prints each event the first
+//! time a step does it, with the states before it (`trail`). One run of the
+//! checker explores everything and prints every event. See `docs/model.md`.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -22,7 +21,13 @@ use super::model::{
 };
 use crate::ir::{AFTER, BEFORE, CmpOp, Expr, LeaseKind, PromiseKind, Term};
 
-pub const INVARIANT: &str = "NoEvent";
+/// The invariant of [`Pass::Probe`]: no step does an event.
+pub const NO_EVENT: &str = "NoEvent";
+/// The action constraint that prints what a step is the first to do.
+pub const REPORT: &str = "Report";
+/// The first value of every tuple [`REPORT`] prints.
+pub const FOUND_MARK: &str = "anabasis-found";
+const FOUND_REGISTER: u32 = 1;
 /// The invariant that fails at the first state past the run's budget of
 /// distinct states (`run::Budget`): the run stops there.
 pub const BUDGET: &str = "UnderBudget";
@@ -82,14 +87,18 @@ pub struct Event {
 }
 
 pub fn module_name(model: &Model) -> String {
-    match &model.promise {
-        None => format!("Anabasis_{}", ident(&model.entity)),
-        Some(p) => format!("Anabasis_{}_P_{}", ident(&model.entity), ident(&p.name)),
-    }
+    module_name_of(
+        &model.entity,
+        model.promise.as_ref().map(|p| p.name.as_str()),
+    )
 }
 
-pub fn seen_module_name(model: &Model) -> String {
-    format!("{}_Seen", module_name(model))
+/// The module of the model of `entity`'s built-in promises, or of `promise`.
+pub fn module_name_of(entity: &str, promise: Option<&str>) -> String {
+    match promise {
+        None => format!("Anabasis_{}", ident(entity)),
+        Some(p) => format!("Anabasis_{}_P_{}", ident(entity), ident(p)),
+    }
 }
 
 fn ident(s: &str) -> String {
@@ -116,7 +125,7 @@ fn set<S: AsRef<str>>(items: &[S]) -> String {
     format!("{{{}}}", items.join(", "))
 }
 
-pub fn cfg(model: &Model) -> String {
+pub fn cfg(model: &Model, pass: Pass) -> String {
     let mut out = String::new();
     let values = model_values(model, false);
     if !values.is_empty() {
@@ -125,7 +134,13 @@ pub fn cfg(model: &Model) -> String {
     }
     let _ = writeln!(
         out,
-        "SPECIFICATION Spec\nINVARIANT {INVARIANT}\nVIEW Fingerprint\nCHECK_DEADLOCK FALSE"
+        "SPECIFICATION Spec\n{}\nVIEW Fingerprint\nCHECK_DEADLOCK FALSE",
+        match pass {
+            Pass::Probe => format!("INVARIANT {NO_EVENT}\nINVARIANT {BUDGET}"),
+            Pass::Events | Pass::Report => {
+                format!("ACTION_CONSTRAINT {REPORT}\nINVARIANT {BUDGET}")
+            }
+        }
     );
     // With no process and one row there is nothing to permute: `Sym` is
     // empty, which TLC rejects.
@@ -172,32 +187,25 @@ fn runs_name(model: &Model, proc: &Proc) -> String {
     }
 }
 
-/// With `states`, also [`BUDGET`]: fewer distinct states than that so far.
-pub fn seen_module(model: &Model, events: &[Event], states: Option<u64>) -> String {
-    let items: Vec<String> = events
-        .iter()
-        .map(|e| {
-            format!(
-                "[k |-> {}, at |-> {}, from |-> {}, to |-> {}]",
-                string(e.kind.tag()),
-                string(&e.at),
-                string(&e.from),
-                string(&e.to)
-            )
-        })
-        .collect();
-    let body = if items.is_empty() {
-        "{}".to_owned()
-    } else {
-        format!("{{\n    {}\n  }}", items.join(",\n    "))
-    };
-    let budget = match states {
-        Some(n) => format!("EXTENDS Naturals, TLC\n{BUDGET} == TLCGet(\"distinct\") < {n}\n"),
-        None => String::new(),
-    };
+/// The variables of a state of a trace, in the order `Snap` lists them:
+/// every variable but `trail`.
+pub fn trace_vars(model: &Model) -> Vec<String> {
+    let mut vars: Vec<String> = shared_vars(model).iter().map(|s| s.to_string()).collect();
+    vars.push("step".into());
+    vars.extend(model.procs.iter().map(proc_var));
+    vars
+}
+
+/// The module that holds [`BUDGET`], which `check`'s modules extend: fewer
+/// distinct states than `states` so far.
+pub fn budget_module_name(model: &Model) -> String {
+    format!("{}_Budget", module_name(model))
+}
+
+pub fn budget_module(model: &Model, states: u64) -> String {
     format!(
-        "---- MODULE {} ----\n{budget}\\* What earlier runs of the checker found. Rewritten before every run.\nSeen == {body}\n====\n",
-        seen_module_name(model)
+        "---- MODULE {} ----\nEXTENDS Naturals, TLC\n{BUDGET} == TLCGet(\"distinct\") < {states}\n====\n",
+        budget_module_name(model)
     )
 }
 
@@ -589,13 +597,26 @@ pub fn pc_name(node: Option<usize>) -> String {
     }
 }
 
-/// The module `check` runs.
-pub fn spec(model: &Model) -> String {
-    spec_with(model, false)
+/// The two runs of `check` on a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pass {
+    /// Stops at the first event (`NoEvent`, with `event` in the
+    /// fingerprint): a model with none is done after it.
+    Probe,
+    /// Explores everything and prints every event, without its trace: what a
+    /// decision that reads only the events needs (`Report`, no `trail`).
+    Events,
+    /// Explores everything and prints every event with its trace (`Report`).
+    Report,
 }
 
-/// The configuration `conform` runs the observing module with: no
-/// invariant (the events of the checking loop mean nothing here).
+/// The module `check` runs.
+pub fn spec(model: &Model, pass: Pass) -> String {
+    spec_with(model, false, pass)
+}
+
+/// The configuration `conform` runs the observing module with: no action
+/// constraint (the events `check` prints mean nothing here).
 pub fn conform_cfg() -> String {
     "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n".to_owned()
 }
@@ -609,7 +630,7 @@ pub fn conform_cfg() -> String {
 /// start in any state, absent included, because a trace may start from a
 /// row the test made outside the code.
 pub fn conform_spec(model: &Model) -> String {
-    spec_with(model, true)
+    spec_with(model, true, Pass::Probe)
 }
 
 pub fn outcome_tag(outcome: Outcome) -> &'static str {
@@ -622,20 +643,25 @@ pub fn outcome_tag(outcome: Outcome) -> &'static str {
     }
 }
 
-fn spec_with(model: &Model, observe: bool) -> String {
+fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
+    let report = !observe && pass != Pass::Probe;
+    let trail = !observe && pass == Pass::Report;
     let mut out = String::new();
     let name = module_name(model);
     let multi = model.multi();
     let symmetry = model.symmetry && !observe;
     let _ = writeln!(out, "---- MODULE {name} ----");
-    let mut extends = vec![seen_module_name(model)];
+    let mut extends: Vec<&str> = Vec::new();
     if model.has_inputs || has_vals(model) || multi || has_cnt(model) || model.msgs > 0 {
-        extends.push("Integers".into());
+        extends.push("Integers");
     }
-    if symmetry {
-        extends.push("TLC".into());
+    let budget = budget_module_name(model);
+    if !observe {
+        extends.extend([budget.as_str(), "Sequences", "TLC"]);
     }
-    let _ = writeln!(out, "EXTENDS {}", extends.join(", "));
+    if !extends.is_empty() {
+        let _ = writeln!(out, "EXTENDS {}", extends.join(", "));
+    }
     if multi {
         let _ = writeln!(
             out,
@@ -673,6 +699,20 @@ fn spec_with(model: &Model, observe: bool) -> String {
                 .map(|i| run_value(proc.pid, i))
                 .collect();
             let _ = writeln!(out, "{} == {{{}}}", runs_name(model, proc), runs.join(", "));
+        }
+        // `step` is outside the fingerprint, and a variable outside it that
+        // a permutation changes can decide which permutation of a state
+        // stands for it, and so count one state twice: `step` holds the
+        // run's number, which no permutation changes.
+        let arms: Vec<String> = model
+            .procs
+            .iter()
+            .flat_map(|proc| {
+                (1..=model.instances).map(move |i| format!("x = {} -> {i}", run_value(proc.pid, i)))
+            })
+            .collect();
+        if !arms.is_empty() {
+            let _ = writeln!(out, "RunNo(x) == CASE {}", arms.join(" [] "));
         }
     } else {
         let runs: Vec<String> = (1..=model.instances).map(|i| i.to_string()).collect();
@@ -774,16 +814,32 @@ fn spec_with(model: &Model, observe: bool) -> String {
         );
     }
     out.push('\n');
-    let mut vars: Vec<String> = shared_vars(model).iter().map(|s| s.to_string()).collect();
-    vars.push("step".into());
-    vars.extend(model.procs.iter().map(proc_var));
-    let _ = writeln!(out, "VARIABLES {}", vars.join(", "));
-    let _ = writeln!(out, "vars == <<{}>>", vars.join(", "));
-    let fingerprint: Vec<&String> = vars.iter().filter(|v| *v != "step").collect();
-    let fingerprint: Vec<&str> = fingerprint.iter().map(|s| s.as_str()).collect();
+    let vars = trace_vars(model);
+    if !trail {
+        let _ = writeln!(out, "VARIABLES {}", vars.join(", "));
+        let _ = writeln!(out, "vars == <<{}>>", vars.join(", "));
+    } else {
+        let _ = writeln!(out, "VARIABLES {}, trail", vars.join(", "));
+        let _ = writeln!(out, "vars == <<{}, trail>>", vars.join(", "));
+        let _ = writeln!(
+            out,
+            "\\* A state as a trace shows it: every variable but `trail`, the states before it, kept as text so that no permutation changes them.\nSnap == <<{}>>",
+            vars.join(", ")
+        );
+    }
+    let fingerprint: Vec<&str> = vars
+        .iter()
+        .map(String::as_str)
+        .filter(|v| *v != "step" && (*v != "event" || !report))
+        .collect();
     let _ = writeln!(
         out,
-        "\\* Every variable but `step`, which only says which action ran.\nFingerprint == <<{}>>",
+        "\\* Every variable but `step`, which only says which action ran{}.\nFingerprint == <<{}>>",
+        if report {
+            ", and `event`, which only says what the step did"
+        } else {
+            ""
+        },
         fingerprint.join(", ")
     );
     out.push('\n');
@@ -844,9 +900,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
                 })
         })
         .collect();
-    if collapsed.is_empty() {
-        let _ = writeln!(out, "New(e) == IF e \\in Seen THEN {{}} ELSE {{e}}");
-    } else {
+    if !collapsed.is_empty() {
         // A step of a process that stands for several havoc-only ones
         // raises its events at every place it stands for.
         let mut cases = String::from("{at}");
@@ -859,19 +913,25 @@ fn spec_with(model: &Model, observe: bool) -> String {
         }
         let _ = writeln!(
             out,
-            "\\* The places an event of a step stands for: every place of the havoc-only processes one step runs for.\nPlaces(at) ==\n    {cases}\nNew(e) == {{[e EXCEPT !.at = a] : a \\in Places(e.at)}} \\ Seen"
+            "\\* The places an event of a step stands for: every place of the havoc-only processes one step runs for.\nPlaces(at) ==\n    {cases}\nExpand(evs) == {{[e EXCEPT !.at = a] : e \\in evs, a \\in Places(e.at)}}"
+        );
+    }
+    if !observe {
+        let _ = writeln!(
+            out,
+            "\\* Marks a step taken only to report what it does: the model is not followed further.\nHalt == Ev(\"halt\", \"-\", \"-\", \"-\")"
         );
     }
     let mut trans = vec![
-        "(IF from \\in Terminal THEN New(Ev(\"terminal\", at, from, to)) ELSE {})".to_owned(),
-        "(IF stale THEN New(Ev(\"stale\", at, from, to)) ELSE {})".to_owned(),
+        "(IF from \\in Terminal THEN {Ev(\"terminal\", at, from, to)} ELSE {})".to_owned(),
+        "(IF stale THEN {Ev(\"stale\", at, from, to)} ELSE {})".to_owned(),
     ];
     for i in 0..model.tables.len() {
         trans.push(format!(
-            "(IF from \\notin Pred{i}[to] THEN New(Ev(\"table\", at, from, to)) ELSE {{}})"
+            "(IF from \\notin Pred{i}[to] THEN {{Ev(\"table\", at, from, to)}} ELSE {{}})"
         ));
     }
-    trans.push("New(Ev(\"exit\", \"-\", from, \"-\"))".to_owned());
+    trans.push("{Ev(\"exit\", \"-\", from, \"-\")}".to_owned());
     let _ = writeln!(
         out,
         "\\* A write from `from` to `to` at `at`: the promises it breaks, and the first way out of `from`.\nTransEv(from, to, at, stale) ==\n    IF from \\in States /\\ to \\in States /\\ from # to\n    THEN {}\n    ELSE {{}}",
@@ -879,7 +939,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
     );
     let _ = writeln!(
         out,
-        "ReachEv(to) == IF to \\in States THEN New(Ev(\"reach\", \"-\", \"-\", to)) ELSE {{}}"
+        "ReachEv(to) == IF to \\in States THEN {{Ev(\"reach\", \"-\", \"-\", to)}} ELSE {{}}"
     );
     if let Some(promise) = &model.promise
         && let Some(holds) = &promise.holds
@@ -1035,14 +1095,14 @@ fn spec_with(model: &Model, observe: bool) -> String {
         }
         let _ = writeln!(
             out,
-            "PromEv({row0}, {row1}, at) == IF Breaks({row0}, {row1}) THEN New(Ev(\"promise\", at, \"-\", \"-\")) ELSE {{}}"
+            "PromEv({row0}, {row1}, at) == IF Breaks({row0}, {row1}) THEN {{Ev(\"promise\", at, \"-\", \"-\")}} ELSE {{}}"
         );
         if has_vals(model) && model.has_tx {
             // Kept apart from `promise` events with `from` = `uncommitted`:
             // a refinement may follow the run to what it does next.
             let _ = writeln!(
                 out,
-                "\\* An uncommitted value outside the range that breaks the promise: the run may commit it as it is.\nUncommittedEv({row0}, {row1}, at) == IF Breaks({row0}, {row1}) THEN New(Ev(\"promise\", at, \"{UNCOMMITTED}\", \"-\")) ELSE {{}}"
+                "\\* An uncommitted value outside the range that breaks the promise: the run may commit it as it is.\nUncommittedEv({row0}, {row1}, at) == IF Breaks({row0}, {row1}) THEN {{Ev(\"promise\", at, \"{UNCOMMITTED}\", \"-\")}} ELSE {{}}"
             );
         }
     }
@@ -1064,7 +1124,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
         let in_range = in_range.replace("\\in Followed", &format!("\\in {fol}"));
         let _ = writeln!(
             out,
-            "\\* A value computed outside the range: reported, and not followed further.\nBoundEv(n, at) == IF n \\in {fol} THEN {{}} ELSE New(Ev(\"bound\", at, \"-\", \"-\"))\n{in_range}",
+            "\\* A value computed outside the range: reported, and not followed further.\nBoundEv(n, at) == IF n \\in {fol} THEN {{}} ELSE {{Ev(\"bound\", at, \"-\", \"-\")}}\n{in_range}",
             fol = fol
         );
     }
@@ -1365,8 +1425,29 @@ fn spec_with(model: &Model, observe: bool) -> String {
     } else {
         let _ = writeln!(out, "Next ==\n{}", bullets(&next, 4, "\\/"));
     }
-    let _ = writeln!(out, "\nSpec == Init /\\ [][Next]_vars");
-    let _ = writeln!(out, "{INVARIANT} == event = {{}}");
+    if observe {
+        let _ = writeln!(out, "\nSpec == Init /\\ [][Next]_vars");
+    } else if !report {
+        let _ = writeln!(
+            out,
+            "\nSpec == Init /\\ [][Next]_vars\n{NO_EVENT} == event = {{}}"
+        );
+    } else {
+        let (spec, states) = if trail {
+            (
+                "Init /\\ trail = <<>> /\\ [][Next /\\ trail' = Append(trail, ToString(Snap))]_vars",
+                "Append(trail', ToString(Snap'))",
+            )
+        } else {
+            ("Init /\\ [][Next]_vars", "<<>>")
+        };
+        let _ = writeln!(out, "\nSpec == {spec}");
+        let _ = writeln!(
+            out,
+            "\\* A step prints the events it is the first to do, with its trace, and adds them to register {FOUND_REGISTER}; a step marked `Halt` is not followed further.\nASSUME TLCSet({FOUND_REGISTER}, {{}})\n{REPORT} ==\n    \\/ event' = {{}}\n    \\/ LET new == event' \\ ({{Halt}} \\cup TLCGet({FOUND_REGISTER}))\n       IN  /\\ \\/ new = {{}}\n              \\/ /\\ PrintT(<<{}, new, {states}>>)\n                 /\\ TLCSet({FOUND_REGISTER}, TLCGet({FOUND_REGISTER}) \\cup new)\n           /\\ Halt \\notin event'",
+            string(FOUND_MARK)
+        );
+    }
     let _ = writeln!(out, "====");
     out
 }
@@ -1492,6 +1573,29 @@ impl Ssa {
         if g != "TRUE" {
             self.guards.push(g);
         }
+    }
+
+    /// Where `go_on` is false (always, with `None`), the step is taken only
+    /// when it does an event no earlier step did (`New`), and the model is
+    /// not followed further: `Halt` in `event` tells `Report` to drop the
+    /// state once it printed it.
+    fn halt_unless(&mut self, go_on: Option<String>) {
+        let ev = self.ev.clone();
+        if self.observe {
+            match &go_on {
+                Some(c) => self.guard(format!("({c} \\/ {ev} # {{}})")),
+                None => self.guard(format!("{ev} # {{}}")),
+            }
+            return;
+        }
+        // `ev` never holds `Halt`, so `go_on \/ ev # {}` is this, with
+        // `go_on` evaluated once (a checker does not keep a `LET`'s value).
+        let marked = match go_on {
+            Some(c) => format!("IF {c} THEN {ev} ELSE {ev} \\cup {{Halt}}"),
+            None => format!("{ev} \\cup {{Halt}}"),
+        };
+        self.ev = self.bind("ev", marked);
+        self.guard(format!("{} # {{Halt}}", self.ev));
     }
 
     fn set_local(&mut self, updates: &[(String, String)]) {
@@ -2098,7 +2202,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
             if model.has_tx {
                 ranges.push(format!("InRange({})", s.cvals));
             }
-            s.guard(format!("(({}) \\/ {} # {{}})", ranges.join(" /\\ "), s.ev));
+            s.halt_unless(Some(format!("({})", ranges.join(" /\\ "))));
         }
     }
     // The end of the step: where the instance stops, and what it forgets.
@@ -2168,7 +2272,13 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         finals.push(format!("mark' = {}", s.mark));
         finals.push(format!("markBy' = {}", s.mark_by));
     }
-    finals.push(format!("event' = {}", s.ev));
+    // A step that stands for several havoc-only processes raises its
+    // events at each of their places.
+    if stmt.places.is_empty() {
+        finals.push(format!("event' = {}", s.ev));
+    } else {
+        finals.push(format!("event' = Expand({})", s.ev));
+    }
     if observe {
         let (v, n) = s
             .seen
@@ -2184,8 +2294,9 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
             string(s.outcome.map_or("hit", outcome_tag)),
         ));
     } else {
+        let k = if model.symmetry { "RunNo(k)" } else { "k" };
         finals.push(format!(
-            "step' = [p |-> {}, k |-> k, a |-> {}]",
+            "step' = [p |-> {}, k |-> {k}, a |-> {}]",
             proc.pid, action.id
         ));
     }
@@ -2300,9 +2411,9 @@ pub fn describe_kind(kind: &StmtKind) -> &'static str {
 fn count_lost(at: &str, s: &mut Ssa) {
     s.ev = s.bind(
         "ev",
-        format!("{} \\cup New(Ev(\"promise\", {at}, \"-\", \"-\"))", s.ev),
+        format!("{} \\cup {{Ev(\"promise\", {at}, \"-\", \"-\")}}", s.ev),
     );
-    s.guard(format!("{} # {{}}", s.ev));
+    s.halt_unless(None);
 }
 
 /// The end of a transaction for the counts and the outbox: a commit counts
@@ -2480,7 +2591,7 @@ fn lease_events(model: &Model, proc: &Proc, takes: Option<&str>, old: &str, at: 
         s.ev = s.bind(
             "ev",
             format!(
-                "{} \\cup (IF {cond} THEN New(Ev(\"promise\", {at}, \"-\", \"-\")) ELSE {{}})",
+                "{} \\cup (IF {cond} THEN {{Ev(\"promise\", {at}, \"-\", \"-\")}} ELSE {{}})",
                 s.ev
             ),
         );
@@ -3211,11 +3322,11 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             s.ev = s.bind(
                 "ev",
                 format!(
-                    "{} \\cup (IF {k} = 0 THEN New(Ev(\"bound\", {at}, \"messages\", \"-\")) ELSE {{}})",
+                    "{} \\cup (IF {k} = 0 THEN {{Ev(\"bound\", {at}, \"messages\", \"-\")}} ELSE {{}})",
                     s.ev
                 ),
             );
-            s.guard(format!("({k} # 0 \\/ {} # {{}})", s.ev));
+            s.halt_unless(Some(format!("{k} # 0")));
             let (state, owner) = if stmt.in_tx {
                 ("\"pending\"", "me")
             } else {
