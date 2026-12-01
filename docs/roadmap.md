@@ -1240,7 +1240,7 @@ project, in a CI job.
   that each stopped at the first new event. A user promise is probed first:
   one that holds ends after a run with no trace kept.
   Corpus: 441 checker runs to 145. The `performance` job: 97.0 s to
-  35.5 s on the GitHub runner (median 54.8 s to 14.7 s over 5 interleaved
+  29.2 to 35.5 s on the GitHub runner (median 54.8 s to 14.7 s over 5 interleaved
   runs on a 4-CPU sandbox, [details](model.md#performance)).
 - Models are checked side by side, as many as there are cores and 2 GB of
   available memory each (`ANABASIS_JOBS` overrides it). TLC runs with a

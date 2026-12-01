@@ -1088,7 +1088,7 @@ summary has the time.
 |---|---|---|---|
 | #92, before #91 (one worker, a run per event) | 58–72 s (4 runs: 67.0, 58.3, 62.6, 71.9) | 368 | 4 vCPU sandbox |
 | #92, before #91, GitHub runner | 97.0 s | 368 | `ubuntu-latest`, 4 vCPU |
-| after #91, GitHub runner | 35.5 s (one run) | 168 | `ubuntu-latest`, 4 vCPU |
+| after #91, GitHub runner | 29.2 s and 35.5 s (one run on each of two pushes) | 168 | `ubuntu-latest`, 4 vCPU |
 | before #91, Boat sandbox on 4 CPUs (`taskset`) | median 54.8 s (5 runs: 53.6 to 55.6) | 368 | 8 vCPU, load 1 to 3 |
 | after #91, same sandbox, runs interleaved with the line above | median 14.7 s (5 runs: 14.4 to 15.4) | 168 | 8 vCPU, load 1 to 3 |
 
