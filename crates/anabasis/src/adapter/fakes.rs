@@ -681,14 +681,14 @@ fn inherited_dependencies_reach_the_database_through_the_subclass_module() {
     let app = r#"import { Inject, Module } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { later } from 'some-scheduler';
-import { CancellingRepo } from './repos.js';
+import { CancellingRepo, Repo } from './repos.js';
 
 export class Quiet {
   async close(id: string) {}
 }
 
 export class Base {
-  constructor(@Inject('REPO') protected readonly repo: Quiet) {}
+  constructor(@Inject('REPO') protected readonly repo: Repo) {}
 
   async close(id: string) {
     await this.repo.close(id);
@@ -1779,4 +1779,70 @@ export class SweepModule {{}}
     );
     let body = sweeper_run("global-alias", &app);
     assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn a_field_the_code_builds_with_new_keeps_its_declared_type() {
+    let app = r#"import { Module } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
+import { ArchivingRepo, CancellingRepo, Repo } from './repos.js';
+
+export class Closer {
+  constructor(private readonly repo: Repo) {}
+
+  close(id: string) {
+    return this.repo.close(id);
+  }
+}
+
+export class Sweeper {
+  private readonly archiver: Closer;
+
+  constructor(archiving: ArchivingRepo) {
+    this.archiver = new Closer(archiving);
+  }
+
+  @Cron('* * * * *')
+  async run(id: string) {
+    await this.archiver.close(id);
+  }
+}
+
+@Module({ providers: [Sweeper, Closer, ArchivingRepo, { provide: Repo, useClass: CancellingRepo }] })
+export class AppModule {}
+"#;
+    let body = sweeper_run("new-built-field", app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn an_injection_a_parent_declares_is_inherited() {
+    sweeper_variant(
+        "inherited-inject",
+        "export abstract class BaseSweeper {\n  constructor(@Inject('ARCHIVE') protected readonly archive: Repo) {}\n}",
+        &format!(
+            "export class Sweeper extends BaseSweeper {{
+  constructor(private readonly repo: Repo, archive: ArchivingRepo) {{
+    super(archive);
+  }}
+
+{RUN}}}"
+        ),
+    );
+}
+
+#[test]
+fn a_property_injection_a_parent_declares_is_inherited() {
+    sweeper_variant(
+        "inherited-property",
+        "export abstract class BaseSweeper {\n  @Inject('ARCHIVE') protected readonly repo!: Repo;\n}",
+        &format!(
+            "export class Sweeper extends BaseSweeper {{
+  constructor(protected readonly repo: Repo) {{
+    super();
+  }}
+
+{RUN}}}"
+        ),
+    );
 }

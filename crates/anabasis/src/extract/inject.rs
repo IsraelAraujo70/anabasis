@@ -532,7 +532,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 Some(d) => self.p.resolve(file, &d.package).is_some(),
                             }
                         });
-                        if unread
+                        // Injections an ancestor declares are inherited: the
+                        // container reads them for this class too.
+                        let inherits = self.ancestor_injects(file, class);
+                        if (unread || inherits)
                             && let Some(id) = class.id.as_ref().and_then(|i| i.symbol_id.get())
                         {
                             graph.built.push(Token::Class { file, symbol: id });
@@ -680,6 +683,51 @@ impl<'p, 'a> Extractor<'p, 'a> {
             AstKind::CallExpression(c) if c.callee.span() == span)
     }
 
+    /// Whether a class up the chain of `class` (not itself) declares an
+    /// injection on a constructor parameter or a property; a parent the
+    /// extractor cannot follow counts as one.
+    fn ancestor_injects(&self, file: FileId, class: &'a oxc_ast::ast::Class<'a>) -> bool {
+        let mut current = (file, class);
+        for _ in 0..32 {
+            let (f, c) = current;
+            let Some(heritage) = c.heritage.as_ref() else {
+                return false;
+            };
+            let Expression::Identifier(id) = strip_parens(&heritage.expression) else {
+                return true;
+            };
+            let Some((pf, ps)) = self.declaration(f, id) else {
+                // A package's class (a framework base) declares nothing of
+                // the project's.
+                return false;
+            };
+            let AstKind::Class(parent) = self.p.files[pf].semantic.symbol_declaration(ps).kind()
+            else {
+                return true;
+            };
+            let injects = |decs: &'a [Decorator<'a>]| {
+                let read = self.decorators(pf, decs);
+                self.framework.injection_token(&read).is_some()
+            };
+            for element in &parent.body.body {
+                match element {
+                    oxc_ast::ast::ClassElement::PropertyDefinition(p) if injects(&p.decorators) => {
+                        return true;
+                    }
+                    oxc_ast::ast::ClassElement::MethodDefinition(m)
+                        if m.kind == oxc_ast::ast::MethodDefinitionKind::Constructor
+                            && m.value.params.items.iter().any(|p| injects(&p.decorators)) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            current = (pf, parent);
+        }
+        true
+    }
+
     /// Whether a call writes metadata the container reads, per the framework
     /// adapter (`SetMetadata('exports', ...)`).
     fn writes_metadata(&self, file: FileId, call: &oxc_ast::ast::CallExpression<'a>) -> bool {
@@ -751,7 +799,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let span = nodes.kind(node).span();
         let parent = nodes.parent_id(node);
         match nodes.kind(parent) {
-            AstKind::NewExpression(n) if n.callee.span() == span => true,
             AstKind::StaticMemberExpression(m) if m.object.span() == span => true,
             _ => {
                 // A parent class: `extends X`, whatever node holds it.

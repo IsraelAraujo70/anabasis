@@ -876,8 +876,9 @@ token injects it by its type), for a class the code of a
 `useValue` or `useFactory` provider names, directly or in the instances a
 constant it names holds (it may hand out its own instance, which the
 framework runs too), for a class the project names as a value anywhere
-but inside `@Module` or `@Inject` metadata, as the target of `new`, as a
-parent class or as the object of a static member (a guard in
+but inside `@Module` or `@Inject` metadata, as a parent class or as the
+object of a static member (a class built with `new` is code's, not the
+container's) (a guard in
 `@UseGuards(...)`, middleware in `consumer.apply(...)`, a class held in a
 constant or handed to a package's module or to the bootstrap): the
 framework or the code may build it elsewhere, for a parameter with a decorator other than `@Inject`, `@Optional`,
