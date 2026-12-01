@@ -210,6 +210,18 @@ pub(crate) struct Extractor<'p, 'a> {
     /// The callback of the ambient wrapper whose body is being inlined, and
     /// whether that body opened its transaction yet.
     pub ambient_pending: Option<(Rc<value::Func<'a>>, bool)>,
+    /// The store of the ambient wrapper whose body is being inlined.
+    pub ambient_store: Option<interp::AmbientStore>,
+    /// The store of the open ambient transaction, with its id: inside it,
+    /// `getStore()` on that store is the context the wrapper put there.
+    pub ambient_ctx: Option<(interp::AmbientStore, u32)>,
+    /// The transaction the last ambient wrapper body opened.
+    pub ambient_opened: Option<u32>,
+    /// The hooks queued on each ambient transaction's after-commit queue.
+    pub after_commit: HashMap<u32, Vec<Rc<value::Func<'a>>>>,
+    /// Ambient transactions whose after-commit queue some code the
+    /// extractor does not follow may have received.
+    pub lost_queues: HashSet<u32>,
     next_id: u32,
     /// Grows at every database statement and loop iteration: a clock read
     /// with an older value was taken before a statement that came after it.
@@ -611,6 +623,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             txs: Vec::new(),
             ambient: None,
             ambient_pending: None,
+            ambient_store: None,
+            ambient_ctx: None,
+            ambient_opened: None,
+            after_commit: HashMap::new(),
+            lost_queues: HashSet::new(),
             next_id: 0,
             clock: 0,
             pending_name: None,
@@ -859,6 +876,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.txs.clear();
         self.ambient = None;
         self.ambient_pending = None;
+        self.ambient_store = None;
+        self.ambient_ctx = None;
+        self.ambient_opened = None;
+        self.after_commit.clear();
+        self.lost_queues.clear();
         self.pending_name = None;
         self.callback_outcome = None;
         let exit = self.fresh_id();

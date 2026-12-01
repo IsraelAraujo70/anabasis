@@ -83,16 +83,22 @@ export class RoundTwoController {
 
   /**
    * The try holds a provider call and a database write: the catch may run
-   * after the write, so it is not one more path after the read (#37).
+   * before the write or after it (#99).
    */
   @Post(':id/notify')
   async notify(@Param('id') id: string) {
-    try { // uncovered: any
+    try {
       await fetch(`https://carrier.invalid/orders/${id}`, { method: 'POST' });
-      await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
-    } catch {
+      await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } }); // expect: {"op": "write", "to": "SHIPPED"}
+    } catch { // expect: {"op": "if", "cond": "opaque"}
       await this.prisma.order.updateMany({ where: { id, status: OrderStatus.PAID }, data: { status: OrderStatus.CANCELLED } });
     }
+  }
+
+  /** A method two subclasses of the client declare (#98): which one runs is not known. */
+  @Post(':id/touch')
+  async touch(@Param('id') id: string) {
+    await this.prisma.touch(id); // uncovered: any
   }
 
   /**
@@ -113,13 +119,13 @@ export class RoundTwoController {
     }
   }
 
-  /** A try with no database statement that returns: the catch is not just one more path. */
+  /** A try that returns: the catch is taken before the return, and what follows the try runs after it (#99). */
   @Post(':id/early')
   async early(@Param('id') id: string) {
-    try { // uncovered: any
+    try {
       await fetch(`https://carrier.invalid/orders/${id}`, { method: 'POST' });
       return;
-    } catch {
+    } catch { // expect: {"op": "if", "cond": "opaque"}
       await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
     }
     await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });

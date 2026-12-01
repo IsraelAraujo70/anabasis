@@ -625,6 +625,21 @@ fn only_member_reads(p: &Project<'_>, file: FileId, symbol: SymbolId) -> bool {
     true
 }
 
+/// Whether some code may reach the bindings of `file` without naming them
+/// where the extractor looks: a load by `import(...)`, or a direct `eval` in
+/// it or in a file that imports it.
+pub(crate) fn loads_unseen(p: &Project<'_>, file: FileId) -> bool {
+    imported_at_run_time(p, file)
+        || calls_eval(p, file)
+        || p.files.iter().enumerate().any(|(other, source)| {
+            source
+                .imports
+                .values()
+                .any(|i| p.resolve(other, &i.specifier) == Some(file))
+                && calls_eval(p, other)
+        })
+}
+
 /// Whether some file loads `file` with `import(...)` (whose module object
 /// hands out every export), or loads something it cannot name.
 fn imported_at_run_time(p: &Project<'_>, file: FileId) -> bool {

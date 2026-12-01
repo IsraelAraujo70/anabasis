@@ -189,6 +189,9 @@ impl DataAccess for Store {
     fn call_shape(&self, _: &Schema, _: &CallExpression<'_>) -> Option<CallShape> {
         None
     }
+    fn client_member(&self, _: &Schema, _: &str) -> bool {
+        true
+    }
     fn opens_transaction(&self, _: &str) -> bool {
         false
     }

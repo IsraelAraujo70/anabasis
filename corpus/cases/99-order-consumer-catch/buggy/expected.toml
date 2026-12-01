@@ -1,0 +1,42 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+The consumer's base class catches whatever its handler throws and calls `onFailure`, which puts the order ON_HOLD by id alone. The handler throws after the order shipped when the customer notification fails, and before it ships when the order is no longer PAID (a redelivered `order.paid`, an order cancelled meanwhile): the catch then takes SHIPPED or CANCELLED to ON_HOLD, and `release` can ship a cancelled order. The try wraps database work, so the catch is taken from every place the handler can throw, the transaction rolled back."""
+[[promises.terminal-is-final.at]]
+file = "src/shipping/shipment.consumer.ts"
+line = 44
+snippet = "await this.prisma.order.update({ where: { id: orderId }, data: { status: OrderStatus.ON_HOLD } });"
+transitions = ["CANCELLED -> ON_HOLD", "SHIPPED -> ON_HOLD"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = """
+The catch's write has no status in its `where`, and nothing on its way locks the row."""
+[[promises.transition-is-guarded.at]]
+file = "src/shipping/shipment.consumer.ts"
+line = 44
+snippet = "await this.prisma.order.update({ where: { id: orderId }, data: { status: OrderStatus.ON_HOLD } });"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = """
+A delivery that shipped the order knows it SHIPPED; when its notification then fails, the catch writes ON_HOLD on whatever the order became meanwhile (another delivery's catch held it, `release` or `cancel` moved it on)."""
+[[promises.no-stale-transition.at]]
+file = "src/shipping/shipment.consumer.ts"
+line = 44
+snippet = "await this.prisma.order.update({ where: { id: orderId }, data: { status: OrderStatus.ON_HOLD } });"
+transitions = ["CANCELLED -> ON_HOLD", "PAID -> ON_HOLD"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

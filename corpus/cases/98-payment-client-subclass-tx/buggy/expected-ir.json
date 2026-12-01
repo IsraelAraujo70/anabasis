@@ -1,0 +1,92 @@
+{
+  "ir": 14,
+  "entities": [
+    { "name": "Payment", "status": {"field": "status", "enum": "PaymentStatus", "at": "prisma/schema.prisma:19:3"},
+      "default": "AUTHORIZED", "terminal": ["VOIDED", "REFUNDED"], "generated": ["id"],
+      "states": [
+        {"name": "AUTHORIZED", "at": "prisma/schema.prisma:11:3"},
+        {"name": "CAPTURED", "at": "prisma/schema.prisma:12:3"},
+        {"name": "VOIDED", "at": "prisma/schema.prisma:13:3"},
+        {"name": "REFUNDED", "at": "prisma/schema.prisma:14:3"}
+      ] }
+  ],
+  "processes": [
+    { "id": "PaymentsController.authorize", "trigger": {"kind": "http", "route": "POST /payments"},
+      "at": "src/payments/payments.controller.ts:14:3",
+      "body": [
+        { "op": "create", "entity": "Payment", "status": {"default": true}, "at": "src/payments/payments.repo.ts:10:12",
+          "via": ["src/payments/payments.controller.ts:15:12", "src/payments/payments.service.ts:16:12"] }
+      ] },
+    { "id": "PaymentsController.capture", "trigger": {"kind": "http", "route": "POST /payments/:id/capture"},
+      "at": "src/payments/payments.controller.ts:19:3",
+      "body": [
+        { "op": "transaction", "isolation": "read_committed", "wrapper": "runTransaction",
+          "at": "src/payments/payments.service.ts:21:12", "via": ["src/payments/payments.controller.ts:20:12"],
+          "body": [
+            { "op": "lock", "kind": "row", "entity": "Payment", "row": {"id": "id"}, "at": "src/payments/payments.repo.ts:19:11",
+              "via": ["src/payments/payments.controller.ts:20:12", "src/payments/payments.service.ts:22:13"] },
+            { "op": "read", "entity": "Payment", "row": {"id": "id"}, "where": "any", "bind": "payment",
+              "on_no_match": "throw", "at": "src/payments/payments.repo.ts:14:12",
+              "via": ["src/payments/payments.controller.ts:20:12", "src/payments/payments.service.ts:23:29"] },
+            { "op": "if", "cond": {"status": "payment", "not_in": ["AUTHORIZED"]}, "at": "src/payments/payments.service.ts:24:7",
+              "via": ["src/payments/payments.controller.ts:20:12"],
+              "then": [
+                { "op": "throw", "at": "src/payments/payments.service.ts:25:9", "via": ["src/payments/payments.controller.ts:20:12"] }
+              ] },
+            { "op": "write", "entity": "Payment", "row": {"id": "id"}, "where": "any", "to": "CAPTURED",
+              "on_no_match": "throw", "at": "src/payments/payments.repo.ts:23:12",
+              "via": ["src/payments/payments.controller.ts:20:12", "src/payments/payments.service.ts:27:13"] }
+          ] }
+      ] },
+    { "id": "PaymentsController.void", "trigger": {"kind": "http", "route": "POST /payments/:id/void"},
+      "at": "src/payments/payments.controller.ts:24:3",
+      "body": [
+        { "op": "transaction", "isolation": "read_committed", "wrapper": "runTransaction",
+          "at": "src/payments/payments.service.ts:37:12", "via": ["src/payments/payments.controller.ts:25:12"],
+          "body": [
+            { "op": "lock", "kind": "row", "entity": "Payment", "row": {"id": "id"}, "at": "src/payments/payments.repo.ts:19:11",
+              "via": ["src/payments/payments.controller.ts:25:12", "src/payments/payments.service.ts:38:13"] },
+            { "op": "read", "entity": "Payment", "row": {"id": "id"}, "where": "any", "bind": "payment",
+              "on_no_match": "throw", "at": "src/payments/payments.repo.ts:14:12",
+              "via": ["src/payments/payments.controller.ts:25:12", "src/payments/payments.service.ts:39:29"] },
+            { "op": "if", "cond": {"status": "payment", "not_in": ["AUTHORIZED"]}, "at": "src/payments/payments.service.ts:40:7",
+              "via": ["src/payments/payments.controller.ts:25:12"],
+              "then": [
+                { "op": "throw", "at": "src/payments/payments.service.ts:41:9", "via": ["src/payments/payments.controller.ts:25:12"] }
+              ] }
+          ] },
+        { "op": "if", "cond": "opaque", "at": "src/payments/gateway.client.ts:27:5",
+          "via": ["src/payments/payments.controller.ts:25:12", "src/payments/payments.service.ts:44:15", "src/payments/gateway.client.ts:13:12"],
+          "then": [
+            { "op": "throw", "at": "src/payments/gateway.client.ts:28:7",
+              "via": ["src/payments/payments.controller.ts:25:12", "src/payments/payments.service.ts:44:15", "src/payments/gateway.client.ts:13:12"] }
+          ] },
+        { "op": "write", "entity": "Payment", "row": {"id": "id"}, "where": "any", "to": "VOIDED",
+          "on_no_match": "throw", "at": "src/payments/payments.repo.ts:23:12",
+          "via": ["src/payments/payments.controller.ts:25:12", "src/payments/payments.service.ts:45:15"] }
+      ] },
+    { "id": "PaymentsController.refund", "trigger": {"kind": "http", "route": "POST /payments/:id/refund"},
+      "at": "src/payments/payments.controller.ts:29:3",
+      "body": [
+        { "op": "transaction", "isolation": "read_committed", "wrapper": "runTransaction",
+          "at": "src/payments/payments.service.ts:52:12", "via": ["src/payments/payments.controller.ts:30:12"],
+          "body": [
+            { "op": "lock", "kind": "row", "entity": "Payment", "row": {"id": "id"}, "at": "src/payments/payments.repo.ts:19:11",
+              "via": ["src/payments/payments.controller.ts:30:12", "src/payments/payments.service.ts:53:13"] },
+            { "op": "read", "entity": "Payment", "row": {"id": "id"}, "where": "any", "bind": "payment",
+              "on_no_match": "throw", "at": "src/payments/payments.repo.ts:14:12",
+              "via": ["src/payments/payments.controller.ts:30:12", "src/payments/payments.service.ts:54:29"] },
+            { "op": "if", "cond": {"status": "payment", "not_in": ["CAPTURED"]}, "at": "src/payments/payments.service.ts:55:7",
+              "via": ["src/payments/payments.controller.ts:30:12"],
+              "then": [
+                { "op": "throw", "at": "src/payments/payments.service.ts:56:9", "via": ["src/payments/payments.controller.ts:30:12"] }
+              ] },
+            { "op": "write", "entity": "Payment", "row": {"id": "id"}, "where": "any", "to": "REFUNDED",
+              "on_no_match": "throw", "at": "src/payments/payments.repo.ts:23:12",
+              "via": ["src/payments/payments.controller.ts:30:12", "src/payments/payments.service.ts:58:13"] }
+          ] }
+      ] }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}
