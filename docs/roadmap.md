@@ -270,9 +270,15 @@ false alarms, and everystate and TLC agree on every model.
 
 #### Several rows, foreign keys and symmetry (#39, #23)
 
-Status: corpus case written (`28-booking-seats`, both twins reproduce on
-Postgres); waiting for the stack-neutral IR (#28) before the extractor and
-the model.
+Status: done, in review (IR v5; how it works in
+[`model.md`](model.md#several-rows)). Case 28 gives its verdicts on both
+checkers, symmetry takes it from 1,060,410 to 20,592 states with 3 rows, and
+every new rule has its test. What changed from the list below while doing
+it: the row bound is one number for the model (`[check] rows`), not per
+entity; a create needs no name for its row (a relation read through another
+row is a function fixed for the behaviour); conform lists the model of a
+promise over two rows as not checked; case 30's numbers wait for #40, whose
+promises it needs.
 
 Today a model holds one row per entity, which is enough for promises about
 one row at a time. A promise that relates rows (two holds of one seat, the

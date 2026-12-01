@@ -86,6 +86,39 @@ part each adapter supplies.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
 
+## What changed from v4, and why
+
+A promise may now relate two rows (#39): no two holds of one seat are both
+active. The IR carries what relates rows, and only that.
+
+1. **`relations` on an entity**: its foreign keys to other entities, `{
+   "field", "entity", "references", "at" }` (from Prisma's `@relation(fields:
+   [...], references: [...])`, single-field ones). Left out when empty.
+2. **Which models are entities.** Besides models with a status enum and
+   models a promise names, the models a relation a promise names points at,
+   and, from those, the models their own relations point at (a seat's show):
+   a lock on the parent row or a relation read through it needs their rows.
+   They usually have no status and no fields: only relations.
+3. **Relations are tracked fields.** A `create` gives each relation of the
+   new row its value in `set`, and a write that changes one has it in `set`
+   (a name, or `"?"` with an `uncovered` entry when the extractor cannot
+   name it: a create's own result is not followed).
+4. **`match` and `exact` on `read`.** A read's comparisons on relations (a
+   plain value or `equals`) and on tracked numbers are kept in `match`, as a
+   write's are. `exact` (left out when false) says the whole `where` is in
+   `where` and `match`, for a read of no unique field of an entity with
+   relations: then whether it finds a row is decided by the rows the model
+   holds.
+5. **`rows` and `row` in a promise.** A promise with two parameters lists
+   their names in `rows`, and each field term says which row it is on
+   (`{"field": "seatId", "row": "a"}`); foreign keys may be compared, for
+   equality only, with foreign keys.
+6. **A read a lock names its row through stays.** `FOR UPDATE` on the show
+   by `seat.showId` keeps the read of the seat in the IR.
+
+The model of a promise over two rows is described in
+[`model.md`](model.md#several-rows).
+
 ## What changed from v3, and why
 
 v3 spoke the language of the v1 stack: isolation levels were Prisma's names,
@@ -200,13 +233,17 @@ values in order with their locations; `default` is the state a create gets
 when it names none (or `null`); `terminal` comes from `anabasis.toml`;
 `generated` lists the unique fields no run can know before a create made the
 row (see "What changed from v1"), in schema order; `fields` lists the integer
-fields some promise names, in schema order (left out when empty).
+fields some promise names, in schema order (left out when empty);
+`relations` lists its foreign keys to other entities (see "What changed from
+v4").
 
-**Promise**: `{ "name", "entity", "at", "holds" }`, from
-`anabasis.promises.ts`. `holds` is `{"cmp": [a, op, b]}`, `{"not": e}`,
-`{"and": [...]}` or `{"or": [...]}`, where a term is `{"field": "<name>"}`
-(the status or a tracked field), an integer, or a status name, and `op` is
-one of `=`, `!=`, `<`, `<=`, `>`, `>=`.
+**Promise**: `{ "name", "entity", "at", "rows", "holds" }`, from
+`anabasis.promises.ts`. `rows` (left out for a promise on one row) names
+the two rows of a promise over two different rows. `holds` is `{"cmp": [a,
+op, b]}`, `{"not": e}`, `{"and": [...]}` or `{"or": [...]}`, where a term is
+`{"field": "<name>"}` (the status, a tracked field or a relation; with
+`"row"`, on that row), an integer, or a status name, and `op` is one of `=`,
+`!=`, `<`, `<=`, `>`, `>=` (`=` and `!=` only between relations).
 
 **Process**: an entry point that can run at any time, any number of times, with
 any input, with up to N instances at once. `id` is `Class.method`. `trigger`
@@ -246,7 +283,7 @@ tables below give the details.
 | `op` | Fields | Meaning | v1 source |
 |---|---|---|---|
 | `create` | `entity`, `status`: `{ "default": true }`, a status, or `"unknown"`; `set` | inserts one row | Prisma `create`, `upsert` |
-| `read` | `entity`, `row`, `where`, `bind`, `on_no_match` | reads one row | Prisma `findUnique`, `findFirst` |
+| `read` | `entity`, `row`, `where`, optional `match`, optional `exact`, `bind`, `on_no_match` | reads one row | Prisma `findUnique`, `findFirst` |
 | `read_many` | `entity`, `where`, `bind` | reads the rows a loop walks | Prisma `findMany` |
 | `write` | `entity`, `row`, `where`, optional `match`, optional `to`, optional `set`, `on_no_match`, optional `bind` | updates the rows it matches | Prisma `update`, `updateMany`, `upsert`; a raw `UPDATE` (Postgres) |
 | `lock` | `kind`: `row` (with `entity`, `row`) or `key` (with `key`) | an exclusive lock held until the transaction ends | Postgres `FOR UPDATE`, `pg_advisory_xact_lock` |
@@ -275,9 +312,10 @@ Every operation also has `at`, and `via` when it was inlined.
   a `write` it gives each tracked field the write touches a value,
   `{"add": v}` or `{"sub": v}`; anything else, and anything the extractor
   cannot evaluate, is `"?"`, with an `uncovered` entry.
-- `match` is what the write's filter says about tracked fields:
-  `[{"field", "op", "value"}]`, all of which the row must satisfy; a
-  comparison left out only matches more rows.
+- `match` is what a write's or read's filter says about tracked fields and
+  relations: `[{"field", "op", "value"}]`, all of which the row must
+  satisfy; a comparison left out only matches more rows. `exact` on a read
+  says nothing was left out (see "What changed from v4").
 - `on_no_match` is `"throw"` (the statement fails when no row matches) or
   `"noop"` (it does nothing).
 - `isolation` is the level the transaction runs at, in the SQL standard's

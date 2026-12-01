@@ -2057,6 +2057,15 @@ fn two_rows_can_break_a_promise_over_pairs() {
         "{}",
         check::report::render(&report)
     );
+    // Two rows, both created by a hold: one active hold alone keeps it.
+    let p = &report.promises[0];
+    assert_eq!(p.growth.rows, 2);
+    let creates = p.findings[0]
+        .trace
+        .iter()
+        .filter(|s| s.at.line == 17)
+        .count();
+    assert_eq!(creates, 2, "{}", check::report::render(&report));
 }
 
 /// The show's row lock, taken by the seat's own `showId`, makes the test and

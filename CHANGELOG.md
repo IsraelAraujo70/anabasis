@@ -7,6 +7,31 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### v1.x, several rows, foreign keys and symmetry (#39, #23)
+
+**Formats**
+
+- IR **v5**: entities carry `relations` (foreign keys to other entities);
+  the models a promise's relation points at, and theirs, are entities; a
+  `create` and a write set relations in `set`; a `read` carries `match`
+  and `exact`; a promise over two rows carries `rows`, and its field terms
+  `row`. See [`ir.md`](docs/ir.md#what-changed-from-v4-and-why).
+- Check report **v2**: every entity and user promise report gains `growth`
+  (row bound, symmetry, local states per run of each process).
+- Watch line **v2**: it holds a check report v2.
+
+**Added**
+
+- Promises over two different rows, `promise<SeatHold>(name, (a, b) =>
+  ...)`, checked on a model of `[check] rows` rows (2 by default), with
+  foreign keys, exact reads and locks on a parent row by id
+  ([`model.md`](docs/model.md#several-rows)).
+- Symmetry between the concurrent runs of a process, the rows and the ids,
+  on by default (`[check] symmetry`); the corpus case
+  `28-booking-seats` goes from 1,060,410 to 20,592 states with 3 rows.
+- The report says where the states grew.
+- Corpus case `28-booking-seats`.
+
 ### v1.0, stack-neutral IR (#56)
 
 **Formats**
