@@ -472,14 +472,18 @@ costs nothing and is the same on both checkers.
 
 ## Related rows
 
-A promise over one row may count or total the rows of another model tied to
-it (`rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind ===
-EntryKind.REVERSAL).count() <= 1`; `every` and `some` are counts compared
-with 0). Its model does not hold the related rows: it holds one row of the
-promise's entity, as every model of one row does, and per term a number on
-that row, how many related rows pass the term's filter or the total of its
-field over them. The IR is rewritten into these terms before the model is
-built (`check/related.rs`):
+A promise over one row may filter, total and test the rows of another
+model tied to it (`rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind
+=== EntryKind.REVERSAL).count() <= 1`, `.sum((e) => e.amount)`; `every` and
+`some` are counts compared with 0). A promise whose only such terms are
+plain counts (no filter) is checked with the counts of #45 ([Outbox
+causality and calls as events](#outbox-causality-and-calls-as-events)); one
+with a filter, a sum, `every` or `some` is checked as below, all its terms
+included, and may not also count calls. Its model does not hold the related
+rows: it holds one row of the promise's entity, as every model of one row
+does, and per term a number on that row, how many related rows pass the
+term's filter or the total of its field over them. The IR is rewritten into
+these terms before the model is built (`check/related.rs`):
 
 - **A create of a related row** adds 1 (or the value of the term's field)
   to each number whose filter its status and enum fields pass, on the row

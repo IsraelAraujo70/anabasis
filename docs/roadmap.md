@@ -1005,7 +1005,7 @@ and belongs to #22.
 
 #### Promises over related rows (#40)
 
-Status: done, in review (IR v10; how it works in
+Status: done, in review (IR v12; how it works in
 [`model.md`](model.md#related-rows)). Cases 29, 30 and 31 give their
 verdicts on everystate and TLC, their fixed twins pass, their scenarios
 reproduce the bugs on Postgres and their traces conform. What changed from

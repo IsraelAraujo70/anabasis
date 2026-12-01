@@ -5042,13 +5042,15 @@ fn boxes(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
 /// The items of the box, those with a status in `states` when given.
 fn items(states: Option<&[&str]>) -> Value {
     match states {
-        None => json!({"count": {"entity": "Item", "link": "boxId"}}),
+        // Every item, through a filter that passes them all: a plain count
+        // is #45's model, and these tests are about #40's rewrite.
+        None => items(Some(&["NEW", "DONE"])),
         Some(s) => {
             let tests: Vec<Value> = s
                 .iter()
                 .map(|x| json!({"cmp": [{"field": "status"}, "=", x]}))
                 .collect();
-            json!({"count": {"entity": "Item", "link": "boxId", "where": {"or": tests}}})
+            json!({"count": {"entity": "Item", "field": "boxId", "where": {"or": tests}}})
         }
     }
 }

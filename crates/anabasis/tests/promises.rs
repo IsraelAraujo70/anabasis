@@ -942,7 +942,7 @@ fn every_and_some_are_counts() {
     assert_eq!(
         holds(0),
         serde_json::json!({"cmp": [
-            {"count": {"entity": "LedgerEntry", "link": "paymentId", "where": {"and": [
+            {"count": {"entity": "LedgerEntry", "field": "paymentId", "where": {"and": [
                 kind("!=", "DEBIT"),
                 {"not": kind("=", "REVERSAL")}
             ]}}},
@@ -952,7 +952,7 @@ fn every_and_some_are_counts() {
     assert_eq!(
         holds(1),
         serde_json::json!({"cmp": [
-            {"count": {"entity": "LedgerEntry", "link": "paymentId", "where": kind("=", "DEBIT")}},
+            {"count": {"entity": "LedgerEntry", "field": "paymentId", "where": kind("=", "DEBIT")}},
             ">", 0
         ]})
     );
