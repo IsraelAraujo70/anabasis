@@ -71,7 +71,7 @@ impl fmt::Display for Verdict {
 
 /// The version of the JSON report (`check --format json`), in its `check`
 /// field. `docs/formats.md` says when it goes up.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {

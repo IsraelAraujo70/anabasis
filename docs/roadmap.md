@@ -306,7 +306,7 @@ Acceptance:
 
 #### Refinement (#24): acceptance
 
-Status: done for the range (#24). The check report went to v2 for the
+Status: done for the range (#24). The check report went to v3 for the
 `refinements` it lists. How it works, and why it keeps the
 contract, in [`model.md`](model.md#refinement).
 
