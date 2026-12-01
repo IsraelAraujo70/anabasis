@@ -577,14 +577,21 @@ pub fn promise_report(
     }
     // Each round as a note too, so every output that shows notes (text,
     // SARIF) says the verdict came after a refinement.
-    for r in &refinements {
+    for (round, r) in refinements.iter().enumerate() {
+        let at =
+            r.at.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+        let (lo, hi) = r.from;
+        let why = if round == 0 {
+            format!("the violation at {at} came only from an uncommitted value outside {lo}..{hi}")
+        } else {
+            format!("the previous round still stopped at a value outside {lo}..{hi} at {at}")
+        };
         notes.push(format!(
-            "refined: values followed in {}..{} instead of {lo}..{hi}: the violation at {} came only from an uncommitted value outside {lo}..{hi}",
-            r.to.0,
-            r.to.1,
-            r.at.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
-            lo = r.from.0,
-            hi = r.from.1
+            "refined: values followed in {}..{} instead of {lo}..{hi}: {why}",
+            r.to.0, r.to.1
         ));
     }
     let mut by_process: Vec<(String, usize)> = model

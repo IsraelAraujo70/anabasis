@@ -224,7 +224,8 @@ rules above with these changes.
   pass within the range, as it is within the instance bound. When no row in
   the range keeps the promise, the model has no state: that is an error, not
   a pass. A violation that only such an uncommitted value raised is refined
-  (below) before it is reported.
+  (below); the refined verdict replaces it only when the refined model
+  stops nowhere.
 - **Code the extractor cannot follow** sets any status and any values.
 
 `known` and the built-in events (`reach`, `exit`, stale and terminal
@@ -331,18 +332,19 @@ events that rule raises (`bound`, and the `uncommitted` violation). So
 every behaviour of M is a behaviour of M', or a prefix of one that M cut
 at a state with a value in F but not in V.
 
-M' is kept only when it stops nowhere. Then every behaviour from the
-chosen values is followed exactly, to its end, by the rules every other
+M' is kept only when it stops nowhere. Then every behaviour of the model
+from the chosen values is followed to its end, by the rules every other
 step follows; the violations it finds (each checked on the committed row,
-at the commit) are exactly those of the code from those choices, and it
-holds every behaviour of M. What M' drops is what M's stops stood for: an
+at the commit) contain every violation the code can have from those
+choices, and it holds every behaviour of M. What M' drops is what M's stops stood for: an
 `uncommitted` violation said "the run may go on to commit this value", and
 M' computes what the run goes on to do. A refined round that stops
 somewhere is not kept, because a stop is a new place where it would not
 know what comes next: one that keeps the promise raises no violation, so
 the run that later commits a breaking value would pass (the cross-review
 found this: from 5, a top-up of 6 leaves 11, followed, then a write of
--1000 stops at -989, and the commit of 11 goes unseen). Then M's verdict
+-1000 stops at -989, keeping the promise; the run adds 1000 back and
+commits 11, which goes unseen). Then M's verdict
 stands, which is what anabasis reported before refinement. So refinement
 only replaces a verdict with one from a model that follows every run to
 its end, and never takes away a step the code can make. A pass stays what

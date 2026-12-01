@@ -14,7 +14,9 @@ a change to a format's version is always listed here, under **Formats**.
 - check report **v2** (was 1): a user promise's report may carry
   `refinements`, each round of a refinement its verdict came from (`from` and
   `to`, the range computed values were followed in before and after, and
-  `at`, the statements whose violation asked for it). Each round is also a
+  `at`, the statements that asked for it: a violation only an uncommitted
+  value outside the range raised, in the first round; where the previous
+  round stopped at a value, in the next ones). Each round is also a
   note. A watch line, which holds a check report, keeps `watch`: **1**: its
   report says `check`: **2**.
 

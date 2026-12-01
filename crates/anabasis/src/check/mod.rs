@@ -370,7 +370,8 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
             model.follow = to;
             match run::explore(&model, dir, checker) {
                 Err(e) => {
-                    failed = Some(e.to_string());
+                    // The first line only: the rest is the checker's output.
+                    failed = Some(e.to_string().lines().next().unwrap_or("").to_owned());
                     break;
                 }
                 Ok(refined) => {
@@ -392,7 +393,7 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
                         Some(e) => format!("its last round failed ({e})"),
                         None => format!(
                             "each round still stopped at a value it could not follow (last at {})",
-                            last.at
+                            suspects
                                 .iter()
                                 .map(ToString::to_string)
                                 .collect::<Vec<_>>()
