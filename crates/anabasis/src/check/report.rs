@@ -71,7 +71,7 @@ impl fmt::Display for Verdict {
 
 /// The version of the JSON report (`check --format json`), in its `check`
 /// field. `docs/formats.md` says when it goes up.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -93,9 +93,64 @@ pub struct Report {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
     pub uncovered: Vec<Uncovered>,
+    /// What the project's baseline of known findings (`anabasis.baseline.toml`)
+    /// says about the findings; absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<BaselineSummary>,
+}
+
+/// How the findings compare with the baseline.
+#[derive(Debug, Clone, Serialize)]
+pub struct BaselineSummary {
+    /// The baseline's file, relative to the project.
+    pub file: String,
+    /// Findings an entry accepts: one per offending transition, per
+    /// unguarded write, per dead status, per step breaking a user promise.
+    pub known: usize,
+    /// Findings no entry accepts.
+    pub new: usize,
+    /// Entries no finding matched, as in the file.
+    pub stale: Vec<crate::baseline::Entry>,
+}
+
+/// Whether the baseline accepts a finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mark {
+    Known,
+    New,
+}
+
+impl fmt::Display for Mark {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Mark::Known => "known",
+            Mark::New => "new",
+        })
+    }
 }
 
 impl Report {
+    /// Whether `check` fails: with a baseline, when a finding is new (or a
+    /// promise is violated with no finding to accept); without one, when a
+    /// promise is violated.
+    pub fn failed(&self) -> bool {
+        let Some(baseline) = &self.baseline else {
+            return self.violated();
+        };
+        let bare = |v: Verdict, findings: usize| v == Verdict::Violated && findings == 0;
+        baseline.new > 0
+            || self
+                .entities
+                .iter()
+                .flat_map(|e| &e.promises)
+                .any(|p| bare(p.verdict, p.findings.len()))
+            || self
+                .promises
+                .iter()
+                .any(|p| bare(p.verdict, p.findings.len()))
+    }
+
     /// Whether any promise is violated on any entity, or any user promise.
     pub fn violated(&self) -> bool {
         self.entities
@@ -158,15 +213,27 @@ pub enum Finding {
     /// Transitions a write can make that break the promise.
     Write {
         at: Loc,
+        /// The named function holding the write (`Class.method`), from the
+        /// source; absent when checked from an IR alone.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        function: Option<String>,
         transitions: Vec<TransitionFinding>,
     },
     /// A write that enforces nothing about the status it starts from.
-    Unguarded { at: Loc },
+    Unguarded {
+        at: Loc,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        function: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        baseline: Option<Mark>,
+    },
     /// A status no run reaches, or one with no way out.
     State {
         state: String,
         at: Loc,
         unreachable: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        baseline: Option<Mark>,
     },
 }
 
@@ -174,6 +241,8 @@ pub enum Finding {
 pub struct TransitionFinding {
     pub from: String,
     pub to: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Mark>,
     pub trace: Vec<Step>,
 }
 
@@ -202,6 +271,10 @@ pub struct UserReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct UserFinding {
     pub at: Loc,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Mark>,
     pub trace: Vec<Step>,
 }
 
@@ -277,6 +350,7 @@ pub fn entity_report(
                     .map(|f| TransitionFinding {
                         from: f.event.from.clone(),
                         to: f.event.to.clone(),
+                        baseline: None,
                         trace: translate(model, &f.trace, &f.event.to),
                     })
                     .collect();
@@ -287,6 +361,7 @@ pub fn entity_report(
                         line: 0,
                         column: 0,
                     }),
+                    function: None,
                     transitions,
                 }
             })
@@ -323,7 +398,11 @@ pub fn entity_report(
             Promise::TransitionIsGuarded => {
                 let findings: Vec<Finding> = unguarded
                     .iter()
-                    .map(|at| Finding::Unguarded { at: at.clone() })
+                    .map(|at| Finding::Unguarded {
+                        at: at.clone(),
+                        function: None,
+                        baseline: None,
+                    })
                     .collect();
                 PromiseReport {
                     promise,
@@ -352,6 +431,7 @@ pub fn entity_report(
                             state: s.name.clone(),
                             at: s.at.clone(),
                             unreachable,
+                            baseline: None,
                         })
                     })
                     .collect();
@@ -430,6 +510,8 @@ pub fn promise_report(
                     .entry(found.event.at.clone())
                     .or_insert_with(|| UserFinding {
                         at: parse_loc(&found.event.at),
+                        function: None,
+                        baseline: None,
                         trace: translate(model, &found.trace, "-"),
                     });
             }
@@ -792,7 +874,7 @@ pub fn render(report: &Report) -> String {
         }
         let _ = writeln!(out, "  {}", p.verdict);
         for f in &p.findings {
-            let _ = writeln!(out, "    {}", f.at);
+            let _ = writeln!(out, "    {}{}", f.at, mark(f.baseline));
             let _ = writeln!(out, "      how it happens:");
             for (i, s) in f.trace.iter().enumerate() {
                 let who = if s.run == 0 {
@@ -826,10 +908,12 @@ pub fn render(report: &Report) -> String {
             let _ = writeln!(out, "  {:<26}{}{why}", p.promise.name(), p.verdict);
             for f in &p.findings {
                 match f {
-                    Finding::Write { at, transitions } => {
+                    Finding::Write {
+                        at, transitions, ..
+                    } => {
                         let list: Vec<String> = transitions
                             .iter()
-                            .map(|t| format!("{} -> {}", t.from, t.to))
+                            .map(|t| format!("{} -> {}{}", t.from, t.to, mark(t.baseline)))
                             .collect();
                         let _ = writeln!(out, "    {at}  {}", list.join(", "));
                         if let Some(t) = transitions.first() {
@@ -847,23 +931,25 @@ pub fn render(report: &Report) -> String {
                             }
                         }
                     }
-                    Finding::Unguarded { at } => {
+                    Finding::Unguarded { at, baseline, .. } => {
                         let _ = writeln!(
                             out,
-                            "    {at}  constrains no status, and no lock taken before a tested read guards it"
+                            "    {at}  constrains no status, and no lock taken before a tested read guards it{}",
+                            mark(*baseline)
                         );
                     }
                     Finding::State {
                         state,
                         at,
                         unreachable,
+                        baseline,
                     } => {
                         let why = if *unreachable {
                             "no run reaches it"
                         } else {
                             "no transition leaves it"
                         };
-                        let _ = writeln!(out, "    {state} ({at}): {why}");
+                        let _ = writeln!(out, "    {state} ({at}): {why}{}", mark(*baseline));
                     }
                 }
             }
@@ -891,5 +977,24 @@ pub fn render(report: &Report) -> String {
             let _ = writeln!(out, "  {}: {}", u.at, u.why);
         }
     }
+    if let Some(b) = &report.baseline {
+        let _ = writeln!(
+            out,
+            "Baseline {}: {} known, {} new, {} no longer found",
+            b.file,
+            b.known,
+            b.new,
+            b.stale.len()
+        );
+        for e in &b.stale {
+            let _ = writeln!(out, "  no longer found: {e}");
+        }
+    }
     out
+}
+
+/// A finding's mark in the text report: ` (known)`, ` (new)`, or nothing
+/// without a baseline.
+fn mark(m: Option<Mark>) -> String {
+    m.map(|m| format!(" ({m})")).unwrap_or_default()
 }
