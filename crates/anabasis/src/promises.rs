@@ -50,11 +50,13 @@ export type Ever<Row> = (held: (row: Row) => boolean) => boolean;
 export declare function promise<Row>(name: string, holds: (row: Row, ever: Ever<Row>) => boolean): void;
 
 /**
- * Something that must hold for every step that changes a row of `Row`, as
- * the database stores it: `before` is the row before the step, `after` the
- * row after it, and `ever` asks about the moments up to `before`. Creating
- * the row is not a step. The same expressions as `promise`, on both rows:
- * `step<Job>('runs-from-the-queue', (b, a) => a.status !== JobStatus.RUNNING || b.status === JobStatus.QUEUED)`.
+ * Something that must hold for every step that changes what it names of a
+ * row of `Row`, as the database stores it: `before` is the row before the
+ * step, `after` the row after it, and `ever` asks about the moments up to
+ * `before`. Creating the row is not a step. It must hold when `before` and
+ * `after` are the same row, since a step that changes nothing it names is
+ * not checked. The same expressions as `promise`, on both rows:
+ * `step<Job>('runs-from-the-queue', (b, a) => b.status === a.status || a.status !== JobStatus.RUNNING || b.status === JobStatus.QUEUED)`.
  */
 export declare function step<Row>(
   name: string,
@@ -762,6 +764,16 @@ impl<'a> Reader<'_, 'a> {
             in_ever: false,
         };
         let holds = self.expr(&row, body)?;
+        // The model sees a step only when something the promise names
+        // changes: a write of other fields, or of fields nothing tracks, is
+        // not in it. So a step promise must hold whenever before and after
+        // are the same row; otherwise such a write could break it unseen.
+        if kind == PromiseKind::Step && !holds_on_an_unchanged_row(&holds) {
+            return Err(self.error(
+                arrow.span,
+                "a step promise must hold when the row is the same before and after (a step that changes nothing it names is not checked): add `before.status === after.status ||` or the like",
+            ));
+        }
         Ok(UserPromise {
             name,
             entity: model,
@@ -1256,6 +1268,72 @@ enum Kind {
 
 fn int(v: f64) -> Option<i64> {
     (v.fract() == 0.0 && v.abs() < 1e15).then_some(v as i64)
+}
+
+/// Whether a step promise's expression holds whatever the row and its
+/// history are, when `before` and `after` are the same row. Each comparison
+/// (with `before` and `after` read as one row) and each `ever` is an
+/// independent truth value; a comparison of a term with itself is a
+/// constant. That can only find too few such expressions, never too many.
+fn holds_on_an_unchanged_row(e: &Expr) -> bool {
+    #[derive(PartialEq)]
+    enum Atom {
+        Cmp(Term, CmpOp, Term),
+        /// An `ever`, or anything else that is one truth value.
+        Other(Expr),
+    }
+    enum B {
+        Const(bool),
+        Var(usize),
+        Not(Box<B>),
+        All(Vec<B>),
+        Any(Vec<B>),
+    }
+    fn same(t: &Term) -> Term {
+        match t {
+            Term::Field { field, .. } => Term::Field {
+                field: field.clone(),
+                row: None,
+            },
+            other => other.clone(),
+        }
+    }
+    fn var(atoms: &mut Vec<Atom>, a: Atom) -> B {
+        let i = atoms.iter().position(|x| *x == a).unwrap_or_else(|| {
+            atoms.push(a);
+            atoms.len() - 1
+        });
+        B::Var(i)
+    }
+    fn build(e: &Expr, atoms: &mut Vec<Atom>) -> B {
+        match e {
+            Expr::Cmp { left, op, right } => {
+                let (l, r) = (same(left), same(right));
+                if l == r {
+                    B::Const(matches!(op, CmpOp::Eq | CmpOp::Le | CmpOp::Ge))
+                } else {
+                    var(atoms, Atom::Cmp(l, *op, r))
+                }
+            }
+            Expr::Outcome { .. } | Expr::Ever(_) => var(atoms, Atom::Other(e.clone())),
+            Expr::Not(e) => B::Not(Box::new(build(e, atoms))),
+            Expr::And(es) => B::All(es.iter().map(|e| build(e, atoms)).collect()),
+            Expr::Or(es) => B::Any(es.iter().map(|e| build(e, atoms)).collect()),
+        }
+    }
+    fn eval(b: &B, bits: u32) -> bool {
+        match b {
+            B::Const(v) => *v,
+            B::Var(i) => bits & (1 << i) != 0,
+            B::Not(b) => !eval(b, bits),
+            B::All(bs) => bs.iter().all(|b| eval(b, bits)),
+            B::Any(bs) => bs.iter().any(|b| eval(b, bits)),
+        }
+    }
+    let mut atoms = Vec::new();
+    let b = build(e, &mut atoms);
+    // Past 16 truth values, too many to try: refused.
+    atoms.len() <= 16 && (0..(1u32 << atoms.len())).all(|bits| eval(&b, bits))
 }
 
 /// `a && b` or `a || b`, flattening nested joins of the same kind.

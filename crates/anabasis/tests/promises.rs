@@ -129,6 +129,18 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
             "4:28",
             "compare the status with a status name",
         ),
+        // A step that changes nothing these name (a write of another field)
+        // is not in the model, and either one could be broken by it.
+        (
+            "step<Order>('a', (b, a) => b.status !== 'PAID');",
+            "4:18",
+            "a step promise must hold when the row is the same before and after",
+        ),
+        (
+            "step<Stock>('a', (b, a) => a.units > b.units);",
+            "4:18",
+            "a step promise must hold when the row is the same before and after",
+        ),
         ("cut(nothing);", "4:5", "import `nothing`"),
         (
             "cut(StockService.prototype.missing);",

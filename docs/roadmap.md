@@ -356,7 +356,11 @@ Acceptance:
   that changes the committed row: `before` is the committed row before it,
   `after` the committed row after it (a transaction is one step, at its
   commit). Creating the row is not a step, and neither is a write that
-  leaves the row as it was. A violation is at the step's statement.
+  changes nothing the promise's model holds, so a step promise must hold
+  when the row is the same before and after: the promises file refuses one
+  that may not, at its line (found by the cross-review: `after.version >
+  before.version` passed while a write of the status alone broke it). A
+  violation is at the step's statement.
 - `ever(row => e)` holds when `e` held on the committed row at some moment
   since it was created, the present included; in a step, up to `before`. An
   `ever` inside another is about the moments up to the one the outer looks

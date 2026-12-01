@@ -242,7 +242,7 @@ fields some promise names, in schema order (left out when empty).
 
 **Promise**: `{ "name", "entity", "kind"?, "at", "holds" }`, from
 `anabasis.promises.ts`. `kind` is absent for `promise` (the row at every
-moment) and `"step"` for `step` (every step that changes the committed row).
+moment) and `"step"` for `step` (every step that changes what its model holds of the committed row; it must hold when the row is the same before and after).
 `holds` is `{"cmp": [a, op, b]}`, `{"not": e}`, `{"and": [...]}`,
 `{"or": [...]}` or `{"ever": e}`, where a term is `{"field": "<name>"}` (the
 status or a tracked field; in a step, outside `ever`, with `"row": "before"`

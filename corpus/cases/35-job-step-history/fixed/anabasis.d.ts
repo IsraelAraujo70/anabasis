@@ -21,11 +21,13 @@ export type Ever<Row> = (held: (row: Row) => boolean) => boolean;
 export declare function promise<Row>(name: string, holds: (row: Row, ever: Ever<Row>) => boolean): void;
 
 /**
- * Something that must hold for every step that changes a row of `Row`, as
- * the database stores it: `before` is the row before the step, `after` the
- * row after it, and `ever` asks about the moments up to `before`. Creating
- * the row is not a step. The same expressions as `promise`, on both rows:
- * `step<Job>('runs-from-the-queue', (b, a) => a.status !== JobStatus.RUNNING || b.status === JobStatus.QUEUED)`.
+ * Something that must hold for every step that changes what it names of a
+ * row of `Row`, as the database stores it: `before` is the row before the
+ * step, `after` the row after it, and `ever` asks about the moments up to
+ * `before`. Creating the row is not a step. It must hold when `before` and
+ * `after` are the same row, since a step that changes nothing it names is
+ * not checked. The same expressions as `promise`, on both rows:
+ * `step<Job>('runs-from-the-queue', (b, a) => b.status === a.status || a.status !== JobStatus.RUNNING || b.status === JobStatus.QUEUED)`.
  */
 export declare function step<Row>(
   name: string,

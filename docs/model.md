@@ -237,11 +237,20 @@ rules above with these changes.
 ### Steps and history
 
 A `step` promise (`step<Job>(name, (before, after, ever) => ...)`) is checked
-on every step that changes the committed row: `before` is the committed row
-before the step, `after` the committed row after it, so a transaction is one
-step, at its commit. Creating the row is not a step, nor is a step after
-which the row does not exist, nor one that leaves the row as it was. A step
-that breaks it is a violation at the step's statement.
+on every step that changes what its model holds of the committed row:
+`before` is the committed row before the step, `after` the committed row
+after it, so a transaction is one step, at its commit. Creating the row is
+not a step, nor is a step after which the row does not exist. A step that
+breaks it is a violation at the step's statement.
+
+A step that changes only fields the model does not hold (another field, or
+one nothing tracks) is not in the model: its writes are left out of the
+slice, or out of the IR. So a step promise must hold whenever `before` and
+`after` are the same row, and the promises file refuses one that may not
+(`after.version > before.version`, `before.status !== DONE`), at its line.
+The test reads each comparison and each `ever` as an independent truth
+value, so it may refuse a promise that does hold (`x > 0 || x <= 0`), never
+accept one that does not.
 
 `ever(r => e)` holds when `e` held on the committed row at some moment since
 the row was created, up to the moment the enclosing expression is about: now

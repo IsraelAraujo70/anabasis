@@ -2412,7 +2412,8 @@ fn a_filter_that_decides_a_kept_write_joins_the_slice() {
 fn in_a_step_ever_stops_before_the_step() {
     let once = json!({"name": "cancelled-at-most-once", "entity": "Job", "kind": "step",
         "at": "anabasis.promises.ts:1:1",
-        "holds": {"or": [{"not": status_is(Some("after"), "CANCELLED")},
+        "holds": {"or": [{"cmp": [{"field": "status", "row": "before"}, "=", {"field": "status", "row": "after"}]},
+                         {"not": status_is(Some("after"), "CANCELLED")},
                          {"not": {"ever": status_is(None, "CANCELLED")}}]}});
     let (report, s) = user_check(&job(vec![once.clone()], job_processes(true)));
     assert_eq!(
