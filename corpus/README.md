@@ -65,6 +65,7 @@ committed row breaking them ([how they are checked](../docs/model.md#user-promis
 | `25-order-ambient-tx` | orders through repositories on an ambient client | the stock is read and tested before `runInTx` opens the transaction that locks the row | `stock-never-negative` (user) | two orders for the last unit leave the stock at -1 |
 | `26-payment-provider-catch` | payment provider call in a `try` | the catch writes FAILED by id, with no status in the `where` | terminal-is-final, transition-is-guarded, no-stale-transition | the webhook settles PAID while the call times out; the catch overwrites it and voids a paid charge |
 | `27-wallet-decimal` | wallet, `Decimal(19,4)` balance | `withdraw` tests `balance.lt(amount)` in one transaction and decrements in another | `balance-never-negative` (user) | two withdrawals of the whole balance leave it at -10.5000 |
+| `36-workflow-plan` | workflow plan | `finish` creates the steps of `NEXT_STEPS[type]` whatever the outcome | `no-dependents-before-done` (user) | a failed or retried step leaves a dependent step a worker can claim |
 | `39-payment-honest-provider` | card gateway with store credit, declared provider | `checkout` takes a charge with no answer (a timeout) for a decline and gives the store credit back | `no-credit-back-for-a-charged-card` (user, under `assume(gateway, 'honest')`) | the gateway charged the card and lost its answer: the customer paid and keeps the credit |
 | `40-job-lease` | job queue with redelivery | `take` takes a running job over without reading the clock, `finish` writes without the delivery's fencing token | `job-lease/after-expiry`, `job-lease/fenced` (user, a `lease`) | a redelivery inside the lease takes the job over; a worker that lost its lease overwrites the result |
 | `42-cegar-voucher-top-up` | gift voucher with a balance limit | `topUp` commits the increment, then tests the limit and undoes the excess with a second write | `balance-within-limit` (user) | another session reads 7 on a voucher limited to 5; the fixed twin, which tests inside the transaction and rolls back, was a false alarm before refinement (#24) |
@@ -77,6 +78,8 @@ webhooks, a Kafka consumer, a BullMQ processor and crons; and one raw SQL write
 that v1 does not model exactly. Cases 08 and 09 add counters: `increment` and
 `decrement`, a numeric filter in a write's `where`, tests of a read's field
 and of inputs, a model with no status, and a promise over the status and a
+number together. Case 36 adds constant lookup tables indexed by an input and
+by a field of a read, and a loop over the array one of them returns.
 number together. Case 40 adds time: a lease (`lease<Job>(...)`), `new Date()`
 and `Date.now()` as reads of a clock, a wait tested against a stamp a read
 saw, and a scenario that moves the clock the code reads by hand.
