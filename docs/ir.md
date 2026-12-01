@@ -108,7 +108,8 @@ v14 IR is a v15 IR with the version changed, and no corpus IR changed.
    `block [block [the body, each place an exception may come from leaving
    to the catch; leave past the catch]; the catch]`: the body and the
    catch once each.
-3. A label names one block of its process, numbered in the order the
+3. Both have `at` (and `via`), like every operation: a block's is where
+   the code that joins is, a `leave` reports its block's. A label names one block of its process, numbered in the order the
    process opens them. A `leave` never leaves a loop or a transaction: an
    exit from inside a loop body ends the iteration, and the block is left
    from just after the loop (`if opaque [leave]`), the runs v14 gave it.
@@ -641,15 +642,15 @@ tables below give the details.
 | `if` | `cond`, `then`, optional `else` | a branch | TypeScript `if`, `?:`, `&&`/`\|\|`, `switch` arms |
 | `for_each` | optional `source`, `bind`, `body` | a loop | TypeScript `for ... of` |
 | `throw` | | ends the run, rolling back the transactions it leaves | TypeScript `throw` |
-| `block` | `label`, `body` | its body; a `leave` of its label goes on after it | where two paths join after a `return` or a catch |
-| `leave` | `label` | goes on after the block around it with this label; never out of a loop or a transaction | `return`, `break`, `continue`, a catch taken |
+| `block` | `label`, `body` | its body; a `leave` of its label goes on after it. `at` is where the code that joins is: the function, the `try`, the loop or the labeled block | where two paths join after a `return` or a catch |
+| `leave` | `label` | goes on after the block around it with this label; never out of a loop or a transaction. `at` is its block's | `return`, `break`, `continue`, a catch taken |
 | `aggregate` | `entity`, `where`, optional `match`, optional `sum`, `bind` | reads how many rows match, or the total of `sum` over them | Prisma `count`, `aggregate({ _sum })` |
 | `havoc` | `entity` | anything may happen to rows of the entity | what the extractor cannot follow |
 | `ask` | `provider`, `row`, `bind` | asks a provider about one row; `bind` is its answer, or nothing. Not a statement | a call of a function `answers` links |
 | `claim` | `entity` (any model), `key`, `bind` | inserts one row unless its unique `key` exists; `bind` says whether it inserted | `createMany({ data: [{ key }], skipDuplicates: true })` |
 | `call` | `target`, `args` | a call some promise counts, with the argument fields it reads. Not a statement | a call of a function `calls` names |
 
-Every operation but `block` and `leave` also has `at`, and `via` when it was inlined.
+Every operation also has `at`, and `via` when it was inlined.
 
 - `row` is `"*"` (whatever rows the filters match: a bulk `updateMany`, raw
   SQL) or `{ "<unique field>": "<name>" }`. `"?"` as the name means the

@@ -235,7 +235,7 @@ fn prune(
                 after = true;
                 effect = true;
             }
-            IOp::Block { label, body } => {
+            IOp::Block { label, site, body } => {
                 let mut inner = labels.clone();
                 inner.insert(label, after);
                 let (body, has) = prune(body, after, in_tx, refs, &inner);
@@ -246,7 +246,7 @@ fn prune(
                     after = true;
                     effect = true;
                 }
-                out.push(IOp::Block { label, body });
+                out.push(IOp::Block { label, site, body });
             }
             // What comes before a block's exit goes on after the block.
             // A status step may follow what comes before a block's exit
@@ -326,10 +326,10 @@ fn normalize(ops: Vec<IOp>) -> Vec<IOp> {
                 }
             }
             // A block nothing leaves is its body.
-            IOp::Block { label, body } => {
+            IOp::Block { label, site, body } => {
                 let body = normalize(body);
                 if block_may_exit(&body, label) {
-                    out.push(IOp::Block { label, body });
+                    out.push(IOp::Block { label, site, body });
                 } else {
                     out.extend(body);
                 }
@@ -379,7 +379,7 @@ struct Render<'r> {
     /// The blocks around the operation being rendered, innermost last:
     /// the extractor's label and the IR's (numbered in the order the
     /// process opens them, so a label names one block).
-    labels: Vec<(ExitId, u32)>,
+    labels: Vec<(ExitId, u32, Site)>,
     blocks: u32,
 }
 
@@ -777,24 +777,34 @@ impl Render<'_> {
                 at: site.at.clone(),
                 via: site.via.clone(),
             },
-            IOp::Block { label, body } => {
+            IOp::Block { label, site, body } => {
                 let n = self.blocks;
                 self.blocks += 1;
-                self.labels.push((*label, n));
+                self.labels.push((*label, n, site.clone()));
                 let body = self.ops(body);
                 self.labels.pop();
-                Op::Block { label: n, body }
+                Op::Block {
+                    label: n,
+                    at: site.at.clone(),
+                    via: site.via.clone(),
+                    body,
+                }
             }
-            // Every exit left is one a block around takes (`prune`).
-            IOp::Exit(t) => Op::Leave {
-                label: self
+            // Every exit left is one a block around takes (`prune`); it
+            // reports where that block is.
+            IOp::Exit(t) => {
+                let (_, label, site) = self
                     .labels
                     .iter()
                     .rev()
-                    .find(|(l, _)| l == t)
-                    .expect("an exit left only inside its block")
-                    .1,
-            },
+                    .find(|(l, ..)| l == t)
+                    .expect("an exit left only inside its block");
+                Op::Leave {
+                    label: *label,
+                    at: site.at.clone(),
+                    via: site.via.clone(),
+                }
+            }
         })
     }
 
@@ -1064,9 +1074,11 @@ mod tests {
     fn a_throw_before_an_exit_to_a_step_stays() {
         let ops = vec![IOp::Block {
             label: 0,
+            site: site(),
             body: vec![
                 IOp::Block {
                     label: 1,
+                    site: site(),
                     body: vec![
                         opaque(vec![IOp::Throw { site: site() }]),
                         opaque(vec![IOp::Exit(1)]),

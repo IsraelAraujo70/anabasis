@@ -29,6 +29,7 @@ import resource
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -80,22 +81,34 @@ def main():
             check=True,
             stdout=subprocess.DEVNULL,
         )
+        killed = threading.Event()
         start = time.monotonic()
-        try:
-            out = subprocess.run(
+        with open(os.path.join(tmp, "ir.json"), "w+") as stdout, open(
+            os.path.join(tmp, "stderr"), "w+"
+        ) as stderr:
+            proc = subprocess.Popen(
                 [anabasis, "extract", project],
-                capture_output=True,
-                text=True,
-                timeout=args.limit,
+                stdout=stdout,
+                stderr=stderr,
                 preexec_fn=limit_memory,
             )
-        except subprocess.TimeoutExpired:
-            fail(f"extract took more than {args.limit:.0f} s, the limit")
-        seconds = time.monotonic() - start
-    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
-    if out.returncode != 0:
-        fail(f"extract exited {out.returncode} (memory capped at {cap >> 20} MB)\n{out.stderr[-2000:]}")
-    ir = json.loads(out.stdout)
+            timer = threading.Timer(args.limit, lambda: (killed.set(), proc.kill()))
+            timer.start()
+            # The peak of this process alone: RUSAGE_CHILDREN would also hold
+            # what a shell that exec'd this script had run before.
+            _, status, usage = os.wait4(proc.pid, 0)
+            timer.cancel()
+            seconds = time.monotonic() - start
+            if killed.is_set():
+                fail(f"extract took more than {args.limit:.0f} s, the limit")
+            code = os.waitstatus_to_exitcode(status)
+            stdout.seek(0)
+            stderr.seek(0)
+            text, errors = stdout.read(), stderr.read()
+    peak = usage.ru_maxrss / 1024
+    if code != 0:
+        fail(f"extract exited {code} (memory capped at {cap >> 20} MB)\n{errors[-2000:]}")
+    ir = json.loads(text)
     processes = len(ir["processes"])
     uncovered = len(ir["uncovered"])
     line = (

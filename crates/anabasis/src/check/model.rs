@@ -3696,7 +3696,7 @@ impl<'m> ProcCompiler<'m> {
                     }
                 }
                 Op::Throw { .. } => out.push(SNode::Throw),
-                Op::Block { label, body } => {
+                Op::Block { label, body, .. } => {
                     let body = self.specialize(body, assign);
                     if !body.is_empty() {
                         out.push(SNode::Block {
@@ -3705,7 +3705,7 @@ impl<'m> ProcCompiler<'m> {
                         });
                     }
                 }
-                Op::Leave { label } => out.push(SNode::Leave(*label)),
+                Op::Leave { label, .. } => out.push(SNode::Leave(*label)),
                 Op::Ask {
                     provider,
                     row,

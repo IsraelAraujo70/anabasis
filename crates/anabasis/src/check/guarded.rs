@@ -269,7 +269,7 @@ impl Walk<'_> {
                     }
                 }
                 Op::ForEach { body, .. } => self.block(body, &mut state.clone()),
-                Op::Leave { label } => {
+                Op::Leave { label, .. } => {
                     if let Some((_, states)) =
                         self.leaves.iter_mut().rev().find(|(l, _)| l == label)
                     {
@@ -278,7 +278,7 @@ impl Walk<'_> {
                 }
                 // What follows a block holds what holds at its end and at
                 // each `leave` of it.
-                Op::Block { label, body } => {
+                Op::Block { label, body, .. } => {
                     self.leaves.push((*label, Vec::new()));
                     let mut inner = state.clone();
                     self.block(body, &mut inner);
@@ -376,7 +376,7 @@ fn falls_through(ops: &[Op]) -> bool {
             then, otherwise, ..
         } => !falls_through(then) && !falls_through(otherwise),
         Op::Transaction { body, .. } => !falls_through(body),
-        Op::Block { label, body } => !falls_through(body) && !leaves(body, *label),
+        Op::Block { label, body, .. } => !falls_through(body) && !leaves(body, *label),
         _ => false,
     })
 }
@@ -384,7 +384,7 @@ fn falls_through(ops: &[Op]) -> bool {
 /// Whether some `leave` in `ops` goes on after the block `label`.
 fn leaves(ops: &[Op], label: u32) -> bool {
     ops.iter().any(|op| match op {
-        Op::Leave { label: l } => *l == label,
+        Op::Leave { label: l, .. } => *l == label,
         Op::If {
             then, otherwise, ..
         } => leaves(then, label) || leaves(otherwise, label),

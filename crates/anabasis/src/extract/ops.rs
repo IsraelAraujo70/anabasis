@@ -337,8 +337,11 @@ pub enum IOp {
     /// tree could only write by copying what follows into each way that
     /// gets there (`eliminate_exits`, `route_to_catch`). Never around an
     /// exit from inside a loop or a transaction.
+    /// `site`: where the code that joins is (the function, the `try`, the
+    /// loop, the labeled block), which its `leave`s report too.
     Block {
         label: ExitId,
+        site: Site,
         body: Vec<IOp>,
     },
 }
@@ -352,7 +355,7 @@ impl IOp {
                 then, otherwise, ..
             } => block_may_exit(then, target) || block_may_exit(otherwise, target),
             IOp::ForEach { body, .. } => block_may_exit(body, target),
-            IOp::Block { label, body } => *label != target && block_may_exit(body, target),
+            IOp::Block { label, body, .. } => *label != target && block_may_exit(body, target),
             _ => false,
         }
     }
@@ -375,7 +378,7 @@ fn block_leaves(block: &[IOp], target: ExitId) -> bool {
                 return block_leaves(then, target) && block_leaves(otherwise, target);
             }
             IOp::ForEach { .. } if op.may_exit(target) => return false,
-            IOp::Block { label, body } if op.may_exit(target) => {
+            IOp::Block { label, body, .. } if op.may_exit(target) => {
                 return !block_may_exit(body, *label) && block_leaves(body, target);
             }
             _ => {}
@@ -389,10 +392,12 @@ fn block_leaves(block: &[IOp], target: ExitId) -> bool {
 /// would copy it into two branches, it would be copied again for each such
 /// branch after them, the IR growing as the product (#115): the block is
 /// `Block(target)` then, its exits leaving it, written once.
-pub fn eliminate_exits(block: Vec<IOp>, target: ExitId) -> Vec<IOp> {
+/// `site`: where the code `target` leaves is.
+pub fn eliminate_exits(block: Vec<IOp>, target: ExitId, site: &Site) -> Vec<IOp> {
     if copies_tail(&[&block], target) {
         return vec![IOp::Block {
             label: target,
+            site: site.clone(),
             body: lift_loop_exits(block, target),
         }];
     }
@@ -451,8 +456,8 @@ pub fn lift_loop_exits(ops: Vec<IOp>, target: ExitId) -> Vec<IOp> {
                 out.push(IOp::ForEach {
                     source,
                     bind,
+                    body: eliminate_exits(body, target, &site),
                     site: site.clone(),
-                    body: eliminate_exits(body, target),
                 });
                 out.push(IOp::If {
                     cond: ICond::Opaque,
@@ -472,8 +477,9 @@ pub fn lift_loop_exits(ops: Vec<IOp>, target: ExitId) -> Vec<IOp> {
                 then: lift_loop_exits(then, target),
                 otherwise: lift_loop_exits(otherwise, target),
             }),
-            IOp::Block { label, body } => out.push(IOp::Block {
+            IOp::Block { label, site, body } => out.push(IOp::Block {
                 label,
+                site,
                 body: lift_loop_exits(body, target),
             }),
             other => out.push(other),
@@ -532,8 +538,8 @@ fn copy_tails(block: Vec<IOp>, target: ExitId) -> Vec<IOp> {
                 out.push(IOp::ForEach {
                     source,
                     bind,
+                    body: eliminate_exits(body, target, &site),
                     site,
-                    body: eliminate_exits(body, target),
                 });
                 if !tail.is_empty() {
                     out.push(IOp::If {
@@ -767,11 +773,12 @@ fn route(
                         site,
                         body: self.block(body, inner),
                     }),
-                    IOp::Block { label, body } => {
+                    IOp::Block { label, site, body } => {
                         let mut around = inner.to_vec();
                         around.push(label);
                         out.push(IOp::Block {
                             label,
+                            site,
                             body: self.block(body, &around),
                         });
                     }
@@ -807,7 +814,7 @@ fn route(
             site,
             to: after,
         };
-        return Some(eliminate_exits(router.body(body), after));
+        return Some(eliminate_exits(router.body(body), after, site));
     };
     let router = Router {
         handler: &[],
@@ -827,11 +834,13 @@ fn route(
     }
     let mut ops = vec![IOp::Block {
         label: catch,
+        site: site.clone(),
         body: lift_loop_exits(cut, catch),
     }];
     ops.extend(handler.iter().cloned());
     Some(vec![IOp::Block {
         label: after,
+        site: site.clone(),
         body: ops,
     }])
 }
@@ -985,7 +994,7 @@ mod tests {
             .map(|op| match op {
                 IOp::Havoc { entity, .. } => format!("h{entity}"),
                 IOp::Tx { body, .. } => format!("tx[{}]", show(body)),
-                IOp::Block { label, body } => format!("block{label}[{}]", show(body)),
+                IOp::Block { label, body, .. } => format!("block{label}[{}]", show(body)),
                 IOp::If {
                     then, otherwise, ..
                 } => format!("if[{}][{}]", show(then), show(otherwise)),
@@ -1150,7 +1159,7 @@ mod tests {
                             }
                         }
                     }
-                    IOp::Block { label, body } => {
+                    IOp::Block { label, body, .. } => {
                         let leave = Some(format!("exit{label}"));
                         for (more, end) in runs(body) {
                             let mut all = done.clone();
@@ -1319,7 +1328,7 @@ mod tests {
         for mut body in bodies(3) {
             body.push(call("t9"));
             let copied = runs(&copy_tails(body.clone(), 7));
-            let block = runs(&eliminate_exits(body.clone(), 7));
+            let block = runs(&eliminate_exits(body.clone(), 7, &site()));
             assert_eq!(copied, block, "body {}", show(&body));
         }
     }
@@ -1357,7 +1366,7 @@ mod tests {
             body.extend(route_to_catch(block, &[havoc(1)], &site(), after, catch, false).unwrap());
             body.push(havoc(0));
         }
-        let ops = eliminate_exits(body, frame);
+        let ops = eliminate_exits(body, frame, &site());
         assert!(well_formed(&ops, &[], usize::MAX), "{}", show(&ops));
         ops
     }
@@ -1408,7 +1417,7 @@ mod tests {
                 block.push(havoc(0));
                 body = route_to_catch(block, &[havoc(1)], &site(), after, catch, true).unwrap();
             }
-            eliminate_exits(body, frame)
+            eliminate_exits(body, frame, &site())
         };
         let mut ids = 1000;
         for depth in [1, 2, 4, 8, 16] {
@@ -1437,7 +1446,7 @@ mod tests {
                 then, otherwise, ..
             } => well_formed(then, open, in_loop) && well_formed(otherwise, open, in_loop),
             IOp::ForEach { body, .. } => well_formed(body, open, 0),
-            IOp::Block { label, body } => {
+            IOp::Block { label, body, .. } => {
                 let mut inner = open.to_vec();
                 inner.push(*label);
                 well_formed(body, &inner, in_loop.saturating_add(1))
@@ -1467,7 +1476,7 @@ mod tests {
                 .collect()
         };
         for n in [1, 2, 4, 8, 16] {
-            let ops = eliminate_exits(body(n), 7);
+            let ops = eliminate_exits(body(n), 7, &site());
             assert!(
                 well_formed(&ops, &[], usize::MAX),
                 "n = {n}: {}",
@@ -1498,11 +1507,11 @@ mod tests {
             },
             call("s4"),
         ];
-        let ops = eliminate_exits(body.clone(), 7);
+        let ops = eliminate_exits(body.clone(), 7, &site());
         assert!(matches!(ops[..], [IOp::Block { .. }]), "{}", show(&ops));
         assert!(well_formed(&ops, &[], usize::MAX), "{}", show(&ops));
         let routed = route_to_catch(body, &[havoc(1)], &site(), 99, 97, false).unwrap();
-        let ops = eliminate_exits(routed, 7);
+        let ops = eliminate_exits(routed, 7, &site());
         assert!(well_formed(&ops, &[], usize::MAX), "{}", show(&ops));
     }
 

@@ -397,9 +397,23 @@ pub enum Op {
     /// after the block. Where the code joins again (after a `return` in one
     /// branch and not the other, after a catch): what follows is written
     /// once. Never left from inside a loop or a transaction.
-    Block { label: u32, body: Vec<Op> },
-    /// Goes on after the block around it with this `label`.
-    Leave { label: u32 },
+    /// `at` is where the code that joins is: the function, the `try`, the
+    /// loop or the labeled block.
+    Block {
+        label: u32,
+        at: Loc,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        via: Vec<Loc>,
+        body: Vec<Op>,
+    },
+    /// Goes on after the block around it with this `label`; `at` is that
+    /// block's.
+    Leave {
+        label: u32,
+        at: Loc,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        via: Vec<Loc>,
+    },
     /// A call that asks `provider` about one row and returns what it did
     /// with it, or nothing; `bind` names the answer. Not a database
     /// statement.

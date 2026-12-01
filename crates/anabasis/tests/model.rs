@@ -5724,14 +5724,14 @@ fn a_lock_on_the_parent_row_excludes_runs_that_take_it() {
 }
 
 fn block(label: u32, body: Vec<Value>) -> Value {
-    json!({"op": "block", "label": label, "body": body})
+    json!({"op": "block", "label": label, "at": at(1), "body": body})
 }
 
 /// `if opaque [leave label]`: a place the code may jump past the rest of
 /// the block (a `return`, a catch taken).
 fn may_leave(label: u32, line: u32) -> Value {
     json!({"op": "if", "cond": "opaque", "at": at(line),
-           "then": [{"op": "leave", "label": label}]})
+           "then": [{"op": "leave", "label": label, "at": at(1)}]})
 }
 
 /// A `leave` goes on after its block (#115): the write after it runs
@@ -5780,7 +5780,7 @@ fn a_leave_skips_the_rest_of_its_block() {
                     vec![
                         read("doc", "id", 11),
                         json!({"op": "if", "cond": {"status": "doc", "not_in": ["OPEN"]},
-                               "at": at(12), "then": [{"op": "leave", "label": 0}]}),
+                               "at": at(12), "then": [{"op": "leave", "label": 0, "at": at(1)}]}),
                         write(by_id("id"), json!("any"), "DONE", 13),
                     ],
                 )],

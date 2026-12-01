@@ -937,7 +937,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.exec_block(&body.statements);
         }
         self.settled = 0;
-        let ops = ops::eliminate_exits(std::mem::take(&mut self.block), exit);
+        let site = self.site(method.span);
+        let ops = ops::eliminate_exits(std::mem::take(&mut self.block), exit, &site);
         self.frames.clear();
         self.callback_outcome = None;
         let body = finalize::finalize(ops, &self.binds, &params, &self.ents);
