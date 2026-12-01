@@ -11,12 +11,12 @@ export class JobsService {
   }
 
   /** Takes a job for one delivery: a queued job, or a running one whose worker looks gone. */
-  async take(id: string) {
+  async take(id: string, attempt: number) {
     const job = await this.prisma.job.findUniqueOrThrow({ where: { id } });
     if (job.status === JobStatus.QUEUED) {
       return this.prisma.job.update({
         where: { id, status: JobStatus.QUEUED },
-        data: { status: JobStatus.RUNNING, leasedAt: new Date(), leaseToken: { increment: 1 } },
+        data: { status: JobStatus.RUNNING, leasedAt: new Date(), leaseToken: attempt },
       });
     }
     if (job.status !== JobStatus.RUNNING) {
@@ -25,7 +25,7 @@ export class JobsService {
     // A redelivery means the first worker is gone: take the job over.
     return this.prisma.job.update({
       where: { id, status: JobStatus.RUNNING },
-      data: { leasedAt: new Date(), leaseToken: { increment: 1 } },
+      data: { leasedAt: new Date(), leaseToken: attempt },
     });
   }
 

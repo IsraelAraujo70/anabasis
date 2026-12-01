@@ -865,7 +865,12 @@ impl TryFrom<UserPromiseRepr> for UserPromise {
         let rule = match (r.holds, r.lease) {
             (Some(e), None) => Rule::Holds(e),
             (None, Some(l)) => Rule::Lease(l),
-            _ => return Err(format!("promise {}: give exactly one of `holds` and `lease`", r.name)),
+            _ => {
+                return Err(format!(
+                    "promise {}: give exactly one of `holds` and `lease`",
+                    r.name
+                ));
+            }
         };
         Ok(UserPromise {
             name: r.name,

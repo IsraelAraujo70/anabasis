@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    CmpOp, Cond, CreateStatus, Entity, Expr, Ir, Isolation, Key, KeyPart, Loc, Lock, LeaseKind,
+    CmpOp, Cond, CreateStatus, Entity, Expr, Ir, Isolation, Key, KeyPart, LeaseKind, Loc, Lock,
     OnNoMatch, Op, Row, Rule, To, Update, UserPromise, Val, Where,
 };
 
@@ -72,7 +72,10 @@ pub struct LeaseModel {
 impl LeaseModel {
     /// The level from which `ms` milliseconds have passed.
     pub fn level(&self, ms: i64) -> i64 {
-        self.thresholds.iter().position(|t| *t == ms).map_or(self.max, |i| i as i64 + 1)
+        self.thresholds
+            .iter()
+            .position(|t| *t == ms)
+            .map_or(self.max, |i| i as i64 + 1)
     }
 }
 
@@ -1979,10 +1982,19 @@ impl<'m> ProcCompiler<'m> {
                     field,
                     matches,
                     set,
+                    stamp,
                     ..
                 } => {
                     if !self.mode.promise {
                         uses.insert(KNOWN.into());
+                    }
+                    // A fenced lease asks every write whether its run took
+                    // the lease; a take records it.
+                    if self.mode.lease.is_some_and(|l| l.kind == LeaseKind::Fenced) {
+                        uses.insert(TOOK.into());
+                        if *stamp == Some(Stamp::Now) {
+                            defs.insert(TOOK.into());
+                        }
                     }
                     for (_, _, e) in matches {
                         e.fields(&mut uses);

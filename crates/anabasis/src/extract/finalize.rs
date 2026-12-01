@@ -358,6 +358,8 @@ impl Render<'_> {
             IVal::Int(n) => Val::Int(*n),
             IVal::Name(name) => Val::Name(self.render_name(name)),
             IVal::Unknown => Val::unknown(),
+            IVal::Now => Val::Now(ir::Now),
+            IVal::Null => Val::Null,
         }
     }
 
@@ -605,6 +607,10 @@ impl Render<'_> {
                 }
             }
             ICond::Matched(bind) => Cond::Matched(self.name(*bind)),
+            ICond::Elapsed { stamp, ms } => Cond::Elapsed {
+                stamp: self.render_name(stamp),
+                ms: *ms,
+            },
             ICond::Cmp { left, op, right } => Cond::Cmp {
                 left: self.val(left),
                 op: *op,
@@ -634,8 +640,8 @@ fn nnf(cond: ICond, negated: bool) -> ICond {
         ICond::Matched(bind) => ICond::Matched(bind),
         // A field of a read that found no row makes a comparison and its
         // flip both false, so a negation stays a negation.
-        cmp @ ICond::Cmp { .. } if negated => cmp.not(),
-        cmp @ ICond::Cmp { .. } => cmp,
+        cmp @ (ICond::Cmp { .. } | ICond::Elapsed { .. }) if negated => cmp.not(),
+        cmp @ (ICond::Cmp { .. } | ICond::Elapsed { .. }) => cmp,
         ICond::Not(inner) => nnf(*inner, !negated),
         ICond::And(items) => {
             let items = items.into_iter().map(|c| nnf(c, negated)).collect();

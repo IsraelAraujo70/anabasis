@@ -132,7 +132,16 @@ fn the_ir_carries_its_version() {
         0,
     );
     let keys = opens_with_version(&keys, "ir");
-    same_shape("ir", &[ir, wallet, keys]);
+    // 40: a time field, the clock, a wait and a lease.
+    let lease = run(
+        &[
+            "extract".as_ref(),
+            corpus("40-job-lease", "fixed").as_os_str(),
+        ],
+        0,
+    );
+    let lease = opens_with_version(&lease, "ir");
+    same_shape("ir", &[ir, wallet, keys, lease]);
 }
 
 #[test]

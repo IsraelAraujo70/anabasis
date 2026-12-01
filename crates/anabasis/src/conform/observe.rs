@@ -513,13 +513,24 @@ fn seen(
     } else {
         Some(PRESENT.to_owned())
     };
-    let n = if model.nums.is_empty() {
+    // A lease's time field holds a level no trace shows: not observed.
+    let observed: Vec<&String> = model
+        .nums
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| model.lease.as_ref().is_none_or(|l| l.field != *i))
+        .map(|(_, f)| f)
+        .collect();
+    let n = if observed.is_empty() {
         None
     } else {
-        model
-            .nums
+        observed
             .iter()
-            .map(|f| row.get(f).and_then(Value::as_i64).map(|x| (f.clone(), x)))
+            .map(|f| {
+                row.get(f.as_str())
+                    .and_then(Value::as_i64)
+                    .map(|x| ((*f).clone(), x))
+            })
             .collect()
     };
     (v, n)

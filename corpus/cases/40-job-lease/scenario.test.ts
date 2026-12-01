@@ -74,7 +74,7 @@ interface Row {
 async function run(
   variant: 'buggy' | 'fixed',
   script: (ctx: {
-    worker: { onReady(message: { jobId: string }): Promise<void> };
+    worker: { onReady(message: { jobId: string; attempt: number }): Promise<void> };
     interleaver: Interleaver;
     jobId: string;
   }) => Promise<Record<string, string>>,
@@ -96,15 +96,16 @@ async function run(
 
 const said = (o: { ok: true } | { ok: false; error: string }) => (o.ok ? 'ok' : o.error);
 
-// Interleaving: worker A takes the job and is held while it runs it; the
-// broker redelivers the job one second later, well inside A's lease; then A
-// resumes and finishes.
+// Interleaving: worker A (delivery 1) takes the job and is held while it
+// runs it; the broker redelivers the job (delivery 2) one second later, well
+// inside A's lease; then A resumes and finishes.
 describe('a job is redelivered while its lease still runs', () => {
   it.each([
     {
       variant: 'buggy' as const,
       // B takes the job over from a worker that is still running it, and
-      // finishes first; A's finish then finds no RUNNING job.
+      // finishes first (the result is B's run); A's finish then finds no
+      // RUNNING job.
       redelivery: 'ok',
       first: 'PrismaClientKnownRequestError',
       job: { status: 'DONE', leaseToken: 2, result: 'run 1' },
@@ -119,11 +120,11 @@ describe('a job is redelivered while its lease still runs', () => {
   ])('$variant', async ({ variant, ...expected }) => {
     const got = await run(variant, async ({ worker, interleaver, jobId }) => {
       const firstTook = interleaver.pauseAfter(isQuery('Job', 'update'));
-      const first = outcome(traceRun(() => worker.onReady({ jobId })));
+      const first = outcome(traceRun(() => worker.onReady({ jobId, attempt: 1 })));
       await untilHeld(firstTook, first);
 
       vi.setSystemTime(after(1_000));
-      const redelivery = await outcome(traceRun(() => worker.onReady({ jobId })));
+      const redelivery = await outcome(traceRun(() => worker.onReady({ jobId, attempt: 2 })));
       firstTook.release();
       return { redelivery: said(redelivery), first: said(await first) };
     });
@@ -146,7 +147,7 @@ describe('a worker comes back after its lease was taken over', () => {
     },
     {
       variant: 'fixed' as const,
-      // A's finish carries lease 1; the job is on lease 2, so A refuses and B
+      // A's finish carries token 1; the job is on token 2, so A refuses and B
       // records its own result.
       first: 'ConflictException',
       redelivery: 'ok',
@@ -155,12 +156,12 @@ describe('a worker comes back after its lease was taken over', () => {
   ])('$variant', async ({ variant, ...expected }) => {
     const got = await run(variant, async ({ worker, interleaver, jobId }) => {
       const firstTook = interleaver.pauseAfter(isQuery('Job', 'update'));
-      const first = outcome(traceRun(() => worker.onReady({ jobId })));
+      const first = outcome(traceRun(() => worker.onReady({ jobId, attempt: 1 })));
       await untilHeld(firstTook, first);
 
       vi.setSystemTime(after(LEASE_MS + 1_000));
       const redeliveryTook = interleaver.pauseAfter(isQuery('Job', 'update'));
-      const redelivery = outcome(traceRun(() => worker.onReady({ jobId })));
+      const redelivery = outcome(traceRun(() => worker.onReady({ jobId, attempt: 2 })));
       await untilHeld(redeliveryTook, redelivery);
 
       firstTook.release();
@@ -172,7 +173,7 @@ describe('a worker comes back after its lease was taken over', () => {
   });
 });
 
-// Phase B of #46: the extractor does not read `lease(...)` or the clock yet,
-// so `anabasis conform` cannot run on this project. The buggy run, read
-// against the fixed twin, has writes the fixed IR has no statement for.
-it.skip('the traces conform to the models', () => expectConformance(CASE, 'outside'));
+// Both traces conform to their own twin's models; the buggy run, read
+// against the fixed twin's model, has writes the fixed IR has no statement
+// for: the fix moved them.
+it('the traces conform to the models', () => expectConformance(CASE, 'outside'));

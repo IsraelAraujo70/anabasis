@@ -17,7 +17,7 @@ use oxc_span::{GetSpan, Span};
 
 use super::ops::{self, ICond, IOp, IVal, Name};
 use super::value::{
-    ClassRef, Func, FuncKind, Handle, Instance, Obj, RowVal, Sql, TPart, Unresolved, Value,
+    ClassRef, Func, FuncKind, Handle, Instance, Obj, RowVal, Sql, TPart, TimeLin, Unresolved, Value,
 };
 use super::{BindKind, Extractor, Frame};
 use crate::ir::{CmpOp, Isolation};
@@ -389,7 +389,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let exit = self.fresh_id();
         self.frame_mut().breakables.push((exit, true));
+        // A clock read before the loop is older than every iteration but the
+        // first, and one in the body older than what follows the loop.
+        self.clock += 1;
         let body = self.capture(|x| x.exec(&s.body));
+        self.clock += 1;
         self.frame_mut().breakables.pop();
         let body = ops::eliminate_exits(body, exit);
         if !body.is_empty() {
@@ -509,6 +513,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Expression::BinaryExpression(b) => {
                 let left = self.eval(&b.left);
                 let right = self.eval(&b.right);
+                if matches!(left, Value::Time(_)) || matches!(right, Value::Time(_)) {
+                    return self.time_binary(b.operator, &left, &right, b.span);
+                }
                 self.binary(b.operator, &left, &right)
             }
             Expression::UnaryExpression(u) => {
@@ -518,6 +525,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     UnaryOperator::Void => Value::Undefined,
                     UnaryOperator::UnaryNegation => match v {
                         Value::Num(n) => Value::Num(-n),
+                        Value::Time(t) => Value::Time(Rc::new(TimeLin::constant(0).plus(&t, -1))),
+                        _ => Value::Unknown,
+                    },
+                    UnaryOperator::UnaryPlus => match v {
+                        v @ (Value::Num(_) | Value::Time(_)) => v,
                         _ => Value::Unknown,
                     },
                     _ => Value::Unknown,
@@ -758,6 +770,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 match left {
                     Value::Null | Value::Undefined => right,
+                    // A time field that holds no instant reads as 0, the
+                    // epoch: long ago, as the IR takes it.
+                    Value::Time(t)
+                        if t.now == 0 && t.k == 0 && matches!(right, Value::Num(n) if n == 0.0) =>
+                    {
+                        Value::Time(t)
+                    }
                     // Never nullish.
                     Value::Str(_)
                     | Value::Num(_)
@@ -818,6 +837,107 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
+    /// `left op right` where one side is a time: `+` and `-` stay times, and a
+    /// comparison of the clock with a time field of a read (`Date.now() <
+    /// job.leasedAt.getTime() + LEASE_MS`, in any arrangement) is a wait. A
+    /// comparison of times the model does not follow is opaque and not
+    /// covered.
+    fn time_binary(
+        &mut self,
+        op: BinaryOperator,
+        left: &Value<'a>,
+        right: &Value<'a>,
+        span: Span,
+    ) -> Value<'a> {
+        use BinaryOperator as B;
+        let lin = |v: &Value<'a>| match v {
+            Value::Time(t) => (**t).clone(),
+            Value::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => TimeLin::constant(*n as i64),
+            _ => TimeLin::lost(),
+        };
+        let (l, r) = (lin(left), lin(right));
+        let op = match op {
+            B::Addition => return Value::Time(Rc::new(l.plus(&r, 1))),
+            B::Subtraction => return Value::Time(Rc::new(l.plus(&r, -1))),
+            B::GreaterThan => CmpOp::Gt,
+            B::GreaterEqualThan => CmpOp::Ge,
+            B::LessThan => CmpOp::Lt,
+            B::LessEqualThan => CmpOp::Le,
+            // Whether a time field holds an instant at all: not tracked.
+            B::StrictEquality | B::Equality | B::StrictInequality | B::Inequality
+                if matches!(left, Value::Null | Value::Undefined)
+                    || matches!(right, Value::Null | Value::Undefined) =>
+            {
+                return Value::Cond(ICond::Opaque);
+            }
+            B::StrictEquality | B::Equality | B::StrictInequality | B::Inequality => {
+                return self.time_opaque(span, "compares times for equality");
+            }
+            _ => return Value::Time(Rc::new(TimeLin::lost())),
+        };
+        // `l op r` is `d op 0`, with d = l - r.
+        let mut d = l.plus(&r, -1);
+        let mut op = op;
+        if d.lost {
+            return self.time_opaque(
+                span,
+                "computes a time in a way the extractor does not follow",
+            );
+        }
+        if d.now == -1 {
+            d = TimeLin::constant(0).plus(&d, -1);
+            op = op.flipped();
+        }
+        let stamp = match (&d.stamp, d.now) {
+            (Some((name, -1)), 1) => name.clone(),
+            _ => {
+                return self.time_opaque(
+                    span,
+                    "compares times other than the clock against one time field of a read",
+                );
+            }
+        };
+        if d.epoch != Some(self.clock) {
+            return self.time_opaque(
+                span,
+                "reads the clock before a database statement that runs before this comparison",
+            );
+        }
+        let tracked = match &stamp.root {
+            ops::Root::Bind(b) => self.binds[*b].entity.is_some_and(
+                |e| matches!(stamp.path.as_slice(), [f] if self.ents[e].times.contains(f)),
+            ),
+            ops::Root::Param(_) => false,
+        };
+        if !tracked {
+            return self.time_opaque(
+                span,
+                "compares the clock with a time that is not a lease's field of a read",
+            );
+        }
+        // now - stamp + k op 0: now - stamp op -k.
+        let c = -d.k;
+        let elapsed = |ms: i64| ICond::Elapsed {
+            stamp: stamp.clone(),
+            ms,
+        };
+        Value::Cond(match op {
+            CmpOp::Ge => elapsed(c),
+            CmpOp::Gt => elapsed(c + 1),
+            CmpOp::Lt => elapsed(c).not(),
+            CmpOp::Le => elapsed(c + 1).not(),
+            CmpOp::Eq | CmpOp::Ne => unreachable!("equality returned above"),
+        })
+    }
+
+    fn time_opaque(&mut self, span: Span, why: &str) -> Value<'a> {
+        self.uncover(
+            span,
+            format!("{why}: the model does not follow it, and takes both branches"),
+        );
+        Value::Cond(ICond::Opaque)
+    }
+
     /// `a === b` as a condition.
     /// Prisma returns `null` for a missing row, so `=== undefined` never holds.
     pub(crate) fn equality(&self, left: &Value<'a>, right: &Value<'a>, strict: bool) -> ICond {
@@ -852,7 +972,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let anchored = |v: &IVal| match v {
             IVal::Int(_) => true,
             IVal::Name(n) => matches!(n.root, ops::Root::Bind(b) if self.binds[b].entity.is_some()),
-            IVal::Unknown => false,
+            IVal::Unknown | IVal::Now | IVal::Null => false,
         };
         match (self.num_val(left), self.num_val(right)) {
             (Some(l), Some(r))
@@ -986,6 +1106,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn eval_new(&mut self, n: &'a NewExpression<'a>) -> Value<'a> {
+        if self.track_times && self.is_global(&n.callee, "Date") {
+            let args = self.eval_args(&n.arguments);
+            return match args.as_slice() {
+                [] => Value::Time(Rc::new(TimeLin::clock(self.clock))),
+                [t @ Value::Time(_)] => t.clone(),
+                [Value::Num(k)] if k.fract() == 0.0 && k.abs() < 1e15 => {
+                    Value::Time(Rc::new(TimeLin::constant(*k as i64)))
+                }
+                _ => Value::Time(Rc::new(TimeLin::lost())),
+            };
+        }
         if self.constructs_client(&n.callee) {
             if self.pure == 0 {
                 self.eval_args(&n.arguments);
@@ -1122,6 +1253,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 // there at run time.
                 if self.ents[r.entity].nums.iter().any(|f| f == key) && !r.nums.contains(key) {
                     return Value::Unknown;
+                }
+                // A time field a lease names: the instant the read saw.
+                if self.ents[r.entity].times.iter().any(|f| f == key) {
+                    if !r.nums.contains(key) {
+                        return Value::Unknown;
+                    }
+                    return Value::Time(Rc::new(TimeLin::stamp(Name::bind(r.bind).child(key))));
                 }
                 if let ops::IRow::Unique {
                     field,
@@ -1805,7 +1943,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
         {
             return self.concurrent_call(call, prop);
         }
+        if self.track_times && prop == "now" && self.is_global(object_expr, "Date") {
+            self.eval_args(&call.arguments);
+            return Value::Time(Rc::new(TimeLin::clock(self.clock)));
+        }
         match &object {
+            // A `Date` and the number it stands for are the same here.
+            Value::Time(_) if matches!(prop, "getTime" | "valueOf") => {
+                self.eval_args(&call.arguments);
+                object.clone()
+            }
+            Value::Time(_) => {
+                self.eval_args(&call.arguments);
+                Value::Unknown
+            }
             Value::Reaching(alts) => {
                 let alts = alts.clone();
                 self.reaching_call(call, &alts)

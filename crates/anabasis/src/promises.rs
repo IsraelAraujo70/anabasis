@@ -162,10 +162,8 @@ impl<'a> Reader<'_, 'a> {
                     let callee = match &call.callee {
                         Expression::Identifier(id) => id.name.as_str(),
                         other => {
-                            return Err(self.error(
-                                other.span(),
-                                "call `promise`, `lease` or `cut` by name",
-                            ));
+                            return Err(self
+                                .error(other.span(), "call `promise`, `lease` or `cut` by name"));
                         }
                     };
                     let declared = match callee {
@@ -262,9 +260,7 @@ impl<'a> Reader<'_, 'a> {
         };
         let (param, body) = self.arrow_parts(arrow, "(j) => j.leasedAt")?;
         let field = match body {
-            Expression::StaticMemberExpression(m)
-                if matches!(&m.object, Expression::Identifier(id) if id.name == param) =>
-            {
+            Expression::StaticMemberExpression(m) if matches!(&m.object, Expression::Identifier(id) if id.name == param) => {
                 m.property.name.as_str()
             }
             other => {
@@ -296,10 +292,7 @@ impl<'a> Reader<'_, 'a> {
                 )
             })?;
         if ms_value <= 0 {
-            return Err(self.error(
-                ms.span(),
-                "a lease lasts a positive number of milliseconds",
-            ));
+            return Err(self.error(ms.span(), "a lease lasts a positive number of milliseconds"));
         }
         Ok(LeaseKind::ALL
             .iter()

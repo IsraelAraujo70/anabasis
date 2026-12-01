@@ -18,7 +18,7 @@ fn ir(generated: &[&str], processes: Vec<Value>) -> Ir {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -711,7 +711,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -761,7 +761,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
 /// `Acct` with the promises and processes given.
 fn acct(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Acct",
             "status": {"field": "status", "enum": "AcctStatus", "at": "prisma/schema.prisma:20:3"},
@@ -1906,20 +1906,20 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
     assert!(report.conforms(), "{}", anabasis::conform::render(&report));
 }
 
-// Time and leases (#46). Sketches from phase A, with the IR additions they
-// propose written by hand: a time field (`leasedAt`), a write of the clock
-// (`{"now": true}`), a test of a stamp against the clock (`{"elapsed": ...}`)
-// and a `lease` promise, which checks `<name>/after-expiry` and
-// `<name>/fenced`. The IR that carries them comes with #28; until then these
-// tests are ignored, and each is to be seen failing with its rule mutated
-// before it is trusted.
+// Time and leases (#46): a lease on `Job.leasedAt` for 30 000 ms gives the
+// promises `job-lease/after-expiry` and `job-lease/fenced`, checked on an
+// abstract clock (`docs/model.md`, "Leases").
 
-/// `Job`: QUEUED, RUNNING, DONE (terminal), with the time field `leasedAt`,
-/// the tracked `Int` `token`, and the lease `job-lease` on `leasedAt` for
-/// 30 000 ms.
+/// `Job`: QUEUED, RUNNING, DONE (terminal); the tracked `Int` `token`, the
+/// time field `leasedAt`, and the lease `job-lease` on it.
 fn job(processes: Vec<Value>) -> Ir {
+    let promise = |kind: &str| {
+        json!({"name": format!("job-lease/{}", kind.replace('_', "-")), "entity": "Job",
+               "at": "anabasis.promises.ts:5:1",
+               "lease": {"field": "leasedAt", "ms": 30000, "kind": kind}})
+    };
     let value = json!({
-        "ir": 3,
+        "ir": 5,
         "entities": [{
             "name": "Job",
             "status": {"field": "status", "enum": "JobStatus", "at": "prisma/schema.prisma:20:3"},
@@ -1936,180 +1936,149 @@ fn job(processes: Vec<Value>) -> Ir {
         }],
         "processes": processes,
         "transition_tables": [],
-        "promises": [{"name": "job-lease", "entity": "Job", "at": "anabasis.promises.ts:5:1",
-                      "lease": {"at": "leasedAt", "ms": 30000}}],
+        "promises": [promise("after_expiry"), promise("fenced")],
         "uncovered": [],
     });
     serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
 }
 
-fn job_create(line: u32) -> Value {
-    json!({"op": "create", "entity": "Job", "status": {"default": true}, "at": at(line)})
-}
-
-fn job_read(bind: &str, line: u32) -> Value {
-    json!({"op": "read", "entity": "Job", "row": {"id": "id"}, "where": "any", "bind": bind,
-           "on_no_match": "throw", "at": at(line)})
-}
-
-/// A write by id from `from` that sets what `set` says; `matches` filters the token.
-fn job_write(from: &str, to: Option<&str>, matches: Value, set: Value, line: u32) -> Value {
-    let mut w = json!({"op": "write", "entity": "Job", "row": {"id": "id"}, "where": {"in": [from]},
-                       "match": matches, "set": set, "on_no_match": "throw", "at": at(line)});
-    if let Some(to) = to {
-        w["to"] = json!(to);
-    }
-    w
-}
-
-/// Takes the lease: the clock into `leasedAt`, one more on the token.
-fn take_set() -> Value {
-    json!({"leasedAt": {"now": true}, "token": {"add": 1}})
-}
-
-/// `enqueue` and the first take of a queued job.
-fn enqueue_and_first_take() -> Vec<Value> {
-    vec![
-        process("Job.enqueue", 1, vec![job_create(2)]),
-        process(
-            "Job.takeQueued",
-            10,
-            vec![job_write(
-                "QUEUED",
-                Some("RUNNING"),
-                json!([]),
-                take_set(),
-                11,
-            )],
-        ),
-    ]
-}
-
-/// A redelivery of a running job: reads it, optionally refuses while the
-/// lease runs, then writes the clock, optionally fenced on the token it read.
-fn reclaim(tests_expiry: bool, fenced: bool) -> Value {
-    let mut body = vec![job_read("j", 21)];
-    if tests_expiry {
-        // `if (Date.now() < j.leasedAt + 30000) throw`
-        body.push(throw_if(
-            json!({"not": {"elapsed": ["j.leasedAt", 30000]}}),
-            22,
-        ));
-    }
-    let matches = if fenced {
-        json!([{"field": "token", "op": "=", "value": "j.token"}])
-    } else {
-        json!([])
-    };
-    body.push(job_write("RUNNING", None, matches, take_set(), 24));
-    process("Job.reclaim", 20, body)
-}
-
-/// The end of a run: takes, then writes DONE, optionally fenced on the token
-/// its own take left.
-fn take_and_finish(fenced: bool) -> Value {
-    let matches = if fenced {
-        json!([{"field": "token", "op": "=", "value": "t.token"}])
-    } else {
-        json!([])
-    };
-    let mut take = job_write("QUEUED", Some("RUNNING"), json!([]), take_set(), 31);
-    take["bind"] = json!("t");
+/// Creates a queued job that nobody holds (`leasedAt` null).
+fn enqueue() -> Value {
     process(
-        "Job.work",
-        30,
+        "Job.enqueue",
+        1,
         vec![
-            take,
-            job_write("RUNNING", Some("DONE"), matches, json!({}), 33),
+            json!({"op": "create", "entity": "Job", "status": {"default": true},
+                     "set": {"token": 0, "leasedAt": null}, "at": at(2)}),
         ],
     )
 }
 
-/// Case 40's buggy reclaim never reads the clock: it takes a job another
-/// run holds at once. Testing the expiry and fencing the write on the token
-/// read with it keeps the promise.
+/// A write by id from `from`, taking the lease with the delivery's `attempt`
+/// as token; `fence` adds a filter on the token.
+fn take_write(from: &str, to: Option<&str>, fence: Option<&str>, line: u32) -> Value {
+    let mut w = json!({"op": "write", "entity": "Job", "row": {"id": "id"}, "where": {"in": [from]},
+                       "set": {"token": "attempt", "leasedAt": {"now": true}},
+                       "on_no_match": "throw", "at": at(line)});
+    if let Some(to) = to {
+        w["to"] = json!(to);
+    }
+    if let Some(v) = fence {
+        w["match"] = json!([{"field": "token", "op": "=", "value": v}]);
+    }
+    w
+}
+
+/// Takes a queued job, and ends: its run holds the lease no more, but the
+/// lease is still the job's.
+fn take() -> Value {
+    process(
+        "Job.take",
+        10,
+        vec![take_write("QUEUED", Some("RUNNING"), None, 11)],
+    )
+}
+
+/// A redelivery of a running job: reads it, refuses one that is not
+/// running; with `clock`, refuses while the lease runs; with `fence`, refuses an older delivery and writes only if
+/// the token is still the one it read.
+fn reclaim(clock: bool, fence: bool) -> Value {
+    let mut body = vec![
+        json!({"op": "read", "entity": "Job", "row": {"id": "id"}, "where": "any",
+               "bind": "j", "on_no_match": "throw", "at": at(21)}),
+        // Only a running job is taken over: a queued one is the first take's.
+        throw_if(json!({"status": "j", "not_in": ["RUNNING"]}), 23),
+    ];
+    if clock {
+        body.push(throw_if(
+            json!({"not": {"elapsed": "j.leasedAt", "ms": 30000}}),
+            22,
+        ));
+    }
+    if fence {
+        body.push(throw_if(cmp(json!("attempt"), "<=", json!("j.token")), 24));
+    }
+    body.push(take_write("RUNNING", None, fence.then_some("j.token"), 26));
+    process("Job.reclaim", 20, body)
+}
+
+/// Takes a queued job and finishes it in the same run; `fence` finishes only
+/// while the token is still the run's own.
+fn work(fence: bool) -> Value {
+    let mut finish = json!({"op": "write", "entity": "Job", "row": {"id": "id"},
+                            "where": {"in": ["RUNNING"]}, "to": "DONE", "on_no_match": "noop",
+                            "at": at(33)});
+    if fence {
+        finish["match"] = json!([{"field": "token", "op": "=", "value": "attempt"}]);
+    }
+    process(
+        "Job.work",
+        30,
+        vec![take_write("QUEUED", Some("RUNNING"), None, 31), finish],
+    )
+}
+
+/// Case 40's buggy takeover never reads the clock: it takes a lease that has
+/// not run out, held by a run that already ended (the lease outlives its
+/// run). Seen failing with the after-expiry event removed, and with the
+/// holder of a run that ends set to nobody.
 #[test]
-#[ignore = "#46 phase B: needs the IR of #28 with times, the clock and lease promises"]
-fn a_reclaim_that_never_reads_the_clock_takes_a_live_lease() {
-    let mut processes = enqueue_and_first_take();
-    processes.push(reclaim(false, false));
-    let (report, buggy) = user_check(&job(processes));
+fn a_takeover_that_never_reads_the_clock_takes_a_live_lease() {
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), reclaim(false, false)]));
     assert_eq!(
-        verdict_of(&buggy, "job-lease/after-expiry"),
-        (Verdict::Violated, vec![24]),
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![26]),
         "{}",
         check::report::render(&report)
     );
-    let mut processes = enqueue_and_first_take();
-    processes.push(reclaim(true, true));
-    let (report, fixed) = user_check(&job(processes));
+}
+
+/// Case 40's fixed takeover: the clock read right after the read says the
+/// lease ran out, and the write is fenced on the token read with it, so the
+/// stamp it overwrites is the one that ran out. Time passes between the read
+/// and the test for the stamp and the row alike. Seen failing (a false
+/// alarm) with the row left behind when the stamp read in the same step
+/// grows, and with a wait that holds whatever the stamp's level.
+#[test]
+fn a_fenced_takeover_after_the_wait_keeps_the_lease() {
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), reclaim(true, true)]));
     assert_eq!(
-        verdict_of(&fixed, "job-lease/after-expiry"),
+        verdict_of(&summary, "job-lease/after-expiry"),
         (Verdict::Holds, vec![]),
         "{}",
         check::report::render(&report)
     );
 }
 
-/// Testing the expiry on the read is not enough: two redeliveries both read
+/// Testing the wait on the read is not enough: two redeliveries both read
 /// the expired lease, the first takes it, and the second overwrites a lease
-/// that just started. The token in the write's filter stops the second.
+/// that just started. Seen failing with the holder not taken by a write of
+/// the clock.
 #[test]
-#[ignore = "#46 phase B: needs the IR of #28 with times, the clock and lease promises"]
-fn an_expiry_tested_on_a_read_goes_stale_without_a_fence() {
-    let mut processes = enqueue_and_first_take();
-    processes.push(reclaim(true, false));
-    let (report, racy) = user_check(&job(processes));
+fn a_wait_tested_on_the_read_needs_a_fence() {
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), reclaim(true, false)]));
     assert_eq!(
-        verdict_of(&racy, "job-lease/after-expiry"),
-        (Verdict::Violated, vec![24]),
-        "{}",
-        check::report::render(&report)
-    );
-}
-
-/// The clock only moves forward: a lease seen expired stays expired, so a
-/// write fenced on the token read with it (the stamp cannot have changed)
-/// still takes an expired lease when it lands. A clock that could go back
-/// would make the fixed reclaim of case 40 a violation.
-#[test]
-#[ignore = "#46 phase B: needs the IR of #28 with times, the clock and lease promises"]
-fn a_lease_seen_expired_stays_expired() {
-    let mut processes = enqueue_and_first_take();
-    processes.push(reclaim(true, true));
-    processes.push(reclaim(true, true));
-    let (report, fixed) = user_check(&job(processes));
-    assert_eq!(
-        verdict_of(&fixed, "job-lease/after-expiry"),
-        (Verdict::Holds, vec![]),
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![26]),
         "{}",
         check::report::render(&report)
     );
 }
 
 /// Case 40's buggy finish asks only for a RUNNING job: a run whose lease a
-/// reclaim took still writes DONE. The token its take left, in the finish's
-/// filter, stops it.
+/// takeover took still writes DONE. The run's token in the finish's filter
+/// stops it. Seen failing with the fenced event removed, and with the run's
+/// record of its take reset after the step that took.
 #[test]
-#[ignore = "#46 phase B: needs the IR of #28 with times, the clock and lease promises"]
 fn a_finish_without_the_token_writes_after_losing_the_lease() {
-    let enqueue = process("Job.enqueue", 1, vec![job_create(2)]);
-    let (report, buggy) = user_check(&job(vec![
-        enqueue.clone(),
-        take_and_finish(false),
-        reclaim(true, true),
-    ]));
+    let (report, buggy) = user_check(&job(vec![enqueue(), work(false), reclaim(true, true)]));
     assert_eq!(
         verdict_of(&buggy, "job-lease/fenced"),
         (Verdict::Violated, vec![33]),
         "{}",
         check::report::render(&report)
     );
-    let (report, fixed) = user_check(&job(vec![
-        enqueue,
-        take_and_finish(true),
-        reclaim(true, true),
-    ]));
+    let (report, fixed) = user_check(&job(vec![enqueue(), work(true), reclaim(true, true)]));
     assert_eq!(
         verdict_of(&fixed, "job-lease/fenced"),
         (Verdict::Holds, vec![]),
@@ -2118,23 +2087,19 @@ fn a_finish_without_the_token_writes_after_losing_the_lease() {
     );
 }
 
-/// A time comparison the model does not follow (two stamps, a time from the
-/// request) is opaque, both branches, and listed as not covered: a reclaim
-/// guarded only by it is a violation, never a silent pass.
+/// A test of time the model does not follow is opaque: both branches. A
+/// takeover guarded only by one is a violation, never a silent pass.
 #[test]
-#[ignore = "#46 phase B: needs the IR of #28 with times, the clock and lease promises"]
 fn a_time_test_the_model_does_not_follow_guards_nothing() {
-    let mut processes = enqueue_and_first_take();
     let mut opaque = reclaim(false, true);
     opaque["body"]
         .as_array_mut()
         .expect("a body")
         .insert(1, throw_if(json!("opaque"), 22));
-    processes.push(opaque);
-    let (report, summary) = user_check(&job(processes));
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), opaque]));
     assert_eq!(
         verdict_of(&summary, "job-lease/after-expiry"),
-        (Verdict::Violated, vec![24]),
+        (Verdict::Violated, vec![26]),
         "{}",
         check::report::render(&report)
     );

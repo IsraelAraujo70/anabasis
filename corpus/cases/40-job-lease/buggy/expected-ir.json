@@ -1,0 +1,53 @@
+{
+  "ir": 5,
+  "entities": [
+    { "name": "Job", "status": {"field": "status", "enum": "JobStatus", "at": "prisma/schema.prisma:19:3"},
+      "default": "QUEUED", "terminal": ["DONE"], "generated": ["id"],
+      "states": [
+        {"name": "QUEUED", "at": "prisma/schema.prisma:11:3"},
+        {"name": "RUNNING", "at": "prisma/schema.prisma:12:3"},
+        {"name": "DONE", "at": "prisma/schema.prisma:13:3"}
+      ],
+      "fields": [{"name": "leaseToken", "at": "prisma/schema.prisma:23:3"}],
+      "times": [{"name": "leasedAt", "at": "prisma/schema.prisma:21:3"}] }
+  ],
+  "processes": [
+    { "id": "JobsController.enqueue", "trigger": {"kind": "http", "route": "POST /jobs"},
+      "at": "src/jobs/jobs.controller.ts:13:3",
+      "body": [
+        { "op": "create", "entity": "Job", "status": {"default": true}, "set": {"leaseToken": 0, "leasedAt": null},
+          "at": "src/jobs/jobs.service.ts:10:12", "via": ["src/jobs/jobs.controller.ts:14:12"] }
+      ] },
+    { "id": "JobsWorker.onReady", "trigger": {"kind": "message", "channel": "jobs.ready"},
+      "at": "src/jobs/jobs.worker.ts:26:3",
+      "body": [
+        { "op": "read", "entity": "Job", "row": {"id": "message.jobId"}, "where": "any", "bind": "job",
+          "on_no_match": "throw", "at": "src/jobs/jobs.service.ts:15:23", "via": ["src/jobs/jobs.worker.ts:27:23"] },
+        { "op": "if", "cond": {"status": "job", "in": ["QUEUED"]}, "at": "src/jobs/jobs.service.ts:16:5", "via": ["src/jobs/jobs.worker.ts:27:23"],
+          "then": [
+            { "op": "write", "entity": "Job", "row": {"id": "message.jobId"}, "where": {"in": ["QUEUED"]}, "to": "RUNNING",
+              "set": {"leaseToken": "message.attempt", "leasedAt": {"now": true}}, "on_no_match": "throw",
+              "at": "src/jobs/jobs.service.ts:17:14", "via": ["src/jobs/jobs.worker.ts:27:23"] }
+          ],
+          "else": [
+            { "op": "if", "cond": {"status": "job", "not_in": ["RUNNING"]}, "at": "src/jobs/jobs.service.ts:22:5", "via": ["src/jobs/jobs.worker.ts:27:23"],
+              "then": [
+                { "op": "throw", "at": "src/jobs/jobs.service.ts:23:7", "via": ["src/jobs/jobs.worker.ts:27:23"] }
+              ] },
+            { "op": "write", "entity": "Job", "row": {"id": "message.jobId"}, "where": {"in": ["RUNNING"]},
+              "set": {"leaseToken": "message.attempt", "leasedAt": {"now": true}}, "on_no_match": "throw",
+              "at": "src/jobs/jobs.service.ts:26:12", "via": ["src/jobs/jobs.worker.ts:27:23"] }
+          ] },
+        { "op": "write", "entity": "Job", "row": {"id": "message.jobId"}, "where": {"in": ["RUNNING"]}, "to": "DONE",
+          "on_no_match": "throw", "at": "src/jobs/jobs.service.ts:33:12", "via": ["src/jobs/jobs.worker.ts:29:11"] }
+      ] }
+  ],
+  "transition_tables": [],
+  "promises": [
+    { "name": "job-lease/after-expiry", "entity": "Job", "at": "anabasis.promises.ts:5:1",
+      "lease": {"field": "leasedAt", "ms": 30000, "kind": "after_expiry"} },
+    { "name": "job-lease/fenced", "entity": "Job", "at": "anabasis.promises.ts:5:1",
+      "lease": {"field": "leasedAt", "ms": 30000, "kind": "fenced"} }
+  ],
+  "uncovered": []
+}

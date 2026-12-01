@@ -666,6 +666,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let nums = ent
             .nums
             .iter()
+            .chain(&ent.times)
             .filter(|f| self.selects(arg, f))
             .cloned()
             .collect();
@@ -720,7 +721,55 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             out.push((field, val));
         }
+        for field in self.ents[entity].times.clone() {
+            let value = match data {
+                Value::Object(o) => o.get(&field),
+                Value::Undefined => Value::Undefined,
+                _ => Value::Unknown,
+            };
+            let val = match value {
+                Value::Undefined => {
+                    let model = &self.p.schema.models[self.ents[entity].model];
+                    let def = model.field(&field).expect("a field of the model");
+                    match def.default.as_deref().map(str::trim) {
+                        Some("now()") => IVal::Now,
+                        None if def.optional => IVal::Null,
+                        _ => IVal::Unknown,
+                    }
+                }
+                other => self.time_val(&other),
+            };
+            if val == IVal::Unknown {
+                self.uncover_time(entity, &field, span);
+            }
+            out.push((field, val));
+        }
         out
+    }
+
+    /// What a value written into a time field is: the clock, no instant, or
+    /// anything else.
+    fn time_val(&self, v: &Value<'a>) -> IVal {
+        match v {
+            Value::Null => IVal::Null,
+            // A clock read: whenever it was taken, the stamp is at most as
+            // old as the write, and the model lets time pass from there.
+            Value::Time(t) if t.now == 1 && t.stamp.is_none() && t.k == 0 && !t.lost => IVal::Now,
+            Value::Object(o) if !o.opaque && o.props.len() == 1 && o.props[0].0 == "set" => {
+                self.time_val(&o.props[0].1)
+            }
+            _ => IVal::Unknown,
+        }
+    }
+
+    fn uncover_time(&mut self, entity: usize, field: &str, span: Span) {
+        let name = self.entity_name(entity).to_owned();
+        self.uncover(
+            span,
+            format!(
+                "a value of {name}.{field} other than the clock or null: modeled as any instant, held by some other run"
+            ),
+        );
     }
 
     /// What a write's `data` does to each tracked numeric field it touches.
@@ -750,6 +799,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.uncover_value(entity, &field, span);
             }
             out.push((field, update));
+        }
+        for field in self.ents[entity].times.clone() {
+            let val = match data {
+                Value::Undefined => continue,
+                Value::Object(o) => match o.get(&field) {
+                    Value::Undefined => continue,
+                    other => self.time_val(&other),
+                },
+                _ => IVal::Unknown,
+            };
+            if val == IVal::Unknown {
+                self.uncover_time(entity, &field, span);
+            }
+            out.push((field, IUpdate::Set(val)));
         }
         out
     }

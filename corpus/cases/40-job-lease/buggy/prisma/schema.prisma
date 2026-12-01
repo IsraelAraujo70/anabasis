@@ -19,7 +19,7 @@ model Job {
   status     JobStatus @default(QUEUED)
   /// When the worker running the job took it; its lease lasts LEASE_MS from here.
   leasedAt   DateTime?
-  /// Fencing token: every take adds one, so a worker can tell its lease is gone.
+  /// Fencing token: the delivery attempt of the take that holds the lease.
   leaseToken Int       @default(0)
   result     String?
   createdAt  DateTime  @default(now())

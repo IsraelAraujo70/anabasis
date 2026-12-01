@@ -339,7 +339,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
     if model.lease.is_some() {
         let _ = writeln!(
             out,
-            "\\* The lease's holder when it is no run alive: a run that ended, or code the extractor cannot follow.\nOTHER == <<0, 1>>"
+            "\\* The lease's holder when it is no run alive: a run that ended, or code the extractor cannot follow.\nGONE == <<0, 1>>"
         );
     }
     let runs: Vec<String> = (1..=model.instances).map(|i| i.to_string()).collect();
@@ -483,9 +483,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
         }
     }
     // A row nothing creates starts as anything that keeps the promise.
-    if model.promise.as_ref().is_some_and(|p| p.holds.is_some())
-        && !model.starts_absent
-        && !observe
+    if model.promise.as_ref().is_some_and(|p| p.holds.is_some()) && !model.starts_absent && !observe
     {
         init.push(holds(model, "status", "vals"));
     }
@@ -494,7 +492,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
         if model.starts_absent && !observe {
             init.push("holder = NONE".into());
         } else {
-            init.push("holder \\in {NONE, OTHER}".into());
+            init.push("holder \\in {NONE, GONE}".into());
         }
         if model.has_tx {
             init.push("cholder = holder".into());
@@ -706,25 +704,17 @@ fn hits<'e>(left: &'e NExpr, right: &'e NExpr) -> Vec<&'e str> {
         .collect()
 }
 
-fn can_be(cond: &PCond, value: bool, l: &str, fresh: &BTreeSet<String>) -> String {
+fn can_be(cond: &PCond, value: bool, l: &str) -> String {
     match cond {
         PCond::Opaque => "TRUE".into(),
+        // The level was brought to the clock of the test (see `Micro::Branch`).
         PCond::Elapsed { hit, level, need } => {
             let h = format!("{l}.{hit}");
             let passed = format!("{l}.{level} >= {need}");
             if value {
-                // A read that found no row holds no stamp: long ago. A stamp
-                // read in an earlier step has had time to pass since.
-                if fresh.contains(level) {
-                    format!(
-                        "({h} \\in {} \\/ {passed})",
-                        set(&[UNKNOWN, NO_ROW])
-                    )
-                } else {
-                    "TRUE".into()
-                }
+                // A read that found no row holds no stamp: long ago.
+                format!("({h} \\in {} \\/ {passed})", set(&[UNKNOWN, NO_ROW]))
             } else {
-                // Once passed, a wait stays passed.
                 format!(
                     "({h} = {} \\/ ({h} # {} /\\ ~({passed})))",
                     string(UNKNOWN),
@@ -779,10 +769,10 @@ fn can_be(cond: &PCond, value: bool, l: &str, fresh: &BTreeSet<String>) -> Strin
             }
             format!("({})", parts.join(" \\/ "))
         }
-        PCond::Not(c) => can_be(c, !value, l, fresh),
+        PCond::Not(c) => can_be(c, !value, l),
         PCond::And(cs) | PCond::Or(cs) => {
             let all = matches!(cond, PCond::And(_)) == value;
-            let parts: Vec<String> = cs.iter().map(|c| can_be(c, value, l, fresh)).collect();
+            let parts: Vec<String> = cs.iter().map(|c| can_be(c, value, l)).collect();
             if all {
                 let parts: Vec<String> = parts.into_iter().filter(|p| p != "TRUE").collect();
                 match parts.len() {
@@ -828,29 +818,6 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         fresh: BTreeSet::new(),
     };
     let all_states = |list: &[String]| list.len() == model.states.len();
-    // Time passes before the step: the level of the stamp the row holds
-    // grows, up to every wait passed. Uncommitted and committed rows hold the
-    // same stamp unless a transaction holds the row, when each moves alone.
-    if let Some(lease) = &model.lease {
-        let f = &model.nums[lease.field];
-        let advance = |s: &mut Ssa, from: String| {
-            let x = s.choose("x", "Values");
-            s.guard(format!(
-                "({x} = {from} \\/ ({from} < {x} /\\ {x} <= {}))",
-                lease.max
-            ));
-            x
-        };
-        let from = format!("{}.{f}", s.vals);
-        let x = advance(&mut s, from);
-        if model.has_tx {
-            let from = format!("{}.{f}", s.cvals);
-            let y = advance(&mut s, from);
-            s.guard(format!("({} # NONE \\/ {y} = {x})", s.rl));
-            s.cvals = s.bind("cv", format!("[{} EXCEPT !.{f} = {y}]", s.cvals));
-        }
-        s.vals = s.bind("vs", format!("[{} EXCEPT !.{f} = {x}]", s.vals));
-    }
     for m in &action.micro {
         match m {
             Micro::Branch {
@@ -859,7 +826,8 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                 narrows,
                 ..
             } => {
-                s.guard(can_be(cond, *value, &s.l, &s.fresh));
+                waits(model, cond, &mut s);
+                s.guard(can_be(cond, *value, &s.l));
                 for (field, states) in narrows {
                     let l = s.l.clone();
                     s.set_local(&[(
@@ -939,10 +907,10 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
     // A run that ends while holding the lease leaves it to nobody alive.
     if model.lease.is_some() && action.to.is_none() {
         let hd = s.hd.clone();
-        s.hd = s.bind("hd", format!("IF {hd} = me THEN OTHER ELSE {hd}"));
+        s.hd = s.bind("hd", format!("IF {hd} = me THEN GONE ELSE {hd}"));
         if model.has_tx {
             let chd = s.chd.clone();
-            s.chd = s.bind("ch", format!("IF {chd} = me THEN OTHER ELSE {chd}"));
+            s.chd = s.bind("ch", format!("IF {chd} = me THEN GONE ELSE {chd}"));
         }
     }
     // A user promise is checked on the committed row, after the step.
@@ -1134,6 +1102,54 @@ fn target(s: &mut Ssa, vals: &Vals, from: &str) -> String {
     }
 }
 
+/// Time passes between the statement of a step and a test of a wait: each
+/// stamp level the test reads grows to the clock it reads. A stamp the read
+/// of this same step took is the one the row it read still holds, which
+/// grows with it; one read in an earlier step grows alone (the row may hold
+/// another stamp by now).
+fn waits(model: &Model, cond: &PCond, s: &mut Ssa) {
+    fn levels<'c>(c: &'c PCond, out: &mut Vec<&'c str>) {
+        match c {
+            PCond::Elapsed { level, .. } => {
+                if !out.contains(&level.as_str()) {
+                    out.push(level);
+                }
+            }
+            PCond::Not(c) => levels(c, out),
+            PCond::And(cs) | PCond::Or(cs) => cs.iter().for_each(|c| levels(c, out)),
+            _ => {}
+        }
+    }
+    let Some(lease) = &model.lease else { return };
+    let mut found = Vec::new();
+    levels(cond, &mut found);
+    let f = &model.nums[lease.field];
+    for level in found {
+        let old = format!("{}.{level}", s.l);
+        let x = s.choose("x", "Values");
+        s.guard(format!(
+            "({x} = {old} \\/ ({old} < {x} /\\ {x} <= {}))",
+            lease.max
+        ));
+        s.set_local(&[(level.to_owned(), x.clone())]);
+        if s.fresh.contains(level) {
+            let grow = |v: &str| format!("[{v} EXCEPT !.{f} = IF @ >= {x} THEN @ ELSE {x}]");
+            if model.has_tx {
+                // The read saw the committed row, unless this run holds it.
+                let (vs, cvs, rl) = (s.vals.clone(), s.cvals.clone(), s.rl.clone());
+                s.vals = s.bind(
+                    "vs",
+                    format!("IF {rl} \\in {{NONE, me}} THEN {} ELSE {vs}", grow(&vs)),
+                );
+                s.cvals = s.bind("cv", format!("IF {rl} = me THEN {cvs} ELSE {}", grow(&cvs)));
+            } else {
+                let vs = s.vals.clone();
+                s.vals = s.bind("vs", grow(&vs));
+            }
+        }
+    }
+}
+
 /// What a create or write that hit the row does to the lease: writing the
 /// clock takes it, `null` frees it, anything else leaves it to some other run.
 fn take(model: &Model, proc: &Proc, stamp: Stamp, in_tx: bool, s: &mut Ssa) {
@@ -1143,7 +1159,7 @@ fn take(model: &Model, proc: &Proc, stamp: Stamp, in_tx: bool, s: &mut Ssa) {
     s.hd = match stamp {
         Stamp::Now => "me",
         Stamp::Null => "NONE",
-        Stamp::Any => "OTHER",
+        Stamp::Any => "GONE",
     }
     .into();
     if !in_tx && model.has_tx {
@@ -1420,14 +1436,14 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 }
                 s.rl = s.bind("rl", format!("IF {inner} THEN me ELSE {rl}"));
                 if model.lease.is_some() {
-                    let h = s.choose("h", "{NONE, OTHER}");
+                    let h = s.choose("h", "{NONE, GONE}");
                     let chd = s.chd.clone();
                     s.hd = h.clone();
                     s.chd = s.bind("ch", format!("IF {inner} THEN {chd} ELSE {h}"));
                 }
             } else {
                 if model.lease.is_some() {
-                    let h = s.choose("h", "{NONE, OTHER}");
+                    let h = s.choose("h", "{NONE, GONE}");
                     s.hd = h.clone();
                     s.chd = h;
                 }

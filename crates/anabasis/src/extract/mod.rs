@@ -126,6 +126,9 @@ pub(crate) struct Extractor<'p, 'a> {
     pub block: Vec<IOp>,
     pub txs: Vec<u32>,
     next_id: u32,
+    /// Grows at every database statement and loop iteration: a clock read
+    /// with an older value was taken before a statement that came after it.
+    pub clock: u64,
     pub pending_name: Option<String>,
     /// Whether the expression being evaluated is awaited (see `eval`).
     pub awaited: bool,
@@ -259,6 +262,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             block: Vec::new(),
             txs: Vec::new(),
             next_id: 0,
+            clock: 0,
             pending_name: None,
             awaited: false,
         }
@@ -542,6 +546,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     pub(crate) fn emit(&mut self, op: IOp) {
+        if !matches!(
+            op,
+            IOp::If { .. }
+                | IOp::Tx { .. }
+                | IOp::ForEach { .. }
+                | IOp::Throw { .. }
+                | IOp::Exit(_)
+        ) {
+            self.clock += 1;
+        }
         self.block.push(op);
     }
 
