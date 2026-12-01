@@ -74,6 +74,15 @@ a change to a format's version is always listed here, under **Formats**.
   run took writes the row no more), checked on an abstract clock that only
   moves forward. Corpus case `40-job-lease`.
 
+## 0.7.1
+
+The first release that reaches crates.io and npm. 0.7.0 built and was
+attached to a GitHub Release, but its npm step read the tarball path as a
+GitHub repository and its crates.io token was not valid, so neither
+registry has it. The release workflow now runs `npm publish --dry-run` on
+every tarball before any release, and checks both tokens before it
+publishes.
+
 ## 0.7.0
 
 First published release: prebuilt binaries on GitHub Releases, `cargo install
