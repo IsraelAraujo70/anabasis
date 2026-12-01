@@ -770,7 +770,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.uncover(
             span,
             format!(
-                "a value of {name}.{field} other than the clock or null: modeled as any instant, held by some other run"
+                "a value of {name}.{field} other than the clock or null: modeled as any instant, which may be the clock: any run, this one included, or none may hold the lease"
             ),
         );
     }

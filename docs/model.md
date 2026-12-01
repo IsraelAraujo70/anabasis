@@ -575,7 +575,15 @@ Where the model says more than the code does (false alarms):
   machines, or one that steps back (an NTP correction), are not modeled.
   `took` belongs to one run: a worker that takes the lease in one entry
   point and finishes in another (two routes, two messages) is not fenced by
-  the model, which sees two runs. `conform` does not observe instants.
+  the model, which sees two runs. `conform` does not observe instants, and
+  does not know a write of other fields stamps an `@updatedAt` lease: such a
+  trace fails to conform (loudly). A field that may hold no instant read
+  as `job?.leasedAt!.getTime()` (an optional link before the field) or
+  `.getTime()` with no `?.` counts as long ago, where the code may compare
+  NaN or throw; a clock read after a query was built but before it was
+  awaited (Prisma runs it at the `await`) counts as read after it; a
+  `Date` changed in place through a computed method name or in a library
+  is not seen.
 - A lease: a wait tested in a later step than the read of its stamp grows
   that stamp alone, not the row, so a takeover that reads, runs another
   statement, tests the wait and writes fenced on the token it read may look

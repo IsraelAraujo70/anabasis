@@ -148,7 +148,7 @@ fn every_pattern_the_extractor_does_not_understand_is_reported() {
     check_uncovered(&fixture(), 40);
     check_uncovered(&memory_fixture(), 5);
     check_uncovered(&values_fixture(), 6);
-    check_uncovered(&times_fixture(), 10);
+    check_uncovered(&times_fixture(), 13);
     check_uncovered(&date_setters_fixture(), 2);
 }
 

@@ -96,6 +96,21 @@ export class SlotsController {
     }
   }
 
+  @Post(':id/as-text')
+  async asText(@Param('id') id: string) {
+    const slot = await this.prisma.slot.findUniqueOrThrow({ where: { id } });
+    const cutoff = new Date(Date.now() - HOLD_MS);
+    if ((slot.heldAt?.toISOString() ?? '') < cutoff.toISOString()) { // uncovered: only
+      await this.prisma.slot.update({ where: { id }, data: { heldAt: new Date() } });
+    }
+    if (`${slot.heldAt?.getTime() ?? 0}` < `${Date.now() - HOLD_MS}`) { // uncovered: only
+      await this.prisma.slot.update({ where: { id }, data: { heldAt: new Date() } });
+    }
+    if (String(slot.heldAt?.getTime() ?? 0) < String(Date.now() - HOLD_MS)) { // uncovered: only
+      await this.prisma.slot.update({ where: { id }, data: { heldAt: new Date() } });
+    }
+  }
+
   @Post(':id/note')
   note(@Param('id') id: string) {
     // Touches no tracked field, but a run that lost the lease must not do it.

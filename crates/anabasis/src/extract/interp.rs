@@ -592,6 +592,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 parts.push(TPart::Value(v));
             }
         }
+        // A time in a string: one the model does not follow.
+        if parts
+            .iter()
+            .any(|p| matches!(p, TPart::Value(Value::Time(_))))
+        {
+            return Value::Time(Rc::new(TimeLin::lost()));
+        }
         if parts.iter().all(|p| matches!(p, TPart::Text(_))) {
             let text: String = parts
                 .iter()
@@ -774,7 +781,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     // A time field that holds no instant reads as 0, the
                     // epoch: long ago, as the IR takes it.
                     Value::Time(t)
-                        if t.now == 0 && t.k == 0 && matches!(right, Value::Num(n) if n == 0.0) =>
+                        if t.now == 0
+                            && t.k == 0
+                            && matches!(t.stamp, Some((_, 1)))
+                            && matches!(right, Value::Num(n) if n == 0.0) =>
                     {
                         Value::Time(Rc::new(TimeLin {
                             nan: false,
@@ -1981,6 +1991,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let object = self.eval(member.object());
             return self.call_method(call, object, member.object(), prop);
         }
+        // `String(t)`, `Number(t)` of a time: one the model does not follow.
+        if self.track_times
+            && (self.is_global(callee, "String") || self.is_global(callee, "Number"))
+        {
+            let args = self.eval_args(&call.arguments);
+            if args.iter().any(|a| matches!(a, Value::Time(_))) {
+                return Value::Time(Rc::new(TimeLin::lost()));
+            }
+            return Value::Unknown;
+        }
         let f = self.eval(callee);
         self.call_value(call, f)
     }
@@ -2016,9 +2036,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     ..t.number()
                 }))
             }
+            // `toISOString()` and the like: a time the model does not follow,
+            // which a comparison reports.
             Value::Time(_) => {
                 self.eval_args(&call.arguments);
-                Value::Unknown
+                Value::Time(Rc::new(TimeLin::lost()))
             }
             Value::Reaching(alts) => {
                 let alts = alts.clone();
