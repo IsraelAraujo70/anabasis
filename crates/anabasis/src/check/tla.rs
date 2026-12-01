@@ -447,13 +447,11 @@ fn spec_with(model: &Model, observe: bool) -> String {
             "\\* A step that leaves the committed row breaking the promise.\nPromEv({before}, {after}, at) == IF {h0} /\\ ~{h1} THEN New(Ev(\"promise\", at, \"-\", \"-\")) ELSE {{}}"
         );
     }
-    if model.promise.is_some() {
-        if has_vals(model) {
-            let _ = writeln!(
-                out,
-                "\\* A value computed outside the range: reported, and not followed further.\nBoundEv(n, at) == IF n \\in Values THEN {{}} ELSE New(Ev(\"bound\", at, \"-\", \"-\"))\nInRange(v) == \\A f \\in DOMAIN v : v[f] \\in Values"
-            );
-        }
+    if model.promise.is_some() && has_vals(model) {
+        let _ = writeln!(
+            out,
+            "\\* A value computed outside the range: reported, and not followed further.\nBoundEv(n, at) == IF n \\in Values THEN {{}} ELSE New(Ev(\"bound\", at, \"-\", \"-\"))\nInRange(v) == \\A f \\in DOMAIN v : v[f] \\in Values"
+        );
     }
     out.push('\n');
     for proc in &model.procs {
