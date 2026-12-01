@@ -178,7 +178,7 @@ struct Lowerer<'l, 'r> {
     gone: BTreeSet<String>,
     /// Aggregates that read a number: the bind, and the field of the parent
     /// row it reads (`None`: a number nobody knows).
-    renamed: BTreeMap<String, Option<String>>,
+    renamed: BTreeMap<String, String>,
 }
 
 impl Lowerer<'_, '_> {
@@ -260,9 +260,9 @@ impl Lowerer<'_, '_> {
             } if mine(entity) => {
                 self.write(entity, row, filter, matches, to, set, bind, at, via, tx, out)
             }
-            Op::Read { entity, bind, .. } | Op::ReadMany { entity, bind, .. } if mine(entity) => {
-                self.gone.insert(bind.clone());
-            }
+            // Reads of related rows stay, as reads of an entity the model
+            // does not hold: the model knows their binds (and the loop each is
+            // made in), and a value rooted at one is any value.
             Op::Aggregate {
                 entity,
                 filter,
@@ -572,9 +572,11 @@ impl Lowerer<'_, '_> {
         let entity = numbers[0].child;
         let link = numbers[0].term.link.clone();
         // The parent row: what the filter says the foreign key is, else any.
+        // A write that sets the foreign key moves the row to another parent:
+        // any row, not the one the filter names.
         let named = matches
             .iter()
-            .find(|m| m.field == link && m.op == CmpOp::Eq)
+            .find(|m| m.field == link && m.op == CmpOp::Eq && !set.contains_key(&link))
             .map(|m| self.val(&m.value));
         let parent_row = self.parent_row(child, named.as_ref());
         let bulk = *row == Row::All;
@@ -726,6 +728,10 @@ impl Lowerer<'_, '_> {
             n.term.field == *sum && same_rows(n.term, entity, filter, &enums)
         });
         let found = found.map(|n| n.field.clone());
+        let mut parent = parent;
+        if !matches!(parent, Some(Val::Name(_))) {
+            parent = None;
+        }
         match (found, parent, fresh && plain) {
             (Some(number), Some(Val::Name(value)), true) => {
                 let field = entity
@@ -746,11 +752,19 @@ impl Lowerer<'_, '_> {
                 });
                 let read = format!("{bind}.{number}");
                 self.related.insert(at.clone());
-                self.renamed.insert(bind.to_owned(), Some(read));
+                self.renamed.insert(bind.to_owned(), read);
             }
-            _ => {
-                self.renamed.insert(bind.to_owned(), None);
-            }
+            // Stays as it is, a count of an entity the model does not hold:
+            // its number is any value.
+            _ => out.push(Op::Aggregate {
+                entity: child.to_owned(),
+                filter: filter.clone(),
+                matches: matches.to_vec(),
+                sum: sum.clone(),
+                bind: bind.to_owned(),
+                at: at.clone(),
+                via: via.to_vec(),
+            }),
         }
     }
 }
@@ -767,11 +781,10 @@ fn filter_states(filter: &Where, all: &[String]) -> Vec<String> {
     }
 }
 
-fn rename_val(v: &Val, renamed: &BTreeMap<String, Option<String>>) -> Val {
+fn rename_val(v: &Val, renamed: &BTreeMap<String, String>) -> Val {
     match v {
         Val::Name(n) => match renamed.get(n) {
-            Some(Some(to)) => Val::Name(to.clone()),
-            Some(None) => Val::unknown(),
+            Some(to) => Val::Name(to.clone()),
             None => v.clone(),
         },
         Val::Plus { plus } => {
@@ -802,7 +815,7 @@ fn rename_val(v: &Val, renamed: &BTreeMap<String, Option<String>>) -> Val {
 
 fn rename_vals(
     set: BTreeMap<String, Val>,
-    renamed: &BTreeMap<String, Option<String>>,
+    renamed: &BTreeMap<String, String>,
 ) -> BTreeMap<String, Val> {
     set.into_iter()
         .map(|(f, v)| (f, rename_val(&v, renamed)))

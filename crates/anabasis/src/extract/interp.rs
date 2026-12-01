@@ -1033,13 +1033,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 match left {
                     Value::Null | Value::Undefined => right,
-                    // A sum over no rows is null, which the IR counts as 0.
+                    // `paid._sum.amount ?? 0`: the sum, 0 over no rows, as
+                    // the IR's aggregate counts it.
                     Value::Name(ref n)
                         if matches!(n.root, ops::Root::Bind(b) if self.binds[b].kind == BindKind::Aggregate)
-                            && n.path.is_empty()
+                            && n.path.len() == 2
+                            && n.path[0] == "_sum"
                             && matches!(right, Value::Num(z) if z == 0.0) =>
                     {
-                        left
+                        Value::Name(Name {
+                            root: n.root.clone(),
+                            path: Vec::new(),
+                        })
                     }
                     // A time field that holds no instant reads as 0, the
                     // epoch: long ago, as the IR takes it.

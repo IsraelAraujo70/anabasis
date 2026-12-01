@@ -4780,10 +4780,11 @@ fn a_count_sees_its_own_pending_rows_and_commits_apart() {
 }
 
 /// Creating an item locks the item, not the box (the database's key share
-/// does not block a status write): the box may be shut between the item's
-/// create and its commit, which then lands in a shut box (mutation: the
-/// rewritten write takes the box's lock, and only the shut that follows a
-/// committed item is a violation).
+/// does not block a status write). A run creates an item, reads the box and
+/// rolls back unless it is OPEN; the box may be shut after that read and
+/// before the commit, which then lands an item in a shut box (mutation: the
+/// rewritten write takes the box's lock, so the shut waits for the commit,
+/// and only the shut is a violation).
 #[test]
 fn a_related_row_takes_no_lock_on_the_promise_row() {
     let add = process(
@@ -4793,10 +4794,10 @@ fn a_related_row_takes_no_lock_on_the_promise_row() {
             "read_committed",
             20,
             vec![
+                add_item("boxId", 21),
                 json!({"op": "read", "entity": "Box", "row": {"id": "boxId"}, "where": "any",
-                       "bind": "b", "on_no_match": "throw", "at": at(21)}),
-                guard_throw("b", &["OPEN"], 22),
-                add_item("boxId", 24),
+                       "bind": "b", "on_no_match": "throw", "at": at(22)}),
+                guard_throw("b", &["OPEN"], 23),
             ],
         )],
     );
@@ -4813,7 +4814,7 @@ fn a_related_row_takes_no_lock_on_the_promise_row() {
     let (report, s) = user_check(&boxes(vec![promise], vec![open_box(2), add, shut]));
     assert_eq!(
         verdict_of(&s, "shut-is-empty"),
-        (Verdict::Violated, vec![24, 30]),
+        (Verdict::Violated, vec![22, 30]),
         "{}",
         check::report::render(&report)
     );
@@ -4917,4 +4918,57 @@ fn a_pending_take_from_a_count_is_not_followed() {
         "{}",
         check::report::render(&report)
     );
+}
+
+/// A count this model does not stand for (its filter is no term's) is a
+/// number nobody knows, new in each iteration of a loop: the review of #40
+/// found it taken as an input fixed for the whole run. One run at a time
+/// fills a box it finds OPEN and empty (a later run stops at that guard),
+/// adding an item or shutting the box in each iteration by such a count:
+/// only a run that takes both branches shuts a box with an item in it.
+#[test]
+fn a_count_no_term_stands_for_is_any_value_each_time() {
+    let fill = process(
+        "fill",
+        60,
+        vec![
+            json!({"op": "read", "entity": "Box", "row": {"id": "boxId"}, "where": "any",
+                   "bind": "b", "on_no_match": "throw", "at": at(60)}),
+            guard_throw("b", &["OPEN"], 61),
+            count_items("g", json!({"in": ["NEW"]}), 62),
+            throw_if(cmp(json!("g"), ">", json!(0)), 63),
+            json!({"op": "for_each", "bind": "x", "at": at(65), "body": [
+            count_items("n", json!({"in": ["DONE"]}), 66),
+            json!({"op": "if", "cond": cmp(json!("n"), ">", json!(0)), "at": at(67),
+                   "then": [add_item("boxId", 68)],
+                   "else": [json!({"op": "write", "entity": "Box", "row": {"id": "boxId"},
+                                   "where": {"in": ["OPEN"]}, "to": "SHUT", "on_no_match": "noop", "at": at(69)})]})
+            ]}),
+        ],
+    );
+    let promise = box_promise(
+        "shut-is-empty",
+        json!({"or": [{"cmp": [{"field": "status"}, "!=", "SHUT"]}, {"cmp": [items(Some(&["NEW"])), "=", 0]}]}),
+    );
+    let ir = boxes(vec![promise], vec![open_box(2), fill]);
+    let one_run = |checker| {
+        check::check(
+            &ir,
+            &Options {
+                checker,
+                instances: 1,
+                values: check::DEFAULT_VALUES,
+                rows: check::DEFAULT_ROWS,
+                symmetry: check::DEFAULT_SYMMETRY,
+                out: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"))
+    };
+    let verdict = |r: &Report| r.promises.iter().map(|p| (p.verdict, p.states)).collect::<Vec<_>>();
+    let report = one_run(Checker::everystate());
+    if let Ok(tlc) = Checker::tlc() {
+        assert_eq!(verdict(&one_run(tlc)), verdict(&report), "TLC (left) and everystate (right) disagree");
+    }
+    assert_eq!(report.promises[0].verdict, Verdict::Violated, "{}", check::report::render(&report));
 }

@@ -980,7 +980,9 @@ The accepted subset:
   enum fields as in the filter. Each one is a term of the existing grammar,
   joined with the rest by `&&`, `||` and `!`.
 - Anything else is an error at its file:line: a filter without the link, or
-  with two; a link to a field other than `id`; a test of a non-enum field;
+  with two; terms of one promise over one model tied by two different
+  foreign keys; `rows` in a step, in `ever`, or in a promise over two rows;
+  a link to a field other than `id`; a test of a non-enum field;
   `sum` of a non-`Int` field; arithmetic on an aggregate; another method;
   a `Model` that is not in the schema.
 

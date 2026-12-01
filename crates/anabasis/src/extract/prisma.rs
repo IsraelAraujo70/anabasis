@@ -559,20 +559,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
             bind,
             site,
         });
-        let number = Value::Name(Name::bind(bind));
         match sum {
-            None => number,
-            // `paid._sum.amount`.
-            Some(field) => Value::Object(Rc::new(Obj {
-                props: vec![(
-                    "_sum".into(),
-                    Value::Object(Rc::new(Obj {
-                        props: vec![(field, number)],
-                        opaque: false,
-                    })),
-                )],
-                opaque: false,
-            })),
+            None => Value::Name(Name::bind(bind)),
+            // `paid._sum.amount` is null over no rows: the number only once
+            // `?? 0` turns that into 0 (`interp`), a value nobody knows before.
+            Some(field) => {
+                let total = Value::Name(Name::bind(bind).child("_sum").child(&field));
+                Value::Object(Rc::new(Obj {
+                    props: vec![(
+                        "_sum".into(),
+                        Value::Object(Rc::new(Obj {
+                            props: vec![(field, total)],
+                            opaque: false,
+                        })),
+                    )],
+                    opaque: false,
+                }))
+            }
         }
     }
 

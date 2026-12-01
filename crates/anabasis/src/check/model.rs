@@ -1134,6 +1134,8 @@ enum BindKind {
     Answer {
         provider: String,
     },
+    /// A count or a sum of rows.
+    Aggregate,
 }
 
 #[derive(Debug, Clone)]
@@ -1450,6 +1452,11 @@ impl<'m> ProcCompiler<'m> {
                     self.index(otherwise, lp);
                 }
                 Op::Transaction { body, .. } => self.index(body, lp),
+                // A count or a sum this model does not stand for: a number
+                // nobody knows (in every iteration of a loop it is in).
+                Op::Aggregate { entity, bind, .. } => {
+                    self.add_bind(bind, entity, BindKind::Aggregate, lp);
+                }
                 Op::Ask { provider, bind, .. } => {
                     let kind = BindKind::Answer {
                         provider: provider.clone(),

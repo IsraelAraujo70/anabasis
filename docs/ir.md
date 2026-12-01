@@ -106,7 +106,8 @@ changed.
    "sum", "bind"}`: a Prisma `count` or `aggregate({ _sum: { f: true } })`
    whose whole filter is in `where` and `match` (else it is no operation,
    and a test of its number is opaque). `bind` names the number;
-   `paid._sum.amount ?? 0` is that name (a sum over no rows is 0).
+   `paid._sum.amount ?? 0` is that name. `paid._sum.amount` alone is null
+   over no rows, which no integer is: a value nobody knows.
 
 ## What changed from v9, and why
 

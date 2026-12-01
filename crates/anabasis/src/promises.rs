@@ -839,6 +839,24 @@ impl<'a> Reader<'_, 'a> {
             top: true,
         };
         let holds = self.expr(&row, body)?;
+        // The rows of one model are tied to the promise's row by one foreign
+        // key: the model counts them on the row that key names.
+        let mut related = Vec::new();
+        holds.related(&mut related);
+        for (i, r) in related.iter().enumerate() {
+            if let Some(other) = related[..i]
+                .iter()
+                .find(|o| o.entity == r.entity && o.link != r.link)
+            {
+                return Err(self.error(
+                    call.span,
+                    format!(
+                        "the rows of {} are tied to the row by `{}` and by `{}`: one promise may use one foreign key of a model",
+                        r.entity, other.link, r.link
+                    ),
+                ));
+            }
+        }
         // The model of a promise counts every number in one unit.
         let mut named = BTreeSet::new();
         holds.fields(&mut named);

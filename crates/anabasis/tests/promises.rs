@@ -863,7 +863,7 @@ fn related_rows_outside_the_subset_are_an_error_at_their_place() {
         (
             "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind === p.status).count() <= 1);",
             "4:90",
-            "`p` is not the row parameter or a Prisma enum",
+            "`p` is not a row parameter here or a Prisma enum",
         ),
         (
             "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).sum((e) => e.kind) <= p.amount);",
@@ -962,4 +962,53 @@ fn every_and_some_are_counts() {
         ["kind"]
     );
     assert_eq!(entry.relations.iter().map(|r| r.field.as_str()).collect::<Vec<_>>(), ["paymentId"]);
+}
+
+/// The terms of one promise over rows of one model tie them by one foreign
+/// key: the model counts them on the row that key names (review of #40: a
+/// second key would have been counted on the first key's row).
+#[test]
+fn one_promise_ties_the_rows_of_a_model_by_one_key() {
+    let dir = ledger(
+        "rows-two-keys",
+        &format!(
+            "{LEDGER}promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).count() <= 1 && rows<LedgerEntry>((e) => e.otherId === p.id).count() <= 1);\n"
+        ),
+    );
+    common::edit(
+        &dir.0.join("prisma/schema.prisma"),
+        "  kind      EntryKind\n",
+        "  kind      EntryKind\n  otherId   String\n  other     Payment   @relation(\"other\", fields: [otherId], references: [id])\n",
+    );
+    let err = match anabasis::extract(&dir.0) {
+        Ok(_) => panic!("two keys were accepted"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.starts_with(&format!("{FILE}:4:1:")) && err.contains("by `paymentId` and by `otherId`"),
+        "{err}"
+    );
+}
+
+/// `_sum` is null over no rows: the IR names the total only through
+/// `?? 0`; tested as it is, it is a value nobody knows (review of #40).
+#[test]
+fn a_sum_is_a_number_only_through_a_zero_fallback() {
+    let dir = ledger(
+        "rows-sum-null",
+        &format!(
+            "{LEDGER}promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).sum((e) => e.amount) <= p.amount);\n"
+        ),
+    );
+    common::edit(
+        &dir.0.join("src/payments/payments.service.ts"),
+        "  settle(id: string) {\n    return this.prisma.payment.updateMany({",
+        "  async settle(id: string) {\n    const s = await this.prisma.ledgerEntry.aggregate({ where: { paymentId: id }, _sum: { amount: true } });\n    if (s._sum.amount === 0) return;\n    const t = await this.prisma.ledgerEntry.aggregate({ where: { paymentId: id }, _sum: { amount: true } });\n    if ((t._sum.amount ?? 0) > 5) return;\n    return this.prisma.payment.updateMany({",
+    );
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let text = serde_json::to_string(&ir).expect("JSON");
+    // The first test is opaque, the second compares the named total.
+    assert!(text.contains(r#""cond":"opaque""#), "{text}");
+    assert!(text.contains(r#"{"cmp":["t",">",5]}"#), "{text}");
+    assert!(!text.contains(r#"["s","=",0]"#), "{text}");
 }

@@ -458,8 +458,8 @@ applies. Symmetry still applies to the runs; its fixed twin, everystate:
 
 | Promise | Without symmetry | With symmetry | Factor |
 |---|---|---|---|
-| `completed-batch-has-only-done-jobs` | SYM_OFF_1 states | SYM_ON_1 states | F1 |
-| `failed-batch-has-a-failed-job` | SYM_OFF_2 states | SYM_ON_2 states | F2 |
+| `completed-batch-has-only-done-jobs` | 364 states | 157 states | 2.3 |
+| `failed-batch-has-a-failed-job` | 276 states | 127 states | 2.2 |
 
 ### Where the states grew
 
@@ -493,8 +493,9 @@ built (`check/related.rs`):
   exist). The row it acts on is the one its filter's foreign key names, or
   any row. A write the IR cannot tell the effect of (a bulk write, one that
   changes a foreign key, a total whose old value it does not know) makes the
-  number any value. A write that changes no number leaves the model, and so
-  does a test of what it matched.
+  number any value; one that sets the foreign key acts on any row, not the
+  one its filter names. A write that changes no number leaves the model,
+  and so does a test of what it matched.
 - **A `count` or `aggregate({ _sum })`** whose filter counts exactly the
   rows of one term (its foreign key, then the status and enum filters
   only) reads that term's number from the row its foreign key names. It
@@ -502,9 +503,15 @@ built (`check/related.rs`):
   transaction whose snapshot may be older than the statement
   (`repeatable_read`, `snapshot`, unknown), or one the extractor could not
   read whole, is a number nobody knows: the tests on it are opaque.
-- **Other statements on related rows** (reads, locks on them) leave the
-  model; code the extractor cannot follow on them may set any value, a
-  havoc of the promise's row.
+- **Other statements on related rows** stay as statements on an entity the
+  model does not hold: a read's values and a count no term stands for are
+  any value, chosen again in each iteration of the loop the read is in.
+  Locks on related rows are left out. Code the extractor cannot follow on
+  them may set any value, a havoc of the promise's row.
+- **One key per model.** The terms of one promise over rows of one model
+  tie them by one foreign key (`transfer.fromId` and `transfer.toId` in one
+  promise is an error at its line): the numbers live on the row that key
+  names.
 
 Two things differ from a write of the promise's row, and both come from
 the database locking the related row and not the promise's row:
