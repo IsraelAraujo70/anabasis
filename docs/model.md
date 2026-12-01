@@ -235,6 +235,44 @@ rules above with these changes.
   A comparison (`cmp`) is evaluated on these values; one on a field of a read
   that found no row is false, one on a read of a row that may not be the
   tracked one is opaque.
+- **Decimals.** A promise over a `Decimal` field (`w.balance.gte(0)`)
+  counts in units of the column: a `Decimal(19, 4)` value is an integer
+  number of `0.0001`, which Postgres adds and subtracts exactly, so every
+  rule above applies unchanged, the range included (it counts units). Every
+  literal is converted to units: `0.5` is 5000. Sums and differences
+  (`.plus`, `.minus`) are computed exactly. A promise names fields of
+  one scale (an `Int` counts as 0), so its model has one unit; a literal of
+  the promise that is not a whole number of it is an error at its
+  file:line, and one in the code (`0.00001`) cannot be held: a test on it
+  goes both ways, a value made from it is any value, and a note names it.
+  Values are whole units: an input with more places than the column is
+  rounded by Postgres when written, while a test in the code sees it
+  unrounded, and the model does not follow that. The finest unit is
+  `0.000001`: a column that keeps more places (Prisma's default
+  `Decimal(65, 30)`) is counted in millionths, so real amounts stay within
+  TLC's 32-bit integers, and finer values are the same bound. A `numeric`
+  with no scale (`@db.Decimal` with no arguments) keeps every place, and a
+  promise naming one is an error. A model holds at most 10^9 units (TLC
+  computes with 32-bit integers): a literal past that in the code is any
+  value, named in a note; in a promise it is an error; in a trace the
+  statement cannot be told. Every report of such a model says so.
+- **NaN.** A Decimal may be NaN (`new Prisma.Decimal('NaN')`), and
+  Postgres stores it. In a decimal model every number may be NaN: every
+  Decimal.js comparison with it is false (`.eq` included, so `.isFinite()`
+  is `x = x`), a sum with it is NaN, and a write's filter compares it as
+  Postgres does (NaN equals NaN and is greater than every number). Without
+  this, case 27's fixed twin would pass while `withdraw(id, 'NaN')` leaves
+  a NaN balance; its twins test `isFinite` for that reason. `<` and `===`
+  on a Decimal.js object compare its text or its reference, never its
+  number, so such a test is opaque. In a project that tracks no decimal
+  field, the models have no NaN, so every Decimal.js test is opaque; in
+  one that does, every promise's model has NaN, an `Int` promise's
+  included. Infinity is not in the model: Postgres refuses to store it in
+  a column with a scale, so it only reaches tests and sums that write
+  nothing (`amt.minus(amt)` is NaN, not 0), which the model does not
+  follow. Sign only was not enough: after `balance.lt(amount)` and
+  `{ decrement: amount }`, positive minus positive can have any sign, so
+  the fixed twin of case 27 would be a false alarm.
 - **Writes.** A write's `match` is tested on the row as the writer finds it
   (once it may take the row's lock: Postgres tests the filter again on the
   row it then finds), and its `add`, `sub` and `set` apply to that row. A
@@ -744,6 +782,18 @@ returns a count, which gives the outcome and, for a status literal in its
 missed. The model's own variables (`known`, `pc`, the committed copy) are not
 observed: they follow from the steps.
 
+**Decimal values in a trace** are written as text (`"10.5"`), and read into
+the model's units exactly; a value that is not a whole number of them is
+never rounded: its statement cannot be told, and the verdict is
+inconclusive. Real amounts are large in units (`10.50` is 105000 units of
+`0.0001`), so conform counts in a coarser unit when it can: the greatest
+common divisor of every value the trace shows, provided every literal of
+the model and its promise is a whole number of it (case 27 counts units of
+`10.50`). The model is linear (sums, differences, comparisons), so a run in
+that unit is a run of the model divided; the coarser model has fewer runs,
+not more, so this can make a trace fail to conform, never conform falsely.
+The report says the unit it used.
+
 **What differs from the model `check` runs.** Only two things, neither of
 which adds or removes a step. The tracked row may start in any state, absent
 included: a row a test inserted is not code under test. And the bounds are
@@ -860,6 +910,9 @@ Where the model says more than the code does (false alarms):
 
 Where the model may say less (a pass that is not a proof):
 
+- A decimal model follows values on the column's grid only: an input with
+  more places, rounded by the database on write, is not followed (the
+  report says so).
 - A pass under `assume(p, 'honest')` holds for an honest provider whose
   outcome is decided once, and whose callbacks carry one of its declared
   outcomes: a provider that fails an attempt and charges on the next, or

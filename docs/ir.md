@@ -1,4 +1,4 @@
-# IR, version 9
+# IR, version 10
 
 The version is the `ir` field; when it goes up is in
 [`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
@@ -86,18 +86,39 @@ part each adapter supplies.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
 
-## What changed from v8, and why
+## What changed from v9, and why
 
 Promises about a step and about a row's past (#43). Added fields only: every
-v8 IR reads the same, with `"ir"` bumped (readers deny unknown fields).
+v9 IR reads the same, with `"ir"` bumped (readers deny unknown fields).
 
-| v8 | v9 | Why |
+| v9 | v10 | Why |
 |---|---|---|
-| `"ir": 8` | `"ir": 9` | the shape grew |
+| `"ir": 9` | `"ir": 10` | the shape grew |
 | a promise is about the row at every moment | `"kind": "step"` (absent means `always`): about every step that changes the committed row | `step<Row>(name, (before, after) => ...)` in `anabasis.promises.ts` |
 | a field term's `row` names one of two rows | in a step, `"row": "before" \| "after"` | a step names the row before and after it |
 | `holds` has `cmp`, `not`, `and`, `or` and provider terms | also `{"ever": e}`: `e` held on the committed row at some moment since the create, up to the moment the enclosing expression is about; fields inside name that moment's row | the row's past, without a variable in the code |
 | `fields` are the `Int` fields promises name | also the `Int` fields the `where` of a write tests, when the write changes the status or a field of an entity a promise names, until the set closes | that filter decides what the promise sees (corpus case 35) |
+
+## What changed from v8, and why
+
+Promises over money speak of `Decimal` columns (#38, corpus case
+`27-wallet-decimal`). These are additions: every v8 IR is a v9 IR with
+the version changed.
+
+1. **Decimal fields.** An entry of `fields` may be `{"name", "at", "type":
+   "decimal", "scale"}`: a decimal column that keeps `scale` places. An
+   integer field has neither key. The model counts a decimal's values as
+   integers in units of `10^-scale` ([model.md](model.md#user-promises)),
+   which Postgres adds and subtracts exactly.
+2. **Decimal literals.** A literal that is not an integer is `{"dec":
+   "10.5"}`, exact and canonical (no trailing zero, no exponent), wherever
+   an integer may be: a value, a `match`, a `set`, a promise term. It is
+   not written in units: a literal compared only with an input has no
+   column to take a scale from, so the model, which knows the unit it
+   counts, converts it. An integer stays an integer.
+3. **Sums and differences.** A value may be `{"plus": [a, b]}` or
+   `{"minus": [a, b]}` (Decimal.js `.plus`, `.minus`; `.negated()` is
+   `{"minus": [0, a]}`), followed exactly wherever a value goes.
 
 ## What changed from v7, and why
 
@@ -273,7 +294,7 @@ criterion.
    with no status enum: `status` is `null` and `states` is empty, and the five
    built-in promises do not apply to it.
 3. **`fields` on every entity**: the `Int` fields some promise names (and,
-   since v9, those a write's filter tests when the write changes what a
+   since v10, those a write's filter tests when the write changes what a
    promise names). Only these numbers are in the IR. A write that touches one of them (and not the
    status) is a `write` with no `to`; a create says the value of each.
 4. **Integers in conditions and filters.** A comparison of integers the IR
@@ -357,7 +378,8 @@ changed from v6"), in schema order (left out when empty); `fields` lists the
 fields besides the status some promise names (and every required integer of
 an entity a lease names), in schema order (left out when empty): `{ "name",
 "at" }` for an integer, plus `"enum"` (the type's name) and `"values"` (in
-order) for an enum; `times` lists the time fields a lease names, in schema
+order) for an enum, or `"type": "decimal"` and `"scale"` for a decimal that
+keeps `scale` places; `times` lists the time fields a lease names, in schema
 order (left out when empty); `relations` lists its foreign keys to other
 entities (see "What changed from v7").
 
@@ -370,7 +392,8 @@ of a promise over two different rows. `holds` is `{"cmp": [a, op, b]}`,
 `{"not": e}`, `{"and": [...]}`, `{"or": [...]}` or `{"ever": e}`, where a
 term is `{"field": "<name>"}` (the status, a tracked field or a relation;
 with `"row"`, on that row: one of `rows`, or in a step, outside `ever`,
-`"before"` or `"after"`), an integer, or a status or enum value name, and
+`"before"` or `"after"`), an integer, a decimal literal (`{"dec": "0.5"}`),
+or a status or enum value name, and
 `op` is one of `=`, `!=`, `<`, `<=`, `>`, `>=` (the status and an enum field
 are compared with one of their values, or with themselves on the other row
 of a step or of a promise over two rows, by `=` and `!=` only, and a
@@ -463,9 +486,11 @@ Every operation also has `at`, and `via` when it was inlined.
   a value (left out when empty).
 - `to` is a status or `"unknown"`; a write that leaves the status alone has
   none (it is in the IR for a tracked field it sets).
-- A **value** is an integer, or a name (see below) of an integer: an input
+- A **value** is a number: an integer, a decimal literal (`{"dec":
+  "10.5"}`), a sum or difference of two values (`{"plus": [a, b]}`,
+  `{"minus": [a, b]}`), or a name (see below) of a number: an input
   (`"qty"`, `"body.amount"`), a tracked field of a read (`"product.stock"`)
-  or of an element of a list the IR does not track. `"?"` is any integer. A
+  or of an element of a list the IR does not track. `"?"` is any value. A
   value of an enum field is `{ "label": "<value>" }`, or the name of such a
   field of a read (`"entry.type"`).
 - `set` on a `create` gives every tracked field of the new row its value:
@@ -695,6 +720,12 @@ TypeScript:
 | a `model` with a field `status` typed by an `enum` | an entity; `status` names the field and the enum, `states` its values, `default` its `@default` |
 | a `model` a user promise names | an entity (with `status: null` when it has no status enum) |
 | `Int` fields a user promise names | `fields` |
+| `Decimal` fields a user promise names | `fields` with `"type": "decimal"` and the `scale` of `@db.Decimal(p, s)` (`@db.Money`: 2; none: Prisma's `Decimal(65, 30)`); `@db.Decimal` with no arguments has no scale, and a promise naming it is an error |
+| `new Prisma.Decimal(x)`, `Prisma.Decimal(x)` | the value `x`; a decimal string or number is a literal |
+| `.lt`, `.lte`, `.gt`, `.gte`, `.eq` and their long names on a tracked `Decimal` field or a `Prisma.Decimal`; `.isZero()`; `.isFinite()`, `.isNaN()` | `cmp` (`isZero`: `= 0`; `isFinite`: `x = x`, false only on NaN; `isNaN` its negation). `.isNegative()` and `.isPositive()` are `"opaque"`: Decimal.js calls `-0` negative, and the model has one zero |
+| `<`, `===` and the other JavaScript comparisons on a Decimal.js object | `"opaque"`: they compare its text or its reference, never its number |
+| `.plus` / `.add`, `.minus` / `.sub`, `.negated()` of two numbers the IR can name | `{"plus": [a, b]}`, `{"minus": [a, b]}` (`negated`: `{"minus": [0, a]}`) |
+| any other Decimal.js method (`.mul`, `.div`, `.mod`, `.abs`, `.toDecimalPlaces`, ...), `Number(d)` | a value the extractor does not follow: `"?"` with an `uncovered` entry where a write uses it, `"opaque"` in a test |
 | `enum` fields (not the status) a user promise names | `fields`, with `enum` and `values` |
 | a `DateTime` field a lease names | `times`; every required `Int` field of its model in `fields` |
 | `new Date()`, `Date.now()`, `getTime()` of a field in `times` | the clock and a stamp, in `set` (`{"now": true}`) and `elapsed` |
@@ -702,7 +733,7 @@ TypeScript:
 | `@id` / `@unique` fields with no default that every create sets, in its own `data`, to a call of `v4` or `v7` from `uuid`, `randomUUID` from `node:crypto` or `crypto`, `nanoid` from `nanoid`, `ulid` from `ulid` or `createId` from `@paralleldrive/cuid2` | `generated` (not through a variable, a parameter or a function of the project: the run may hold the id before the create) |
 | optional `@unique` fields with no default that no create sets | `set_later`, unless `data` the extractor cannot see into, raw SQL that writes the table or `havoc` may give them a value, or a lookup other than a unique `where` (`findFirst`, `updateMany`, ...) filters on them |
 | `where.status` set to a read's `status` (`status: order.status`, or `equals`) | `where: {"same_as": "order"}` |
-| `create`, the `create` part of `upsert` | `create`; `set` from `data`, else an integer `@default`, else `"?"` |
+| `create`, the `create` part of `upsert` | `create`; `set` from `data` (a `Decimal` field also takes a decimal string), else a numeric `@default`, else `"?"` |
 | `findUnique(OrThrow)`, `findFirst(OrThrow)` | `read` (`on_no_match`: `throw` for the `OrThrow` forms, else `noop`) |
 | `findMany`, when a loop walks it | `read_many` |
 | `update`, `updateMany`, the `update` part of `upsert` | `write` (`on_no_match`: `throw` for `update`, `noop` for `updateMany`) |
@@ -755,7 +786,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 9,
+  "ir": 10,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -862,7 +893,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 9,
+  "ir": 10,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],

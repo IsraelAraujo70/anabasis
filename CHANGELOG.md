@@ -11,11 +11,11 @@ a change to a format's version is always listed here, under **Formats**.
 
 **Formats**
 
-- IR **v9** (on top of #39's v8): a promise may have `"kind": "step"` (every step that changes
+- IR **v10** (on top of #38's v9): a promise may have `"kind": "step"` (every step that changes
   the committed row), a field term in a step names `"row": "before"` or
   `"after"`, and `holds` gains `{"ever": e}` (the row's past). `fields` also
   holds the `Int` fields a write's filter tests when the write changes what
-  a promise names. See [`ir.md`](docs/ir.md#what-changed-from-v8-and-why).
+  a promise names. See [`ir.md`](docs/ir.md#what-changed-from-v9-and-why).
 
 **Added**
 
@@ -23,6 +23,24 @@ a change to a format's version is always listed here, under **Formats**.
   `anabasis.promises.ts`, checked with one history boolean per `ever`, only
   in the models that use it ([how](docs/model.md#steps-and-history)).
 - Corpus case `35-job-step-history`.
+
+### v1.x, `Decimal` fields in promises (#38)
+
+**Formats**
+
+- IR **v9**: an entry of `fields` may be a decimal, `{"name", "at",
+  "type": "decimal", "scale"}`, and a value or a promise term may be a
+  decimal literal, `{"dec": "10.5"}`, exact, or a sum or difference,
+  `{"plus": [a, b]}` / `{"minus": [a, b]}`. See
+  [`ir.md`](docs/ir.md#what-changed-from-v8-and-why).
+
+**Added**
+
+- Promises over `Decimal` fields (`w.balance.gte(0)`), checked on scaled
+  integers; Decimal.js comparisons, `.plus`, `.minus`, `.negated()` and
+  `new Prisma.Decimal(x)` in the code; conform reads decimals exactly and
+  counts in the coarsest unit the trace allows; corpus case
+  `27-wallet-decimal`.
 
 ### v1.x, several rows, foreign keys and symmetry (#39, #23)
 

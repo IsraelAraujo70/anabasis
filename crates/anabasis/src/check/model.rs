@@ -126,6 +126,17 @@ pub struct Model {
     pub follow: (i64, i64),
     /// Literals the range could not be widened to.
     pub beyond: Vec<i64>,
+    /// The unit values count: `10^-scale`, the finest scale of the decimal
+    /// fields it tracks (0 when it tracks only integers), times `step`
+    /// (1, except in conform: see `conform::check_row`).
+    pub scale: u32,
+    pub step: i64,
+    /// It tracks a decimal field: every number may also be NaN (see
+    /// [`NAN`]).
+    pub decimal: bool,
+    /// Decimal literals of the code that are not a whole number of units:
+    /// tests on them are opaque and values made from them any value.
+    pub off_grid: Vec<String>,
     /// In enum order.
     pub states: Vec<String>,
     pub terminal: BTreeSet<String>,
@@ -279,6 +290,9 @@ pub enum NExpr {
     },
     /// Any value in the range.
     Any,
+    /// `a + b` and `a - b`, exact; never with `Any` inside.
+    Plus(Box<[NExpr; 2]>),
+    Minus(Box<[NExpr; 2]>),
     /// Any id.
     AnyId,
     /// A relation of another entity's row, through `ref_fns[func]`.
@@ -289,8 +303,17 @@ pub enum NExpr {
 }
 
 impl NExpr {
+    /// Every operand, recursively, sums included.
+    pub fn atoms(&self) -> Vec<&NExpr> {
+        match self {
+            NExpr::Plus(ab) | NExpr::Minus(ab) => ab.iter().flat_map(NExpr::atoms).collect(),
+            other => vec![other],
+        }
+    }
+
     fn fields(&self, out: &mut BTreeSet<String>) {
         match self {
+            NExpr::Plus(ab) | NExpr::Minus(ab) => ab.iter().for_each(|e| e.fields(out)),
             NExpr::Input(f) => {
                 out.insert(f.clone());
             }
@@ -554,12 +577,51 @@ pub fn compile(
     target: Target<'_>,
     rows: u32,
 ) -> Model {
-    compile_with(ir, entity, instances, values, target, rows, false)
+    compile_in(ir, entity, instances, values, target, rows, 1)
 }
 
-/// The same model, for a user promise, with only the fields it names: the
-/// fields only a filter brings in (see `promise_fields`) are left out, and
-/// those filters with them, which only adds behaviours.
+impl Model {
+    /// The unit its values count.
+    pub fn unit(&self) -> Unit {
+        Unit {
+            scale: self.scale,
+            step: self.step,
+        }
+    }
+}
+
+/// A Decimal may be NaN: `new Prisma.Decimal('NaN')` is one, every
+/// Decimal.js comparison with it is false, arithmetic with it gives NaN,
+/// and Postgres stores it in a `numeric` column. A decimal model holds it
+/// as this integer, which no range reaches (TLC's integers are 32-bit).
+pub const NAN: i64 = -2_000_000_000;
+
+/// The unit a model counts in: `step` units of `10^-scale`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unit {
+    pub scale: u32,
+    pub step: i64,
+}
+
+impl Unit {
+    /// An integer literal in this unit, when it is a whole number of it.
+    pub fn int(self, n: i64) -> Option<i64> {
+        crate::ir::scaled(n, self.scale).and_then(|u| self.of_units(u))
+    }
+
+    /// A decimal literal in this unit, when it is a whole number of it.
+    pub fn dec(self, d: &crate::ir::Dec) -> Option<i64> {
+        d.units(self.scale).and_then(|u| self.of_units(u))
+    }
+
+    fn of_units(self, u: i64) -> Option<i64> {
+        (u % self.step == 0).then(|| u / self.step)
+    }
+}
+
+/// The same model as [`compile`], for a user promise, with only the fields
+/// it names: the fields only a filter brings in (see `promise_fields`) are
+/// left out, and those filters with them, which only adds behaviours.
 pub fn compile_named_only(
     ir: &Ir,
     entity: &Entity,
@@ -568,9 +630,25 @@ pub fn compile_named_only(
     target: Target<'_>,
     rows: u32,
 ) -> Model {
-    compile_with(ir, entity, instances, values, target, rows, true)
+    compile_with(ir, entity, instances, values, target, rows, 1, true)
 }
 
+/// [`compile`], counting values in `step` units of the finest decimal
+/// scale: only conform uses a step other than 1, and only when every
+/// literal of the model is a whole number of steps.
+pub fn compile_in(
+    ir: &Ir,
+    entity: &Entity,
+    instances: u32,
+    values: (i64, i64),
+    target: Target<'_>,
+    rows: u32,
+    step: i64,
+) -> Model {
+    compile_with(ir, entity, instances, values, target, rows, step, false)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compile_with(
     ir: &Ir,
     entity: &Entity,
@@ -578,12 +656,22 @@ fn compile_with(
     values: (i64, i64),
     target: Target<'_>,
     rows: u32,
+    step: i64,
     named_only: bool,
 ) -> Model {
     let status_field = entity.status.as_ref().map(|s| s.field.clone());
+    // A project with a decimal field has Decimal.js values in its code,
+    // which may be NaN whatever the promise names (an input tested with
+    // `isFinite`, say). One with none has its Decimal.js tests opaque
+    // (`extract::interp`).
+    let decimal_project = ir
+        .entities
+        .iter()
+        .any(|e| e.fields.iter().any(|f| f.scale.is_some()));
+    let mut decimal = false;
     let mut sliced = Vec::new();
-    let (promise, nums, lease) = match target {
-        Target::Status => (None, Vec::new(), None),
+    let (promise, nums, lease, scale) = match target {
+        Target::Status => (None, Vec::new(), None, 0),
         Target::Promise(UserPromise {
             name,
             kind,
@@ -598,30 +686,37 @@ fn compile_with(
             } else {
                 promise_fields(ir, entity, holds)
             };
-            sliced = entity
-                .fields
-                .iter()
-                .filter(|f| named.contains(&f.name) && !own.contains(&f.name))
-                .map(|f| f.name.clone())
-                .collect();
-            let nums = entity
+            let tracked: Vec<_> = entity
                 .fields
                 .iter()
                 .filter(|f| named.contains(&f.name))
+                .collect();
+            let scale = tracked
+                .iter()
+                .filter_map(|f| f.scale)
+                .max()
+                .map_or(0, crate::ir::unit_scale);
+            decimal = decimal_project;
+            sliced = tracked
+                .iter()
+                .filter(|f| !own.contains(&f.name))
                 .map(|f| f.name.clone())
                 .collect();
+            let nums = tracked.iter().map(|f| f.name.clone()).collect();
             let status_field = status_field.filter(|f| named.contains(f));
+            // The `ever`s of the expression the model checks, in its unit.
+            let holds = in_units(holds, Unit { scale, step });
             let mut evers = Vec::new();
             holds.evers(&mut evers);
             let promise = PromiseModel {
                 name: name.clone(),
                 kind: *kind,
                 rows: rows.clone(),
-                holds: Some(holds.clone()),
+                holds: Some(holds),
                 evers,
                 status_field,
             };
-            (Some(promise), nums, None)
+            (Some(promise), nums, None, scale)
         }
         // A lease's model keeps the status and every integer field, which
         // the filters that fence a takeover compare with, and the time
@@ -657,7 +752,15 @@ fn compile_with(
                 evers: Vec::new(),
                 status_field,
             };
-            (Some(promise), nums, Some(lease))
+            // The lease's time field holds a level, which NaN must not
+            // reach: a lease's model has no NaN (`docs/model.md`, Limits).
+            let scale = entity
+                .fields
+                .iter()
+                .filter_map(|f| f.scale)
+                .max()
+                .map_or(0, crate::ir::unit_scale);
+            (Some(promise), nums, Some(lease), scale)
         }
     };
     let status_tracked = match &promise {
@@ -750,6 +853,7 @@ fn compile_with(
         promise: promise.is_some(),
         status: status_tracked,
         nums: &nums,
+        unit: Unit { scale, step },
         refs: &refs,
         multi: rows > 1,
         enums: &enums,
@@ -843,15 +947,24 @@ fn compile_with(
             widen(values, &lits)
         }
     };
+    let off_grid = if promise.is_some() {
+        off_grid(ir, Unit { scale, step })
+    } else {
+        Vec::new()
+    };
     Model {
         entity: entity.name.clone(),
         promise,
+        off_grid,
         lease,
         nums,
         sliced,
         values,
         follow: values,
         beyond,
+        scale,
+        step,
+        decimal,
         has_inputs,
         terminal,
         tables,
@@ -1004,6 +1117,8 @@ struct Mode<'m> {
     status: bool,
     /// The numeric fields tracked.
     nums: &'m [String],
+    /// The unit values count (see `Model::scale`).
+    unit: Unit,
     /// The relations tracked (several rows only).
     refs: &'m [String],
     /// Several rows.
@@ -1628,10 +1743,26 @@ impl<'m> ProcCompiler<'m> {
     /// The integer a value of the IR is in this variant.
     fn nexpr(&mut self, val: &Val, assign: &Assign) -> NExpr {
         let name = match val {
-            Val::Int(n) => return NExpr::Lit(*n),
+            Val::Int(n) => {
+                return self.mode.unit.int(*n).map_or(NExpr::Any, NExpr::Lit);
+            }
+            Val::Dec { dec } => return self.mode.unit.dec(dec).map_or(NExpr::Any, NExpr::Lit),
             // A label without the field it is a value of: any value.
             Val::Label { .. } => return NExpr::Any,
             Val::Name(n) if n == "?" => return NExpr::Any,
+            Val::Plus { plus: ab } | Val::Minus { minus: ab } => {
+                let a = self.nexpr(&ab[0], assign);
+                let b = self.nexpr(&ab[1], assign);
+                if a == NExpr::Any || b == NExpr::Any {
+                    return NExpr::Any;
+                }
+                let ab = Box::new([a, b]);
+                return if matches!(val, Val::Plus { .. }) {
+                    NExpr::Plus(ab)
+                } else {
+                    NExpr::Minus(ab)
+                };
+            }
             Val::Name(n) => n,
             // Instants are not integers.
             Val::Now(_) | Val::Null => return NExpr::Any,
@@ -3376,6 +3507,87 @@ fn widen(declared: (i64, i64), lits: &[i64]) -> ((i64, i64), Vec<i64>) {
     ((lo, hi), beyond.into_iter().collect())
 }
 
+/// The promise with its literals in units of `10^-scale`. The promises
+/// file only accepts literals that are whole units of the fields they
+/// compare with (`promises.rs`), so nothing is lost.
+fn in_units(e: &Expr, unit: Unit) -> Expr {
+    use crate::ir::Term;
+    let term = |t: &Term| match t {
+        Term::Int(n) => Term::Int(
+            unit.int(*n)
+                .expect("checked by the promises file or conform"),
+        ),
+        Term::Dec { dec } => Term::Int(
+            unit.dec(dec)
+                .expect("checked by the promises file or conform"),
+        ),
+        other => other.clone(),
+    };
+    match e {
+        Expr::Cmp { left, op, right } => Expr::Cmp {
+            left: term(left),
+            op: *op,
+            right: term(right),
+        },
+        Expr::Outcome { .. } => e.clone(),
+        Expr::Not(e) => Expr::Not(Box::new(in_units(e, unit))),
+        Expr::Ever(e) => Expr::Ever(Box::new(in_units(e, unit))),
+        Expr::And(es) => Expr::And(es.iter().map(|e| in_units(e, unit)).collect()),
+        Expr::Or(es) => Expr::Or(es.iter().map(|e| in_units(e, unit)).collect()),
+    }
+}
+
+/// Whether every literal of a promise is a whole number of units of
+/// `10^-scale`.
+pub fn promise_fits(e: &Expr, unit: Unit) -> bool {
+    use crate::ir::Term;
+    match e {
+        Expr::Cmp { left, right, .. } => [left, right].into_iter().all(|t| match t {
+            Term::Int(n) => unit.int(*n).is_some(),
+            Term::Dec { dec } => unit.dec(dec).is_some(),
+            _ => true,
+        }),
+        Expr::Outcome { .. } => true,
+        Expr::Not(e) | Expr::Ever(e) => promise_fits(e, unit),
+        Expr::And(es) | Expr::Or(es) => es.iter().all(|e| promise_fits(e, unit)),
+    }
+}
+
+/// Every literal of the processes that is not a whole number of units
+/// of `10^-scale` (or does not fit): the model cannot hold it.
+fn off_grid(ir: &Ir, unit: Unit) -> Vec<String> {
+    fn walk(v: &serde_json::Value, unit: Unit, out: &mut BTreeSet<String>) {
+        match v {
+            serde_json::Value::Object(o) => {
+                if let (1, Some(Ok(d))) = (
+                    o.len(),
+                    o.get("dec")
+                        .map(|d| serde_json::from_value::<crate::ir::Dec>(d.clone())),
+                ) {
+                    if unit.dec(&d).is_none() {
+                        out.insert(d.as_str().to_owned());
+                    }
+                    return;
+                }
+                o.values().for_each(|v| walk(v, unit, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, unit, out)),
+            serde_json::Value::Number(n) => {
+                if let Some(n) = n.as_i64()
+                    && unit.int(n).is_none()
+                {
+                    out.insert(n.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    let processes = serde_json::to_value(&ir.processes).expect("IR serializes");
+    walk(&processes, unit, &mut out);
+    out.into_iter().collect()
+}
+
 fn promise_ints(e: &Expr, out: &mut Vec<i64>) {
     match e {
         Expr::Cmp { left, right, .. } => {
@@ -3442,8 +3654,10 @@ fn promise_fields(ir: &Ir, entity: &Entity, holds: &Expr) -> BTreeSet<String> {
 /// The integer literals of a process's statements and tests.
 fn proc_ints(proc: &Proc, out: &mut Vec<i64>) {
     let mut push = |e: &NExpr| {
-        if let NExpr::Lit(n) = e {
-            out.push(*n);
+        for a in e.atoms() {
+            if let NExpr::Lit(n) = a {
+                out.push(*n);
+            }
         }
     };
     for s in &proc.stmts {
