@@ -7,6 +7,17 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### v1.x, locks on a parent row (#36)
+
+**Added**
+
+- `FOR UPDATE` of a parent row through a required foreign key read from an
+  entity's row (`payout.transferId`) is kept as a lock on a key, so writes
+  of a child's status that all lock its parent first are no longer reported
+  as races; `conform` reads such a lock as a step of that row. Not when code
+  may change the foreign key, or when it may be null. Corpus case
+  `48-payout-parent-lock`. No format changed.
+
 ### v1.x, promises over related rows (#40)
 
 **Formats**

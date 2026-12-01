@@ -1090,7 +1090,9 @@ Where the model says more than the code does (false alarms):
   is still checked.
 - `known` keeps every test of the run: a run that tests one status, sees the
   row change, reads it again and tests another, can look stale.
-- Locks on another entity's row are left out (except in a model of several
+- Locks on another entity's row are left out (except a lock on the parent
+  of the tracked row through a required foreign key nothing changes, which
+  the extractor turns into a key lock, and in a model of several
   rows, by id), so writes they serialize are interleaved anyway.
 - The variants of a process are independent choices: two names that are the
   same row in the code can be different rows in the model.

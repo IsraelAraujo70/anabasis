@@ -331,6 +331,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .unwrap_or_else(|| super::interp::lower_first(&name));
                 let bind = self.new_bind(BindKind::Read, Some(entity), Some(base), None);
                 self.binds[bind].whole_row = whole_row(&arg);
+                self.binds[bind].row = Some(row.clone());
                 let on_no_match = if method.ends_with("OrThrow") {
                     OnNoMatch::Throw
                 } else {
@@ -425,6 +426,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let related = self.related_filters(entity, &get("where"));
                 let data = get("data");
                 self.nested_writes(span, model, &data);
+                self.note_moved_keys(entity, &data);
                 let to = self.data_status(entity, &data, span);
                 let mut set = self.data_nums(entity, &data, span);
                 set.extend(self.data_rels(entity, &data, span));
@@ -496,6 +498,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.created_with(entity, &create);
                 self.nested_writes(span, model, &create);
                 self.nested_writes(span, model, &update);
+                self.note_moved_keys(entity, &update);
                 let status = match self.data_status(entity, &create, span) {
                     None => CreateStatus::Default,
                     Some(To::State(s)) => CreateStatus::State(s),
@@ -1479,6 +1482,38 @@ impl<'p, 'a> Extractor<'p, 'a> {
             _ => {
                 ent.set_later.clear();
                 Vec::new()
+            }
+        }
+    }
+
+    /// The foreign keys of an existing row a write's `data` may change: set
+    /// directly, or through the relation (`connect`, `disconnect`, ...).
+    /// `data` the extractor cannot see into may change any.
+    fn note_moved_keys(&mut self, entity: usize, data: &Value<'a>) {
+        let model = &self.p.schema.models[self.ents[entity].model];
+        match data {
+            Value::Object(o) if !o.opaque => {
+                let moved: Vec<String> = model
+                    .relations()
+                    .into_iter()
+                    .filter(|(fk, ..)| {
+                        !matches!(o.get(&fk.name), Value::Undefined)
+                            || model.fields.iter().any(|f| {
+                                f.relation
+                                    .as_ref()
+                                    .is_some_and(|(fks, _)| fks.contains(&fk.name))
+                                    && !matches!(o.get(&f.name), Value::Undefined)
+                            })
+                    })
+                    .map(|(fk, ..)| fk.name.clone())
+                    .collect();
+                for fk in moved {
+                    self.moved_keys.insert((entity, Some(fk)));
+                }
+            }
+            Value::Undefined => {}
+            _ => {
+                self.moved_keys.insert((entity, None));
             }
         }
     }

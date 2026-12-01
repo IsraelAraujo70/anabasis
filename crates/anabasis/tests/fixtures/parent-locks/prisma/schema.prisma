@@ -1,0 +1,72 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Status {
+  OPEN
+  DONE
+}
+
+// The parent: no status, no promise.
+model Folder {
+  id    String @id @default(uuid())
+  docs  Doc[]
+  notes Note[]
+  cards Card[]
+  memos Memo[]
+  slips Slip[]
+  tags  Tag[]
+}
+
+// A required foreign key nothing changes: its lock is kept.
+model Doc {
+  id       String @id @default(uuid())
+  folderId String
+  folder   Folder @relation(fields: [folderId], references: [id])
+  status   Status @default(OPEN)
+}
+
+// An optional foreign key: null names no row, and the lock locks nothing.
+model Note {
+  id       String  @id @default(uuid())
+  folderId String?
+  folder   Folder? @relation(fields: [folderId], references: [id])
+  status   Status  @default(OPEN)
+}
+
+// A write moves it to another folder.
+model Card {
+  id       String @id @default(uuid())
+  folderId String
+  folder   Folder @relation(fields: [folderId], references: [id])
+  status   Status @default(OPEN)
+}
+
+// `connect` moves it to another folder.
+model Memo {
+  id       String @id @default(uuid())
+  folderId String
+  folder   Folder @relation(fields: [folderId], references: [id])
+  status   Status @default(OPEN)
+}
+
+// Raw SQL updates its table: it may move the row.
+model Slip {
+  id       String @id @default(uuid())
+  folderId String
+  folder   Folder @relation(fields: [folderId], references: [id])
+  status   Status @default(OPEN)
+}
+
+// Code the extractor cannot follow (a `deleteMany`) touches it.
+model Tag {
+  id       String @id @default(uuid())
+  folderId String
+  folder   Folder @relation(fields: [folderId], references: [id])
+  status   Status @default(OPEN)
+}
