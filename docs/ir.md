@@ -86,6 +86,28 @@ part each adapter supplies.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
 
+## What changed from v13, and why
+
+Unique keys enter the model (#41, corpus case `32-refund-unique`). These
+are additions: every v13 IR is a v14 IR with the version changed.
+
+1. **`keys` on an entity** whose rows some promise counts or totals
+   (`rows<Child>`): the unique keys of the model a create may collide on,
+   each as the list of its fields, in schema order (`@id` and `@unique`
+   fields, then `@@id` and `@@unique` as written). A key made only of
+   `generated` fields is left out: no two creates draw the same value. Left
+   out when empty. The model uses a key that is the foreign key alone
+   (`@@unique([refundId])`): then at most one related row exists per
+   promise row ([model.md](model.md#unique-keys)).
+2. **`on_conflict` on a `create`**: `"skip"` for `createMany({ ...,
+   skipDuplicates: true })`, which inserts nothing when a key of the row is
+   taken and goes on; left out for `"throw"`, a create that fails then.
+3. **`createMany`** whose `data` the extractor sees whole (an array of
+   objects written out, or one object) is one `create` per row, in order,
+   at the call; any other `data` stays `havoc`, as before.
+4. A key of one field written `@@unique([f])` or `@@id([f])` names a row as
+   `@unique` does (a `row` may be `{"f": ...}`).
+
 ## What changed from v12, and why
 
 A promise may now filter, total and test the rows of another model tied
@@ -481,7 +503,9 @@ an entity a lease names), in schema order (left out when empty): `{ "name",
 order) for an enum, or `"type": "decimal"` and `"scale"` for a decimal that
 keeps `scale` places; `times` lists the time fields a lease names, in schema
 order (left out when empty); `relations` lists its foreign keys to other
-entities (see "What changed from v7").
+entities (see "What changed from v7"); `keys`, on an entity whose rows a
+promise counts or totals, lists the unique keys a create may collide on
+(see "What changed from v13").
 
 **Promise**: `{ "name", "entity", "at", "rows", "holds" }`, from
 `anabasis.promises.ts`. `rows` (left out for a promise on one row) names
@@ -581,7 +605,7 @@ tables below give the details.
 
 | `op` | Fields | Meaning | v1 source |
 |---|---|---|---|
-| `create` | `entity`, `status`: `{ "default": true }`, a status, or `"unknown"`; `set`; `tags` (an outbox row's text fields a delivery filters on, set to a literal) | inserts one row | Prisma `create`, `upsert` |
+| `create` | `entity`, `status`: `{ "default": true }`, a status, or `"unknown"`; `set`; `tags` (an outbox row's text fields a delivery filters on, set to a literal); `on_conflict`: `"skip"`, or left out for `"throw"` | inserts one row; when a unique key of it is taken, fails or (with `"skip"`) inserts nothing and goes on | Prisma `create`, `upsert`, `createMany` (one per row) |
 | `read` | `entity`, `row`, `where`, optional `match`, optional `exact`, `bind`, `on_no_match` | reads one row | Prisma `findUnique`, `findFirst` |
 | `read_many` | `entity`, `where`, `bind` | reads the rows a loop walks | Prisma `findMany` |
 | `write` | `entity`, `row`, `where`, optional `match`, optional `to`, optional `set`, optional `sets`, `on_no_match`, optional `bind` | updates the rows it matches | Prisma `update`, `updateMany`, `upsert`; a raw `UPDATE` (Postgres) |
@@ -774,7 +798,7 @@ cannot map, and another adapter lists its own.
 | a configured ambient wrapper whose body is not the one shape modeled (see the Prisma adapter) | `havoc` of every entity |
 | `while`, `for (;;)`, `for ... in` around database work | `havoc` of every entity |
 | recursion that reaches the database | `havoc` of every entity |
-| `delete`, `deleteMany`, `createMany`, other model methods | `havoc` |
+| `delete`, `deleteMany`, `createMany` whose `data` is not written out row by row, other model methods | `havoc` |
 | a nested write into a tracked model through a relation | `havoc` |
 | a statement on the client inside a transaction (it runs outside it) | `havoc` |
 | an object or array changed after it was built (`list.push(...)`, `delete where.status`), handed to other code, or copied while it holds other objects | treated as unknown: a `data` becomes a write of `"unknown"`, a filter `"any"`, a list in a test `"opaque"`. Handed to a function or a static or object-literal method of the project that neither changes the parameter that receives it nor hands it on (a mapper, a predicate such as `isPaid(order)`), it stays known. The function must have a body, be declared once and not reassigned, and not read `arguments` or call `eval` (default values of its parameters included). A method of a `const` object literal counts only when every reference to that object, in its file and in the files that import it, reads one of its members (an alias, an argument or a write may replace the method), no file loads its module with `import()`, and the object has no method that reads `this`, no getter or setter and no property with a computed name. A static method of a class never counts: there are too many ways to replace one. A method that calls back with the value (`forEach`, `map`, `reduce`, ...) hands it on, and a file that calls `eval` keeps nothing known |
@@ -861,6 +885,8 @@ TypeScript:
 | optional `@unique` fields with no default that no create sets | `set_later`, unless `data` the extractor cannot see into, raw SQL that writes the table or `havoc` may give them a value, or a lookup other than a unique `where` (`findFirst`, `updateMany`, ...) filters on them |
 | `where.status` set to a read's `status` (`status: order.status`, or `equals`) | `where: {"same_as": "order"}` |
 | `create`, the `create` part of `upsert` | `create`; `set` from `data` (a `Decimal` field also takes a decimal string), else a numeric `@default`, else `"?"` |
+| `createMany({ data: [{...}, ...] })` on a tracked model, every row an object written out (or `data` one object) | one `create` per row, in order; `on_conflict: "skip"` with `skipDuplicates: true` |
+| `@id`, `@unique`, `@@id([...])`, `@@unique([...])` (with `fields:`, `name:` or `map:`) of a model whose rows a promise counts or totals | `keys`, without the keys made only of `generated` fields |
 | `findUnique(OrThrow)`, `findFirst(OrThrow)` | `read` (`on_no_match`: `throw` for the `OrThrow` forms, else `noop`) |
 | `findMany`, when a loop walks it | `read_many` |
 | `count({ where })`, `aggregate({ where, _sum: { f: true } })` of a tracked model, when every key of `where` is the status or a tracked field or foreign key compared with a value the IR can name | `aggregate`; any other `count`, `aggregate` or `groupBy` is a number nobody knows |
@@ -872,7 +898,7 @@ TypeScript:
 | a function configured as a transaction wrapper in `anabasis.toml` | `transaction` with `wrapper`, at the wrapper's call site; the level read from the wrapper's own `$transaction`, `unknown` when its code cannot be read |
 | an ambient wrapper: a configured wrapper whose callback takes no client, when `[transactions] ambient` names the injected clients (`Db`) that send each call to the transaction it keeps in async-local storage | `transaction` with `wrapper` around every statement its callback sends through an ambient client, however deep; outside one, an ambient client is the plain client. The wrapper's body must be exactly `if (<store>.getStore()) return work();` (optional) then `return <client>.$transaction((tx) => <store>.run(tx, work), options)`; `<store>` is one constant `new AsyncLocalStorage()` (imported from `node:async_hooks`) declared in the wrapper's file and not exported, which the file only reads with `getStore()` and enters only in this `run`; `work` appears nowhere else (not in the options, the receiver, an assignment or a default parameter). That the ambient clients read this store is what `anabasis.toml` vouches for: the extractor does not read the proxy. A store another module owns, or one an interceptor also enters, is havoc for that reason. The body is read for the level, and the join branch leaves the IR (no transaction is open there). Any other body (work run twice, outside the store, next to other statements, another store) is `havoc` with an `uncovered` entry, also when called inside an open ambient transaction, where it otherwise joins it |
 | `$queryRaw`, `$executeRaw` and their `Unsafe` forms | the SQL text, with its parameters, handed to the database adapter |
-| `delete`, `deleteMany`, `createMany`, other model methods, nested writes, `$transaction([...])` | `havoc` (see [Not understood](#not-understood)) |
+| `delete`, `deleteMany`, `createMany` with `data` built at run time (or `skipDuplicates` not a literal), other model methods, nested writes, `$transaction([...])` | `havoc` (see [Not understood](#not-understood)) |
 | a client extension | plain queries, with an `uncovered` entry |
 | the `datasource` `provider` | which database adapter applies |
 
@@ -915,7 +941,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 13,
+  "ir": 14,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -1022,7 +1048,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 13,
+  "ir": 14,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],

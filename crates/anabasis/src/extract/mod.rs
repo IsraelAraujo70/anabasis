@@ -173,6 +173,9 @@ pub(crate) struct Extractor<'p, 'a> {
     pub track_nums: bool,
     /// Some lease names a time field: the clock is read.
     pub track_times: bool,
+    /// The models some promise counts or totals the rows of
+    /// (`rows<Child>`): their unique keys go into the IR.
+    keyed: BTreeSet<String>,
     /// Functions whose return value is any value (`cut` in the promises file).
     cuts: HashSet<usize>,
     /// Per entity, `Int` fields not tracked yet that the `where` of a write
@@ -555,6 +558,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let track_nums = ents.iter().any(|e| !e.nums.is_empty())
             || promises.promises.iter().any(|p| p.rewrites_related());
         let track_times = ents.iter().any(|e| !e.times.is_empty());
+        let keyed = promises
+            .promises
+            .iter()
+            .flat_map(|p| p.related().into_iter().map(|r| r.entity.clone()))
+            .collect();
         Extractor {
             p,
             ents,
@@ -572,6 +580,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             pure: 0,
             track_nums,
             track_times,
+            keyed,
             cuts: HashSet::new(),
             wanted: BTreeMap::new(),
             answers: HashMap::new(),
@@ -635,7 +644,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     scale: None,
                 })
                 .collect();
-            let generated = model
+            let generated: Vec<String> = model
                 .unique_fields()
                 .filter(|f| ent.generated.contains(&f.name))
                 .filter(|f| f.default.is_some() || ent.made.contains(&f.name))
@@ -658,6 +667,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     at: loc(fk.at),
                 })
                 .collect();
+            // A key of random ids only never collides.
+            let keys: Vec<Vec<String>> = if self.keyed.contains(&ent.name) {
+                model
+                    .keys()
+                    .into_iter()
+                    .filter(|k| !k.iter().all(|f| generated.contains(f)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let Some(status_field) = &ent.status_field else {
                 out.push(ir::Entity {
                     name: ent.name.clone(),
@@ -670,6 +689,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     fields,
                     relations,
                     times,
+                    keys,
                 });
                 continue;
             };
@@ -711,6 +731,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 fields,
                 relations,
                 times,
+                keys,
             });
             if field.optional {
                 self.uncovered.insert(Uncovered {

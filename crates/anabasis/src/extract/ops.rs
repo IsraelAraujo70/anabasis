@@ -219,6 +219,7 @@ pub enum IOp {
         set: Vec<(String, IVal)>,
         /// For an outbox row: text fields a delivery filters on, set to a literal.
         tags: Vec<(String, String)>,
+        on_conflict: crate::ir::OnConflict,
         site: Site,
     },
     Read {

@@ -19,6 +19,27 @@ a change to a format's version is always listed here, under **Formats**.
   with runs that may die and nothing that has to start, they are
   `promise`s on the committed row.
 
+### v1.x, unique constraints (#41)
+
+**Formats**
+
+- IR **v14** (on top of #40's v13): an entity whose rows a promise counts
+  or totals carries `keys` (its unique keys, without those made only of
+  generated ids), and a `create` carries `on_conflict: "skip"` for
+  `createMany({ skipDuplicates: true })`. See
+  [`ir.md`](docs/ir.md#what-changed-from-v13-and-why).
+
+**Added**
+
+- The schema parser reads `@@unique([...])` and `@@id([...])`, composite
+  ones included; a key of one field names a row as `@unique` does.
+- `createMany` whose rows are written out is one create per row instead of
+  havoc.
+- A related row whose unique key is its foreign key alone is at most one
+  per promise row: a second create fails (its run stops) or, with
+  `skipDuplicates`, inserts nothing and goes on. Corpus case
+  `32-refund-unique`.
+
 ### v1.x, locks on a parent row (#36)
 
 **Added**
