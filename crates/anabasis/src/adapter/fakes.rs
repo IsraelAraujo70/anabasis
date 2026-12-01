@@ -1419,3 +1419,98 @@ export class CacheSetupModule {}
         &[],
     );
 }
+
+/// Round twelve: `XModule` binds `Repo` to `ArchivingRepo` and uses `Sweeper`
+/// as a guard named through `name`.
+fn guard_through(import: &str, name: &str) -> String {
+    format!(
+        "
+import {{ Controller, Get, UseGuards }} from '@nestjs/common';
+{import}
+
+@Controller('x')
+@UseGuards({name})
+export class XController {{
+  @Get()
+  get() {{
+    return 1;
+  }}
+}}
+
+@Module({{ controllers: [XController], providers: [{{ provide: Repo, useClass: ArchivingRepo }}] }})
+export class XModule {{}}
+"
+    )
+}
+
+#[test]
+fn a_class_named_through_a_namespace_import_leaves_the_graph_incomplete() {
+    let x = guard_through("import * as sweep from './app.js';", "sweep.Sweeper");
+    let x = format!(
+        "import {{ Module }} from '@nestjs/common';\nimport {{ ArchivingRepo, Repo }} from './repos.js';\n{x}"
+    );
+    assert_unsure("namespace-guard", "", &[("src/x.ts", &x)]);
+}
+
+#[test]
+fn a_class_named_through_a_barrel_leaves_the_graph_incomplete() {
+    let x = guard_through("import { Sweeper } from './index.js';", "Sweeper");
+    let x = format!(
+        "import {{ Module }} from '@nestjs/common';\nimport {{ ArchivingRepo, Repo }} from './repos.js';\n{x}"
+    );
+    assert_unsure(
+        "barrel-guard",
+        "",
+        &[
+            ("src/x.ts", &x),
+            ("src/index.ts", "export * from './app.js';\n"),
+        ],
+    );
+}
+
+#[test]
+fn a_provider_with_several_use_keys_is_not_read() {
+    assert_unsure(
+        "several-uses",
+        "
+import { PrismaClient } from '@prisma/client';
+
+@Module({
+  providers: [
+    {
+      provide: 'ARCHIVE_SWEEPER',
+      useValue: undefined,
+      useFactory: (db: PrismaClient) => new Sweeper(new ArchivingRepo(db)),
+      inject: [PrismaClient],
+    },
+  ],
+})
+export class ArchiveModule {}
+",
+        &[],
+    );
+}
+
+#[test]
+fn a_dynamic_root_with_a_computed_provider_key_leaves_the_graph_incomplete() {
+    let main = "import { NestFactory } from '@nestjs/core';
+import { SweepModule } from './app.js';
+import { ArchivingRepo, Repo } from './repos.js';
+
+const PROVIDE = 'provide';
+await NestFactory.createApplicationContext({ module: SweepModule, providers: [{ [PROVIDE]: Repo, useClass: ArchivingRepo }] });
+";
+    assert_unsure("computed-root", "", &[("src/main.ts", main)]);
+}
+
+#[test]
+fn a_module_on_an_anonymous_class_leaves_the_graph_incomplete() {
+    let worker = "import { Module } from '@nestjs/common';
+import { Sweeper } from './app.js';
+import { ArchivingRepo, Repo } from './repos.js';
+
+@Module({ providers: [Sweeper, { provide: Repo, useClass: ArchivingRepo }] })
+export default class {}
+";
+    assert_unsure("anonymous-module", "", &[("src/worker.module.ts", worker)]);
+}

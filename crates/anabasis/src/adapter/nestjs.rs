@@ -434,6 +434,15 @@ fn provider<'a>(e: &'a Expression<'a>) -> Option<ProviderDecl<'a>> {
         return None;
     }
     let token = get("provide")?;
+    // Several `use...` keys: the container picks one by an order of its
+    // own (`useValue` only when defined): not read.
+    let uses = ["useClass", "useValue", "useFactory", "useExisting"]
+        .iter()
+        .filter(|k| get(k).is_some())
+        .count();
+    if uses > 1 {
+        return None;
+    }
     let how = if let Some(c) = get("useClass") {
         ProvideDecl::Class(c)
     } else if let Some(t) = get("useExisting") {

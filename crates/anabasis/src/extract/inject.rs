@@ -422,6 +422,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             continue;
                         }
                         let Some((f, s)) = self.declaration_of(file, symbol, 0) else {
+                            // An import of a project file the declaration
+                            // lookup does not follow (a namespace, a barrel's
+                            // `export *`) may name any class of the project.
+                            let project_import = self.p.files[file]
+                                .imports
+                                .get(&symbol)
+                                .is_some_and(|import| {
+                                    self.p.resolve(file, &import.specifier).is_some()
+                                });
+                            if project_import {
+                                graph.incomplete.push((
+                                    file,
+                                    id.span,
+                                    "a project import the extractor cannot follow to its class"
+                                        .into(),
+                                ));
+                            }
                             continue;
                         };
                         if !matches!(
@@ -432,6 +449,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         if !self.class_reference_read(file, node.id()) {
                             graph.built.push(Token::Class { file: f, symbol: s });
+                            // `{ module: AppModule, providers: [...] }`: a
+                            // dynamic module written inline, whatever its
+                            // providers look like.
+                            let parent = nodes.parent_id(node.id());
+                            if matches!(nodes.kind(parent), AstKind::ObjectProperty(p)
+                                if p.key.is_specific_static_name("module"))
+                            {
+                                graph.incomplete.push((
+                                    file,
+                                    id.span,
+                                    "a dynamic module written outside a module decorator".into(),
+                                ));
+                            }
                         }
                     }
                     AstKind::ObjectProperty(prop)
@@ -444,10 +474,64 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             "a provider declared outside a module decorator".into(),
                         ));
                     }
+                    // `require(...)` and `import(...)`: modules the
+                    // declaration lookup never sees.
+                    AstKind::ImportExpression(e) => {
+                        graph
+                            .incomplete
+                            .push((file, e.span, "a dynamic import".into()))
+                    }
+                    AstKind::CallExpression(call)
+                        if call.callee.is_specific_id("require")
+                            && self.symbol_free(file, &call.callee) =>
+                    {
+                        graph
+                            .incomplete
+                            .push((file, call.span, "a `require`".into()));
+                    }
+                    // A module decorator on a class the graph does not read
+                    // (anonymous, `export default class`, inside a function).
+                    AstKind::Decorator(dec) => {
+                        let read = self.decorators(file, std::slice::from_ref(dec));
+                        if self.framework.module(&read).is_some() {
+                            let class = nodes.parent_id(node.id());
+                            let read_by_graph = match nodes.kind(class) {
+                                AstKind::Class(c) => {
+                                    c.id.is_some()
+                                        && super::top_level_classes(self.p, file)
+                                            .iter()
+                                            .any(|t| std::ptr::eq(*t, c))
+                                }
+                                _ => false,
+                            };
+                            if !read_by_graph {
+                                graph.incomplete.push((
+                                    file,
+                                    dec.span,
+                                    "a module on a class the extractor does not read".into(),
+                                ));
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
         }
+    }
+
+    /// Whether an identifier expression names a global (no binding).
+    fn symbol_free(&self, file: FileId, e: &Expression<'a>) -> bool {
+        let Expression::Identifier(id) = e else {
+            return false;
+        };
+        id.reference_id.get().is_none_or(|r| {
+            self.p.files[file]
+                .semantic
+                .scoping()
+                .get_reference(r)
+                .symbol_id()
+                .is_none()
+        })
     }
 
     /// Whether the symbol is the framework's module decorator, imported.
