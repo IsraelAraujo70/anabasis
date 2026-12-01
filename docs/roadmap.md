@@ -960,6 +960,72 @@ Each test is seen failing with its rule broken before it counts (matching
 on the line, dropping the transition from the name, failing on stale
 entries, ignoring the count). The edits these tests make were run on main's
 binary first: they give exactly the findings the tests expect.
+#### Outbox causality and external calls (#45): acceptance
+
+Status: done, in review (IR v11; how it works in
+[`model.md`](model.md#outbox-causality-and-calls-as-events)). Both cases give
+their verdicts on everystate and TLC with the same state counts, and every
+new rule has its test, seen failing with the rule mutated. What changed from
+the list below while doing it: the promise of case 37 is written in #40's
+form, `rows<Shipment>((s) => s.orderId === o.id).count() <= 1`, on a model
+of the order (a count of its committed shipments), and only `.count()` is
+built here; a model with a count keeps the status, which decides when a
+message is written or a call made; the outbox names the row by a foreign key
+(`OutboxMessage.order`); a counted call's function body is still followed,
+and the call is an event after it; the tests that go through the extractor
+are in `tests/outbox.rs`; `conform` lists a promise that counts as not
+checked against traces. A cross-review found four false passes, now closed
+with tests seen failing on the code before the fix: a counted call the
+extractor loses (a retry helper, `Promise.all`, a recursion) now loses the
+count with a not-covered entry, and the promise may break there; a marker
+model with a relation is not trusted (a cascade may remove a marker); two
+counts of one child model each count through their own key; more messages
+than the bound get a note that names it.
+
+Cases `37-order-outbox-ship` and `38-job-paid-call`. The third case the issue
+names, `payment-honest-provider`, is an assumption about a provider's answers
+and belongs to #22.
+
+- **Delivery from an outbox.** `anabasis.promises.ts` can say that a consumer
+  is fed by an outbox (`delivers(Consumer.prototype.handle, outbox<Row>(m =>
+  m.topic === 't'))`, the form #22 settles). A consumer linked that way runs
+  only for a row of that model, matching the filter, that a committed
+  transaction created; its message is that row's fields, by name; and it may
+  run for the same row any number of times, concurrently included (at least
+  once). A rolled-back transaction delivers nothing.
+- **Free consumers stay free.** A consumer with no `delivers` line is modeled
+  as today: any message, any number of times, in any order. On case 37's
+  fixed twin, dropping the `delivers` line turns `order-ships-once` from
+  holds to violated at the parcel's create (a test in `tests/check.rs`), and
+  the scenario shows the same on Postgres: a message the outbox did not write
+  ships the order again on both twins.
+- **Idempotency markers.** An insert that skips a duplicate key
+  (`createMany({ skipDuplicates: true })`, `INSERT ... ON CONFLICT DO
+  NOTHING`) and the code's test of its count are in the model: a second
+  insert of the same key waits for the first one's transaction, then inserts
+  nothing if it committed. A marker keyed by a value the model cannot follow
+  dedupes nothing.
+- **External calls as events.** A promise can count calls to a method that
+  leaves the process (`calls(Client.prototype.method, c => ...)`), filtered
+  by the call's argument fields against the row's fields. Each call is a
+  step; the method's body is not followed. A call made inside a transaction
+  is not undone by its rollback. Case 38's `one-paid-call-per-attempt`
+  breaks on the buggy twin at the call and holds on the fixed twin.
+- **Verdicts.** Both cases give every verdict of their `expected.toml` at
+  exactly its locations, on everystate and TLC with the same state counts;
+  both fixed twins have zero false alarms; both scenarios pass on Postgres
+  and end with `expectConformance`.
+- **Not dropped silently.** A `delivers` naming something that is not an
+  entry point, an outbox filter outside the promise subset, or `calls` on a
+  function the extractor cannot find is an error at its file:line; a
+  consumer whose message is not a plain first parameter stays free, with a
+  not-covered entry; a message field that is not a field of the row is any
+  value, as an input is; a marker the code also deletes or updates is not
+  trusted, with a not-covered entry at each such write.
+- Every new rule has a hand-written-IR test in `tests/model.rs`, seen
+  failing with the rule mutated: delivery only after commit, the payload
+  binding, redelivery, the marker, a free consumer unchanged, and calls
+  counted per step and kept on rollback.
 
 ## v2, adapters beyond NestJS, Prisma and Postgres
 

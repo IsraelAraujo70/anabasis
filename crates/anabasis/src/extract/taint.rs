@@ -148,6 +148,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn func_reaches_db(&mut self, f: &Rc<Func<'a>>) -> bool {
+        // A function a promise counts the calls of changes model state (a
+        // count) as much as a query does: where the extractor loses it (a
+        // callback it cannot follow, a recursion), the count is havoc.
+        if self.counted_calls(f.key()).is_some() {
+            return true;
+        }
         // What `this.x` is depends on the instance's class (its module gives
         // its dependencies): the class is part of the key, and a function
         // whose `this` is several instances is never cached.
@@ -261,7 +267,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
             None => {}
         }
         self.class_taint.insert(key, None);
-        let found = self.scan_class(class, into);
+        let counted = class.class.body.body.iter().any(|e| match e {
+            oxc_ast::ast::ClassElement::MethodDefinition(m) => self
+                .counted_calls(std::ptr::from_ref(&*m.value) as usize)
+                .is_some(),
+            _ => false,
+        });
+        let found = counted || self.scan_class(class, into);
         self.class_taint.insert(key, Some(found));
         found
     }

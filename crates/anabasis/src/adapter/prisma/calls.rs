@@ -201,7 +201,33 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let span = call.span;
 
         let Some(entity) = self.model_entity[model] else {
-            // An untracked model: only writes nested into tracked ones matter.
+            // An untracked model: only writes nested into tracked ones matter,
+            // and an insert that skips a duplicate key (an idempotency marker).
+            if method == "createMany"
+                && let Some(op) = self.claim(model, &get("data"), &get("skipDuplicates"), span)
+            {
+                let IOp::Claim { bind, .. } = &op else {
+                    unreachable!("claim makes a claim")
+                };
+                let bind = *bind;
+                self.emit(op);
+                return Value::WriteResult(bind);
+            }
+            if !matches!(
+                method,
+                "findUnique"
+                    | "findUniqueOrThrow"
+                    | "findFirst"
+                    | "findFirstOrThrow"
+                    | "findMany"
+                    | "count"
+                    | "aggregate"
+                    | "groupBy"
+            ) {
+                let at = self.loc(span);
+                let name = self.p.schema.models[model].name.clone();
+                self.untracked_writes.push((name, at));
+            }
             for key in ["data", "create", "update"] {
                 self.nested_writes(span, model, &get(key));
             }
@@ -307,10 +333,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 };
                 let mut set = self.create_nums(entity, &data, span);
                 set.extend(self.create_rels(entity, &data, span));
+                let tags = self.create_tags(entity, &data);
                 self.emit(IOp::Create {
                     entity,
                     status,
                     set,
+                    tags,
                     site,
                 });
                 Value::Unknown
@@ -378,10 +406,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 };
                 let mut set = self.create_nums(entity, &create, span);
                 set.extend(self.create_rels(entity, &create, span));
+                let tags = self.create_tags(entity, &create);
                 let create_op = IOp::Create {
                     entity,
                     status,
                     set,
+                    tags,
                     site: site.clone(),
                 };
                 let to = self.data_status(entity, &update, span);
@@ -442,6 +472,62 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Unknown
             }
         }
+    }
+
+    /// `createMany({ data: [{ key: v }], skipDuplicates: true })` of one row
+    /// that gives every field of one unique key of the model: a claim on
+    /// that key. Anything else is not one (`None`).
+    fn claim(
+        &mut self,
+        model: usize,
+        data: &Value<'a>,
+        skip: &Value<'a>,
+        span: Span,
+    ) -> Option<IOp> {
+        if !matches!(skip, Value::Bool(true)) {
+            return None;
+        }
+        let row = match data {
+            Value::Array(items) if items.len() == 1 => items[0].clone(),
+            Value::Object(_) => data.clone(),
+            _ => return None,
+        };
+        let Value::Object(obj) = row else {
+            return None;
+        };
+        if obj.opaque {
+            return None;
+        }
+        let def = &self.p.schema.models[model];
+        let unique = def
+            .unique_fields()
+            .find(|f| !matches!(obj.get(&f.name), Value::Undefined))?;
+        let key = vec![(unique.name.clone(), name_of(&obj.get(&unique.name)))];
+        let name = def.name.clone();
+        let base = self.pending_name.take().unwrap_or_else(|| "claimed".into());
+        let bind = self.new_bind(BindKind::Claim, None, Some(base), None);
+        Some(IOp::Claim {
+            model: name,
+            key,
+            bind,
+            site: self.site(span),
+        })
+    }
+
+    /// The text fields a delivery filters on that a create's `data` sets to
+    /// a literal (or a constant holding one).
+    fn create_tags(&self, entity: usize, data: &Value<'a>) -> Vec<(String, String)> {
+        let Value::Object(obj) = data else {
+            return Vec::new();
+        };
+        self.ents[entity]
+            .tags
+            .iter()
+            .filter_map(|f| match obj.get(f) {
+                Value::Str(s) => Some((f.clone(), s)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The row a `where` names and what it says about the status.

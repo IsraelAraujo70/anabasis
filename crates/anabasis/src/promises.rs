@@ -10,7 +10,8 @@
 //! `Decimal` field compares through its Decimal.js methods
 //! (`w.balance.gte(0)`). Anything else is an error at its file:line.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 use miette::{LabeledSpan, NamedSource, Report, miette};
 use oxc_ast::ast::{
@@ -21,8 +22,8 @@ use oxc_span::{GetSpan, Span};
 
 use crate::adapter::prisma::schema::Schema;
 use crate::ir::{
-    AFTER, BEFORE, CmpOp, Expr, Lease, LeaseKind, Loc, PromiseKind, Provider, Rule, Term,
-    UserPromise, Val, parse_decimal,
+    AFTER, ArgField, BEFORE, CallCount, Children, CmpOp, Expr, Lease, LeaseKind, Loc, PromiseKind,
+    Provider, Rule, Term, UserPromise, Val, parse_decimal,
 };
 use crate::project::{ImportName, Project, SourceFile};
 
@@ -147,6 +148,49 @@ export declare function assume<Row, Outcome extends string>(
  * writes the row no more). `ms` is a literal or an imported constant.
  */
 export declare function lease<Row>(name: string, takenAt: (row: Row) => Date | null, ms: number): void;
+
+/**
+ * Inside a promise, the rows of another model tied to the promise's row by a
+ * foreign key, as the database has them committed:
+ * `rows<Shipment>((s) => s.orderId === o.id).count() <= 1`.
+ */
+export declare function rows<Row>(where: (row: Row) => boolean): Rows<Row>;
+
+/** The rows `rows(...)` selected. */
+export interface Rows<Row> {
+  /** How many there are. Compare it with an integer literal or an `Int` field of the promise's row. */
+  count(): number;
+}
+
+/**
+ * Inside a promise, how many calls to `fn` (a function that leaves the
+ * process: a paid API, an email) have named the promise's row so far: its
+ * argument is an object, and `where` ties one of its fields to the row's id
+ * and may tie others to `Int` fields of the row:
+ * `calls(GeocoderClient.prototype.geocode, (c) => c.jobId === j.id && c.attempt === j.attempts) <= 1`.
+ * No rollback undoes a call.
+ */
+export declare function calls<Arg>(fn: (arg: Arg) => unknown, where: (arg: Arg) => boolean): number;
+
+/** The rows of an outbox: `outbox<OutboxMessage>((m) => m.topic === 'order.paid')`. */
+export interface Outbox<Row> {
+  readonly row: Row;
+}
+
+/**
+ * The rows of `Row` a consumer is fed with; `where` compares text fields of
+ * the row with literals, joined by `&&`.
+ */
+export declare function outbox<Row>(where: (row: Row) => boolean): Outbox<Row>;
+
+/**
+ * `handler` (an entry point) runs only for a row of the outbox that a
+ * committed transaction wrote, with that row's fields as its argument, any
+ * number of times (at least once):
+ * `delivers(OrderPaidConsumer.prototype.onOrderPaid, outbox<OutboxMessage>((m) => m.topic === 'order.paid'))`.
+ * A consumer with no `delivers` may run for any message.
+ */
+export declare function delivers<Row>(handler: (message: Row) => unknown, from: Outbox<Row>): void;
 "#;
 
 /// What `anabasis init` writes to `anabasis.promises.ts` when there is none.
@@ -190,6 +234,31 @@ pub struct Promises {
     pub answers: Vec<Link>,
     /// `callback(...)`: entry points a provider calls about a row.
     pub callbacks: Vec<Link>,
+    /// `delivers(...)`: consumers fed by an outbox.
+    pub deliveries: Vec<DeliveryDecl>,
+    /// The functions some promise counts the calls of (`calls(...)`).
+    pub calls: Vec<CallsDecl>,
+}
+
+/// `delivers(handler, outbox<Row>(where))`.
+#[derive(Debug, Clone)]
+pub struct DeliveryDecl {
+    pub at: Loc,
+    pub target: CutTarget,
+    pub entity: String,
+    /// Text fields of the row and the literal each must equal.
+    pub filter: BTreeMap<String, String>,
+}
+
+/// A function some `calls(fn, where)` counts.
+#[derive(Debug, Clone)]
+pub struct CallsDecl {
+    pub at: Loc,
+    pub target: CutTarget,
+    /// How the IR names it: `Class.method`, or the function's name.
+    pub label: String,
+    /// The fields of its argument the promises read.
+    pub fields: BTreeSet<String>,
 }
 
 /// An argument of a linked function, or a property path inside it:
@@ -234,6 +303,7 @@ pub fn read(project: &Project<'_>) -> Result<Promises, Report> {
         file,
         schema: &project.schema,
         consts: Vec::new(),
+        calls: RefCell::new(Vec::new()),
     };
     reader.read()
 }
@@ -252,6 +322,8 @@ struct Reader<'p, 'a> {
     /// `const` names bound to providers, and the index of each in
     /// `Promises::providers`.
     consts: Vec<(String, usize)>,
+    /// The functions `calls(...)` in a promise counts, as they are read.
+    calls: RefCell<Vec<CallsDecl>>,
 }
 
 /// What the names in a promise's expression mean: its row parameters and
@@ -366,10 +438,11 @@ impl<'a> Reader<'_, 'a> {
                             }
                         }
                         "cut" => out.cuts.push(self.cut(call)?),
+                        "delivers" => out.deliveries.push(self.delivers(call)?),
                         other => {
                             return Err(self.error(
                                 call.callee.span(),
-                                format!("`{other}` is not `promise`, `step`, `lease`, `cut`, `answers`, `callback` or `assume`"),
+                                format!("`{other}` is not `promise`, `step`, `lease`, `cut`, `answers`, `callback`, `assume` or `delivers`"),
                             ));
                         }
                     }
@@ -377,9 +450,24 @@ impl<'a> Reader<'_, 'a> {
                 other => {
                     return Err(self.error(
                         other.span(),
-                        "only imports, `const x = provider(...)`, and `promise`, `step`, `lease`, `cut`, `answers`, `callback` and `assume` calls may be in this file",
+                        "only imports, `const x = provider(...)`, and `promise`, `step`, `lease`, `cut`, `answers`, `callback`, `assume` and `delivers` calls may be in this file",
                     ));
                 }
+            }
+        }
+        out.calls = self.calls.take();
+        for d in &out.deliveries {
+            if out
+                .deliveries
+                .iter()
+                .filter(|o| same_target(&o.target, &d.target))
+                .count()
+                > 1
+            {
+                return Err(miette!(
+                    "{}: `delivers` links this consumer a second time",
+                    d.at
+                ));
             }
         }
         Ok(out)
@@ -1297,7 +1385,7 @@ impl<'a> Reader<'_, 'a> {
                 _ if model.relations().iter().any(|(fk, ..)| fk.name == *field) => Kind::Ref,
                 _ => Kind::Status,
             },
-            Term::Int(_) | Term::Dec { .. } => Kind::Int,
+            Term::Int(_) | Term::Dec { .. } | Term::Count { .. } | Term::Calls { .. } => Kind::Int,
             Term::State(_) => Kind::Status,
         };
         let (lk, rk) = (kind(&left), kind(&right));
@@ -1313,6 +1401,23 @@ impl<'a> Reader<'_, 'a> {
         }
         if lk == Kind::Ref && !matches!(op, CmpOp::Eq | CmpOp::Ne) {
             return Err(self.error(span, "foreign keys are compared with === or !== only"));
+        }
+        let counted = |t: &Term| matches!(t, Term::Count { .. } | Term::Calls { .. });
+        if counted(&left) || counted(&right) {
+            // A count is compared with a literal or an `Int` field of the row.
+            if counted(&left) && counted(&right) {
+                return Err(self.error(
+                    span,
+                    "compare a count with an integer or an `Int` field of the row",
+                ));
+            }
+            if row.params.len() == 2 {
+                return Err(self.error(
+                    span,
+                    "a promise over two rows, or about a step, cannot count rows or calls: write it with `promise` over one row",
+                ));
+            }
+            return Ok(Expr::Cmp { left, op, right });
         }
         if !matches!(left, Term::Field { .. }) && !matches!(right, Term::Field { .. }) {
             return Err(self.error(span, "compares two literals: name a field of the row"));
@@ -1425,6 +1530,7 @@ impl<'a> Reader<'_, 'a> {
             Expression::StringLiteral(s) => {
                 Ok(Term::State(s.value.as_str().unwrap_or_default().to_owned()))
             }
+            Expression::CallExpression(c) => self.count_term(row, c),
             Expression::StaticMemberExpression(m) => {
                 let Expression::Identifier(object) = &m.object else {
                     return Err(self.error(m.span, "name a field of the row: `p.field`"));
@@ -1576,6 +1682,288 @@ impl<'a> Reader<'_, 'a> {
         Ok(Expr::Ever(Box::new(self.expr(&inner, body)?)))
     }
 
+    /// `rows<Child>((c) => c.fk === p.id).count()` or
+    /// `calls(fn, (c) => c.arg === p.id && c.other === p.field)`.
+    fn count_term(
+        &self,
+        row: &Row<'_>,
+        c: &'a oxc_ast::ast::CallExpression<'a>,
+    ) -> Result<Term, Report> {
+        let model = self.schema.model(row.model).expect("checked by the caller");
+        let id_field = model
+            .fields
+            .iter()
+            .find(|f| f.id)
+            .map(|f| f.name.clone())
+            .ok_or_else(|| self.error(c.span, format!("{} has no `@id` field", row.model)))?;
+        match &c.callee {
+            Expression::Identifier(id) if id.name == "calls" => {
+                let [f, filter] = c.arguments.as_slice() else {
+                    return Err(self.error(c.span, "`calls` takes a function and an arrow function"));
+                };
+                let target = self.fn_target(f.as_expression(), f.span(), "calls")?;
+                let (param, body) = self.one_param_arrow(filter)?;
+                let mut link = None;
+                let mut matches = Vec::new();
+                for (arg, other) in self.equalities(body, param)? {
+                    let Some((p, field)) = row_field(other, &row.params) else {
+                        return Err(self.error(other.span(), format!("compare `{param}.{arg}` with a field of `{}`", row.params[0])));
+                    };
+                    let _ = p;
+                    if field == id_field {
+                        if link.replace(arg.clone()).is_some() {
+                            return Err(self.error(body.span(), "tie one argument field to the row's id"));
+                        }
+                    } else {
+                        match model.field(&field) {
+                            Some(def) if def.ty == "Int" && !def.optional && !def.list => {}
+                            _ => {
+                                return Err(self.error(
+                                    other.span(),
+                                    format!("`{field}` is not a required `Int` field of {}", row.model),
+                                ));
+                            }
+                        }
+                        if !matches.is_empty() {
+                            return Err(self.error(body.span(), "a call count compares at most one argument field with a field of the row"));
+                        }
+                        matches.push(ArgField { arg: arg.clone(), field });
+                    }
+                }
+                let Some(link) = link else {
+                    return Err(self.error(
+                        body.span(),
+                        format!("tie one argument field to the row's id: `{param}.rowId === {}.{id_field}`", row.params[0]),
+                    ));
+                };
+                let label = target_label(&target);
+                let mut fields: BTreeSet<String> = matches.iter().map(|m| m.arg.clone()).collect();
+                fields.insert(link.clone());
+                let mut calls = self.calls.borrow_mut();
+                match calls.iter_mut().find(|d| d.label == label) {
+                    Some(d) => d.fields.extend(fields),
+                    None => calls.push(CallsDecl {
+                        at: self.loc(c.span),
+                        target,
+                        label: label.clone(),
+                        fields,
+                    }),
+                }
+                Ok(Term::Calls {
+                    calls: CallCount {
+                        target: label,
+                        row: link,
+                        matches,
+                    },
+                })
+            }
+            Expression::StaticMemberExpression(m) if m.property.name == "count" => {
+                if !c.arguments.is_empty() {
+                    return Err(self.error(c.span, "`count()` takes no argument"));
+                }
+                let Expression::CallExpression(inner) = strip_parens(&m.object) else {
+                    return Err(self.error(m.span, "count the rows of `rows<Model>(...)`"));
+                };
+                if !matches!(&inner.callee, Expression::Identifier(id) if id.name == "rows") {
+                    return Err(self.error(inner.span, "count the rows of `rows<Model>(...)`"));
+                }
+                let child = match inner.type_arguments.as_deref().map(|t| t.params.as_slice()) {
+                    Some([ty]) => self.model_of(ty, inner.span)?,
+                    _ => {
+                        return Err(self.error(inner.span, "write the model as the type argument: `rows<Shipment>(...)`"));
+                    }
+                };
+                let child_def = self.schema.model(&child).ok_or_else(|| {
+                    self.error(inner.span, format!("`{child}` is not a model in prisma/schema.prisma"))
+                })?;
+                let [filter] = inner.arguments.as_slice() else {
+                    return Err(self.error(inner.span, "`rows` takes one arrow function"));
+                };
+                let (param, body) = self.one_param_arrow(filter)?;
+                let eqs = self.equalities(body, param)?;
+                let [(fk, other)] = eqs.as_slice() else {
+                    return Err(self.error(
+                        body.span(),
+                        format!("tie the rows to the promise's row by one foreign key: `{param}.fk === {}.{id_field}`", row.params[0]),
+                    ));
+                };
+                match row_field(other, &row.params) {
+                    Some((_, f)) if f == id_field => {}
+                    _ => {
+                        return Err(self.error(other.span(), format!("compare `{param}.{fk}` with `{}.{id_field}`", row.params[0])));
+                    }
+                }
+                let ok = child_def
+                    .relations()
+                    .iter()
+                    .any(|(f, target, refd)| f.name == *fk && *target == row.model && *refd == id_field);
+                if !ok {
+                    return Err(self.error(
+                        body.span(),
+                        format!("`{fk}` is not a foreign key of {child} to {}.{id_field}", row.model),
+                    ));
+                }
+                Ok(Term::Count {
+                    count: Children {
+                        entity: child,
+                        field: fk.clone(),
+                    },
+                })
+            }
+            _ => Err(self.error(
+                c.span,
+                "not supported in a promise: `rows<Model>(...).count()` and `calls(fn, ...)` are the calls it may make",
+            )),
+        }
+    }
+
+    /// An arrow function of one plain parameter whose body is one expression.
+    fn one_param_arrow(
+        &self,
+        arg: &'a oxc_ast::ast::Argument<'a>,
+    ) -> Result<(&'a str, &'a Expression<'a>), Report> {
+        let oxc_ast::ast::Argument::ArrowFunctionExpression(arrow) = arg else {
+            return Err(self.error(
+                arg.span(),
+                "write the filter as an arrow function: `(c) => ...`",
+            ));
+        };
+        let [p] = arrow.params.items.as_slice() else {
+            return Err(self.error(arrow.params.span, "the filter takes one parameter"));
+        };
+        let Some(id) = p
+            .pattern
+            .get_binding_identifier()
+            .filter(|_| p.initializer.is_none())
+        else {
+            return Err(self.error(p.span, "the parameter must be a plain name"));
+        };
+        let body = match &arrow.body {
+            ArrowFunctionBody::FunctionBody(_) => None,
+            other => other.as_expression(),
+        };
+        let Some(body) = body.filter(|_| !arrow.r#async) else {
+            return Err(self.error(arrow.span, "the filter's body must be one expression"));
+        };
+        Ok((id.name.as_str(), strip_parens(body)))
+    }
+
+    /// `x.a === e && x.b === f`: each field of `param` and the expression it
+    /// equals.
+    fn equalities(
+        &self,
+        body: &'a Expression<'a>,
+        param: &str,
+    ) -> Result<Vec<(String, &'a Expression<'a>)>, Report> {
+        match strip_parens(body) {
+            Expression::LogicalExpression(l) if l.operator == LogicalOperator::And => {
+                let mut out = self.equalities(&l.left, param)?;
+                out.extend(self.equalities(&l.right, param)?);
+                Ok(out)
+            }
+            Expression::BinaryExpression(b)
+                if matches!(
+                    b.operator,
+                    BinaryOperator::StrictEquality | BinaryOperator::Equality
+                ) =>
+            {
+                let field_of = |e: &'a Expression<'a>| match strip_parens(e) {
+                    Expression::StaticMemberExpression(m) => match &m.object {
+                        Expression::Identifier(o) if o.name == param => {
+                            Some(m.property.name.as_str().to_owned())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match (field_of(&b.left), field_of(&b.right)) {
+                    (Some(f), None) => Ok(vec![(f, &b.right)]),
+                    (None, Some(f)) => Ok(vec![(f, &b.left)]),
+                    _ => Err(self.error(
+                        b.span,
+                        format!("compare one field of `{param}` with something else"),
+                    )),
+                }
+            }
+            other => Err(self.error(
+                other.span(),
+                format!(
+                    "only `{param}.field === ...` comparisons joined by `&&` are supported here"
+                ),
+            )),
+        }
+    }
+
+    /// `delivers(Consumer.prototype.handle, outbox<Row>((m) => m.topic === 'x'))`.
+    fn delivers(&self, call: &'a oxc_ast::ast::CallExpression<'a>) -> Result<DeliveryDecl, Report> {
+        let [f, from] = call.arguments.as_slice() else {
+            return Err(self.error(
+                call.span,
+                "`delivers` takes a consumer and `outbox<Model>(...)`",
+            ));
+        };
+        let target = self.fn_target(f.as_expression(), f.span(), "delivers")?;
+        let Some(Expression::CallExpression(ob)) = from.as_expression().map(strip_parens) else {
+            return Err(self.error(
+                from.span(),
+                "the second argument is `outbox<Model>((m) => ...)`",
+            ));
+        };
+        if !matches!(&ob.callee, Expression::Identifier(id) if id.name == "outbox") {
+            return Err(self.error(
+                ob.span,
+                "the second argument is `outbox<Model>((m) => ...)`",
+            ));
+        }
+        let entity = match ob.type_arguments.as_deref().map(|t| t.params.as_slice()) {
+            Some([ty]) => self.model_of(ty, ob.span)?,
+            _ => {
+                return Err(self.error(
+                    ob.span,
+                    "write the model as the type argument: `outbox<OutboxMessage>(...)`",
+                ));
+            }
+        };
+        let def = self.schema.model(&entity).ok_or_else(|| {
+            self.error(
+                ob.span,
+                format!("`{entity}` is not a model in prisma/schema.prisma"),
+            )
+        })?;
+        let [filter] = ob.arguments.as_slice() else {
+            return Err(self.error(ob.span, "`outbox` takes one arrow function"));
+        };
+        let (param, body) = self.one_param_arrow(filter)?;
+        let mut out = BTreeMap::new();
+        // `(m) => true`: every row.
+        if !matches!(body, Expression::BooleanLiteral(b) if b.value) {
+            for (field, value) in self.equalities(body, param)? {
+                let Expression::StringLiteral(lit) = strip_parens(value) else {
+                    return Err(self.error(
+                        value.span(),
+                        format!("compare `{param}.{field}` with a string literal"),
+                    ));
+                };
+                match def.field(&field) {
+                    Some(fd) if fd.ty == "String" && !fd.list => {}
+                    _ => {
+                        return Err(self.error(
+                            value.span(),
+                            format!("`{field}` is not a text field of {entity}"),
+                        ));
+                    }
+                }
+                out.insert(field, lit.value.as_str().unwrap_or_default().to_owned());
+            }
+        }
+        Ok(DeliveryDecl {
+            at: self.loc(call.span),
+            target,
+            entity,
+            filter: out,
+        })
+    }
+
     fn cut(&self, call: &'a oxc_ast::ast::CallExpression<'a>) -> Result<Cut, Report> {
         let [arg] = call.arguments.as_slice() else {
             return Err(self.error(call.span, "`cut` takes one function"));
@@ -1658,6 +2046,61 @@ impl<'a> Reader<'_, 'a> {
             }
         };
         Ok(target)
+    }
+}
+
+/// `p.field`, where `p` is one of the row parameters.
+fn row_field<'p>(e: &Expression<'_>, params: &[&'p str]) -> Option<(&'p str, String)> {
+    let Expression::StaticMemberExpression(m) = strip_parens(e) else {
+        return None;
+    };
+    let Expression::Identifier(o) = &m.object else {
+        return None;
+    };
+    let p = params.iter().find(|p| **p == o.name.as_str())?;
+    Some((p, m.property.name.as_str().to_owned()))
+}
+
+/// How the IR names a linked function: `Class.method`, or its name.
+pub fn target_label(target: &CutTarget) -> String {
+    let name = |n: &ImportName| match n {
+        ImportName::Named(n) => n.clone(),
+        ImportName::Default => "default".into(),
+        ImportName::Namespace => "*".into(),
+    };
+    match target {
+        CutTarget::Function { name: n, .. } => name(n),
+        CutTarget::Method { class, method, .. } => format!("{}.{method}", name(class)),
+    }
+}
+
+fn same_target(a: &CutTarget, b: &CutTarget) -> bool {
+    match (a, b) {
+        (
+            CutTarget::Function {
+                specifier: s1,
+                name: n1,
+            },
+            CutTarget::Function {
+                specifier: s2,
+                name: n2,
+            },
+        ) => s1 == s2 && n1 == n2,
+        (
+            CutTarget::Method {
+                specifier: s1,
+                class: c1,
+                method: m1,
+                is_static: i1,
+            },
+            CutTarget::Method {
+                specifier: s2,
+                class: c2,
+                method: m2,
+                is_static: i2,
+            },
+        ) => s1 == s2 && c1 == c2 && m1 == m2 && i1 == i2,
+        _ => false,
     }
 }
 

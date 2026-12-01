@@ -199,6 +199,8 @@ pub enum IOp {
         status: CreateStatus,
         /// Every tracked numeric field of the new row.
         set: Vec<(String, IVal)>,
+        /// For an outbox row: text fields a delivery filters on, set to a literal.
+        tags: Vec<(String, String)>,
         site: Site,
     },
     Read {
@@ -273,6 +275,20 @@ pub enum IOp {
         provider: String,
         row: IRow,
         bind: BindId,
+        site: Site,
+    },
+    /// An insert of one row of `model` (a schema model name) that skips a
+    /// duplicate of its unique fields `key`; `bind` says whether it inserted.
+    Claim {
+        model: String,
+        key: Vec<(String, Option<Name>)>,
+        bind: BindId,
+        site: Site,
+    },
+    /// A call to a function a promise counts the calls of.
+    Call {
+        target: String,
+        args: Vec<(String, IVal)>,
         site: Site,
     },
     /// `return`, `break` or `continue`: leaves the frame, switch or loop
