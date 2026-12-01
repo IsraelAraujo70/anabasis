@@ -134,19 +134,20 @@ impl Scope {
                     .into(),
             );
         }
-        // A consumer an outbox feeds runs only for the messages a create
-        // wrote: leaving out an entry point that creates them could leave
-        // the consumer with no message, and its promises would hold on no
-        // run of it. So it keeps every one.
+        // A consumer an outbox feeds runs only for the messages the code
+        // wrote: leaving out an entry point that creates, writes or may
+        // change its outbox rows could leave the consumer with no message,
+        // and its promises would hold on no run of it. So it keeps every
+        // one.
         for p in ir.processes.iter().filter(|p| self.admits(p)) {
             let Some(d) = &p.delivery else { continue };
             if let Some(q) = ir
                 .processes
                 .iter()
-                .find(|q| !self.admits(q) && creates(&q.body, &d.entity))
+                .find(|q| !self.admits(q) && modifies(&q.body, &d.entity))
             {
                 return Err(format!(
-                    "anabasis.toml: [scope] keeps {}, which runs only for the {} rows other entry points create, and leaves out {}, which creates them: the consumer could never run; keep {} in scope, or leave {} out too",
+                    "anabasis.toml: [scope] keeps {}, which runs only for the {} rows other entry points write, and leaves out {}, which writes them: the consumer could never run; keep {} in scope, or leave {} out too",
                     p.id, d.entity, q.id, q.id, p.id
                 ));
             }
@@ -154,22 +155,20 @@ impl Scope {
         Ok(())
     }
 
-    /// `ir` with only the processes in scope. A field no write in scope
-    /// sets is no longer `set_later`: a lookup by it may then find a row
-    /// at any time, as if the setters left out had run, which only adds
-    /// behaviours (otherwise the lookups would never find one, and their
-    /// promises would hold on no run).
+    /// `ir` with only the processes in scope. An entity some process out of
+    /// scope writes has no `set_later` field: a lookup by one may find a
+    /// row at any time, as if the writes left out had set it, which only
+    /// adds behaviours. Otherwise a lookup whose setters are out of scope
+    /// (or need the field themselves) would never find a row, and its
+    /// promises would hold on no run.
     pub(crate) fn apply(&self, ir: &Ir) -> Ir {
-        let processes: Vec<Process> = ir
-            .processes
-            .iter()
-            .filter(|p| self.admits(p))
-            .cloned()
-            .collect();
+        let (processes, out): (Vec<Process>, Vec<Process>) =
+            ir.processes.iter().cloned().partition(|p| self.admits(p));
         let mut entities = ir.entities.clone();
         for e in &mut entities {
-            e.set_later
-                .retain(|f| processes.iter().any(|p| sets(&p.body, &e.name, f)));
+            if out.iter().any(|p| modifies(&p.body, &e.name)) {
+                e.set_later.clear();
+            }
         }
         Ir {
             entities,
@@ -179,28 +178,17 @@ impl Scope {
     }
 }
 
-/// Whether some statement in `ops` creates a row of `entity`.
-fn creates(ops: &[Op], entity: &str) -> bool {
+/// Whether some statement in `ops` creates, writes or may change rows of
+/// `entity`.
+fn modifies(ops: &[Op], entity: &str) -> bool {
     ops.iter().any(|op| match op {
-        Op::Create { entity: e, .. } => e == entity,
-        Op::Transaction { body, .. } | Op::ForEach { body, .. } => creates(body, entity),
+        Op::Create { entity: e, .. }
+        | Op::Write { entity: e, .. }
+        | Op::Havoc { entity: e, .. } => e == entity,
+        Op::Transaction { body, .. } | Op::ForEach { body, .. } => modifies(body, entity),
         Op::If {
             then, otherwise, ..
-        } => creates(then, entity) || creates(otherwise, entity),
-        _ => false,
-    })
-}
-
-/// Whether some write in `ops` sets `field` of `entity`.
-fn sets(ops: &[Op], entity: &str, field: &str) -> bool {
-    ops.iter().any(|op| match op {
-        Op::Write {
-            entity: e, sets, ..
-        } => e == entity && sets.iter().any(|f| f == field),
-        Op::Transaction { body, .. } | Op::ForEach { body, .. } => sets(body, entity, field),
-        Op::If {
-            then, otherwise, ..
-        } => sets(then, entity, field) || sets(otherwise, entity, field),
+        } => modifies(then, entity) || modifies(otherwise, entity),
         _ => false,
     })
 }

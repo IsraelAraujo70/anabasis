@@ -1296,6 +1296,10 @@ endpoint that legitimately writes a status failed the promise forever.
   webhook's late failure, and the report names
   `AdminPaymentsController.overrideStatus` as an excluded writer. Verdicts
   agree on everystate and TLC.
+- Scopes that would make an in-scope entry point unable to run are errors
+  (nothing in scope, an outbox consumer whose producer is left out); an
+  entity an excluded entry point writes loses its `set_later` fields in the
+  scoped check (sound, less precise: #107).
 
 ## v2, adapters beyond NestJS, Prisma and Postgres
 

@@ -594,6 +594,19 @@ pub(crate) fn check_since_of(
     let mut checked = Vec::new();
     let mut baseline = Baseline::default();
     opts.scope.validate(ir).map_err(|e| miette!("{e}"))?;
+    let mut notes = Vec::new();
+    if !opts.scope.is_empty() {
+        let scoped = opts.scope.apply(ir);
+        for (e, s) in ir.entities.iter().zip(&scoped.entities) {
+            if e.set_later != s.set_later {
+                notes.push(format!(
+                    "the scope leaves out entry points that write {}: lookups by {} may find a row before any write in scope set it",
+                    e.name,
+                    e.set_later.join(", ")
+                ));
+            }
+        }
+    }
     let in_scope = ir.processes.iter().filter(|p| opts.scope.admits(p)).count();
     let all: Vec<Slice> = slices_of(
         ir,
@@ -653,7 +666,7 @@ pub(crate) fn check_since_of(
             unchanged,
             not_selected: Vec::new(),
             since: None,
-            notes: Vec::new(),
+            notes,
             uncovered: ir.uncovered.clone(),
             baseline: None,
             over_budget_exit: opts.budget.exit,

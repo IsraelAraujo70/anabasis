@@ -1218,16 +1218,18 @@ characters. An entry point is in scope when an `include` pattern matches it
 matches no entry point is an error: a typo in `include` would leave nothing
 in scope, and every promise would hold on nothing. So is a scope with no
 entry point in it, and one that keeps a consumer an outbox feeds while it
-leaves out an entry point that creates its outbox rows: the consumer could
+leaves out an entry point that creates, writes or may change its outbox rows: the consumer could
 be left with no message and never run.
 
 Leaving out entry points only takes behaviours away, with one exception
 handled here: a field that stays empty until a write sets it (`set_later`)
-keeps lookups by it from finding the row before that. When every write
-that sets it is out of scope, the field is no longer `set_later` in the
-scoped check: a lookup may find the row at any time, as if a setter left out
-had run. Otherwise the lookups would never find a row, and their promises
-would hold on no run.
+keeps lookups by it from finding the row before that. When an entry point
+out of scope writes an entity (it may be what sets the field, or the only
+setter in scope may need the field itself), the entity has no `set_later`
+field in the scoped check: a lookup may find the row at any time, as if a
+write left out had set it, and a note says so. Otherwise the lookups could
+never find a row, and their promises would hold on no run. This gives up
+precision for soundness; following which setters stay in scope is #107.
 
 The scope is an assumption of the check, not a fact about the code: the IR
 keeps every process, and `extract` and `conform` ignore the scope. `check`

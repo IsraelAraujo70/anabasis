@@ -396,6 +396,23 @@ fn a_scope_that_starves_an_outbox_consumer_is_an_error() {
         exclude: vec![Pattern::Method("OrdersController.cancel".into())],
     };
     assert_eq!(fed.validate(&ir), Ok(()));
+    // Round 2: a producer that writes the outbox with code anabasis cannot
+    // follow (raw SQL, a havoc) counts as one too.
+    let mut ir = ir;
+    let raw: anabasis::ir::Process = serde_json::from_value(json!({
+        "id": "OutboxRepairJob.run", "trigger": {"kind": "cron", "schedule": "*/5 * * * *"},
+        "at": "src/repair.ts:1:1",
+        "body": [{"op": "havoc", "entity": "OutboxMessage", "at": "src/repair.ts:3:5"}],
+    }))
+    .expect("a process");
+    ir.processes.push(raw);
+    let err = Scope {
+        include: vec![],
+        exclude: vec![Pattern::Class("OutboxRepairJob".into())],
+    }
+    .validate(&ir)
+    .expect_err("an error");
+    assert!(err.contains("OutboxRepairJob.run"), "{err}");
 }
 
 /// A scope with no entry point in it is an error, even when each pattern
@@ -460,20 +477,35 @@ fn a_lookup_whose_setters_are_out_of_scope_still_runs() {
         "transition_tables": [],
         "uncovered": [],
     });
-    let ir: Ir = serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"));
-    assert_eq!(
-        run(&ir, Scope::default()).verdict(Promise::TerminalIsFinal),
-        Verdict::Violated
-    );
+    let mut ir: Ir = serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"));
     let scope = Scope {
         include: vec![],
         exclude: vec![Pattern::Method("DocsController.send".into())],
     };
-    let report = run(&ir, scope);
-    assert_eq!(
-        report.verdict(Promise::TerminalIsFinal),
-        Verdict::Violated,
-        "{}",
-        check::report::render(&report)
-    );
+    for rotates in [false, true] {
+        // Round 2: `reopen` may also set `ref` itself (it rotates it), a
+        // setter in scope that needs the field to find the row.
+        if rotates {
+            let body = serde_json::to_value(&ir.processes[3].body).expect("JSON");
+            let mut body = body;
+            body[0]["sets"] = json!(["ref"]);
+            ir.processes[3].body = serde_json::from_value(body).expect("a body");
+        }
+        assert_eq!(
+            run(&ir, Scope::default()).verdict(Promise::TerminalIsFinal),
+            Verdict::Violated
+        );
+        let report = run(&ir, scope.clone());
+        assert_eq!(
+            report.verdict(Promise::TerminalIsFinal),
+            Verdict::Violated,
+            "rotates {rotates}: {}",
+            check::report::render(&report)
+        );
+        assert!(
+            report.notes.iter().any(|n| n.contains("lookups by ref")),
+            "{:?}",
+            report.notes
+        );
+    }
 }

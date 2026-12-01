@@ -192,7 +192,7 @@ pub fn check_changed(
     });
     let mut report = check::check_since(&ir, &opts, &baseline)?.report;
     report.since = Some(base.commit.clone());
-    report.notes = notes;
+    report.notes.extend(notes);
     functions.annotate(&mut report);
     if let Some(entries) = known {
         baseline::apply(&mut report, &entries);
