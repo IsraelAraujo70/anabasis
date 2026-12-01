@@ -16,6 +16,7 @@ use miette::{Report as Error, miette};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::adapter::Database;
 use crate::check::model::{self, Model, Target};
 use crate::check::{Slice, slices, tla};
 use crate::ir::Ir;
@@ -28,6 +29,9 @@ use trace::{Event, EventKind};
 pub struct Options {
     /// The everystate binary.
     pub everystate: PathBuf,
+    /// The database the trace ran on (from the project's data-access
+    /// adapter): what a raw statement and a failed one mean.
+    pub database: &'static dyn Database,
     /// The bounds `anabasis.toml` gives `check`.
     pub instances: u32,
     pub values: (i64, i64),
@@ -35,8 +39,14 @@ pub struct Options {
     pub out: Option<PathBuf>,
 }
 
+/// The version of the JSON report (`conform --format json`), in its
+/// `conform` field. `docs/formats.md` says when it goes up.
+pub const VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
+    /// [`VERSION`].
+    pub conform: u32,
     pub queries: usize,
     pub runs: usize,
     /// Queries that match no statement of the IR and cannot change what a
@@ -117,9 +127,10 @@ pub struct Leaves {
 /// Checks every row the trace touched against the model of every slice.
 pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result<Report, Error> {
     let index = Index::new(ir);
-    let mapping = map::map(events, ir, root, &index).map_err(|e| miette!("{e}"))?;
-    let failed = observe::failed(events);
+    let mapping = map::map(events, ir, root, &index, opts.database).map_err(|e| miette!("{e}"))?;
+    let failed = observe::failed(events, opts.database);
     let mut report = Report {
+        conform: VERSION,
         queries: events
             .iter()
             .filter(|e| matches!(e.kind, EventKind::Query(_)))
@@ -172,6 +183,15 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
     let dir = WorkDir::new(opts.out.as_deref())?;
     for slice in slices(ir, opts.instances, opts.values) {
         let entity = slice.entity().name.clone();
+        // conform follows one row at a time; a promise over two rows needs
+        // two, which it does not pair up yet.
+        if slice.rows() > 1 {
+            report.unchecked.push(format!(
+                "{}: a promise over two rows is not checked against traces (conform follows one row at a time)",
+                slice.key()
+            ));
+            continue;
+        }
         let rows = observe::rows(events, &entity);
         // Statements on one named row that found or changed a row, and the
         // ones some row's projection placed (as a step, or untold).
@@ -188,6 +208,7 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
                 mapping: &mapping,
                 index: &index,
                 ir,
+                database: opts.database,
                 model: &model,
                 failed: &failed,
                 root,
@@ -261,7 +282,7 @@ fn slice_model(slice: &Slice, instances: u32, values: (i64, i64)) -> Model {
         Some(p) => Target::Promise(p),
         None => Target::Status,
     };
-    model::compile(slice.ir(), slice.entity(), instances, values, target)
+    model::compile(slice.ir(), slice.entity(), instances, values, target, 1)
 }
 
 /// The statements that changed what the model of `slice` tracks on row
@@ -315,13 +336,15 @@ fn check_row(
     };
     let entity = slice.entity();
     let declared = slice.values().unwrap_or(opts.values);
-    let compile = |instances, values| model::compile(slice.ir(), entity, instances, values, target);
+    let compile =
+        |instances, values| model::compile(slice.ir(), entity, instances, values, target, 1);
     let first = compile(slice.instances(), declared);
     let cx = Context {
         events,
         mapping,
         index,
         ir,
+        database: opts.database,
         model: &first,
         failed,
         root,

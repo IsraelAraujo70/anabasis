@@ -1,0 +1,44 @@
+# Field test: written before the first check, from the enum names, not
+# tuned to the results (see docs/field-report.md).
+
+[entities.Promotion]
+terminal = ["COMPLETED", "CANCELLED"]
+
+[entities.Claim]
+terminal = ["SETTLED", "REJECTED"]
+
+[entities.POA]
+terminal = ["APPROVED", "REJECTED"]
+
+[entities.POP]
+terminal = ["VERIFIED", "REJECTED"]
+
+[entities.FiscalPeriod]
+terminal = ["HARD_CLOSE"]
+
+[entities.AccrualEntry]
+terminal = ["REVERSED", "VOIDED"]
+
+[entities.GLJournal]
+terminal = ["REVERSED", "VOIDED"]
+
+[entities.Deduction]
+terminal = ["RESOLVED", "WRITTEN_OFF", "REJECTED"]
+
+[entities.DeductionDispute]
+terminal = ["CLOSED"]
+
+[entities.DeductionImportBatch]
+terminal = ["COMPLETED", "FAILED"]
+
+[entities.ChequebookEntry]
+terminal = ["CLEARED", "VOIDED", "EXPIRED"]
+
+[entities.Scenario]
+terminal = ["ARCHIVED"]
+
+[entities.BudgetApproval]
+terminal = ["APPROVED", "REJECTED"]
+
+[entities.VolumeContract]
+terminal = ["COMPLETED", "CANCELLED"]

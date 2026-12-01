@@ -14,6 +14,7 @@
 mod escape;
 mod finalize;
 mod interp;
+mod lookup;
 mod ops;
 mod prisma;
 mod sql;
@@ -21,7 +22,7 @@ mod taint;
 mod value;
 mod writes;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use oxc_ast::ast::{
@@ -29,11 +30,13 @@ use oxc_ast::ast::{
     Expression, MethodDefinition, MethodDefinitionKind, Statement, TSType,
 };
 use oxc_semantic::SymbolId;
-use oxc_span::{GetSpan, Span};
+use oxc_span::Span;
 
+use crate::adapter::nestjs::NestJs;
+use crate::adapter::{self, Framework};
 use crate::ir::{self, Ir, Loc, Trigger, Uncovered};
 use crate::project::{FileId, ImportName, Project};
-use crate::promises::{Cut, CutTarget, Promises};
+use crate::promises::{ArgPath, Cut, CutTarget, Link, Promises};
 use ops::{BindId, ExitId, IOp, Name, Site};
 use value::{ClassRef, Handle, Instance, Value};
 
@@ -46,11 +49,27 @@ pub(crate) struct EntityInfo {
     /// `None` when the model has no status enum.
     pub status_field: Option<String>,
     pub states: Vec<String>,
-    /// The `Int` fields user promises name, in schema order.
+    /// The `Int` fields user promises name, in schema order (every required
+    /// one, for an entity with a lease).
     pub nums: Vec<String>,
+    /// The `DateTime` fields leases name, in schema order.
+    pub times: Vec<String>,
     /// Unique fields whose value is made when the row is created and that no
     /// create seen so far sets (see `ir::Entity::generated`).
     pub generated: BTreeSet<String>,
+    /// Foreign keys to other entities, in schema order: the field and the
+    /// entity it names a row of.
+    pub rels: Vec<(String, String)>,
+    /// Fields of `generated` with no random default that some create set to
+    /// a random id: only those are generated (a row nothing creates that way
+    /// may carry any id).
+    pub made: BTreeSet<String>,
+    /// Optional unique fields with no default that nothing seen so far may
+    /// have given a value but a write the IR shows (see
+    /// `ir::Entity::set_later`).
+    pub set_later: BTreeSet<String>,
+    /// The tracked enum fields (some of `nums`), with their values.
+    pub enums: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +78,29 @@ pub(crate) enum BindKind {
     ReadMany,
     Write,
     Element,
+    /// What a call to a provider answered.
+    Answer,
+}
+
+/// A callback link named in the terms of one process.
+struct CallbackNames {
+    provider: String,
+    field: String,
+    row: Name,
+    outcome: Name,
+}
+
+/// A name rooted at a parameter, as the IR writes it.
+fn render(name: &Name) -> String {
+    let mut out = match &name.root {
+        ops::Root::Param(p) => p.clone(),
+        ops::Root::Bind(_) => unreachable!("callback names are rooted at parameters"),
+    };
+    for key in &name.path {
+        out.push('.');
+        out.push_str(key);
+    }
+    out
 }
 
 pub(crate) struct BindInfo {
@@ -67,6 +109,8 @@ pub(crate) struct BindInfo {
     /// The name to start from; `None` for a loop element named after its source.
     pub base: Option<String>,
     pub source: Option<BindId>,
+    /// A read without `select` or `omit`: its rows carry every field.
+    pub whole_row: bool,
 }
 
 pub(crate) struct Frame<'a> {
@@ -79,8 +123,9 @@ pub(crate) struct Frame<'a> {
     pub returns: Vec<Value<'a>>,
     /// The function this frame runs, to stop at recursion.
     pub func: usize,
-    /// Enclosing switches and loops: (exit id, is a loop).
-    pub breakables: Vec<(ExitId, bool)>,
+    /// Where `break` and `continue` go: the enclosing loops, switches and
+    /// labeled blocks, innermost last.
+    pub breakables: Vec<Breakable>,
     /// The class that declares the running method, for `super`.
     pub home: Option<ClassRef<'a>>,
 }
@@ -99,7 +144,8 @@ pub(crate) struct Extractor<'p, 'a> {
     class_taint: HashMap<usize, Option<bool>>,
     /// Functions whose database calls were already counted as reached.
     marked: HashSet<usize>,
-    kafka: bool,
+    /// The framework adapter: which methods are entry points.
+    pub(crate) framework: NestJs,
     /// Properties written in memory anywhere in the project.
     pub writes: writes::WriteSet,
     /// Roots of reads and inputs that code the extractor cannot follow may
@@ -110,22 +156,79 @@ pub(crate) struct Extractor<'p, 'a> {
     /// Some entity has tracked numeric fields: comparisons of integers are
     /// conditions.
     pub track_nums: bool,
+    /// Some lease names a time field: the clock is read.
+    pub track_times: bool,
     /// Functions whose return value is any value (`cut` in the promises file).
     cuts: HashSet<usize>,
+    /// Functions that ask a provider about a row (`answers`), by key.
+    answers: HashMap<usize, Link>,
+    /// Entry points a provider calls (`callback`), by key, and whether some
+    /// process was made from each.
+    callbacks: HashMap<usize, (Link, bool)>,
+    /// The outcome input of the process being extracted, when the provider
+    /// calls it.
+    pub callback_outcome: Option<Name>,
     // Per process.
     pub binds: Vec<BindInfo>,
     pub frames: Vec<Frame<'a>>,
     pub block: Vec<IOp>,
     pub txs: Vec<u32>,
+    /// The transaction an ambient wrapper has open, where ambient clients
+    /// send their calls.
+    pub ambient: Option<u32>,
+    /// The callback of the ambient wrapper whose body is being inlined, and
+    /// whether that body opened its transaction yet.
+    pub ambient_pending: Option<(Rc<value::Func<'a>>, bool)>,
     next_id: u32,
+    /// Grows at every database statement and loop iteration: a clock read
+    /// with an older value was taken before a statement that came after it.
+    pub clock: u64,
     pub pending_name: Option<String>,
     /// Whether the expression being evaluated is awaited (see `eval`).
     pub awaited: bool,
+    /// How much of `block` was emitted by expressions already awaited: an
+    /// unawaited call does not detach statements its arguments awaited.
+    pub settled: usize,
+    /// The keys the run is split on, and what each branch chose (`lookup`).
+    pub(crate) choices: lookup::Choices,
+    /// The labels of the loop or switch about to run (`a: b: for ...`).
+    pub labels: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BreakKind {
+    Loop,
+    Switch,
+    /// A labeled statement that is not a loop or switch: only `break label`
+    /// leaves it.
+    Block,
+}
+
+pub(crate) struct Breakable {
+    pub exit: ExitId,
+    pub kind: BreakKind,
+    pub labels: Vec<String>,
+}
+
+impl Breakable {
+    /// Whether `break label` (or a plain `break`) goes here.
+    pub fn takes_break(&self, label: Option<&str>) -> bool {
+        match label {
+            Some(l) => self.labels.iter().any(|x| x == l),
+            None => self.kind != BreakKind::Block,
+        }
+    }
+
+    /// Whether `continue label` (or a plain `continue`) goes here.
+    pub fn takes_continue(&self, label: Option<&str>) -> bool {
+        self.kind == BreakKind::Loop && label.is_none_or(|l| self.labels.iter().any(|x| x == l))
+    }
 }
 
 pub fn extract(project: &Project<'_>, promises: &Promises) -> Result<Ir, miette::Report> {
     let mut ex = Extractor::new(project, promises);
     ex.resolve_cuts(&promises.cuts)?;
+    ex.resolve_links(promises)?;
     let mut processes = Vec::new();
     let mut processed = HashSet::new();
     for file in 0..project.files.len() {
@@ -134,8 +237,14 @@ pub fn extract(project: &Project<'_>, promises: &Promises) -> Result<Ir, miette:
         }
     }
     processes.sort_by(|a, b| a.at.cmp(&b.at));
+    // A process read later may have taken a field off `set_later`: a write
+    // names only the fields still on it.
+    for process in &mut processes {
+        keep_set_later(&mut process.body, &ex.ents);
+    }
     let transition_tables = ex.transition_tables();
     ex.report_unrecognized_entry_points(&processed);
+    ex.report_unused_callbacks();
     ex.report_unreached_sites();
     // After the processes: which ids no create sets is known only then.
     let entities = ex.entities_ir();
@@ -145,6 +254,7 @@ pub fn extract(project: &Project<'_>, promises: &Promises) -> Result<Ir, miette:
         processes,
         transition_tables,
         promises: promises.promises.clone(),
+        providers: promises.providers.clone(),
         uncovered: ex.uncovered.into_iter().collect(),
     })
 }
@@ -170,37 +280,100 @@ pub(crate) fn top_level_classes<'a>(project: &Project<'a>, file: FileId) -> Vec<
     out
 }
 
-const HTTP_METHODS: [(&str, &str); 8] = [
-    ("Get", "GET"),
-    ("Post", "POST"),
-    ("Put", "PUT"),
-    ("Patch", "PATCH"),
-    ("Delete", "DELETE"),
-    ("Options", "OPTIONS"),
-    ("Head", "HEAD"),
-    ("All", "ALL"),
-];
-
 impl<'p, 'a> Extractor<'p, 'a> {
     fn new(p: &'p Project<'a>, promises: &Promises) -> Self {
         let mut ents = Vec::new();
         let mut model_entity = vec![None; p.schema.models.len()];
+        let named_of = |model: &str| {
+            let mut named = BTreeSet::new();
+            for promise in promises.promises.iter().filter(|u| u.entity == model) {
+                promise.fields(&mut named);
+            }
+            named
+        };
+        // A model whose rows a foreign key a promise names point at is an
+        // entity, and so are the models its own foreign keys point at: the
+        // model needs their rows to relate the promise's rows (a lock on the
+        // parent row, a filter through it).
+        let mut related: BTreeSet<String> = BTreeSet::new();
+        // The models whose relations the IR lists: the ones a promise names
+        // a foreign key of, and the related ones. Nothing else reads them.
+        let mut relational: BTreeSet<String> = BTreeSet::new();
+        let mut todo: Vec<String> = Vec::new();
+        for model in &p.schema.models {
+            let named = named_of(&model.name);
+            for (fk, target, _) in model.relations() {
+                if named.contains(&fk.name) {
+                    relational.insert(model.name.clone());
+                    todo.push(target.to_owned());
+                }
+            }
+        }
+        while let Some(name) = todo.pop() {
+            if !related.insert(name.clone()) {
+                continue;
+            }
+            if let Some(model) = p.schema.model(&name) {
+                todo.extend(model.relations().into_iter().map(|(_, t, _)| t.to_owned()));
+            }
+        }
         for (index, model) in p.schema.models.iter().enumerate() {
             let status = model
                 .field("status")
                 .and_then(|f| Some((f, p.schema.enum_def(&f.ty)?)));
             let mut named = BTreeSet::new();
+            let mut times = BTreeSet::new();
+            let mut leased = false;
             for promise in promises.promises.iter().filter(|u| u.entity == model.name) {
-                promise.holds.fields(&mut named);
+                match &promise.rule {
+                    ir::Rule::Holds(e) => e.fields(&mut named),
+                    ir::Rule::Lease(l) => {
+                        times.insert(l.field.clone());
+                        leased = true;
+                    }
+                }
             }
-            if status.is_none() && named.is_empty() {
+            if status.is_none() && named.is_empty() && !leased && !related.contains(&model.name) {
                 continue;
             }
             model_entity[index] = Some(ents.len());
+            // A random default, or no default at all (the code must give a
+            // value, maybe a random id).
             let generated = model
                 .unique_fields()
-                .filter(|f| f.default.as_deref().is_some_and(generated_default))
+                .filter(|f| match f.default.as_deref() {
+                    Some(d) => generated_default(d),
+                    None => !f.optional,
+                })
                 .map(|f| f.name.clone())
+                .collect();
+            // A field a relation stores its key in gets a value through the
+            // relation too (`connect`), which no `data` names.
+            let keys: BTreeSet<&str> = model
+                .fields
+                .iter()
+                .flat_map(|f| f.relation_fields.iter().map(String::as_str))
+                .collect();
+            let set_later = model
+                .unique_fields()
+                .filter(|f| f.optional && !f.list && f.default.is_none())
+                .filter(|f| !keys.contains(f.name.as_str()))
+                .map(|f| f.name.clone())
+                .collect();
+            // A field a promise names that is typed by an enum (not the
+            // status): tracked as a value of that enum.
+            let enums: BTreeMap<String, Vec<String>> = model
+                .fields
+                .iter()
+                .filter(|f| named.contains(&f.name) && !f.list)
+                .filter(|f| status.is_none_or(|(s, _)| s.name != f.name))
+                .filter_map(|f| {
+                    let e = p.schema.enum_def(&f.ty)?;
+                    Some((
+                        f.name.clone(),
+                        e.values.iter().map(|(n, _)| n.clone()).collect(),
+                    ))
+                })
                 .collect();
             ents.push(EntityInfo {
                 name: model.name.clone(),
@@ -209,17 +382,58 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 states: status
                     .map(|(_, e)| e.values.iter().map(|(n, _)| n.clone()).collect())
                     .unwrap_or_default(),
+                // A lease's model compares the fields that fence a takeover:
+                // every required integer of the row.
                 nums: model
                     .fields
                     .iter()
-                    .filter(|f| f.ty == "Int" && named.contains(&f.name))
+                    .filter(|f| {
+                        (f.ty == "Int"
+                            && (named.contains(&f.name) || (leased && !f.optional && !f.list)))
+                            || (enums.contains_key(&f.name) && named.contains(&f.name))
+                    })
+                    .map(|f| f.name.clone())
+                    .collect(),
+                times: model
+                    .fields
+                    .iter()
+                    .filter(|f| times.contains(&f.name))
                     .map(|f| f.name.clone())
                     .collect(),
                 generated,
+                rels: Vec::new(),
+                made: BTreeSet::new(),
+                set_later,
+                enums,
             });
         }
+        relational.extend(related.iter().cloned());
+        let is_entity = |name: &str| ents.iter().any(|e: &EntityInfo| e.name == name);
+        let rels: Vec<Vec<(String, String)>> = ents
+            .iter()
+            .map(|e| {
+                if !relational.contains(&e.name) {
+                    return Vec::new();
+                }
+                p.schema.models[e.model]
+                    .relations()
+                    .into_iter()
+                    .filter(|(_, target, refd)| {
+                        is_entity(target)
+                            && p.schema
+                                .model(target)
+                                .and_then(|m| m.field(refd))
+                                .is_some_and(|f| f.id || f.unique)
+                    })
+                    .map(|(fk, target, _)| (fk.name.clone(), target.to_owned()))
+                    .collect()
+            })
+            .collect();
+        for (e, r) in ents.iter_mut().zip(rels) {
+            e.rels = r;
+        }
         let track_nums = ents.iter().any(|e| !e.nums.is_empty());
-        let kafka = p.files.iter().any(|f| f.text.contains("Transport.KAFKA"));
+        let track_times = ents.iter().any(|e| !e.times.is_empty());
         Extractor {
             p,
             ents,
@@ -231,26 +445,36 @@ impl<'p, 'a> Extractor<'p, 'a> {
             fn_taint: HashMap::new(),
             class_taint: HashMap::new(),
             marked: HashSet::new(),
-            kafka,
+            framework: NestJs::new(p.files.iter().map(|f| f.text)),
             writes: writes::WriteSet::of(p),
             dirty: HashSet::new(),
             pure: 0,
             track_nums,
+            track_times,
             cuts: HashSet::new(),
+            answers: HashMap::new(),
+            callbacks: HashMap::new(),
+            callback_outcome: None,
             binds: Vec::new(),
             frames: Vec::new(),
             block: Vec::new(),
             txs: Vec::new(),
+            ambient: None,
+            ambient_pending: None,
             next_id: 0,
+            clock: 0,
             pending_name: None,
             awaited: false,
+            choices: lookup::Choices::default(),
+            labels: Vec::new(),
+            settled: 0,
         }
     }
 
     fn entities_ir(&mut self) -> Vec<ir::Entity> {
         let schema = &self.p.schema;
         let rel = &self.p.schema_rel;
-        let loc = |pos: crate::schema::Pos| Loc {
+        let loc = |pos: crate::adapter::prisma::schema::Pos| Loc {
             file: rel.clone(),
             line: pos.line,
             column: pos.column,
@@ -261,15 +485,49 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let fields = ent
                 .nums
                 .iter()
+                .map(|f| {
+                    let def = model.field(f).expect("a field of the model");
+                    let values = ent.enums.get(f).cloned().unwrap_or_default();
+                    ir::NumField {
+                        name: f.clone(),
+                        enum_name: (!values.is_empty()).then(|| def.ty.clone()),
+                        values,
+                        at: loc(def.at),
+                    }
+                })
+                .collect();
+            let times = ent
+                .times
+                .iter()
                 .map(|f| ir::NumField {
                     name: f.clone(),
+                    enum_name: None,
+                    values: Vec::new(),
                     at: loc(model.field(f).expect("a field of the model").at),
                 })
                 .collect();
             let generated = model
                 .unique_fields()
                 .filter(|f| ent.generated.contains(&f.name))
+                .filter(|f| f.default.is_some() || ent.made.contains(&f.name))
                 .map(|f| f.name.clone())
+                .collect();
+            let set_later: Vec<String> = model
+                .unique_fields()
+                .filter(|f| ent.set_later.contains(&f.name))
+                .map(|f| f.name.clone())
+                .collect();
+            let relations: Vec<ir::Relation> = model
+                .relations()
+                .into_iter()
+                .filter(|(fk, ..)| ent.rels.iter().any(|(f, _)| *f == fk.name))
+                .map(|(fk, target, refd)| ir::Relation {
+                    field: fk.name.clone(),
+                    entity: target.to_owned(),
+                    references: refd.to_owned(),
+                    optional: fk.optional,
+                    at: loc(fk.at),
+                })
                 .collect();
             let Some(status_field) = &ent.status_field else {
                 out.push(ir::Entity {
@@ -279,7 +537,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     default: None,
                     terminal: Vec::new(),
                     generated,
+                    set_later,
                     fields,
+                    relations,
+                    times,
                 });
                 continue;
             };
@@ -317,7 +578,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 default,
                 terminal,
                 generated,
+                set_later,
                 fields,
+                relations,
+                times,
             });
             if field.optional {
                 self.uncovered.insert(Uncovered {
@@ -338,18 +602,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         processes: &mut Vec<ir::Process>,
         processed: &mut HashSet<(usize, String)>,
     ) {
-        let decorators = &class.class.decorators;
-        let controller = self
-            .decorator(class.file, decorators, &["@nestjs/common"], "Controller")
-            .map(route_prefix);
-        let processor = self
-            .decorator(
-                class.file,
-                decorators,
-                &["@nestjs/bullmq", "@nestjs/bull"],
-                "Processor",
-            )
-            .map(|args| first_string(args).unwrap_or_default());
+        let class_decorators = self.decorators(class.file, &class.class.decorators);
         // Entry points can be inherited: walk the class and its parents, the
         // nearest declaration of each method name winning.
         let mut seen = HashSet::new();
@@ -368,8 +621,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if !seen.insert(name.clone()) {
                     continue;
                 }
-                let trigger =
-                    self.trigger(declaring, method, controller.as_deref(), &name, &processor);
+                let method_decorators = self.decorators(declaring.file, &method.decorators);
+                let trigger = self
+                    .framework
+                    .trigger(&class_decorators, &name, &method_decorators);
                 if let Some(trigger) = trigger {
                     let process = self.run_process(class, declaring, method, &name, trigger);
                     processes.push(process);
@@ -380,76 +635,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
-    fn trigger(
-        &self,
-        class: ClassRef<'a>,
-        method: &'a MethodDefinition<'a>,
-        controller: Option<&str>,
-        name: &str,
-        processor: &Option<String>,
-    ) -> Option<Trigger> {
-        for dec in &method.decorators {
-            let Some((specifier, imported, args)) = self.decorator_parts(class.file, dec) else {
-                continue;
-            };
-            match (specifier.as_str(), imported.as_str()) {
-                ("@nestjs/common", http) if controller.is_some() => {
-                    if let Some((_, verb)) = HTTP_METHODS.iter().find(|(d, _)| *d == http) {
-                        let path = first_string(args).unwrap_or_default();
-                        let route = join_route(controller.unwrap_or_default(), &path);
-                        return Some(Trigger::Http {
-                            route: format!("{verb} {route}"),
-                        });
-                    }
-                }
-                ("@nestjs/microservices", "EventPattern" | "MessagePattern") => {
-                    let pattern = first_string(args).unwrap_or_else(|| {
-                        args.first()
-                            .map(|a| self.p.span_text(class.file, a.span()).to_owned())
-                            .unwrap_or_default()
-                    });
-                    return Some(if self.kafka {
-                        Trigger::Kafka { topic: pattern }
-                    } else {
-                        Trigger::Event { pattern }
-                    });
-                }
-                ("@nestjs/schedule", "Cron") => {
-                    let schedule = match args.first() {
-                        Some(Argument::StringLiteral(s)) => {
-                            s.value.as_str().unwrap_or_default().to_owned()
-                        }
-                        Some(Argument::StaticMemberExpression(m)) => {
-                            m.property.name.as_str().to_owned()
-                        }
-                        Some(other) => self.p.span_text(class.file, other.span()).to_owned(),
-                        None => String::new(),
-                    };
-                    return Some(Trigger::Cron { schedule });
-                }
-                _ => {}
-            }
-        }
-        match processor {
-            Some(queue) if name == "process" => Some(Trigger::Bullmq {
-                queue: queue.clone(),
-            }),
-            _ => None,
-        }
-    }
-
-    /// The arguments of a decorator imported as `name` from one of `packages`.
-    fn decorator(
+    /// The decorators the framework adapter can see: each one imported by
+    /// name from a package (others are left out).
+    fn decorators(
         &self,
         file: FileId,
         decorators: &'a [Decorator<'a>],
-        packages: &[&str],
-        name: &str,
-    ) -> Option<&'a [Argument<'a>]> {
-        decorators.iter().find_map(|dec| {
-            let (specifier, imported, args) = self.decorator_parts(file, dec)?;
-            (packages.contains(&specifier.as_str()) && imported == name).then_some(args)
-        })
+    ) -> Vec<adapter::Decorator<'a>> {
+        decorators
+            .iter()
+            .filter_map(|dec| self.decorator_parts(file, dec))
+            .map(|(package, name, args)| adapter::Decorator {
+                package,
+                name,
+                args,
+                source: self.p.files[file].text,
+            })
+            .collect()
     }
 
     /// `(package, imported name, arguments)` of a decorator.
@@ -489,7 +691,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.dirty.clear();
         self.block.clear();
         self.txs.clear();
+        self.ambient = None;
+        self.ambient_pending = None;
         self.pending_name = None;
+        self.callback_outcome = None;
         let exit = self.fresh_id();
         let this = Value::Instance(Rc::new(Instance {
             class,
@@ -521,11 +726,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 params.push(pname);
             }
         }
+        let callback = self.callback_of(home, method);
+        if let Some(cb) = &callback {
+            self.callback_outcome = Some(cb.outcome.clone());
+        }
         if let Some(body) = &method.value.body {
             self.exec_block(&body.statements);
         }
+        self.settled = 0;
         let ops = ops::eliminate_exits(std::mem::take(&mut self.block), exit);
         self.frames.clear();
+        self.callback_outcome = None;
         let body = finalize::finalize(ops, &self.binds, &params, &self.ents);
         ir::Process {
             id: format!("{}.{}", class.name(), name),
@@ -533,8 +744,82 @@ impl<'p, 'a> Extractor<'p, 'a> {
             at: self
                 .p
                 .loc(home.file, method_start(self.p, home.file, method)),
+            callback: callback.map(|cb| ir::Callback {
+                provider: cb.provider,
+                row: ir::Row::Unique {
+                    field: cb.field,
+                    value: render(&cb.row),
+                },
+                outcome: render(&cb.outcome),
+            }),
             body,
         }
+    }
+
+    /// The callback link of an entry point, with its row and outcome named
+    /// by the method's parameters. A link the extractor cannot name (a
+    /// destructured or reassigned parameter) is listed as not covered, and
+    /// the process stays adversarial.
+    fn callback_of(
+        &mut self,
+        home: ClassRef<'a>,
+        method: &'a MethodDefinition<'a>,
+    ) -> Option<CallbackNames> {
+        let key = std::ptr::from_ref(&*method.value) as usize;
+        let (link, seen) = self.callbacks.get_mut(&key)?;
+        *seen = true;
+        let link = link.clone();
+        let outcome = link.outcome.clone().expect("a callback has an outcome");
+        let name_of = |x: &Self, arg: &ArgPath| -> Option<Name> {
+            let param = method.value.params.items.get(arg.index)?;
+            let id = param.pattern.get_binding_identifier()?;
+            let symbol = id.symbol_id.get()?;
+            if x.is_mutated(home.file, symbol) || param.initializer.is_some() {
+                return None;
+            }
+            let mut name = Name::param(id.name.as_str());
+            for key in &arg.path {
+                name = name.child(key);
+            }
+            Some(name)
+        };
+        match (name_of(self, &link.row.1), name_of(self, &outcome)) {
+            (Some(row), Some(outcome)) => Some(CallbackNames {
+                provider: link.provider.clone(),
+                field: link.row.0.clone(),
+                row,
+                outcome,
+            }),
+            _ => {
+                self.uncovered.insert(Uncovered {
+                    at: link.at.clone(),
+                    why: "a callback whose row or outcome is not a plain parameter of the method: what it says stays any value".into(),
+                });
+                None
+            }
+        }
+    }
+
+    /// Callback links whose method no entry point was made from: their
+    /// outcome is not read anywhere, which the report says.
+    fn report_unused_callbacks(&mut self) {
+        let unused: Vec<Loc> = self
+            .callbacks
+            .values()
+            .filter(|(_, seen)| !seen)
+            .map(|(link, _)| link.at.clone())
+            .collect();
+        for at in unused {
+            self.uncovered.insert(Uncovered {
+                at,
+                why: "`callback` names a method that is not an entry point: nothing hears from the provider there".into(),
+            });
+        }
+    }
+
+    /// The `answers` link of the function with this key.
+    pub(crate) fn answer_link(&self, key: usize) -> Option<&Link> {
+        self.answers.get(&key)
     }
 
     fn fresh_id(&mut self) -> u32 {
@@ -577,6 +862,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     pub(crate) fn emit(&mut self, op: IOp) {
+        if !matches!(
+            op,
+            IOp::If { .. }
+                | IOp::Tx { .. }
+                | IOp::ForEach { .. }
+                | IOp::Throw { .. }
+                | IOp::Exit(_)
+        ) {
+            self.clock += 1;
+        }
         self.block.push(op);
     }
 
@@ -590,8 +885,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// Anything may happen to `entity` here.
     pub(crate) fn havoc(&mut self, entity: usize, span: Span, why: impl Into<String>) {
-        // Code the extractor cannot follow may create rows with any id.
+        // Code the extractor cannot follow may create rows with any id, and
+        // give any field a value.
         self.ents[entity].generated.clear();
+        self.ents[entity].set_later.clear();
         let site = self.site(span);
         self.emit(IOp::Havoc { entity, site });
         self.uncover(span, why);
@@ -602,6 +899,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let site = self.site(span);
         for entity in 0..self.ents.len() {
             self.ents[entity].generated.clear();
+            self.ents[entity].set_later.clear();
             self.emit(IOp::Havoc {
                 entity,
                 site: site.clone(),
@@ -624,8 +922,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
             entity,
             base,
             source,
+            whole_row: true,
         });
         self.binds.len() - 1
+    }
+
+    /// Where a call through `h` goes from here: an ambient client follows the
+    /// open ambient transaction.
+    pub(crate) fn here(&self, h: Handle) -> Handle {
+        match (h, self.ambient) {
+            (Handle::Ambient, Some(tx)) => Handle::Tx(tx),
+            (Handle::Ambient, None) => Handle::Client,
+            (h, _) => h,
+        }
     }
 
     /// The handle a statement must use to run where the code puts it.
@@ -644,7 +953,56 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// them. A cut that names nothing in the project is an error.
     fn resolve_cuts(&mut self, cuts: &[Cut]) -> Result<(), miette::Report> {
         for cut in cuts {
-            let (specifier, name, member) = match &cut.target {
+            match self.resolve_target(&cut.target) {
+                Some(key) => {
+                    self.cuts.insert(key);
+                }
+                None => {
+                    return Err(miette::miette!(
+                        "{}: `cut` names no function or method of the project's code",
+                        cut.at
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The functions `answers` and `callback` link to a provider. A link
+    /// that names nothing in the project is an error.
+    fn resolve_links(&mut self, promises: &Promises) -> Result<(), miette::Report> {
+        for (link, callback) in promises
+            .answers
+            .iter()
+            .map(|l| (l, false))
+            .chain(promises.callbacks.iter().map(|l| (l, true)))
+        {
+            let what = if callback { "callback" } else { "answers" };
+            let Some(key) = self.resolve_target(&link.target) else {
+                return Err(miette::miette!(
+                    "{}: `{what}` names no function or method of the project's code",
+                    link.at
+                ));
+            };
+            let taken = if callback {
+                self.callbacks.insert(key, (link.clone(), false)).is_some()
+            } else {
+                self.answers.insert(key, link.clone()).is_some()
+            };
+            if taken {
+                return Err(miette::miette!(
+                    "{}: `{what}` links this function a second time",
+                    link.at
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The key `Func::key` gives the function a target names.
+    fn resolve_target(&mut self, target: &CutTarget) -> Option<usize> {
+        {
+            let (specifier, name, member) = match target {
                 CutTarget::Function { specifier, name } => (specifier, name, None),
                 CutTarget::Method {
                     specifier,
@@ -662,7 +1020,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Some(file) if !export.is_empty() => self.export_value_of(file, export),
                 _ => Value::Unknown,
             };
-            let key = match (value, member) {
+            match (value, member) {
                 (Value::Func(f), None) => Some(f.key()),
                 (Value::Class(class), Some((method, is_static))) => {
                     class.class.body.body.iter().find_map(|e| match e {
@@ -677,20 +1035,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     })
                 }
                 _ => None,
-            };
-            match key {
-                Some(key) => {
-                    self.cuts.insert(key);
-                }
-                None => {
-                    return Err(miette::miette!(
-                        "{}: `cut` names no function or method of the project's code (from `{specifier}`)",
-                        cut.at
-                    ));
-                }
             }
         }
-        Ok(())
     }
 
     /// Whether the promises file cuts the function with this key.
@@ -817,57 +1163,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 }
 
-fn route_prefix(args: &[Argument<'_>]) -> String {
-    if let Some(path) = first_string(args) {
-        return path;
-    }
-    if let Some(Argument::ObjectExpression(obj)) = args.first() {
-        for prop in &obj.properties {
-            if let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(prop) = prop
-                && prop.key.is_specific_static_name("path")
-                && let Expression::StringLiteral(s) = &prop.value
-            {
-                return s.value.as_str().unwrap_or_default().to_owned();
-            }
-        }
-    }
-    String::new()
-}
-
-fn first_string(args: &[Argument<'_>]) -> Option<String> {
-    match args.first()? {
-        Argument::StringLiteral(s) => s.value.as_str().map(str::to_owned),
-        Argument::ArrayExpression(a) => match a.elements.first()? {
-            oxc_ast::ast::ArrayExpressionElement::StringLiteral(s) => {
-                s.value.as_str().map(str::to_owned)
-            }
-            _ => None,
-        },
-        Argument::ObjectExpression(obj) => obj.properties.iter().find_map(|prop| {
-            let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(prop) = prop else {
-                return None;
-            };
-            if !prop.key.is_specific_static_name("name") {
-                return None;
-            }
-            match &prop.value {
-                Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
-                _ => None,
-            }
-        }),
-        _ => None,
-    }
-}
-
-fn join_route(prefix: &str, path: &str) -> String {
-    let parts: Vec<&str> = [prefix, path]
-        .iter()
-        .flat_map(|p| p.split('/'))
-        .filter(|s| !s.is_empty())
-        .collect();
-    format!("/{}", parts.join("/"))
-}
-
 /// Where a method starts, after its decorators.
 pub(crate) fn method_start(p: &Project<'_>, file: FileId, method: &MethodDefinition<'_>) -> u32 {
     let Some(last) = method.decorators.iter().map(|d| d.span.end).max() else {
@@ -894,6 +1189,30 @@ pub(crate) fn method_start(p: &Project<'_>, file: FileId, method: &MethodDefinit
 /// A `@default(...)` whose value Prisma or the database draws at random when
 /// the row is created, so nobody can know it before. `autoincrement()` and
 /// `sequence()` are not: the next number can be guessed.
+fn keep_set_later(ops: &mut [ir::Op], ents: &[EntityInfo]) {
+    for op in ops {
+        match op {
+            ir::Op::Write { entity, sets, .. } => {
+                let later = ents
+                    .iter()
+                    .find(|e| e.name == *entity)
+                    .map(|e| &e.set_later);
+                sets.retain(|f| later.is_some_and(|l| l.contains(f)));
+            }
+            ir::Op::If {
+                then, otherwise, ..
+            } => {
+                keep_set_later(then, ents);
+                keep_set_later(otherwise, ents);
+            }
+            ir::Op::Transaction { body, .. } | ir::Op::ForEach { body, .. } => {
+                keep_set_later(body, ents)
+            }
+            _ => {}
+        }
+    }
+}
+
 fn generated_default(default: &str) -> bool {
     ["uuid", "cuid", "nanoid", "ulid"]
         .iter()

@@ -27,7 +27,7 @@ fn ir(processes: Vec<Value>) -> Ir {
         })
     };
     let value = json!({
-        "ir": 3,
+        "ir": 6,
         "entities": [entity("Doc", 1), entity("Tag", 10)],
         "processes": processes,
         "transition_tables": [],
@@ -51,12 +51,12 @@ fn write(entity: &str, to: &str, line: u32) -> Value {
 }
 
 fn lock(key: &str, line: u32) -> Value {
-    json!({"op": "lock", "kind": "advisory",
+    json!({"op": "lock", "kind": "key",
            "key": {"fn": "pg_advisory_xact_lock", "parts": [key]}, "at": at(line)})
 }
 
 fn tx(line: u32, body: Vec<Value>) -> Value {
-    json!({"op": "transaction", "isolation": "ReadCommitted", "at": at(line), "body": body})
+    json!({"op": "transaction", "isolation": "read_committed", "at": at(line), "body": body})
 }
 
 fn slice(ir: &Ir, entity: &str) -> Slice {

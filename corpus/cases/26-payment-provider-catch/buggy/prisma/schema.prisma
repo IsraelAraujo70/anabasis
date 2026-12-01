@@ -1,0 +1,36 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+}
+
+model Payment {
+  id          String        @id @default(uuid())
+  orderRef    String
+  amountCents Int
+  providerRef String        @unique
+  status      PaymentStatus @default(PENDING)
+  reversals   Reversal[]
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+}
+
+/// A request to void whatever the provider may have taken for a payment the
+/// app gave up on. A job (not part of this project) sends it to the provider.
+model Reversal {
+  id          String   @id @default(uuid())
+  paymentId   String
+  payment     Payment  @relation(fields: [paymentId], references: [id])
+  amountCents Int
+  reason      String
+  createdAt   DateTime @default(now())
+}

@@ -1,0 +1,28 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+#
+# Both services test the order `OrderMapper.toDomain` returns, not the row.
+# The mapper is a plain function that copies `status` across, so the test is
+# a test of the read's status, and the `FOR UPDATE` before it makes the read
+# and the write one exclusive section. Before #36 the extractor did not
+# follow the mapper: in `ship` the read left the IR and the test became
+# opaque, and in `cancel`, where the read is awaited inside the mapper's
+# argument, it became code it could not follow (havoc). Both were false alarms.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

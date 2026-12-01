@@ -5,22 +5,22 @@ use std::rc::Rc;
 
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, BinaryOperator,
-    BindingPattern, CallExpression, ChainElement, ClassElement, ConditionalExpression, Expression,
-    ForOfStatement, ForStatementLeft, Function, IdentifierReference, LogicalExpression,
+    BindingPattern, CallExpression, CatchClause, ChainElement, ClassElement, ConditionalExpression,
+    Expression, ForOfStatement, ForStatementLeft, Function, IdentifierReference, LogicalExpression,
     LogicalOperator, MemberExpression, MethodDefinitionKind, NewExpression, ObjectExpression,
-    ObjectPropertyKind, PropertyKey, Statement, SwitchStatement, TSType, TSTypeAnnotation,
-    TSTypeName, TaggedTemplateExpression, TemplateLiteral, TryStatement, UnaryOperator,
-    VariableDeclaration,
+    ObjectMethodKind, ObjectPropertyKind, PropertyKey, Statement, SwitchStatement, TSType,
+    TSTypeAnnotation, TSTypeName, TaggedTemplateExpression, TemplateLiteral, TryStatement,
+    UnaryOperator, VariableDeclaration,
 };
 use oxc_semantic::SymbolId;
 use oxc_span::{GetSpan, Span};
 
 use super::ops::{self, ICond, IOp, IVal, Name};
 use super::value::{
-    ClassRef, Func, FuncKind, Handle, Instance, Obj, RowVal, Sql, TPart, Unresolved, Value,
+    ClassRef, Func, FuncKind, Handle, Instance, Obj, RowVal, Sql, TPart, TimeLin, Unresolved, Value,
 };
-use super::{BindKind, Extractor, Frame};
-use crate::ir::CmpOp;
+use super::{BindKind, BreakKind, Breakable, Extractor, Frame};
+use crate::ir::{CmpOp, Isolation};
 use crate::project::{Export, FileId, ImportName};
 
 impl<'p, 'a> Extractor<'p, 'a> {
@@ -32,15 +32,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.bind_function_decl(f);
             }
         }
-        for stmt in stmts {
-            self.exec(stmt);
+        self.exec_seq(stmts);
+    }
+
+    /// Runs statements in order; at a statement that looks up a constant
+    /// table by an unknown key, the rest runs once per key (`lookup`).
+    pub(crate) fn exec_seq(&mut self, stmts: &'a [Statement<'a>]) {
+        for i in 0..stmts.len() {
+            if self.exec_split(&stmts[i..]) {
+                return;
+            }
+            self.exec(&stmts[i]);
         }
     }
 
     /// Runs `f` with an empty block and returns what it emitted.
     pub(crate) fn capture(&mut self, f: impl FnOnce(&mut Self)) -> Vec<IOp> {
         let saved = std::mem::take(&mut self.block);
+        let settled = std::mem::take(&mut self.settled);
         f(self);
+        self.settled = settled;
         std::mem::replace(&mut self.block, saved)
     }
 
@@ -53,6 +64,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Statement::BlockStatement(b) => self.exec_block(&b.body),
             Statement::IfStatement(s) => {
                 let test = self.eval(&s.test);
+                // A test on constants runs one side only.
+                if let Value::Bool(b) = test {
+                    if b {
+                        self.exec(&s.consequent);
+                    } else if let Some(alt) = &s.alternate {
+                        self.exec(alt);
+                    }
+                    return;
+                }
                 let cond = self.to_cond(&test);
                 let then = self.capture(|x| x.exec(&s.consequent));
                 let otherwise = self.capture(|x| {
@@ -91,20 +111,48 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Statement::SwitchStatement(s) => self.exec_switch(s),
             Statement::ForOfStatement(s) => self.exec_for_of(s),
-            Statement::BreakStatement(_) => {
-                if let Some(&(exit, _)) = self.frame().breakables.last() {
+            Statement::BreakStatement(b) => {
+                let label = b.label.as_ref().map(|l| l.name.as_str());
+                let target = self.frame().breakables.iter().rev().find(|t| t.takes_break(label));
+                if let Some(exit) = target.map(|t| t.exit) {
                     self.emit(IOp::Exit(exit));
                 }
             }
-            Statement::ContinueStatement(_) => {
-                let target = self.frame().breakables.iter().rev().find(|(_, is_loop)| *is_loop);
-                if let Some(&(exit, _)) = target {
+            Statement::ContinueStatement(c) => {
+                let label = c.label.as_ref().map(|l| l.name.as_str());
+                let target = self.frame().breakables.iter().rev().find(|t| t.takes_continue(label));
+                if let Some(exit) = target.map(|t| t.exit) {
                     self.emit(IOp::Exit(exit));
                 }
             }
-            // Labels only name break/continue targets, which are approximated
-            // by the innermost loop (a loop may stop after any iteration).
-            Statement::LabeledStatement(l) => self.exec(&l.body),
+            // A labeled loop or switch takes every label in front of it
+            // (`a: b: for`); any other labeled statement is a block that only
+            // `break label` leaves.
+            Statement::LabeledStatement(l) => {
+                let mut labels = vec![l.label.name.as_str().to_owned()];
+                let mut body = &l.body;
+                while let Statement::LabeledStatement(inner) = body {
+                    labels.push(inner.label.name.as_str().to_owned());
+                    body = &inner.body;
+                }
+                match body {
+                    Statement::ForOfStatement(_) | Statement::SwitchStatement(_) => {
+                        self.labels = labels;
+                        self.exec(body);
+                    }
+                    body => {
+                        let exit = self.fresh_id();
+                        self.frame_mut().breakables.push(Breakable {
+                            exit,
+                            kind: BreakKind::Block,
+                            labels,
+                        });
+                        let ops = self.capture(|x| x.exec(body));
+                        self.frame_mut().breakables.pop();
+                        self.block.extend(ops::eliminate_exits(ops, exit));
+                    }
+                }
+            }
             Statement::TryStatement(t) => self.exec_try(stmt, t),
             Statement::FunctionDeclaration(_)
             | Statement::EmptyStatement(_)
@@ -149,6 +197,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     pub(crate) fn bind_pattern(&mut self, pattern: &'a BindingPattern<'a>, value: Value<'a>) {
+        // A random id kept in a variable or a parameter may be used before
+        // the create that writes it: it is generated only written straight
+        // into the create's `data`.
+        let value = forget_random(value);
         match pattern {
             BindingPattern::BindingIdentifier(id) => {
                 if let Some(symbol) = id.symbol_id.get() {
@@ -157,6 +209,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
             BindingPattern::ObjectPattern(p) => {
+                self.missing_may_throw(&value, p.span);
                 for prop in &p.properties {
                     let sub = match key_name(&prop.key) {
                         Some(key) => self.member(&value, &key),
@@ -183,12 +236,80 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
             BindingPattern::AssignmentPattern(p) => {
-                let value = match value {
-                    Value::Undefined => self.eval(&p.right),
-                    other => other,
-                };
+                let value = self.with_default(value, &p.right);
                 self.bind_pattern(&p.left, value);
             }
+        }
+    }
+
+    /// A parameter or binding with a default: `undefined` takes it; a key
+    /// missing from a table may be `undefined` or not, so it is either, and
+    /// whatever evaluating the default runs may not run.
+    pub(crate) fn with_default(
+        &mut self,
+        value: Value<'a>,
+        default: &'a Expression<'a>,
+    ) -> Value<'a> {
+        match value {
+            Value::Undefined => self.eval(default),
+            // Surely not `undefined`: the default does not run.
+            Value::Null
+            | Value::Bool(_)
+            | Value::Num(_)
+            | Value::Str(_)
+            | Value::Template(_)
+            | Value::Array(_)
+            | Value::Object(_)
+            | Value::Func(_)
+            | Value::Instance(_)
+            | Value::Class(_)
+            | Value::Enum(_)
+            | Value::Db(_)
+            | Value::Delegate(..)
+            | Value::Row(_)
+            | Value::Rows { .. }
+            | Value::Status(_)
+            | Value::Count(_)
+            | Value::WriteResult(_)
+            | Value::Cond(_)
+            | Value::Sql(_)
+            | Value::PrismaNs => value,
+            // Maybe `undefined`: the default may run, and what it runs may not.
+            maybe => {
+                let mut taken = Value::Unknown;
+                let ops = self.capture(|x| taken = x.eval(default));
+                if !ops.is_empty() {
+                    let site = self.site(default.span());
+                    self.emit(IOp::If {
+                        cond: ICond::Opaque,
+                        site,
+                        then: ops,
+                        otherwise: Vec::new(),
+                    });
+                }
+                // A missing key is either the default or not `undefined`, and
+                // so is a value that may be a database handle; an input or an
+                // unknown value already stands for any other value.
+                match maybe {
+                    Value::Missing => self.merge(taken, Value::Missing),
+                    other if self.value_reaches_db(&taken) => self.merge(taken, other),
+                    other => other,
+                }
+            }
+        }
+    }
+
+    /// Reading a property of a lookup by a missing key throws when it is
+    /// `undefined` (and not when it is an `Object.prototype` member).
+    fn missing_may_throw(&mut self, object: &Value<'a>, span: Span) {
+        if matches!(object, Value::Missing) {
+            let site = self.site(span);
+            self.emit(IOp::If {
+                cond: ICond::Opaque,
+                site: site.clone(),
+                then: vec![IOp::Throw { site }],
+                otherwise: Vec::new(),
+            });
         }
     }
 
@@ -208,7 +329,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return Value::Unknown;
         }
         match &value {
-            Value::Object(_) | Value::Array(_) if self.escapes(file, symbol, is_deep(&value)) => {
+            Value::Object(_) | Value::Array(_) if self.escapes(file, symbol, nesting(&value)) => {
                 if self.value_reaches_db(&value) {
                     Value::Reaching(Rc::new(vec![value]))
                 } else {
@@ -316,9 +437,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn exec_switch(&mut self, s: &'a SwitchStatement<'a>) {
+        let labels = std::mem::take(&mut self.labels);
         let disc = self.eval(&s.discriminant);
         let exit = self.fresh_id();
-        self.frame_mut().breakables.push((exit, false));
+        self.frame_mut().breakables.push(Breakable {
+            exit,
+            kind: BreakKind::Switch,
+            labels,
+        });
         let mut arms = Vec::new();
         for i in 0..s.cases.len() {
             let case = &s.cases[i];
@@ -354,7 +480,52 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn exec_for_of(&mut self, s: &'a ForOfStatement<'a>) {
+        let labels = std::mem::take(&mut self.labels);
         let source = self.eval(&s.right);
+        // A constant array: one body per element, in order. A `break` or
+        // `continue` ends its iteration, and the iterations after it may run
+        // or not: more runs than the code has, never fewer.
+        if let Value::Array(items) = &source
+            && items.len() <= super::lookup::MAX_UNROLL
+            && let ForStatementLeft::VariableDeclaration(d) = &s.left
+            && let Some(d) = d.declarations.first()
+        {
+            let mut iterations = Vec::new();
+            for item in items.iter() {
+                self.bind_pattern(&d.id, item.clone());
+                let exit = self.fresh_id();
+                self.frame_mut().breakables.push(Breakable {
+                    exit,
+                    kind: BreakKind::Loop,
+                    labels: labels.clone(),
+                });
+                // Every iteration is later than what came before it.
+                self.clock += 1;
+                let body = self.capture(|x| x.exec(&s.body));
+                self.frame_mut().breakables.pop();
+                iterations.push((body, exit));
+            }
+            // An iteration that may exit (`break`, or `continue` on the
+            // last element) may end the loop: what follows it is optional.
+            let site = self.site(s.span);
+            let mut rest: Vec<IOp> = Vec::new();
+            for (body, exit) in iterations.into_iter().rev() {
+                if ops::block_may_exit(&body, exit) && !rest.is_empty() {
+                    rest = vec![IOp::If {
+                        cond: ICond::Opaque,
+                        site: site.clone(),
+                        then: rest,
+                        otherwise: Vec::new(),
+                    }];
+                }
+                let mut seq = ops::eliminate_exits(body, exit);
+                seq.extend(rest);
+                rest = seq;
+            }
+            self.clock += 1;
+            self.block.extend(rest);
+            return;
+        }
         let (source_bind, entity, has_status, nums) = match &source {
             Value::Rows {
                 bind,
@@ -388,8 +559,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.bind_pattern(pattern, element);
         }
         let exit = self.fresh_id();
-        self.frame_mut().breakables.push((exit, true));
+        self.frame_mut().breakables.push(Breakable {
+            exit,
+            kind: BreakKind::Loop,
+            labels,
+        });
+        // A clock read before the loop is older than every iteration but the
+        // first, and one in the body older than what follows the loop.
+        self.clock += 1;
         let body = self.capture(|x| x.exec(&s.body));
+        self.clock += 1;
         self.frame_mut().breakables.pop();
         let body = ops::eliminate_exits(body, exit);
         if !body.is_empty() {
@@ -404,6 +583,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn exec_try(&mut self, stmt: &'a Statement<'a>, t: &'a TryStatement<'a>) {
+        if t.handler
+            .as_ref()
+            .and_then(|h| h.param.as_ref())
+            .is_some_and(|p| has_default(&p.pattern))
+        {
+            // A default in the catch parameter runs code when the catch
+            // does; neither rule below reads it.
+            self.unsupported_stmt(
+                stmt,
+                "try/catch whose catch parameter has a default value: anything may happen to tracked rows here",
+            );
+            return;
+        }
         let handler_db = t
             .handler
             .as_ref()
@@ -425,10 +617,57 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.exec_block(&t.block.body);
             return;
         }
+        let block_db = t.block.body.iter().any(|s| self.stmt_reaches_db(s, false));
+        let finalizer_plain = t
+            .finalizer
+            .as_ref()
+            .is_none_or(|f| !finalizer_db && !super::taint::leaves_early(&f.body));
+        if let Some(handler) = &t.handler
+            && !block_db
+            && !super::taint::leaves_early(&t.block.body)
+            && !declares_var(&t.block.body)
+            && finalizer_plain
+        {
+            self.exec_catch_path(t, handler);
+            return;
+        }
         self.unsupported_stmt(
             stmt,
             "try/catch around database work: the extractor does not model which statements ran before the catch, so anything may happen to tracked rows here",
         );
+    }
+
+    /// A `try` that reaches no database statement and does not leave early
+    /// (`return`, `break`, `continue`, which would skip what follows only
+    /// when the catch is not taken): only its other calls (a
+    /// provider, a parser) can throw into the catch, so the catch is one more
+    /// path from where the `try` began, taken or not. What the `try` emits
+    /// (tests, throws, returns) leaves the IR: a throw in it goes to the
+    /// catch, and the catch may run before any of it. Locals it assigns are
+    /// already unknown: a local assigned after its declaration always is
+    /// (`binding_value`), so the catch never sees a value the `try` set. A
+    /// `var` the `try` declares, visible after it whether or not its
+    /// initializer ran, keeps the rule from applying (`declares_var`).
+    fn exec_catch_path(&mut self, t: &'a TryStatement<'a>, handler: &'a CatchClause<'a>) {
+        self.capture(|x| x.exec_block(&t.block.body));
+        let then = self.capture(|x| {
+            if let Some(param) = &handler.param {
+                x.bind_pattern(&param.pattern, Value::Unknown);
+            }
+            x.exec_block(&handler.body.body);
+        });
+        if !then.is_empty() {
+            let site = self.site(handler.span);
+            self.emit(IOp::If {
+                cond: ICond::Opaque,
+                site,
+                then,
+                otherwise: Vec::new(),
+            });
+        }
+        if let Some(f) = &t.finalizer {
+            self.exec_block(&f.body);
+        }
     }
 
     // ----- expressions ------------------------------------------------------
@@ -482,7 +721,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     return Value::Unknown;
                 }
                 self.awaited = true;
-                self.eval(&a.argument)
+                let v = self.eval(&a.argument);
+                self.settled = self.block.len();
+                v
             }
             Expression::ParenthesizedExpression(p) => self.eval_forward(&p.expression, awaited),
             Expression::TSAsExpression(t) => self.eval_forward(&t.expression, awaited),
@@ -509,15 +750,27 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Expression::BinaryExpression(b) => {
                 let left = self.eval(&b.left);
                 let right = self.eval(&b.right);
+                if matches!(left, Value::Time(_)) || matches!(right, Value::Time(_)) {
+                    return self.time_binary(b.operator, &left, &right, b.span);
+                }
                 self.binary(b.operator, &left, &right)
             }
             Expression::UnaryExpression(u) => {
                 let v = self.eval(&u.argument);
                 match u.operator {
-                    UnaryOperator::LogicalNot => Value::Cond(self.to_cond(&v).not()),
+                    UnaryOperator::LogicalNot => match v {
+                        Value::Bool(b) => Value::Bool(!b),
+                        v => Value::Cond(self.to_cond(&v).not()),
+                    },
                     UnaryOperator::Void => Value::Undefined,
                     UnaryOperator::UnaryNegation => match v {
                         Value::Num(n) => Value::Num(-n),
+                        Value::Time(t) => Value::Time(Rc::new(TimeLin::constant(0).plus(&t, -1))),
+                        _ => Value::Unknown,
+                    },
+                    UnaryOperator::UnaryPlus => match v {
+                        v @ Value::Num(_) => v,
+                        Value::Time(t) => Value::Time(Rc::new(t.number())),
                         _ => Value::Unknown,
                     },
                     _ => Value::Unknown,
@@ -579,6 +832,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 parts.push(TPart::Value(v));
             }
         }
+        // A time in a string: one the model does not follow.
+        if parts
+            .iter()
+            .any(|p| matches!(p, TPart::Value(Value::Time(_))))
+        {
+            return Value::Time(Rc::new(TimeLin::lost()));
+        }
         if parts.iter().all(|p| matches!(p, TPart::Text(_))) {
             let text: String = parts
                 .iter()
@@ -625,7 +885,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Undefined | Value::Null => {}
                     _ => self.overridable(&mut obj),
                 },
-                ObjectPropertyKind::MethodProperty(_) => {}
+                ObjectPropertyKind::MethodProperty(m) => match (key_name(&m.key), m.kind) {
+                    (Some(key), ObjectMethodKind::Method) => {
+                        let f = self.closure(FuncKind::Function(&m.value), false);
+                        obj.props.push((key, f));
+                    }
+                    // A getter or setter runs code on every access, and a
+                    // computed name hides which property it is.
+                    _ => {
+                        obj.props.clear();
+                        obj.opaque = true;
+                    }
+                },
             }
         }
         Value::Object(Rc::new(obj))
@@ -666,6 +937,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     fn eval_conditional(&mut self, c: &'a ConditionalExpression<'a>, awaited: bool) -> Value<'a> {
         let test = self.eval(&c.test);
+        if let Value::Bool(b) = test {
+            let taken = if b { &c.consequent } else { &c.alternate };
+            return self.eval_forward(taken, awaited);
+        }
         let cond = self.to_cond(&test);
         let mut tv = Value::Unknown;
         let then = self.capture(|x| tv = x.eval_forward(&c.consequent, awaited));
@@ -758,6 +1033,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 match left {
                     Value::Null | Value::Undefined => right,
+                    // A time field that holds no instant reads as 0, the
+                    // epoch: long ago, as the IR takes it.
+                    Value::Time(t)
+                        if t.now == 0
+                            && t.k == 0
+                            && matches!(t.stamp, Some((_, 1)))
+                            && matches!(right, Value::Num(n) if n == 0.0) =>
+                    {
+                        Value::Time(Rc::new(TimeLin {
+                            nan: false,
+                            ..(*t).clone()
+                        }))
+                    }
                     // Never nullish.
                     Value::Str(_)
                     | Value::Num(_)
@@ -780,6 +1068,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     fn binary(&self, op: BinaryOperator, left: &Value<'a>, right: &Value<'a>) -> Value<'a> {
         use BinaryOperator as B;
+        let equality = match op {
+            B::StrictEquality => Some((true, false)),
+            B::Equality => Some((false, false)),
+            B::StrictInequality => Some((true, true)),
+            B::Inequality => Some((false, true)),
+            _ => None,
+        };
+        if let Some((strict, negated)) = equality
+            && let Some(equal) = super::lookup::const_equal(left, right, strict)
+        {
+            return Value::Bool(equal != negated);
+        }
         match op {
             B::StrictEquality => Value::Cond(self.equality(left, right, true)),
             B::Equality => Value::Cond(self.equality(left, right, false)),
@@ -818,9 +1118,119 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
+    /// `left op right` where one side is a time: `+` and `-` stay times, and a
+    /// comparison of the clock with a time field of a read (`Date.now() <
+    /// job.leasedAt.getTime() + LEASE_MS`, in any arrangement) is a wait. A
+    /// comparison of times the model does not follow is opaque and not
+    /// covered.
+    fn time_binary(
+        &mut self,
+        op: BinaryOperator,
+        left: &Value<'a>,
+        right: &Value<'a>,
+        span: Span,
+    ) -> Value<'a> {
+        use BinaryOperator as B;
+        let lin = |v: &Value<'a>| match v {
+            Value::Time(t) => (**t).clone(),
+            Value::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => TimeLin::constant(*n as i64),
+            _ => TimeLin::lost(),
+        };
+        let (l, r) = (lin(left), lin(right));
+        let op = match op {
+            B::Addition => return Value::Time(Rc::new(l.plus(&r, 1))),
+            B::Subtraction => return Value::Time(Rc::new(l.plus(&r, -1))),
+            B::GreaterThan => CmpOp::Gt,
+            B::GreaterEqualThan => CmpOp::Ge,
+            B::LessThan => CmpOp::Lt,
+            B::LessEqualThan => CmpOp::Le,
+            // Whether a time field holds an instant at all: not tracked.
+            B::StrictEquality | B::Equality | B::StrictInequality | B::Inequality
+                if matches!(left, Value::Null | Value::Undefined)
+                    || matches!(right, Value::Null | Value::Undefined) =>
+            {
+                return Value::Cond(ICond::Opaque);
+            }
+            B::StrictEquality | B::Equality | B::StrictInequality | B::Inequality => {
+                return self.time_opaque(span, "compares times for equality");
+            }
+            _ => return Value::Time(Rc::new(TimeLin::lost())),
+        };
+        // `l op r` is `d op 0`, with d = l - r.
+        let mut d = l.plus(&r, -1);
+        let mut op = op;
+        if d.lost {
+            return self.time_opaque(
+                span,
+                "computes a time in a way the extractor does not follow",
+            );
+        }
+        if d.nan {
+            return self.time_opaque(
+                span,
+                "reads a time field that may hold no instant through `?.` with no `?? 0` (NaN, every comparison false)",
+            );
+        }
+        if d.now == -1 {
+            d = TimeLin::constant(0).plus(&d, -1);
+            op = op.flipped();
+        }
+        let stamp = match (&d.stamp, d.now) {
+            (Some((name, -1)), 1) => name.clone(),
+            _ => {
+                return self.time_opaque(
+                    span,
+                    "compares times other than the clock against one time field of a read",
+                );
+            }
+        };
+        if d.epoch != Some(self.clock) {
+            return self.time_opaque(
+                span,
+                "reads the clock before a database statement that runs before this comparison",
+            );
+        }
+        let tracked = match &stamp.root {
+            ops::Root::Bind(b) => self.binds[*b].entity.is_some_and(
+                |e| matches!(stamp.path.as_slice(), [f] if self.ents[e].times.contains(f)),
+            ),
+            ops::Root::Param(_) => false,
+        };
+        if !tracked {
+            return self.time_opaque(
+                span,
+                "compares the clock with a time that is not a lease's field of a read",
+            );
+        }
+        // now - stamp + k op 0: now - stamp op -k.
+        let c = -d.k;
+        let elapsed = |ms: i64| ICond::Elapsed {
+            stamp: stamp.clone(),
+            ms,
+        };
+        Value::Cond(match op {
+            CmpOp::Ge => elapsed(c),
+            CmpOp::Gt => elapsed(c + 1),
+            CmpOp::Lt => elapsed(c).not(),
+            CmpOp::Le => elapsed(c + 1).not(),
+            CmpOp::Eq | CmpOp::Ne => unreachable!("equality returned above"),
+        })
+    }
+
+    fn time_opaque(&mut self, span: Span, why: &str) -> Value<'a> {
+        self.uncover(
+            span,
+            format!("{why}: the model does not follow it, and takes both branches"),
+        );
+        Value::Cond(ICond::Opaque)
+    }
+
     /// `a === b` as a condition.
     /// Prisma returns `null` for a missing row, so `=== undefined` never holds.
     pub(crate) fn equality(&self, left: &Value<'a>, right: &Value<'a>, strict: bool) -> ICond {
+        if let Some(cond) = self.outcome_test(left, right, strict) {
+            return cond;
+        }
         match (left, right) {
             (Value::Status(bind), Value::Str(s)) | (Value::Str(s), Value::Status(bind)) => {
                 ICond::Status {
@@ -844,17 +1254,73 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
+    /// `answer === 'PAID'`, `event.status !== undefined`: a test of what a
+    /// provider said, either way round.
+    fn outcome_test(&self, left: &Value<'a>, right: &Value<'a>, strict: bool) -> Option<ICond> {
+        let word = |v: &Value<'a>| match v {
+            Value::Name(n) if self.callback_outcome.as_ref() == Some(n) => Some(n.clone()),
+            Value::Name(n)
+                if n.path.is_empty()
+                    && matches!(n.root, ops::Root::Bind(b) if self.binds[b].kind == BindKind::Answer) =>
+            {
+                Some(n.clone())
+            }
+            _ => None,
+        };
+        let (name, other) = match (word(left), word(right)) {
+            (Some(n), None) => (n, right),
+            (None, Some(n)) => (n, left),
+            _ => return None,
+        };
+        let outcomes = match other {
+            Value::Str(s) => vec![Some(s.clone())],
+            Value::Undefined if strict => vec![None],
+            // `== null` and `== undefined` both hold for no answer.
+            Value::Undefined | Value::Null if !strict => vec![None],
+            _ => return None,
+        };
+        Some(ICond::Outcome {
+            value: name,
+            negated: false,
+            outcomes,
+        })
+    }
+
     /// `left op right` on integers, when the project tracks numeric fields
     /// and both sides are integers the IR can name (not two literals).
     pub(crate) fn num_cmp(&self, left: &Value<'a>, op: CmpOp, right: &Value<'a>) -> ICond {
+        // A tracked enum field of a read against one of its values.
+        if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+            for (field, label) in [(left, right), (right, left)] {
+                if let (Some(IVal::Name(n)), Value::Str(s)) = (self.num_val(field), label)
+                    && let Some(values) = self.enum_field_of(&n)
+                {
+                    return if values.contains(s) {
+                        ICond::Cmp {
+                            left: IVal::Name(n),
+                            op,
+                            right: IVal::Label(s.clone()),
+                        }
+                    } else {
+                        ICond::Opaque
+                    };
+                }
+            }
+        }
         // Equality is kept only against a literal or a tracked field: two
         // inputs compared for equality are as often strings as numbers.
         let anchored = |v: &IVal| match v {
-            IVal::Int(_) => true,
+            IVal::Int(_) | IVal::Label(_) => true,
             IVal::Name(n) => matches!(n.root, ops::Root::Bind(b) if self.binds[b].entity.is_some()),
-            IVal::Unknown => false,
+            IVal::Unknown | IVal::Now | IVal::Null => false,
         };
         match (self.num_val(left), self.num_val(right)) {
+            // An enum field is compared only with its own values (above).
+            (Some(IVal::Name(n)), _) | (_, Some(IVal::Name(n)))
+                if self.enum_field_of(&n).is_some() =>
+            {
+                ICond::Opaque
+            }
             (Some(l), Some(r))
                 if !matches!((&l, &r), (IVal::Int(_), IVal::Int(_)))
                     && (!matches!(op, CmpOp::Eq | CmpOp::Ne) || anchored(&l) || anchored(&r)) =>
@@ -866,6 +1332,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
             _ => ICond::Opaque,
+        }
+    }
+
+    /// The values of the tracked enum field a name is, when it is one: a
+    /// field of a read of an entity.
+    pub(crate) fn enum_field_of(&self, name: &Name) -> Option<&Vec<String>> {
+        let ops::Root::Bind(b) = name.root else {
+            return None;
+        };
+        let e = self.binds[b].entity?;
+        match name.path.as_slice() {
+            [field] => self.ents[e].enums.get(field),
+            _ => None,
         }
     }
 
@@ -955,7 +1434,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         t.span,
                         "raw SQL assembled from fragments at run time: anything may happen to tracked rows here",
                     ),
-                    Value::Db(h) => self.raw_sql(t.span, h, &text, &params),
+                    Value::Db(h) => {
+                        let h = self.here(h);
+                        self.raw_sql(t.span, h, &text, &params)
+                    }
                     _ => self.havoc_all(
                         t.span,
                         "raw SQL on a client the extractor cannot identify: anything may happen to tracked rows here",
@@ -986,6 +1468,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn eval_new(&mut self, n: &'a NewExpression<'a>) -> Value<'a> {
+        if self.track_times && self.is_global(&n.callee, "Date") {
+            let args = self.eval_args(&n.arguments);
+            // A `Date` the code may change in place is not the instant it was.
+            if self.writes.date_setters || self.writes.writes_dynamic() {
+                return Value::Time(Rc::new(TimeLin::lost()));
+            }
+            let t = match args.as_slice() {
+                [] => TimeLin::clock(self.clock),
+                [Value::Time(t)] => (**t).clone(),
+                [Value::Num(k)] if k.fract() == 0.0 && k.abs() < 1e15 => {
+                    TimeLin::constant(*k as i64)
+                }
+                _ => TimeLin::lost(),
+            };
+            return Value::Time(Rc::new(TimeLin { date: true, ..t }));
+        }
         if self.constructs_client(&n.callee) {
             if self.pure == 0 {
                 self.eval_args(&n.arguments);
@@ -1061,11 +1559,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match m {
             MemberExpression::StaticMemberExpression(s) => {
                 let object = self.eval(&s.object);
+                if !s.optional {
+                    self.missing_may_throw(&object, s.span);
+                }
                 self.member(&object, s.property.name.as_str())
             }
             MemberExpression::ComputedMemberExpression(c) => {
                 let object = self.eval(&c.object);
-                match self.eval(&c.expression) {
+                if !c.optional {
+                    self.missing_may_throw(&object, c.span);
+                }
+                let key = self.eval(&c.expression);
+                if let Some(v) = self.chosen_lookup(&object, &key) {
+                    return v;
+                }
+                match key {
                     Value::Str(key) => self.member(&object, &key),
                     Value::Num(n) => match &object {
                         Value::Array(items) if n >= 0.0 && n.fract() == 0.0 => {
@@ -1075,7 +1583,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         _ => Value::Unknown,
                     },
                     _ => match object {
-                        Value::Db(h) | Value::DbDynamic(h, None) => Value::DbDynamic(h, None),
+                        Value::Db(h) | Value::DbDynamic(h, None) => {
+                            Value::DbDynamic(self.here(h), None)
+                        }
                         Value::Delegate(h, model) => Value::DbDynamic(h, Some(model)),
                         Value::DbDynamic(h, model) => Value::DbDynamic(h, model),
                         reaching @ Value::Reaching(_) => reaching,
@@ -1123,6 +1633,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if self.ents[r.entity].nums.iter().any(|f| f == key) && !r.nums.contains(key) {
                     return Value::Unknown;
                 }
+                // A time field a lease names: the instant the read saw.
+                if self.ents[r.entity].times.iter().any(|f| f == key) {
+                    if !r.nums.contains(key) {
+                        return Value::Unknown;
+                    }
+                    // The `Date` a read returns may be changed in place.
+                    if self.writes.date_setters || self.writes.writes_dynamic() {
+                        return Value::Time(Rc::new(TimeLin::lost()));
+                    }
+                    return Value::Time(Rc::new(TimeLin::stamp(Name::bind(r.bind).child(key))));
+                }
                 if let ops::IRow::Unique {
                     field,
                     value: Some(value),
@@ -1137,13 +1658,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Unresolved(_) | Value::DbDynamic(..) | Value::Reaching(_) => object.clone(),
             Value::PrismaNs => match key {
                 "TransactionIsolationLevel" => {
-                    let levels = [
-                        "ReadUncommitted",
-                        "ReadCommitted",
-                        "RepeatableRead",
-                        "Snapshot",
-                        "Serializable",
-                    ];
+                    let levels = crate::adapter::prisma::ISOLATION_LEVELS;
                     Value::Object(Rc::new(Obj {
                         props: levels
                             .iter()
@@ -1161,7 +1676,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 _ => Value::Unknown,
             },
             Value::Db(h) => match self.model_by_accessor(key) {
-                Some(model) => Value::Delegate(*h, model),
+                Some(model) => Value::Delegate(self.here(*h), model),
                 None => Value::Unknown,
             },
             Value::Instance(inst) => self.instance_member(inst, key),
@@ -1402,6 +1917,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if self.imported_name(file, id).as_deref() == Some("PrismaClient") {
             return Value::Db(Handle::Client);
         }
+        let name = id.name.as_str();
+        if self.p.config.transactions.ambient.iter().any(|a| a == name) {
+            return Value::Db(Handle::Ambient);
+        }
         let unresolved = |ex: &Self| {
             let (file, symbol) = ex.declaration(file, id)?;
             Some(Value::Unresolved(Rc::new(Unresolved {
@@ -1579,7 +2098,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     ImportName::Default => self.export_value(target, "default", 0),
                     ImportName::Namespace => Value::Unknown,
                 },
-                None => self.external_import(&import.name),
+                None => self.external_import(&import.specifier, &import.name),
             };
         }
         let semantic = &self.p.files[file].semantic;
@@ -1664,7 +2183,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     ImportName::Default => self.export_value(target, "default", depth + 1),
                     ImportName::Namespace => Value::Unknown,
                 },
-                None => self.external_import(&name),
+                None => self.external_import(&specifier, &name),
             },
             None => {
                 for specifier in self.p.files[file].star_exports.clone() {
@@ -1682,10 +2201,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// What a package import means to the extractor: Prisma enums and the
     /// `Prisma` / `$Enums` namespaces of the generated client.
-    fn external_import(&self, name: &ImportName) -> Value<'a> {
+    fn external_import(&self, specifier: &str, name: &ImportName) -> Value<'a> {
         let ImportName::Named(name) = name else {
             return Value::Unknown;
         };
+        if is_id_generator(specifier, name) {
+            return Value::IdGenerator;
+        }
         if self.p.schema.enum_def(name).is_some() {
             return Value::Enum(name.clone());
         }
@@ -1763,6 +2285,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// starts may run after whatever follows: their place in the order is
     /// not known.
     fn detach_unawaited(&mut self, start: usize, awaited: bool, span: Span) {
+        // Statements an argument awaited ran before the call started.
+        let start = start.max(self.settled.min(self.block.len()));
         if awaited || self.block.len() <= start {
             return;
         }
@@ -1795,6 +2319,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let object = self.eval(member.object());
             return self.call_method(call, object, member.object(), prop);
         }
+        // `String(t)`, `Number(t)` of a time: one the model does not follow.
+        if self.track_times
+            && (self.is_global(callee, "String") || self.is_global(callee, "Number"))
+        {
+            let args = self.eval_args(&call.arguments);
+            if args.iter().any(|a| matches!(a, Value::Time(_))) {
+                return Value::Time(Rc::new(TimeLin::lost()));
+            }
+            return Value::Unknown;
+        }
         let f = self.eval(callee);
         self.call_value(call, f)
     }
@@ -1811,7 +2345,31 @@ impl<'p, 'a> Extractor<'p, 'a> {
         {
             return self.concurrent_call(call, prop);
         }
+        if self.track_times && prop == "now" && self.is_global(object_expr, "Date") {
+            self.eval_args(&call.arguments);
+            return Value::Time(Rc::new(TimeLin::clock(self.clock)));
+        }
         match &object {
+            // A `Date` and the number it stands for are the same here.
+            Value::Time(t) if matches!(prop, "getTime" | "valueOf") => {
+                self.eval_args(&call.arguments);
+                // `stamp?.getTime()` on a field that holds no instant is
+                // `undefined`: NaN in arithmetic.
+                let optional = call
+                    .callee
+                    .as_member_expression()
+                    .is_some_and(|m| m.optional());
+                Value::Time(Rc::new(TimeLin {
+                    nan: t.nan || (optional && t.stamp.is_some()),
+                    ..t.number()
+                }))
+            }
+            // `toISOString()` and the like: a time the model does not follow,
+            // which a comparison reports.
+            Value::Time(_) => {
+                self.eval_args(&call.arguments);
+                Value::Time(Rc::new(TimeLin::lost()))
+            }
             Value::Reaching(alts) => {
                 let alts = alts.clone();
                 self.reaching_call(call, &alts)
@@ -1824,7 +2382,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     dynamic: true,
                 }))
             }
-            Value::Db(h) => self.client_call(call, *h, prop),
+            Value::Db(h) => {
+                let h = self.here(*h);
+                self.client_call(call, h, prop)
+            }
             Value::DbDynamic(_, model) => self.dynamic_db_call(call, *model),
             Value::Func(f) if matches!(prop, "bind" | "call" | "apply") => {
                 let f = f.clone();
@@ -1876,9 +2437,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match f {
             Value::Reaching(alts) => self.reaching_call(call, &alts),
             Value::DbDynamic(_, model) => self.dynamic_db_call(call, model),
+            Value::IdGenerator => {
+                self.eval_args(&call.arguments);
+                Value::RandomId
+            }
             Value::Func(func) => {
                 if let Some(wrapper) = self.wrapper_name(func.name.as_deref()) {
                     return self.wrapper_call(call, func, wrapper);
+                }
+                if self.ambient.is_none()
+                    && self
+                        .ambient_pending
+                        .as_ref()
+                        .is_some_and(|(work, _)| work.key() == func.key())
+                {
+                    // The ambient wrapper's own body runs its callback
+                    // outside a `$transaction` only to join one already
+                    // open, and none is.
+                    self.eval_args(&call.arguments);
+                    return Value::Unknown;
                 }
                 let args = self.eval_args(&call.arguments);
                 self.call_func(&func, args, call.span)
@@ -1917,6 +2494,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
         wrapper: String,
     ) -> Value<'a> {
         let args = self.eval_args(&call.arguments);
+        if let Some((at, work)) = self.ambient_callback(&args) {
+            if !self.ambient_shape_ok(&func, func.bound.len() + at) {
+                for arg in &call.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        self.mark_sites(e);
+                    }
+                }
+                self.mark_value_sites(&Value::Func(func.clone()));
+                let params = match func.kind {
+                    FuncKind::Function(f) => &f.params,
+                    FuncKind::Arrow(a) => &a.params,
+                };
+                for init in params.items.iter().filter_map(|p| p.initializer.as_deref()) {
+                    self.mark_sites(init);
+                }
+                self.havoc_all(
+                    call.span,
+                    format!("the ambient wrapper `{wrapper}` is not `if (store.getStore()) return work(); return prisma.$transaction((tx) => store.run(tx, work), options);`: anything may happen to tracked rows here"),
+                );
+                return Value::Unknown;
+            }
+            return self.ambient_wrapper_call(call, &func, args, &work, wrapper);
+        }
         let start = self.block.len();
         let value = self.call_func(&func, args, call.span);
         let site = self.site(call.span);
@@ -1936,6 +2536,188 @@ impl<'p, 'a> Extractor<'p, 'a> {
         value
     }
 
+    /// The callback of a call to a configured wrapper that is ambient: the
+    /// project names ambient clients, and the callback takes no client.
+    fn ambient_callback(&self, args: &[Value<'a>]) -> Option<(usize, Rc<Func<'a>>)> {
+        if self.p.config.transactions.ambient.is_empty() {
+            return None;
+        }
+        args.iter().enumerate().find_map(|(i, a)| match a {
+            Value::Func(f) => {
+                let params = match f.kind {
+                    FuncKind::Function(func) => &func.params,
+                    FuncKind::Arrow(arrow) => &arrow.params,
+                };
+                (params.items.is_empty() && params.rest.is_none()).then(|| (i, f.clone()))
+            }
+            _ => None,
+        })
+    }
+
+    /// Whether `func` is an ambient wrapper in the one shape modeled, with
+    /// its `work` parameter never reassigned and both `<store>` receivers one
+    /// constant `new AsyncLocalStorage()` (the store the ambient clients
+    /// read, which `anabasis.toml` vouches for).
+    fn ambient_shape_ok(&mut self, func: &Rc<Func<'a>>, work_at: usize) -> bool {
+        let Some(shape) = ambient_shape(func, work_at) else {
+            return false;
+        };
+        let file = func.file;
+        let semantic = &self.p.files[file].semantic;
+        let scoping = semantic.scoping();
+        // `work` appears only where the shape put it: the join's `work()`
+        // and `run`'s argument, nowhere else (an option, the receiver, an
+        // assignment, a default parameter).
+        let Some(work) = shape.work else { return false };
+        if scoping.get_resolved_reference_ids(work).len() != shape.stores.len() {
+            return false;
+        }
+        // One store, declared here (an import is no declarator, below) and
+        // not exported, never reassigned, read
+        // only by `getStore()` and entered only by this shape's `run`: no
+        // other code (an interceptor, another wrapper) can put a transaction
+        // in it, or anything else.
+        let symbols: Vec<Option<SymbolId>> = shape
+            .stores
+            .iter()
+            .map(|id| self.symbol_of(file, id))
+            .collect();
+        let Some(Some(store)) = symbols.first().copied() else {
+            return false;
+        };
+        if symbols.iter().any(|s| *s != Some(store))
+            || self.is_mutated(file, store)
+            || self.p.files[file]
+                .exports
+                .values()
+                .any(|e| matches!(e, Export::Local(s) if *s == store))
+        {
+            return false;
+        }
+        let Some(run_at) = shape.stores.last().map(|id| id.span) else {
+            return false;
+        };
+        let nodes = semantic.nodes();
+        for r in scoping.get_resolved_reference_ids(store) {
+            let node = scoping.get_reference(*r).node_id();
+            let id_span = nodes.kind(node).span();
+            let member = nodes.parent_id(node);
+            let oxc_ast::AstKind::StaticMemberExpression(m) = nodes.kind(member) else {
+                return false;
+            };
+            let oxc_ast::AstKind::CallExpression(c) = nodes.parent_kind(member) else {
+                return false;
+            };
+            if c.callee.span() != m.span {
+                return false;
+            }
+            let allowed = match m.property.name.as_str() {
+                "getStore" => c.arguments.is_empty(),
+                "run" => id_span == run_at,
+                _ => false,
+            };
+            if !allowed {
+                return false;
+            }
+        }
+        let oxc_ast::AstKind::VariableDeclarator(d) = semantic.symbol_declaration(store).kind()
+        else {
+            return false;
+        };
+        let Some(Expression::NewExpression(n)) = d.init.as_ref().map(strip_parens) else {
+            return false;
+        };
+        let Expression::Identifier(c) = strip_parens(&n.callee) else {
+            return false;
+        };
+        let Some(import) = self
+            .symbol_of(file, c)
+            .and_then(|s| self.p.files[file].imports.get(&s))
+        else {
+            return false;
+        };
+        matches!(
+            import.specifier.as_str(),
+            "node:async_hooks" | "async_hooks"
+        ) && import.name == ImportName::Named("AsyncLocalStorage".into())
+    }
+
+    /// An ambient wrapper: inside an open ambient transaction it joins it;
+    /// otherwise its body opens one with `$transaction`, and `work` runs in
+    /// it with ambient clients sent there. The body's other paths (the
+    /// branch that joins a transaction already open, which cannot be taken
+    /// here) and its throws and returns leave the IR when they reach no
+    /// database statement: dropping them only adds behaviours.
+    fn ambient_wrapper_call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        func: &Rc<Func<'a>>,
+        args: Vec<Value<'a>>,
+        work: &Rc<Func<'a>>,
+        wrapper: String,
+    ) -> Value<'a> {
+        if self.ambient.is_some() {
+            return self.call_func(work, Vec::new(), call.span);
+        }
+        let saved = self.ambient_pending.replace((work.clone(), false));
+        let mut value = Value::Unknown;
+        let mut body = self.capture(|x| value = x.call_func(func, args, call.span));
+        let opened = self.ambient_pending.as_ref().is_some_and(|(_, o)| *o);
+        self.ambient_pending = saved;
+        if !opened {
+            self.block.append(&mut body);
+            for arg in &call.arguments {
+                if let Some(e) = arg.as_expression() {
+                    self.mark_sites(e);
+                }
+            }
+            self.havoc_all(
+                call.span,
+                format!("the ambient wrapper `{wrapper}` opens no `$transaction` the extractor can follow: anything may happen to tracked rows here"),
+            );
+            return Value::Unknown;
+        }
+        let site = self.site(call.span);
+        match ops::only_transaction(body) {
+            Ok(IOp::Tx {
+                isolation, body, ..
+            }) => self.emit(IOp::Tx {
+                isolation,
+                wrapper: Some(wrapper),
+                site,
+                body,
+            }),
+            Ok(other) => self.emit(other),
+            Err(mut body) => self.block.append(&mut body),
+        }
+        value
+    }
+
+    /// The `$transaction` an ambient wrapper's body opens: `work` runs in it,
+    /// and ambient clients send their calls to it.
+    pub(crate) fn ambient_transaction(
+        &mut self,
+        work: &Rc<Func<'a>>,
+        isolation: Isolation,
+        site: ops::Site,
+        span: Span,
+    ) -> Value<'a> {
+        let id = self.fresh_id();
+        self.txs.push(id);
+        let saved = self.ambient.replace(id);
+        let mut value = Value::Unknown;
+        let body = self.capture(|x| value = x.call_func(work, Vec::new(), span));
+        self.ambient = saved;
+        self.txs.pop();
+        self.emit(IOp::Tx {
+            isolation,
+            wrapper: None,
+            site,
+            body,
+        });
+        value
+    }
+
     /// A configured wrapper the extractor cannot read (a package): its
     /// callback runs in a transaction of unknown isolation.
     fn external_wrapper_call(
@@ -1950,7 +2732,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return self.unknown_call(call, None);
         };
         let site = self.site(call.span);
-        self.run_transaction(&callback, "unknown".into(), Some(wrapper), site, call.span)
+        self.run_transaction(
+            &callback,
+            Isolation::Unknown,
+            Some(wrapper),
+            site,
+            call.span,
+        )
     }
 
     pub(crate) fn call_func(
@@ -1969,6 +2757,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             return Value::Unknown;
         }
+        // The variable an answer to a provider lands in names its bind.
+        let answer_hint = if self.answer_link(key).is_some() {
+            self.pending_name.take()
+        } else {
+            None
+        };
         let via = match &func.lexical_via {
             Some(via) => via.clone(),
             None => {
@@ -1996,10 +2790,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         for (i, param) in params.items.iter().enumerate() {
             let mut value = args.get(i).cloned().unwrap_or(Value::Undefined);
-            if matches!(value, Value::Undefined)
-                && let Some(init) = &param.initializer
-            {
-                value = self.eval(init);
+            if let Some(init) = &param.initializer {
+                value = self.with_default(value, init);
             }
             if let Some(id) = param.pattern.get_binding_identifier()
                 && let Some(symbol) = id.symbol_id.get()
@@ -2017,11 +2809,34 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.block.extend(ops::eliminate_exits(ops, exit));
         let mut returns = frame.returns.into_iter();
         let first = returns.next().unwrap_or(Value::Undefined);
-        let value = returns.fold(first, |acc, v| self.merge(acc, v));
+        let value = forget_random(returns.fold(first, |acc, v| self.merge(acc, v)));
         // A cut function returns any value; a database handle it returns is
         // kept, since "any value" is never one.
         if self.is_cut(key) && !self.value_reaches_db(&value) {
             return Value::Unknown;
+        }
+        // A function that asks a provider about a row returns its answer,
+        // after its own statements.
+        if let Some(link) = self.answer_link(key).cloned()
+            && !self.value_reaches_db(&value)
+        {
+            let row = args
+                .get(link.row.1.index)
+                .and_then(|a| path_value(a, &link.row.1.path))
+                .and_then(|v| super::prisma::name_of(&v));
+            let base = answer_hint.unwrap_or_else(|| "answer".into());
+            let bind = self.new_bind(BindKind::Answer, None, Some(base), None);
+            let site = self.site(span);
+            self.emit(IOp::Ask {
+                provider: link.provider,
+                row: super::ops::IRow::Unique {
+                    field: link.row.0,
+                    value: row,
+                },
+                bind,
+                site,
+            });
+            return Value::Name(Name::bind(bind));
         }
         value
     }
@@ -2321,7 +3136,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     pub(crate) fn run_transaction(
         &mut self,
         callback: &Rc<Func<'a>>,
-        isolation: String,
+        isolation: Isolation,
         wrapper: Option<String>,
         site: ops::Site,
         span: Span,
@@ -2417,12 +3232,13 @@ fn is_sql_fragment(e: &Expression<'_>) -> bool {
 }
 
 /// An object or array that holds objects or arrays.
-fn is_deep(v: &Value<'_>) -> bool {
-    let inner = |v: &Value<'_>| matches!(v, Value::Object(_) | Value::Array(_));
+/// Levels of objects and arrays in a value: 0 for a primitive, 1 for an
+/// array of strings, 2 for an object of such arrays.
+fn nesting(v: &Value<'_>) -> u32 {
     match v {
-        Value::Object(o) => o.props.iter().any(|(_, v)| inner(v)),
-        Value::Array(items) => items.iter().any(inner),
-        _ => false,
+        Value::Object(o) => 1 + o.props.iter().map(|(_, v)| nesting(v)).max().unwrap_or(0),
+        Value::Array(items) => 1 + items.iter().map(nesting).max().unwrap_or(0),
+        _ => 0,
     }
 }
 
@@ -2503,5 +3319,254 @@ pub(crate) fn lower_first(name: &str) -> String {
     match chars.next() {
         Some(first) => first.to_lowercase().chain(chars).collect(),
         None => String::new(),
+    }
+}
+
+/// An ambient wrapper in the one shape the extractor models: an optional
+/// `if (<store>.getStore()) return work();` (joining a transaction already
+/// open), then `return <client>.$transaction((tx) => <store>.run(tx, work),
+/// options?)`, with `work` the parameter at `work_at`. Gives the `work`
+/// parameter and the `<store>` receivers, which the caller checks are one
+/// `AsyncLocalStorage` and that `work` is never reassigned.
+struct Shape<'b, 'a> {
+    work: Option<SymbolId>,
+    stores: Vec<&'b IdentifierReference<'a>>,
+}
+
+fn ambient_shape<'b, 'a>(func: &'b Func<'a>, work_at: usize) -> Option<Shape<'b, 'a>> {
+    let (params, body) = match func.kind {
+        FuncKind::Function(f) => (&f.params, Body::Stmts(&f.body.as_ref()?.statements)),
+        FuncKind::Arrow(a) => (&a.params, Body::of_arrow(&a.body)),
+    };
+    let id = params
+        .items
+        .get(work_at)?
+        .pattern
+        .get_binding_identifier()?;
+    let work = id.name.as_str();
+    let mut stores = Vec::new();
+    let tx = match body {
+        Body::Expr(e) => e,
+        Body::Stmts(stmts) => {
+            let (join, last) = match stmts {
+                [last] => (None, last),
+                [join, last] => (Some(join), last),
+                _ => return None,
+            };
+            if let Some(join) = join {
+                stores.push(join_store(join, work)?);
+            }
+            match last {
+                Statement::ReturnStatement(r) => r.argument.as_ref()?,
+                _ => return None,
+            }
+        }
+    };
+    stores.push(store_transaction(tx, work)?);
+    Some(Shape {
+        work: id.symbol_id.get(),
+        stores,
+    })
+}
+
+/// A function's body: statements, or the expression an arrow returns.
+enum Body<'b, 'a> {
+    Stmts(&'b [Statement<'a>]),
+    Expr(&'b Expression<'a>),
+}
+
+impl<'b, 'a> Body<'b, 'a> {
+    fn of_arrow(body: &'b ArrowFunctionBody<'a>) -> Self {
+        match body {
+            ArrowFunctionBody::FunctionBody(b) => Body::Stmts(&b.statements),
+            other => match other.as_expression() {
+                Some(e) => Body::Expr(e),
+                None => Body::Stmts(&[]),
+            },
+        }
+    }
+
+    /// The one value it returns, when that is all it does.
+    fn only_return(&self) -> Option<&'b Expression<'a>> {
+        match self {
+            Body::Expr(e) => Some(e),
+            Body::Stmts([Statement::ReturnStatement(r)]) => r.argument.as_ref(),
+            Body::Stmts(_) => None,
+        }
+    }
+}
+
+fn unwrap_await<'b, 'a>(e: &'b Expression<'a>) -> &'b Expression<'a> {
+    match strip_parens(e) {
+        Expression::AwaitExpression(a) => unwrap_await(&a.argument),
+        other => other,
+    }
+}
+
+/// Functions of known packages that return a random id (time-ordered ones
+/// included: their random part is what no other run can guess). Name-based
+/// UUIDs (`v3`, `v5`) and time-only ones (`v1`, `v6`) are not.
+fn is_id_generator(specifier: &str, name: &str) -> bool {
+    matches!(
+        (specifier, name),
+        ("uuid", "v4" | "v7")
+            | ("node:crypto" | "crypto", "randomUUID")
+            | ("nanoid", "nanoid")
+            | ("ulid", "ulid")
+            | ("@paralleldrive/cuid2", "createId")
+    )
+}
+
+/// `v` with every random id it holds (`uuidv7()`) made an ordinary unknown
+/// value: one the code may hand on before a create writes it.
+fn forget_random(v: Value<'_>) -> Value<'_> {
+    match v {
+        Value::RandomId => Value::Unknown,
+        Value::Object(o) if o.props.iter().any(|(_, v)| holds_random(v)) => {
+            let mut o = (*o).clone();
+            o.props = o
+                .props
+                .into_iter()
+                .map(|(k, v)| (k, forget_random(v)))
+                .collect();
+            Value::Object(Rc::new(o))
+        }
+        Value::Array(items) if items.iter().any(holds_random) => {
+            Value::Array(Rc::new(items.iter().cloned().map(forget_random).collect()))
+        }
+        other => other,
+    }
+}
+
+/// `work()`, awaited or not.
+fn is_call_of(e: &Expression<'_>, work: &str) -> bool {
+    matches!(unwrap_await(e), Expression::CallExpression(c)
+        if c.arguments.is_empty()
+            && matches!(strip_parens(&c.callee), Expression::Identifier(id) if id.name == work))
+}
+
+/// `<store>.<method>(...)` with `<store>` a plain identifier: the call and
+/// the identifier.
+fn store_call<'b, 'a>(
+    e: &'b Expression<'a>,
+    method: &str,
+) -> Option<(&'b CallExpression<'a>, &'b IdentifierReference<'a>)> {
+    let Expression::CallExpression(c) = unwrap_await(e) else {
+        return None;
+    };
+    let member = strip_parens(&c.callee).as_member_expression()?;
+    if prop_name(member) != Some(method) {
+        return None;
+    }
+    match strip_parens(member.object()) {
+        Expression::Identifier(id) => Some((c, id)),
+        _ => None,
+    }
+}
+
+/// `if (<store>.getStore()) return work();`: the store.
+fn join_store<'b, 'a>(stmt: &'b Statement<'a>, work: &str) -> Option<&'b IdentifierReference<'a>> {
+    let Statement::IfStatement(s) = stmt else {
+        return None;
+    };
+    let (call, store) = store_call(&s.test, "getStore")?;
+    let body = match &s.consequent {
+        Statement::BlockStatement(b) => match b.body.as_slice() {
+            [only] => only,
+            _ => return None,
+        },
+        other => other,
+    };
+    let returns_work = matches!(body, Statement::ReturnStatement(r)
+        if r.argument.as_ref().is_some_and(|e| is_call_of(e, work)));
+    (call.arguments.is_empty() && s.alternate.is_none() && returns_work).then_some(store)
+}
+
+/// `<client>.$transaction((tx) => <store>.run(tx, work), options?)`: the store.
+fn store_transaction<'b, 'a>(
+    e: &'b Expression<'a>,
+    work: &str,
+) -> Option<&'b IdentifierReference<'a>> {
+    let Expression::CallExpression(call) = unwrap_await(e) else {
+        return None;
+    };
+    let member = strip_parens(&call.callee).as_member_expression()?;
+    if prop_name(member) != Some("$transaction")
+        || call.arguments.is_empty()
+        || call.arguments.len() > 2
+    {
+        return None;
+    }
+    let (params, body) = match &call.arguments[0] {
+        Argument::ArrowFunctionExpression(a) => (&a.params, Body::of_arrow(&a.body)),
+        Argument::FunctionExpression(f) => (&f.params, Body::Stmts(&f.body.as_ref()?.statements)),
+        _ => return None,
+    };
+    let [param] = params.items.as_slice() else {
+        return None;
+    };
+    let tx = param.pattern.get_binding_identifier()?.name.as_str();
+    let (run, store) = store_call(body.only_return()?, "run")?;
+    matches!(run.arguments.as_slice(), [Argument::Identifier(a), Argument::Identifier(b)]
+        if a.name == tx && b.name == work)
+    .then_some(store)
+}
+
+/// Whether `stmts` declare a `var` (outside nested functions): it outlives
+/// the block, holding its initial value or `undefined`.
+fn declares_var(stmts: &[Statement<'_>]) -> bool {
+    struct Vars(bool);
+    impl<'a> oxc_ast_visit::Visit<'a> for Vars {
+        fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+            if it.kind.is_var() {
+                self.0 = true;
+            }
+            oxc_ast_visit::walk::walk_variable_declaration(self, it);
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_semantic::ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+    }
+    let mut v = Vars(false);
+    for stmt in stmts {
+        oxc_ast_visit::Visit::visit_statement(&mut v, stmt);
+    }
+    v.0
+}
+
+fn holds_random(v: &Value<'_>) -> bool {
+    match v {
+        Value::RandomId => true,
+        Value::Object(o) => o.props.iter().any(|(_, v)| holds_random(v)),
+        Value::Array(items) => items.iter().any(holds_random),
+        _ => false,
+    }
+}
+
+/// The value at a property path inside `v`, when the extractor can follow it.
+fn path_value<'a>(v: &Value<'a>, path: &[String]) -> Option<Value<'a>> {
+    let mut cur = v.clone();
+    for key in path {
+        cur = match &cur {
+            Value::Name(n) => Value::Name(n.child(key)),
+            Value::Object(o) => o.get(key),
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+/// Whether a binding pattern holds a default value anywhere.
+fn has_default(pattern: &BindingPattern<'_>) -> bool {
+    match pattern {
+        BindingPattern::BindingIdentifier(_) => false,
+        BindingPattern::AssignmentPattern(_) => true,
+        BindingPattern::ObjectPattern(p) => {
+            p.properties.iter().any(|prop| has_default(&prop.value))
+                || p.rest.as_ref().is_some_and(|r| has_default(&r.argument))
+        }
+        BindingPattern::ArrayPattern(p) => {
+            p.elements.iter().flatten().any(has_default)
+                || p.rest.as_ref().is_some_and(|r| has_default(&r.argument))
+        }
     }
 }

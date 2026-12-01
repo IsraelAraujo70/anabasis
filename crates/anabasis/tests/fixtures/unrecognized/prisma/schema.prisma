@@ -28,9 +28,15 @@ model Customer {
   tenant   Tenant? @relation(fields: [tenantId], references: [id])
 }
 
+enum Priority {
+  LOW
+  HIGH
+}
+
 model Order {
   id         String      @id @default(uuid())
   status     OrderStatus @default(PENDING)
+  priority   Priority    @default(LOW)
   customerId String?
   customer   Customer?   @relation(fields: [customerId], references: [id])
   createdAt  DateTime    @default(now())

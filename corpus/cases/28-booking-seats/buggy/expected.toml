@@ -1,0 +1,36 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the rows breaking it.
+
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user.one-active-hold-per-seat]
+verdict = "violated"
+why = """
+Two holds of the same seat both look for an active hold of it, both find none, and both create one: the seat has two active holds. The test and the create are two statements, and nothing keeps another hold out between them. The violation needs two rows of SeatHold and a foreign key (`seatId`) both rows share."""
+[[user.one-active-hold-per-seat.at]]
+file = "src/holds/holds.service.ts"
+line = 16
+snippet = "return this.prisma.seatHold.create({ data: { showId: seat.showId, seatId, holder } });"
+
+[[uncovered]]
+file = "src/shows/shows.service.ts"
+line = 15
+snippet = "await this.prisma.seat.create({ data: { showId: show.id, label } });"
+why = "The id of the show just created (`show.id`): the extractor does not follow what a create returns, so the seat's show is any show. Only the model of the promise over two holds reads Seat.showId, and there through the seat a hold reads."

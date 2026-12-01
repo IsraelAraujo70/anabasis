@@ -8,6 +8,8 @@
 //! a user writes in `anabasis.promises.ts` ([`promises`]), each checked on a
 //! model of its own slice.
 
+pub mod adapter;
+pub mod baseline;
 pub mod check;
 mod config;
 pub mod conform;
@@ -17,7 +19,6 @@ pub mod ir;
 pub mod mermaid;
 mod project;
 pub mod promises;
-mod schema;
 pub mod watch;
 
 use std::path::{Path, PathBuf};
@@ -28,18 +29,109 @@ use oxc_allocator::Allocator;
 /// Extracts the IR of the project at `dir`: the directory holding
 /// `prisma/schema.prisma` and (optionally) `anabasis.toml`.
 pub fn extract(dir: &Path) -> Result<ir::Ir, Report> {
-    load(dir).map(|(ir, _)| ir)
+    load(dir).map(|loaded| loaded.ir)
 }
 
 /// Extracts the project at `dir` and checks every promise with `checker`,
-/// keeping the generated models in `out` when given.
+/// keeping the generated models in `out` when given. Each finding is marked
+/// known or new when the project has a baseline ([`baseline`]).
 pub fn check_project(
     dir: &Path,
     checker: check::Checker,
     out: Option<PathBuf>,
 ) -> Result<check::Report, Report> {
-    let (ir, config) = load(dir)?;
-    check::check(&ir, &options(checker, &config, out)?)
+    let known = baseline::read(dir)?;
+    let mut report = check_all(dir, checker, out)?;
+    if let Some(entries) = known {
+        baseline::apply(&mut report, &entries);
+    }
+    Ok(report)
+}
+
+/// Every finding, each named by the function that holds it.
+fn check_all(
+    dir: &Path,
+    checker: check::Checker,
+    out: Option<PathBuf>,
+) -> Result<check::Report, Report> {
+    let Loaded {
+        ir,
+        config,
+        functions,
+        ..
+    } = load(dir)?;
+    let mut report = check::check(&ir, &options(checker, &config, out)?)?;
+    functions.annotate(&mut report);
+    Ok(report)
+}
+
+/// Like [`check_project`], then rewrites the project's baseline so that it
+/// accepts every finding, keeping the reason of each entry still matched.
+/// The report is marked against the new baseline.
+pub fn update_baseline(
+    dir: &Path,
+    checker: check::Checker,
+    out: Option<PathBuf>,
+) -> Result<check::Report, Report> {
+    // A file this anabasis cannot read is replaced, its reasons lost: the
+    // error it gives `check` sends the user here.
+    let (old, lost) = match baseline::read(dir) {
+        Ok(old) => (old.unwrap_or_default(), None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let mut report = check_all(dir, checker, out)?;
+    if let Some(e) = lost {
+        report.notes.push(format!(
+            "the old {} could not be read, so its reasons are lost: {e}",
+            baseline::FILE
+        ));
+    }
+    let entries = baseline::entries(&report, &old);
+    baseline::write(dir, entries.clone())?;
+    baseline::apply(&mut report, &entries);
+    Ok(report)
+}
+
+/// Like [`check_project`], but checks only the named entities (their
+/// built-in promises and the user promises about them); the report lists
+/// the other slices as not selected, and baseline entries about them are
+/// not stale. A name that is not an entity with a status, nor the model of
+/// a user promise, is an error.
+pub fn check_entities(
+    dir: &Path,
+    checker: check::Checker,
+    out: Option<PathBuf>,
+    names: &[String],
+) -> Result<check::Report, Report> {
+    let known_findings = baseline::read(dir)?;
+    let Loaded {
+        ir,
+        config,
+        functions,
+        ..
+    } = load(dir)?;
+    let opts = options(checker, &config, out)?;
+    let slices = check::slices(&ir, opts.instances, opts.values);
+    let known: std::collections::BTreeSet<&str> =
+        slices.iter().map(|s| s.entity().name.as_str()).collect();
+    if let Some(unknown) = names.iter().find(|n| !known.contains(n.as_str())) {
+        let list: Vec<&str> = known.into_iter().collect();
+        return Err(miette!(
+            "--entity {unknown}: not an entity anabasis checks in this project (it checks: {})",
+            list.join(", ")
+        ));
+    }
+    let left_out: Vec<check::Slice> = slices
+        .into_iter()
+        .filter(|s| !names.contains(&s.entity().name))
+        .collect();
+    let mut report = check::check_since(&ir, &opts, &check::Baseline::unchecked(left_out))?.report;
+    report.not_selected = std::mem::take(&mut report.unchanged);
+    functions.annotate(&mut report);
+    if let Some(entries) = known_findings {
+        baseline::apply(&mut report, &entries);
+    }
+    Ok(report)
 }
 
 /// Like [`check_project`], but checks only the entities whose slice differs
@@ -52,12 +144,18 @@ pub fn check_changed(
     out: Option<PathBuf>,
     rev: &str,
 ) -> Result<check::Report, Report> {
-    let (ir, config) = load(dir)?;
+    let known = baseline::read(dir)?;
+    let Loaded {
+        ir,
+        config,
+        functions,
+        ..
+    } = load(dir)?;
     let opts = options(checker, &config, out)?;
     let base = git::snapshot(dir, rev)?;
     let read = match &base.incomplete {
         Some(why) => Err(miette!("{why}")),
-        None => load(&base.project).and_then(|(ir, config)| {
+        None => load(&base.project).and_then(|Loaded { ir, config, .. }| {
             let opts = options(opts.checker.clone(), &config, None)?;
             let slices = check::slices(&ir, opts.instances, opts.values);
             Ok(check::Baseline::unchecked(slices))
@@ -74,7 +172,28 @@ pub fn check_changed(
     let mut report = check::check_since(&ir, &opts, &baseline)?.report;
     report.since = Some(base.commit.clone());
     report.notes = notes;
+    functions.annotate(&mut report);
+    if let Some(entries) = known {
+        baseline::apply(&mut report, &entries);
+    }
     Ok(report)
+}
+
+/// Where the paths of `check --format sarif` start for the project at
+/// `dir`: the root of the git repository holding it, so code scanning finds
+/// the files, or the project itself outside a repository.
+pub fn sarif_root(dir: &Path) -> Result<check::sarif::Root, Report> {
+    let project = dir
+        .canonicalize()
+        .map_err(|e| miette!("cannot open project {}: {e}", dir.display()))?;
+    Ok(match git::toplevel(&project)? {
+        Some(root) => check::sarif::Root::new(&root, &project, None),
+        None => check::sarif::Root::new(
+            &project,
+            &project,
+            Some("the project is in no git repository: paths are relative to the project".into()),
+        ),
+    })
 }
 
 /// Checks the runs recorded in the trace at `trace` (written by
@@ -86,7 +205,12 @@ pub fn conform_project(
     trace: &Path,
     out: Option<PathBuf>,
 ) -> Result<conform::Report, Report> {
-    let (ir, config) = load(dir)?;
+    let Loaded {
+        ir,
+        config,
+        database,
+        ..
+    } = load(dir)?;
     let root = dir
         .canonicalize()
         .map_err(|e| miette!("cannot open project {}: {e}", dir.display()))?;
@@ -102,6 +226,7 @@ pub fn conform_project(
         &events,
         &conform::Options {
             everystate: bin,
+            database,
             instances: instances(&config)?,
             values: values(&config)?,
             out,
@@ -119,6 +244,15 @@ fn options(
         checker,
         instances: instances(config)?,
         values: values(config)?,
+        rows: match config.check.rows.unwrap_or(check::DEFAULT_ROWS) {
+            n @ 2..=4 => n,
+            n => {
+                return Err(miette!(
+                    "anabasis.toml: [check] rows = {n}: the rows of a promise over two rows are 2 to 4"
+                ));
+            }
+        },
+        symmetry: config.check.symmetry.unwrap_or(check::DEFAULT_SYMMETRY),
         out,
     })
 }
@@ -142,13 +276,28 @@ fn instances(config: &config::Config) -> Result<u32, Report> {
     }
 }
 
-fn load(dir: &Path) -> Result<(ir::Ir, config::Config), Report> {
+/// A project read: its IR, its configuration, its database adapter, and
+/// its named functions.
+struct Loaded {
+    ir: ir::Ir,
+    config: config::Config,
+    database: &'static dyn adapter::Database,
+    functions: baseline::Functions,
+}
+
+fn load(dir: &Path) -> Result<Loaded, Report> {
     let allocator = Allocator::default();
     let project = project::Project::load(&allocator, dir)?;
     check_config(&project)?;
     let promises = promises::read(&project)?;
     let ir = extract::extract(&project, &promises)?;
-    Ok((ir, project.config))
+    let functions = baseline::Functions::of(&project);
+    Ok(Loaded {
+        ir,
+        functions,
+        database: project.database,
+        config: project.config,
+    })
 }
 
 /// Writes `anabasis.d.ts` (the declarations the promises file is checked

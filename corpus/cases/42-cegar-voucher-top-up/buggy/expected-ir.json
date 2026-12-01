@@ -1,0 +1,46 @@
+{
+  "ir": 8,
+  "entities": [
+    { "name": "Voucher", "status": null, "states": [], "default": null, "terminal": [],
+      "generated": ["id"],
+      "fields": [{"name": "balance", "at": "prisma/schema.prisma:13:3"}] }
+  ],
+  "processes": [
+    { "id": "VouchersController.issue", "trigger": {"kind": "http", "route": "POST /vouchers"},
+      "at": "src/vouchers/vouchers.controller.ts:18:3",
+      "body": [
+        { "op": "if", "cond": {"or": [{"cmp": ["body.balance", "<=", 0]}, {"cmp": ["body.balance", ">", 5]}]},
+          "at": "src/vouchers/vouchers.service.ts:12:5", "via": ["src/vouchers/vouchers.controller.ts:19:12"],
+          "then": [
+            { "op": "throw", "at": "src/vouchers/vouchers.service.ts:13:7", "via": ["src/vouchers/vouchers.controller.ts:19:12"] }
+          ] },
+        { "op": "create", "entity": "Voucher", "status": {"default": true}, "set": {"balance": "body.balance"},
+          "at": "src/vouchers/vouchers.service.ts:15:12", "via": ["src/vouchers/vouchers.controller.ts:19:12"] }
+      ] },
+    { "id": "VouchersController.topUp", "trigger": {"kind": "http", "route": "POST /vouchers/:id/top-ups"},
+      "at": "src/vouchers/vouchers.controller.ts:23:3",
+      "body": [
+        { "op": "if", "cond": {"cmp": ["body.amount", "<=", 0]}, "at": "src/vouchers/vouchers.service.ts:20:5", "via": ["src/vouchers/vouchers.controller.ts:24:12"],
+          "then": [
+            { "op": "throw", "at": "src/vouchers/vouchers.service.ts:21:7", "via": ["src/vouchers/vouchers.controller.ts:24:12"] }
+          ] },
+        { "op": "write", "entity": "Voucher", "row": {"id": "id"}, "where": "any",
+          "set": {"balance": {"add": "body.amount"}}, "on_no_match": "throw",
+          "at": "src/vouchers/vouchers.service.ts:23:11", "via": ["src/vouchers/vouchers.controller.ts:24:12"] },
+        { "op": "read", "entity": "Voucher", "row": {"id": "id"}, "where": "any", "bind": "voucher",
+          "on_no_match": "throw", "at": "src/vouchers/vouchers.service.ts:24:27", "via": ["src/vouchers/vouchers.controller.ts:24:12"] },
+        { "op": "if", "cond": {"cmp": ["voucher.balance", ">", 5]}, "at": "src/vouchers/vouchers.service.ts:25:5", "via": ["src/vouchers/vouchers.controller.ts:24:12"],
+          "then": [
+            { "op": "write", "entity": "Voucher", "row": {"id": "id"}, "where": "any",
+              "set": {"balance": {"sub": "body.amount"}}, "on_no_match": "throw",
+              "at": "src/vouchers/vouchers.service.ts:27:13", "via": ["src/vouchers/vouchers.controller.ts:24:12"] }
+          ] }
+      ] }
+  ],
+  "transition_tables": [],
+  "promises": [
+    { "name": "balance-within-limit", "entity": "Voucher", "at": "anabasis.promises.ts:4:1",
+      "holds": {"cmp": [{"field": "balance"}, "<=", 5]} }
+  ],
+  "uncovered": []
+}
