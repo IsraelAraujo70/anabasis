@@ -16,7 +16,7 @@ use oxc_ast::ast::{
     Program, Statement,
 };
 use oxc_parser::Parser;
-use oxc_resolver::{ResolveError, ResolveOptions, Resolver, TsconfigDiscovery};
+use oxc_resolver::{ResolveOptions, Resolver, TsConfig, TsconfigDiscovery};
 use oxc_semantic::{Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{SourceType, Span};
 
@@ -206,6 +206,7 @@ impl<'a> Project<'a> {
             tsconfig: Some(TsconfigDiscovery::Auto),
             ..ResolveOptions::default()
         });
+        prime_tsconfigs(&resolver, &root);
 
         Ok(Project {
             root,
@@ -242,16 +243,11 @@ impl<'a> Project<'a> {
     /// does not load (it extends a package that is not installed, say)
     /// costs its aliases, not every import of the file.
     fn resolve_at(&self, file: &Path, specifier: &str) -> Option<FileId> {
-        let resolved = match self.resolver.resolve_file(file, specifier) {
-            Err(
-                ResolveError::TsconfigNotFound(_)
-                | ResolveError::TsconfigLoadFailed { .. }
-                | ResolveError::TsconfigCircularExtend(_)
-                | ResolveError::TsconfigSelfReference(_),
-            ) => self
-                .resolver
-                .resolve(file.parent().unwrap_or(&self.root), specifier),
-            other => other,
+        let resolved = if self.resolver.find_tsconfig(file).is_ok() {
+            self.resolver.resolve_file(file, specifier)
+        } else {
+            self.resolver
+                .resolve(file.parent().unwrap_or(&self.root), specifier)
         };
         resolved
             .ok()
@@ -456,6 +452,72 @@ pub fn export_name(name: &ModuleExportName<'_>) -> String {
         ModuleExportName::IdentifierName(n) => n.name.as_str().to_owned(),
         ModuleExportName::IdentifierReference(n) => n.name.as_str().to_owned(),
         ModuleExportName::StringLiteral(s) => s.value.as_str().unwrap_or_default().to_owned(),
+    }
+}
+
+/// Loads every `tsconfig.json` of the project, and of the directories above
+/// it up to the repository's root, each after the configs it references.
+/// oxc_resolver caches a config first loaded as another's reference without
+/// that config's own `references`, and discovery then reuses the copy: a
+/// package config would lose the `tsconfig.app.json` that owns its files,
+/// depending on which import happened to be resolved first.
+fn prime_tsconfigs(resolver: &Resolver, root: &Path) {
+    let mut configs = Vec::new();
+    collect_tsconfigs(root, &mut configs);
+    let mut dir = root;
+    while !dir.join(".git").exists() {
+        let Some(parent) = dir.parent() else { break };
+        dir = parent;
+        configs.push(dir.join("tsconfig.json"));
+    }
+    configs.retain(|c| c.is_file());
+    configs.sort();
+    let mut done = std::collections::HashSet::new();
+    for config in configs {
+        prime(resolver, config, &mut done);
+    }
+}
+
+fn prime(resolver: &Resolver, config: PathBuf, done: &mut std::collections::HashSet<PathBuf>) {
+    if !done.insert(config.clone()) {
+        return;
+    }
+    let references = fs::read_to_string(&config)
+        .ok()
+        .and_then(|text| TsConfig::parse(true, &config, &config, text).ok())
+        .map(|t| t.references)
+        .unwrap_or_default();
+    let dir = config.parent().unwrap_or(Path::new("/")).to_path_buf();
+    for reference in references {
+        let target = normalize(&dir.join(&reference.path));
+        let target = if target.is_dir() {
+            target.join("tsconfig.json")
+        } else {
+            target
+        };
+        if target.is_file() {
+            prime(resolver, target, done);
+        }
+    }
+    // A config that does not load is left out; imports under it resolve
+    // without it (`resolve_at`).
+    let _ = resolver.resolve_tsconfig(&config);
+}
+
+fn collect_tsconfigs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if path.is_dir() {
+            if !SKIPPED_DIRS.contains(&name.to_string_lossy().as_ref()) {
+                collect_tsconfigs(&path, out);
+            }
+        } else if name == "tsconfig.json" {
+            out.push(path);
+        }
     }
 }
 

@@ -1291,6 +1291,12 @@ On a real NestJS + Prisma monorepo anabasis stopped before extracting:
   workspace (`apps/`, `libs/`, solution-style root, `tsconfig.base.json`);
   every alias resolves, and with one alias taken out of the base config
   the library's writes are listed as not covered again, each at its line.
+- Every `tsconfig.json` is loaded once before resolution, each after the
+  configs it references: oxc_resolver otherwise caches a package config
+  loaded as the root's reference without its own `references`, and which
+  config owns a file depended on which import was resolved first.
+- A tsconfig that does not load (a preset not installed or not exported)
+  costs its aliases, never the relative imports of its files.
 - A file no tsconfig claims gets no aliases, as in `tsc`: its imports of an
   alias do not resolve and what they reach is not covered.
 

@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::{TempDir, copy_project, edit};
+use common::{TempDir, copy_project, edit, edits};
 
 fn case() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -111,28 +111,74 @@ fn an_alias_that_does_not_resolve_is_still_not_covered() {
 
 #[test]
 fn a_tsconfig_that_does_not_load_costs_its_aliases_not_its_relative_imports() {
-    let tmp = TempDir::new("monorepo-broken-extends");
+    // A preset that is not installed, and one whose package does not export
+    // the path asked for: both fail before any specifier is looked at.
+    for (name, extends) in [
+        ("missing", "@tsconfig/not-installed/tsconfig.json"),
+        ("unexported", "@org/tsconfig/base.json"),
+    ] {
+        let tmp = TempDir::new(&format!("monorepo-broken-extends-{name}"));
+        copy_project(&case(), &tmp.0);
+        let preset = tmp.0.join("node_modules/@org/tsconfig");
+        fs::create_dir_all(&preset).expect("mkdir");
+        fs::write(
+            preset.join("package.json"),
+            r#"{ "name": "@org/tsconfig", "exports": { ".": "./index.js" } }"#,
+        )
+        .expect("write package.json");
+        edit(
+            &tmp.0.join("libs/payments/tsconfig.json"),
+            r#""extends": "../../tsconfig.base.json","#,
+            &format!(r#""extends": "{extends}","#),
+        );
+        let ir = anabasis::extract(&tmp.0).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        // The library's barrel still reaches its service by a relative
+        // path, so every route reaches its calls; only `@shop/db`, an
+        // alias, is lost there, and each call is "anything may happen" at
+        // its line.
+        assert!(
+            ir.processes.iter().all(|p| !p.body.is_empty()),
+            "{name}: {:?}",
+            ir.processes
+        );
+        let lines: BTreeSet<u32> = ir
+            .uncovered
+            .iter()
+            .inspect(|u| assert!(u.why.contains("cannot tell which client"), "{}", u.why))
+            .map(|u| u.at.line)
+            .collect();
+        assert_eq!(lines, BTreeSet::from([9, 13, 22, 26, 31, 39]), "{name}");
+    }
+}
+
+/// References that name each package's `tsconfig.json`, and a promises
+/// file at the root whose imports are resolved first: the root config then
+/// loads the package configs as its references before any package file
+/// asks for them.
+#[test]
+fn aliases_resolve_whichever_config_is_loaded_first() {
+    let tmp = TempDir::new("monorepo-reference-files");
     copy_project(&case(), &tmp.0);
-    // A package config extending a preset that is not installed.
-    edit(
-        &tmp.0.join("libs/payments/tsconfig.json"),
-        r#""extends": "../../tsconfig.base.json","#,
-        r#""extends": "@tsconfig/not-installed/tsconfig.json","#,
+    edits(
+        &tmp.0.join("tsconfig.json"),
+        &[
+            (r#""./apps/api""#, r#""./apps/api/tsconfig.json""#),
+            (r#""./libs/payments""#, r#""./libs/payments/tsconfig.json""#),
+            (r#""./libs/db""#, r#""./libs/db/tsconfig.json""#),
+        ],
     );
+    fs::write(
+        tmp.0.join("anabasis.promises.ts"),
+        "import type { Payment } from './libs/db/src/generated/prisma/client.js';\n\
+         import { promise } from './anabasis.js';\n\n\
+         promise<Payment>('amount-not-negative', (p) => p.amountCents >= 0);\n",
+    )
+    .expect("write the promises");
     let ir = anabasis::extract(&tmp.0).unwrap_or_else(|e| panic!("{e:?}"));
-    // The library's barrel still reaches its service by a relative path, so
-    // every route reaches its calls; only `@shop/db`, an alias, is lost
-    // there, and each call is "anything may happen" at its line.
+    assert!(ir.uncovered.is_empty(), "{:#?}", ir.uncovered);
     assert!(
         ir.processes.iter().all(|p| !p.body.is_empty()),
         "{:?}",
         ir.processes
     );
-    let lines: BTreeSet<u32> = ir
-        .uncovered
-        .iter()
-        .inspect(|u| assert!(u.why.contains("cannot tell which client"), "{}", u.why))
-        .map(|u| u.at.line)
-        .collect();
-    assert_eq!(lines, BTreeSet::from([9, 13, 22, 26, 31, 39]));
 }

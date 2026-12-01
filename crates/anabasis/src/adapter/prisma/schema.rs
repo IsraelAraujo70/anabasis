@@ -184,7 +184,7 @@ pub fn parse(text: &str) -> Result<Schema, SchemaError> {
         datasource_providers: Vec::new(),
         emulated_relations: false,
     };
-    let text = blank_block_comments(text);
+    let text = blank_block_comments(text)?;
     let mut open: Option<(Block, u32)> = None;
     for (index, raw) in text.lines().enumerate() {
         let line_no = u32::try_from(index + 1).unwrap_or(u32::MAX);
@@ -415,7 +415,10 @@ fn attributes(mut rest: &str) -> Vec<(&str, Option<&str>)> {
             .unwrap_or(rest.len());
         let name = &rest[..name_len];
         rest = &rest[name_len..];
-        if rest.starts_with('(') {
+        // `@default (x)` and `@default/* c */(x)` take arguments too.
+        let args = rest.trim_start();
+        if args.starts_with('(') {
+            rest = args;
             let close = matching_paren(rest).unwrap_or(rest.len() - 1);
             out.push((name, Some(&rest[1..close])));
             rest = &rest[(close + 1).min(rest.len())..];
@@ -512,9 +515,11 @@ fn first_word(text: &str) -> &str {
 /// Replaces every `/* ... */` comment (Prisma accepts them, and `/** */`
 /// doc comments are common) with spaces, keeping its line breaks, so every
 /// line, and every column counted in characters, stays where it was. A `/*`
-/// inside a string literal or after `//` opens nothing.
-fn blank_block_comments(text: &str) -> String {
+/// inside a string literal or after `//` opens nothing; one never closed is
+/// an error, as it is for Prisma.
+fn blank_block_comments(text: &str) -> Result<String, SchemaError> {
     let mut out = String::with_capacity(text.len());
+    let (mut line, mut opened) = (1u32, 0u32);
     let mut chars = text.chars().peekable();
     let (mut in_string, mut in_line_comment, mut in_block) = (false, false, false);
     let mut escaped = false;
@@ -525,12 +530,14 @@ fn blank_block_comments(text: &str) -> String {
                 out.push_str("  ");
                 in_block = false;
             } else {
+                line += u32::from(c == '\n');
                 out.push(if c == '\n' || c == '\r' { c } else { ' ' });
             }
             continue;
         }
         match c {
             '\n' => {
+                line += 1;
                 (in_string, in_line_comment, escaped) = (false, false, false);
             }
             _ if in_line_comment => {}
@@ -545,14 +552,20 @@ fn blank_block_comments(text: &str) -> String {
             '/' if chars.peek() == Some(&'*') => {
                 chars.next();
                 out.push_str("  ");
-                in_block = true;
+                (in_block, opened) = (true, line);
                 continue;
             }
             _ => {}
         }
         out.push(c);
     }
-    out
+    if in_block {
+        return Err(SchemaError {
+            line: opened,
+            message: "comment is never closed".into(),
+        });
+    }
+    Ok(out)
 }
 
 /// Drops a `//` comment that is not inside a string literal.
@@ -770,9 +783,19 @@ model Order {
                 .collect::<Vec<_>>()
         );
         assert_eq!(with.datasource_providers, without.datasource_providers);
-        // A comment that never closes runs to the end of the file, and the
-        // block it swallowed is then never closed.
-        assert!(parse("model A {\n  id String @id /* open\n}\n").is_err());
+        // A comment that never closes is an error at its start, inside a
+        // block or after the last one.
+        assert_eq!(
+            parse("model A {\n  id String @id /* open\n}\n")
+                .unwrap_err()
+                .line,
+            2
+        );
+        let err = parse("model A {\n  id String @id\n}\n/* open\nmodel B {\n  id String @id\n}\n");
+        assert_eq!(err.unwrap_err().line, 4);
+        // A comment between an attribute and its arguments hides nothing.
+        let s = parse("model A {\n  id String @id @default/* c */(uuid())\n}\n").unwrap();
+        assert_eq!(s.models[0].fields[0].default.as_deref(), Some("uuid()"));
     }
 
     #[test]
