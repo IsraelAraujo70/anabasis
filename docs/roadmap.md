@@ -334,7 +334,7 @@ false alarms, and everystate and TLC agree on every model.
 
 #### Several rows, foreign keys and symmetry (#39, #23)
 
-Status: done, in review (IR v5; how it works in
+Status: done, in review (IR v6; how it works in
 [`model.md`](model.md#several-rows)). Case 28 gives its verdicts on both
 checkers, symmetry takes it from 1,060,410 to 20,592 states with 3 rows, and
 every new rule has its test. What changed from the list below while doing
