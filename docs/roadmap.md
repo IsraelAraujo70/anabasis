@@ -1300,6 +1300,7 @@ endpoint that legitimately writes a status failed the promise forever.
   (nothing in scope, an outbox consumer whose producer is left out); an
   entity an excluded entry point writes loses its `set_later` fields in the
   scoped check (sound, less precise: #107).
+
 ### The loader on a real monorepo: doc comments and `paths` aliases (#96, #97)
 
 Status: done in the PR that closes #96 and #97.
