@@ -77,6 +77,23 @@ pub fn check_changed(
     Ok(report)
 }
 
+/// Where the paths of `check --format sarif` start for the project at
+/// `dir`: the root of the git repository holding it, so code scanning finds
+/// the files, or the project itself outside a repository.
+pub fn sarif_root(dir: &Path) -> Result<check::sarif::Root, Report> {
+    let project = dir
+        .canonicalize()
+        .map_err(|e| miette!("cannot open project {}: {e}", dir.display()))?;
+    Ok(match git::toplevel(&project)? {
+        Some(root) => check::sarif::Root::new(&root, &project, None),
+        None => check::sarif::Root::new(
+            &project,
+            &project,
+            Some("the project is in no git repository: paths are relative to the project".into()),
+        ),
+    })
+}
+
 /// Checks the runs recorded in the trace at `trace` (written by
 /// `anabasis.trace.ts`) against the models of the project at `dir`, with
 /// `everystate conform`; keeps the generated modules and observations in

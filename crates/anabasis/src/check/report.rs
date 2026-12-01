@@ -69,8 +69,14 @@ impl fmt::Display for Verdict {
     }
 }
 
+/// The version of the JSON report (`check --format json`), in its `check`
+/// field. `docs/formats.md` says when it goes up.
+pub const VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
+    /// [`VERSION`].
+    pub check: u32,
     pub checker: String,
     pub entities: Vec<EntityReport>,
     /// User promises, in the promises file's order.
@@ -122,6 +128,9 @@ impl Report {
 #[derive(Debug, Clone, Serialize)]
 pub struct EntityReport {
     pub entity: String,
+    /// The entity's status field in `schema.prisma`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<Loc>,
     pub processes: usize,
     pub instances: u32,
     /// Distinct states of the model, from the last (complete) run.
@@ -442,6 +451,7 @@ pub fn entity_report(
     }
     EntityReport {
         entity: entity.name.clone(),
+        at: entity.status.as_ref().map(|s| s.at.clone()),
         processes: model.procs.len(),
         instances: model.instances,
         states: exploration.distinct,
@@ -613,11 +623,12 @@ fn rows_text(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
         }
         let vals = get(vv, &slot);
         for f in model.tracked() {
-            let v = vals
-                .as_ref()
-                .and_then(|r| r.field(f))
-                .and_then(Value::as_int)
-                .map_or("?".to_owned(), |n| n.to_string());
+            let v = match vals.as_ref().and_then(|r| r.field(f)) {
+                Some(Value::Int(n)) => n.to_string(),
+                // An id: a model value.
+                Some(Value::Str(id)) => id.clone(),
+                _ => "?".to_owned(),
+            };
             parts.push(format!("{f} {v}"));
         }
         out.push(format!("row {i}: {}", parts.join(", ")));

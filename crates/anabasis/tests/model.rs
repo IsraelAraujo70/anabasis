@@ -18,7 +18,7 @@ fn ir(generated: &[&str], processes: Vec<Value>) -> Ir {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -713,7 +713,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -763,7 +763,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
 /// `Acct` with the promises and processes given.
 fn acct(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Acct",
             "status": {"field": "status", "enum": "AcctStatus", "at": "prisma/schema.prisma:20:3"},
@@ -2064,12 +2064,6 @@ fn two_rows_can_break_a_promise_over_pairs() {
 /// lock on another entity's row, the relation read from the seat (fixed:
 /// nothing writes it), and the exact read.
 #[test]
-fn zz_dump() {
-    let ir = seats(vec![make_show(), hold(Some(lock_show("seat.showId"))), release()]);
-    let _ = rows_check(&ir, 2, false);
-}
-
-#[test]
 fn a_lock_on_the_parent_row_serializes_the_holds_of_its_children() {
     let (report, summary) =
         user_check(&seats(vec![make_show(), hold(Some(lock_show("seat.showId"))), release()]));
@@ -2135,16 +2129,17 @@ fn a_read_whose_whole_filter_is_kept_is_exact() {
     );
 }
 
-/// Symmetry (#23): the runs of a process and the rows are interchangeable,
-/// so the checker keeps one state per permutation. Verdicts and locations
-/// stay, the state count goes down, and TLC and everystate agree on both
-/// counts. With 3 rows, as `docs/model.md` records.
+/// Symmetry (#23): the runs of a process, the rows and the ids are
+/// interchangeable, so the checker keeps one state per permutation. Verdicts
+/// and locations stay, the state count goes down, and TLC and everystate
+/// agree on both counts. (`docs/model.md` records 3 rows, which take
+/// minutes without symmetry.)
 #[test]
 fn symmetry_keeps_the_verdict_and_shrinks_the_states() {
     for lock in [None, Some(lock_show("seat.showId"))] {
         let ir = seats(vec![make_show(), hold(lock.clone()), release()]);
-        let (with, a) = rows_check(&ir, 3, true);
-        let (without, b) = rows_check(&ir, 3, false);
+        let (with, a) = rows_check(&ir, 2, true);
+        let (without, b) = rows_check(&ir, 2, false);
         assert_eq!(a, b, "symmetry changed a verdict");
         let states = |r: &Report| r.promises[0].states;
         assert!(
@@ -2153,7 +2148,7 @@ fn symmetry_keeps_the_verdict_and_shrinks_the_states() {
             states(&with),
             states(&without)
         );
-        assert_eq!(with.promises[0].growth.rows, 3);
+        assert_eq!(with.promises[0].growth.rows, 2);
         assert!(with.promises[0].growth.symmetry && !without.promises[0].growth.symmetry);
     }
 }

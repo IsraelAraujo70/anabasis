@@ -131,6 +131,7 @@ fn model_values(model: &Model, observe: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if model.multi() {
         out.extend((1..=model.rows).map(|i| format!("row{i}")));
+        out.extend((1..=model.rows).map(|i| format!("id{i}")));
     }
     if model.symmetry && !observe {
         for proc in &model.procs {
@@ -234,7 +235,7 @@ fn default_of(kind: FieldKind) -> String {
         FieldKind::Listed => string(NO_ROW),
         FieldKind::Known => "States".into(),
         FieldKind::Num | FieldKind::Input => "0".into(),
-        FieldKind::Id => "1".into(),
+        FieldKind::Id => string(NO_SLOT),
         FieldKind::Slot => string(NO_SLOT),
     }
 }
@@ -417,7 +418,8 @@ fn spec_with(model: &Model, observe: bool) -> String {
     if multi {
         let slots: Vec<String> = (1..=model.rows).map(|i| format!("row{i}")).collect();
         let _ = writeln!(out, "Slots == {{{}}}", slots.join(", "));
-        let _ = writeln!(out, "Ids == 1..{}", model.rows);
+        let ids: Vec<String> = (1..=model.rows).map(|i| format!("id{i}")).collect();
+        let _ = writeln!(out, "Ids == {{{}}}", ids.join(", "));
     }
     if symmetry {
         // Every permutation of the runs of each process and of the rows at
@@ -425,6 +427,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
         let mut sets: Vec<String> = model.procs.iter().map(|p| runs_name(model, p)).collect();
         if multi {
             sets.push("Slots".into());
+            sets.push("Ids".into());
         }
         if sets.is_empty() {
             let _ = writeln!(out, "Sym == {{}}");
@@ -634,7 +637,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
                 .nums
                 .iter()
                 .map(|f| format!("{f} |-> 0"))
-                .chain(model.refs.iter().map(|f| format!("{f} |-> 1")))
+                .chain(model.refs.iter().map(|f| format!("{f} |-> {}", string(NO_SLOT))))
                 .collect();
             init.push(format!("vals = {}", per_row(&format!("[{}]", zero.join(", ")))));
         } else {
