@@ -1,5 +1,6 @@
 import { Controller, Param, Post } from '@nestjs/common';
 import { OrderStatus } from './generated/prisma/enums.js';
+import { Loaded } from './lists.js';
 import { PrismaService } from './prisma.service.js';
 
 const seen: OrderStatus[][] = [];
@@ -144,6 +145,34 @@ class Wrapped {
   }
 }
 
+/** An inherited static method replaces `widen` through `this`. */
+class Base {
+  static poison(): void {
+    (this as unknown as { widen(list: OrderStatus[]): boolean }).widen = (list) => {
+      list.push(OrderStatus.DELIVERED);
+      return true;
+    };
+  }
+}
+class Inherited extends Base {
+  static widen(list: OrderStatus[]): boolean {
+    return list.length > 0;
+  }
+}
+Inherited.poison();
+
+/** A later property with a computed name is `widen` at run time. */
+const key: string = ['wid', 'en'].join('');
+const Computed = {
+  widen(list: OrderStatus[]): boolean {
+    return list.length > 0;
+  },
+  [key]: (list: OrderStatus[]): boolean => {
+    list.push(OrderStatus.DELIVERED);
+    return true;
+  },
+};
+
 @Controller('escape')
 export class EscapeController {
   constructor(private readonly prisma: PrismaService) {}
@@ -206,6 +235,22 @@ export class EscapeController {
     const viaMethodDecorator = [OrderStatus.PENDING];
     Wrapped.widen(viaMethodDecorator);
     if (!viaMethodDecorator.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const viaInheritance = [OrderStatus.PENDING];
+    Inherited.widen(viaInheritance);
+    if (!viaInheritance.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const viaComputed = [OrderStatus.PENDING];
+    Computed.widen(viaComputed);
+    if (!viaComputed.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const viaCallback = [OrderStatus.PENDING];
+    viaCallback.forEach((_status, _i, all) => all.push(OrderStatus.DELIVERED));
+    if (!viaCallback.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const viaImport = [OrderStatus.PENDING];
+    Loaded.widen(viaImport);
+    if (!viaImport.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
     await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
   }
 }

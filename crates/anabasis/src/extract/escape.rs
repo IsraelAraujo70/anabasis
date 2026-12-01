@@ -18,6 +18,25 @@ use oxc_span::GetSpan;
 use super::Extractor;
 use crate::project::{Export, FileId, ImportName, Project};
 
+/// Methods that hand the value they are called on to a callback.
+const CALLBACK_METHODS: [&str; 15] = [
+    "forEach",
+    "map",
+    "filter",
+    "some",
+    "every",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "reduce",
+    "reduceRight",
+    "flatMap",
+    "toSorted",
+    "sort",
+    "then",
+];
+
 /// Methods that change the array, map or set they are called on.
 const MUTATING_METHODS: [&str; 14] = [
     "push",
@@ -209,13 +228,24 @@ fn member_escapes(
     let parent = nodes.parent_id(node);
     match nodes.kind(parent) {
         // Calling a method that does not change the value; on a deep value,
-        // only one that hands nothing out.
+        // only one that hands nothing out. A method that calls back with
+        // the value (`forEach((x, i, all) => ...)`) hands it to the callback,
+        // and a method picked at run time may be any of them.
         AstKind::CallExpression(c) if c.callee.span() == span => {
-            deep && !matches!(
-                nodes.kind(node),
-                AstKind::StaticMemberExpression(m)
-                    if matches!(m.property.name.as_str(), "includes" | "indexOf" | "lastIndexOf" | "has" | "join")
-            ) && !callee_ignores_this(p, sem, c)
+            let hands_to_callback = match nodes.kind(node) {
+                AstKind::StaticMemberExpression(m) => {
+                    CALLBACK_METHODS.contains(&m.property.name.as_str())
+                }
+                _ => true,
+            };
+            hands_to_callback
+                || deep
+                    && !matches!(
+                        nodes.kind(node),
+                        AstKind::StaticMemberExpression(m)
+                            if matches!(m.property.name.as_str(), "includes" | "indexOf" | "lastIndexOf" | "has" | "join")
+                    )
+                    && !callee_ignores_this(p, sem, c)
         }
         AstKind::StaticMemberExpression(m) if m.object.span() == span => {
             member_escapes(p, sem, parent, deep, depth + 1)
@@ -441,9 +471,15 @@ fn member_function<'a>(
             };
             // A sibling method that reads `this` (the object) may replace
             // any method, and so may a getter or setter.
+            // A property with a computed name may be any property.
             let shared = o.properties.iter().any(|prop| match prop {
                 ObjectPropertyKind::MethodProperty(m) => {
-                    m.kind != ObjectMethodKind::Method || reads_this_or_arguments(&m.value).0
+                    m.kind != ObjectMethodKind::Method
+                        || m.key.static_name().is_none()
+                        || reads_this_or_arguments(&m.value).0
+                }
+                ObjectPropertyKind::ObjectProperty(prop) if prop.key.static_name().is_none() => {
+                    true
                 }
                 ObjectPropertyKind::ObjectProperty(prop) => matches!(
                     super::interp::strip_parens(&prop.value),
@@ -482,6 +518,15 @@ fn member_function<'a>(
         // (or the method's descriptor) and may replace a method.
         AstKind::Class(class)
             if !class.decorators.is_empty()
+                // An inherited static method reads `this` as this class.
+                || class.heritage.is_some()
+                // A member with a computed name may be any member.
+                || class.body.body.iter().any(|el| match el {
+                    ClassElement::MethodDefinition(m) => m.key.static_name().is_none(),
+                    ClassElement::PropertyDefinition(d) => d.key.static_name().is_none(),
+                    ClassElement::AccessorProperty(a) => a.key.static_name().is_none(),
+                    _ => false,
+                })
                 || class.body.body.iter().any(|el| match el {
                     ClassElement::MethodDefinition(m) => !m.decorators.is_empty(),
                     ClassElement::PropertyDefinition(d) => !d.decorators.is_empty(),
@@ -531,7 +576,7 @@ fn only_member_reads(p: &Project<'_>, file: FileId, symbol: SymbolId) -> bool {
             ) && !member_written(sem, r.node_id(), 0)
         })
     };
-    if !reads(&p.files[file].semantic, symbol) {
+    if !reads(&p.files[file].semantic, symbol) || imported_at_run_time(p, file) {
         return false;
     }
     let names: Vec<&String> = p.files[file]
@@ -556,6 +601,43 @@ fn only_member_reads(p: &Project<'_>, file: FileId, symbol: SymbolId) -> bool {
         }
     }
     true
+}
+
+/// Whether some file loads `file` with `import(...)` (whose module object
+/// hands out every export), or loads something it cannot name.
+fn imported_at_run_time(p: &Project<'_>, file: FileId) -> bool {
+    struct Dynamic<'p, 'a> {
+        p: &'p Project<'a>,
+        from: FileId,
+        target: FileId,
+        hit: bool,
+    }
+    impl<'a> Visit<'a> for Dynamic<'_, '_> {
+        fn visit_import_expression(&mut self, e: &oxc_ast::ast::ImportExpression<'a>) {
+            match &e.source {
+                Expression::StringLiteral(s) => {
+                    if s.value
+                        .as_str()
+                        .is_none_or(|v| self.p.resolve(self.from, v) == Some(self.target))
+                    {
+                        self.hit = true;
+                    }
+                }
+                _ => self.hit = true,
+            }
+            walk::walk_import_expression(self, e);
+        }
+    }
+    (0..p.files.len()).any(|from| {
+        let mut v = Dynamic {
+            p,
+            from,
+            target: file,
+            hit: false,
+        };
+        v.visit_program(p.files[from].program);
+        v.hit
+    })
 }
 
 fn key_is(key: &PropertyKey<'_>, name: &str) -> bool {
