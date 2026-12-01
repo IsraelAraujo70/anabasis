@@ -332,6 +332,142 @@ neutral domain.
 Done when: every issue of the milestone is closed, the corpus stays at zero
 false alarms, and everystate and TLC agree on every model.
 
+### Baseline of known findings (#47)
+
+Status: done. The file format and the reports are specified in
+[`formats.md`](formats.md#the-baseline-of-known-findings); this section
+keeps the design and the acceptance tests.
+
+A team adopting anabasis on a backend with findings it cannot fix at once
+still wants CI to fail on the next one. `anabasis.baseline.toml`, next to
+`anabasis.toml`, lists the findings the project accepts for now:
+
+```toml
+# Findings this project accepts for now: `anabasis check` exits 0 while no
+# other finding appears. Rewrite with `anabasis check --update-baseline`.
+baseline = 1
+
+[[finding]]
+promise = "terminal-is-final"
+entity = "Order"
+file = "src/orders/orders.service.ts"
+function = "OrdersService.ship"
+transition = "CANCELLED -> SHIPPED"
+reason = "ship takes a lock in the next release"   # optional, kept on rewrite
+
+[[finding]]
+promise = "transition-is-guarded"
+entity = "Order"
+file = "src/orders/orders.service.ts"
+function = "OrdersService.ship"
+
+[[finding]]
+promise = "no-dead-state"
+entity = "Booking"
+state = "AWAITING_PAYMENT"
+dead = "dead-end"                                   # or "unreachable"
+
+[[finding]]
+promise = "promise/closed-wallet-is-empty"          # a user promise, named as in SARIF
+entity = "Wallet"
+file = "src/wallets/wallets.service.ts"
+function = "WalletsService.close"
+```
+
+**How a finding is named.** One entry is one finding, with no line or
+column, so that code moving above it leaves it known:
+
+| Finding | Its name |
+|---|---|
+| a transition a write can make that breaks `terminal-is-final`, `no-stale-transition` or `follows-transition-table` | promise, entity, file, function, transition |
+| a write that constrains no status (`transition-is-guarded`) | promise, entity, file, function |
+| a dead status (`no-dead-state`) | promise, entity, status, `unreachable` or `dead-end` (not its line in the schema) |
+| a step that breaks a user promise | `promise/<name>`, entity, file, function |
+
+`function` is the chain of named functions that holds the write in the
+source (`Class.method`, `Class.method/inner`; `(top level)` for none), not
+the entry point: one write inlined into several entry points is one
+finding. A finding at code the extractor cannot follow (a not-covered
+entry at the same place) is named `opaque = true`, so an ordinary entry
+never accepts it and the file shows what such an entry accepts.
+The transition is part of the name, so accepting `CANCELLED -> SHIPPED` at a
+write does not accept `DELIVERED -> SHIPPED` at the same write. Entries
+count: two writes of the same name in one function need two entries, and
+the ones past the count, in source order, are new.
+
+**What `check` does with it.**
+
+- Each finding is `known` (an entry matches it) or `new`. The verdicts do
+  not change: a known violation is still `violated`.
+- Exit code: 0 when no finding is new (and no error), 1 when one is, 2 on an
+  error. Without the file, nothing changes.
+- An entry no finding matches is *no longer found* (the bug was fixed, or
+  the function renamed): listed in the report, and it does not fail the
+  check, so fixing a bug never breaks CI.
+- With `--changed`, entries about slices not checked are neither matched nor
+  stale.
+- A file of another version, an entry missing a field of its kind, or an
+  unknown promise is an error (exit 2) naming the file, never an empty
+  baseline.
+- Not-covered entries are not findings and stay out of the baseline: they
+  never failed the check.
+
+**`check --update-baseline`** runs a full check and rewrites the file: one
+entry per finding, sorted, keeping the `reason` of each entry that still
+matches, dropping the ones no longer found. It exits 0 when it wrote the
+file and refuses `--changed` (exit 2), since a partial check would drop the
+entries of what it did not check.
+
+**In the reports** (PR #53's formats; the JSON report goes from `check` 1 to
+2, an added field):
+
+- JSON: a top-level `baseline` with `file`, `known`, `new` (counts, one per
+  transition or finding) and `stale` (the entries no longer found, as in the
+  file); each transition of a write finding, and each other finding, has
+  `baseline: "known" | "new"`; every write finding and user finding carries
+  its `function`, baseline or not.
+- Text: each offending transition or write says `known` or `new`, and a
+  closing line counts known, new and no longer found, listing the last.
+- SARIF: every result has `partialFingerprints["anabasisFinding/v1"]`, the
+  name above without the transition (a write's result holds all its
+  transitions), so code scanning keeps tracking an alert when its line
+  moves. With a baseline, each result has `baselineState`: `unchanged` when
+  all it holds is known, else `new`; a known result also has an `external`
+  suppression ("accepted in anabasis.baseline.toml"). Stale entries go in the
+  invocation's notifications. The JSON report in the run's properties
+  carries the `baseline` section.
+
+**Done when** (each a test in `tests/baseline.rs`, on copies of the buggy
+twins of cases 02, 04 and 09; the corpus gets no new case and no baseline):
+
+1. Without a baseline, `02/buggy` exits 1 and its report has no `baseline`.
+2. After `--update-baseline`, the file holds the nine findings of
+   `02/buggy`'s `expected.toml` with no line numbers, and `check` exits 0
+   with every finding known, on everystate and on TLC alike.
+3. Three lines inserted above both writes: still exit 0, all known.
+4. The carrier webhook loses its status filter: exit 1, and only its
+   findings are new (`transition-is-guarded`, and `terminal-is-final`
+   `CANCELLED -> DELIVERED`).
+5. One transition's entry removed: exactly that transition is new.
+6. A second identical write in `ship`: exit 1, the extra finding new.
+7. `cancel` renamed `abort`: its four entries are stale and its four
+   findings new.
+8. `ship` takes the fixed twin's lock: exit 0, `ship`'s entries stale (the
+   text says "no longer found"); `--update-baseline` drops them and keeps
+   the `reason` of the others.
+9. `04/buggy`: the dead status is named `AWAITING_PAYMENT dead-end`, and a
+   comment added above the enum leaves it known.
+10. `09/buggy`: the user promise is named `promise/closed-wallet-is-empty`.
+11. SARIF: known results are `unchanged` and suppressed, a new one is `new`
+    and not suppressed, and fingerprints survive moving code.
+12. `--update-baseline --changed` and a baseline of version 99 or with an
+    entry missing its entity exit 2.
+
+Each test is seen failing with its rule broken before it counts (matching
+on the line, dropping the transition from the name, failing on stale
+entries, ignoring the count). The edits these tests make were run on main's
+binary first: they give exactly the findings the tests expect.
+
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
 In the order of the goal above. Each adapter needs corpus cases (planted
