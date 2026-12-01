@@ -214,9 +214,23 @@ fn every_user_promise_gets_the_expected_verdict_at_the_expected_places() {
                 check::report::render(&report)
             ));
         }
-        // A counterexample ends at the step it is reported for.
+        // A counterexample ends at the step it is reported for; one of an
+        // `eventually` promise goes on forever, so it ends with what
+        // happens after, and the step it is reported for (the one into the
+        // state it stays in or loops back to) comes before.
         for p in &report.promises {
             for f in &p.findings {
+                if f.trace.last().is_some_and(|s| s.process == "(then)") {
+                    if !f.trace.iter().any(|s| s.at == f.at) {
+                        failures.push(format!(
+                            "{} {}: the lasso has no step at {}",
+                            project.id(),
+                            p.promise,
+                            f.at
+                        ));
+                    }
+                    continue;
+                }
                 let last = f.trace.last().map(|s| &s.at);
                 if last != Some(&f.at) {
                     failures.push(format!(

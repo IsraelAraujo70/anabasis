@@ -613,6 +613,12 @@ pub fn promise_report(
     elapsed: Duration,
 ) -> UserReport {
     let mut notes = Vec::new();
+    if promise.kind == crate::ir::PromiseKind::Eventually {
+        notes.push(format!(
+            "checked over behaviours that go on forever, in which at most {} run dies (before any statement it stops at), every run in progress keeps taking steps, and every cron keeps firing; nothing else has to start a run",
+            super::tla::MAX_DEATHS
+        ));
+    }
     if !model.starts_absent {
         notes.push(format!(
             "nothing in the code creates {}: the row may start with any values that keep the promise",

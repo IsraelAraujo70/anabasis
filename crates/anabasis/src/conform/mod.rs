@@ -192,6 +192,19 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
             ));
             continue;
         }
+        // A trace is finite: it cannot show what happens later, which is
+        // what an `eventually` promise is about (its steps are the ones the
+        // entity's model and a `promise` on it already check).
+        if slice
+            .promise()
+            .is_some_and(|p| p.kind == crate::ir::PromiseKind::Eventually)
+        {
+            report.unchecked.push(format!(
+                "{}: an `eventually` promise is not checked against traces (a trace is finite, and says nothing of what happens after it)",
+                slice.key()
+            ));
+            continue;
+        }
         // A promise that reads the row's related row needs that row too.
         let reads_related = slice.promise().is_some_and(|p| match &p.rule {
             crate::ir::Rule::Holds(e) => !e.vias().is_empty(),
