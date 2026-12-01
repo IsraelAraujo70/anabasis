@@ -4995,3 +4995,375 @@ fn ever_reads_the_count_of_the_same_moment() {
         check::report::render(&report)
     );
 }
+
+// Promises over related rows (#40): a model of `Box` that counts its `Item`
+// rows. Each test pins one rule of the rewrite (`docs/model.md`, "Related
+// rows") and was seen failing with that rule mutated.
+
+/// `Box` (OPEN, SHUT) and its `Item` rows (NEW, DONE), tied by `boxId`.
+fn boxes(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
+    let value = json!({
+        "ir": 10,
+        "entities": [
+            {
+                "name": "Box",
+                "status": {"field": "status", "enum": "BoxStatus", "at": "prisma/schema.prisma:20:3"},
+                "default": "OPEN",
+                "terminal": ["SHUT"],
+                "generated": ["id"],
+                "states": [
+                    {"name": "OPEN", "at": "prisma/schema.prisma:2:3"},
+                    {"name": "SHUT", "at": "prisma/schema.prisma:3:3"},
+                ],
+            },
+            {
+                "name": "Item",
+                "status": {"field": "status", "enum": "ItemStatus", "at": "prisma/schema.prisma:30:3"},
+                "default": "NEW",
+                "terminal": ["DONE"],
+                "generated": ["id"],
+                "states": [
+                    {"name": "NEW", "at": "prisma/schema.prisma:6:3"},
+                    {"name": "DONE", "at": "prisma/schema.prisma:7:3"},
+                ],
+                "relations": [
+                    {"field": "boxId", "entity": "Box", "references": "id", "at": "prisma/schema.prisma:31:3"}
+                ],
+            },
+        ],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": promises,
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// The items of the box, those with a status in `states` when given.
+fn items(states: Option<&[&str]>) -> Value {
+    match states {
+        // Every item, through a filter that passes them all: a plain count
+        // is #45's model, and these tests are about #40's rewrite.
+        None => items(Some(&["NEW", "DONE"])),
+        Some(s) => {
+            let tests: Vec<Value> = s
+                .iter()
+                .map(|x| json!({"cmp": [{"field": "status"}, "=", x]}))
+                .collect();
+            json!({"count": {"entity": "Item", "field": "boxId", "where": {"or": tests}}})
+        }
+    }
+}
+
+fn box_promise(name: &str, holds: Value) -> Value {
+    json!({"name": name, "entity": "Box", "at": "anabasis.promises.ts:1:1", "holds": holds})
+}
+
+fn open_box(line: u32) -> Value {
+    process(
+        "open",
+        line,
+        vec![json!({"op": "create", "entity": "Box", "status": {"default": true}, "at": at(line)})],
+    )
+}
+
+fn add_item(link: &str, line: u32) -> Value {
+    json!({"op": "create", "entity": "Item", "status": {"default": true}, "set": {"boxId": link}, "at": at(line)})
+}
+
+fn count_items(bind: &str, filter: Value, line: u32) -> Value {
+    json!({"op": "aggregate", "entity": "Item", "where": filter,
+           "match": [{"field": "boxId", "op": "=", "value": "boxId"}], "bind": bind, "at": at(line)})
+}
+
+fn lock_box(line: u32) -> Value {
+    json!({"op": "lock", "kind": "row", "entity": "Box", "row": {"id": "boxId"}, "at": at(line)})
+}
+
+/// Each run counts its own uncommitted item and no other one; and since
+/// the items take no lock on the box, two runs can both count before either
+/// commits: the commit is a step of its own (mutation: fold it into the last
+/// statement, as for a write that holds the row's lock, and the race is
+/// gone). A lock on the box keeps the second count after the first commit.
+#[test]
+fn a_count_sees_its_own_pending_rows_and_commits_apart() {
+    let add = |lock: bool| {
+        let mut body = Vec::new();
+        if lock {
+            body.push(lock_box(9));
+        }
+        body.extend([
+            add_item("boxId", 10),
+            count_items("n", json!("any"), 11),
+            throw_if(cmp(json!("n"), ">", json!(1)), 12),
+        ]);
+        process("add", 8, vec![tx("read_committed", 8, body)])
+    };
+    let promise = || box_promise("one-item", json!({"cmp": [items(None), "<=", 1]}));
+    let (report, open) = user_check(&boxes(vec![promise()], vec![open_box(2), add(false)]));
+    assert_eq!(
+        verdict_of(&open, "one-item"),
+        (Verdict::Violated, vec![11]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, locked) = user_check(&boxes(vec![promise()], vec![open_box(2), add(true)]));
+    assert_eq!(
+        verdict_of(&locked, "one-item"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Creating an item locks the item, not the box (the database's key share
+/// does not block a status write). A run creates an item, reads the box and
+/// rolls back unless it is OPEN; the box may be shut after that read and
+/// before the commit, which then lands an item in a shut box (mutation: the
+/// rewritten write takes the box's lock, so the shut waits for the commit,
+/// and only the shut is a violation).
+#[test]
+fn a_related_row_takes_no_lock_on_the_promise_row() {
+    let add = process(
+        "add",
+        20,
+        vec![tx(
+            "read_committed",
+            20,
+            vec![
+                add_item("boxId", 21),
+                json!({"op": "read", "entity": "Box", "row": {"id": "boxId"}, "where": "any",
+                       "bind": "b", "on_no_match": "throw", "at": at(22)}),
+                guard_throw("b", &["OPEN"], 23),
+            ],
+        )],
+    );
+    let shut = process(
+        "shut",
+        30,
+        vec![
+            json!({"op": "write", "entity": "Box", "row": {"id": "id"}, "where": {"in": ["OPEN"]},
+                    "to": "SHUT", "on_no_match": "noop", "at": at(30)}),
+        ],
+    );
+    let promise = box_promise(
+        "shut-is-empty",
+        json!({"or": [{"cmp": [{"field": "status"}, "!=", "SHUT"]}, {"cmp": [items(None), "=", 0]}]}),
+    );
+    let (report, s) = user_check(&boxes(vec![promise], vec![open_box(2), add, shut]));
+    assert_eq!(
+        verdict_of(&s, "shut-is-empty"),
+        (Verdict::Violated, vec![22, 30]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A count of a box that exists always finds it: no DONE item is ever
+/// made, so the box is never shut (mutation: let the count miss like any
+/// read, and the test on it is opaque).
+#[test]
+fn a_count_misses_only_a_row_that_is_not_there() {
+    let settle = process(
+        "settle",
+        40,
+        vec![
+            count_items("d", json!({"in": ["DONE"]}), 40),
+            json!({"op": "if", "cond": cmp(json!("d"), ">", json!(0)), "at": at(41), "then": [
+                json!({"op": "write", "entity": "Box", "row": {"id": "boxId"}, "where": {"in": ["OPEN"]},
+                       "to": "SHUT", "on_no_match": "noop", "at": at(42)})
+            ]}),
+        ],
+    );
+    let promise = box_promise(
+        "shut-has-done",
+        json!({"or": [{"cmp": [{"field": "status"}, "!=", "SHUT"]}, {"cmp": [items(Some(&["DONE"])), ">", 0]}]}),
+    );
+    let (report, s) = user_check(&boxes(vec![promise], vec![open_box(2), settle]));
+    assert_eq!(
+        verdict_of(&s, "shut-has-done"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// An item leaves the NEW count only when some item is counted there
+/// (mutation: drop the guard, and a count goes below zero, which no set of
+/// rows has).
+#[test]
+fn a_related_row_leaves_a_count_only_when_one_is_counted() {
+    let done = process(
+        "done",
+        50,
+        vec![
+            json!({"op": "write", "entity": "Item", "row": {"id": "itemId"}, "where": {"in": ["NEW"]},
+                    "to": "DONE", "on_no_match": "noop", "at": at(50)}),
+        ],
+    );
+    let promise = box_promise(
+        "not-negative",
+        json!({"cmp": [items(Some(&["NEW"])), ">=", 0]}),
+    );
+    let (report, s) = user_check(&boxes(vec![promise], vec![open_box(2), done]));
+    assert_eq!(
+        verdict_of(&s, "not-negative"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A box the code creates has no items yet: a shut box with no item
+/// keeps the promise (mutation: leave the counts of a new row unset, any
+/// value, and it is broken at the shut).
+#[test]
+fn a_new_row_has_no_related_rows() {
+    let shut = process(
+        "shut",
+        30,
+        vec![
+            json!({"op": "write", "entity": "Box", "row": {"id": "id"}, "where": "any",
+                    "to": "SHUT", "on_no_match": "noop", "at": at(30)}),
+        ],
+    );
+    let promise = box_promise(
+        "shut-is-empty",
+        json!({"or": [{"cmp": [{"field": "status"}, "!=", "SHUT"]}, {"cmp": [items(None), "=", 0]}]}),
+    );
+    let (report, s) = user_check(&boxes(vec![promise], vec![open_box(2), shut]));
+    assert_eq!(
+        verdict_of(&s, "shut-is-empty"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Taking an item out of a count inside a transaction would need the item's
+/// lock to stay correct while pending: the model does not follow it, and
+/// anything may happen to the box there (mutation: apply it as outside a
+/// transaction, and the count is trusted although the run may roll back).
+#[test]
+fn a_pending_take_from_a_count_is_not_followed() {
+    let done = process(
+        "done",
+        50,
+        vec![tx(
+            "read_committed",
+            50,
+            vec![
+                json!({"op": "write", "entity": "Item", "row": {"id": "itemId"}, "where": {"in": ["NEW"]},
+                        "to": "DONE", "on_no_match": "noop", "at": at(51)}),
+            ],
+        )],
+    );
+    let promise = box_promise(
+        "not-negative",
+        json!({"cmp": [items(Some(&["NEW"])), ">=", 0]}),
+    );
+    let (report, s) = user_check(&boxes(vec![promise], vec![open_box(2), done]));
+    assert_eq!(
+        verdict_of(&s, "not-negative"),
+        (Verdict::Violated, vec![51]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A count this model does not stand for (its filter is no term's) is a
+/// number nobody knows, new in each iteration of a loop: the review of #40
+/// found it taken as an input fixed for the whole run. One run at a time
+/// fills a box it finds OPEN and empty (a later run stops at that guard),
+/// adding an item or shutting the box in each iteration by such a count:
+/// only a run that takes both branches shuts a box with an item in it.
+#[test]
+fn a_count_no_term_stands_for_is_any_value_each_time() {
+    let fill = process(
+        "fill",
+        60,
+        vec![
+            json!({"op": "read", "entity": "Box", "row": {"id": "boxId"}, "where": "any",
+                   "bind": "b", "on_no_match": "throw", "at": at(60)}),
+            guard_throw("b", &["OPEN"], 61),
+            count_items("g", json!({"in": ["NEW"]}), 62),
+            throw_if(cmp(json!("g"), ">", json!(0)), 63),
+            json!({"op": "for_each", "bind": "x", "at": at(65), "body": [
+            count_items("n", json!({"in": ["DONE"]}), 66),
+            json!({"op": "if", "cond": cmp(json!("n"), ">", json!(0)), "at": at(67),
+                   "then": [add_item("boxId", 68)],
+                   "else": [json!({"op": "write", "entity": "Box", "row": {"id": "boxId"},
+                                   "where": {"in": ["OPEN"]}, "to": "SHUT", "on_no_match": "noop", "at": at(69)})]})
+            ]}),
+        ],
+    );
+    let promise = box_promise(
+        "shut-is-empty",
+        json!({"or": [{"cmp": [{"field": "status"}, "!=", "SHUT"]}, {"cmp": [items(Some(&["NEW"])), "=", 0]}]}),
+    );
+    let ir = boxes(vec![promise], vec![open_box(2), fill]);
+    let one_run = |checker| {
+        check::check(
+            &ir,
+            &Options {
+                checker,
+                instances: 1,
+                values: check::DEFAULT_VALUES,
+                rows: check::DEFAULT_ROWS,
+                symmetry: check::DEFAULT_SYMMETRY,
+                out: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"))
+    };
+    let verdict = |r: &Report| {
+        r.promises
+            .iter()
+            .map(|p| (p.verdict, p.states))
+            .collect::<Vec<_>>()
+    };
+    let report = one_run(Checker::everystate());
+    if let Ok(tlc) = Checker::tlc() {
+        assert_eq!(
+            verdict(&one_run(tlc)),
+            verdict(&report),
+            "TLC (left) and everystate (right) disagree"
+        );
+    }
+    assert_eq!(
+        report.promises[0].verdict,
+        Verdict::Violated,
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A related write that may match no row (`updateMany` of an item by id and
+/// status, its box named by the filter) may change no count: shutting the
+/// box after it does not prove a DONE item. The second review of #40 asked
+/// for it; the write's miss covers it.
+#[test]
+fn a_related_write_may_find_no_row() {
+    let confirm = process(
+        "confirm",
+        70,
+        vec![
+            json!({"op": "write", "entity": "Item", "row": {"id": "itemId"}, "where": {"in": ["NEW"]},
+                   "match": [{"field": "boxId", "op": "=", "value": "boxId"}],
+                   "to": "DONE", "on_no_match": "noop", "at": at(70)}),
+            json!({"op": "write", "entity": "Box", "row": {"id": "boxId"}, "where": {"in": ["OPEN"]},
+                   "to": "SHUT", "on_no_match": "noop", "at": at(71)}),
+        ],
+    );
+    let promise = box_promise(
+        "shut-has-done",
+        json!({"or": [{"cmp": [{"field": "status"}, "!=", "SHUT"]}, {"cmp": [items(Some(&["DONE"])), ">", 0]}]}),
+    );
+    let (report, s) = user_check(&boxes(vec![promise], vec![open_box(2), confirm]));
+    assert_eq!(
+        verdict_of(&s, "shut-has-done"),
+        (Verdict::Violated, vec![71]),
+        "{}",
+        check::report::render(&report)
+    );
+}

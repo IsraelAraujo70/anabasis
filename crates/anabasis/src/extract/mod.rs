@@ -89,6 +89,8 @@ pub(crate) enum BindKind {
     Element,
     /// What a call to a provider answered.
     Answer,
+    /// The number a `count` or `aggregate` returned.
+    Aggregate,
     /// Whether an insert that skips duplicates inserted.
     Claim,
 }
@@ -378,10 +380,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .extend(model.relations().iter().map(|(fk, ..)| fk.name.clone()));
             }
         }
+        // The fields of `model` some promise reads: of its own rows, or of
+        // the related rows it counts or sums.
         let named_of = |model: &str| {
             let mut named = BTreeSet::new();
-            for promise in promises.promises.iter().filter(|u| u.entity == model) {
-                promise.fields(&mut named);
+            for promise in &promises.promises {
+                promise.fields_of(model, &mut named);
             }
             named.extend(counted.get(model).into_iter().flatten().cloned());
             named
@@ -419,13 +423,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let mut named = counted.get(&model.name).cloned().unwrap_or_default();
             let mut times = BTreeSet::new();
             let mut leased = false;
-            for promise in promises.promises.iter().filter(|u| u.entity == model.name) {
+            for promise in &promises.promises {
                 match &promise.rule {
-                    ir::Rule::Holds(e) => e.fields(&mut named),
-                    ir::Rule::Lease(l) => {
+                    ir::Rule::Lease(l) if promise.entity == model.name => {
                         times.insert(l.field.clone());
                         leased = true;
                     }
+                    ir::Rule::Lease(_) => {}
+                    ir::Rule::Holds(_) => promise.fields_of(&model.name, &mut named),
                 }
             }
             let promised = promises.promises.iter().any(|u| u.entity == model.name);
@@ -547,7 +552,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         for (e, r) in ents.iter_mut().zip(rels) {
             e.rels = r;
         }
-        let track_nums = ents.iter().any(|e| !e.nums.is_empty());
+        // Counts and sums of related rows are numbers the code compares.
+        let track_nums = ents.iter().any(|e| !e.nums.is_empty())
+            || promises.promises.iter().any(|p| p.rewrites_related());
         let track_times = ents.iter().any(|e| !e.times.is_empty());
         Extractor {
             p,

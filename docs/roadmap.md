@@ -1075,6 +1075,79 @@ and belongs to #22.
   binding, redelivery, the marker, a free consumer unchanged, and calls
   counted per step and kept on rollback.
 
+#### Promises over related rows (#40)
+
+Status: done, in review (IR v12; how it works in
+[`model.md`](model.md#related-rows)). Cases 29, 30 and 31 give their
+verdicts on everystate and TLC, their fixed twins pass, their scenarios
+reproduce the bugs on Postgres and their traces conform. What changed from
+the plan below while doing it: the model does not hold the related rows in
+the slots of #39 but a number per term on the promise's row, so no row bound
+applies (and none is widened); `conform` lists these promises as not
+checked; `every` and `some` are counts in the IR; the code's own counts and
+sums enter the IR as `aggregate`, which a promise's model reads.
+
+A promise reaches the rows of another model tied to its row with `rows`,
+declared in `anabasis.d.ts` next to `promise`, so `tsc` checks every field:
+
+```ts
+promise<Payment>('at-most-one-reversal', (p) =>
+  rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind === EntryKind.REVERSAL).count() <= 1,
+);
+promise<Transfer>('payouts-within-amount', (t) =>
+  rows<Payout>((o) => o.transferId === t.id).sum((o) => o.amount) <= t.amount,
+);
+promise<Batch>('completed-batch-has-only-done-jobs', (b) =>
+  b.status !== BatchStatus.COMPLETED || rows<Job>((j) => j.batchId === b.id).every((j) => j.status === JobStatus.DONE),
+);
+promise<Batch>('failed-batch-has-a-failed-job', (b) =>
+  b.status !== BatchStatus.FAILED || rows<Job>((j) => j.batchId === b.id).some((j) => j.status === JobStatus.FAILED),
+);
+```
+
+The accepted subset:
+
+- `rows<Model>(where)` appears only inside a promise's body, never inside
+  another `rows`. Its filter is the link, `child.field === row.id` (one
+  field of `Model` compared with the promise row's `id`), joined by `&&`
+  to an optional test of `Model`'s enum fields against enum members
+  (`===`, `!==`, `&&`, `||`, `!`).
+- On it: `.count()` and `.sum((c) => c.field)` (an `Int` field; `Decimal`
+  follows #38) compared with an integer literal or an `Int` field of the
+  promise's row; `.every(test)` and `.some(test)`, where `test` is a test of
+  enum fields as in the filter. Each one is a term of the existing grammar,
+  joined with the rest by `&&`, `||` and `!`.
+- Anything else is an error at its file:line: a filter without the link, or
+  with two; terms of one promise over one model tied by two different
+  foreign keys; `rows` in a step, in `ever`, or in a promise over two rows;
+  a link to a field other than `id`; a test of a non-enum field;
+  `sum` of a non-`Int` field; arithmetic on an aggregate; another method;
+  a `Model` that is not in the schema.
+
+Acceptance:
+
+- Cases 29 (`ledger-double-post`, `count` and `sum` over a ledger),
+  30 (`job-batch-complete`, `every` and `some` over jobs) and 31
+  (`transfer-lock-parent`, `sum` under a lock on the parent) give the
+  verdicts of their `expected.toml` on everystate and TLC, with the same
+  state counts, and their fixed twins pass. Each has twins, hand-written
+  `expected-ir.json` and a scenario on Postgres; their traces conform to
+  their own twin's models (M5).
+- Each form outside the subset above has a line in `tests/promises.rs`
+  that expects its error at its file:line.
+- The aggregate is evaluated on the committed child rows after every step,
+  as the user promises of M4 are; a write, create or havoc of a child row
+  is in the promise's slice, and a child whose link the model cannot pin
+  (an input, an opaque value) may be tied to the tracked row.
+- ~~The child row bound covers the promise~~: no row bound, the model
+  counts rows; a count is bounded by the range of values, widened to the
+  promise's literals as any value is.
+- Each new model rule has a hand-written-IR test in `tests/model.rs`, seen
+  failing with the rule mutated: the count over committed rows only, `sum`
+  past the value range, `every` on no rows, `some` after a child is
+  created, a child created after its parent's write, a child whose link
+  may name the tracked row.
+
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
 In the order of the goal above. Each adapter needs corpus cases (planted

@@ -1,5 +1,5 @@
 {
-  "ir": 12,
+  "ir": 13,
   "entities": [
     { "name": "Wallet", "status": {"field": "status", "enum": "WalletStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": ["CLOSED"], "generated": ["id"],

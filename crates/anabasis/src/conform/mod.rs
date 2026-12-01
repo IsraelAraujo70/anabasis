@@ -210,13 +210,13 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
             crate::ir::Rule::Holds(e) => {
                 let mut terms = Vec::new();
                 e.counts(&mut terms);
-                !terms.is_empty()
+                !terms.is_empty() || !p.related().is_empty()
             }
             crate::ir::Rule::Lease(_) => false,
         });
         if counts {
             report.unchecked.push(format!(
-                "{}: a promise that counts related rows or calls is not checked against traces (a trace shows no call, and the count spans other rows)",
+                "{}: a promise that counts or sums related rows, or counts calls, is not checked against traces (a trace shows no call, and the count spans other rows)",
                 slice.key()
             ));
             continue;

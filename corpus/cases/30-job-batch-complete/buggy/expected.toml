@@ -1,0 +1,39 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user.completed-batch-has-only-done-jobs]
+verdict = "violated"
+why = """
+The settle counts no job left to do and writes COMPLETED in a later statement; adding a job reads the batch OPEN with a plain read and creates the job. Nothing keeps one out of the other: either the COMPLETED write lands after a new PENDING job committed, or the job lands in a batch that has just completed."""
+[[user.completed-batch-has-only-done-jobs.at]]
+file = "src/batches/batches.service.ts"
+line = 23
+snippet = "return tx.job.create({ data: { batchId } });"
+[[user.completed-batch-has-only-done-jobs.at]]
+file = "src/batches/batches.service.ts"
+line = 70
+snippet = "return tx.batch.updateMany({"
+
+[user.failed-batch-has-a-failed-job]
+verdict = "holds"
+why = "A batch fails only after it counted a FAILED job, and FAILED is final for a job."
