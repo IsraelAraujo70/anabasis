@@ -35,7 +35,7 @@ use crate::adapter::nestjs::NestJs;
 use crate::adapter::{self, Framework};
 use crate::ir::{self, Ir, Loc, Trigger, Uncovered};
 use crate::project::{FileId, ImportName, Project};
-use crate::promises::{Cut, CutTarget, Promises};
+use crate::promises::{ArgPath, Cut, CutTarget, Link, Promises};
 use ops::{BindId, ExitId, IOp, Name, Site};
 use value::{ClassRef, Handle, Instance, Value};
 
@@ -61,6 +61,29 @@ pub(crate) enum BindKind {
     ReadMany,
     Write,
     Element,
+    /// What a call to a provider answered.
+    Answer,
+}
+
+/// A callback link named in the terms of one process.
+struct CallbackNames {
+    provider: String,
+    field: String,
+    row: Name,
+    outcome: Name,
+}
+
+/// A name rooted at a parameter, as the IR writes it.
+fn render(name: &Name) -> String {
+    let mut out = match &name.root {
+        ops::Root::Param(p) => p.clone(),
+        ops::Root::Bind(_) => unreachable!("callback names are rooted at parameters"),
+    };
+    for key in &name.path {
+        out.push('.');
+        out.push_str(key);
+    }
+    out
 }
 
 pub(crate) struct BindInfo {
@@ -117,6 +140,14 @@ pub(crate) struct Extractor<'p, 'a> {
     cuts: HashSet<usize>,
     /// The dependency-injection modules, read on first use.
     modules: Option<Rc<adapter::ModuleGraph<'a>>>,
+    /// Functions that ask a provider about a row (`answers`), by key.
+    answers: HashMap<usize, Link>,
+    /// Entry points a provider calls (`callback`), by key, and whether some
+    /// process was made from each.
+    callbacks: HashMap<usize, (Link, bool)>,
+    /// The outcome input of the process being extracted, when the provider
+    /// calls it.
+    pub callback_outcome: Option<Name>,
     // Per process.
     pub binds: Vec<BindInfo>,
     pub frames: Vec<Frame<'a>>,
@@ -142,6 +173,7 @@ pub(crate) fn extract_with(
     let mut ex = Extractor::new(project, promises);
     ex.framework = framework;
     ex.resolve_cuts(&promises.cuts)?;
+    ex.resolve_links(promises)?;
     let mut processes = Vec::new();
     let mut processed = HashSet::new();
     for file in 0..project.files.len() {
@@ -152,6 +184,7 @@ pub(crate) fn extract_with(
     processes.sort_by(|a, b| a.at.cmp(&b.at));
     let transition_tables = ex.transition_tables();
     ex.report_unrecognized_entry_points(&processed);
+    ex.report_unused_callbacks();
     ex.report_unreached_sites();
     // After the processes: which ids no create sets is known only then.
     let entities = ex.entities_ir();
@@ -161,6 +194,7 @@ pub(crate) fn extract_with(
         processes,
         transition_tables,
         promises: promises.promises.clone(),
+        providers: promises.providers.clone(),
         uncovered: ex.uncovered.into_iter().collect(),
     })
 }
@@ -246,6 +280,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             track_nums,
             cuts: HashSet::new(),
             modules: None,
+            answers: HashMap::new(),
+            callbacks: HashMap::new(),
+            callback_outcome: None,
             binds: Vec::new(),
             frames: Vec::new(),
             block: Vec::new(),
@@ -437,6 +474,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.block.clear();
         self.txs.clear();
         self.pending_name = None;
+        self.callback_outcome = None;
         let exit = self.fresh_id();
         let this = Value::Instance(Rc::new(Instance {
             class,
@@ -468,11 +506,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 params.push(pname);
             }
         }
+        let callback = self.callback_of(home, method);
+        if let Some(cb) = &callback {
+            self.callback_outcome = Some(cb.outcome.clone());
+        }
         if let Some(body) = &method.value.body {
             self.exec_block(&body.statements);
         }
         let ops = ops::eliminate_exits(std::mem::take(&mut self.block), exit);
         self.frames.clear();
+        self.callback_outcome = None;
         let body = finalize::finalize(ops, &self.binds, &params, &self.ents);
         ir::Process {
             id: format!("{}.{}", class.name(), name),
@@ -480,8 +523,82 @@ impl<'p, 'a> Extractor<'p, 'a> {
             at: self
                 .p
                 .loc(home.file, method_start(self.p, home.file, method)),
+            callback: callback.map(|cb| ir::Callback {
+                provider: cb.provider,
+                row: ir::Row::Unique {
+                    field: cb.field,
+                    value: render(&cb.row),
+                },
+                outcome: render(&cb.outcome),
+            }),
             body,
         }
+    }
+
+    /// The callback link of an entry point, with its row and outcome named
+    /// by the method's parameters. A link the extractor cannot name (a
+    /// destructured or reassigned parameter) is listed as not covered, and
+    /// the process stays adversarial.
+    fn callback_of(
+        &mut self,
+        home: ClassRef<'a>,
+        method: &'a MethodDefinition<'a>,
+    ) -> Option<CallbackNames> {
+        let key = std::ptr::from_ref(&*method.value) as usize;
+        let (link, seen) = self.callbacks.get_mut(&key)?;
+        *seen = true;
+        let link = link.clone();
+        let outcome = link.outcome.clone().expect("a callback has an outcome");
+        let name_of = |x: &Self, arg: &ArgPath| -> Option<Name> {
+            let param = method.value.params.items.get(arg.index)?;
+            let id = param.pattern.get_binding_identifier()?;
+            let symbol = id.symbol_id.get()?;
+            if x.is_mutated(home.file, symbol) || param.initializer.is_some() {
+                return None;
+            }
+            let mut name = Name::param(id.name.as_str());
+            for key in &arg.path {
+                name = name.child(key);
+            }
+            Some(name)
+        };
+        match (name_of(self, &link.row.1), name_of(self, &outcome)) {
+            (Some(row), Some(outcome)) => Some(CallbackNames {
+                provider: link.provider.clone(),
+                field: link.row.0.clone(),
+                row,
+                outcome,
+            }),
+            _ => {
+                self.uncovered.insert(Uncovered {
+                    at: link.at.clone(),
+                    why: "a callback whose row or outcome is not a plain parameter of the method: what it says stays any value".into(),
+                });
+                None
+            }
+        }
+    }
+
+    /// Callback links whose method no entry point was made from: their
+    /// outcome is not read anywhere, which the report says.
+    fn report_unused_callbacks(&mut self) {
+        let unused: Vec<Loc> = self
+            .callbacks
+            .values()
+            .filter(|(_, seen)| !seen)
+            .map(|(link, _)| link.at.clone())
+            .collect();
+        for at in unused {
+            self.uncovered.insert(Uncovered {
+                at,
+                why: "`callback` names a method that is not an entry point: nothing hears from the provider there".into(),
+            });
+        }
+    }
+
+    /// The `answers` link of the function with this key.
+    pub(crate) fn answer_link(&self, key: usize) -> Option<&Link> {
+        self.answers.get(&key)
     }
 
     fn fresh_id(&mut self) -> u32 {
@@ -591,7 +708,56 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// them. A cut that names nothing in the project is an error.
     fn resolve_cuts(&mut self, cuts: &[Cut]) -> Result<(), miette::Report> {
         for cut in cuts {
-            let (specifier, name, member) = match &cut.target {
+            match self.resolve_target(&cut.target) {
+                Some(key) => {
+                    self.cuts.insert(key);
+                }
+                None => {
+                    return Err(miette::miette!(
+                        "{}: `cut` names no function or method of the project's code",
+                        cut.at
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The functions `answers` and `callback` link to a provider. A link
+    /// that names nothing in the project is an error.
+    fn resolve_links(&mut self, promises: &Promises) -> Result<(), miette::Report> {
+        for (link, callback) in promises
+            .answers
+            .iter()
+            .map(|l| (l, false))
+            .chain(promises.callbacks.iter().map(|l| (l, true)))
+        {
+            let what = if callback { "callback" } else { "answers" };
+            let Some(key) = self.resolve_target(&link.target) else {
+                return Err(miette::miette!(
+                    "{}: `{what}` names no function or method of the project's code",
+                    link.at
+                ));
+            };
+            let taken = if callback {
+                self.callbacks.insert(key, (link.clone(), false)).is_some()
+            } else {
+                self.answers.insert(key, link.clone()).is_some()
+            };
+            if taken {
+                return Err(miette::miette!(
+                    "{}: `{what}` links this function a second time",
+                    link.at
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The key `Func::key` gives the function a target names.
+    fn resolve_target(&mut self, target: &CutTarget) -> Option<usize> {
+        {
+            let (specifier, name, member) = match target {
                 CutTarget::Function { specifier, name } => (specifier, name, None),
                 CutTarget::Method {
                     specifier,
@@ -609,7 +775,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Some(file) if !export.is_empty() => self.export_value_of(file, export),
                 _ => Value::Unknown,
             };
-            let key = match (value, member) {
+            match (value, member) {
                 (Value::Func(f), None) => Some(f.key()),
                 (Value::Class(class), Some((method, is_static))) => {
                     class.class.body.body.iter().find_map(|e| match e {
@@ -624,20 +790,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     })
                 }
                 _ => None,
-            };
-            match key {
-                Some(key) => {
-                    self.cuts.insert(key);
-                }
-                None => {
-                    return Err(miette::miette!(
-                        "{}: `cut` names no function or method of the project's code (from `{specifier}`)",
-                        cut.at
-                    ));
-                }
             }
         }
-        Ok(())
     }
 
     /// Whether the promises file cuts the function with this key.

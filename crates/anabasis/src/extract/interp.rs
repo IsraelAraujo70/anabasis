@@ -822,6 +822,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// `a === b` as a condition.
     /// A read returns `null` for a missing row, so `=== undefined` never holds.
     pub(crate) fn equality(&self, left: &Value<'a>, right: &Value<'a>, strict: bool) -> ICond {
+        if let Some(cond) = self.outcome_test(left, right, strict) {
+            return cond;
+        }
         match (left, right) {
             (Value::Status(bind), Value::Str(s)) | (Value::Str(s), Value::Status(bind)) => {
                 ICond::Status {
@@ -843,6 +846,38 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             _ => self.num_cmp(left, CmpOp::Eq, right),
         }
+    }
+
+    /// `answer === 'PAID'`, `event.status !== undefined`: a test of what a
+    /// provider said, either way round.
+    fn outcome_test(&self, left: &Value<'a>, right: &Value<'a>, strict: bool) -> Option<ICond> {
+        let word = |v: &Value<'a>| match v {
+            Value::Name(n) if self.callback_outcome.as_ref() == Some(n) => Some(n.clone()),
+            Value::Name(n)
+                if n.path.is_empty()
+                    && matches!(n.root, ops::Root::Bind(b) if self.binds[b].kind == BindKind::Answer) =>
+            {
+                Some(n.clone())
+            }
+            _ => None,
+        };
+        let (name, other) = match (word(left), word(right)) {
+            (Some(n), None) => (n, right),
+            (None, Some(n)) => (n, left),
+            _ => return None,
+        };
+        let outcomes = match other {
+            Value::Str(s) => vec![Some(s.clone())],
+            Value::Undefined if strict => vec![None],
+            // `== null` and `== undefined` both hold for no answer.
+            Value::Undefined | Value::Null if !strict => vec![None],
+            _ => return None,
+        };
+        Some(ICond::Outcome {
+            value: name,
+            negated: false,
+            outcomes,
+        })
     }
 
     /// `left op right` on integers, when the project tracks numeric fields
@@ -1986,6 +2021,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             return Value::Unknown;
         }
+        // The variable an answer to a provider lands in names its bind.
+        let answer_hint = if self.answer_link(key).is_some() {
+            self.pending_name.take()
+        } else {
+            None
+        };
         let via = match &func.lexical_via {
             Some(via) => via.clone(),
             None => {
@@ -2039,6 +2080,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // kept, since "any value" is never one.
         if self.is_cut(key) && !self.value_reaches_db(&value) {
             return Value::Unknown;
+        }
+        // A function that asks a provider about a row returns its answer,
+        // after its own statements.
+        if let Some(link) = self.answer_link(key).cloned()
+            && !self.value_reaches_db(&value)
+        {
+            let row = args
+                .get(link.row.1.index)
+                .and_then(|a| path_value(a, &link.row.1.path))
+                .and_then(|v| super::value::name_of(&v));
+            let base = answer_hint.unwrap_or_else(|| "answer".into());
+            let bind = self.new_bind(BindKind::Answer, None, Some(base), None);
+            let site = self.site(span);
+            self.emit(IOp::Ask {
+                provider: link.provider,
+                row: super::ops::IRow::Unique {
+                    field: link.row.0,
+                    value: row,
+                },
+                bind,
+                site,
+            });
+            return Value::Name(Name::bind(bind));
         }
         value
     }
@@ -2473,4 +2537,17 @@ pub(crate) fn lower_first(name: &str) -> String {
         Some(first) => first.to_lowercase().chain(chars).collect(),
         None => String::new(),
     }
+}
+
+/// The value at a property path inside `v`, when the extractor can follow it.
+fn path_value<'a>(v: &Value<'a>, path: &[String]) -> Option<Value<'a>> {
+    let mut cur = v.clone();
+    for key in path {
+        cur = match &cur {
+            Value::Name(n) => Value::Name(n.child(key)),
+            Value::Object(o) => o.get(key),
+            _ => return None,
+        };
+    }
+    Some(cur)
 }
