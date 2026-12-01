@@ -94,3 +94,24 @@ model Tab {
   shelf     Shelf  @relation(fields: [shelfCode], references: [code])
   status    Status @default(OPEN)
 }
+
+// A parent a third model updates through a nested write: its referenced
+// column may change, and cascades into every sock.
+model Dresser {
+  id      String   @id @default(uuid())
+  drawers Drawer[]
+}
+
+model Drawer {
+  id        String  @id @default(uuid())
+  dresserId String
+  dresser   Dresser @relation(fields: [dresserId], references: [id])
+  socks     Sock[]
+}
+
+model Sock {
+  id       String @id @default(uuid())
+  drawerId String
+  drawer   Drawer @relation(fields: [drawerId], references: [id])
+  status   Status @default(OPEN)
+}

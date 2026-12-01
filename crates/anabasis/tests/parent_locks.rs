@@ -65,6 +65,20 @@ fn only_a_lock_on_one_parent_for_good_is_kept() {
             want.insert(i as u32 + 1, mark.trim().to_owned());
         }
     }
-    assert_eq!(want.len(), 6, "the fixture lost markers");
+    assert_eq!(want.len(), 7, "the fixture lost markers");
     assert_eq!(got, want);
+}
+
+/// With `relationMode = "prisma"` the database has no foreign keys: a
+/// required relation does not prove the parent row exists, and a lock on it
+/// may lock nothing. No parent lock is kept there.
+#[test]
+fn no_parent_lock_without_foreign_keys_in_the_database() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parent-locks-emulated");
+    let ir = anabasis::extract(&dir).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut got = BTreeMap::new();
+    for process in &ir.processes {
+        locks(&process.body, &mut got);
+    }
+    assert!(got.values().all(|k| k != "parent"), "{got:?}");
 }

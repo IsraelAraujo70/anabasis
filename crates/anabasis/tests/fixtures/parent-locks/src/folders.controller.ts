@@ -109,4 +109,21 @@ export class FoldersController {
   renameShelf(@Param('code') code: string, @Body() body: { code: string }) {
     return this.prisma.shelf.update({ where: { code }, data: { code: body.code } });
   }
+
+  @Post('socks/:id/done')
+  sock(@Param('id') id: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const sock = await tx.sock.findUniqueOrThrow({ where: { id } });
+      await tx.$queryRaw`SELECT id FROM "Drawer" WHERE id = ${sock.drawerId} FOR UPDATE`; // lock: unknown
+      return tx.sock.update({ where: { id }, data: { status: 'DONE' } });
+    });
+  }
+
+  @Post('dressers/:id/renumber')
+  renumber(@Param('id') id: string, @Body() body: { drawerId: string; newId: string }) {
+    return this.prisma.dresser.update({
+      where: { id },
+      data: { drawers: { update: { where: { id: body.drawerId }, data: { id: body.newId } } } },
+    });
+  }
 }

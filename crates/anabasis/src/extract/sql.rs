@@ -204,7 +204,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         column: &str,
         param: Option<&Value<'a>>,
     ) {
-        if self.txs.is_empty() || !self.handle_ok(h) {
+        // Without foreign keys in the database, a required relation does not
+        // prove the parent row exists: the lock may find none.
+        if self.txs.is_empty() || !self.handle_ok(h) || self.p.schema.emulated_relations {
             return;
         }
         let Some(parent) = self

@@ -1719,6 +1719,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
             if moves || writes.iter().any(|w| nested.has(w)) {
                 self.havoc_target(span, target, &field, seen);
             }
+            // A nested update of a parent may change a column children's
+            // foreign keys reference, which cascades into them.
+            if ["update", "updateMany", "upsert"]
+                .iter()
+                .any(|w| nested.has(w))
+            {
+                self.parent_rekeyed(target, None);
+            }
             for payload in nested_payloads(&nested) {
                 self.nested_writes_in(span, target, &payload, seen, depth + 1);
             }

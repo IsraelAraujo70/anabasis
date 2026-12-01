@@ -23,3 +23,6 @@ terminal = ["DONE"]
 
 [entities.Tab]
 terminal = ["DONE"]
+
+[entities.Sock]
+terminal = ["DONE"]
