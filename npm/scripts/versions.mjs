@@ -18,7 +18,7 @@ export function versions() {
   if (!crate) problems.push('Cargo.toml: no version in [workspace.package]');
   if (pkg.version !== crate) problems.push(`npm/package.json is ${pkg.version}, Cargo.toml is ${crate}`);
   const optional = pkg.optionalDependencies ?? {};
-  const expected = platforms.map((p) => `anabasis-${p}`).sort();
+  const expected = platforms.map((p) => `@israelaraujo70/anabasis-${p}`).sort();
   const listed = Object.keys(optional).sort();
   if (expected.join() !== listed.join()) {
     problems.push(`npm optionalDependencies are [${listed}], npm/platforms.json asks for [${expected}]`);

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Runs the anabasis binary of this platform, from the optional dependency
-// `anabasis-<platform>-<arch>` npm installed next to this package, and hands
+// `@israelaraujo70/anabasis-<platform>-<arch>` npm installed next to this package, and hands
 // it the everystate binary of the pinned `everystate` dependency.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -33,11 +33,11 @@ function anabasisBinary() {
         'Build it with `cargo install anabasis --locked` and point ANABASIS_BINARY at it.',
     );
   }
-  const dir = packageDir(`anabasis-${platform}`);
+  const dir = packageDir(`@israelaraujo70/anabasis-${platform}`);
   const file = dir && path.join(dir, `anabasis${exe}`);
   if (!file || !fs.existsSync(file)) {
     fail(
-      `the package anabasis-${platform}, which holds the binary for this platform, is not installed. ` +
+      `the package @israelaraujo70/anabasis-${platform}, which holds the binary for this platform, is not installed. ` +
         'It is an optional dependency: reinstall without --omit=optional / --no-optional, ' +
         'or point ANABASIS_BINARY at a binary.',
     );
