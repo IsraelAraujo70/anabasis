@@ -5722,3 +5722,114 @@ fn a_lock_on_the_parent_row_excludes_runs_that_take_it() {
         vec![(16, "VOID -> DONE".into()), (26, "DONE -> VOID".into())]
     );
 }
+
+fn block(label: u32, body: Vec<Value>) -> Value {
+    json!({"op": "block", "label": label, "body": body})
+}
+
+/// `if opaque [leave label]`: a place the code may jump past the rest of
+/// the block (a `return`, a catch taken).
+fn may_leave(label: u32, line: u32) -> Value {
+    json!({"op": "if", "cond": "opaque", "at": at(line),
+           "then": [{"op": "leave", "label": label}]})
+}
+
+/// A `leave` goes on after its block (#115): the write after it runs
+/// though the rest of the block always throws.
+#[test]
+fn a_leave_goes_on_after_its_block() {
+    let ir = ir(
+        &["id"],
+        vec![process(
+            "Doc.void",
+            10,
+            vec![
+                block(
+                    0,
+                    vec![may_leave(0, 11), json!({"op": "throw", "at": at(12)})],
+                ),
+                write(by_id("id"), json!({"in": ["DONE"]}), "VOID", 13),
+            ],
+        )],
+    );
+    let report = check(&ir);
+    assert_eq!(
+        offending(&report, Promise::TerminalIsFinal),
+        vec![(13, "DONE -> VOID".into())]
+    );
+}
+
+/// And skips what follows it in the block: the write there runs only on
+/// an OPEN row.
+#[test]
+fn a_leave_skips_the_rest_of_its_block() {
+    let ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Doc.void",
+                5,
+                vec![write(by_id("id"), json!({"in": ["NEW"]}), "VOID", 6)],
+            ),
+            process(
+                "Doc.finish",
+                10,
+                vec![block(
+                    0,
+                    vec![
+                        read("doc", "id", 11),
+                        json!({"op": "if", "cond": {"status": "doc", "not_in": ["OPEN"]},
+                               "at": at(12), "then": [{"op": "leave", "label": 0}]}),
+                        write(by_id("id"), json!("any"), "DONE", 13),
+                    ],
+                )],
+            ),
+            process(
+                "Doc.open",
+                20,
+                vec![write(by_id("id"), json!({"in": ["NEW"]}), "OPEN", 21)],
+            ),
+        ],
+    );
+    let report = check(&ir);
+    assert_eq!(
+        offending(&report, Promise::TerminalIsFinal),
+        vec![],
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// What a write after a block may rely on holds on every way out of the
+/// block: a status tested only where the run did not leave it guards
+/// nothing after it.
+#[test]
+fn a_test_before_a_leave_guards_nothing_after_the_block() {
+    let ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Doc.move",
+                10,
+                vec![tx(
+                    "read_committed",
+                    11,
+                    vec![
+                        json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"id": "a"},
+                               "at": at(12)}),
+                        read("doc", "a", 13),
+                        block(0, vec![may_leave(0, 14), guard_throw("doc", &["OPEN"], 15)]),
+                        write(by_id("a"), json!("any"), "DONE", 17),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let report = check(&ir);
+    assert_eq!(
+        offending(&report, Promise::TransitionIsGuarded),
+        vec![(17, String::new())]
+    );
+}

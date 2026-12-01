@@ -361,6 +361,10 @@ impl Lowerer<'_, '_> {
                     otherwise,
                 });
             }
+            Op::Block { label, body } => out.push(Op::Block {
+                label: *label,
+                body: self.ops(body, tx),
+            }),
             Op::ForEach {
                 source,
                 bind,

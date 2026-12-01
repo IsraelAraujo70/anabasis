@@ -1,5 +1,5 @@
 {
-  "ir": 14,
+  "ir": 15,
   "entities": [
     { "name": "Ticket", "status": {"field": "status", "enum": "TicketStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "OPEN", "terminal": ["CLOSED", "SPAM"], "generated": ["id"],

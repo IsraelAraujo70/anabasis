@@ -61,6 +61,8 @@ jobs:
       - run: python3 .github/scripts/performance.py target/release/anabasis --limit 120
       # `extract` on catch-heavy code (#111): fails on a blowup in time or memory.
       - run: python3 .github/scripts/catch-stress.py target/release/anabasis --limit 20 --memory 1500
+      # The same with try blocks nested across inlined calls (#115).
+      - run: python3 .github/scripts/catch-stress.py target/release/anabasis --project consumer --limit 20 --memory 500
 
   # Proves every planted bug in the corpus is real and absent from its fixed
   # twin, by replaying it against a real Postgres, and (M5) that every run

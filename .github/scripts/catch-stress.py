@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""The catch-path gate (#111): `anabasis extract` on a project full of try/catch.
+"""The catch-path gate (#111, #115): `anabasis extract` on a project full of try/catch.
 
-    python3 .github/scripts/catch-stress.py ANABASIS [--limit SECONDS] [--memory MB]
+    python3 .github/scripts/catch-stress.py ANABASIS [--project catch|consumer]
+        [--limit SECONDS] [--memory MB]
 
-Generates the project of catch-project.py (8 services, 320 methods, try
-blocks around database work nested 3 deep, 2 in a row per method, with
-early returns and transactions that queue after-commit hooks in a loop) and
-runs `extract` on it. Fails when it takes more than --limit seconds (it is
-killed then), when its peak memory passes --memory MB, or when the IR is
-not the one the generator plants: one process per method, and no try
-collapsed to "anything may happen". Writing what follows a try once per
-place its catch may be taken made this blow up (9728cb3: killed at 60 s
-past 3.6 GB); the time and memory go to stdout and, in GitHub Actions, to
-the job summary.
+`catch` generates the project of catch-project.py (8 services, 320
+methods, try blocks around database work nested 3 deep, 2 in a row per
+method, with early returns and transactions that queue after-commit hooks
+in a loop). `consumer` generates the one of consumer-project.py (6 queue
+consumers on an abstract base class, each running a check runner of 4 try
+blocks whose middle ones inline a scorer of 3 more, inside the consumer's
+inner and outer try, with catches that defer, retry and dead-letter
+through more try blocks). Either is run through `extract`. Fails when it
+takes more than --limit seconds (it is killed then), when its peak memory
+passes --memory MB, or when the IR is not the one the generator plants:
+one process per method or consumer, and no try collapsed to "anything may
+happen". Copying what follows a try once per place its catch may be taken
+made the first blow up (9728cb3: killed at 60 s past 3.6 GB); copying it
+into both the runs the catch takes and the ones it does not, for each try
+with a `return` in a row, the second (2007970: aborts at 3 GB). The time
+and memory go to stdout and, in GitHub Actions, to the job summary.
 """
 
 import argparse
@@ -25,12 +32,25 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SHAPE = ["--services", "8", "--methods", "40", "--throws", "6", "--depth", "3", "--tries", "2"]
-PROCESSES = 8 * 40
-# The only thing not covered: in each method that runs a transaction (one in
-# four), the hook each loop iteration queues on its after-commit queue (#109).
-UNCOVERED = PROCESSES // 4
 HOOKS = "the hooks queued to run after the commit"
+# Generator, its arguments, the processes it plants, and how many not
+# covered entries it plants (all queued after-commit hooks, #109).
+PROJECTS = {
+    "catch": (
+        "catch-project.py",
+        ["--services", "8", "--methods", "40", "--throws", "6", "--depth", "3", "--tries", "2"],
+        8 * 40,
+        # In each method that runs a transaction (one in four), the hook
+        # each loop iteration queues on its after-commit queue.
+        8 * 40 // 4,
+    ),
+    "consumer": (
+        "consumer-project.py",
+        ["--consumers", "6", "--throws", "6", "--runner-tries", "4", "--scorer-tries", "3"],
+        6,
+        0,
+    ),
+}
 
 
 def fail(message):
@@ -41,10 +61,12 @@ def fail(message):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("anabasis")
+    parser.add_argument("--project", choices=sorted(PROJECTS), default="catch")
     parser.add_argument("--limit", type=float, default=20)
     parser.add_argument("--memory", type=float, default=1500)
     args = parser.parse_args()
     anabasis = os.path.abspath(args.anabasis)
+    generator, shape, expected_processes, expected_uncovered = PROJECTS[args.project]
     cap = int(args.memory * 4) << 20
 
     def limit_memory():
@@ -54,7 +76,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         project = os.path.join(tmp, "app")
         subprocess.run(
-            [sys.executable, os.path.join(HERE, "catch-project.py"), project, *SHAPE],
+            [sys.executable, os.path.join(HERE, generator), project, *shape],
             check=True,
             stdout=subprocess.DEVNULL,
         )
@@ -77,7 +99,7 @@ def main():
     processes = len(ir["processes"])
     uncovered = len(ir["uncovered"])
     line = (
-        f"extract on the catch project: {seconds:.1f} s (limit {args.limit:.0f} s), "
+        f"extract on the {args.project} project: {seconds:.1f} s (limit {args.limit:.0f} s), "
         f"peak {peak:.0f} MB (limit {args.memory:.0f} MB), "
         f"{processes} processes, {uncovered} not covered"
     )
@@ -89,9 +111,10 @@ def main():
     if peak > args.memory:
         fail(f"peak memory {peak:.0f} MB is over {args.memory:.0f} MB")
     others = [u for u in ir["uncovered"] if HOOKS not in u["why"]]
-    if processes != PROCESSES or uncovered != UNCOVERED or others:
+    if processes != expected_processes or uncovered != expected_uncovered or others:
         fail(
-            f"expected {PROCESSES} processes and {UNCOVERED} not covered, all queued hooks:\n"
+            f"expected {expected_processes} processes and {expected_uncovered} not covered, "
+            "all queued hooks:\n"
             + json.dumps(others or ir["uncovered"][:5], indent=2)
         )
 

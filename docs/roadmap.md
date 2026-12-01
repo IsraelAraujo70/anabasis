@@ -1358,6 +1358,35 @@ that code into each place: the product of the throw points of every such
   from four methods with a `try` on one entity, on 9728cb3 as after this
   fix: the precise catch paths of #108 multiply the model's states (#113).
 
+
+### `extract` on try blocks nested across calls (#115)
+
+Status: done in the PR that closes #115.
+
+After #111, `extract` still did not finish on a large real backend: a
+37-file subset aborted at a 3 GB limit in about a second (0.05 s before
+#108). The shape: a queue consumer base class whose `consume` holds an
+outer and an inner `try`, a transaction callback that returns early, an
+abstract `process` a subclass overrides with a call into a long service
+of `try` blocks that calls another, and catches that defer, retry and
+dead-letter through more `try` blocks with `return` in their catches.
+#111's form still copied what follows a `try` with a `return` into the runs
+that take its catch and the ones that do not: twice per such `try` in a
+row, multiplied through every callee inlined in a `try`.
+
+Done when:
+- A public generated fixture with that shape
+  (`.github/scripts/consumer-project.py`) reproduces the blowup on 2007970
+  and extracts in bounded time and memory after the fix, in the
+  `performance` job next to #111's gate (which keeps passing).
+- The extraction cost of catch paths grows at most linearly with the
+  throw points of each `try`, those of inlined callees included
+  (`extract::ops` tests: `try` blocks in a row, around a callee, nested;
+  seen failing with copying restored).
+- Corpus verdicts are unchanged and #98/#99 keep theirs (no corpus IR
+  changed but the version).
+- Timing numbers pass the benchmark checklist
+  ([model.md](model.md#performance)).
 ### Declared scope: check only some entry points, labelled in the report (#102)
 
 Status: done in the PR that closes #102.

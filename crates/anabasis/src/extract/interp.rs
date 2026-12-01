@@ -681,7 +681,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         });
         let site = self.site(handler.span);
         let after = self.fresh_id();
-        let Some(mut routed) = ops::route_to_catch(body, &caught, &site, after, nested) else {
+        let catch = self.fresh_id();
+        let Some(mut routed) = ops::route_to_catch(body, &caught, &site, after, catch, nested)
+        else {
             return false;
         };
         self.block.append(&mut routed);
@@ -4006,6 +4008,7 @@ fn statements(ops: &[IOp]) -> usize {
             IOp::If {
                 then, otherwise, ..
             } => statements(then) + statements(otherwise),
+            IOp::Block { body, .. } => statements(body),
             IOp::ForEach { body, .. } if !body.is_empty() => 2,
             IOp::Throw { .. } | IOp::Exit(_) | IOp::ForEach { .. } => 0,
             _ => 1,

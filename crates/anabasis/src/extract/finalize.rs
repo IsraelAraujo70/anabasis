@@ -4,7 +4,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::ops::{
-    BindId, Filter, ICond, IKey, IKeyPart, IOp, IRow, IUpdate, IVal, Name, Root, Site, val_binds,
+    BindId, ExitId, Filter, ICond, IKey, IKeyPart, IOp, IRow, IUpdate, IVal, Name, Root, Site,
+    block_may_exit, val_binds,
 };
 use super::{BindInfo, BindKind, EntityInfo};
 use crate::ir::{self, Cond, Key, KeyPart, Lock, Op, Row, Update, Val};
@@ -20,7 +21,7 @@ pub(crate) fn finalize(
     let mut size = usize::MAX;
     loop {
         let refs = referenced(&ops);
-        ops = normalize(prune(ops, false, false, &refs).0);
+        ops = normalize(prune(ops, false, false, &refs, &HashMap::new()).0);
         let now = count(&ops);
         if now == size {
             break;
@@ -37,6 +38,8 @@ pub(crate) fn finalize(
         rows,
         names: HashMap::new(),
         used: params.iter().cloned().collect(),
+        labels: Vec::new(),
+        blocks: 0,
     };
     r.name_defs(&ops);
     r.ops(&ops)
@@ -49,7 +52,9 @@ fn count(ops: &[IOp]) -> usize {
                 IOp::If {
                     then, otherwise, ..
                 } => count(then) + count(otherwise),
-                IOp::ForEach { body, .. } | IOp::Tx { body, .. } => count(body),
+                IOp::ForEach { body, .. } | IOp::Tx { body, .. } | IOp::Block { body, .. } => {
+                    count(body)
+                }
                 _ => 0,
             }
         })
@@ -116,7 +121,7 @@ fn referenced(ops: &[IOp]) -> HashSet<BindId> {
                     out.extend(source.iter().copied());
                     walk(body, out);
                 }
-                IOp::Tx { body, .. } => walk(body, out),
+                IOp::Tx { body, .. } | IOp::Block { body, .. } => walk(body, out),
                 _ => {}
             }
         }
@@ -127,8 +132,15 @@ fn referenced(ops: &[IOp]) -> HashSet<BindId> {
 
 /// Drops what cannot change which status steps run. `after` says whether a
 /// status step may follow this block; a `throw` with nothing after it and no
-/// transaction to roll back only ends the process early.
-fn prune(ops: Vec<IOp>, after: bool, in_tx: bool, refs: &HashSet<BindId>) -> (Vec<IOp>, bool) {
+/// transaction to roll back only ends the process early. `labels`: the
+/// blocks around, with whether a status step may follow each.
+fn prune(
+    ops: Vec<IOp>,
+    after: bool,
+    in_tx: bool,
+    refs: &HashSet<BindId>,
+    labels: &HashMap<ExitId, bool>,
+) -> (Vec<IOp>, bool) {
     let mut out = Vec::new();
     let mut after = after;
     let mut effect = false;
@@ -168,8 +180,8 @@ fn prune(ops: Vec<IOp>, after: bool, in_tx: bool, refs: &HashSet<BindId>) -> (Ve
                 then,
                 otherwise,
             } => {
-                let (then, te) = prune(then, after, in_tx, refs);
-                let (otherwise, oe) = prune(otherwise, after, in_tx, refs);
+                let (then, te) = prune(then, after, in_tx, refs, labels);
+                let (otherwise, oe) = prune(otherwise, after, in_tx, refs, labels);
                 if then.is_empty() && otherwise.is_empty() {
                     continue;
                 }
@@ -190,11 +202,11 @@ fn prune(ops: Vec<IOp>, after: bool, in_tx: bool, refs: &HashSet<BindId>) -> (Ve
                 site,
                 body,
             } => {
-                if !prune(body.clone(), after, in_tx, refs).1 {
+                if !prune(body.clone(), after, in_tx, refs, labels).1 {
                     continue;
                 }
                 // The next iteration is a status step after this one.
-                let (body, _) = prune(body, true, in_tx, refs);
+                let (body, _) = prune(body, true, in_tx, refs, labels);
                 out.push(IOp::ForEach {
                     source,
                     bind,
@@ -210,7 +222,7 @@ fn prune(ops: Vec<IOp>, after: bool, in_tx: bool, refs: &HashSet<BindId>) -> (Ve
                 site,
                 body,
             } => {
-                let (body, has) = prune(body, after, true, refs);
+                let (body, has) = prune(body, after, true, refs, labels);
                 if !has {
                     continue;
                 }
@@ -223,7 +235,26 @@ fn prune(ops: Vec<IOp>, after: bool, in_tx: bool, refs: &HashSet<BindId>) -> (Ve
                 after = true;
                 effect = true;
             }
-            IOp::Exit(_) => {}
+            IOp::Block { label, body } => {
+                let mut inner = labels.clone();
+                inner.insert(label, after);
+                let (body, has) = prune(body, after, in_tx, refs, &inner);
+                if body.is_empty() {
+                    continue;
+                }
+                if has {
+                    after = true;
+                    effect = true;
+                }
+                out.push(IOp::Block { label, body });
+            }
+            // What comes before a block's exit goes on after the block.
+            IOp::Exit(t) => {
+                if let Some(follows) = labels.get(&t) {
+                    out.push(op);
+                    after = *follows;
+                }
+            }
         }
     }
     out.reverse();
@@ -291,6 +322,15 @@ fn normalize(ops: Vec<IOp>) -> Vec<IOp> {
                     });
                 }
             }
+            // A block nothing leaves is its body.
+            IOp::Block { label, body } => {
+                let body = normalize(body);
+                if block_may_exit(&body, label) {
+                    out.push(IOp::Block { label, body });
+                } else {
+                    out.extend(body);
+                }
+            }
             other => out.push(other),
         }
     }
@@ -317,7 +357,9 @@ fn collect_rows(ops: &[IOp], out: &mut Vec<(usize, String, Name)>) {
                 collect_rows(then, out);
                 collect_rows(otherwise, out);
             }
-            IOp::ForEach { body, .. } | IOp::Tx { body, .. } => collect_rows(body, out),
+            IOp::ForEach { body, .. } | IOp::Tx { body, .. } | IOp::Block { body, .. } => {
+                collect_rows(body, out)
+            }
             _ => {}
         }
     }
@@ -331,6 +373,11 @@ struct Render<'r> {
     rows: Vec<(usize, String, Name)>,
     names: HashMap<BindId, String>,
     used: HashSet<String>,
+    /// The blocks around the operation being rendered, innermost last:
+    /// the extractor's label and the IR's (numbered in the order the
+    /// process opens them, so a label names one block).
+    labels: Vec<(ExitId, u32)>,
+    blocks: u32,
 }
 
 impl Render<'_> {
@@ -359,7 +406,7 @@ impl Render<'_> {
                     self.name(*bind);
                     self.name_defs(body);
                 }
-                IOp::Tx { body, .. } => self.name_defs(body),
+                IOp::Tx { body, .. } | IOp::Block { body, .. } => self.name_defs(body),
                 IOp::Ask { bind, .. } => {
                     self.name(*bind);
                 }
@@ -727,7 +774,24 @@ impl Render<'_> {
                 at: site.at.clone(),
                 via: site.via.clone(),
             },
-            IOp::Exit(_) => return None,
+            IOp::Block { label, body } => {
+                let n = self.blocks;
+                self.blocks += 1;
+                self.labels.push((*label, n));
+                let body = self.ops(body);
+                self.labels.pop();
+                Op::Block { label: n, body }
+            }
+            // Every exit left is one a block around takes (`prune`).
+            IOp::Exit(t) => Op::Leave {
+                label: self
+                    .labels
+                    .iter()
+                    .rev()
+                    .find(|(l, _)| l == t)
+                    .expect("an exit left only inside its block")
+                    .1,
+            },
         })
     }
 
@@ -777,7 +841,7 @@ impl Render<'_> {
 
     fn cond_ir(&mut self, cond: &ICond) -> Cond {
         match cond {
-            ICond::Opaque | ICond::Caught => Cond::Opaque,
+            ICond::Opaque => Cond::Opaque,
             ICond::Status {
                 bind,
                 negated,
@@ -823,7 +887,7 @@ impl Render<'_> {
 /// Pushes negations down to the atoms.
 fn nnf(cond: ICond, negated: bool) -> ICond {
     match cond {
-        ICond::Opaque | ICond::Caught => ICond::Opaque,
+        ICond::Opaque => ICond::Opaque,
         ICond::Status {
             bind,
             negated: n,
