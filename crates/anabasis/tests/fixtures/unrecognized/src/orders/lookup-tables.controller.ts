@@ -134,7 +134,7 @@ export class LookupTablesController {
   async sweep(@Param('id') id: string, @Body() body: { stop: boolean }) {
     outer: for (const first of [OrderStatus.PAID]) {
       for (const _second of [OrderStatus.SHIPPED]) {
-        if (body.stop) break outer; // expect: {"op": "if", "cond": "opaque", "then": [{"op": "write", "entity": "Order", "row": {"id": "id"}, "where": "any", "to": "PAID", "on_no_match": "throw", "at": "src/orders/lookup-tables.controller.ts:137:13"}]}
+        if (body.stop) break outer; // expect: {"op": "if", "cond": "opaque", "then": [{"op": "write", "entity": "Order", "row": {"id": "id"}, "where": "any", "to": "PAID", "on_no_match": "throw", "at": "src/orders/lookup-tables.controller.ts:139:13"}]}
       }
       await this.prisma.order.update({ where: { id }, data: { status: first } });
     }
