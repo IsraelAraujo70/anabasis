@@ -1605,6 +1605,8 @@ type KeyId = (
 
 struct ProcCompiler<'m> {
     mode: Mode<'m>,
+    /// Building went over the budget inside a loop: `finish` stops there.
+    over: Option<Over>,
     ir: &'m Ir,
     shared: &'m mut Shared,
     mutable: &'m BTreeSet<(String, String)>,
@@ -1750,6 +1752,7 @@ impl<'m> ProcCompiler<'m> {
         mode: Mode<'m>,
     ) -> Self {
         ProcCompiler {
+            over: None,
             mode,
             ir,
             shared,
@@ -3774,6 +3777,10 @@ impl<'m> ProcCompiler<'m> {
                 _ => resets.push(bind_field(name)),
             }
         }
+        if let Err(over) = self.within(own.len()) {
+            self.over = Some(over);
+            return None;
+        }
         let mut untracked = Vec::new();
         let mut tracked = Vec::new();
         for element in [false, true] {
@@ -3781,6 +3788,10 @@ impl<'m> ProcCompiler<'m> {
                 continue;
             }
             for bits in 0..(1u64 << own.len()) {
+                if let Err(over) = self.within(own.len()) {
+                    self.over = Some(over);
+                    return None;
+                }
                 let mut inner = assign.clone();
                 for (i, class) in own.iter().enumerate() {
                     inner.insert(class.clone(), bits & (1 << i) != 0);
@@ -4446,6 +4457,24 @@ impl<'m> ProcCompiler<'m> {
         out
     }
 
+    /// Whether building may go on, at a choice among `classes` classes of
+    /// rows: one case per choice, each starting in a state of its own, so
+    /// more cases than the budget's states is a model too large to build;
+    /// so is one whose deadline passed.
+    fn within(&self, classes: usize) -> Result<(), Over> {
+        let Some(bound) = self.mode.bound else {
+            return Ok(());
+        };
+        let cases = 1u64.checked_shl(classes as u32).unwrap_or(u64::MAX);
+        if classes >= 64 || cases > bound.states {
+            return Err(Over::Cases(cases));
+        }
+        if Instant::now() >= bound.deadline {
+            return Err(Over::Building);
+        }
+        Ok(())
+    }
+
     fn finish(mut self, pid: usize, process: &'m crate::ir::Process) -> Result<Option<Proc>, Over> {
         let (id, body) = (process.id.as_str(), process.body.as_slice());
         self.callback = process
@@ -4457,30 +4486,20 @@ impl<'m> ProcCompiler<'m> {
         let mut top_set = by_loop.remove(&None).unwrap_or_default();
         top_set.extend(self.delivered_class());
         let top: Vec<Class> = top_set.into_iter().collect();
-        // One entry per choice of the rows the run names: each starts in a
-        // state of its own, so more of them than the budget's states is a
-        // model too large to build.
-        if let Some(bound) = self.mode.bound {
-            let cases = 1u64.checked_shl(top.len() as u32).unwrap_or(u64::MAX);
-            if top.len() >= 64 || cases > bound.states {
-                return Err(Over::Cases(cases));
-            }
-        }
+        // Before the count of cases is computed, which 64 classes overflow.
+        self.within(top.len())?;
         let mut entries = Vec::new();
         for bits in 0..(1u64 << top.len()) {
-            if self
-                .mode
-                .bound
-                .is_some_and(|b| Instant::now() >= b.deadline)
-            {
-                return Err(Over::Building);
-            }
+            self.within(top.len())?;
             let assign: Assign = top
                 .iter()
                 .enumerate()
                 .map(|(i, c)| (c.clone(), bits & (1 << i) != 0))
                 .collect();
             let mut block = self.specialize(body, &assign);
+            if let Some(over) = self.over.take() {
+                return Err(over);
+            }
             if has_stmt(&block) {
                 // A callback's outcome is what the provider says when the
                 // run starts.

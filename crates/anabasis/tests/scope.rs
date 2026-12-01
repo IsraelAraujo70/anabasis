@@ -441,6 +441,67 @@ fn an_excluded_lock_on_a_constant_key_is_listed() {
     );
 }
 
+/// The same lock inside a block (a labeled block or a `try`, IR v15) is
+/// listed too: nested statements are read wherever they are.
+#[test]
+fn an_excluded_lock_inside_a_block_is_listed() {
+    assert_listed(
+        docs(),
+        "DocsController.close",
+        json!({
+            "id": "MaintenanceJob.run", "trigger": {"kind": "cron", "schedule": "0 * * * *"},
+            "at": at(9), "body": [
+                {"op": "block", "label": 1, "at": at(9), "body": [
+                    {"op": "transaction", "isolation": "read_committed", "at": at(10), "body": [
+                        {"op": "lock", "kind": "key",
+                         "key": {"fn": "hashtext", "parts": ["maintenance"]}, "at": at(11)}
+                    ]}
+                ]}
+            ],
+        }),
+    );
+}
+
+/// An entry point whose only look at a queue is the filter of a write of
+/// a job (`queue: { status: ACTIVE }`) reads the queue: it is listed.
+#[test]
+fn an_excluded_write_whose_filter_reads_the_row_is_listed() {
+    assert_listed(
+        ir_of(&case("33-job-queue-paused", "fixed")),
+        "JobsController.pause",
+        json!({
+            "id": "JobsController.retry", "trigger": {"kind": "http", "route": "POST /jobs/:id/retry"},
+            "at": at(9), "body": [
+                {"op": "write", "entity": "Job", "row": {"id": "jobId"}, "where": {"in": ["PENDING"]},
+                 "to": "RUNNING", "on_no_match": "noop", "bind": "retried", "at": at(10),
+                 "related": [{"entity": "Queue", "fk": "queueId", "row": {"id": "queueId"},
+                              "where": {"in": ["ACTIVE"]}}]}
+            ],
+        }),
+    );
+}
+
+/// A second consumer of an outbox whose only statement marks its message
+/// in a table of its own is listed.
+#[test]
+fn an_excluded_consumer_that_only_marks_its_message_is_listed() {
+    assert_listed(
+        ir_of(&case("37-order-outbox-ship", "fixed")),
+        "OrdersController.cancel",
+        json!({
+            "id": "AuditConsumer.onOrderPaid",
+            "trigger": {"kind": "message", "transport": "kafka", "channel": "order.paid"},
+            "at": at(9),
+            "delivery": {"entity": "OutboxMessage", "param": "message", "filter": {"topic": "order.paid"},
+                         "at": at(9)},
+            "body": [
+                {"op": "claim", "entity": "ProcessedMessage", "key": {"messageId": "message.id"},
+                 "bind": "marked", "at": at(10)}
+            ],
+        }),
+    );
+}
+
 /// An entry point that only makes the call a promise counts is listed.
 #[test]
 fn an_excluded_counted_call_is_listed() {

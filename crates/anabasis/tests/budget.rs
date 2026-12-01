@@ -250,6 +250,47 @@ fn many_rows(rows: usize) -> Ir {
     serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
 }
 
+/// `Doc`, and one entry point that lists the open docs and, for each, reads
+/// `rows` rows of it by ids the element holds: the cases are chosen in
+/// the loop, per element.
+fn many_rows_in_a_loop(rows: usize) -> Ir {
+    let mut ir = many_rows(1);
+    let at = |line: usize| format!("src/app.ts:{line}:1");
+    let mut body: Vec<Value> = (0..rows)
+        .map(|i| {
+            serde_json::json!({
+                "op": "read", "entity": "Doc", "row": {"id": format!("due[].ref{i}")},
+                "where": "any", "bind": format!("doc{i}"), "on_no_match": "throw", "at": at(i + 3),
+            })
+        })
+        .collect();
+    body.push(serde_json::json!({
+        "op": "write", "entity": "Doc", "row": {"id": "due[].id"}, "where": {"in": ["OPEN"]},
+        "to": "DONE", "on_no_match": "noop", "at": at(rows + 3),
+    }));
+    let process = serde_json::json!({
+        "id": "DocsController.sweep",
+        "trigger": {"kind": "http", "route": "POST /docs/sweep"},
+        "at": at(1),
+        "body": [
+            {"op": "read_many", "entity": "Doc", "where": {"in": ["OPEN"]}, "bind": "due", "at": at(2)},
+            {"op": "for_each", "source": "due", "bind": "due[]", "at": at(2), "body": body},
+        ],
+    });
+    ir.processes = vec![serde_json::from_value(process).unwrap_or_else(|e| panic!("not IR: {e}"))];
+    ir
+}
+
+/// The same bound holds for the cases a loop chooses per element.
+#[test]
+fn a_loop_with_more_cases_than_states_is_too_large() {
+    require_everystate();
+    let small = check(&many_rows_in_a_loop(2), Checker::everystate(), Budget::default());
+    assert!(!small.too_large(), "{:?}", verdicts(&small));
+    let report = check(&many_rows_in_a_loop(40), Checker::everystate(), Budget::default());
+    assert_too_large(&report, "everystate", "starts in 1099511627776 cases");
+}
+
 /// A process that starts in more cases than a run has states is too large
 /// before its model is built: 2^40 cases would never finish building.
 #[test]

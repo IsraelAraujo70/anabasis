@@ -251,6 +251,34 @@ pub fn slices_with(
     )
 }
 
+/// [`slices_with`] under `budget`: building a model that would go over it
+/// leaves a slice that is too large, never a hang (the base of
+/// `check --changed`).
+pub fn slices_budgeted(
+    ir: &Ir,
+    instances: u32,
+    values: (i64, i64),
+    rows: u32,
+    symmetry: bool,
+    scope: &Scope,
+    budget: &Budget,
+) -> Vec<Slice> {
+    let end = Instant::now() + Duration::from_secs(budget.total);
+    slices_of(
+        ir,
+        instances,
+        values,
+        rows,
+        symmetry,
+        scope,
+        &|_| true,
+        Some((budget, end)),
+    )
+    .into_iter()
+    .map(|s| s.budgeted(budget))
+    .collect()
+}
+
 /// The entity and [`Slice::key`] of every slice of `ir`, in [`slices`]'
 /// order, without building them.
 pub(crate) fn slice_keys(ir: &Ir) -> Vec<(&str, String)> {
@@ -298,7 +326,8 @@ fn slices_of(
 
 /// The processes out of `scope` that `slice` could keep were they in it:
 /// those with a statement on an entity the slice holds or on an outbox
-/// whose rows it counts (the scope may leave out its consumer); a lock on a key
+/// whose rows it counts (the scope may leave out its consumer), a write
+/// whose filter reads a row of one, or a run fed by that outbox; a lock on a key
 /// whose rows are all of those entities (a constant key included); and,
 /// for a promise that counts calls, a call. Read off each process's own
 /// statements, with no model built: it may list a process the model would
@@ -339,12 +368,25 @@ fn excluded(ir: &Ir, slice: &Slice, scope: &Scope) -> Vec<report::Excluded> {
                     KeyPart::Text(_) => true,
                 }),
                 Op::Call { .. } => counts_calls,
+                // A write of another entity whose filter reads a row of
+                // these (`queue: { status: ACTIVE }`).
+                Op::Write { related, .. } => related
+                    .iter()
+                    .any(|r| entities.contains(&r.entity.as_str())),
                 _ => false,
             })
     };
     ir.processes
         .iter()
-        .filter(|p| !scope.admits(p) && keeps(&p.body))
+        // A consumer fed by an outbox the slice holds runs for its messages,
+        // and may mark them (a claim on a table of its own).
+        .filter(|p| {
+            !scope.admits(p)
+                && (keeps(&p.body)
+                    || p.delivery
+                        .as_ref()
+                        .is_some_and(|d| entities.contains(&d.entity.as_str())))
+        })
         .map(|p| report::Excluded {
             process: p.id.clone(),
             trigger: p.trigger.clone(),
@@ -355,15 +397,30 @@ fn excluded(ir: &Ir, slice: &Slice, scope: &Scope) -> Vec<report::Excluded> {
 }
 
 /// Whether `f` holds for some statement in `ops`, nested ones included.
+/// Every operation is named, so one with a body that is not walked does
+/// not compile.
 fn any_op(ops: &[Op], f: &dyn Fn(&Op) -> bool) -> bool {
     ops.iter().any(|op| {
         f(op)
             || match op {
-                Op::Transaction { body, .. } | Op::ForEach { body, .. } => any_op(body, f),
+                Op::Transaction { body, .. }
+                | Op::ForEach { body, .. }
+                | Op::Block { body, .. } => any_op(body, f),
                 Op::If {
                     then, otherwise, ..
                 } => any_op(then, f) || any_op(otherwise, f),
-                _ => false,
+                Op::Create { .. }
+                | Op::Read { .. }
+                | Op::ReadMany { .. }
+                | Op::Write { .. }
+                | Op::Aggregate { .. }
+                | Op::Havoc { .. }
+                | Op::Lock { .. }
+                | Op::Claim { .. }
+                | Op::Throw { .. }
+                | Op::Leave { .. }
+                | Op::Ask { .. }
+                | Op::Call { .. } => false,
             }
     })
 }
