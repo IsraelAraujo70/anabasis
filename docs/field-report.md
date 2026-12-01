@@ -431,6 +431,12 @@ each.
 - Terminal statuses are our guess from the enum names; one guess was wrong
   (a settled claim goes back to approved when its settlement is deleted),
   and is counted as an intended false alarm, not corrected.
-- RERUN_NOTE
+- The tables come from the first run, on the branch's first commit. The
+  whole battery was run again on `0a7a87f`, after merging main's IR v4 and
+  v5, the versioned report and the refusal of SQLite (billku then checked
+  on Postgres): the same 184 findings at the same locations, the same
+  triage and the same state counts, with times within a few tenths of a
+  second. Later merges (the baseline of known findings, #47) only mark
+  findings.
 - Four projects, one stack, one day: the numbers move with every project
   added.
