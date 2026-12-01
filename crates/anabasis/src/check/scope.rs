@@ -185,7 +185,9 @@ fn modifies(ops: &[Op], entity: &str) -> bool {
         Op::Create { entity: e, .. }
         | Op::Write { entity: e, .. }
         | Op::Havoc { entity: e, .. } => e == entity,
-        Op::Transaction { body, .. } | Op::ForEach { body, .. } => modifies(body, entity),
+        Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
+            modifies(body, entity)
+        }
         Op::If {
             then, otherwise, ..
         } => modifies(then, entity) || modifies(otherwise, entity),

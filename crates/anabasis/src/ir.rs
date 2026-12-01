@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -389,6 +389,27 @@ pub enum Op {
         body: Vec<Op>,
     },
     Throw {
+        at: Loc,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        via: Vec<Loc>,
+    },
+    /// `body`, which a `leave` with this `label` inside it leaves, going on
+    /// after the block. Where the code joins again (after a `return` in one
+    /// branch and not the other, after a catch): what follows is written
+    /// once. Never left from inside a loop or a transaction.
+    /// `at` is where the code that joins is: the function, the `try`, the
+    /// loop or the labeled block.
+    Block {
+        label: u32,
+        at: Loc,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        via: Vec<Loc>,
+        body: Vec<Op>,
+    },
+    /// Goes on after the block around it with this `label`; `at` is that
+    /// block's.
+    Leave {
+        label: u32,
         at: Loc,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         via: Vec<Loc>,

@@ -165,7 +165,9 @@ impl Walk<'_> {
                         ctx = self.assume(&ctx, cond, true);
                     }
                 }
-                Op::ForEach { body, .. } | Op::Transaction { body, .. } => self.block(body, &ctx),
+                Op::ForEach { body, .. }
+                | Op::Transaction { body, .. }
+                | Op::Block { body, .. } => self.block(body, &ctx),
                 _ => {}
             }
         }

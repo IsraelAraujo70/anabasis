@@ -361,6 +361,17 @@ impl Lowerer<'_, '_> {
                     otherwise,
                 });
             }
+            Op::Block {
+                label,
+                at,
+                via,
+                body,
+            } => out.push(Op::Block {
+                label: *label,
+                at: at.clone(),
+                via: via.clone(),
+                body: self.ops(body, tx),
+            }),
             Op::ForEach {
                 source,
                 bind,

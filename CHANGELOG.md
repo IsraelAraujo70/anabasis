@@ -7,6 +7,26 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### `extract` on try blocks nested across calls (#115)
+
+**Formats**
+
+- IR **v15**: `block` and `leave` operations. Where two paths of the code
+  join again (after a `return` on one side of an `if` whose other side goes
+  on, after a catch), what follows is written once inside a block the
+  paths leave, instead of copied into each. Every v14 IR is a v15 IR; no
+  corpus IR changed but its version.
+
+**Fixed**
+
+- `extract` no longer blows up on `try` blocks with an early return in a
+  row, nested across inlined calls, or around catches that call into more
+  `try` blocks: the body and the catch of such a `try` are written once.
+  On a generated project of 6 queue consumers with that shape
+  (`.github/scripts/consumer-project.py`), 2007970 aborted at the 3 GB
+  limit; now it extracts in tens of milliseconds. The `performance` job
+  runs it next to #111's project, whose IR is 11 times smaller (peak 461 MB to 89 MB).
+
 ### `extract` on catch-heavy code (#111)
 
 **Fixed**

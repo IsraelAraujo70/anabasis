@@ -18,6 +18,7 @@ pub fn unguarded(processes: &[crate::ir::Process], entity: &Entity) -> Vec<Loc> 
             entity,
             binds: BTreeMap::new(),
             out: &mut out,
+            leaves: Vec::new(),
         };
         w.index(&process.body);
         w.block(&process.body, &mut State::default());
@@ -29,13 +30,13 @@ pub fn unguarded(processes: &[crate::ir::Process], entity: &Entity) -> Vec<Loc> 
 /// to the read that made `b`.
 type Ident = (String, String);
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Protect {
     Row(Ident),
     Everything,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct ReadInfo {
     bind: String,
     ident: Option<Ident>,
@@ -50,11 +51,29 @@ struct State {
     tested: BTreeSet<String>,
 }
 
+impl State {
+    /// What holds on both ways to a point.
+    fn meet(mut self, other: &State) -> State {
+        self.tested.retain(|b| other.tested.contains(b));
+        self.tx = match (self.tx, &other.tx) {
+            (Some((mut locks, mut reads)), Some((other_locks, other_reads))) => {
+                locks.retain(|l| other_locks.contains(l));
+                reads.retain(|r| other_reads.contains(r));
+                Some((locks, reads))
+            }
+            _ => None,
+        };
+        self
+    }
+}
+
 struct Walk<'a> {
     entity: &'a Entity,
     /// Read and write binds of the entity, with their row and filter.
     binds: BTreeMap<String, (Row, Where)>,
     out: &'a mut BTreeSet<Loc>,
+    /// The blocks around, with the state at each `leave` of them so far.
+    leaves: Vec<(u32, Vec<State>)>,
 }
 
 impl Walk<'_> {
@@ -85,7 +104,9 @@ impl Walk<'_> {
                     self.index(then);
                     self.index(otherwise);
                 }
-                Op::Transaction { body, .. } | Op::ForEach { body, .. } => self.index(body),
+                Op::Transaction { body, .. }
+                | Op::ForEach { body, .. }
+                | Op::Block { body, .. } => self.index(body),
                 _ => {}
             }
         }
@@ -248,6 +269,27 @@ impl Walk<'_> {
                     }
                 }
                 Op::ForEach { body, .. } => self.block(body, &mut state.clone()),
+                Op::Leave { label, .. } => {
+                    if let Some((_, states)) =
+                        self.leaves.iter_mut().rev().find(|(l, _)| l == label)
+                    {
+                        states.push(state.clone());
+                    }
+                }
+                // What follows a block holds what holds at its end and at
+                // each `leave` of it.
+                Op::Block { label, body, .. } => {
+                    self.leaves.push((*label, Vec::new()));
+                    let mut inner = state.clone();
+                    self.block(body, &mut inner);
+                    let (_, mut ways) = self.leaves.pop().expect("pushed above");
+                    if falls_through(body) {
+                        ways.push(inner);
+                    }
+                    if let Some(joined) = ways.into_iter().reduce(|a, b| a.meet(&b)) {
+                        *state = joined;
+                    }
+                }
                 _ => {}
             }
         }
@@ -325,15 +367,28 @@ fn kleene(cond: &Cond, bind: &str, seen: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Whether running `ops` can reach what follows them (no `throw` on every
-/// path).
+/// Whether running `ops` can reach what follows them (no `throw` or
+/// `leave` on every path).
 fn falls_through(ops: &[Op]) -> bool {
     !ops.iter().any(|op| match op {
-        Op::Throw { .. } => true,
+        Op::Throw { .. } | Op::Leave { .. } => true,
         Op::If {
             then, otherwise, ..
         } => !falls_through(then) && !falls_through(otherwise),
         Op::Transaction { body, .. } => !falls_through(body),
+        Op::Block { label, body, .. } => !falls_through(body) && !leaves(body, *label),
+        _ => false,
+    })
+}
+
+/// Whether some `leave` in `ops` goes on after the block `label`.
+fn leaves(ops: &[Op], label: u32) -> bool {
+    ops.iter().any(|op| match op {
+        Op::Leave { label: l, .. } => *l == label,
+        Op::If {
+            then, otherwise, ..
+        } => leaves(then, label) || leaves(otherwise, label),
+        Op::Block { body, .. } => leaves(body, label),
         _ => false,
     })
 }

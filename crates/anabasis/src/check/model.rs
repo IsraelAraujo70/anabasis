@@ -1414,7 +1414,7 @@ fn exact_read_fields(ops: &[Op], entity: &str, out: &mut BTreeSet<String>) {
                 exact_read_fields(then, entity, out);
                 exact_read_fields(otherwise, entity, out);
             }
-            Op::Transaction { body, .. } | Op::ForEach { body, .. } => {
+            Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
                 exact_read_fields(body, entity, out)
             }
             _ => {}
@@ -1439,7 +1439,9 @@ fn mutated(ops: &[Op], out: &mut BTreeSet<(String, String)>) {
                 mutated(then, out);
                 mutated(otherwise, out);
             }
-            Op::Transaction { body, .. } | Op::ForEach { body, .. } => mutated(body, out),
+            Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
+                mutated(body, out)
+            }
             _ => {}
         }
     }
@@ -1615,6 +1617,8 @@ struct ProcCompiler<'m> {
     loop_ids: BTreeMap<(Loc, String), usize>,
     stmts: Vec<Stmt>,
     graph: Vec<G>,
+    /// While a block is laid out: the node after it, by its label.
+    after_block: BTreeMap<u32, usize>,
     /// Values each field can hold right after the statement that sets it.
     domains: BTreeMap<String, Vec<String>>,
     /// The process's callback link, when the provider calls it.
@@ -1656,6 +1660,12 @@ enum SNode {
         field: String,
         from: Heard,
     },
+    /// `body`, which a `Leave(label)` in it leaves for what follows.
+    Block {
+        label: u32,
+        body: Vec<SNode>,
+    },
+    Leave(u32),
 }
 
 /// One way an iteration can go.
@@ -1743,6 +1753,7 @@ impl<'m> ProcCompiler<'m> {
             loop_ids: BTreeMap::new(),
             stmts: Vec::new(),
             graph: vec![G::End],
+            after_block: BTreeMap::new(),
             domains: BTreeMap::new(),
             callback: None,
             heard: BTreeMap::new(),
@@ -1964,7 +1975,7 @@ impl<'m> ProcCompiler<'m> {
                     self.index(then, lp);
                     self.index(otherwise, lp);
                 }
-                Op::Transaction { body, .. } => self.index(body, lp),
+                Op::Transaction { body, .. } | Op::Block { body, .. } => self.index(body, lp),
                 // A count or a sum this model does not stand for: a number
                 // nobody knows (in every iteration of a loop it is in).
                 Op::Aggregate { entity, bind, .. } => {
@@ -2193,7 +2204,9 @@ impl<'m> ProcCompiler<'m> {
                     self.classes(then, out);
                     self.classes(otherwise, out);
                 }
-                Op::Transaction { body, .. } | Op::ForEach { body, .. } => self.classes(body, out),
+                Op::Transaction { body, .. }
+                | Op::ForEach { body, .. }
+                | Op::Block { body, .. } => self.classes(body, out),
                 _ => {}
             }
             for n in named {
@@ -2842,7 +2855,8 @@ impl<'m> ProcCompiler<'m> {
                     .iter()
                     .chain(tracked.iter().flat_map(|(_, _, b)| b))
                     .find_map(|b| last(&b.nodes)),
-                SNode::Throw | SNode::Hear { .. } => None,
+                SNode::Block { body, .. } => last(body),
+                SNode::Throw | SNode::Hear { .. } | SNode::Leave(_) => None,
             })
         }
         last(body).cloned().unwrap_or(Loc {
@@ -3682,6 +3696,16 @@ impl<'m> ProcCompiler<'m> {
                     }
                 }
                 Op::Throw { .. } => out.push(SNode::Throw),
+                Op::Block { label, body, .. } => {
+                    let body = self.specialize(body, assign);
+                    if !body.is_empty() {
+                        out.push(SNode::Block {
+                            label: *label,
+                            body,
+                        });
+                    }
+                }
+                Op::Leave { label, .. } => out.push(SNode::Leave(*label)),
                 Op::Ask {
                     provider,
                     row,
@@ -3847,6 +3871,17 @@ impl<'m> ProcCompiler<'m> {
                     self.flatten(body, end, Some(*atomic))
                 }
                 SNode::Throw => self.add(G::Throw { tx }),
+                SNode::Block { label, body } => {
+                    let outer = self.after_block.insert(*label, next);
+                    let entry = self.flatten(body, next, tx);
+                    match outer {
+                        Some(n) => self.after_block.insert(*label, n),
+                        None => self.after_block.remove(label),
+                    };
+                    entry
+                }
+                // Never out of a loop or a transaction (`ir::Op::Block`).
+                SNode::Leave(label) => self.after_block[label],
                 SNode::Hear { field, from } => self.add(G::Hear {
                     field: field.clone(),
                     from: from.clone(),
@@ -4951,7 +4986,9 @@ fn promise_fields(ir: &Ir, entity: &Entity, holds: &Expr) -> BTreeSet<String> {
                         }
                     }
                 }
-                Op::Transaction { body, .. } | Op::ForEach { body, .. } => {
+                Op::Transaction { body, .. }
+                | Op::ForEach { body, .. }
+                | Op::Block { body, .. } => {
                     grew |= walk(body, entity, status, set);
                 }
                 Op::If {
@@ -5035,7 +5072,9 @@ fn waits(ops: &[Op], field: &str, out: &mut Vec<i64>) {
                 waits(then, field, out);
                 waits(otherwise, field, out);
             }
-            Op::Transaction { body, .. } | Op::ForEach { body, .. } => waits(body, field, out),
+            Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
+                waits(body, field, out)
+            }
             _ => {}
         }
     }
@@ -5054,8 +5093,8 @@ fn creates(block: &[SNode]) -> bool {
             .iter()
             .chain(tracked.iter().flat_map(|(_, _, b)| b))
             .any(|b| creates(&b.nodes)),
-        SNode::Tx { body, .. } => creates(body),
-        SNode::Throw | SNode::Hear { .. } => false,
+        SNode::Tx { body, .. } | SNode::Block { body, .. } => creates(body),
+        SNode::Throw | SNode::Hear { .. } | SNode::Leave(_) => false,
     })
 }
 
@@ -5072,14 +5111,14 @@ fn writes_related(block: &[SNode]) -> bool {
         SNode::If {
             then, otherwise, ..
         } => writes_related(then) || writes_related(otherwise),
-        SNode::Tx { body, .. } => writes_related(body),
+        SNode::Tx { body, .. } | SNode::Block { body, .. } => writes_related(body),
         SNode::Loop {
             untracked, tracked, ..
         } => untracked
             .iter()
             .chain(tracked.iter().flat_map(|(_, _, b)| b))
             .any(|b| writes_related(&b.nodes)),
-        SNode::Throw | SNode::Hear { .. } => false,
+        SNode::Throw | SNode::Hear { .. } | SNode::Leave(_) => false,
     })
 }
 
@@ -5096,8 +5135,8 @@ fn calls(block: &[SNode]) -> bool {
             .iter()
             .chain(tracked.iter().flat_map(|(_, _, b)| b))
             .any(|b| calls(&b.nodes)),
-        SNode::Tx { body, .. } => calls(body),
-        SNode::Throw | SNode::Hear { .. } => false,
+        SNode::Tx { body, .. } | SNode::Block { body, .. } => calls(body),
+        SNode::Throw | SNode::Hear { .. } | SNode::Leave(_) => false,
     })
 }
 
@@ -5115,8 +5154,8 @@ fn has_stmt(block: &[SNode]) -> bool {
                     .as_ref()
                     .is_some_and(|(_, _, bs)| bs.iter().any(|b| has_stmt(&b.nodes)))
         }
-        SNode::Tx { body, .. } => has_stmt(body),
-        SNode::Throw | SNode::Hear { .. } => false,
+        SNode::Tx { body, .. } | SNode::Block { body, .. } => has_stmt(body),
+        SNode::Throw | SNode::Hear { .. } | SNode::Leave(_) => false,
     })
 }
 
@@ -5175,7 +5214,9 @@ fn creates_entity(ops: &[Op], entity: &str) -> bool {
         Op::If {
             then, otherwise, ..
         } => creates_entity(then, entity) || creates_entity(otherwise, entity),
-        Op::Transaction { body, .. } | Op::ForEach { body, .. } => creates_entity(body, entity),
+        Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
+            creates_entity(body, entity)
+        }
         _ => false,
     })
 }
@@ -5186,7 +5227,9 @@ fn has_havoc(ops: &[Op], entity: &str) -> bool {
         Op::If {
             then, otherwise, ..
         } => has_havoc(then, entity) || has_havoc(otherwise, entity),
-        Op::Transaction { body, .. } | Op::ForEach { body, .. } => has_havoc(body, entity),
+        Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
+            has_havoc(body, entity)
+        }
         _ => false,
     })
 }
