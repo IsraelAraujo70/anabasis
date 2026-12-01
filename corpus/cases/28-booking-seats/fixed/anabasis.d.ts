@@ -26,28 +26,6 @@ export declare function ever<Row>(row: Row, held: (row: Row) => boolean): boolea
 export declare function promise<Row>(name: string, holds: (row: Row, other: Row) => boolean): void;
 
 /**
- * Inside a promise over one row, the rows of another model tied to it:
- * `rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind === EntryKind.REVERSAL)`.
- * `where` compares one foreign key of `Row` to the promise's model with the
- * promise row's id, with `===`; it may also test the status and enum fields
- * of `Row` against their values, with `===` and `!==`, joined by `&&`, `||`
- * and `!`.
- */
-export declare function rows<Row>(where: (row: Row) => boolean): Rows<Row>;
-
-/** The rows `rows(...)` selected, as the database has them committed. */
-export interface Rows<Row> {
-  /** How many there are. Compare it with an integer or an `Int` field of the promise's row. */
-  count(): number;
-  /** The total of one required `Int` field over them, 0 when there are none: `.sum((e) => e.amount)`. */
-  sum(field: (row: Row) => number): number;
-  /** Each of them passes `test`, a test of their status and enum fields; true when there are none. */
-  every(test: (row: Row) => boolean): boolean;
-  /** One of them at least passes `test`, a test of their status and enum fields; false when there are none. */
-  some(test: (row: Row) => boolean): boolean;
-}
-
-/**
  * Something that must hold for every step that changes what it names of a
  * row of `Row`, as the database stores it: `before` is the row before the
  * step, `after` the row after it. Creating the row is not a step. It must
@@ -135,3 +113,55 @@ export declare function assume<Row, Outcome extends string>(
  * writes the row no more). `ms` is a literal or an imported constant.
  */
 export declare function lease<Row>(name: string, takenAt: (row: Row) => Date | null, ms: number): void;
+
+/**
+ * Inside a promise over one row, the rows of another model tied to it:
+ * `rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind === EntryKind.REVERSAL)`.
+ * `where` compares one foreign key of `Row` to the promise's model with the
+ * promise row's id, with `===`; it may also test the status and enum fields
+ * of `Row` against their values, with `===` and `!==`, joined by `&&`, `||`
+ * and `!`.
+ */
+export declare function rows<Row>(where: (row: Row) => boolean): Rows<Row>;
+
+/** The rows `rows(...)` selected, as the database has them committed. */
+export interface Rows<Row> {
+  /** How many there are. Compare it with an integer or an `Int` field of the promise's row. */
+  count(): number;
+  /** The total of one required `Int` field over them, 0 when there are none: `.sum((e) => e.amount)`. */
+  sum(field: (row: Row) => number): number;
+  /** Each of them passes `test`, a test of their status and enum fields; true when there are none. */
+  every(test: (row: Row) => boolean): boolean;
+  /** One of them at least passes `test`, a test of their status and enum fields; false when there are none. */
+  some(test: (row: Row) => boolean): boolean;
+}
+
+/**
+ * Inside a promise, how many calls to `fn` (a function that leaves the
+ * process: a paid API, an email) have named the promise's row so far: its
+ * argument is an object, and `where` ties one of its fields to the row's id
+ * and may tie others to `Int` fields of the row:
+ * `calls(GeocoderClient.prototype.geocode, (c) => c.jobId === j.id && c.attempt === j.attempts) <= 1`.
+ * No rollback undoes a call.
+ */
+export declare function calls<Arg>(fn: (arg: Arg) => unknown, where: (arg: Arg) => boolean): number;
+
+/** The rows of an outbox: `outbox<OutboxMessage>((m) => m.topic === 'order.paid')`. */
+export interface Outbox<Row> {
+  readonly row: Row;
+}
+
+/**
+ * The rows of `Row` a consumer is fed with; `where` compares text fields of
+ * the row with literals, joined by `&&`.
+ */
+export declare function outbox<Row>(where: (row: Row) => boolean): Outbox<Row>;
+
+/**
+ * `handler` (an entry point) runs only for a row of the outbox that a
+ * committed transaction wrote, with that row's fields as its argument, any
+ * number of times (at least once):
+ * `delivers(OrderPaidConsumer.prototype.onOrderPaid, outbox<OutboxMessage>((m) => m.topic === 'order.paid'))`.
+ * A consumer with no `delivers` may run for any message.
+ */
+export declare function delivers<Row>(handler: (message: Row) => unknown, from: Outbox<Row>): void;

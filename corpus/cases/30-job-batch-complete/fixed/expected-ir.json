@@ -1,5 +1,5 @@
 {
-  "ir": 11,
+  "ir": 12,
   "entities": [
     {
       "name": "Batch",
@@ -613,7 +613,7 @@
               {
                 "count": {
                   "entity": "Job",
-                  "link": "batchId",
+                  "field": "batchId",
                   "where": {
                     "not": {
                       "cmp": [
@@ -654,7 +654,7 @@
               {
                 "count": {
                   "entity": "Job",
-                  "link": "batchId",
+                  "field": "batchId",
                   "where": {
                     "cmp": [
                       {

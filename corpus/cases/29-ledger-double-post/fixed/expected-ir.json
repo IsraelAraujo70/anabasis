@@ -1,5 +1,5 @@
 {
-  "ir": 11,
+  "ir": 12,
   "entities": [
     {
       "name": "Payment",
@@ -276,7 +276,7 @@
           {
             "count": {
               "entity": "LedgerEntry",
-              "link": "paymentId",
+              "field": "paymentId",
               "where": {
                 "cmp": [
                   {
@@ -302,7 +302,7 @@
           {
             "sum": {
               "entity": "LedgerEntry",
-              "link": "paymentId",
+              "field": "paymentId",
               "where": {
                 "cmp": [
                   {
@@ -312,7 +312,7 @@
                   "REVERSAL"
                 ]
               },
-              "field": "amount"
+              "of": "amount"
             }
           },
           "<=",

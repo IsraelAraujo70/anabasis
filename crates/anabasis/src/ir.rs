@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -215,7 +215,25 @@ pub struct Process {
     /// The provider calls it to report what it did with a row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback: Option<Callback>,
+    /// It runs only for rows of an outbox a committed transaction wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
     pub body: Vec<Op>,
+}
+
+/// A consumer fed by an outbox (`delivers` in `anabasis.promises.ts`): it
+/// runs only for a row of `entity`, matching `filter`, that a committed
+/// transaction created, any number of times; its parameter `param` holds
+/// that row's fields, by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Delivery {
+    pub entity: String,
+    pub param: String,
+    /// Text fields of the row the filter compares with a literal.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub filter: BTreeMap<String, String>,
+    pub at: Loc,
 }
 
 /// What starts a process, for the report: the model treats every kind alike
@@ -247,6 +265,10 @@ pub enum Op {
         /// The value of every tracked numeric field of the new row.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         set: BTreeMap<String, Val>,
+        /// For an outbox row: the text fields a delivery filters on, set to
+        /// a literal. A field left out may hold anything.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        tags: BTreeMap<String, String>,
         at: Loc,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         via: Vec<Loc>,
@@ -371,6 +393,29 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sum: Option<String>,
         bind: String,
+        at: Loc,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        via: Vec<Loc>,
+    },
+    /// An insert that skips a duplicate key (`createMany` with
+    /// `skipDuplicates`, `INSERT ... ON CONFLICT DO NOTHING`) of one row of
+    /// `entity` whose unique fields are `key`; `bind` says whether it
+    /// inserted (`matched`). A second insert of a key waits for the
+    /// transaction of the first, then inserts nothing if it committed.
+    Claim {
+        entity: String,
+        key: BTreeMap<String, String>,
+        bind: String,
+        at: Loc,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        via: Vec<Loc>,
+    },
+    /// A call to `target`, a function some promise counts the calls of
+    /// (`calls`), with the values of the argument fields that promise names.
+    /// Not a database statement, and no rollback undoes it.
+    Call {
+        target: String,
+        args: BTreeMap<String, Val>,
         at: Loc,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         via: Vec<Loc>,
@@ -1135,11 +1180,23 @@ impl UserPromise {
         if self.entity == entity {
             self.fields(out);
         }
-        for r in self.related() {
-            if r.entity == entity {
-                r.fields(out);
+        // A promise whose model rewrites its related rows reads their keys
+        // and the fields its terms test or total. (A plain count is read
+        // through the counted keys alone.)
+        if self.rewrites_related() {
+            for r in self.related() {
+                if r.entity == entity {
+                    r.fields(out);
+                }
             }
         }
+    }
+
+    /// Its model is built on the IR rewritten for its related rows: some
+    /// term filters or totals them (`check::related`). A promise with plain
+    /// counts only is checked with the counts of #45.
+    pub fn rewrites_related(&self) -> bool {
+        self.related().iter().any(|r| r.rewritten())
     }
 
     /// The related-rows terms of the promise.
@@ -1380,36 +1437,82 @@ pub enum Term {
         dec: Dec,
     },
     State(String),
-    /// How many related rows there are.
-    Count { count: Related },
-    /// The total of one field over the related rows (`field` is set).
-    Sum { sum: Related },
+    /// `rows<Child>((c) => c.field === p.id && ...).count()`: how many
+    /// committed rows of `entity` are tied to the promise's row and pass
+    /// `where`.
+    Count {
+        count: Related,
+    },
+    /// `rows<Child>(...).sum((c) => c.of)`: the total of `of` over them.
+    Sum {
+        sum: Related,
+    },
+    /// `calls(Client.prototype.fn, (c) => c.arg === p.id && ...)`: how many
+    /// calls to a function named the promise's row in an argument field.
+    Calls {
+        calls: CallCount,
+    },
 }
 
 /// The rows of another entity tied to the promise's row: those whose
-/// `link` (a relation to the promise's entity) holds the row's id, and that
-/// pass `filter`, a test of their status and enum fields.
+/// foreign key `field` holds the row's id, and that pass `where`, a test of
+/// their status and enum fields (absent: all of them). `of`, for a sum: the
+/// integer field it totals.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Related {
     pub entity: String,
-    pub link: String,
+    pub field: String,
     #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
     pub filter: Option<Box<Expr>>,
-    /// For a sum: the integer field it totals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub field: Option<String>,
+    pub of: Option<String>,
 }
 
 impl Related {
+    /// A count of every row tied by `field`.
+    pub fn all(entity: String, field: String) -> Related {
+        Related {
+            entity,
+            field,
+            filter: None,
+            of: None,
+        }
+    }
+
     /// The fields of the related entity it reads.
     pub fn fields(&self, out: &mut std::collections::BTreeSet<String>) {
-        out.insert(self.link.clone());
-        out.extend(self.field.iter().cloned());
+        out.insert(self.field.clone());
+        out.extend(self.of.iter().cloned());
         if let Some(f) = &self.filter {
             f.fields(out);
         }
     }
+
+    /// More than a count of every row tied by the key: the model of a
+    /// promise over it rewrites the related rows (`check::related`).
+    pub fn rewritten(&self) -> bool {
+        self.filter.is_some() || self.of.is_some()
+    }
+}
+
+/// The calls to `target` whose argument field `row` holds the promise row's
+/// id and, for each of `match`, whose argument field `arg` equals the row's
+/// field `field` (when the promise is checked).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallCount {
+    pub target: String,
+    pub row: String,
+    #[serde(default, rename = "match", skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<ArgField>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArgField {
+    pub arg: String,
+    pub field: String,
 }
 
 /// The `row` of a field of the row before a step.
@@ -1520,8 +1623,15 @@ impl Expr {
         match self {
             Expr::Cmp { left, right, .. } => {
                 for t in [left, right] {
-                    if let Term::Field { field, .. } = t {
-                        out.insert(field.clone());
+                    match t {
+                        Term::Field { field, .. } => {
+                            out.insert(field.clone());
+                        }
+                        // The fields of the row a call count compares with.
+                        Term::Calls { calls } => {
+                            out.extend(calls.matches.iter().map(|m| m.field.clone()));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1531,7 +1641,7 @@ impl Expr {
         }
     }
 
-    /// Every related-rows term of the expression, in order.
+    /// Every related-rows term (count or sum) of the expression, in order.
     pub fn related<'e>(&'e self, out: &mut Vec<&'e Related>) {
         match self {
             Expr::Cmp { left, right, .. } => {
@@ -1544,6 +1654,23 @@ impl Expr {
             Expr::Outcome { .. } => {}
             Expr::Not(e) | Expr::Ever(e) => e.related(out),
             Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| e.related(out)),
+        }
+    }
+
+    /// Every count of related rows or of calls the expression reads.
+    pub fn counts<'e>(&'e self, out: &mut Vec<&'e Term>) {
+        match self {
+            Expr::Cmp { left, right, .. } => {
+                for t in [left, right] {
+                    if matches!(t, Term::Count { .. } | Term::Calls { .. }) && !out.contains(&t) {
+                        out.push(t);
+                    }
+                }
+            }
+            Expr::Outcome { .. } => {}
+            Expr::Not(e) => e.counts(out),
+            Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| e.counts(out)),
+            Expr::Ever(e) => e.counts(out),
         }
     }
 

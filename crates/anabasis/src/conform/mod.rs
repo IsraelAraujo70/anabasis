@@ -192,11 +192,19 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
             ));
             continue;
         }
-        // A promise over related rows is checked on numbers that stand for
-        // them; a trace shows the rows, which conform does not count up yet.
-        if slice.promise().is_some_and(|p| !p.related().is_empty()) {
+        // A count of related rows or of calls spans other rows and events no
+        // trace shows (a call is not a query): not paired up yet either.
+        let counts = slice.promise().is_some_and(|p| match &p.rule {
+            crate::ir::Rule::Holds(e) => {
+                let mut terms = Vec::new();
+                e.counts(&mut terms);
+                !terms.is_empty() || !p.related().is_empty()
+            }
+            crate::ir::Rule::Lease(_) => false,
+        });
+        if counts {
             report.unchecked.push(format!(
-                "{}: a promise over related rows is not checked against traces (its model counts the rows, and conform follows each row)",
+                "{}: a promise that counts or sums related rows, or counts calls, is not checked against traces (a trace shows no call, and the count spans other rows)",
                 slice.key()
             ));
             continue;

@@ -1,0 +1,259 @@
+{
+  "ir": 12,
+  "entities": [
+    {
+      "name": "Job",
+      "status": {
+        "field": "status",
+        "enum": "JobStatus",
+        "at": "prisma/schema.prisma:22:3"
+      },
+      "states": [
+        {
+          "name": "QUEUED",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "RUNNING",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "RETRY",
+          "at": "prisma/schema.prisma:13:3"
+        },
+        {
+          "name": "DONE",
+          "at": "prisma/schema.prisma:14:3"
+        },
+        {
+          "name": "FAILED",
+          "at": "prisma/schema.prisma:15:3"
+        }
+      ],
+      "default": "QUEUED",
+      "terminal": [
+        "DONE",
+        "FAILED"
+      ],
+      "generated": [
+        "id"
+      ],
+      "fields": [
+        {
+          "name": "attempts",
+          "at": "prisma/schema.prisma:24:3"
+        }
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "GeocodeProcessor.process",
+      "trigger": {
+        "kind": "message",
+        "transport": "bullmq",
+        "channel": "GEOCODE_QUEUE"
+      },
+      "at": "src/jobs/geocode.processor.ts:20:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Job",
+          "row": {
+            "id": "job.data.jobId"
+          },
+          "where": {
+            "in": [
+              "QUEUED",
+              "RETRY"
+            ]
+          },
+          "to": "RUNNING",
+          "on_no_match": "noop",
+          "bind": "claimed",
+          "at": "src/jobs/geocode.processor.ts:27:27",
+          "via": [
+            "src/jobs/geocode.processor.ts:21:11"
+          ]
+        },
+        {
+          "op": "if",
+          "cond": {
+            "matched": "claimed"
+          },
+          "at": "src/jobs/geocode.processor.ts:31:5",
+          "via": [
+            "src/jobs/geocode.processor.ts:21:11"
+          ],
+          "then": [
+            {
+              "op": "read",
+              "entity": "Job",
+              "row": {
+                "id": "job.data.jobId"
+              },
+              "where": "any",
+              "bind": "job#2",
+              "on_no_match": "throw",
+              "at": "src/jobs/geocode.processor.ts:32:23",
+              "via": [
+                "src/jobs/geocode.processor.ts:21:11"
+              ]
+            },
+            {
+              "op": "call",
+              "target": "GeocoderClient.geocode",
+              "args": {
+                "attempt": "job#2.attempts",
+                "jobId": "job.data.jobId"
+              },
+              "at": "src/jobs/geocode.processor.ts:33:26",
+              "via": [
+                "src/jobs/geocode.processor.ts:21:11"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": "opaque",
+              "at": "src/jobs/geocode.processor.ts:34:5",
+              "via": [
+                "src/jobs/geocode.processor.ts:21:11"
+              ],
+              "then": [
+                {
+                  "op": "write",
+                  "entity": "Job",
+                  "row": {
+                    "id": "job.data.jobId"
+                  },
+                  "where": {
+                    "in": [
+                      "RUNNING"
+                    ]
+                  },
+                  "to": "DONE",
+                  "on_no_match": "noop",
+                  "at": "src/jobs/geocode.processor.ts:35:13",
+                  "via": [
+                    "src/jobs/geocode.processor.ts:21:11"
+                  ]
+                }
+              ],
+              "else": [
+                {
+                  "op": "if",
+                  "cond": "opaque",
+                  "at": "src/jobs/geocode.processor.ts:39:12",
+                  "via": [
+                    "src/jobs/geocode.processor.ts:21:11"
+                  ],
+                  "then": [
+                    {
+                      "op": "write",
+                      "entity": "Job",
+                      "row": {
+                        "id": "job.data.jobId"
+                      },
+                      "where": {
+                        "in": [
+                          "RUNNING"
+                        ]
+                      },
+                      "to": "RETRY",
+                      "set": {
+                        "attempts": {
+                          "add": 1
+                        }
+                      },
+                      "on_no_match": "noop",
+                      "at": "src/jobs/geocode.processor.ts:40:13",
+                      "via": [
+                        "src/jobs/geocode.processor.ts:21:11"
+                      ]
+                    }
+                  ],
+                  "else": [
+                    {
+                      "op": "write",
+                      "entity": "Job",
+                      "row": {
+                        "id": "job.data.jobId"
+                      },
+                      "where": {
+                        "in": [
+                          "RUNNING"
+                        ]
+                      },
+                      "to": "FAILED",
+                      "set": {
+                        "attempts": {
+                          "add": 1
+                        }
+                      },
+                      "on_no_match": "noop",
+                      "at": "src/jobs/geocode.processor.ts:46:13",
+                      "via": [
+                        "src/jobs/geocode.processor.ts:21:11"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "JobsController.enqueue",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /jobs"
+      },
+      "at": "src/jobs/jobs.controller.ts:13:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Job",
+          "status": {
+            "default": true
+          },
+          "set": {
+            "attempts": 0
+          },
+          "at": "src/jobs/jobs.service.ts:15:23",
+          "via": [
+            "src/jobs/jobs.controller.ts:14:12"
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "promises": [
+    {
+      "name": "one-paid-call-per-attempt",
+      "entity": "Job",
+      "at": "anabasis.promises.ts:6:1",
+      "holds": {
+        "cmp": [
+          {
+            "calls": {
+              "target": "GeocoderClient.geocode",
+              "row": "jobId",
+              "match": [
+                {
+                  "arg": "attempt",
+                  "field": "attempts"
+                }
+              ]
+            }
+          },
+          "<=",
+          1
+        ]
+      }
+    }
+  ],
+  "uncovered": []
+}

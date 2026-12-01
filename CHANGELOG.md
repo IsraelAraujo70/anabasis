@@ -11,11 +11,11 @@ a change to a format's version is always listed here, under **Formats**.
 
 **Formats**
 
-- IR **v11**: a promise term may be a count or a sum of related rows,
-  `{"count": R}` / `{"sum": R}` with `R` = `{"entity", "link", "where",
-  "field"}`, and the code's `count` and `aggregate({ _sum })` of a tracked
+- IR **v12** (on top of #45's v11): a count term may filter its rows
+  (`where`), and a new term totals them, `{"sum": R}`, with `R` =
+  `{"entity", "field", "where", "of"}`; and the code's `count` and `aggregate({ _sum })` of a tracked
   model are the new operation `aggregate`. See
-  [`ir.md`](docs/ir.md#what-changed-from-v10-and-why).
+  [`ir.md`](docs/ir.md#what-changed-from-v11-and-why).
 
 **Added**
 
@@ -27,6 +27,18 @@ a change to a format's version is always listed here, under **Formats**.
   pending until their transaction commits, in a step of its own. `conform`
   lists these promises as not checked. Corpus cases `29-ledger-double-post`,
   `30-job-batch-complete`, `31-transfer-lock-parent`.
+
+### v1.x, outbox causality and external calls as events (#45)
+
+**Formats**
+
+- IR **v11** (on top of #43's v10): a process fed by an outbox carries
+  `delivery` (the outbox entity, the parameter holding the row, the filter);
+  a `create` may carry `tags` (text fields a delivery filters on, set to a
+  literal); new operations `claim` (an insert that skips a duplicate key,
+  with the bind saying whether it inserted) and `call` (a call a promise
+  counts, with the argument fields it reads); a promise term may be
+  `{"count": {entity, field}}` or `{"calls": {target, row, match}}`. See
 ### v1.x, promises about a step and about history (#43)
 
 **Formats**
@@ -52,10 +64,21 @@ a change to a format's version is always listed here, under **Formats**.
   "type": "decimal", "scale"}`, and a value or a promise term may be a
   decimal literal, `{"dec": "10.5"}`, exact, or a sum or difference,
   `{"plus": [a, b]}` / `{"minus": [a, b]}`. See
-  [`ir.md`](docs/ir.md#what-changed-from-v8-and-why).
+  [`ir.md`](docs/ir.md#what-changed-from-v10-and-why).
 
 **Added**
 
+- `delivers(Consumer.prototype.handle, outbox<Row>(m => ...))`: the consumer
+  runs only for a row of the outbox a committed transaction wrote, with
+  that row's fields, at least once; a consumer with no `delivers` stays
+  free ([`model.md`](docs/model.md#outbox-causality-and-calls-as-events)).
+- `rows<Child>((c) => c.fk === p.id).count()` and `calls(fn, (c) => ...)` in
+  promises: counts of related rows (committed with their transaction) and
+  of calls to a function that leaves the process (no rollback undoes one).
+- Idempotency markers: `createMany({ data: [{ key }], skipDuplicates: true })`
+  on the delivered message's id waits for another run's uncommitted insert
+  and inserts nothing after a committed one.
+- Corpus cases `37-order-outbox-ship` and `38-job-paid-call`.
 - Promises over `Decimal` fields (`w.balance.gte(0)`), checked on scaled
   integers; Decimal.js comparisons, `.plus`, `.minus`, `.negated()` and
   `new Prisma.Decimal(x)` in the code; conform reads decimals exactly and

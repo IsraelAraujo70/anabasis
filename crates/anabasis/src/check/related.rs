@@ -64,7 +64,7 @@ pub fn lower(ir: &Ir, entity: &Entity, promise: &UserPromise) -> Lowered {
         .enumerate()
         .filter_map(|(i, t)| {
             let child = ir.entities.iter().find(|e| e.name == t.entity)?;
-            let base = match &t.field {
+            let base = match &t.of {
                 None => format!("count_{}_{}", t.entity, i + 1),
                 Some(f) => format!("sum_{f}_{}_{}", t.entity, i + 1),
             };
@@ -192,7 +192,7 @@ impl Lowerer<'_, '_> {
     /// The field of the parent row a related row's foreign key names
     /// (its id, usually).
     fn parent_row(&self, child: &str, value: Option<&Val>) -> Row {
-        let link = self.numbers_of(child)[0].term.link.clone();
+        let link = self.numbers_of(child)[0].term.field.clone();
         let child_entity = self.numbers_of(child)[0].child;
         let field = child_entity
             .relations
@@ -224,11 +224,13 @@ impl Lowerer<'_, '_> {
                 set,
                 at,
                 via,
+                ..
             } if mine(entity) => self.create(entity, status, set, at, via, tx, out),
             Op::Create {
                 entity,
                 status,
                 set,
+                tags,
                 at,
                 via,
             } if *entity == self.parent.name => {
@@ -242,6 +244,7 @@ impl Lowerer<'_, '_> {
                     entity: entity.clone(),
                     status: status.clone(),
                     set: rename_vals(set, &self.renamed),
+                    tags: tags.clone(),
                     at: at.clone(),
                     via: via.clone(),
                 });
@@ -466,7 +469,7 @@ impl Lowerer<'_, '_> {
     ) {
         let numbers = self.numbers_of(child);
         let entity = numbers[0].child;
-        let link = &numbers[0].term.link;
+        let link = &numbers[0].term.field;
         let mut row_vals: Valuation = BTreeMap::new();
         if let Some(sf) = &entity.status {
             let states = match status {
@@ -492,7 +495,7 @@ impl Lowerer<'_, '_> {
         let mut sure = BTreeMap::new();
         let mut maybe = Vec::new();
         for n in &numbers {
-            let amount = match &n.term.field {
+            let amount = match &n.term.of {
                 None => Val::Int(1),
                 Some(f) => set.get(f).map_or_else(Val::unknown, |v| self.val(v)),
             };
@@ -583,7 +586,7 @@ impl Lowerer<'_, '_> {
     ) {
         let numbers = self.numbers_of(child);
         let entity = numbers[0].child;
-        let link = numbers[0].term.link.clone();
+        let link = numbers[0].term.field.clone();
         // The parent row: what the filter says the foreign key is, else any.
         // A write that sets the foreign key moves the row to another parent:
         // any row, not the one the filter names.
@@ -625,7 +628,7 @@ impl Lowerer<'_, '_> {
                 continue;
             }
             let deltas = moves(n.term, entity, &before, to, set);
-            match &n.term.field {
+            match &n.term.of {
                 None => match deltas.as_slice() {
                     [0] => {}
                     [1] => {
@@ -728,7 +731,7 @@ impl Lowerer<'_, '_> {
     ) {
         let numbers = self.numbers_of(child);
         let entity = numbers[0].child;
-        let link = &numbers[0].term.link;
+        let link = &numbers[0].term.field;
         // An older snapshot than the statement (`repeatable_read`,
         // `snapshot`, unknown) may count rows the model has moved on from.
         let fresh = tx.first().is_none_or(|i| {
@@ -754,7 +757,7 @@ impl Lowerer<'_, '_> {
             }
         }
         let found = numbers.iter().find(|n| {
-            n.term.field == *sum && same_rows(n.term, entity, filter, &enums)
+            n.term.of == *sum && same_rows(n.term, entity, filter, &enums)
         });
         let found = found.map(|n| n.field.clone());
         let mut parent = parent;

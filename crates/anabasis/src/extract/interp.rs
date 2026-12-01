@@ -2962,6 +2962,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             return Value::Unknown;
         }
+        // The argument fields a promise counting the calls reads, as the IR
+        // can name them when the call is made (the callee may change them).
+        let counted_args = self.counted_calls(key).cloned().map(|decl| {
+            let arg = args.first().cloned().unwrap_or(Value::Unknown);
+            let vals: Vec<(String, IVal)> = decl
+                .fields
+                .iter()
+                .map(|f| {
+                    let v = path_value(&arg, std::slice::from_ref(f)).unwrap_or(Value::Unknown);
+                    let iv = match &v {
+                        Value::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => IVal::Int(*n as i64),
+                        Value::Name(n) if !self.dirty.contains(&n.root) => IVal::Name(n.clone()),
+                        _ => IVal::Unknown,
+                    };
+                    (f.clone(), iv)
+                })
+                .collect();
+            (decl.label, vals)
+        });
         // The variable an answer to a provider lands in names its bind.
         let answer_hint = if self.answer_link(key).is_some() {
             self.pending_name.take()
@@ -3019,6 +3038,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // kept, since "any value" is never one.
         if self.is_cut(key) && !self.value_reaches_db(&value) {
             return Value::Unknown;
+        }
+        // A call a promise counts is an event, after the function's own
+        // statements, with the argument values it was called with.
+        if let Some((target, vals)) = counted_args {
+            let site = self.site(span);
+            self.emit(IOp::Call {
+                target,
+                args: vals,
+                site,
+            });
         }
         // A function that asks a provider about a row returns its answer,
         // after its own statements.

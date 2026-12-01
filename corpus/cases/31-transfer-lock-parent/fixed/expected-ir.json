@@ -1,5 +1,5 @@
 {
-  "ir": 11,
+  "ir": 12,
   "entities": [
     {
       "name": "Transfer",
@@ -227,8 +227,8 @@
           {
             "sum": {
               "entity": "Payout",
-              "link": "transferId",
-              "field": "amount"
+              "field": "transferId",
+              "of": "amount"
             }
           },
           "<=",

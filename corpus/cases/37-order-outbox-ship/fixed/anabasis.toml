@@ -1,0 +1,5 @@
+# What anabasis needs to know that the schema and the code do not say.
+# Once paid, an order is closed here: fulfilment lives on Shipment.
+
+[entities.Order]
+terminal = ["PAID", "CANCELLED"]

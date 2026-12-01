@@ -14,8 +14,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    Callback, CmpOp, Cond, CreateStatus, Entity, Expr, Ir, Isolation, Key, KeyPart, LeaseKind, Loc,
-    Lock, OnNoMatch, Op, PromiseKind, Provider, Row, Rule, To, Update, UserPromise, Val, Where,
+    Callback, CmpOp, Cond, CreateStatus, Delivery, Entity, Expr, Ir, Isolation, Key, KeyPart,
+    LeaseKind, Loc, Lock, OnNoMatch, Op, PromiseKind, Provider, Row, Rule, Term, To, Update,
+    UserPromise, Val, Where,
 };
 
 /// The status of a row that does not exist (yet, or any more).
@@ -182,6 +183,15 @@ pub struct Model {
     /// promise reads, and the honest ones some process hears from about the
     /// tracked row. Each acts once, at any moment, with one of its outcomes.
     pub providers: Vec<ModelProvider>,
+    /// The counts the promise reads, committed (`cnt`); a count saturates at
+    /// `cap`.
+    pub counters: Vec<Counter>,
+    pub cap: i64,
+    /// Rows of an outbox a consumer is fed by, about the tracked row: how
+    /// many the model holds (`msg`, `msgBy`); 0 when none.
+    pub msgs: u32,
+    /// Some consumer claims the id of the message it got (`mark`, `markBy`).
+    pub marks: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -245,9 +255,30 @@ pub enum FieldKind {
     /// What the run's transaction has added to a number of related rows and
     /// not committed yet.
     Delta,
+    /// Which message of the outbox a delivered run got.
+    Msg,
+    /// Rows a run created in its open transaction, counted when it commits.
+    Pend,
 }
 
 pub const KNOWN: &str = "known";
+/// The local field holding which message of the outbox a delivered run got.
+pub const DELIVERED: &str = "dm";
+
+/// The local field holding a run's uncommitted rows counted by counter `i`.
+pub fn pend_field(i: usize) -> String {
+    format!("pend{}", i + 1)
+}
+
+/// A count a user promise reads: of related rows, or of calls.
+#[derive(Debug, Clone)]
+pub struct Counter {
+    /// The term of the promise it is (`Term::Count` or `Term::Calls`).
+    pub term: Term,
+    /// A count of calls per value of an argument the promise compares with a
+    /// field of the row: one count per value of the range.
+    pub keyed: bool,
+}
 /// The local field saying the run took the lease.
 pub const TOOK: &str = "took";
 
@@ -422,6 +453,36 @@ pub enum StmtKind {
     Commit {
         serializable: bool,
     },
+    /// A create of a row counted by `counters[counter]` (a row whose
+    /// foreign key names the tracked row): counted when its transaction
+    /// commits. It needs the tracked row to exist.
+    Child {
+        counter: usize,
+    },
+    /// A call counted by `counters[counter]`, at once (no rollback undoes
+    /// it); `key` is the value of the argument a keyed count compares.
+    Event {
+        counter: usize,
+        key: Option<NExpr>,
+    },
+    /// A create of an outbox row about the tracked row: a message, sent when
+    /// its transaction commits.
+    Message,
+    /// An insert that skips a duplicate of the id of the message the run got
+    /// (`DELIVERED`): it waits for another run's uncommitted insert of it,
+    /// and inserts nothing when one committed. `field` says whether it
+    /// inserted.
+    Claim {
+        field: Option<String>,
+    },
+    /// Code the extractor cannot follow changed rows counted by
+    /// `counters[counter]`: the count is any.
+    CountHavoc {
+        counter: usize,
+    },
+    /// Code the extractor cannot follow changed outbox rows: any message not
+    /// pending may be sent or not.
+    MsgHavoc,
 }
 
 /// The statuses a create or write can set.
@@ -504,6 +565,9 @@ pub enum Heard {
     /// Anything: the provider is not trusted, or the row may not be the
     /// tracked one.
     Any { values: Vec<String> },
+    /// A consumer fed by the outbox: the run is for a message about the
+    /// tracked row a committed transaction wrote.
+    Delivered,
 }
 
 #[derive(Debug, Clone)]
@@ -673,7 +737,7 @@ fn compile_with(
     // so that the related rows are numbers on the promise's row.
     let lowered;
     let (ir, entity, target, related) = match target {
-        Target::Promise(p) if !p.related().is_empty() => {
+        Target::Promise(p) if p.rewrites_related() => {
             lowered = super::related::lower(ir, entity, p);
             (
                 &lowered.ir,
@@ -731,8 +795,9 @@ fn compile_with(
             // The related rows' numbers move with writes the parent's status
             // decides (a reversal only when the payment left PENDING): such
             // a model keeps the status.
-            let status_field =
-                status_field.filter(|f| named.contains(f) || !related.is_empty());
+            let status_field = status_field
+                .clone()
+                .filter(|f| named.contains(f) || !related.is_empty());
             // The `ever`s of the expression the model checks, in its unit.
             let holds = in_units(holds, Unit { scale, step });
             let mut evers = Vec::new();
@@ -779,7 +844,7 @@ fn compile_with(
                 rows: Vec::new(),
                 holds: None,
                 evers: Vec::new(),
-                status_field,
+                status_field: status_field.clone(),
             };
             // The lease's time field holds a level, which NaN must not
             // reach: a lease's model has no NaN (`docs/model.md`, Limits).
@@ -792,6 +857,80 @@ fn compile_with(
             (Some(promise), nums, Some(lease), scale)
         }
     };
+    // The counts the promise reads, and the outbox whose messages about the
+    // row a consumer is fed by: a promise over counts of related rows keeps
+    // the messages of an outbox that names the row, and then the status,
+    // which decides when a message is written.
+    let mut counters: Vec<Counter> = Vec::new();
+    if let Target::Promise(UserPromise {
+        rule: Rule::Holds(holds),
+        ..
+    }) = target
+    {
+        let mut terms = Vec::new();
+        holds.counts(&mut terms);
+        counters = terms
+            .into_iter()
+            .map(|t| Counter {
+                keyed: matches!(t, Term::Calls { calls } if !calls.matches.is_empty()),
+                term: t.clone(),
+            })
+            .collect();
+    }
+    let children: Vec<(usize, String, String, String)> = counters
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.term {
+            Term::Count { count } => {
+                let references = ir
+                    .entities
+                    .iter()
+                    .find(|e| e.name == count.entity)
+                    .and_then(|e| e.relations.iter().find(|r| r.field == count.field))
+                    .map_or_else(|| "id".to_owned(), |r| r.references.clone());
+                Some((i, count.entity.clone(), count.field.clone(), references))
+            }
+            _ => None,
+        })
+        .collect();
+    let outbox: Option<Outbox> = if children.is_empty() {
+        None
+    } else {
+        ir.processes
+            .iter()
+            .filter_map(|p| p.delivery.as_ref())
+            .find_map(|d| {
+                let ob = ir.entities.iter().find(|e| e.name == d.entity)?;
+                let rel = ob.relations.iter().find(|r| r.entity == entity.name)?;
+                let filters = ir
+                    .processes
+                    .iter()
+                    .filter_map(|p| p.delivery.as_ref())
+                    .filter(|o| o.entity == d.entity)
+                    .map(|o| o.filter.clone())
+                    .collect();
+                let mut unique = ob.generated.clone();
+                if !unique.contains(&rel.references) {
+                    unique.push("id".into());
+                }
+                Some(Outbox {
+                    entity: d.entity.clone(),
+                    fk: rel.field.clone(),
+                    references: rel.references.clone(),
+                    unique,
+                    filters,
+                })
+            })
+    };
+    // A count changes on steps that write no field the promise names (a
+    // create of another row, a call), so what decides them is not in the
+    // slice of named fields: the status, which decides most of them, stays.
+    let promise = promise.map(|mut p| {
+        if !counters.is_empty() && p.status_field.is_none() {
+            p.status_field = status_field.clone();
+        }
+        p
+    });
     let status_tracked = match &promise {
         None => true,
         Some(p) => p.status_field.is_some(),
@@ -890,9 +1029,16 @@ fn compile_with(
         lease: lease.as_ref(),
         providers: &providers,
         related,
+        counters: &counters,
+        children: &children,
+        outbox: outbox.as_ref(),
     };
     for (i, process) in ir.processes.iter().enumerate() {
         let mut c = ProcCompiler::new(ir, entity, &states, &mut keys, &mut shared, &mutable, mode);
+        c.delivery = process
+            .delivery
+            .as_ref()
+            .filter(|d| outbox.as_ref().is_some_and(|o| o.entity == d.entity));
         c.index(&process.body, None);
         if let Some(proc) = c.finish(i + 1, process) {
             procs.push(proc);
@@ -925,6 +1071,29 @@ fn compile_with(
         })
         .collect();
     let stmts = || procs.iter().flat_map(|p| p.stmts.iter());
+    // Whether some statement claims a delivered message's id, and whether
+    // some statement writes or reads messages.
+    let marks_or_msgs = (
+        stmts().any(|s| matches!(s.kind, StmtKind::Claim { .. })),
+        stmts().any(|s| {
+            matches!(
+                s.kind,
+                StmtKind::Message | StmtKind::MsgHavoc | StmtKind::Claim { .. }
+            )
+        }) || procs.iter().any(|p| {
+            p.actions.iter().any(|a| {
+                a.micro.iter().any(|m| {
+                    matches!(
+                        m,
+                        Micro::Hear {
+                            from: Heard::Delivered,
+                            ..
+                        }
+                    )
+                })
+            })
+        }),
+    );
     let has_tx = stmts().any(|s| s.in_tx);
     let has_atomic = stmts().any(|s| s.atomic);
     let has_born = stmts().any(|s| s.needs_born);
@@ -1015,6 +1184,14 @@ fn compile_with(
         slot_keys: shared.slot_keys,
         symmetry: false,
         providers,
+        cap: values.1.max(1) + 1,
+        msgs: if outbox.is_some() && marks_or_msgs.1 {
+            instances
+        } else {
+            0
+        },
+        marks: marks_or_msgs.0,
+        counters,
     }
 }
 
@@ -1136,6 +1313,11 @@ enum BindKind {
     },
     /// A count or a sum of rows.
     Aggregate,
+    /// Whether an insert that skips a duplicate inserted; `linked`: its key
+    /// is the id of the message the run was delivered.
+    Claim {
+        linked: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1173,6 +1355,25 @@ struct Mode<'m> {
     providers: &'m [&'m Provider],
     /// The statements that stand for statements on related rows.
     related: &'m BTreeSet<Loc>,
+    /// The counts the promise reads.
+    counters: &'m [Counter],
+    /// For each counter of related rows: the entity its rows are of, the
+    /// foreign key, and the field of the tracked row it references.
+    children: &'m [(usize, String, String, String)],
+    /// The outbox whose rows about the tracked row are messages: its entity,
+    /// the foreign key naming the tracked row, the field that references,
+    /// its unique fields, and the filters of the consumers fed by it.
+    outbox: Option<&'m Outbox>,
+}
+
+/// An outbox the model holds messages of.
+#[derive(Debug, Clone)]
+struct Outbox {
+    entity: String,
+    fk: String,
+    references: String,
+    unique: Vec<String>,
+    filters: Vec<BTreeMap<String, String>>,
 }
 
 impl Mode<'_> {
@@ -1228,6 +1429,8 @@ struct ProcCompiler<'m> {
     callback: Option<&'m Callback>,
     /// Fields holding what a provider said, by the name of the value.
     heard: BTreeMap<String, String>,
+    /// The outbox the process is fed by, when the model holds its messages.
+    delivery: Option<&'m Delivery>,
 }
 
 #[derive(Debug, Clone)]
@@ -1344,7 +1547,23 @@ impl<'m> ProcCompiler<'m> {
             domains: BTreeMap::new(),
             callback: None,
             heard: BTreeMap::new(),
+            delivery: None,
         }
+    }
+
+    /// The row the delivered message is about, as a class of names.
+    fn delivered_class(&self) -> Option<Class> {
+        let (d, ob) = (self.delivery?, self.mode.outbox?);
+        Some(Class::Param {
+            field: ob.references.clone(),
+            value: format!("{}.{}", d.param, ob.fk),
+        })
+    }
+
+    /// Whether the run is for a message about the tracked row.
+    fn delivered_here(&self, assign: &Assign) -> bool {
+        self.delivered_class()
+            .is_some_and(|c| assign.get(&c).copied().unwrap_or(false))
     }
 
     fn provider(&self, name: &str) -> Option<&'m Provider> {
@@ -1462,6 +1681,19 @@ impl<'m> ProcCompiler<'m> {
                         provider: provider.clone(),
                     };
                     self.add_bind(bind, "", kind, lp);
+                }
+                Op::Claim { key, bind, .. } => {
+                    let linked = match (self.delivery, self.mode.outbox) {
+                        (Some(d), Some(ob)) => {
+                            key.len() == 1
+                                && key.iter().all(|(f, v)| {
+                                    ob.unique.iter().any(|u| *v == format!("{}.{u}", d.param))
+                                        && !f.is_empty()
+                                })
+                        }
+                        _ => false,
+                    };
+                    self.add_bind(bind, "", BindKind::Claim { linked }, lp);
                 }
                 _ => {}
             }
@@ -1606,6 +1838,12 @@ impl<'m> ProcCompiler<'m> {
                     lock: Lock::Row { entity, row },
                     ..
                 } if self.mine(entity) => named.extend(self.named_row(row)),
+                Op::Create { entity, set, .. } => {
+                    named.extend(self.parent_named(entity, set).into_iter().map(|(_, n)| n));
+                }
+                Op::Call { target, args, .. } => {
+                    named.extend(self.call_named(target, args).into_iter().map(|(_, n)| n));
+                }
                 Op::Lock {
                     lock: Lock::Key { key },
                     ..
@@ -1625,6 +1863,51 @@ impl<'m> ProcCompiler<'m> {
                 }
             }
         }
+    }
+
+    /// The rows a create names through foreign keys the model follows: per
+    /// counter of rows of its entity (`Some(counter)`), and as an outbox row
+    /// (`None`).
+    fn parent_named(
+        &self,
+        entity: &str,
+        set: &BTreeMap<String, Val>,
+    ) -> Vec<(Option<usize>, Named)> {
+        let value = |fk: &str| match set.get(fk) {
+            Some(Val::Name(n)) => n.clone(),
+            _ => "?".into(),
+        };
+        let mut out: Vec<(Option<usize>, Named)> = self
+            .mode
+            .children
+            .iter()
+            .filter(|(_, e, ..)| e == entity)
+            .map(|(i, _, fk, r)| (Some(*i), self.resolve(r, &value(fk))))
+            .collect();
+        if let Some(ob) = self.mode.outbox.filter(|o| o.entity == entity) {
+            out.push((None, self.resolve(&ob.references, &value(&ob.fk))));
+        }
+        out
+    }
+
+    /// Each counter of calls to `target`, and the row its call names.
+    fn call_named(&self, target: &str, args: &BTreeMap<String, Val>) -> Vec<(usize, Named)> {
+        let id = self.entity.generated.first().map_or("id", String::as_str);
+        self.mode
+            .counters
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| match &c.term {
+                Term::Calls { calls } if calls.target == target => {
+                    let value = match args.get(&calls.row) {
+                        Some(Val::Name(n)) => n.clone(),
+                        _ => "?".into(),
+                    };
+                    Some((i, self.resolve(id, &value)))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// The rows an advisory key names, when every row part is a row of this
@@ -1782,6 +2065,9 @@ impl<'m> ProcCompiler<'m> {
                     .copied()
                     .unwrap_or(false)
                     .then(|| listed_field(source))
+            }
+            BindKind::Claim { linked: true } if self.delivered_here(assign) => {
+                Some(bind_field(bind))
             }
             _ => None,
         }
@@ -2165,6 +2451,7 @@ impl<'m> ProcCompiler<'m> {
                     set,
                     at,
                     via,
+                    ..
                 } if self.mine(entity) => {
                     let status = match status {
                         _ if !self.mode.status => Vals::One(PRESENT.into()),
@@ -2542,6 +2829,101 @@ impl<'m> ProcCompiler<'m> {
                 Op::Havoc { entity, at, via } if self.mine(entity) => {
                     out.push(Self::stmt(StmtKind::Havoc, at, via));
                 }
+                Op::Create {
+                    entity,
+                    set,
+                    tags,
+                    at,
+                    via,
+                    ..
+                } => {
+                    // One step per counter of its rows (each through its own
+                    // foreign key), and one as a message.
+                    for (counter, named) in self.parent_named(entity, set) {
+                        let kind = match counter {
+                            Some(counter) => StmtKind::Child { counter },
+                            // A row no consumer's filter can match is no
+                            // message of theirs.
+                            None if self.mode.outbox.is_some_and(|ob| {
+                                ob.filters.iter().any(|f| {
+                                    f.iter().all(|(k, v)| tags.get(k).is_none_or(|t| t == v))
+                                })
+                            }) =>
+                            {
+                                StmtKind::Message
+                            }
+                            None => continue,
+                        };
+                        let node = Self::stmt(kind, at, via);
+                        out.extend(self.on_row(&named, assign, node, at));
+                    }
+                }
+                Op::Call {
+                    target,
+                    args,
+                    at,
+                    via,
+                } => {
+                    for (counter, named) in self.call_named(target, args) {
+                        let key = match &self.mode.counters[counter].term {
+                            Term::Calls { calls } => calls.matches.first().map(|m| {
+                                let v = args.get(&m.arg).cloned().unwrap_or(Val::unknown());
+                                self.nexpr(&v, assign)
+                            }),
+                            _ => None,
+                        };
+                        let node = Self::stmt(StmtKind::Event { counter, key }, at, via);
+                        out.extend(self.on_row(&named, assign, node, at));
+                    }
+                }
+                Op::Claim { bind, at, via, .. } => {
+                    if matches!(
+                        self.binds.get(bind).map(|b| &b.kind),
+                        Some(BindKind::Claim { linked: true })
+                    ) && self.delivered_here(assign)
+                    {
+                        let kind = StmtKind::Claim {
+                            field: Some(bind_field(bind)),
+                        };
+                        let field = bind_field(bind);
+                        self.domains
+                            .insert(field, vec![PRESENT.to_owned(), NO_ROW.to_owned()]);
+                        out.push(Self::stmt(kind, at, via));
+                    }
+                }
+                Op::Havoc { entity, at, via } => {
+                    for (counter, ..) in self.mode.children.iter().filter(|(_, e, ..)| e == entity)
+                    {
+                        let kind = StmtKind::CountHavoc { counter: *counter };
+                        out.push(Self::stmt(kind, at, via));
+                    }
+                    if self.mode.outbox.is_some_and(|o| o.entity == *entity) {
+                        out.push(Self::stmt(StmtKind::MsgHavoc, at, via));
+                    }
+                }
+                Op::Write {
+                    entity,
+                    set,
+                    at,
+                    via,
+                    ..
+                } if !self.mine(entity) => {
+                    // A write that moves a counted row or a message to another
+                    // row (its foreign key) changes the count: any.
+                    for (counter, _, fk, _) in
+                        self.mode.children.iter().filter(|(_, e, ..)| e == entity)
+                    {
+                        if set.contains_key(fk) {
+                            let kind = StmtKind::CountHavoc { counter: *counter };
+                            out.push(Self::stmt(kind, at, via));
+                        }
+                    }
+                    if let Some(ob) = self.mode.outbox.filter(|o| o.entity == *entity)
+                        && (set.contains_key(&ob.fk) || set.is_empty())
+                    {
+                        out.push(Self::stmt(StmtKind::MsgHavoc, at, via));
+                    }
+                }
                 Op::Transaction {
                     isolation, body, ..
                 } => {
@@ -2730,7 +3112,9 @@ impl<'m> ProcCompiler<'m> {
                     // too, and read the numbers between this one's last
                     // statement and its commit. (A serializable one is one
                     // step: the database aborts one of two that conflict.)
-                    if creates(body) || (!*atomic && writes_related(body)) {
+                    // A call is seen at once, before the commit, so the same
+                    // holds for a transaction that makes one.
+                    if creates(body) || calls(body) || (!*atomic && writes_related(body)) {
                         self.stmts.push(Stmt {
                             kind: StmtKind::Commit {
                                 serializable: *atomic,
@@ -3014,8 +3398,14 @@ impl<'m> ProcCompiler<'m> {
                 vec![(Outcome::Locked, false), (Outcome::Miss, false)]
             }
             StmtKind::LockKey { .. } | StmtKind::LockVal { .. } => vec![(Outcome::Locked, false)],
-            StmtKind::Commit { .. } => vec![(Outcome::Hit, false)],
-            StmtKind::Havoc => vec![(Outcome::Changed, false)],
+            StmtKind::Commit { .. }
+            | StmtKind::Child { .. }
+            | StmtKind::Event { .. }
+            | StmtKind::Message => vec![(Outcome::Hit, false)],
+            StmtKind::Claim { .. } => vec![(Outcome::Hit, false), (Outcome::Miss, false)],
+            StmtKind::Havoc | StmtKind::CountHavoc { .. } | StmtKind::MsgHavoc => {
+                vec![(Outcome::Changed, false)]
+            }
         }
     }
 
@@ -3121,14 +3511,31 @@ impl<'m> ProcCompiler<'m> {
             G::Hear { field, .. } => {
                 defs.insert(field.clone());
             }
-            // A commit adds the run's pending changes to the row, and both
-            // it and a rollback forget them.
+            // A commit counts the rows the run created, and adds its pending
+            // changes to related rows' numbers; both it and a rollback
+            // forget the latter.
             G::TxEnd { .. } => {
+                for i in 0..self.mode.counters.len() {
+                    uses.insert(pend_field(i));
+                }
                 let all = self.all_deltas();
                 uses.extend(all.iter().cloned());
                 defs.extend(all);
             }
             _ => {}
+        }
+        if let G::Stmt { stmt, .. } = &self.graph[node] {
+            match &self.stmts[*stmt].kind {
+                StmtKind::Child { counter } if self.stmts[*stmt].in_tx => {
+                    uses.insert(pend_field(*counter));
+                }
+                StmtKind::Event { key: Some(e), .. } => e.fields(&mut uses),
+                StmtKind::Claim { field } => {
+                    uses.insert(DELIVERED.into());
+                    defs.extend(field.clone());
+                }
+                _ => {}
+            }
         }
         (uses, defs)
     }
@@ -3251,11 +3658,9 @@ impl<'m> ProcCompiler<'m> {
             .filter(|cb| self.provider(&cb.provider).is_some());
         let mut by_loop = BTreeMap::new();
         self.classes(body, &mut by_loop);
-        let top: Vec<Class> = by_loop
-            .remove(&None)
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+        let mut top_set = by_loop.remove(&None).unwrap_or_default();
+        top_set.extend(self.delivered_class());
+        let top: Vec<Class> = top_set.into_iter().collect();
         let mut entries = Vec::new();
         for bits in 0..(1u64 << top.len()) {
             let assign: Assign = top
@@ -3273,6 +3678,17 @@ impl<'m> ProcCompiler<'m> {
                     let field = outcome_field(&cb.outcome);
                     block.insert(0, SNode::Hear { field, from });
                 }
+                // A run fed by the outbox about the tracked row is for one
+                // of its messages a committed transaction wrote.
+                if self.delivered_here(&assign) {
+                    block.insert(
+                        0,
+                        SNode::Hear {
+                            field: DELIVERED.into(),
+                            from: Heard::Delivered,
+                        },
+                    );
+                }
                 entries.push(self.flatten(&block, END, None));
             }
         }
@@ -3286,7 +3702,15 @@ impl<'m> ProcCompiler<'m> {
         let effects = self.stmts.iter().any(|s| {
             matches!(
                 s.kind,
-                StmtKind::Create { .. } | StmtKind::Write { .. } | StmtKind::Havoc
+                StmtKind::Create { .. }
+                    | StmtKind::Write { .. }
+                    | StmtKind::Havoc
+                    | StmtKind::Child { .. }
+                    | StmtKind::Event { .. }
+                    | StmtKind::Message
+                    | StmtKind::Claim { .. }
+                    | StmtKind::CountHavoc { .. }
+                    | StmtKind::MsgHavoc
             )
         });
         if self.mode.promise && !effects {
@@ -3428,8 +3852,21 @@ impl<'m> ProcCompiler<'m> {
                         StmtKind::Havoc if !promise => {
                             used.insert(KNOWN.to_owned());
                         }
+                        StmtKind::Child { counter } if self.stmts[*stmt].in_tx => {
+                            used.insert(pend_field(*counter));
+                        }
+                        StmtKind::Event { key: Some(e), .. } => e.fields(&mut used),
+                        StmtKind::Claim { .. } => {
+                            used.insert(DELIVERED.to_owned());
+                        }
                         _ => {}
                     },
+                    Micro::Hear {
+                        from: Heard::Delivered,
+                        ..
+                    } => {
+                        used.insert(DELIVERED.to_owned());
+                    }
                     _ => {}
                 }
             }
@@ -3439,7 +3876,8 @@ impl<'m> ProcCompiler<'m> {
         for stmt in &mut self.stmts {
             if let StmtKind::Read { field, .. }
             | StmtKind::ReadMany { field, .. }
-            | StmtKind::Write { field, .. } = &mut stmt.kind
+            | StmtKind::Write { field, .. }
+            | StmtKind::Claim { field } = &mut stmt.kind
                 && field.as_ref().is_some_and(|f| !used.contains(f))
             {
                 *field = None;
@@ -3476,6 +3914,11 @@ impl<'m> ProcCompiler<'m> {
                     // A word no test reads changes nothing, and an honest
                     // callback that waits for the provider only removes
                     // behaviours: both left out.
+                    // A delivery stays: the run needs a message to exist.
+                    Micro::Hear {
+                        from: Heard::Delivered,
+                        ..
+                    } => true,
                     Micro::Hear { field, .. } => used.contains(field),
                     _ => true,
                 });
@@ -3509,6 +3952,10 @@ impl<'m> ProcCompiler<'m> {
                     FieldKind::Id
                 } else if self.slots.values().any(|(f, _)| *f == name) {
                     FieldKind::Slot
+                } else if name == DELIVERED {
+                    FieldKind::Msg
+                } else if name.starts_with("pend") {
+                    FieldKind::Pend
                 } else if self.heard.values().any(|f| *f == name) || name.starts_with("o_") {
                     FieldKind::Outcome
                 } else if self.inputs.values().any(|(f, _)| *f == name) {
@@ -3632,7 +4079,11 @@ fn in_units(e: &Expr, unit: Unit) -> Expr {
         ),
         other => other.clone(),
     };
+    // A count (of rows, of calls) is a number of things, never an amount in
+    // units: neither it nor what it is compared with is scaled.
+    let counted = |t: &Term| matches!(t, Term::Count { .. } | Term::Calls { .. });
     match e {
+        Expr::Cmp { left, right, .. } if counted(left) || counted(right) => e.clone(),
         Expr::Cmp { left, op, right } => Expr::Cmp {
             left: term(left),
             op: *op,
@@ -3651,6 +4102,13 @@ fn in_units(e: &Expr, unit: Unit) -> Expr {
 pub fn promise_fits(e: &Expr, unit: Unit) -> bool {
     use crate::ir::Term;
     match e {
+        Expr::Cmp { left, right, .. }
+            if [left, right]
+                .iter()
+                .any(|t| matches!(t, Term::Count { .. } | Term::Calls { .. })) =>
+        {
+            true
+        }
         Expr::Cmp { left, right, .. } => [left, right].into_iter().all(|t| match t {
             Term::Int(n) => unit.int(*n).is_some(),
             Term::Dec { dec } => unit.dec(dec).is_some(),
@@ -3859,6 +4317,24 @@ fn writes_related(block: &[SNode]) -> bool {
             .iter()
             .chain(tracked.iter().flat_map(|(_, _, b)| b))
             .any(|b| writes_related(&b.nodes)),
+        SNode::Throw | SNode::Hear { .. } => false,
+    })
+}
+
+/// Whether a block makes a call a promise counts.
+fn calls(block: &[SNode]) -> bool {
+    block.iter().any(|n| match n {
+        SNode::Stmt(s) => matches!(s.kind, StmtKind::Event { .. }),
+        SNode::If {
+            then, otherwise, ..
+        } => calls(then) || calls(otherwise),
+        SNode::Loop {
+            untracked, tracked, ..
+        } => untracked
+            .iter()
+            .chain(tracked.iter().flat_map(|(_, _, b)| b))
+            .any(|b| calls(&b.nodes)),
+        SNode::Tx { body, .. } => calls(body),
         SNode::Throw | SNode::Hear { .. } => false,
     })
 }
