@@ -1,0 +1,343 @@
+{
+  "ir": 13,
+  "entities": [
+    {
+      "name": "Job",
+      "status": {
+        "field": "status",
+        "enum": "JobStatus",
+        "at": "prisma/schema.prisma:22:3"
+      },
+      "default": "QUEUED",
+      "terminal": [
+        "DONE"
+      ],
+      "generated": [
+        "id"
+      ],
+      "states": [
+        {
+          "name": "QUEUED",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "RUNNING",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "RETRY",
+          "at": "prisma/schema.prisma:13:3"
+        },
+        {
+          "name": "CANCELLED",
+          "at": "prisma/schema.prisma:14:3"
+        },
+        {
+          "name": "FAILED",
+          "at": "prisma/schema.prisma:15:3"
+        },
+        {
+          "name": "DONE",
+          "at": "prisma/schema.prisma:16:3"
+        }
+      ],
+      "fields": [
+        {
+          "name": "cancellations",
+          "at": "prisma/schema.prisma:26:3"
+        }
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "JobsController.enqueue",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /jobs"
+      },
+      "at": "src/jobs/jobs.controller.ts:17:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Job",
+          "status": {
+            "default": true
+          },
+          "set": {
+            "cancellations": 0
+          },
+          "at": "src/jobs/jobs.service.ts:10:12",
+          "via": [
+            "src/jobs/jobs.controller.ts:18:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "JobsController.start",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /jobs/:id/start"
+      },
+      "at": "src/jobs/jobs.controller.ts:22:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Job",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "QUEUED",
+              "RETRY"
+            ]
+          },
+          "to": "RUNNING",
+          "on_no_match": "noop",
+          "at": "src/jobs/jobs.service.ts:15:27",
+          "via": [
+            "src/jobs/jobs.controller.ts:23:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "JobsController.finish",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /jobs/:id/finish"
+      },
+      "at": "src/jobs/jobs.controller.ts:27:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Job",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "RUNNING"
+            ]
+          },
+          "to": "DONE",
+          "on_no_match": "noop",
+          "at": "src/jobs/jobs.service.ts:26:24",
+          "via": [
+            "src/jobs/jobs.controller.ts:28:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "JobsController.fail",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /jobs/:id/fail"
+      },
+      "at": "src/jobs/jobs.controller.ts:32:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Job",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "RUNNING",
+              "CANCELLED"
+            ]
+          },
+          "to": "FAILED",
+          "on_no_match": "noop",
+          "at": "src/jobs/jobs.service.ts:42:27",
+          "via": [
+            "src/jobs/jobs.controller.ts:33:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "JobsController.cancel",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /jobs/:id/cancel"
+      },
+      "at": "src/jobs/jobs.controller.ts:37:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Job",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "QUEUED",
+              "RUNNING",
+              "RETRY"
+            ]
+          },
+          "to": "CANCELLED",
+          "set": {
+            "cancellations": {
+              "add": 1
+            }
+          },
+          "on_no_match": "noop",
+          "at": "src/jobs/jobs.service.ts:53:29",
+          "via": [
+            "src/jobs/jobs.controller.ts:38:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "JobsController.retry",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /jobs/:id/retry"
+      },
+      "at": "src/jobs/jobs.controller.ts:42:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Job",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "FAILED"
+            ]
+          },
+          "match": [
+            {
+              "field": "cancellations",
+              "op": "=",
+              "value": 0
+            }
+          ],
+          "to": "RETRY",
+          "on_no_match": "noop",
+          "at": "src/jobs/jobs.service.ts:69:28",
+          "via": [
+            "src/jobs/jobs.controller.ts:43:12"
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "promises": [
+    {
+      "name": "starts-only-from-the-queue",
+      "entity": "Job",
+      "kind": "step",
+      "at": "anabasis.promises.ts:7:1",
+      "holds": {
+        "or": [
+          {
+            "cmp": [
+              {
+                "field": "status",
+                "row": "before"
+              },
+              "=",
+              {
+                "field": "status",
+                "row": "after"
+              }
+            ]
+          },
+          {
+            "cmp": [
+              {
+                "field": "status",
+                "row": "after"
+              },
+              "!=",
+              "RUNNING"
+            ]
+          },
+          {
+            "and": [
+              {
+                "or": [
+                  {
+                    "cmp": [
+                      {
+                        "field": "status",
+                        "row": "before"
+                      },
+                      "=",
+                      "QUEUED"
+                    ]
+                  },
+                  {
+                    "cmp": [
+                      {
+                        "field": "status",
+                        "row": "before"
+                      },
+                      "=",
+                      "RETRY"
+                    ]
+                  }
+                ]
+              },
+              {
+                "not": {
+                  "ever": {
+                    "cmp": [
+                      {
+                        "field": "status"
+                      },
+                      "=",
+                      "CANCELLED"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "cancelled-never-done",
+      "entity": "Job",
+      "at": "anabasis.promises.ts:17:1",
+      "holds": {
+        "or": [
+          {
+            "cmp": [
+              {
+                "field": "status"
+              },
+              "!=",
+              "DONE"
+            ]
+          },
+          {
+            "not": {
+              "ever": {
+                "cmp": [
+                  {
+                    "field": "status"
+                  },
+                  "=",
+                  "CANCELLED"
+                ]
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "uncovered": []
+}

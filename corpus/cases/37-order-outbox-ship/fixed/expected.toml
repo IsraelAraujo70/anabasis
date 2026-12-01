@@ -1,0 +1,27 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+why = "Both status writes are guarded by PENDING."
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user.order-ships-once]
+verdict = "holds"
+why = """
+It holds because of the outbox: `markPaid` moves the order out of PENDING once, so one `order.paid` row exists per order, and every delivery of it carries the same id, which the marker lets through once. With the consumer modeled free (no `delivers` line), a delivery may carry any id for any order, and this twin breaks the promise at src/shipping/order-paid.consumer.ts:26 exactly like the buggy one; the scenario shows that on Postgres too."""

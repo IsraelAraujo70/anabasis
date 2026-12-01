@@ -33,7 +33,7 @@ row; a write that leaves the status as it was is not one, and neither is a
 | Promise | Holds when |
 |---|---|
 | `terminal-is-final` | No transition leaves a terminal status. |
-| `transition-is-guarded` | Each status write, on its own, enforces where it starts from: its `where` constrains `status`, or it runs in a transaction that took a lock (`FOR UPDATE`, advisory) before the read whose status the code tested. Checked on the code alone, write by write: it asks whether a guard is there, not whether other writers respect the same lock. That second question belongs to `no-stale-transition`. |
+| `transition-is-guarded` | Each status write, on its own, enforces where it starts from: its `where` constrains `status`, or it runs in a transaction that took a lock (`FOR UPDATE`, an advisory lock: a `row` or `key` lock in the IR) before the read whose status the code tested. Checked on the code alone, write by write: it asks whether a guard is there, not whether other writers respect the same lock. That second question belongs to `no-stale-transition`. |
 | `no-stale-transition` | When a transition lands, the status still satisfies every condition on it that the code tested on the way there. A write that reads PENDING, tests "PENDING or PAID" and lands on PAID is fine; one that lands on SHIPPED is stale. This is how "two concurrent executions do not take the same record to different states" is decided. Checked over every interleaving. |
 | `no-dead-state` | Every status is reachable, and every non-terminal status has a transition out. |
 | `follows-transition-table` | When the code declares a `*_PREDECESSORS` table, every transition it can make is in it. |
@@ -57,6 +57,27 @@ committed row breaking them ([how they are checked](../docs/model.md#user-promis
 | `07-subscription-pause` | subscription billing | `pause()` stamps `pausedAt` but never sets PAUSED | no-dead-state | a paused customer is invoiced |
 | `08-stock-oversell` | inventory, on a model with no status | `reserve` reads the stock, tests it and decrements in three statements | `stock-never-negative` (user) | two reservations of the last unit leave the stock at -1 |
 | `09-wallet-close-deposit` | wallet | `close` tests a zero balance on a read and writes CLOSED in another statement | `closed-wallet-is-empty` (user), transition-is-guarded | a deposit lands in between: a closed wallet keeps the money |
+| `20-order-cas-webhook` | order fulfilment webhooks | the webhook writes by `id` alone after testing the status it read; the fix is a compare-and-set on that status | terminal-is-final, transition-is-guarded, no-stale-transition, follows-transition-table | a cancel commits while the shipping webhook is held after its read: a cancelled order ships |
+| `21-payment-provider-ref` | payment provider webhook | the webhook finds the payment by our id, not by `providerRef`, which only the request's last write sets | terminal-is-final, no-stale-transition | `charge.succeeded` beats the answer to `charge`: the late PROCESSING write lands on PAID |
+| `22-order-uuidv7` | order fulfilment, ids made with `uuidv7()` | read-then-write with no lock, as case 02 | terminal-is-final, transition-is-guarded, no-stale-transition | a cancelled order ships; the fixed twin's lock needs the app-made id to count as generated |
+| `23-order-mapper` | order fulfilment through a domain mapper | the same race, with every guard on `OrderMapper.toDomain(row)` | terminal-is-final, transition-is-guarded, no-stale-transition | a cancelled order ships; the fixed twin needs the mapper followed |
+| `24-ledger-entry-type` | ledger lines with a `type` enum, on a model with no status | `bookFee` reads, tests and increments in three statements | `fee-booked-at-most-once` (user, over `type`) | a call and its retry book the fee of one debit twice |
+| `25-order-ambient-tx` | orders through repositories on an ambient client | the stock is read and tested before `runInTx` opens the transaction that locks the row | `stock-never-negative` (user) | two orders for the last unit leave the stock at -1 |
+| `26-payment-provider-catch` | payment provider call in a `try` | the catch writes FAILED by id, with no status in the `where` | terminal-is-final, transition-is-guarded, no-stale-transition | the webhook settles PAID while the call times out; the catch overwrites it and voids a paid charge |
+| `27-wallet-decimal` | wallet, `Decimal(19,4)` balance | `withdraw` tests `balance.lt(amount)` in one transaction and decrements in another | `balance-never-negative` (user) | two withdrawals of the whole balance leave it at -10.5000 |
+| `28-booking-seats` | seat holds for a show, several rows per entity | `hold` looks for an active hold of the seat and creates one in two statements, with no lock | `one-active-hold-per-seat` (user, over two rows) | two holds of one seat both find none: the seat has two active holds |
+| `35-job-step-history` | job queue with attempts | `retry` revives a FAILED job without asking whether it was cancelled (the worker's stop report took it CANCELLED -> FAILED) | `starts-only-from-the-queue` (user, a step), `cancelled-never-done` (user, history) | a cancelled job runs again and finishes DONE |
+| `36-workflow-plan` | workflow plan | `finish` creates the steps of `NEXT_STEPS[type]` whatever the outcome | `no-dependents-before-done` (user) | a failed or retried step leaves a dependent step a worker can claim |
+| `37-order-outbox-ship` | order paid, outbox, Kafka shipping consumer | the consumer books a parcel on every delivery, with no processed-message marker | `order-ships-once` (user) | the connector delivers the one `order.paid` row twice: two parcels. A message the outbox did not write ships the order again on both twins, so only the outbox link makes the fix correct |
+| `38-job-paid-call` | BullMQ job calling a billed geocoding API | the claim also accepts RUNNING jobs, to pick up stalled ones | `one-paid-call-per-attempt` (user) | BullMQ hands the job to a second worker while the first is on it: two billed calls in attempt 0 |
+| `39-payment-honest-provider` | card gateway with store credit, declared provider | `checkout` takes a charge with no answer (a timeout) for a decline and gives the store credit back | `no-credit-back-for-a-charged-card` (user, under `assume(gateway, 'honest')`) | the gateway charged the card and lost its answer: the customer paid and keeps the credit |
+| `40-job-lease` | job queue with redelivery | `take` takes a running job over without reading the clock, `finish` writes without the delivery's fencing token | `job-lease/after-expiry`, `job-lease/fenced` (user, a `lease`) | a redelivery inside the lease takes the job over; a worker that lost its lease overwrites the result |
+| `42-cegar-voucher-top-up` | gift voucher with a balance limit | `topUp` commits the increment, then tests the limit and undoes the excess with a second write | `balance-within-limit` (user) | another session reads 7 on a voucher limited to 5; the fixed twin, which tests inside the transaction and rolls back, was a false alarm before refinement (#24) |
+| `29-ledger-double-post` | payment ledger, provider webhook | `payment.failed` matches a payment already FAILED and writes a reversal on every delivery that matched | `at-most-one-reversal`, `reversals-within-amount` (user, over related rows) | a redelivered failure gives the money back twice |
+| `30-job-batch-complete` | job batches | the settle counts the jobs and completes the batch in another statement, while adding a job reads the batch with a plain read | `completed-batch-has-only-done-jobs` (user, over related rows) | a job joins a batch that is being completed: a COMPLETED batch with a PENDING job |
+| `31-transfer-lock-parent` | transfer split into payouts | a payout credits itself, sums the transfer's payouts and rolls back when over, with no lock on the transfer | `payouts-within-amount` (user, over related rows) | two payouts both sum before either commits: more paid out than received |
+| `33-job-queue-paused` | job queue with a pause | the claim's `where` does not ask the job's queue to be ACTIVE | `paused-queue-runs-nothing` (user) | a job enqueued into a paused queue is claimed and runs |
+| `34-job-claim-parent-filter` | job queue with a pause | the same claim; the pause counts the running jobs from a `findMany` in memory | `no-job-runs-in-a-paused-queue` (user, `promise<Job & { queue: Queue }>`) | a job runs in a paused queue |
 | `41-payment-failed-refunded` | payment declined by the provider | FAILED and its refund written in two autocommit statements | `failed-payment-is-refunded` (user, quiescent), `failed-payment-gets-refunded` (user, eventually) | the run dies between the writes: a failed payment never gets its credit back, even when the provider redelivers |
 
 Between them the cases use every pattern of the v1 table: `update`,
@@ -67,7 +88,11 @@ webhooks, a Kafka consumer, a BullMQ processor and crons; and one raw SQL write
 that v1 does not model exactly. Cases 08 and 09 add counters: `increment` and
 `decrement`, a numeric filter in a write's `where`, tests of a read's field
 and of inputs, a model with no status, and a promise over the status and a
-number together.
+number together. Case 36 adds constant lookup tables indexed by an input and
+by a field of a read, and a loop over the array one of them returns.
+number together. Case 40 adds time: a lease (`lease<Job>(...)`), `new Date()`
+and `Date.now()` as reads of a clock, a wait tested against a stamp a read
+saw, and a scenario that moves the clock the code reads by hand.
 
 ## How the scenarios work
 

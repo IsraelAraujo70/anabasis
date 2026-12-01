@@ -2,7 +2,7 @@
 //! are ids, names are structured, early exits are still there, and nothing
 //! has been pruned yet. `finalize` turns it into `ir::Op`.
 
-use crate::ir::{CmpOp, CreateStatus, Loc, OnNoMatch, To, Where};
+use crate::ir::{CmpOp, CreateStatus, Isolation, Loc, OnNoMatch, To, Where};
 
 pub type BindId = usize;
 pub type ExitId = u32;
@@ -47,22 +47,36 @@ impl Name {
     }
 }
 
-/// An integer as the extractor knows it.
+/// An integer as the extractor knows it, or, for a time field, the clock
+/// or no instant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IVal {
     Int(i64),
+    /// A literal that is not an integer, exact.
+    Dec(crate::ir::Dec),
     Name(Name),
+    /// `a + b`, exact (never with `Unknown` inside).
+    Plus(Box<[IVal; 2]>),
+    /// `a - b`, exact (never with `Unknown` inside).
+    Minus(Box<[IVal; 2]>),
+    /// A value of a tracked enum field.
+    Label(String),
     Unknown,
+    /// The instant the clock gives when the statement runs.
+    Now,
+    /// No instant (`null`).
+    Null,
 }
 
 impl IVal {
     fn binds(&self, out: &mut Vec<BindId>) {
-        if let IVal::Name(Name {
-            root: Root::Bind(b),
-            ..
-        }) = self
-        {
-            out.push(*b);
+        match self {
+            IVal::Name(Name {
+                root: Root::Bind(b),
+                ..
+            }) => out.push(*b),
+            IVal::Plus(ab) | IVal::Minus(ab) => ab.iter().for_each(|v| v.binds(out)),
+            _ => {}
         }
     }
 }
@@ -105,11 +119,30 @@ pub enum ICond {
         states: Vec<String>,
     },
     Matched(BindId),
+    /// At least `ms` milliseconds passed since the instant a time field of a
+    /// read holds (`stamp`), by a clock read after the last statement.
+    Elapsed {
+        stamp: Name,
+        ms: i64,
+    },
     /// Two integers compare so; never `IVal::Unknown`.
     Cmp {
         left: IVal,
         op: CmpOp,
         right: IVal,
+    },
+    /// What a provider said (an answer bind, or a callback's outcome input)
+    /// is in / not in `outcomes`; `None` is no answer.
+    Outcome {
+        value: Name,
+        negated: bool,
+        outcomes: Vec<Option<String>>,
+    },
+    /// Some row of the list a `findMany` returned has its status in
+    /// `states`.
+    Some {
+        list: BindId,
+        states: Vec<String>,
     },
     Not(Box<ICond>),
     And(Vec<ICond>),
@@ -124,7 +157,14 @@ impl ICond {
     pub fn binds(&self, out: &mut Vec<BindId>) {
         match self {
             ICond::Opaque => {}
-            ICond::Status { bind, .. } | ICond::Matched(bind) => out.push(*bind),
+            ICond::Status { bind, .. } | ICond::Matched(bind) | ICond::Some { list: bind, .. } => {
+                out.push(*bind)
+            }
+            ICond::Elapsed { stamp: name, .. } | ICond::Outcome { value: name, .. } => {
+                if let Root::Bind(b) = name.root {
+                    out.push(b);
+                }
+            }
             ICond::Cmp { left, right, .. } => {
                 left.binds(out);
                 right.binds(out);
@@ -158,6 +198,18 @@ pub struct Site {
     pub via: Vec<Loc>,
 }
 
+/// A write's filter on a row of another entity it relates to by a foreign
+/// key: see `ir::Related`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct IRelated {
+    pub entity: usize,
+    /// The foreign key of the written row the filter goes through.
+    pub fk: String,
+    pub row: IRow,
+    pub filter: Where,
+    pub matches: Vec<(String, CmpOp, IVal)>,
+}
+
 #[derive(Debug, Clone)]
 pub enum IOp {
     Create {
@@ -165,12 +217,18 @@ pub enum IOp {
         status: CreateStatus,
         /// Every tracked numeric field of the new row.
         set: Vec<(String, IVal)>,
+        /// For an outbox row: text fields a delivery filters on, set to a literal.
+        tags: Vec<(String, String)>,
         site: Site,
     },
     Read {
         entity: usize,
         row: IRow,
         filter: Where,
+        /// Comparisons on tracked numeric fields and relations.
+        matches: Vec<(String, CmpOp, IVal)>,
+        /// The whole filter is in `filter` and `matches`.
+        exact: bool,
         bind: BindId,
         on_no_match: OnNoMatch,
         site: Site,
@@ -178,6 +236,19 @@ pub enum IOp {
     ReadMany {
         entity: usize,
         filter: Where,
+        matches: Vec<(String, CmpOp, IVal)>,
+        /// The whole filter is in `filter` and `matches`.
+        exact: bool,
+        bind: BindId,
+        site: Site,
+    },
+    /// `count` or `aggregate({ _sum })` whose whole filter is in `filter`
+    /// and `matches`; `bind` is the number.
+    Aggregate {
+        entity: usize,
+        filter: Where,
+        matches: Vec<(String, CmpOp, IVal)>,
+        sum: Option<String>,
         bind: BindId,
         site: Site,
     },
@@ -188,6 +259,12 @@ pub enum IOp {
         matches: Vec<(String, CmpOp, IVal)>,
         to: Option<To>,
         set: Vec<(String, IUpdate)>,
+        /// The `set_later` candidates of the entity it gives a value.
+        sets: Vec<String>,
+        /// A compare-and-set against the status this read saw.
+        same_as: Option<BindId>,
+        /// Filters on related rows (`queue: { status: ACTIVE }`).
+        related: Vec<IRelated>,
         on_no_match: OnNoMatch,
         bind: BindId,
         site: Site,
@@ -195,14 +272,16 @@ pub enum IOp {
     LockRow {
         entity: usize,
         row: IRow,
+        /// It throws when it finds no row (`update`).
+        throws: bool,
         site: Site,
     },
-    LockAdvisory {
+    LockKey {
         key: IKey,
         site: Site,
     },
     Tx {
-        isolation: String,
+        isolation: Isolation,
         wrapper: Option<String>,
         site: Site,
         body: Vec<IOp>,
@@ -224,6 +303,27 @@ pub enum IOp {
     },
     Havoc {
         entity: usize,
+        site: Site,
+    },
+    /// A call that asks a provider about a row; `bind` is its answer.
+    Ask {
+        provider: String,
+        row: IRow,
+        bind: BindId,
+        site: Site,
+    },
+    /// An insert of one row of `model` (a schema model name) that skips a
+    /// duplicate of its unique fields `key`; `bind` says whether it inserted.
+    Claim {
+        model: String,
+        key: Vec<(String, Option<Name>)>,
+        bind: BindId,
+        site: Site,
+    },
+    /// A call to a function a promise counts the calls of.
+    Call {
+        target: String,
+        args: Vec<(String, IVal)>,
         site: Site,
     },
     /// `return`, `break` or `continue`: leaves the frame, switch or loop
@@ -311,4 +411,62 @@ pub fn eliminate_exits(block: Vec<IOp>, target: ExitId) -> Vec<IOp> {
         }
     }
     out
+}
+
+/// The one transaction in `ops`, when every other operation around it is a
+/// branch, throw or exit that reaches no database statement; else `ops`.
+pub fn only_transaction(ops: Vec<IOp>) -> Result<IOp, Vec<IOp>> {
+    fn plain(op: &IOp) -> bool {
+        match op {
+            IOp::Throw { .. } | IOp::Exit(_) => true,
+            IOp::If {
+                then, otherwise, ..
+            } => then.iter().chain(otherwise).all(plain),
+            _ => false,
+        }
+    }
+    fn find(ops: &[IOp], count: &mut usize) -> bool {
+        for op in ops {
+            match op {
+                IOp::Tx { .. } => *count += 1,
+                IOp::If {
+                    then, otherwise, ..
+                } => {
+                    for side in [then, otherwise] {
+                        for op in side {
+                            if matches!(op, IOp::Tx { .. }) {
+                                *count += 1;
+                            } else if !plain(op) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                op if plain(op) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+    let mut count = 0;
+    if !find(&ops, &mut count) || count != 1 {
+        return Err(ops);
+    }
+    let mut ops = ops;
+    fn take(ops: &mut Vec<IOp>) -> Option<IOp> {
+        if let Some(i) = ops.iter().position(|op| matches!(op, IOp::Tx { .. })) {
+            return Some(ops.swap_remove(i));
+        }
+        for op in ops.iter_mut() {
+            if let IOp::If {
+                then, otherwise, ..
+            } = op
+                && let Some(tx) = take(then).or_else(|| take(otherwise))
+            {
+                return Some(tx);
+            }
+        }
+        None
+    }
+    take(&mut ops).ok_or(ops)
 }

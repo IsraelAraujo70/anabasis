@@ -17,7 +17,7 @@ export async function compile(
   metadata: ModuleMetadata,
   prismaService: Type,
   prisma: { $disconnect(): Promise<void> },
-  outsideWorld: ReadonlyArray<readonly [Type, unknown]> = [],
+  outsideWorld: ReadonlyArray<readonly [Type | string, unknown]> = [],
 ): Promise<App> {
   let builder = Test.createTestingModule(metadata).overrideProvider(prismaService).useValue(prisma);
   for (const [token, value] of outsideWorld) builder = builder.overrideProvider(token).useValue(value);

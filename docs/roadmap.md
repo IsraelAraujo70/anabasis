@@ -47,6 +47,14 @@ transition) fails conformance in a test.
 
 ## Next: v0.6, first contact with real code
 
+Status: in review ([`field-report.md`](field-report.md)). Four projects,
+every finding triaged. On modeled code, 27.8% of the flagged writes (19.4%
+of findings) are false alarms, one made by the abstraction; the target set
+from it (at most 20% of writes, none from the abstraction) is not met yet.
+The full check gives no verdict on any of the 57 entities within 120 s, so
+the next field run waits on the patterns the report ranks first (#57, #61,
+#64, #65), with a target of its own: a verdict on half the entities.
+
 The corpus is written by us. The biggest open question is how many false
 alarms and how much "not covered" anabasis gives on a backend it has never
 seen.
@@ -63,6 +71,26 @@ Done when: a public report (`docs/field-report.md`) with those numbers
 exists, and the false-alarm rate on those projects is known and below a
 target we set from the first run.
 
+Acceptance, in detail:
+
+- 3 to 5 projects, each with a permissive licence, status enums in Prisma,
+  concurrent writes to those statuses and an active upstream; the report
+  gives each one's URL, exact commit, licence and why it was picked. No
+  project code enters this repository.
+- `docs/field-test/` reproduces the run from scratch (`run.sh` clones each
+  project at its commit, adds the `anabasis.toml` written for it, extracts
+  and checks every entity within a time budget); the report says on what
+  machine and with what budget.
+- Per project: entities, processes, not-covered entries (and the distinct
+  locations, by pattern), each entity's verdicts, time and states, or that
+  the budget ran out.
+- Every finding is triaged as a real bug, a false alarm or an unsupported
+  pattern, in `docs/field-test/triage.tsv`, and the report gives the
+  false-alarm rate and a target derived from it.
+- Each unsupported pattern worth covering has an issue that starts with a
+  corpus case. A bug found in a project is a draft in the report, never an
+  issue or pull request upstream: a person confirms it first.
+
 ## v1.0, easy to adopt
 
 - Distribution: prebuilt binaries per platform on GitHub Releases,
@@ -78,7 +106,10 @@ target we set from the first run.
   Prisma model with a `status` enum, isolation uses Prisma's names, the
   `advisory` lock is Postgres'). Split each into a generic meaning plus what
   the NestJS, Prisma and Postgres adapters supply, with no change in any
-  corpus verdict. Cheap now, expensive after other adapters exist.
+  corpus verdict. Cheap now, expensive after other adapters exist. Done
+  when the acceptance list in [`plan.md`](plan.md#milestones) (IR v4) holds.
+  Status: done (IR v4; the generic IR and the three adapters are in
+  [`ir.md`](ir.md#adapters)).
 - Contributor path: `CONTRIBUTING.md` ("a new pattern enters with a corpus
   case"), issue templates for "unsupported pattern" and "false alarm",
   labels, and a few `good first issue` items.
@@ -86,6 +117,55 @@ target we set from the first run.
 Done when: a person outside the project installs it, adds the Action and
 gets a verdict on their repository without help, and the release is tagged
 `v1.0.0`.
+
+### Quickstart (#19)
+
+Status: done. The README quickstart runs on `examples/quickstart`; the
+`quickstart` CI job follows it from the README. It was seen failing in CI
+with the sample's bug fixed, and, running the same script on a copy of the
+repository, with a command broken, a step changed, the README's output out
+of date, a diff that no longer applies, a block left without a directive
+(fenced, indented or with tildes), a step still running when the budget
+ran out, and the budget exceeded.
+
+Acceptance:
+
+- The README has a quickstart that goes from installing anabasis to a
+  first verdict, then to a fix and a passing check, with the output a
+  person should see. Until distribution lands it installs with `cargo
+  install --path`; it switches to the release binaries then.
+- It runs on `examples/quickstart/`, a small NestJS + Prisma backend
+  written from scratch for it (not a corpus case) with one planted bug
+  that a built-in promise finds, and on a person's own project with the
+  same commands and their own path.
+- A CI job takes the quickstart's commands out of the README itself (not
+  a copy), runs them in order on a clean runner with no Rust cache, and
+  fails when a command fails, when the verdicts or the counterexample
+  differ from the output the README shows, or when the commands take
+  more than 10 minutes.
+- The job is seen failing before it is trusted: with the bug fixed in the
+  sample (no verdict to find), with a quickstart command broken, and with
+  the README's output out of date.
+
+### Contributor path (#21)
+
+Status: done. `CONTRIBUTING.md`, the "False alarm" and "Unsupported
+pattern" issue forms with their labels (`false-alarm`,
+`unsupported-pattern`, `triage`), and four `good first issue` items:
+#49, #50, #51, #52.
+
+Acceptance:
+
+- `CONTRIBUTING.md` says how to build, run the test suite and the corpus,
+  that a new pattern enters only with a corpus case (both twins,
+  `expected.toml`, hand-written `expected-ir.json`, a scenario on
+  Postgres), what tests must check (observable behaviour, a new rule seen
+  failing with it broken), and the clean-origin rule.
+- `.github/ISSUE_TEMPLATE` has a form for an unsupported pattern and one
+  for a false alarm, each asking for what triage needs (the code, the
+  `anabasis` output, the version), and the labels they apply exist.
+- At least three real `good first issue` items are open, each with what
+  to change, where, and how to know it is done.
 
 ### Distribution and the Action (#15, #16, #17)
 
@@ -130,6 +210,50 @@ and each gate is seen failing where it should: a missing platform binary
 refuses them), a buggy corpus case (the Action's step fails) and a shallow
 clone (the Action stops before checking).
 
+### Stable formats and SARIF: acceptance
+
+Status: done (#20, #18). How each format is versioned and how a report
+maps to SARIF is in [`formats.md`](formats.md).
+
+Versioned formats (#20):
+
+- every JSON document anabasis prints opens with a field named after the
+  format whose value is its version: `ir` in the IR (`extract`), `check`
+  in the report of `check --format json`, `conform` in the report of
+  `conform --format json`, `watch` on each line of `watch --format json`;
+- the rule for when a version goes up is written once
+  ([`formats.md`](formats.md)), and every bump is a `CHANGELOG.md` entry;
+- tests read each format from the real binary and check its version field
+  against the number the docs state, and each test is seen failing with the
+  field removed or its number changed;
+- `CHANGELOG.md` lists the changes since M0, from PRs #1 to #34 and the
+  decision table.
+
+SARIF (#18):
+
+- `check --format sarif` prints one SARIF 2.1.0 log; it exits as `check`
+  does (0, 1, 2);
+- each violation is a result at its TypeScript file:line (a status no run
+  reaches or leaves points at its line in `schema.prisma`), with the
+  counterexample in the message text and as a `codeFlow` (one per offending
+  transition), and every not-covered entry is a `warning` at its line;
+- nothing the text report shows is missing: every verdict (holds and n/a
+  too), note, slice size and unchanged entity is in the log, the whole JSON
+  report rides in the run's `properties`, and a test checks that every
+  location and every trace step of the JSON report appears in the results;
+- paths are relative to the root of the git repository holding the
+  project (to the project when there is none), so code scanning finds the
+  file; `--changed` with `--format sarif` is refused, since code scanning
+  would close the alerts of the entities left unchecked;
+- a note on an entity or a promise (a pass with limits) is a `note`
+  result, so code scanning shows it even when nothing is violated;
+- a test validates the log of every corpus case against the official
+  SARIF 2.1.0 schema, and is seen failing on a broken log;
+- a workflow runs `check --format sarif` on buggy corpus cases on every
+  pull request and uploads the logs with `github/codeql-action/upload-sarif`;
+  the violations show as code-scanning alerts, and as annotations on the
+  lines a pull request changes, on this repository's pull request.
+
 ## v1.x, the outside world and scale
 
 - Declared assumptions for providers, queues and webhooks ("may arrive
@@ -144,6 +268,105 @@ clone (the Action stops before checking).
 Done when: each item has its corpus case and the corpus stays at zero false
 alarms with the same verdicts on everystate and TLC.
 
+### Declared assumptions (#22)
+
+Status: done. Corpus case 39 (`39-payment-honest-provider`) gives its
+verdicts on everystate and TLC and its traces conform on Postgres; the
+reader, the extractor (IR v6) and the model follow the declarations; each
+new rule has a hand-written-IR test in `tests/model.rs` seen failing with
+the rule mutated; how it is modeled is in
+[`model.md`](model.md#providers-and-declared-assumptions).
+
+A provider, a queue or a webhook has no code to read. Without a
+declaration the model stays adversarial, as today: an answer or a
+callback may say anything, at any moment, any number of times. A
+declaration can only take behaviours away, so each one is an assumption
+the user states and the report repeats.
+
+Acceptance:
+
+- `anabasis.promises.ts` declares a provider and what it did with each
+  row, decided once: `const gateway = provider<Payment, 'PAID' |
+  'FAILED'>('gateway', ['PAID', 'FAILED'])`. That is the provider's
+  phantom state; the database does not hold it, and a promise may read it
+  (`gateway(p) !== 'PAID' || p.creditReturned === 0`).
+- `answers(gateway, GatewayClient.prototype.charge, (id) => ({ id }))`
+  says a function asks the provider about one row and returns one of its
+  outcomes or nothing (`undefined` or a throw: a timeout, after which the
+  provider may or may not have acted). `callback(gateway,
+  Webhook.prototype.handle, (e) => ({ row: { id: e.paymentId }, outcome:
+  e.status }))` says an entry point reports what the provider did with a
+  row; it may arrive twice, late and in any order, which needs no
+  declaration because it is what the model already does.
+- `assume(gateway, 'honest')`: an answer or a callback says only what the
+  provider has already done. Without it the provider is adversarial: its
+  phantom state still exists, but an answer or a callback may say any
+  outcome, whatever it did.
+- Every declaration is typed against the code: a renamed method, a row
+  field that is not on the model, an outcome the function cannot return
+  or a report that reads a field of the wrong type fails the project's
+  `tsc` (seen failing on case 39). What anabasis cannot read (a link whose
+  row or outcome is not a plain path of the arguments, a function no
+  entry point reaches, an entry point that is not a process) is an error
+  or a note at its file:line, never a silent assumption.
+- The model: the provider is an action of its own that takes the row's
+  phantom state from nothing to one outcome at any moment and never again;
+  an honest callback for the tracked row runs only after that, with that
+  outcome; an honest answer is that outcome or nothing. A promise that
+  names the provider keeps it in its slice; a slice whose processes link
+  to an honest provider keeps its phantom state too, and otherwise the
+  links stay adversarial, which only adds behaviours.
+- Case 39 gives its verdicts on everystate and TLC: the buggy twin (no
+  answer taken for a decline, credit given back) violates
+  `no-credit-back-for-a-charged-card` at the write that gives the credit
+  back; the fixed twin (no answer leaves the payment PENDING) holds; and
+  the fixed twin without `assume(gateway, 'honest')` is violated at the
+  same write by a forged FAILED, which a model test shows.
+- `conform` reads the corpus traces with the phantom state chosen at the
+  start and not observed: a trace conforms when some outcome explains
+  every answer and every callback it shows, so a fake provider in a test
+  that breaks its own declared honesty does not conform.
+- Each new rule (the decision made once, honest callbacks after the
+  decision, an honest answer that may be nothing, adversarial without the
+  assumption) has a hand-written-IR test in `tests/model.rs`, seen failing
+  with the rule mutated. The outbox and external calls as events (#45)
+  build on these declarations.
+
+#### Refinement (#24): acceptance
+
+Status: done for the range (#24). The check report went to v3 for the
+`refinements` it lists. How it works, and why it keeps the
+contract, in [`model.md`](model.md#refinement).
+
+- A user-promise violation that only an uncommitted value outside the
+  followed range raised is refined: the range computed values are followed
+  in widens (inputs and other chosen values keep theirs) and the promise is
+  checked again, at most `MAX_REFINEMENTS` (3) times. A refined verdict is
+  kept only from a model that stopped at no value; otherwise the unrefined
+  verdict is reported, with a note.
+- The report lists every refinement (range before and after, the
+  statements that asked for it), in text and JSON.
+- `docs/model.md` states the soundness argument: refinement removes only
+  the assumption that a run commits a value it holds, never a step of the
+  code.
+- Corpus case `42-cegar-voucher-top-up`: the fixed twin (a top-up checked
+  after its write and rolled back) was a false alarm on main, from the
+  range; it passes with one refinement, and the buggy twin (the excess
+  committed, then undone by a second write) stays violated at the same
+  line. Both reproduce on Postgres, and their traces conform.
+- `tests/model.rs`, hand-written IR: a value followed to its rollback (and
+  the non-transactional twin untouched),
+  a refined round that still stops (the unrefined verdict stands), the
+  cross-review's case (a stop on a value that keeps the promise must not
+  hide a later commit), and the limit. Each was seen failing with the rule
+  mutated: no refinement, refining every violation, the followed range
+  ignored, inputs widened with it, the limit off by one, keeping a round
+  that stopped.
+- Same verdicts and state counts on everystate and TLC.
+- Not in #24: reintroducing a filter the IR dropped. The IR does not keep
+  those filters; once it does (#28, #42), that refinement needs its own
+  corpus case (decision in `plan.md`).
+
 ### v1.x, richer promises and real-backend patterns
 
 Real NestJS + Prisma backends state their invariants over more than one row
@@ -157,6 +380,45 @@ neutral domain.
   locks on a parent row, enum discriminators (#36).
 - Ambient transactions through async-local storage, and catch paths around
   non-database calls (#37).
+  Acceptance for #37 (cases 25-order-ambient-tx and
+  26-payment-provider-catch). Status: done, in review; no new IR shape (an
+  ambient transaction is a `transaction` with `wrapper`, a catch path an
+  opaque `if`), so the IR stays v4:
+  - `[transactions] ambient` in `anabasis.toml` names the injected clients
+    that route each call to the transaction a wrapper keeps in async-local
+    storage. A configured wrapper whose callback takes no client
+    (`runInTx(async () => ...)`) is a `transaction` in the IR around every
+    statement its callback sends through an ambient client, however deep in
+    repositories; a statement through such a client outside any wrapper is a
+    plain statement, and one through the plain client inside the wrapper
+    runs outside the transaction and is havoc, as inside any transaction. A
+    wrapper called while one is open joins it. An ambient client handed to
+    code the extractor cannot read, and an ambient wrapper whose body opens
+    no `$transaction` the extractor can follow, are havoc with a not-covered
+    entry (`tests/unrecognized.rs`); so is any ambient wrapper whose body is
+    not `if (store.getStore()) return work(); return
+    prisma.$transaction((tx) => store.run(tx, work), options)` on a
+    store of its own file that nothing else enters (`docs/ir.md`).
+  - A `try/catch` whose `try` block reaches no database statement (no
+    Prisma call, no call to a function that makes one, no call that is
+    handed a client) and does not leave early is an `if` with an opaque condition whose `then` is the
+    catch body; the caught error is an unknown value. A `try` that can reach
+    the database keeps today's rule: havoc and a not-covered entry at the
+    `try`, unless the catch only rethrows. `tests/unrecognized.rs` holds a
+    `try` with a provider call and a database write, which stays havoc, a
+    guard inside a database-free `try` (it guards nothing: its throw goes to
+    the catch) and a catch write of a status the `try` reassigns (unknown).
+  - Case 25 gives `stock-never-negative` violated at the decrement in the
+    buggy twin (the stock read before `runInTx` opens) and holds in the
+    fixed twin (lock, read and decrement in it); case 26 gives
+    `terminal-is-final`, `transition-is-guarded` and `no-stale-transition`
+    violated at the catch's `FAILED` write with `PAID -> FAILED` in the
+    buggy twin, and every promise holds in the fixed twin. Both scenarios
+    reproduce the bug on Postgres and conform (M5); everystate and TLC
+    agree on verdicts and state counts.
+  - `tests/model.rs` pins the verdicts both IR shapes must give: a lock
+    taken after the read protects nothing the code tested, and a catch path
+    is one more branch after the read.
 - `Decimal` and fixed-point fields in promises (#38).
 - Bounded models with several rows per entity and foreign keys, with
   symmetry (#39, with #23).
@@ -166,7 +428,7 @@ neutral domain.
 - Promises about a step and about history (#43); constant lookup tables
   beyond transition tables (#44).
 - Outbox causality and external calls as events (#45, with #22); time and
-  leases (#46).
+  leases (#46, done).
 - A baseline of known findings, so CI fails only on new ones (#47).
 - Promises about what a run restores at its end, and about what happens
   eventually (#26).
@@ -237,6 +499,696 @@ Done when:
 
 Done when: every issue of the milestone is closed, the corpus stays at zero
 false alarms, and everystate and TLC agree on every model.
+
+#### Promises about a step and about history (#43)
+
+Status: done (IR v10; [how](model.md#steps-and-history)). Case 35 gives its
+verdicts on everystate and TLC, and its scenario's traces conform to their
+own twin's models.
+
+Two forms join `promise` in `anabasis.promises.ts`, typed by the
+`anabasis.d.ts` that `anabasis init` writes:
+
+```ts
+step<Job>('starts-only-from-the-queue', (before, after) =>
+  before.status === after.status || after.status !== JobStatus.RUNNING ||
+  ((before.status === JobStatus.QUEUED || before.status === JobStatus.RETRY) &&
+    !ever(before, (j) => j.status === JobStatus.CANCELLED)));
+promise<Job>('cancelled-never-done', (j) =>
+  j.status !== JobStatus.DONE || !ever(j, (past) => past.status === JobStatus.CANCELLED));
+```
+
+Acceptance:
+
+- `step<Row>(name, (before, after) => ...)` is checked on every step
+  that changes the committed row: `before` is the committed row before it,
+  `after` the committed row after it (a transaction is one step, at its
+  commit). Creating the row is not a step, and neither is a write that
+  changes nothing the promise's model holds, so a step promise must hold
+  when the row is the same before and after: the promises file refuses one
+  that may not, at its line (found by the cross-review: `after.version >
+  before.version` passed while a write of the status alone broke it). A
+  violation is at the step's statement.
+- `ever(row, (r) => e)` holds when `e` held on the committed row at some moment
+  since it was created, the present included; in a step, up to `before`. An
+  `ever` inside another is about the moments up to the one the outer looks
+  at, so "never came back to Y" is
+  `!(r.status === Y && ever(r, (p) => p.status !== Y && ever(p, (q) => q.status === Y)))`.
+  `e` is the same subset as a promise (status, `Int` fields, literals, `&&`,
+  `||`, `!`).
+- The model gets one boolean per distinct `ever`, per row, committed like
+  the status, and only in the model of a promise that uses it. A row nothing
+  creates starts with any history that agrees with its row (its past is
+  unknown), so a history promise cannot pass on a past the model made up.
+- A field a kept write's filter tests (`where: { cancellations: 0 }`) joins
+  the promise's model even when the promise does not name it, with the
+  writes of that field, until the set closes (backward slicing, step 2 of
+  [`plan.md`](plan.md#how-it-decides-what-matters)). Without it the fixed
+  twin of case 35 is a false alarm.
+- Anything else in a `step` or an `ever` (a call, a row from outside the
+  `ever` callback inside it) is an error at its file:line.
+- Corpus case `35-job-step-history`: the buggy twin breaks both promises
+  (at `start` and at `finish`, after cancel, the worker's stop report and a
+  retry that asks only for FAILED); the fixed twin, whose retry also asks
+  for no cancel, passes both; the same verdicts and state counts on
+  everystate and TLC; the scenario shows the path on Postgres, each twin's
+  trace conforms to its own models, and the buggy trace leaves the fixed
+  twin's model.
+- Every rule above has a hand-written-IR test in `tests/model.rs`, seen
+  failing with the rule mutated: `ever` remembers a status the row left, a
+  filter that decides a kept write joins the slice, `ever` in a step stops
+  before it, a create is not a step, the history is the committed rows, a
+  row nothing creates may have any past, `ever` nests, code the extractor
+  cannot follow may pass through any row.
+
+#### `Decimal` fields (#38)
+
+Status: in review (IR v9).
+
+**The abstraction: scaled integers.** A `Decimal(p, s)` column holds an
+integer number of `10^-s` units, and Postgres adds and subtracts such
+values exactly, with no rounding. So the model keeps each tracked
+`Decimal` field as that integer, with the same machinery as an `Int`: the
+range `[check] values` counts units, and is widened to the literals of the
+model. Prisma's `Decimal` with no `@db.Decimal` is `Decimal(65, 30)` on
+Postgres. Sign only was rejected: it cannot follow `balance.lt(amount)`
+followed by `{ decrement: amount }` (positive minus positive is any sign),
+so the fixed twin of case 27 would be a false alarm. Both (sign as a
+fallback when a literal does not fit the range) is left to refinement
+(CEGAR): one abstraction until a case needs two. Integers in a common unit
+add up across rows, which #40 needs for sums: a sum over rows of fields of
+one scale is a sum of integers in the same unit.
+
+Acceptance (all met on the pull request):
+
+- Corpus case `27-wallet-decimal`: the balance is a `Decimal(19, 4)`,
+  debits use `{ decrement: amount }` after a `balance.lt(amount)` test. The
+  buggy twin tests and debits in two transactions, the fixed one in one
+  transaction behind `FOR UPDATE`. `balance-never-negative` (`w =>
+  w.balance.gte(0)`) is violated at the buggy decrement and holds on the
+  fixed twin, on everystate and TLC, with the same number of states; its
+  scenario shows the balance at `-10.5000` and `0.0000` on Postgres, its
+  traces conform (M5) to their own twins, and the buggy trace is outside
+  the fixed model.
+- **IR v9.** A `Decimal` field a promise names is in `fields` with `"type":
+  "decimal"` and its `scale`; a literal that is not an integer is `{"dec":
+  "0.5"}`, exact; sums and differences are `{"plus": [a, b]}` and
+  `{"minus": [a, b]}` ([ir.md](ir.md#what-changed-from-v8-and-why)).
+- **Promises.** `.gt`, `.gte`, `.lt`, `.lte`, `.eq` and their long names
+  on a `Decimal` field, against a number, a decimal string (`'0.01'`) or
+  another field. Errors at file:line: a literal that is not a whole number
+  of the field's units, `>=` on a `Decimal`, a method on a field that is
+  not a `Decimal`, any other method, and a promise naming numbers of
+  different scales (its model counts one unit).
+- **Code.** `new Prisma.Decimal(x)` and `Prisma.Decimal(x)` are `x`; the
+  same comparisons are a `cmp`, `.isZero()` is `= 0`; `.isNegative()` and
+  `.isPositive()` stay opaque (Decimal.js calls `-0` negative, and the
+  model has one zero); `.plus` / `.add`, `.minus` / `.sub` and `.negated()`
+  are followed exactly; `data` and `where` on the field take a Decimal, a
+  decimal string or a number.
+- **Reported, never dropped.** `.mul`, `.div`, `.toDecimalPlaces` and any
+  other method, `Number(d)`, `multiply`: `"?"` with an `uncovered` entry
+  in a write, opaque in a test (`tests/unrecognized.rs`, the `Till`
+  controller of `fixtures/unrecognized-values`). A literal of the code that
+  is not a whole number of the model's unit is any value, named in a note.
+- **The grid is a bound, and said.** An input with more decimal places
+  than the column is rounded by Postgres when written, while a test in the
+  code sees it unrounded; the model does not follow that. Every report of
+  a decimal model says so, and `model.md` lists it with the passes that
+  are not proofs.
+- **Conform.** A trace writes a `Decimal` in fixed notation; conform reads
+  it into units exactly, and a value finer than the unit leaves the
+  verdict inconclusive, never rounded. It counts in the greatest common
+  divisor of the values the trace shows when every literal fits it (case
+  27's traces check in 0.35 s instead of 25 s).
+- **Model tests** in `tests/model.rs`, each seen failing with its rule
+  mutated: a decrement after a `.lt` test with and without `FOR UPDATE`;
+  integer and decimal literals in one unit; a literal finer than the unit;
+  `.plus` / `.minus` / `.negated()`; a `"?"` value; the unit note; conform
+  reading decimals exactly and never rounding.
+
+- **NaN and JavaScript comparisons** (from the cross-review). A Decimal may
+  be NaN and Postgres stores it: in a decimal model every number may be
+  NaN, Decimal.js comparisons with it are false, sums give it, and filters
+  compare it as Postgres does. Seen on Postgres: without an `isFinite`
+  test, the fixed twin's `withdraw(id, 'NaN')` left a NaN balance; both
+  twins now refuse it, and the scenario shows it. `<` and `===` on a
+  Decimal.js object are opaque.
+- **Columns finer than a millionth** (Prisma's default `Decimal(65, 30)`)
+  count millionths; `@db.Decimal` with no scale is an error in a promise.
+
+Left out: `new Decimal(x)` from the `decimal.js` package (only Prisma's
+re-export is read; a write using another one's value is `"?"` and
+reported), and `+` / `-` on `Int` values, which the same IR forms could
+carry.
+
+#### Several rows, foreign keys and symmetry (#39, #23)
+
+Status: done, in review (IR v8; how it works in
+[`model.md`](model.md#several-rows)). Case 28 gives its verdicts on both
+checkers, symmetry takes it from 1,060,410 to 20,592 states with 3 rows, and
+every new rule has its test. What changed from the list below while doing
+it: the row bound is one number for the model (`[check] rows`), not per
+entity; a create needs no name for its row (a relation read through another
+row is a function fixed for the behaviour); conform lists the model of a
+promise over two rows as not checked; case 30's numbers wait for #40, whose
+promises it needs.
+
+Today a model holds one row per entity, which is enough for promises about
+one row at a time. A promise that relates rows (two holds of one seat, the
+jobs of a batch, a row and the row its foreign key names) needs several rows
+in one model, and the rows cost states, so symmetry comes with it.
+
+Done when:
+
+- `[check] rows` in `anabasis.toml` (2 by default, `[entities.X] rows` per
+  entity) bounds the rows of each entity in a model that needs more than one;
+  a pass holds within it, as within the instance bound, and the report gives
+  the row bound of every model.
+- A promise with two parameters, `(a, b) => ...`, must hold for every two
+  different rows of its entity, and may compare their ids and foreign keys
+  (`a.seatId !== b.seatId`).
+- The IR carries the foreign keys a promise or a statement relates rows by
+  (a field, the entity it references), a model a tracked key references or a
+  row lock names is an entity (with no status and no fields, a row is present
+  or absent), a `create` names its new row, and a read whose whole filter the
+  IR keeps (keys, status, tracked fields) is exact: it finds a matching row
+  when one is committed (or its transaction wrote one) and nothing otherwise.
+- Locks on a row of another entity are modeled (the fixed twin of case 28
+  locks the show).
+- Symmetry: the concurrent runs of a process and the rows of an entity are
+  interchangeable, and the generator says so (`SYMMETRY`), with no event or
+  constant naming one of them. everystate and TLC give the same verdicts and
+  the same state counts with it.
+- The report says where a model's state space grew: per model, the distinct
+  states, the bounds (instances, rows, value range), whether symmetry was
+  used, and the process whose runs account for most states.
+- Case `28-booking-seats` gives the verdicts of its `expected.toml` (buggy:
+  `one-active-hold-per-seat` violated at the create; fixed: holds), with a
+  hand-written `expected-ir.json` per twin and its traces conforming (M5).
+- `docs/model.md` records the states of case 28 and of case 30
+  (`job-batch-complete`, #40) with 3 rows, with and without symmetry, on both
+  checkers.
+- Every new rule of the model (several rows, exact reads, keys, locks on
+  another entity's row, symmetry) has a hand-written-IR test in
+  `tests/model.rs`, seen failing with the rule mutated.
+
+Designed for, not built here: promises over related rows (count, sum, for
+all, exists, #40) are terms of the same `holds` grammar over the rows a key
+relates, which the model already holds; unique constraints (#41) are a
+statement that fails when it would duplicate a key tuple among the rows;
+filters on a related row (#42) are filter terms that go through a key
+(`seat.showId`).
+
+#### #44, constant lookup tables
+
+Status: done (case 36, `extract/lookup.rs`; how it reads in [`ir.md`](ir.md#constant-tables)).
+
+A module-level `const` typed `Record<K, V>` (or an object literal with only
+literal keys) whose values are statuses, enum members, numbers or arrays of
+them is read like a `*_PREDECESSORS` table is today, whatever its name. Done
+when all of these hold:
+
+- An index by a literal or an enum member (`NEXT_STEPS[StepType.FETCH]`)
+  folds to that key's value, as today for `SHIPMENT_PREDECESSORS[to]` with a
+  literal `to`.
+- An index by a value the model does not hold (an input, a field of a read
+  the IR does not track: `OUTCOME_STATUS[outcome]`, `NEXT_STEPS[step.type]`)
+  splits the run on the table's keys, one opaque branch per key, and folds
+  the rest of the run with that key's value. A later test of the looked-up
+  value (`status === StepStatus.DONE`) is then decided per branch; joining
+  the values instead loses the tie and raises a false alarm (the model test
+  `a_lookup_joined_over_its_values_loses_the_tie_and_false_alarms`).
+- A TypeScript type is no promise at run time, so an index may miss the
+  table: an input (`body.outcome`) adds a branch where the lookup is
+  `undefined`, and Prisma leaves a field set to `undefined` alone, so that
+  write sets no status. Only a key the database guarantees (a field typed by
+  a schema enum the table covers, like `step.type`) or a literal the table
+  has goes without that branch.
+- `for ... of` over a looked-up array runs once per element of that key's
+  value; `.length` of it is that value's length, an integer for promises.
+- A table the extractor cannot trust (a spread, a value that runs code,
+  changed in memory anywhere, directly or through an alias of one of its
+  arrays) is not split on: an index into it is unknown, and the statement
+  that uses it is `uncovered` with its file and line, as any value the
+  extractor cannot evaluate.
+- Corpus case `36-workflow-plan`: `finish` writes `OUTCOME_STATUS[outcome]`
+  and creates `NEXT_STEPS[step.type]`. The buggy twin creates them on any
+  outcome and breaks `no-dependents-before-done` (`status = DONE or
+  dependentsCreated = 0`, the one-row part of the promise); the fixed twin
+  creates them only on DONE and passes, with nothing uncovered, on
+  everystate and TLC with the same state counts. The whole promise, "every
+  step with a prerequisite has a DONE prerequisite", needs two rows and
+  waits on #39 and #40; the scenario checks it on Postgres meanwhile.
+
+#### Precision pack (#36)
+
+Status: done for compare-and-set, rows found only after a write,
+app-generated ids, mappers and enum discriminators (IR v7). Locks on a
+parent row wait for case `31-transfer-lock-parent` (#40).
+
+Each rule below turns correct code that anabasis reported as a false alarm
+(or havoc, or an error) into a precise model, and none may drop a behaviour
+the code has.
+
+| Case | Pattern | Before #36, on the fixed twin |
+|---|---|---|
+| `20-order-cas-webhook` | a write filtered by `status: current.status`, the status a read saw | filter dropped: every promise but `no-dead-state` violated |
+| `21-payment-provider-ref` | a webhook finds the row by `providerRef`, which only the request's last write sets | the lookup may hit before the write: PAID -> PROCESSING |
+| `22-order-uuidv7` | `id: uuidv7()` in the create's `data`, then `FOR UPDATE` by id | the id stops being generated: the lock may run before the row exists |
+| `23-order-mapper` | guards on `OrderMapper.toDomain(row)`, with the read in a variable or awaited inside the call | the read leaves the IR and the test is opaque; awaited inside the call, it becomes havoc |
+| `24-ledger-entry-type` | a promise that reads `type` (an enum that is not the status) as a discriminator | the promises file is an error |
+
+The parent-lock rule enters on `31-transfer-lock-parent`, which #40 writes;
+its count across rows stays #40's, as does the count of FEE rows in case 24.
+
+Done when:
+
+- **Compare-and-set.** A write whose `where` sets the status to a read's
+  status (`status: x.status`, also through `equals`) matches only while the
+  row still has the status that read saw; it is guarded for
+  `transition-is-guarded`, and for `no-stale-transition` it lands only on a
+  status the run's tests allowed. A read that may have found no row, or a
+  value that is not a read's status, keeps today's meaning (filter dropped).
+- **Set before found.** A unique field with no `@default` that no create
+  sets, and that no raw SQL or havoc may set, can name the tracked row only
+  after a committed write set it; until then a statement naming the row by
+  it misses. Any create, raw write or havoc that may set it removes the rule
+  for that field.
+- **App-generated ids.** A create whose `data` sets a unique field to a call
+  of a random id generator imported from a known package (`uuid`'s `v4` and
+  `v7`, `randomUUID` from `node:crypto` or `crypto`, `nanoid`, `ulid`,
+  `@paralleldrive/cuid2`'s `createId`), written in the `data` itself, keeps
+  the field in `generated`. Any other value (a variable, a time-based or
+  name-based UUID, a local helper) takes it off, as today.
+- **Mappers.** A plain function or static method with no database work
+  (`toDomain(row)`) is followed, so a field it copies keeps the read's
+  status and a guard on the mapped object is a guard on the read. A read
+  awaited inside the call's arguments is a read, not unawaited work. A
+  mapper that changes the field, or that the extractor cannot read, keeps
+  the value unknown.
+- **Parent locks.** `FOR UPDATE` on another model's row named through a
+  field of a read of the tracked row (`doc.folderId`) is the same lock for
+  every process that names it that way, and excludes them while held; a
+  parent named any other way protects nothing, as today.
+- **Enum discriminators.** A non-status enum field a promise names is
+  tracked: creates set it, reads and conditions test it (`===`, `!==`,
+  `includes`), a write's `where` may filter on it, and a write that sets it
+  is a step. A promise may compare it with a value of its enum.
+- Cases 20 to 24 give the verdicts of their `expected.toml` on everystate
+  and TLC with the same state counts, each with a hand-written
+  `expected-ir.json`; the extractor produces them; every fixed twin passes.
+- Each rule has a hand-written-IR test in `tests/model.rs` (sketched in phase
+  A, ignored until phase B) seen failing with the rule mutated, and an entry
+  in `tests/unrecognized.rs` for its fallback (a mapper that writes the
+  field, a generator the extractor does not know, a field a raw write sets).
+- Every scenario's traces conform to their own twin's models.
+
+#### Time and leases (#46)
+
+Status: done (IR v6; how it works in
+[`model.md`](model.md#leases)).
+
+A worker takes a job by writing the time into `leasedAt`; it owns the job for
+`LEASE_MS`, and a redelivery may take the job over only after that. The
+worker that lost the job must not write it any more, which the code enforces
+with a fencing token (`leaseToken`: the delivery attempt of the take that
+holds the lease, in the `where` of every later write). Case `40-job-lease`:
+the buggy twin takes a running job over without looking at the clock and
+finishes without the token; the fixed twin takes over only when `now >=
+leasedAt + LEASE_MS` and the delivery is newer than the lease, with the token
+it read in the take's `where`, and finishes with `where: { leaseToken }`.
+
+Acceptance, all met:
+
+- `anabasis.promises.ts` declares a lease with
+  `lease<Job>('job-lease', (j) => j.leasedAt, LEASE_MS)` (`ms` a literal or a
+  constant declared in the project; `anabasis init` writes its declaration,
+  so `tsc` checks the field). It gives two promises, reported and sliced like
+  any user promise:
+  - `job-lease/after-expiry`: a write of the clock into `leasedAt` on a row
+    whose lease another run holds lands only when `now >= leasedAt + ms`.
+    Taking a row nobody holds, and the holder renewing its own lease, are
+    fine;
+  - `job-lease/fenced`: a run whose lease another run took writes the row
+    no more (the lease is lost when it is taken over, not when it expires:
+    a worker past its lease that nobody replaced may still finish).
+- The clock is abstract and only moves forward. `new Date()` and
+  `Date.now()` are reads of it; a write of the clock into a time field stamps
+  the row. A test of a stamp read from the row against the clock plus a
+  constant the extractor can read (`Date.now() < j.leasedAt.getTime() +
+  LEASE_MS`, in any of its spellings) is modeled; the model only keeps, per
+  stamp, how many of the waits the code and the promise compare with have
+  passed since it, a level that time may raise and never lower.
+- Any other comparison of times (two stamps, a time from the request,
+  equality, scaling, a clock read before a statement that runs before the
+  comparison) is `"opaque"`, and a written instant other than the clock or
+  `null` is any instant, each with a not-covered entry at its file and line:
+  `tests/fixtures/unrecognized-times` holds one line per pattern, seen
+  failing with the rules broken.
+- Every required integer of the lease's entity is tracked, so the token a
+  takeover is fenced on is in the model although the promise does not name it.
+- On case 40 the buggy twin breaks `job-lease/after-expiry` at the takeover
+  and `job-lease/fenced` at the finish, the fixed twin breaks nothing, with
+  the same verdicts and state counts on everystate and TLC; the built-in
+  promises hold on both.
+- Every new rule has a hand-written-IR test in `tests/model.rs`, seen
+  failing with the rule mutated: a takeover that never reads the clock, a
+  fenced takeover after the wait (with the row's level tied to the stamp the
+  same step read), a wait tested on the read but not fenced (two
+  redeliveries), a finish without the token, and an opaque time test that
+  guards nothing.
+- Both scenarios of case 40 run on Postgres with the clock the code reads
+  moved by hand (`vi.useFakeTimers({ toFake: ['Date'] })`): a redelivery
+  inside the lease (buggy takes over, fixed refuses) and a worker coming
+  back after its lease was taken over (buggy overwrites the result, fixed
+  refuses); their traces conform to their own twin's models, and the buggy
+  trace is outside the fixed IR.
+- `conform` does not observe the time field's level (a trace has instants,
+  not when time passed); the rest of a step's values are observed as before.
+
+### Baseline of known findings (#47)
+
+Status: done. The file format and the reports are specified in
+[`formats.md`](formats.md#the-baseline-of-known-findings); this section
+keeps the design and the acceptance tests.
+
+A team adopting anabasis on a backend with findings it cannot fix at once
+still wants CI to fail on the next one. `anabasis.baseline.toml`, next to
+`anabasis.toml`, lists the findings the project accepts for now:
+
+```toml
+# Findings this project accepts for now: `anabasis check` exits 0 while no
+# other finding appears. Rewrite with `anabasis check --update-baseline`.
+baseline = 1
+
+[[finding]]
+promise = "terminal-is-final"
+entity = "Order"
+file = "src/orders/orders.service.ts"
+function = "OrdersService.ship"
+transition = "CANCELLED -> SHIPPED"
+reason = "ship takes a lock in the next release"   # optional, kept on rewrite
+
+[[finding]]
+promise = "transition-is-guarded"
+entity = "Order"
+file = "src/orders/orders.service.ts"
+function = "OrdersService.ship"
+
+[[finding]]
+promise = "no-dead-state"
+entity = "Booking"
+state = "AWAITING_PAYMENT"
+dead = "dead-end"                                   # or "unreachable"
+
+[[finding]]
+promise = "promise/closed-wallet-is-empty"          # a user promise, named as in SARIF
+entity = "Wallet"
+file = "src/wallets/wallets.service.ts"
+function = "WalletsService.close"
+```
+
+**How a finding is named.** One entry is one finding, with no line or
+column, so that code moving above it leaves it known:
+
+| Finding | Its name |
+|---|---|
+| a transition a write can make that breaks `terminal-is-final`, `no-stale-transition` or `follows-transition-table` | promise, entity, file, function, transition |
+| a write that constrains no status (`transition-is-guarded`) | promise, entity, file, function |
+| a dead status (`no-dead-state`) | promise, entity, status, `unreachable` or `dead-end` (not its line in the schema) |
+| a step that breaks a user promise | `promise/<name>`, entity, file, function |
+
+`function` is the chain of named functions that holds the write in the
+source (`Class.method`, `Class.method/inner`; `(top level)` for none), not
+the entry point: one write inlined into several entry points is one
+finding. A finding at code the extractor cannot follow (a not-covered
+entry at the same place) is named `opaque = true`, so an ordinary entry
+never accepts it and the file shows what such an entry accepts.
+The transition is part of the name, so accepting `CANCELLED -> SHIPPED` at a
+write does not accept `DELIVERED -> SHIPPED` at the same write. Entries
+count: two writes of the same name in one function need two entries, and
+the ones past the count, in source order, are new.
+
+**What `check` does with it.**
+
+- Each finding is `known` (an entry matches it) or `new`. The verdicts do
+  not change: a known violation is still `violated`.
+- Exit code: 0 when no finding is new (and no error), 1 when one is, 2 on an
+  error. Without the file, nothing changes.
+- An entry no finding matches is *no longer found* (the bug was fixed, or
+  the function renamed): listed in the report, and it does not fail the
+  check, so fixing a bug never breaks CI.
+- With `--changed`, entries about slices not checked are neither matched nor
+  stale.
+- A file of another version, an entry missing a field of its kind, or an
+  unknown promise is an error (exit 2) naming the file, never an empty
+  baseline.
+- Not-covered entries are not findings and stay out of the baseline: they
+  never failed the check.
+
+**`check --update-baseline`** runs a full check and rewrites the file: one
+entry per finding, sorted, keeping the `reason` of each entry that still
+matches, dropping the ones no longer found. It exits 0 when it wrote the
+file and refuses `--changed` (exit 2), since a partial check would drop the
+entries of what it did not check.
+
+**In the reports** (PR #53's formats; the JSON report goes from `check` 1 to
+2, an added field):
+
+- JSON: a top-level `baseline` with `file`, `known`, `new` (counts, one per
+  transition or finding) and `stale` (the entries no longer found, as in the
+  file); each transition of a write finding, and each other finding, has
+  `baseline: "known" | "new"`; every write finding and user finding carries
+  its `function`, baseline or not.
+- Text: each offending transition or write says `known` or `new`, and a
+  closing line counts known, new and no longer found, listing the last.
+- SARIF: every result has `partialFingerprints["anabasisFinding/v1"]`, the
+  name above without the transition (a write's result holds all its
+  transitions), so code scanning keeps tracking an alert when its line
+  moves. With a baseline, each result has `baselineState`: `unchanged` when
+  all it holds is known, else `new`; a known result also has an `external`
+  suppression ("accepted in anabasis.baseline.toml"). Stale entries go in the
+  invocation's notifications. The JSON report in the run's properties
+  carries the `baseline` section.
+
+**Done when** (each a test in `tests/baseline.rs`, on copies of the buggy
+twins of cases 02, 04 and 09; the corpus gets no new case and no baseline):
+
+1. Without a baseline, `02/buggy` exits 1 and its report has no `baseline`.
+2. After `--update-baseline`, the file holds the nine findings of
+   `02/buggy`'s `expected.toml` with no line numbers, and `check` exits 0
+   with every finding known, on everystate and on TLC alike.
+3. Three lines inserted above both writes: still exit 0, all known.
+4. The carrier webhook loses its status filter: exit 1, and only its
+   findings are new (`transition-is-guarded`, and `terminal-is-final`
+   `CANCELLED -> DELIVERED`).
+5. One transition's entry removed: exactly that transition is new.
+6. A second identical write in `ship`: exit 1, the extra finding new.
+7. `cancel` renamed `abort`: its four entries are stale and its four
+   findings new.
+8. `ship` takes the fixed twin's lock: exit 0, `ship`'s entries stale (the
+   text says "no longer found"); `--update-baseline` drops them and keeps
+   the `reason` of the others.
+9. `04/buggy`: the dead status is named `AWAITING_PAYMENT dead-end`, and a
+   comment added above the enum leaves it known.
+10. `09/buggy`: the user promise is named `promise/closed-wallet-is-empty`.
+11. SARIF: known results are `unchanged` and suppressed, a new one is `new`
+    and not suppressed, and fingerprints survive moving code.
+12. `--update-baseline --changed` and a baseline of version 99 or with an
+    entry missing its entity exit 2.
+
+Each test is seen failing with its rule broken before it counts (matching
+on the line, dropping the transition from the name, failing on stale
+entries, ignoring the count). The edits these tests make were run on main's
+binary first: they give exactly the findings the tests expect.
+#### #42, write filters on a related row and fields read by `findMany`
+
+Status: done (extractor, model, IR v10; [how](model.md#a-related-row)).
+
+A write whose `where` filters on a related row (`queue: { status: ACTIVE }`)
+reads that row; today the extractor drops the filter, which only matches more
+rows, so the fixed twins of both cases raise a false alarm. Fields of rows a
+`findMany` returns, tested after an aggregation in memory (`filter(...).length`,
+`some`, `every`, `reduce`), are dropped the same way.
+
+Acceptance:
+
+- `33-job-queue-paused`: the claim counts its run on the queue, then claims
+  the job with `updateMany`; the fixed twin adds `queue: { status: ACTIVE }`.
+  The promise `paused-queue-runs-nothing` (on `Queue`, no relation in it) is
+  violated on the buggy twin at the claim and holds on the fixed twin. The
+  claim stays in the promise's slice although its job write names no field
+  of the promise: its count decides whether the transaction rolls back.
+- `34-job-claim-parent-filter`: the same claim, and a pause that reads every
+  job of the queue with `findMany` and counts the running ones in memory. The
+  promise `no-job-runs-in-a-paused-queue` is on `Job` and reads its queue
+  through the to-one relation (`promise<Job & { queue: Queue }>`,
+  `j.queue.status`); violated on the buggy twin at the claim, holds on the
+  fixed twin.
+- The related row is the one the `where` names by the foreign key
+  (`queueId` next to `queue: {...}`); without that equality it is `"?"`, and a
+  filter on a row that may not be the tracked one is opaque. Nothing is
+  dropped in silence: a relation filter the extractor cannot read (`some`,
+  `every`, `none`, a nested relation, a field outside the model) is havoc, or
+  "not covered" with file and line.
+- The filter on the related row is read at the statement's snapshot, not
+  under the written row's lock: Postgres does not lock the row an `EXISTS`
+  reads, and does not read it again when it waits for the written row. The
+  model reads it as a step of its own before the write (more interleavings,
+  never fewer), unless the transaction already holds that row's lock. Both
+  cases take the queue's lock first for this reason; without it, the claim
+  and the pause are a write skew a model must find.
+- An aggregation in memory over a `findMany` is a test on every row it
+  returned: on the tracked rows exactly, opaque for the rest.
+- Each new rule has a hand-written-IR test in `tests/model.rs`, seen failing
+  with the rule mutated (the relation filter dropped; the related row read
+  under the written row's lock instead of before it; the aggregation made
+  opaque on the tracked row). Both cases give the verdicts of their
+  `expected.toml` on everystate and TLC, with the same number of states, and
+  their traces conform (M5).
+
+Depends on #28 (stack-neutral IR) and #39 (several rows per entity and
+foreign keys).
+#### Outbox causality and external calls (#45): acceptance
+
+Status: done, in review (IR v11; how it works in
+[`model.md`](model.md#outbox-causality-and-calls-as-events)). Both cases give
+their verdicts on everystate and TLC with the same state counts, and every
+new rule has its test, seen failing with the rule mutated. What changed from
+the list below while doing it: the promise of case 37 is written in #40's
+form, `rows<Shipment>((s) => s.orderId === o.id).count() <= 1`, on a model
+of the order (a count of its committed shipments), and only `.count()` is
+built here; a model with a count keeps the status, which decides when a
+message is written or a call made; the outbox names the row by a foreign key
+(`OutboxMessage.order`); a counted call's function body is still followed,
+and the call is an event after it; the tests that go through the extractor
+are in `tests/outbox.rs`; `conform` lists a promise that counts as not
+checked against traces. A cross-review found four false passes, now closed
+with tests seen failing on the code before the fix: a counted call the
+extractor loses (a retry helper, `Promise.all`, a recursion) now loses the
+count with a not-covered entry, and the promise may break there; a marker
+model with a relation is not trusted (a cascade may remove a marker); two
+counts of one child model each count through their own key; more messages
+than the bound get a note that names it.
+
+Cases `37-order-outbox-ship` and `38-job-paid-call`. The third case the issue
+names, `payment-honest-provider`, is an assumption about a provider's answers
+and belongs to #22.
+
+- **Delivery from an outbox.** `anabasis.promises.ts` can say that a consumer
+  is fed by an outbox (`delivers(Consumer.prototype.handle, outbox<Row>(m =>
+  m.topic === 't'))`, the form #22 settles). A consumer linked that way runs
+  only for a row of that model, matching the filter, that a committed
+  transaction created; its message is that row's fields, by name; and it may
+  run for the same row any number of times, concurrently included (at least
+  once). A rolled-back transaction delivers nothing.
+- **Free consumers stay free.** A consumer with no `delivers` line is modeled
+  as today: any message, any number of times, in any order. On case 37's
+  fixed twin, dropping the `delivers` line turns `order-ships-once` from
+  holds to violated at the parcel's create (a test in `tests/check.rs`), and
+  the scenario shows the same on Postgres: a message the outbox did not write
+  ships the order again on both twins.
+- **Idempotency markers.** An insert that skips a duplicate key
+  (`createMany({ skipDuplicates: true })`, `INSERT ... ON CONFLICT DO
+  NOTHING`) and the code's test of its count are in the model: a second
+  insert of the same key waits for the first one's transaction, then inserts
+  nothing if it committed. A marker keyed by a value the model cannot follow
+  dedupes nothing.
+- **External calls as events.** A promise can count calls to a method that
+  leaves the process (`calls(Client.prototype.method, c => ...)`), filtered
+  by the call's argument fields against the row's fields. Each call is a
+  step; the method's body is not followed. A call made inside a transaction
+  is not undone by its rollback. Case 38's `one-paid-call-per-attempt`
+  breaks on the buggy twin at the call and holds on the fixed twin.
+- **Verdicts.** Both cases give every verdict of their `expected.toml` at
+  exactly its locations, on everystate and TLC with the same state counts;
+  both fixed twins have zero false alarms; both scenarios pass on Postgres
+  and end with `expectConformance`.
+- **Not dropped silently.** A `delivers` naming something that is not an
+  entry point, an outbox filter outside the promise subset, or `calls` on a
+  function the extractor cannot find is an error at its file:line; a
+  consumer whose message is not a plain first parameter stays free, with a
+  not-covered entry; a message field that is not a field of the row is any
+  value, as an input is; a marker the code also deletes or updates is not
+  trusted, with a not-covered entry at each such write.
+- Every new rule has a hand-written-IR test in `tests/model.rs`, seen
+  failing with the rule mutated: delivery only after commit, the payload
+  binding, redelivery, the marker, a free consumer unchanged, and calls
+  counted per step and kept on rollback.
+
+#### Promises over related rows (#40)
+
+Status: done, in review (IR v12; how it works in
+[`model.md`](model.md#related-rows)). Cases 29, 30 and 31 give their
+verdicts on everystate and TLC, their fixed twins pass, their scenarios
+reproduce the bugs on Postgres and their traces conform. What changed from
+the plan below while doing it: the model does not hold the related rows in
+the slots of #39 but a number per term on the promise's row, so no row bound
+applies (and none is widened); `conform` lists these promises as not
+checked; `every` and `some` are counts in the IR; the code's own counts and
+sums enter the IR as `aggregate`, which a promise's model reads.
+
+A promise reaches the rows of another model tied to its row with `rows`,
+declared in `anabasis.d.ts` next to `promise`, so `tsc` checks every field:
+
+```ts
+promise<Payment>('at-most-one-reversal', (p) =>
+  rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind === EntryKind.REVERSAL).count() <= 1,
+);
+promise<Transfer>('payouts-within-amount', (t) =>
+  rows<Payout>((o) => o.transferId === t.id).sum((o) => o.amount) <= t.amount,
+);
+promise<Batch>('completed-batch-has-only-done-jobs', (b) =>
+  b.status !== BatchStatus.COMPLETED || rows<Job>((j) => j.batchId === b.id).every((j) => j.status === JobStatus.DONE),
+);
+promise<Batch>('failed-batch-has-a-failed-job', (b) =>
+  b.status !== BatchStatus.FAILED || rows<Job>((j) => j.batchId === b.id).some((j) => j.status === JobStatus.FAILED),
+);
+```
+
+The accepted subset:
+
+- `rows<Model>(where)` appears only inside a promise's body, never inside
+  another `rows`. Its filter is the link, `child.field === row.id` (one
+  field of `Model` compared with the promise row's `id`), joined by `&&`
+  to an optional test of `Model`'s enum fields against enum members
+  (`===`, `!==`, `&&`, `||`, `!`).
+- On it: `.count()` and `.sum((c) => c.field)` (an `Int` field; `Decimal`
+  follows #38) compared with an integer literal or an `Int` field of the
+  promise's row; `.every(test)` and `.some(test)`, where `test` is a test of
+  enum fields as in the filter. Each one is a term of the existing grammar,
+  joined with the rest by `&&`, `||` and `!`.
+- Anything else is an error at its file:line: a filter without the link, or
+  with two; terms of one promise over one model tied by two different
+  foreign keys; `rows` in a step, in `ever`, or in a promise over two rows;
+  a link to a field other than `id`; a test of a non-enum field;
+  `sum` of a non-`Int` field; arithmetic on an aggregate; another method;
+  a `Model` that is not in the schema.
+
+Acceptance:
+
+- Cases 29 (`ledger-double-post`, `count` and `sum` over a ledger),
+  30 (`job-batch-complete`, `every` and `some` over jobs) and 31
+  (`transfer-lock-parent`, `sum` under a lock on the parent) give the
+  verdicts of their `expected.toml` on everystate and TLC, with the same
+  state counts, and their fixed twins pass. Each has twins, hand-written
+  `expected-ir.json` and a scenario on Postgres; their traces conform to
+  their own twin's models (M5).
+- Each form outside the subset above has a line in `tests/promises.rs`
+  that expects its error at its file:line.
+- The aggregate is evaluated on the committed child rows after every step,
+  as the user promises of M4 are; a write, create or havoc of a child row
+  is in the promise's slice, and a child whose link the model cannot pin
+  (an input, an opaque value) may be tied to the tracked row.
+- ~~The child row bound covers the promise~~: no row bound, the model
+  counts rows; a count is bounded by the range of values, widened to the
+  promise's literals as any value is.
+- Each new model rule has a hand-written-IR test in `tests/model.rs`, seen
+  failing with the rule mutated: the count over committed rows only, `sum`
+  past the value range, `every` on no rows, `some` after a child is
+  created, a child created after its parent's write, a child whose link
+  may name the tracked row.
 
 ## v2, adapters beyond NestJS, Prisma and Postgres
 

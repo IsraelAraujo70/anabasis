@@ -1,0 +1,27 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+}
+
+/// An order paid with store credit first and a card charge for the rest.
+/// When the charge fails, the store credit the customer used goes back.
+model Payment {
+  id             String        @id @default(uuid())
+  orderRef       String
+  amount         Int
+  storeCredit    Int
+  creditReturned Int           @default(0)
+  status         PaymentStatus @default(PENDING)
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+}

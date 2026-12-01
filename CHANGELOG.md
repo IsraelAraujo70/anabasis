@@ -1,0 +1,489 @@
+# Changelog
+
+What changed in anabasis, newest first, grouped by milestone, with its pull
+request. The
+output formats and their versions are in [`docs/formats.md`](docs/formats.md);
+a change to a format's version is always listed here, under **Formats**.
+
+## Unreleased
+
+### v1.x, promises over related rows (#40)
+
+**Formats**
+
+- IR **v13** (on top of #42's v12): a count term may filter its rows
+  (`where`), and a new term totals them, `{"sum": R}`, with `R` =
+  `{"entity", "field", "where", "of"}`; and the code's `count` and `aggregate({ _sum })` of a tracked
+  model are the new operation `aggregate`. See
+  [`ir.md`](docs/ir.md#what-changed-from-v12-and-why).
+
+**Added**
+
+- `rows<Model>((c) => c.fk === row.id && ...)` in promises, with
+  `.count()`, `.sum((c) => c.field)`, `.every(test)` and `.some(test)`,
+  declared in `anabasis.d.ts`; anything outside the subset is an error at
+  its file:line. The model keeps, per term, a number on the promise's row:
+  creates and writes of related rows add to it without a lock on the row,
+  pending until their transaction commits, in a step of its own. `conform`
+  lists these promises as not checked. Corpus cases `29-ledger-double-post`,
+  `30-job-batch-complete`, `31-transfer-lock-parent`.
+
+
+### v1.x, write filters on a related row and fields read by `findMany` (#42)
+
+**Formats**
+
+- IR **v12** (on top of #45's v11): a `write` carries `related` (filters on
+  a row it relates to by a foreign key); a `read_many` carries `match` and
+  `exact`; a condition may be `{"some": list, "in": [...]}`; a promise's
+  field term may carry `via` (a foreign key it reads through); a row `lock`
+  may carry `throws`. See [`ir.md`](docs/ir.md#what-changed-from-v11-and-why).
+
+**Added**
+
+- A write whose `where` filters on a related row (`queue: { status: ACTIVE
+  }`) is followed: the model reads that row in a step of its own, at the
+  statement's snapshot and without its lock, as Postgres does
+  ([`model.md`](docs/model.md#a-related-row)).
+- A promise may read the status of the row a required relation names:
+  `promise<Job & { queue: Queue }>(name, (j) => j.status !== RUNNING ||
+  j.queue.status !== PAUSED)`. The model holds that row next to the
+  tracked one.
+- `rows.some(...)`, `rows.filter(...).length > 0` and `rows.every(...)` over
+  a `findMany`, when the predicate tests the row's status.
+- An `update` of a row by id whose `data` changes nothing tracked, but
+  surely sets a column, is a row lock.
+- Corpus cases `33-job-queue-paused` and `34-job-claim-parent-filter`.
+
+**Fixed**
+
+- A write of no one row outside a transaction, in a model of several rows,
+  committed every row, another transaction's uncommitted write included; it
+  now commits the rows it wrote.
+### v1.x, outbox causality and external calls as events (#45)
+
+**Formats**
+
+- IR **v11** (on top of #43's v10): a process fed by an outbox carries
+  `delivery` (the outbox entity, the parameter holding the row, the filter);
+  a `create` may carry `tags` (text fields a delivery filters on, set to a
+  literal); new operations `claim` (an insert that skips a duplicate key,
+  with the bind saying whether it inserted) and `call` (a call a promise
+  counts, with the argument fields it reads); a promise term may be
+  `{"count": {entity, field}}` or `{"calls": {target, row, match}}`. See
+### v1.x, promises about a step and about history (#43)
+
+**Formats**
+
+- IR **v10** (on top of #38's v9): a promise may have `"kind": "step"` (every step that changes
+  the committed row), a field term in a step names `"row": "before"` or
+  `"after"`, and `holds` gains `{"ever": e}` (the row's past). `fields` also
+  holds the `Int` fields a write's filter tests when the write changes what
+  a promise names. See [`ir.md`](docs/ir.md#what-changed-from-v9-and-why).
+
+**Added**
+
+- `step<Row>(name, (before, after) => ...)` and `ever(row, (r) => ...)` in
+  `anabasis.promises.ts`, checked with one history boolean per `ever`, only
+  in the models that use it ([how](docs/model.md#steps-and-history)).
+- Corpus case `35-job-step-history`.
+
+### v1.x, `Decimal` fields in promises (#38)
+
+**Formats**
+
+- IR **v9**: an entry of `fields` may be a decimal, `{"name", "at",
+  "type": "decimal", "scale"}`, and a value or a promise term may be a
+  decimal literal, `{"dec": "10.5"}`, exact, or a sum or difference,
+  `{"plus": [a, b]}` / `{"minus": [a, b]}`. See
+  [`ir.md`](docs/ir.md#what-changed-from-v10-and-why).
+
+**Added**
+
+- `delivers(Consumer.prototype.handle, outbox<Row>(m => ...))`: the consumer
+  runs only for a row of the outbox a committed transaction wrote, with
+  that row's fields, at least once; a consumer with no `delivers` stays
+  free ([`model.md`](docs/model.md#outbox-causality-and-calls-as-events)).
+- `rows<Child>((c) => c.fk === p.id).count()` and `calls(fn, (c) => ...)` in
+  promises: counts of related rows (committed with their transaction) and
+  of calls to a function that leaves the process (no rollback undoes one).
+- Idempotency markers: `createMany({ data: [{ key }], skipDuplicates: true })`
+  on the delivered message's id waits for another run's uncommitted insert
+  and inserts nothing after a committed one.
+- Corpus cases `37-order-outbox-ship` and `38-job-paid-call`.
+- Promises over `Decimal` fields (`w.balance.gte(0)`), checked on scaled
+  integers; Decimal.js comparisons, `.plus`, `.minus`, `.negated()` and
+  `new Prisma.Decimal(x)` in the code; conform reads decimals exactly and
+  counts in the coarsest unit the trace allows; corpus case
+  `27-wallet-decimal`.
+
+### v1.x, several rows, foreign keys and symmetry (#39, #23)
+
+**Formats**
+
+- IR **v8** (on top of #36's v7): entities carry `relations` (foreign keys to other entities);
+  the models a promise's relation points at, and theirs, are entities; a
+  `create` and a write set relations in `set`; a `read` carries `match`
+  and `exact`; a promise over two rows carries `rows`, and its field terms
+  `row`. See [`ir.md`](docs/ir.md#what-changed-from-v7-and-why).
+- Check report **v5** (was 4, from #72): every entity and user promise
+  report gains `growth` (row bound, symmetry, local states per run of each
+  process). A watch line keeps `watch`: **1**; its report says `check`: **5**.
+
+**Added**
+
+- Promises over two different rows, `promise<SeatHold>(name, (a, b) =>
+  ...)`, checked on a model of `[check] rows` rows (2 by default), with
+  foreign keys, exact reads and locks on a parent row by id
+  ([`model.md`](docs/model.md#several-rows)).
+- Symmetry between the concurrent runs of a process, the rows and the ids,
+  on by default (`[check] symmetry`); the corpus case
+  `28-booking-seats` goes from 1,060,410 to 20,592 states with 3 rows.
+- The report says where the states grew.
+- Corpus case `28-booking-seats`.
+
+### v1.x, constant lookup tables (#75; issue #44)
+
+No format changes: the IR stays at its version, the split uses opaque `if`s.
+
+**Added**
+
+- A module-level table of plain data (`OUTCOME_STATUS[outcome]`,
+  `NEXT_STEPS[step.type]`) indexed by a value the IR does not hold splits
+  the rest of the block on the key, so two lookups by the same key, and a
+  later test of what they returned, stay tied. A key the table may lack gets
+  its own branch (`undefined`, or an `Object.prototype` member). See
+  [`ir.md`](docs/ir.md#constant-tables). Corpus case `36-workflow-plan`.
+- Equality of two constants is decided, and `for ... of` over a constant
+  array is unrolled.
+
+**Fixed**
+
+- `break` and `continue` with a label reach the loop or block the label
+  names; a plain `break` passes labeled blocks by.
+- A default (`x = f()` in a parameter or a destructuring) runs, under an
+  opaque `if`, on any value that may be `undefined`, an input included.
+- An array a callback receives (`forEach`, `map`) may be changed by it:
+  objects passed that way are no longer trusted.
+
+### v1.x, the precision pack (#36)
+
+**Formats**
+
+- IR **v7**: an entity may list `set_later` (unique fields no row has a
+  value in until a write gives one) and, in `fields`, enum fields (`enum`,
+  `values`) a promise names; a write may say which of those it `sets`, and
+  its `where` may be `{"same_as": bind}` (a compare-and-set against the
+  status a read saw); a value may be a `{"label": ...}` of an enum field.
+  Additions only: no earlier field changed meaning. See
+  [`ir.md`](docs/ir.md#what-changed-from-v6-and-why).
+
+**Added**
+
+- A write filtered by the status a read saw is a compare-and-set; a row
+  found by a field only a later write sets is found only after that write;
+  `uuidv7()` and other random ids of known packages in a create's `data`
+  count as generated; mapper functions and object-literal methods are
+  followed, and handing a value to a project function that keeps it
+  unchanged no longer makes it opaque; promises may read an enum field as a
+  discriminator. Corpus cases 20 to 24.
+
+### v0.6, first contact with real code (#12, #13, #14)
+
+**Formats**
+
+- Check report **v4** (3 in 0.7.0): a new field, `not_selected`, lists
+  the slices `check --entity` left out (absent when empty). A watch line
+  keeps `watch`: **1**; its report says `check`: **4**.
+
+**Added**
+
+- `check --entity NAME` (repeatable) checks only the named entities; the
+  others are listed as not selected, and the exit code speaks of the
+  checked ones; with a baseline, entries about the entities left out are
+  not stale. With `--changed`, `--update-baseline` or `--format sarif` it
+  is refused.
+- [`docs/field-report.md`](docs/field-report.md): anabasis on four public
+  NestJS + Prisma backends, every finding triaged, the false-alarm rate and
+  its target; [`docs/field-test/`](docs/field-test/) reruns it from
+  scratch, and `examples/check_ir` checks an IR from a file for its
+  diagnostic.
+
+### v1.x, time and leases (#46)
+
+**Formats**
+
+- IR **v6** (on top of #22's v5): an entity lists the time fields a lease names (`times`); a
+  `create` or `write` sets one to the clock (`{"now": true}`) or to no
+  instant (`null`); a condition `{"elapsed": "<read>.<field>", "ms": n}`
+  tests whether `n` milliseconds passed since the instant a read saw; a
+  user promise holds either `holds` or `lease` (`field`, `ms`, `kind`:
+  `after_expiry` or `fenced`). `fields` also lists every required integer
+  of an entity a lease names. See
+  [`ir.md`](docs/ir.md#what-changed-from-v5-and-why).
+
+**Added**
+
+- `lease<Row>(name, (r) => r.takenAt, ms)` in `anabasis.promises.ts`: the
+  promises `<name>/after-expiry` (a run takes a row another run holds only
+  once its lease ran out) and `<name>/fenced` (a run whose lease another
+  run took writes the row no more), checked on an abstract clock that only
+  moves forward. Corpus case `40-job-lease`.
+
+## 0.7.1
+
+The first release that reaches crates.io and npm. 0.7.0 built and was
+attached to a GitHub Release, but its npm step read the tarball path as a
+GitHub repository and its crates.io token was not valid, so neither
+registry has it. The release workflow now runs `npm publish --dry-run` on
+every tarball before any release, and checks both tokens before it
+publishes.
+
+## 0.7.0
+
+First published release: prebuilt binaries on GitHub Releases, `cargo install
+anabasis`, and `npm install anabasis`. Everything below this heading up to
+the first milestone is in it. 0.x: the formats are versioned, but the
+command line may still change before 1.0.
+
+### v1.x, refinement (#24)
+
+**Formats**
+
+- check report **v3** (was 2, from #47): a user promise's report may carry
+  `refinements`, each round of a refinement its verdict came from (`from` and
+  `to`, the range computed values were followed in before and after, and
+  `at`, the statements that asked for it: a violation only an uncommitted
+  value outside the range raised, in the first round; where the previous
+  round stopped at a value, in the next ones). Each round is also a
+  note. A watch line, which holds a check report, keeps `watch`: **1**: its
+  report says `check`: **3**.
+
+**Added**
+
+- Refinement of a user promise's model: a violation that only an
+  uncommitted value outside the range raised is checked again with
+  computed values followed further, at most three times, and the refined
+  verdict is kept only from a model that follows every run to its end
+  ([`model.md`](docs/model.md#refinement)). Corpus case
+  `42-cegar-voucher-top-up` was a false alarm and now passes.
+
+### v1.x, baseline of known findings (#47)
+
+**Formats**
+
+- The check report goes to **2**: write findings, unguarded writes and
+  user-promise findings carry `function`, the chain of named functions that
+  holds the write; with a baseline, a top-level `baseline` (`file`, `known`, `new`,
+  `stale`) and a `baseline` mark (`known` or `new`) on each transition and
+  finding.
+- New file format, `anabasis.baseline.toml`, version **1** (`baseline`).
+- SARIF: every `error` result has `partialFingerprints["anabasisFinding/v1"]`,
+  its name without the line and its rank among results of that name; with a baseline, `baselineState` and an
+  `external` suppression on known results.
+
+**Added**
+
+- `anabasis.baseline.toml` and `check --update-baseline`: `check` exits 0
+  while only accepted findings remain and 1 on a new one, and the report
+  still lists the known ones. A finding is named by promise, entity, file,
+  function and transition, without its line. See
+  [`docs/formats.md`](docs/formats.md#the-baseline-of-known-findings).
+
+### v1.x, declared assumptions about providers (#22)
+
+**Formats**
+
+- IR **v5**: `providers` (each declared provider, its outcomes and whether
+  it is honest), `callback` on a process, the `ask` operation, `outcome`
+  conditions and provider terms in promises. Additions only: an IR with no
+  provider is its v4 form. See
+  [`ir.md`](docs/ir.md#what-changed-from-v4-and-why).
+
+**Added**
+
+- `anabasis.promises.ts` declares a provider (`provider`), the calls that
+  ask it about a row (`answers`), the entry points it calls (`callback`)
+  and `assume(p, 'honest')`; a promise may read what the provider did. The
+  model holds that as phantom state, decided once; nothing declared stays
+  adversarial ([model.md](docs/model.md#providers-and-declared-assumptions)).
+- Corpus case `39-payment-honest-provider`: a charge with no answer taken
+  for a decline gives store credit back for a charged card.
+
+### v1.0, stack-neutral IR (#56)
+
+**Formats**
+
+- IR **v4**: the IR names no framework, ORM or database. Isolation levels
+  use the SQL standard's names in snake case (`read_committed`, ...,
+  `unknown`); the `advisory` lock is `key`; the `kafka`, `bullmq` and
+  `event` triggers are `message`, with `transport` and `channel`. Renames
+  only: no corpus verdict moved. See
+  [`ir.md`](docs/ir.md#what-changed-from-v3-and-why).
+
+**Added**
+
+- NestJS, Prisma and Postgres enter as adapters
+  (`crates/anabasis/src/adapter/`).
+
+### v1.0, stable formats and SARIF (#53; issues #20, #18)
+
+**Formats**
+
+- The check report (`check --format json`) carries its version in a new
+  first field, `check`: **1**. Each entity's report also gives `at`, its
+  status field in `schema.prisma`.
+- The conform report (`conform --format json`) carries `conform`: **1**.
+- Each line of `watch --format json` carries `watch`: **1** (its report
+  carries `check`).
+- [`docs/formats.md`](docs/formats.md) writes down when a version goes up:
+  any change to a format's shape (a field added, removed, renamed or
+  retyped, a value added to a closed set, a changed meaning), not the
+  wording of free text.
+
+**Added**
+
+- `check --format sarif`: a SARIF 2.1.0 log for code scanning. Each
+  violation is an error at its TypeScript line (a dead status at its line in
+  `schema.prisma`) with every counterexample in the message and as a
+  `codeFlow`; every not-covered entry is a warning; every note on an entity
+  or a promise is a `note` result (rule `caveat`), so a pass with limits
+  still shows; the whole JSON report rides in the run's properties. Paths
+  start at the git repository's root (a submodule's superproject),
+  percent-encoded. `--changed` with `--format sarif` is refused: code
+  scanning would close the alerts of the entities not checked.
+- `tests/sarif.rs` validates the log of every corpus project against the
+  official schema and checks nothing of the report is missing;
+  `tests/formats.rs` checks every version field against `docs/formats.md`
+  and pins each format's key paths per version, so a shape change without
+  a bump fails.
+- `.github/workflows/sarif.yml` uploads the logs of three buggy corpus
+  cases and a fixture on every pull request from this repository.
+
+### M5, trace conformance (#34)
+
+- `anabasis init` also writes `anabasis.trace.ts`: `traceClient(prisma)`
+  records every query a test makes (call stack, transaction, what it found
+  or changed) and `traceRun(fn)` marks one run.
+- `anabasis conform <project> <trace>` checks with `everystate conform`
+  that every recorded run is a behaviour of the models `check` builds, and
+  names the first step that is not: the run, the statement's file:line, the
+  call path, and what the model allowed there. Exits 0, 1 or 2.
+- Every corpus scenario records the trace of both twins; CI checks each
+  against its own twin's models and the buggy runs against the fixed twins'.
+- Every checked row may start in any state (a test may make rows outside
+  traced code); bounds are widened to fit a trace and the report says so; a
+  query outside the IR that can change what a model tracks makes the trace
+  not conform (outside the IR), the others are counted as ignored; a
+  statement whose row the trace cannot tell makes the verdict inconclusive,
+  never a pass.
+- Fix: each TLC run gets its own temporary directory, so parallel runs do
+  not share the standard modules TLC extracts.
+- Two review rounds closed false conformances: a nested write's havoc of
+  the other model, filed at the write's own place, hid the entity's own
+  write; rows only an `updateMany` by id touched; stale unique-field
+  history; rows another client made.
+
+### Roadmap (#8)
+
+- `docs/roadmap.md`: the phases after M4 (v0.5 to v2), each with what ends
+  it, and a GitHub milestone per phase.
+
+### M4, user promises and slicing (#7)
+
+**Formats**
+
+- IR **v3**: `promises` (the user's promises, with entity, location and
+  expression), entities without a status (a model a promise names), `fields`
+  (the `Int` fields a promise names), integer comparisons in conditions
+  (`cmp`) and kept filters on tracked fields (`match`). See
+  [`ir.md`](docs/ir.md#what-changed-from-v2-and-why).
+
+**Added**
+
+- `anabasis.promises.ts`: `promise<Entity>(name, row => expr)` over the
+  status and `Int` fields, typed against the generated Prisma client, so
+  `tsc` catches a renamed field; anything outside the expression subset is an
+  error at its file:line.
+- `anabasis init` writes `anabasis.d.ts` (the declarations of `promise` and
+  `cut`) and a starter promises file.
+- Each promise is checked on a model built from its own backward slice, with
+  numbers as exact integers in `[check] values` (widened to every literal);
+  the report gives the slice size and the processes it grew through.
+- `cut(fn)`: a function's return value becomes any value, so reads that
+  only fed it leave the slice.
+- Corpus cases 08 (stock oversold by read-then-decrement) and 09 (wallet
+  closed while a deposit lands), with twins and Postgres scenarios.
+
+### M3, check again only what changed (#6)
+
+- `anabasis watch`: checks, then again on every save, only the entities
+  whose slice of the IR changed (polling size, mtime and inode every 200 ms).
+- `anabasis check --changed <ref>`: only the entities whose slice differs
+  from the merge base of `<ref>` and `HEAD`, uncommitted changes included,
+  from a copy of the tree made through a temporary index.
+- Every corpus entity checks in 0.1 to 0.4 s, extraction included.
+
+### M2, TLA+ and model checking (#5)
+
+**Formats**
+
+- IR **v2**: `generated` on every entity, the unique fields drawn at random
+  at creation that no create sets. See
+  [`ir.md`](docs/ir.md#what-changed-from-v1-and-why).
+
+**Added**
+
+- `anabasis check`: a TLA+ model per entity, run on everystate 0.4.4 (or
+  TLC 1.7.4 with `--checker tlc`), a verdict per built-in promise and a
+  counterexample per offending transition, in file:line steps. `--format
+  json` with every counterexample, `--out` to keep the `.tla` and `.cfg`.
+- The checker reports every violation (events, rerun until nothing is new);
+  a transition is checked when its write lands; only `Serializable` is
+  atomic; `[check] instances` sets the concurrent runs per process (2).
+- On the corpus: every planted bug found where `expected.toml` says, every
+  fixed twin passes, and TLC agrees with everystate on verdicts and state
+  counts.
+
+### M1, extraction (#4)
+
+**Formats**
+
+- IR **v1**: `via` is the call stack everywhere, `wrapper` on transactions,
+  no `return` (early returns restructured), rows name their unique field,
+  `read` has a `where`, `read_many` is a step, new `havoc` op, `uncovered`
+  is `{ at, why }`. See [`ir.md`](docs/ir.md#what-changed-from-v0-and-why).
+
+**Added**
+
+- `anabasis extract`: the IR as JSON, or a Mermaid state diagram per entity
+  with `--format mermaid`. Services and helpers are inlined down to the
+  status reads, writes and locks; what the extractor cannot follow becomes
+  `havoc` or a not-covered entry.
+- Every corpus project's hand-written `expected-ir.json` matches the
+  extractor's output; `tests/unrecognized.rs` fails if an unrecognized
+  pattern comes out silently.
+- Own Prisma schema parser.
+
+### Icon and logo (#3)
+
+- `assets/icon.svg` and `assets/logo.svg`.
+
+### Plan (#2)
+
+- `docs/plan.md`: how anabasis decides what to model, v1 scope, stack,
+  milestones with acceptance tests, risks, and the decision table.
+
+### M0, corpus (#1)
+
+**Formats**
+
+- IR **v0**: a proposal in `docs/ir.md`, before any extractor existed.
+
+**Added**
+
+- Seven NestJS + Prisma + Postgres backends, each with a planted bug and a
+  fixed twin, `expected.toml` and `anabasis.toml`, and a scenario per case
+  that reproduces the bug on a real Postgres (races forced by holding one
+  run after its read).
+- Cargo workspace, CLI skeleton, CI.

@@ -69,8 +69,14 @@ impl fmt::Display for Verdict {
     }
 }
 
+/// The version of the JSON report (`check --format json`), in its `check`
+/// field. `docs/formats.md` says when it goes up.
+pub const VERSION: u32 = 5;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
+    /// [`VERSION`].
+    pub check: u32,
     pub checker: String,
     pub entities: Vec<EntityReport>,
     /// User promises, in the promises file's order.
@@ -80,6 +86,9 @@ pub struct Report {
     /// depend on changed since `since` (`check --changed`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unchanged: Vec<String>,
+    /// Slices not checked because `check --entity` left their entity out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_selected: Vec<String>,
     /// The commit `unchanged` is relative to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
@@ -87,9 +96,64 @@ pub struct Report {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
     pub uncovered: Vec<Uncovered>,
+    /// What the project's baseline of known findings (`anabasis.baseline.toml`)
+    /// says about the findings; absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<BaselineSummary>,
+}
+
+/// How the findings compare with the baseline.
+#[derive(Debug, Clone, Serialize)]
+pub struct BaselineSummary {
+    /// The baseline's file, relative to the project.
+    pub file: String,
+    /// Findings an entry accepts: one per offending transition, per
+    /// unguarded write, per dead status, per step breaking a user promise.
+    pub known: usize,
+    /// Findings no entry accepts.
+    pub new: usize,
+    /// Entries no finding matched, as in the file.
+    pub stale: Vec<crate::baseline::Entry>,
+}
+
+/// Whether the baseline accepts a finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mark {
+    Known,
+    New,
+}
+
+impl fmt::Display for Mark {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Mark::Known => "known",
+            Mark::New => "new",
+        })
+    }
 }
 
 impl Report {
+    /// Whether `check` fails: with a baseline, when a finding is new (or a
+    /// promise is violated with no finding to accept); without one, when a
+    /// promise is violated.
+    pub fn failed(&self) -> bool {
+        let Some(baseline) = &self.baseline else {
+            return self.violated();
+        };
+        let bare = |v: Verdict, findings: usize| v == Verdict::Violated && findings == 0;
+        baseline.new > 0
+            || self
+                .entities
+                .iter()
+                .flat_map(|e| &e.promises)
+                .any(|p| bare(p.verdict, p.findings.len()))
+            || self
+                .promises
+                .iter()
+                .any(|p| bare(p.verdict, p.findings.len()))
+    }
+
     /// Whether any promise is violated on any entity, or any user promise.
     pub fn violated(&self) -> bool {
         self.entities
@@ -122,6 +186,9 @@ impl Report {
 #[derive(Debug, Clone, Serialize)]
 pub struct EntityReport {
     pub entity: String,
+    /// The entity's status field in `schema.prisma`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<Loc>,
     pub processes: usize,
     pub instances: u32,
     /// Distinct states of the model, from the last (complete) run.
@@ -131,6 +198,85 @@ pub struct EntityReport {
     pub seconds: f64,
     pub notes: Vec<String>,
     pub promises: Vec<PromiseReport>,
+    pub growth: Growth,
+}
+
+/// Where a model's state space comes from: its bounds, whether the checker
+/// used symmetry, and the local states one run of each process can be in
+/// (largest first), the factor each process's runs multiply the states by.
+#[derive(Debug, Clone, Serialize)]
+pub struct Growth {
+    pub rows: u32,
+    pub symmetry: bool,
+    pub by_process: Vec<(String, u64)>,
+}
+
+/// The [`Growth`] of a model, from its shape alone.
+pub fn growth(model: &Model) -> Growth {
+    let width = |(lo, hi): (i64, i64)| u64::try_from(hi - lo + 1).unwrap_or(1).max(1);
+    let states = model.states.len() as u64;
+    let mut by_process: Vec<(String, u64)> = model
+        .procs
+        .iter()
+        .map(|p| {
+            let pcs: BTreeSet<Option<usize>> =
+                p.actions.iter().flat_map(|a| [a.from, a.to]).collect();
+            let mut n = pcs.len().max(1) as u64;
+            for f in &p.fields {
+                let d = match f.kind {
+                    super::model::FieldKind::Bind => states + 3,
+                    super::model::FieldKind::Listed => states + 1,
+                    super::model::FieldKind::Known => 1u64 << states.min(20),
+                    super::model::FieldKind::Num
+                    | super::model::FieldKind::Input
+                    | super::model::FieldKind::Delta => width(model.values),
+                    super::model::FieldKind::Id => u64::from(model.rows),
+                    super::model::FieldKind::Slot => u64::from(model.rows) + 1,
+                    super::model::FieldKind::Took => 2,
+                    super::model::FieldKind::Msg => u64::from(model.msgs) + 1,
+                    super::model::FieldKind::Pend => u64::try_from(model.cap).unwrap_or(1) + 1,
+                    // An outcome, `nothing` or another one.
+                    super::model::FieldKind::Outcome => {
+                        model
+                            .providers
+                            .iter()
+                            .map(|p| p.outcomes.len())
+                            .max()
+                            .unwrap_or(0) as u64
+                            + 2
+                    }
+                };
+                n = n.saturating_mul(d);
+            }
+            (p.id.clone(), n)
+        })
+        .collect();
+    by_process.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Growth {
+        rows: model.rows,
+        symmetry: model.symmetry,
+        by_process,
+    }
+}
+
+fn growth_line(g: &Growth, instances: u32) -> String {
+    let top: Vec<String> = g
+        .by_process
+        .iter()
+        .take(3)
+        .map(|(id, n)| format!("{id} ({n})"))
+        .collect();
+    format!(
+        "  states: {} row(s), {} runs each, symmetry {}; local states per run, largest first: {}",
+        g.rows,
+        instances,
+        if g.symmetry { "on" } else { "off" },
+        if top.is_empty() {
+            "-".into()
+        } else {
+            top.join(", ")
+        }
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,15 +295,27 @@ pub enum Finding {
     /// Transitions a write can make that break the promise.
     Write {
         at: Loc,
+        /// The named function holding the write (`Class.method`), from the
+        /// source; absent when checked from an IR alone.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        function: Option<String>,
         transitions: Vec<TransitionFinding>,
     },
     /// A write that enforces nothing about the status it starts from.
-    Unguarded { at: Loc },
+    Unguarded {
+        at: Loc,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        function: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        baseline: Option<Mark>,
+    },
     /// A status no run reaches, or one with no way out.
     State {
         state: String,
         at: Loc,
         unreachable: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        baseline: Option<Mark>,
     },
 }
 
@@ -165,6 +323,8 @@ pub enum Finding {
 pub struct TransitionFinding {
     pub from: String,
     pub to: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Mark>,
     pub trace: Vec<Step>,
 }
 
@@ -183,16 +343,66 @@ pub struct UserReport {
     pub instances: u32,
     /// The range numeric values take.
     pub values: (i64, i64),
+    /// How the model was refined before this verdict, in order; empty when
+    /// the verdict is the unrefined one (a note says when refinement was
+    /// tried and not kept).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refinements: Vec<Refinement>,
     pub states: u64,
     pub runs: usize,
     pub seconds: f64,
     pub notes: Vec<String>,
+    pub growth: Growth,
+}
+
+/// One round of refinement: the range computed values are followed in went
+/// from `from` to `to`, because of `at`: the statements whose violation
+/// came only from an uncommitted value outside `from` (the first round), or
+/// where the previous round still stopped at a value outside it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Refinement {
+    pub from: (i64, i64),
+    pub to: (i64, i64),
+    pub at: Vec<Loc>,
+}
+
+/// The places where every violation found was raised only by an uncommitted
+/// value outside the followed range, which a refinement may follow further.
+pub fn uncommitted_only(exploration: &Exploration) -> Vec<Loc> {
+    let mut places: BTreeMap<&str, bool> = BTreeMap::new();
+    for found in &exploration.found {
+        if found.event.kind == EventKind::Promise {
+            let only = places.entry(&found.event.at).or_insert(true);
+            *only &= found.event.from == super::tla::UNCOMMITTED;
+        }
+    }
+    places
+        .into_iter()
+        .filter(|(_, only)| *only)
+        .map(|(at, _)| parse_loc(at))
+        .collect()
+}
+
+/// The places where the model stopped at a computed value outside the
+/// followed range (a `bound` event): what the run did next there is unknown.
+pub fn stopped_at(exploration: &Exploration) -> Vec<Loc> {
+    let places: BTreeSet<&str> = exploration
+        .found
+        .iter()
+        .filter(|f| f.event.kind == EventKind::Bound)
+        .map(|f| f.event.at.as_str())
+        .collect();
+    places.into_iter().map(parse_loc).collect()
 }
 
 /// A step that can leave the row breaking a user promise, and how.
 #[derive(Debug, Clone, Serialize)]
 pub struct UserFinding {
     pub at: Loc,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Mark>,
     pub trace: Vec<Step>,
 }
 
@@ -268,6 +478,7 @@ pub fn entity_report(
                     .map(|f| TransitionFinding {
                         from: f.event.from.clone(),
                         to: f.event.to.clone(),
+                        baseline: None,
                         trace: translate(model, &f.trace, &f.event.to),
                     })
                     .collect();
@@ -278,6 +489,7 @@ pub fn entity_report(
                         line: 0,
                         column: 0,
                     }),
+                    function: None,
                     transitions,
                 }
             })
@@ -314,7 +526,11 @@ pub fn entity_report(
             Promise::TransitionIsGuarded => {
                 let findings: Vec<Finding> = unguarded
                     .iter()
-                    .map(|at| Finding::Unguarded { at: at.clone() })
+                    .map(|at| Finding::Unguarded {
+                        at: at.clone(),
+                        function: None,
+                        baseline: None,
+                    })
                     .collect();
                 PromiseReport {
                     promise,
@@ -343,6 +559,7 @@ pub fn entity_report(
                             state: s.name.clone(),
                             at: s.at.clone(),
                             unreachable,
+                            baseline: None,
                         })
                     })
                     .collect();
@@ -376,6 +593,7 @@ pub fn entity_report(
     }
     EntityReport {
         entity: entity.name.clone(),
+        at: entity.status.as_ref().map(|s| s.at.clone()),
         processes: model.procs.len(),
         instances: model.instances,
         states: exploration.distinct,
@@ -383,6 +601,7 @@ pub fn entity_report(
         seconds: elapsed.as_secs_f64(),
         notes,
         promises,
+        growth: growth(model),
     }
 }
 
@@ -390,6 +609,7 @@ pub fn promise_report(
     promise: &UserPromise,
     model: &Model,
     exploration: &Exploration,
+    refinements: Vec<Refinement>,
     elapsed: Duration,
 ) -> UserReport {
     let mut notes = Vec::new();
@@ -399,6 +619,22 @@ pub fn promise_report(
             model.entity
         ));
     }
+    if model.scale > 0 {
+        let (lo, hi) = model.values;
+        notes.push(format!(
+            "values count units of {} (the range {lo}..{hi} is {}..{}), and may be NaN: a value with more places is not followed (the database rounds an input to the places its column keeps, while a test in the code sees it unrounded; a column that keeps more than {} places is counted in this unit)",
+            decimal(model.step, model.scale),
+            decimal(lo * model.step, model.scale),
+            decimal(hi * model.step, model.scale),
+            crate::ir::MAX_UNIT_SCALE,
+        ));
+    }
+    if !model.off_grid.is_empty() {
+        notes.push(format!(
+            "the code uses {}, which is not a whole number of the model's units: tests on it go both ways and values made from it are any value",
+            model.off_grid.join(", ")
+        ));
+    }
     if !model.beyond.is_empty() {
         let (lo, hi) = model.values;
         notes.push(format!(
@@ -406,13 +642,14 @@ pub fn promise_report(
             model
                 .beyond
                 .iter()
-                .map(i64::to_string)
+                .map(|n| decimal(n * model.step, model.scale))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
     }
     let mut findings: BTreeMap<String, UserFinding> = BTreeMap::new();
     let mut bounds = BTreeSet::new();
+    let mut messages = BTreeSet::new();
     for found in &exploration.found {
         match found.event.kind {
             EventKind::Promise => {
@@ -420,8 +657,13 @@ pub fn promise_report(
                     .entry(found.event.at.clone())
                     .or_insert_with(|| UserFinding {
                         at: parse_loc(&found.event.at),
+                        function: None,
+                        baseline: None,
                         trace: translate(model, &found.trace, "-"),
                     });
+            }
+            EventKind::Bound if found.event.from == "messages" => {
+                messages.insert(found.event.at.clone());
             }
             EventKind::Bound => {
                 bounds.insert(found.event.at.clone());
@@ -429,12 +671,38 @@ pub fn promise_report(
             _ => {}
         }
     }
+    if !messages.is_empty() {
+        notes.push(format!(
+            "more outbox messages about one row than the model holds ({}, the instance bound) at {}: not followed past there, so a pass holds only within that bound",
+            model.msgs,
+            messages.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
     if !bounds.is_empty() {
         notes.push(format!(
             "a value left the range {}..{} at {}: not followed past there",
-            model.values.0,
-            model.values.1,
+            model.follow.0,
+            model.follow.1,
             bounds.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    // Each round as a note too, so every output that shows notes (text,
+    // SARIF) says the verdict came after a refinement.
+    for (round, r) in refinements.iter().enumerate() {
+        let at =
+            r.at.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+        let (lo, hi) = r.from;
+        let why = if round == 0 {
+            format!("the violation at {at} came only from an uncommitted value outside {lo}..{hi}")
+        } else {
+            format!("the previous round still stopped at a value outside {lo}..{hi} at {at}")
+        };
+        notes.push(format!(
+            "refined: values followed in {}..{} instead of {lo}..{hi}: {why}",
+            r.to.0, r.to.1
         ));
     }
     let mut by_process: Vec<(String, usize)> = model
@@ -462,10 +730,12 @@ pub fn promise_report(
         },
         instances: model.instances,
         values: model.values,
+        refinements,
         states: exploration.distinct,
         runs: exploration.runs,
         seconds: elapsed.as_secs_f64(),
         notes,
+        growth: growth(model),
     }
 }
 
@@ -503,9 +773,77 @@ fn holds_lock(model: &Model, state: &TraceState, me: (usize, usize)) -> bool {
         return true;
     }
     let holder = state.vars.get("rowLock").map(|v| v.items().to_vec());
-    holder.is_some_and(|h| {
-        h.len() == 2 && h[0].as_int() == Some(me.0 as i64) && h[1].as_int() == Some(me.1 as i64)
-    })
+    holder.is_some_and(|h| is_me(&h, me))
+}
+
+/// Whether a lock holder `<<pid, k>>` is instance `me`.
+fn is_me(h: &[Value], me: (usize, usize)) -> bool {
+    let run = |v: &Value| match v {
+        Value::Str(s) => super::tla::run_number(s),
+        other => other.as_int().map(|n| n as usize),
+    };
+    h.len() == 2 && h[0].as_int() == Some(me.0 as i64) && run(&h[1]) == Some(me.1)
+}
+
+/// Every row of a model of several rows as instance `me` sees it.
+fn rows_text(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
+    let get = |var: &str, slot: &str| state.vars.get(var).and_then(|v| v.field(slot)).cloned();
+    let mut out = Vec::new();
+    for i in 1..=model.rows {
+        let slot = format!("row{i}");
+        let mine = model.has_tx && get("rowLock", &slot).is_some_and(|h| is_me(h.items(), me));
+        let (sv, vv) = if mine || !model.has_tx {
+            ("status", "vals")
+        } else {
+            ("committed", "cvals")
+        };
+        let st = get(sv, &slot)
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "?".into());
+        if st == super::model::ABSENT {
+            out.push(format!("row {i}: none"));
+            continue;
+        }
+        let mut parts = Vec::new();
+        if model
+            .promise
+            .as_ref()
+            .is_some_and(|p| p.status_field.is_some())
+        {
+            parts.push(st);
+        }
+        let vals = get(vv, &slot);
+        for f in model.tracked() {
+            let v = match vals.as_ref().and_then(|r| r.field(f)) {
+                Some(Value::Int(n)) => n.to_string(),
+                // An id: a model value.
+                Some(Value::Str(id)) => id.clone(),
+                _ => "?".to_owned(),
+            };
+            parts.push(format!("{f} {v}"));
+        }
+        out.push(format!("row {i}: {}", parts.join(", ")));
+    }
+    // The related row the promise reads.
+    if let Some(p) = &model.parent {
+        let slot = "par";
+        let mine = model.has_tx && get("rowLock", slot).is_some_and(|h| is_me(h.items(), me));
+        let sv = if mine || !model.has_tx {
+            "status"
+        } else {
+            "committed"
+        };
+        let st = get(sv, slot)
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "?".into());
+        let st = if st == super::model::ABSENT {
+            "none".to_owned()
+        } else {
+            st
+        };
+        out.push(format!("its {} row: {st}", p.entity));
+    }
+    out.join("; ")
 }
 
 /// What instance `me` saw of the row in `state`.
@@ -535,14 +873,86 @@ fn row_text(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
     } else {
         "cvals"
     });
-    for f in &model.nums {
-        let v = vals
-            .and_then(|r| r.field(f))
-            .and_then(Value::as_int)
-            .map_or("?".to_owned(), |n| n.to_string());
-        parts.push(format!("{f} {v}"));
+    for (i, f) in model.nums.iter().enumerate() {
+        let v = vals.and_then(|r| r.field(f)).and_then(Value::as_int);
+        match &model.lease {
+            Some(lease) if lease.field == i => {
+                parts.push(format!("{f} {}", stamp_text(model, lease, v, state, mine)));
+            }
+            _ => parts.push(format!(
+                "{f} {}",
+                v.map_or("?".to_owned(), |n| {
+                    // An enum field holds the index of its value.
+                    match model.enums.get(f) {
+                        Some(values) => usize::try_from(n)
+                            .ok()
+                            .and_then(|i| values.get(i).cloned())
+                            .unwrap_or_else(|| format!("(no value {n})")),
+                        None if model.decimal && n == super::model::NAN => "NaN".to_owned(),
+                        None => decimal(n * model.step, model.scale),
+                    }
+                })
+            )),
+        }
     }
     parts.join(", ")
+}
+
+/// `n` units of `10^-scale`, as a decimal: `-10500` at scale 4 is `-1.0500`.
+pub fn decimal(n: i64, scale: u32) -> String {
+    if scale == 0 {
+        return n.to_string();
+    }
+    let digits = format!("{:0>width$}", n.unsigned_abs(), width = scale as usize + 1);
+    let (int, frac) = digits.split_at(digits.len() - scale as usize);
+    format!("{}{int}.{frac}", if n < 0 { "-" } else { "" })
+}
+
+/// A lease's time field in a counterexample: how long ago it was stamped,
+/// between the waits the model compares with, and which run holds it.
+fn stamp_text(
+    model: &Model,
+    lease: &super::model::LeaseModel,
+    level: Option<i64>,
+    state: &TraceState,
+    mine: bool,
+) -> String {
+    let t = &lease.thresholds;
+    let ago = match level {
+        None => "?".to_owned(),
+        Some(l) if l <= 0 => format!("under {} ms ago", t[0]),
+        Some(l) if l >= lease.max => format!("{} ms ago or more (or none)", t[t.len() - 1]),
+        Some(l) => format!("{} to {} ms ago", t[l as usize - 1], t[l as usize]),
+    };
+    let holder = state
+        .vars
+        .get(if mine || !model.has_tx {
+            "holder"
+        } else {
+            "cholder"
+        })
+        .map(|v| v.items().to_vec());
+    let by = match holder.as_deref() {
+        Some([p, k]) => match (p.as_int(), k.as_int()) {
+            (Some(0), Some(0)) => "held by nobody".to_owned(),
+            (Some(0), _) => "held by a run that ended".to_owned(),
+            (Some(p), Some(k)) => {
+                let id = model
+                    .procs
+                    .iter()
+                    .find(|q| q.pid as i64 == p)
+                    .map_or("?", |q| q.id.as_str());
+                format!("held by {id} #{k}")
+            }
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    if by.is_empty() {
+        format!("stamped {ago}")
+    } else {
+        format!("stamped {ago}, {by}")
+    }
 }
 
 /// A counterexample, step by step, in the code's words. `last_to` is the
@@ -581,6 +991,24 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
     for (i, pair) in trace.windows(2).enumerate() {
         let (before, after) = (&pair[0], &pair[1]);
         let (pid, k, aid) = after.step();
+        if pid == 0
+            && let Some(provider) = aid.checked_sub(1).and_then(|i| model.providers.get(i))
+        {
+            let did = after
+                .vars
+                .get("did")
+                .and_then(|d| d.field(&super::tla::did_field(model, &provider.name)))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            steps.push(Step {
+                process: format!("provider {}", provider.name),
+                run: 0,
+                at: provider.at.clone(),
+                via: vec![],
+                what: format!("acts on the row: {did}"),
+            });
+            continue;
+        }
         let Some(proc) = model.procs.iter().find(|p| p.pid == pid) else {
             continue;
         };
@@ -619,6 +1047,31 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
         let before_row = row_text(model, before, (pid, k));
         let after_row = row_text(model, after, (pid, k));
         let mut what = match (&stmt.kind, outcome) {
+            _ if model.multi() => {
+                let kind = super::tla::describe_kind(&stmt.kind);
+                let did = match outcome {
+                    Some(Outcome::Miss) => " (finds no row)",
+                    Some(Outcome::Other) => " (finds a row of none of these)",
+                    _ => "",
+                };
+                let on = match &model.parent {
+                    Some(p) if stmt.parent => format!(" on the {} row", p.entity),
+                    _ => String::new(),
+                };
+                let rows = if model.parent.is_some() {
+                    "row"
+                } else {
+                    "rows"
+                };
+                format!(
+                    "{kind}{on}{did}: {} {rows} {}",
+                    entity,
+                    rows_text(model, after, (pid, k))
+                )
+            }
+            (StmtKind::LockVal { family, .. }, _) => {
+                format!("locks a {} row (FOR UPDATE)", model.vlocks[*family])
+            }
             (StmtKind::Create { .. }, Some(Outcome::Hit)) if promise_model => {
                 format!("creates the {entity} row: {after_row}")
             }
@@ -657,18 +1110,79 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
                 format!("writes {from} -> {to}{landed}")
             }
             (StmtKind::Write { .. }, _) => "updates no row".into(),
-            (StmtKind::LockRow, Some(Outcome::Locked)) => {
+            (StmtKind::LockRow { .. }, Some(Outcome::Locked)) => {
                 format!("locks the {entity} row (FOR UPDATE)")
             }
-            (StmtKind::LockRow, _) => format!("finds no {entity} row to lock"),
-            (StmtKind::LockKey { key }, _) => {
+            (StmtKind::LockRow { .. }, _) => format!("finds no {entity} row to lock"),
+            (StmtKind::LockKey { key, .. }, _) => {
                 format!("takes the advisory lock {}", model.keys[*key])
             }
             (StmtKind::Havoc, _) => {
                 format!("runs code anabasis cannot follow, which leaves the row {to}")
             }
             (StmtKind::Commit { .. }, _) => "reaches the end of its transaction".into(),
+            (StmtKind::Child { counter }, _) => {
+                let child = match &model.counters[*counter].term {
+                    crate::ir::Term::Count { count } => count.entity.clone(),
+                    _ => "counted".into(),
+                };
+                let landed = if stmt.in_tx {
+                    ", counted when its transaction commits"
+                } else {
+                    " (committed)"
+                };
+                format!("creates a {child} row of this {entity} row{landed}")
+            }
+            (StmtKind::Event { counter, .. }, _) => {
+                let target = match &model.counters[*counter].term {
+                    crate::ir::Term::Calls { calls } => calls.target.clone(),
+                    _ => "a counted function".into(),
+                };
+                format!("calls {target} for this {entity} row (no rollback undoes it)")
+            }
+            (StmtKind::Message, _) => {
+                let landed = if stmt.in_tx {
+                    ", sent when its transaction commits"
+                } else {
+                    " (committed)"
+                };
+                format!("writes an outbox message about this {entity} row{landed}")
+            }
+            (StmtKind::Claim { .. }, Some(Outcome::Miss)) => {
+                "finds the id of the message it got already marked: inserts nothing".into()
+            }
+            (StmtKind::Claim { .. }, _) => "marks the id of the message it got as handled".into(),
+            (StmtKind::CountHavoc { .. } | StmtKind::MsgHavoc, _) => {
+                format!("runs code anabasis cannot follow on rows tied to this {entity} row")
+            }
         };
+        // What a provider said on the way, when the run keeps it.
+        let local = after
+            .vars
+            .get(&format!("p{pid}"))
+            .and_then(|runs| runs.items().get(k.wrapping_sub(1)).cloned());
+        let mut ran = false;
+        for m in &action.micro {
+            if matches!(m, Micro::Run { .. }) {
+                ran = true;
+            }
+            // A word no later step reads is reset at the end of the step:
+            // the state after it no longer says what was heard.
+            if let Micro::Hear { field, .. } = m
+                && action.to.is_some()
+                && !action.resets.contains(field)
+                && let Some(word) = local
+                    .as_ref()
+                    .and_then(|l| l.field(field))
+                    .and_then(Value::as_str)
+            {
+                what = if ran {
+                    format!("{what}; the provider answers {word}")
+                } else {
+                    format!("the provider says {word}; {what}")
+                };
+            }
+        }
         for m in &action.micro {
             match m {
                 Micro::TxEnd { commit: true, .. } => what.push_str(", commits"),
@@ -723,12 +1237,13 @@ pub fn render(report: &Report) -> String {
             slice.join(", "),
             p.slice.left_out
         );
+        let _ = writeln!(out, "{}", growth_line(&p.growth, p.instances));
         for note in &p.notes {
             let _ = writeln!(out, "  note: {note}");
         }
         let _ = writeln!(out, "  {}", p.verdict);
         for f in &p.findings {
-            let _ = writeln!(out, "    {}", f.at);
+            let _ = writeln!(out, "    {}{}", f.at, mark(f.baseline));
             let _ = writeln!(out, "      how it happens:");
             for (i, s) in f.trace.iter().enumerate() {
                 let who = if s.run == 0 {
@@ -750,6 +1265,7 @@ pub fn render(report: &Report) -> String {
             "{} ({} processes, {} concurrent runs each; {} states, {} {} runs, {:.1} s)",
             e.entity, e.processes, e.instances, e.states, e.runs, report.checker, e.seconds
         );
+        let _ = writeln!(out, "{}", growth_line(&e.growth, e.instances));
         for note in &e.notes {
             let _ = writeln!(out, "  note: {note}");
         }
@@ -762,10 +1278,12 @@ pub fn render(report: &Report) -> String {
             let _ = writeln!(out, "  {:<26}{}{why}", p.promise.name(), p.verdict);
             for f in &p.findings {
                 match f {
-                    Finding::Write { at, transitions } => {
+                    Finding::Write {
+                        at, transitions, ..
+                    } => {
                         let list: Vec<String> = transitions
                             .iter()
-                            .map(|t| format!("{} -> {}", t.from, t.to))
+                            .map(|t| format!("{} -> {}{}", t.from, t.to, mark(t.baseline)))
                             .collect();
                         let _ = writeln!(out, "    {at}  {}", list.join(", "));
                         if let Some(t) = transitions.first() {
@@ -783,23 +1301,25 @@ pub fn render(report: &Report) -> String {
                             }
                         }
                     }
-                    Finding::Unguarded { at } => {
+                    Finding::Unguarded { at, baseline, .. } => {
                         let _ = writeln!(
                             out,
-                            "    {at}  constrains no status, and no lock taken before a tested read guards it"
+                            "    {at}  constrains no status, and no lock taken before a tested read guards it{}",
+                            mark(*baseline)
                         );
                     }
                     Finding::State {
                         state,
                         at,
                         unreachable,
+                        baseline,
                     } => {
                         let why = if *unreachable {
                             "no run reaches it"
                         } else {
                             "no transition leaves it"
                         };
-                        let _ = writeln!(out, "    {state} ({at}): {why}");
+                        let _ = writeln!(out, "    {state} ({at}): {why}{}", mark(*baseline));
                     }
                 }
             }
@@ -818,6 +1338,13 @@ pub fn render(report: &Report) -> String {
             report.unchanged.join(", ")
         );
     }
+    if !report.not_selected.is_empty() {
+        let _ = writeln!(
+            out,
+            "Not selected with --entity, not checked: {}\n",
+            report.not_selected.join(", ")
+        );
+    }
     if !report.uncovered.is_empty() {
         let _ = writeln!(
             out,
@@ -827,5 +1354,24 @@ pub fn render(report: &Report) -> String {
             let _ = writeln!(out, "  {}: {}", u.at, u.why);
         }
     }
+    if let Some(b) = &report.baseline {
+        let _ = writeln!(
+            out,
+            "Baseline {}: {} known, {} new, {} no longer found",
+            b.file,
+            b.known,
+            b.new,
+            b.stale.len()
+        );
+        for e in &b.stale {
+            let _ = writeln!(out, "  no longer found: {e}");
+        }
+    }
     out
+}
+
+/// A finding's mark in the text report: ` (known)`, ` (new)`, or nothing
+/// without a baseline.
+fn mark(m: Option<Mark>) -> String {
+    m.map(|m| format!(" ({m})")).unwrap_or_default()
 }

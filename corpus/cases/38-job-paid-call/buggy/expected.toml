@@ -1,0 +1,32 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+why = "No claim takes a DONE or FAILED job, and the other writes start from RUNNING."
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user.one-paid-call-per-attempt]
+verdict = "violated"
+why = """
+BullMQ delivers the job again while the first worker is still on it (a stalled-job check, a retry after a lost acknowledgement). The claim accepts a RUNNING job, so the second delivery claims it too, reads the same attempt number and calls the provider again: two billed calls in one attempt."""
+[[user.one-paid-call-per-attempt.at]]
+file = "src/jobs/geocode.processor.ts"
+line = 33
+snippet = "this.geocoder.geocode({ jobId: job.id, attempt: job.attempts, address: job.address });"

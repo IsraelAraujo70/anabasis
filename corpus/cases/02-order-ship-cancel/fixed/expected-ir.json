@@ -1,5 +1,5 @@
 {
-  "ir": 3,
+  "ir": 13,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -21,7 +21,7 @@
     { "id": "OrdersController.ship", "trigger": {"kind": "http", "route": "POST /orders/:id/ship"},
       "at": "src/orders/orders.controller.ts:19:3",
       "body": [
-        { "op": "transaction", "isolation": "ReadCommitted", "wrapper": "runTransaction",
+        { "op": "transaction", "isolation": "read_committed", "wrapper": "runTransaction",
           "at": "src/orders/orders.service.ts:16:12", "via": ["src/orders/orders.controller.ts:20:12"],
           "body": [
             { "op": "lock", "kind": "row", "entity": "Order", "row": {"id": "id"},
@@ -43,7 +43,7 @@
     { "id": "OrdersController.cancel", "trigger": {"kind": "http", "route": "POST /orders/:id/cancel"},
       "at": "src/orders/orders.controller.ts:24:3",
       "body": [
-        { "op": "transaction", "isolation": "ReadCommitted", "wrapper": "runTransaction",
+        { "op": "transaction", "isolation": "read_committed", "wrapper": "runTransaction",
           "at": "src/orders/orders.service.ts:28:12", "via": ["src/orders/orders.controller.ts:25:12"],
           "body": [
             { "op": "lock", "kind": "row", "entity": "Order", "row": {"id": "id"},

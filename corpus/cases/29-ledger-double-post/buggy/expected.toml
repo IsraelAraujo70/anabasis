@@ -1,0 +1,44 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+
+[[uncovered]]
+file = "src/payments/payments.service.ts"
+line = 16
+snippet = "await tx.ledgerEntry.create({ data: { paymentId: payment.id, kind: EntryKind.DEBIT, amount } });"
+why = "The DEBIT entry names its payment by the id the create of the same transaction returned, which the extractor cannot name. Modeled as an entry of any payment: it counts in no promise, which counts REVERSAL entries only."
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user.at-most-one-reversal]
+verdict = "violated"
+why = """
+`fail` writes FAILED where the payment is PENDING or already FAILED, and writes a REVERSAL whenever that write matched. A redelivered `payment.failed` finds the payment FAILED, matches again, and writes a second REVERSAL."""
+[[user.at-most-one-reversal.at]]
+file = "src/payments/payments.service.ts"
+line = 42
+snippet = "await tx.ledgerEntry.create({"
+
+[user.reversals-within-amount]
+verdict = "violated"
+why = """
+Each REVERSAL gives back the whole amount, so the second one a redelivery writes takes the reversed total to twice the payment."""
+[[user.reversals-within-amount.at]]
+file = "src/payments/payments.service.ts"
+line = 42
+snippet = "await tx.ledgerEntry.create({"

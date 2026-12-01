@@ -1,0 +1,39 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum BatchStatus {
+  OPEN
+  COMPLETED
+  FAILED
+}
+
+enum JobStatus {
+  PENDING
+  DONE
+  FAILED
+}
+
+/// A batch of jobs. It is settled when its jobs are: COMPLETED once every
+/// job is DONE, FAILED as soon as one job fails.
+model Batch {
+  id        String      @id @default(uuid())
+  status    BatchStatus @default(OPEN)
+  jobs      Job[]
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+}
+
+model Job {
+  id        String    @id @default(uuid())
+  batchId   String
+  batch     Batch     @relation(fields: [batchId], references: [id])
+  status    JobStatus @default(PENDING)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+}

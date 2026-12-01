@@ -1,0 +1,40 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum QueueStatus {
+  ACTIVE
+  PAUSED
+}
+
+enum JobStatus {
+  PENDING
+  RUNNING
+  DONE
+}
+
+model Queue {
+  id        String      @id @default(uuid())
+  name      String
+  status    QueueStatus @default(ACTIVE)
+  /// Jobs of this queue a worker is running now.
+  running   Int         @default(0)
+  jobs      Job[]
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+}
+
+model Job {
+  id        String    @id @default(uuid())
+  queueId   String
+  queue     Queue     @relation(fields: [queueId], references: [id])
+  payload   String
+  status    JobStatus @default(PENDING)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+}

@@ -16,6 +16,7 @@ use miette::{Report as Error, miette};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::adapter::Database;
 use crate::check::model::{self, Model, Target};
 use crate::check::{Slice, slices, tla};
 use crate::ir::Ir;
@@ -28,6 +29,9 @@ use trace::{Event, EventKind};
 pub struct Options {
     /// The everystate binary.
     pub everystate: PathBuf,
+    /// The database the trace ran on (from the project's data-access
+    /// adapter): what a raw statement and a failed one mean.
+    pub database: &'static dyn Database,
     /// The bounds `anabasis.toml` gives `check`.
     pub instances: u32,
     pub values: (i64, i64),
@@ -35,8 +39,14 @@ pub struct Options {
     pub out: Option<PathBuf>,
 }
 
+/// The version of the JSON report (`conform --format json`), in its
+/// `conform` field. `docs/formats.md` says when it goes up.
+pub const VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
+    /// [`VERSION`].
+    pub conform: u32,
     pub queries: usize,
     pub runs: usize,
     /// Queries that match no statement of the IR and cannot change what a
@@ -117,9 +127,10 @@ pub struct Leaves {
 /// Checks every row the trace touched against the model of every slice.
 pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result<Report, Error> {
     let index = Index::new(ir);
-    let mapping = map::map(events, ir, root, &index).map_err(|e| miette!("{e}"))?;
-    let failed = observe::failed(events);
+    let mapping = map::map(events, ir, root, &index, opts.database).map_err(|e| miette!("{e}"))?;
+    let failed = observe::failed(events, opts.database);
     let mut report = Report {
+        conform: VERSION,
         queries: events
             .iter()
             .filter(|e| matches!(e.kind, EventKind::Query(_)))
@@ -172,6 +183,44 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
     let dir = WorkDir::new(opts.out.as_deref())?;
     for slice in slices(ir, opts.instances, opts.values) {
         let entity = slice.entity().name.clone();
+        // conform follows one row at a time; a promise over two rows needs
+        // two, which it does not pair up yet.
+        if slice.rows() > 1 {
+            report.unchecked.push(format!(
+                "{}: a promise over two rows is not checked against traces (conform follows one row at a time)",
+                slice.key()
+            ));
+            continue;
+        }
+        // A promise that reads the row's related row needs that row too.
+        let reads_related = slice.promise().is_some_and(|p| match &p.rule {
+            crate::ir::Rule::Holds(e) => !e.vias().is_empty(),
+            crate::ir::Rule::Lease(_) => false,
+        });
+        if reads_related {
+            report.unchecked.push(format!(
+                "{}: a promise that reads a related row is not checked against traces (conform follows one row at a time)",
+                slice.key()
+            ));
+            continue;
+        }
+        // A count of related rows or of calls spans other rows and events no
+        // trace shows (a call is not a query): not paired up yet either.
+        let counts = slice.promise().is_some_and(|p| match &p.rule {
+            crate::ir::Rule::Holds(e) => {
+                let mut terms = Vec::new();
+                e.counts(&mut terms);
+                !terms.is_empty() || !p.related().is_empty()
+            }
+            crate::ir::Rule::Lease(_) => false,
+        });
+        if counts {
+            report.unchecked.push(format!(
+                "{}: a promise that counts or sums related rows, or counts calls, is not checked against traces (a trace shows no call, and the count spans other rows)",
+                slice.key()
+            ));
+            continue;
+        }
         let rows = observe::rows(events, &entity);
         // Statements on one named row that found or changed a row, and the
         // ones some row's projection placed (as a step, or untold).
@@ -188,6 +237,7 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
                 mapping: &mapping,
                 index: &index,
                 ir,
+                database: opts.database,
                 model: &model,
                 failed: &failed,
                 root,
@@ -261,7 +311,7 @@ fn slice_model(slice: &Slice, instances: u32, values: (i64, i64)) -> Model {
         Some(p) => Target::Promise(p),
         None => Target::Status,
     };
-    model::compile(slice.ir(), slice.entity(), instances, values, target)
+    model::compile(slice.ir(), slice.entity(), instances, values, target, 1)
 }
 
 /// The statements that changed what the model of `slice` tracks on row
@@ -313,22 +363,78 @@ fn check_row(
         Some(p) => Target::Promise(p),
         None => Target::Status,
     };
-    let entity = slice.entity();
     let declared = slice.values().unwrap_or(opts.values);
-    let compile = |instances, values| model::compile(slice.ir(), entity, instances, values, target);
-    let first = compile(slice.instances(), declared);
-    let cx = Context {
-        events,
-        mapping,
-        index,
-        ir,
-        model: &first,
-        failed,
-        root,
+    let entity = slice.entity();
+    let project = |model: &Model| {
+        let cx = Context {
+            events,
+            mapping,
+            index,
+            ir,
+            database: opts.database,
+            model,
+            failed,
+            root,
+        };
+        observe::project(&cx, &model.entity, id)
     };
-    let mut projection = observe::project(&cx, &entity.name, id);
-    let needed = observe::assign_instances(&mut projection.obs);
+    let mut first = model::compile(slice.ir(), entity, slice.instances(), declared, target, 1);
+    let mut projection = project(&first);
     let mut widened = Vec::new();
+    // A decimal model counts units of its finest column, and a trace of
+    // real amounts (10.50 is 105000 units of 0.0001) would need a range
+    // too wide to explore. The model is linear (sums, differences and
+    // comparisons): when every value the trace shows and every literal of
+    // the model is a whole number of a coarser unit, the run in that unit
+    // is a run of the model in it, divided. A coarser model has fewer runs,
+    // never more, so this can only make a trace fail to conform, never
+    // conform falsely.
+    let mut step = 1;
+    if first.scale > 0 {
+        let g = projection
+            .obs
+            .iter()
+            .filter_map(|o| o.n.as_ref())
+            .flat_map(|n| n.values().copied())
+            .filter(|v| *v != model::NAN)
+            .fold(0i64, |g, v| gcd(g, v.unsigned_abs() as i64));
+        let unit = model::Unit {
+            scale: first.scale,
+            step: g,
+        };
+        let fits = match target {
+            Target::Promise(p) => match &p.rule {
+                crate::ir::Rule::Holds(holds) => model::promise_fits(holds, unit),
+                crate::ir::Rule::Lease(_) => true,
+            },
+            Target::Status => true,
+        };
+        if g > 1 && fits {
+            let model = model::compile_in(
+                slice.ir(),
+                entity,
+                slice.instances(),
+                declared,
+                target,
+                1,
+                g,
+            );
+            if model.off_grid.len() == first.off_grid.len() {
+                widened.push(format!(
+                    "values count units of {} (check uses {})",
+                    crate::check::report::decimal(g, first.scale),
+                    crate::check::report::decimal(1, first.scale)
+                ));
+                projection = project(&model);
+                first = model;
+                step = g;
+            }
+        }
+    }
+    let compile = |instances, values| {
+        model::compile_in(slice.ir(), entity, instances, values, target, 1, step)
+    };
+    let needed = observe::assign_instances(&mut projection.obs);
     let instances = if needed > slice.instances() {
         widened.push(format!(
             "{needed} concurrent runs of one process (check uses {})",
@@ -349,7 +455,7 @@ fn check_row(
             values.0, values.1, first.values.0, first.values.1
         ));
     }
-    let model = if widened.is_empty() {
+    let model = if widened.iter().all(|w| w.starts_with("values count units")) {
         first
     } else {
         compile(instances, values)
@@ -651,4 +757,8 @@ impl Drop for WorkDir {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
+}
+
+fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 { a } else { gcd(b, a % b) }
 }

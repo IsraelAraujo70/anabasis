@@ -1,0 +1,299 @@
+{
+  "ir": 13,
+  "entities": [
+    {
+      "name": "LedgerEntry",
+      "status": null,
+      "states": [],
+      "default": null,
+      "terminal": [],
+      "generated": [
+        "id"
+      ],
+      "fields": [
+        {
+          "name": "type",
+          "enum": "EntryType",
+          "values": [
+            "DEBIT",
+            "FEE",
+            "REVERSAL"
+          ],
+          "at": "prisma/schema.prisma:20:3"
+        },
+        {
+          "name": "feesBooked",
+          "at": "prisma/schema.prisma:23:3"
+        }
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "LedgerController.debit",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /accounts/:accountId/debits"
+      },
+      "at": "src/ledger/ledger.controller.ts:13:3",
+      "body": [
+        {
+          "op": "if",
+          "cond": {
+            "cmp": [
+              "body.amountCents",
+              "<=",
+              0
+            ]
+          },
+          "at": "src/ledger/ledger.service.ts:13:5",
+          "via": [
+            "src/ledger/ledger.controller.ts:14:12"
+          ],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/ledger/ledger.service.ts:14:7",
+              "via": [
+                "src/ledger/ledger.controller.ts:14:12"
+              ]
+            }
+          ]
+        },
+        {
+          "op": "create",
+          "entity": "LedgerEntry",
+          "status": {
+            "default": true
+          },
+          "set": {
+            "feesBooked": 0,
+            "type": {
+              "label": "DEBIT"
+            }
+          },
+          "at": "src/ledger/ledger.service.ts:16:12",
+          "via": [
+            "src/ledger/ledger.controller.ts:14:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "LedgerController.reverse",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /entries/:id/reverse"
+      },
+      "at": "src/ledger/ledger.controller.ts:18:3",
+      "body": [
+        {
+          "op": "read",
+          "entity": "LedgerEntry",
+          "row": {
+            "id": "id"
+          },
+          "where": "any",
+          "bind": "entry",
+          "on_no_match": "throw",
+          "at": "src/ledger/ledger.service.ts:21:25",
+          "via": [
+            "src/ledger/ledger.controller.ts:19:12"
+          ]
+        },
+        {
+          "op": "if",
+          "cond": {
+            "not": {
+              "cmp": [
+                "entry.type",
+                "=",
+                {
+                  "label": "DEBIT"
+                }
+              ]
+            }
+          },
+          "at": "src/ledger/ledger.service.ts:22:5",
+          "via": [
+            "src/ledger/ledger.controller.ts:19:12"
+          ],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/ledger/ledger.service.ts:23:7",
+              "via": [
+                "src/ledger/ledger.controller.ts:19:12"
+              ]
+            }
+          ]
+        },
+        {
+          "op": "create",
+          "entity": "LedgerEntry",
+          "status": {
+            "default": true
+          },
+          "set": {
+            "feesBooked": 0,
+            "type": {
+              "label": "REVERSAL"
+            }
+          },
+          "at": "src/ledger/ledger.service.ts:25:12",
+          "via": [
+            "src/ledger/ledger.controller.ts:19:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "LedgerController.bookFee",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /entries/:id/fee"
+      },
+      "at": "src/ledger/ledger.controller.ts:24:3",
+      "body": [
+        {
+          "op": "read",
+          "entity": "LedgerEntry",
+          "row": {
+            "id": "id"
+          },
+          "where": "any",
+          "bind": "entry",
+          "on_no_match": "throw",
+          "at": "src/ledger/ledger.service.ts:35:25",
+          "via": [
+            "src/ledger/ledger.controller.ts:25:12"
+          ]
+        },
+        {
+          "op": "if",
+          "cond": {
+            "and": [
+              {
+                "cmp": [
+                  "entry.type",
+                  "=",
+                  {
+                    "label": "DEBIT"
+                  }
+                ]
+              },
+              {
+                "not": {
+                  "cmp": [
+                    "entry.feesBooked",
+                    ">",
+                    0
+                  ]
+                }
+              }
+            ]
+          },
+          "at": "src/ledger/ledger.service.ts:36:5",
+          "via": [
+            "src/ledger/ledger.controller.ts:25:12"
+          ],
+          "then": [
+            {
+              "op": "write",
+              "entity": "LedgerEntry",
+              "row": {
+                "id": "id"
+              },
+              "where": "any",
+              "set": {
+                "feesBooked": {
+                  "add": 1
+                }
+              },
+              "on_no_match": "throw",
+              "at": "src/ledger/ledger.service.ts:39:11",
+              "via": [
+                "src/ledger/ledger.controller.ts:25:12"
+              ]
+            },
+            {
+              "op": "create",
+              "entity": "LedgerEntry",
+              "status": {
+                "default": true
+              },
+              "set": {
+                "feesBooked": 0,
+                "type": {
+                  "label": "FEE"
+                }
+              },
+              "at": "src/ledger/ledger.service.ts:40:11",
+              "via": [
+                "src/ledger/ledger.controller.ts:25:12"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "promises": [
+    {
+      "name": "fee-booked-at-most-once",
+      "entity": "LedgerEntry",
+      "at": "anabasis.promises.ts:5:1",
+      "holds": {
+        "or": [
+          {
+            "cmp": [
+              {
+                "field": "type"
+              },
+              "!=",
+              "DEBIT"
+            ]
+          },
+          {
+            "cmp": [
+              {
+                "field": "feesBooked"
+              },
+              "<=",
+              1
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "only-debits-carry-fees",
+      "entity": "LedgerEntry",
+      "at": "anabasis.promises.ts:6:1",
+      "holds": {
+        "or": [
+          {
+            "cmp": [
+              {
+                "field": "type"
+              },
+              "=",
+              "DEBIT"
+            ]
+          },
+          {
+            "cmp": [
+              {
+                "field": "feesBooked"
+              },
+              "=",
+              0
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "uncovered": []
+}

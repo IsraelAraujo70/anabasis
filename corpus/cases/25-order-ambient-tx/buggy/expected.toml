@@ -1,0 +1,35 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "n/a"
+why = "No model has a status enum."
+
+[promises.transition-is-guarded]
+verdict = "n/a"
+why = "No model has a status enum."
+
+[promises.no-stale-transition]
+verdict = "n/a"
+why = "No model has a status enum."
+
+[promises.no-dead-state]
+verdict = "n/a"
+why = "No model has a status enum."
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No model has a status enum."
+
+[user.stock-never-negative]
+verdict = "violated"
+why = """
+`place` reads the stock and tests it before `runInTx` opens the transaction. The transaction then locks the row and decrements, but the lock comes after the read it should protect: two orders for the last unit both read stock 1, both pass the test, and the stock ends at -1. The repositories never see a transaction parameter; the ambient proxy sends their calls to the transaction only while `runInTx`'s callback runs, so the read goes to the plain client."""
+[[user.stock-never-negative.at]]
+file = "src/products/products.repo.ts"
+line = 22
+snippet = "this.db.product.update({ where: { id }, data: { stock: { decrement: quantity } } });"

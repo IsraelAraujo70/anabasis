@@ -46,7 +46,7 @@ answer, before the checker runs.
   row or not.
 - A name rooted at a loop element, or at a bind made inside a loop, is chosen
   again in every iteration.
-- Advisory locks whose key names a row of another entity, and keys the
+- Key locks whose key names a row of another entity, and keys the
   extractor could not read, protect nothing: left out. Leaving out a lock only
   adds interleavings.
 
@@ -60,7 +60,28 @@ its own create). Without this rule a `FOR UPDATE` could run before the row
 exists, lock nothing, and let the transaction race after the row appears,
 which cannot happen with a generated id (corpus case 02). For a field the
 client chooses, or an `autoincrement()` id anyone can guess, it can, and the
-model allows it.
+model allows it. An id the code makes with a random generator in the
+create's own `data` (`id: uuidv7()`, case 22) is generated too; one it keeps
+in a variable first is not, since the run may lock or read by it before the
+create.
+
+**Fields only a write gives a value.** A field the IR lists in `set_later`
+(an optional unique field no create sets) has no value in a new row, so a
+statement can find the tracked row by it only after a write gave it one
+(the variable `given`, the set of such fields some write set; a create
+empties it). Only a hit waits: before that write the statement may still
+run and miss, which is what it does in the code. Without this rule a
+webhook that finds a payment by the provider's reference could settle it
+before the request that records the reference, and the request's late write
+would land on the settled payment, which cannot happen (corpus case 21).
+The write counts when it lands, before its transaction commits, which only
+lets others find the row sooner. The extractor lists a field only when
+every lookup by it goes through a unique `where`, which refuses a `null` or
+missing value (corpus case 21 shows Prisma refusing both on Postgres); a
+`findFirst` or `updateMany` by an input that is `null` finds exactly the
+rows with no value. When code the extractor cannot follow
+touches the entity, it may give the field a value at any time, and no field
+waits.
 
 ## Steps
 
@@ -76,12 +97,17 @@ in that gap it could have done just before the last statement. One exception:
 a transaction that creates the row may hand the new id out before it commits,
 and a statement using that id can run only after the create; so such a
 transaction stops once more before its commit, and lets others run there even
-when it is `Serializable`.
+when it is `serializable`.
 
 A run that reaches its end without running a statement on the entity did
 nothing to it and is not a step.
 
 ## The database
+
+These are the generic semantics the IR's statements, isolation levels and
+locks have. A database adapter maps its own onto them, and must map each
+feature to one that allows at least every behaviour it has
+([ir.md](ir.md#adapters)); for Postgres they are its own.
 
 - **Visibility.** A write inside a transaction is visible only to that
   transaction until it commits; everyone else reads the last committed status
@@ -94,16 +120,24 @@ nothing to it and is not a step.
 - **A write that may not match.** A write whose filter matches the committed
   status waits for the lock; one that does not match does not wait, and does
   nothing.
-- **Advisory locks** exclude only holders of the same key (`ir.md`), and are
+- **Compare-and-set.** A write whose filter asks for the status an earlier
+  read of the run saw (`same_as`) matches only when the row, as the writer
+  finds it, still has that status. When that read did not see the tracked
+  row (it read another row, or found none), the filter says nothing about it
+  and the write may land on any status. Such a write is guarded, and it is
+  never stale: it lands on the status the read saw, which the tests on that
+  read allowed (corpus case 20).
+- **Key locks** (Postgres' advisory locks) exclude only holders of the same
+  key (`ir.md`), and are
   released when the transaction ends. Taking a key you hold succeeds.
 - **Transactions.** A `throw` inside one rolls it back: its writes are undone
-  and its locks released. `Serializable` is one atomic step from its first
+  and its locks released. `serializable` is one atomic step from its first
   statement to its end: meanwhile no other instance moves (on one row, a
   serializable transaction that commits is equivalent to running alone; one
   that aborts is a failure, below). Code before its first statement is not
   part of it. Any
-  other level, `RepeatableRead` and unknown ones included, is treated as
-  `ReadCommitted`, which allows more interleavings.
+  other level, `repeatable_read`, `snapshot` and `unknown` included, is
+  treated as `read_committed`, which allows more interleavings.
 - **Failures.** A statement may also fail for reasons the code does not show
   (a deadlock, a timeout, a lost connection). That rolls back the transaction
   and ends the run, which leaves the row as if the run had stopped before the
@@ -186,6 +220,12 @@ rules above with these changes.
   absent, and filters on the status are dropped (they only match more rows).
   The report gives the slice: its processes, its statements, which processes
   it grew through, and how many it left out.
+- **Enum fields.** An enum field the promise names (a ledger line's `type`)
+  is held as the position of its value in the enum, an integer like the
+  others: creates set it, a test or a filter compares it with a value, and
+  the report prints the value's name. The range always covers every
+  position. Code the extractor cannot follow may set it to any integer in
+  the range, a position of no value included, which only adds behaviours.
 - **Values.** Each field the promise names is an exact integer, in a range
   declared in `anabasis.toml` (`[check] values = [-2, 2]` by default), with a
   committed copy as for the status. An input (`qty`, `body.amount`) takes any
@@ -195,6 +235,44 @@ rules above with these changes.
   A comparison (`cmp`) is evaluated on these values; one on a field of a read
   that found no row is false, one on a read of a row that may not be the
   tracked one is opaque.
+- **Decimals.** A promise over a `Decimal` field (`w.balance.gte(0)`)
+  counts in units of the column: a `Decimal(19, 4)` value is an integer
+  number of `0.0001`, which Postgres adds and subtracts exactly, so every
+  rule above applies unchanged, the range included (it counts units). Every
+  literal is converted to units: `0.5` is 5000. Sums and differences
+  (`.plus`, `.minus`) are computed exactly. A promise names fields of
+  one scale (an `Int` counts as 0), so its model has one unit; a literal of
+  the promise that is not a whole number of it is an error at its
+  file:line, and one in the code (`0.00001`) cannot be held: a test on it
+  goes both ways, a value made from it is any value, and a note names it.
+  Values are whole units: an input with more places than the column is
+  rounded by Postgres when written, while a test in the code sees it
+  unrounded, and the model does not follow that. The finest unit is
+  `0.000001`: a column that keeps more places (Prisma's default
+  `Decimal(65, 30)`) is counted in millionths, so real amounts stay within
+  TLC's 32-bit integers, and finer values are the same bound. A `numeric`
+  with no scale (`@db.Decimal` with no arguments) keeps every place, and a
+  promise naming one is an error. A model holds at most 10^9 units (TLC
+  computes with 32-bit integers): a literal past that in the code is any
+  value, named in a note; in a promise it is an error; in a trace the
+  statement cannot be told. Every report of such a model says so.
+- **NaN.** A Decimal may be NaN (`new Prisma.Decimal('NaN')`), and
+  Postgres stores it. In a decimal model every number may be NaN: every
+  Decimal.js comparison with it is false (`.eq` included, so `.isFinite()`
+  is `x = x`), a sum with it is NaN, and a write's filter compares it as
+  Postgres does (NaN equals NaN and is greater than every number). Without
+  this, case 27's fixed twin would pass while `withdraw(id, 'NaN')` leaves
+  a NaN balance; its twins test `isFinite` for that reason. `<` and `===`
+  on a Decimal.js object compare its text or its reference, never its
+  number, so such a test is opaque. In a project that tracks no decimal
+  field, the models have no NaN, so every Decimal.js test is opaque; in
+  one that does, every promise's model has NaN, an `Int` promise's
+  included. Infinity is not in the model: Postgres refuses to store it in
+  a column with a scale, so it only reaches tests and sums that write
+  nothing (`amt.minus(amt)` is NaN, not 0), which the model does not
+  follow. Sign only was not enough: after `balance.lt(amount)` and
+  `{ decrement: amount }`, positive minus positive can have any sign, so
+  the fixed twin of case 27 would be a false alarm.
 - **Writes.** A write's `match` is tested on the row as the writer finds it
   (once it may take the row's lock: Postgres tests the filter again on the
   row it then finds), and its `add`, `sub` and `set` apply to that row. A
@@ -217,12 +295,576 @@ rules above with these changes.
   leaves it (the run cannot be followed to its commit, which may keep it). A pass is a
   pass within the range, as it is within the instance bound. When no row in
   the range keeps the promise, the model has no state: that is an error, not
-  a pass.
+  a pass. A violation that only such an uncommitted value raised is refined
+  (below); the refined verdict replaces it only when the refined model
+  stops nowhere.
 - **Code the extractor cannot follow** sets any status and any values.
+- **Filters that decide what the promise sees.** An `Int` field the promise
+  does not name joins its model when the filter (`match`) of a write that
+  changes something the promise sees tests it (the status, when the promise
+  names it, or a field the model tracks), with the writes of that field,
+  until the set closes. Left out, the filter would only match more rows,
+  and the model would show changes the code cannot make: in case 35 the
+  fixed retry asks `cancellations: 0`, and without the field a cancelled job
+  could be retried. A test in an `if` on such a field still stays opaque.
+  Such a field is often a counter (an optimistic-lock `version`) and may
+  leave the range, where the model stops following a run: then the
+  promise is checked again without the fields only filters brought in, as
+  if those filters were not there, and the report says so. Only `Int`
+  fields join this way: an enum field no promise names that a write's
+  filter tests (`where: { kind: DEBIT }`) stays out, and its filter only
+  matches more rows (a possible false alarm, never a missed violation).
+
+### Steps and history
+
+A `step` promise (`step<Job>(name, (before, after) => ...)`) is checked
+on every step that changes what its model holds of the committed row:
+`before` is the committed row before the step, `after` the committed row
+after it, so a transaction is one step, at its commit. Creating the row is
+not a step, nor is a step after which the row does not exist. A step that
+breaks it is a violation at the step's statement.
+
+A step that changes only fields the model does not hold (another field, or
+one nothing tracks) is not in the model: its writes are left out of the
+slice, or out of the IR. So a step promise must hold whenever `before` and
+`after` are the same row, and the promises file refuses one that may not
+(`after.version > before.version`, `before.status !== DONE`), at its line.
+The test reads each comparison and each `ever` as an independent truth
+value, so it may refuse a promise that does hold (`x > 0 || x <= 0`), never
+accept one that does not.
+
+`ever(row, (r) => e)` holds when `e` held on the committed row at some moment since
+the row was created, up to the moment the enclosing expression is about: now
+in a `promise`, `before` in a `step`. An `ever` inside another is about the
+moments up to the one the outer looks at. The model adds one boolean per
+`ever` of the promise, per row, in `hist`, and only in that promise's model:
+
+- after every step, `hist` is updated with the committed row the step leaves,
+  inner `ever`s first, so an outer one reads them at the same moment;
+- a row the code creates starts with every `ever` false; a row nothing
+  creates (or, in `conform`, one the test made) starts with any history that
+  agrees with it, since its past is unknown;
+- code the extractor cannot follow names no row, so it can run again from
+  any state: whatever rows it could pass through in one step, it passes
+  through in several, each one a moment of the history. No rule of its own
+  is needed (one was tried, and no model told it apart);
+- a row that stops existing keeps its history if it is made again. Today
+  only code the extractor cannot follow removes a row, and that code can
+  run from any state, the first one included, where the history is empty:
+  whatever it would do to a fresh row it does there, so the verdicts are
+  the same (the place a finding is reported may differ). When a `delete`
+  operation enters the IR, the history must start again at the create
+  that follows it;
+- a write and its rollback, or two writes in one transaction, are not
+  moments: only committed rows are, as for every user promise. A status a
+  transaction writes and overwrites before it commits was never stored.
 
 `known` and the built-in events (`reach`, `exit`, stale and terminal
 transitions) are not in these models; their events are `promise` and
 `bound`.
+
+## Several rows
+
+A promise with two parameters (`(a, b) => a.seatId !== b.seatId || ...`)
+must hold for every two different rows of its entity, so one tracked row
+cannot show it broken. Its model holds `[check] rows` rows of the entity
+(2 by default, at most 4), built by the rules above with these changes.
+Every other model keeps one row.
+
+- **Rows are slots.** The row variables (`status`, `committed`, `rowLock`,
+  the record of tracked fields, `born`) are functions over the slots
+  `row1..rowN`, model values. A run still decides, for each row it names,
+  whether that row is one of the model's (the variants of a process); when
+  it is, which slot it is is a field of the run's local record, chosen when
+  the run starts (an iteration, for a name new in each one). A name chosen
+  afresh at a statement picks its slot there. Two names of one run may pick
+  the same slot: then they are the same row. A create makes any absent slot,
+  or another row; a row that is none of the slots is any row of the
+  unbounded rest.
+- **Relations are ids.** The relations a promise compares and the ones an
+  exact read filters on are tracked fields of each row, valued in `Ids`, N
+  model values (`id1..idN`): N rows of each other entity. An input used as
+  an id takes any of them when its run starts.
+- **A relation read through another entity's row.** `seat.showId`, where
+  `seat` is a read of a Seat by id, is the same id every time the same seat
+  is read, as long as nothing writes `Seat.showId` (no write sets it, no
+  code the extractor cannot follow touches Seat): a function from seat ids
+  to show ids, any function, fixed for the behaviour (`rf`). When something
+  may write it, each read gives any id.
+- **Exact reads.** A read of no unique field whose whole filter is in the
+  IR (`exact`: the status and the relations or numbers it compares, every
+  one of them kept) finds nothing only when no row of the model matches it
+  as the reader sees them (committed, or its own transaction's). When its
+  row is not one of the model's, it found a row of the unbounded rest
+  (`found`: matched, with a status and values nobody knows) or nothing. A
+  read that is not exact may still miss, as before. A read with `skip`,
+  `cursor` or `take` is not exact (it may skip the one row that matches),
+  and neither is one inside a transaction at `repeatable_read`, `snapshot`
+  or an unknown level: its snapshot, taken at the transaction's first
+  statement, misses a row another transaction committed later, even
+  behind a lock.
+- **Locks on another entity's row.** A row lock on another entity's row by
+  its id (`FOR UPDATE` on the show, by `seat.showId`) is a lock on that id
+  (`vlk`), held until the transaction ends. When the id comes from a
+  required relation, the row exists (the foreign key says so) and the lock
+  is always taken; otherwise (an optional relation may be null, an input
+  may name no row) it may find no row and lock nothing. With one row, such
+  a lock is still left out.
+- **What changes a relation.** A write that sets the foreign key, or the
+  relation field (`seat: { connect: { id } }`, whose id it sets;
+  `disconnect` or anything else there sets an unknown id), the `update`
+  part of an `upsert`, a raw `UPDATE` of the table (any id), and, from the
+  side without the key, `connect` or `disconnect` (`seats: { connect }`,
+  which changes the other rows: code the extractor cannot follow there).
+- **Providers.** A provider acts once per row; the model of several rows
+  keeps no provider state, so what a declared provider says there is any
+  value, as if nothing were declared, and a promise over two rows may not
+  read one.
+- **Keys.** An advisory key naming one row of the entity is a key per slot;
+  one naming more rows is left out (only removes exclusion).
+- **Writes of no one row** (`updateMany`, raw `UPDATE`) change every slot of
+  some non-empty set, each of which matches, in one step.
+- **The promise** is `\A x, y \in Slots : x # y => Holds2(...)` on the
+  committed rows, checked after every step as before.
+
+A pass holds within the row bound, as it does within the instance bound and
+the range of values: N rows of the promise's entity related among
+themselves, and N rows of each other entity.
+
+### Symmetry
+
+The runs of a process are interchangeable: a model starts every run idle,
+and no action names one. So are the slots and the ids of a model of several
+rows. `[check] symmetry` (on by default) declares them so (`SYMMETRY`, the
+permutations of each process's runs, of the slots and of the ids, all at
+once), and the checker keeps one state per permutation. No event and no
+constant names a run, a slot or an id, so every event a permuted state has,
+the original has too. everystate and TLC give the same verdicts and the same
+state counts with it (`tests/model.rs`, and the corpus suite runs with it).
+`conform` turns it off: a trace names its runs.
+
+Case `28-booking-seats` (the fixed twin, where the whole state space is
+explored), 2 concurrent runs of each process, everystate:
+
+| Rows | Without symmetry | With symmetry | Factor |
+|---|---|---|---|
+| 2 | 4,548 states | 737 states | 6.2 |
+| 3 | 1,060,410 states (114 s) | 20,592 states (11.6 s) | 51.5 |
+
+Case `30-job-batch-complete` (#40) does not land on this model: its
+promises count related rows, and their models hold one Batch row and
+numbers for its jobs ([Related rows](#related-rows)), so no row bound
+applies. Symmetry still applies to the runs; its fixed twin, everystate:
+
+| Promise | Without symmetry | With symmetry | Factor |
+|---|---|---|---|
+| `completed-batch-has-only-done-jobs` | 364 states | 157 states | 2.3 |
+| `failed-batch-has-a-failed-job` | 276 states | 127 states | 2.2 |
+
+### Where the states grew
+
+Every model's report gives its row bound, the concurrent runs of each
+process, whether symmetry was on, and for each process the local states one
+of its runs can be in (its statement nodes times the values of each field of
+its local record), largest first: the factor each run of that process
+multiplies the states by. It is read from the model, not from the run, so it
+costs nothing and is the same on both checkers.
+
+## Related rows
+
+A promise over one row may filter, total and test the rows of another
+model tied to it (`rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind
+=== EntryKind.REVERSAL).count() <= 1`, `.sum((e) => e.amount)`; `every` and
+`some` are counts compared with 0). A promise whose only such terms are
+plain counts (no filter) is checked with the counts of #45 ([Outbox
+causality and calls as events](#outbox-causality-and-calls-as-events)); one
+with a filter, a sum, `every` or `some` is checked as below, all its terms
+included, and may not also count calls. Its model does not hold the related
+rows: it holds one row of the promise's entity, as every model of one row
+does, and per term a number on that row, how many related rows pass the
+term's filter or the total of its field over them. The IR is rewritten into
+these terms before the model is built (`check/related.rs`):
+
+- **A create of a related row** adds 1 (or the value of the term's field)
+  to each number whose filter its status and enum fields pass, on the row
+  its foreign key names. A foreign key the IR cannot name may be any row's.
+  When the IR cannot tell whether the new row passes a filter, the number
+  may grow or not. A new row of the promise's entity starts with every
+  number at 0: a foreign key names a row that exists.
+- **A write of a related row** that moves it into a filter adds 1; one that
+  moves it out takes 1, and only when some row is counted there (the
+  database finds the row it moves; a number never counts fewer rows than
+  exist), and like any write in the model it may also find no row and
+  change nothing, which leaves what it matched opaque.
+  The row it acts on is the one its filter's foreign key names, or
+  any row. A write the IR cannot tell the effect of (a bulk write, one that
+  changes a foreign key, a total whose old value it does not know) makes the
+  number any value; one that sets the foreign key acts on any row, not the
+  one its filter names. A write that changes no number leaves the model,
+  and so does a test of what it matched.
+- **A `count` or `aggregate({ _sum })`** whose filter counts exactly the
+  rows of one term (its foreign key, then the status and enum filters
+  only) reads that term's number from the row its foreign key names. It
+  finds nothing only when that row is not there. Any other count, one in a
+  transaction whose snapshot may be older than the statement
+  (`repeatable_read`, `snapshot`, unknown), or one the extractor could not
+  read whole, is a number nobody knows: the tests on it are opaque.
+- **Other statements on related rows** stay as statements on an entity the
+  model does not hold: a read's values and a count no term stands for are
+  any value, chosen again in each iteration of the loop the read is in.
+  Locks on related rows are left out. Code the extractor cannot follow on
+  them may set any value, a havoc of the promise's row.
+- **One key per model.** The terms of one promise over rows of one model
+  tie them by one foreign key (`transfer.fromId` and `transfer.toId` in one
+  promise is an error at its line): the numbers live on the row that key
+  names.
+
+Two things differ from a write of the promise's row, and both come from
+the database locking the related row and not the promise's row:
+
+- **No lock.** A rewritten write neither waits for nor takes the promise
+  row's lock, so another run may write the row (shut a box) between a
+  related row's create and its commit. (Postgres takes a key-share lock on
+  the parent for a child's insert; it blocks only `FOR UPDATE` on the
+  parent. Leaving it out only removes waiting.)
+- **Pending changes.** In a transaction, what a run adds to a number is the
+  run's own until it commits (a local field of the run), added to the row
+  at the commit and forgotten at a rollback; a count in the same transaction
+  sees it, others do not. Two transactions may hold pending changes of the
+  same number at once, so such a transaction commits in a step of its own,
+  after its last statement: folding the commit into that statement, as the
+  model does when the row's lock keeps others out, would hide two runs that
+  both count before either commits. A take inside a transaction would need
+  the related row's lock to stay correct while pending: it is code the
+  extractor cannot follow, a havoc of the promise's row.
+
+The status of the promise's row stays in such a model even when the promise
+does not name it: which related rows the code creates often depends on it
+(a reversal only for the delivery that moved the payment out of PENDING).
+The numbers are integers in the range, as other fields are, widened to the
+promise's literals, and a number past it stops the run as a value does.
+
+`conform` lists these promises as not checked: a trace shows related rows
+one by one, and pairing them up into the numbers is work of its own.
+
+A pass holds within the instance bound and the range of values, as for any
+promise. No row bound applies: the model counts related rows, it does not
+hold them, and a count is only bounded by the range.
+
+## A related row
+
+A write may filter on a row it relates to by a foreign key (`queue: {
+status: ACTIVE }`), and a promise may read one (`j.queue.status`, from
+`promise<Job & { queue: Queue }>`). Both read a second row, and Postgres
+reads it in a way of its own: an `UPDATE ... WHERE EXISTS (...)` evaluates
+the related row at the statement's snapshot, does not lock it, and does not
+read it again when it waits for the written row. So the model reads it in a
+step of its own, before the write, and only a transaction that already
+holds the related row's lock sees it unchanged until it writes.
+
+- **A write of another entity filtering on the tracked row** (case 33: the
+  claim of a job asks its queue to be ACTIVE; the promise is on Queue). The
+  write itself is not in the model (its row is not the entity's), but a
+  read of the tracked row stands at its place, and whether the write
+  matched is "the row it saw passed the filter, and then maybe" (its own
+  row decides the rest). When the related row a write names is not the
+  tracked one, its filter is opaque, as before.
+- **The related row in the model** (case 34: the promise is on Job and reads
+  its queue's status). The model holds, next to the tracked row, its own
+  related row, `par`: a row of the related entity with a status, a
+  committed copy, a lock and an existence, and no numbers. The row
+  variables become functions over `Rows`, the slots and `par`; symmetry
+  permutes the slots only. A statement on the related entity hits `par`
+  when the row it names is `par`: a choice per name and run, as for the
+  tracked row (a name rooted in a loop, or `"?"`, is chosen at the
+  statement). Creates of the related entity make `par` when it is absent;
+  code the extractor cannot follow sets it to any status, or none.
+- **A filter on `par` in a write of the tracked row**, through the foreign
+  key that names `par` (a filter through another relation to the same
+  entity is another row's, and left out): a read of `par` before the write,
+  and the write matches only if what it saw passes. When
+  the foreign key in the same `where` names a row that is not `par`, the
+  tracked row (whose related row is `par`) cannot match.
+- **The foreign key**: the tracked row is created only while `par` exists
+  for the creating transaction (Postgres waits for a related row another
+  transaction is creating). The relation is required, and nothing deletes
+  rows, so `par` exists as long as the tracked row does.
+- **A key that changes**: a write that may set the tracked row's foreign
+  key (`data: { queueId }`, `queue: { connect }`, raw SQL), or code the
+  extractor cannot follow on the entity, gives `par` any status, or none,
+  at that step: the row now relates to another row.
+- **A row lock that throws** (`update` of a row it only locks) ends the run
+  when it finds no row.
+- **Lists of the related row's children**: a `read_many` of the entity
+  filtered on `par`'s foreign key alone (`exact`, and a snapshot no older
+  than the statement) lists the tracked row exactly when it matches; one
+  whose key names another row does not list it; anything else may miss it.
+  A test `some` row of the list has a status (`rows.some(...)`,
+  `rows.filter(...).length > 0`, `!rows.every(...)`) holds when the tracked
+  row is listed with one of them, and is opaque otherwise: the rows the
+  model does not hold decide.
+- **The promise** reads `par`'s committed status next to the tracked row's:
+  `\A x \in Slots : Holds1(hst[x], hv[x], hst[par])`.
+
+A write that changes nothing tracked still takes the lock of the row it
+names when nothing else in its `where` can keep it from matching and its
+`data` surely sets a column (Prisma sends no `UPDATE` for `{}` or for
+values that are all `undefined`): the extractor writes it as a row lock (case 34's claim stamps the queue first,
+so that a pause waits for it). Without that lock the claim and the pause
+are a write skew (each reads the other's row before the other commits),
+and the model finds it (`tests/related.rs`).
+
+## Providers and declared assumptions
+
+A payment gateway, a carrier or a queue has no code to read. With nothing
+declared, the model treats what it says as it treats any input: a webhook
+may carry any payload, any number of times, at any moment, and an answer
+to a call is opaque. `anabasis.promises.ts` can declare more (#22):
+
+```ts
+const gateway = provider<Payment, 'PAID' | 'FAILED'>('gateway', ['PAID', 'FAILED']);
+answers(gateway, GatewayClient.prototype.charge, (paymentId) => ({ id: paymentId }));
+callback(gateway, GatewayWebhookController.prototype.handle, (e) => ({ row: { id: e.paymentId }, outcome: e.status }));
+assume(gateway, 'honest');
+promise<Payment>('no-credit-back-for-a-charged-card', (p) => gateway(p) !== 'PAID' || p.creditReturned === 0);
+```
+
+- **What the provider did** (its phantom state) is a variable of the model,
+  `did`, one field per provider: nothing yet, then one of its outcomes. The
+  provider is an action of its own: once, at any moment, it takes the field
+  from nothing to any outcome, and never changes it again. A promise may
+  read it, and a user promise is checked after that step too: a provider
+  that charges a card whose credit already went back breaks the promise at
+  its declaration. A provider is in a model only when the promise reads it
+  or a step of the model hears from it honestly about the tracked row;
+  otherwise what it says is any value, which needs no state.
+- **A callback** (`callback`) is a process whose outcome input is what the
+  provider says when the run starts. For the tracked row of an honest
+  provider, the run starts only once the provider acted, and the input is
+  what it did. It may still run any number of times, late and in any order:
+  "may arrive twice" and "out of order" need no declaration.
+- **An answer** (`answers`, the `ask` operation) is what the provider says
+  when the call returns. For the tracked row of an honest provider it is
+  what the provider did, or nothing, or a value that is no outcome (`null`
+  on a timeout), at any time: honesty forbids a false outcome, not a value
+  that says nothing; a timeout may follow a
+  charge, so nothing says nothing about what the provider did, and the
+  provider may act between the answer and the next statement. The answer
+  is chosen in the step it is folded into; the provider's action touches
+  only `did`, which no statement reads, so moving it before that step adds
+  no behaviour and loses none.
+- **Everything else is any value**: a provider without `assume(p,
+  'honest')`, a word about a row that may not be the tracked one (the
+  callback names another row, or a row the extractor could not name), and
+  a value no link declares. Any value is one of the outcomes, nothing, or
+  something else. A test against a string the provider does not declare
+  (`=== 'DECLINED'` when it declares PAID and FAILED) is opaque: the model
+  cannot tell one undeclared value from another. Each declaration can only take behaviours away, so each
+  is an assumption the user states; leaving it out keeps the contract.
+- **What the extractor cannot read** of a link (a callback whose row or
+  outcome is not a plain parameter, a callback on a method that is no
+  entry point) is listed as not covered and stays adversarial. A test of
+  what a provider said is a condition only through a link; any other test
+  on a string stays opaque.
+
+Corpus case 39 shows the difference: its fixed twin waits for the webhook
+when a charge gets no answer and keeps the promise under the honest
+gateway; without `assume(gateway, 'honest')` a forged FAILED for a charged
+card breaks it, at the same write (`tests/model.rs`).
+
+## Outbox causality and calls as events
+
+A promise may count rows of another model tied to its row by a foreign
+key, `rows<Shipment>((s) => s.orderId === o.id).count() <= 1`, or calls to a
+function that leaves the process, `calls(GeocoderClient.prototype.geocode,
+(c) => c.jobId === j.id && c.attempt === j.attempts) <= 1`; and a consumer
+may be declared fed by an outbox, `delivers(Consumer.prototype.handle,
+outbox<OutboxMessage>((m) => m.topic === 'order.paid'))` (#45). The model of
+such a promise is the model of one row (the promise's), with these
+additions.
+
+- **Counts** (`cnt`) hold the committed count of each term, saturating at
+  one past the range (`Counts`), which every literal the promise compares
+  a count with is inside. A create of a counted row whose foreign key
+  names the tracked row (a variant, like any row a run names) needs the
+  row to exist; inside a transaction it is counted when the transaction
+  commits (the run's own `pend` field), and forgotten when it rolls back.
+  A count of calls is a function from the value of the argument the
+  promise compares to a count: a call names the tracked row through its
+  argument, counts at once, and no rollback undoes it: a transaction
+  with a call stops once more before its commit, so others see the call
+  with the row as it was committed before. A count is a number of things:
+  in a project with `Decimal` fields it and what it is compared with are
+  never scaled to the field's units, and `ever` reads the counts of the
+  same moment as the row. Two counts of one
+  child model by two foreign keys each count a create through their own
+  key. Code the extractor cannot follow that touches the counted rows or
+  the tracked row, a write that moves a counted row's foreign key, and a
+  counted function the extractor loses (handed to code it cannot follow,
+  such as a retry helper, or called recursively: it counts as reaching
+  model state, like a query) leave the count unknown: the step reports the
+  promise as breakable there and is not followed further, rather than
+  choosing every count (a count per key would multiply the states by every
+  function from keys to counts).
+- **The status stays.** A count changes on steps that write no field the
+  promise names (a create of another row, a call), so the slice of named
+  fields would drop what decides them: a model with a count keeps the
+  status, and with it every process that writes it.
+- **Messages** (`msg`, `msgBy`): with a consumer fed by an outbox whose
+  foreign key names the tracked row, the model holds the messages about
+  the row, one slot each, up to the instance bound. A create of an outbox
+  row about the tracked row, matching some consumer's filter (its `tags`),
+  takes a free slot: pending, owned by its transaction, until it commits
+  (sent) or rolls back (free again); outside a transaction it is sent at
+  once. With no free slot the step is not followed, and a note names the
+  bound: a pass holds within it, as within the instance bound. A sent message stays sent: the broker may hold it after the
+  row is deleted, so code the extractor cannot follow may add messages,
+  never take one back.
+- **Delivery.** A run of a consumer fed by the outbox, in the variant where
+  the message's foreign key is the tracked row, starts only once some
+  message is sent, and remembers which (`dm`): any of them, any number of
+  times, concurrently included. A rolled-back message is never delivered.
+  In the variant where it names another row, the run's statements on the
+  tracked row leave the model, as for any other row.
+- **Markers** (`mark`, `markBy`): a `claim` keyed by the delivered
+  message's id, in a run about the tracked row, inserts when the message
+  has no marker (held by its transaction until it commits, done after), and
+  inserts nothing when it is done or this run's own; another run's
+  uncommitted marker makes it wait. Any other claim (another key, a key the
+  IR does not name, a message about another row) says nothing: its
+  `matched` test is opaque. A marker model the code also deletes, updates
+  or writes through raw SQL, or one with a relation (a cascade or a nested
+  write may remove a marker the code never names), is not trusted: every
+  claim on it says nothing, with a not-covered entry.
+- **A free consumer** (no `delivers`, or a parameter the extractor cannot
+  name) is modeled as before: any message, any id, any row. On case 37's
+  fixed twin that breaks the promise: the marker dedupes a message, and
+  only the outbox (one message per paid order) makes the parcel unique
+  (`tests/outbox.rs`).
+
+`conform` lists the model of a promise that counts as not checked: a call
+is not a query, and a count spans rows of another model.
+
+## Leases
+
+`lease<Job>('job-lease', (j) => j.leasedAt, LEASE_MS)` declares that a run
+which writes the clock into `leasedAt` owns the row for `LEASE_MS`, or until
+another run writes the clock there. It gives two promises, each checked on a
+model of its own, built as a user promise's with these changes.
+
+- **What it keeps.** The status (its filters say which rows a takeover can
+  match), every integer field of the entity (the filters that fence a
+  takeover compare them; a lease's IR tracks them all), and the time field.
+- **The clock.** Time is abstract and only moves forward. The model never
+  holds an instant: the time field holds a *level*, how many of the waits
+  the code and the lease compare with (`thresholds`, in milliseconds,
+  ascending) have passed since the instant the row holds. A write of the
+  clock sets the level of a stamp the clock just gave (the waits of zero or
+  less have passed); `null` sets the last level (long ago, as JavaScript
+  reads it in a comparison); anything else, any level. Time passes where a
+  test reads it: a test of a wait (`elapsed`) first lets the level the read
+  saw grow by any amount, and when the read ran in the same step, the row it
+  read grows with it, because it still holds that same stamp (the read saw
+  the committed row, or this run's own when it holds the row's lock).
+  A wait then holds when the level reached it, or when the read found no
+  row. A stamp read in an earlier step grows alone: the row may hold another
+  one by now.
+- **The holder.** The model keeps which run holds the lease (`holder`, with
+  a committed copy that a commit or rollback updates as it does the status):
+  a write of the clock that changes the row makes its run the holder; `null`,
+  nobody; any other value, or code the extractor cannot follow, any of this
+  run, nobody, or nobody alive (`GONE`): an instant the extractor cannot
+  read may be the clock, and such a write is checked as a take when it
+  makes this run the holder. A run that ends while holding the lease leaves it to `GONE`: the
+  lease outlives its run until it runs out or another run takes it.
+- **`<name>/after-expiry`.** A write of the clock that changes the row while
+  another run (alive or ended) holds it, and the level the writer finds is
+  below the lease's length, is a violation at that write. Taking a row
+  nobody holds, and the holder writing the clock again (a renewal), are not.
+- **`<name>/fenced`.** A run remembers that it took the lease (`took`). Any
+  later write of that run that changes the row while another run holds the
+  lease is a violation at that write, a write of fields the model does not
+  track included (a lease's IR keeps every write of its entity). A run past its lease that nobody took
+  over may still write: the lease is lost when it is taken over, not when it
+  runs out.
+
+`conform` does not observe the level (a trace shows instants, and when time
+passed is not in it): a step's observed values leave the time field out.
+
+Why this keeps the contract: a level only grows, as time does; every amount
+of time the code could see pass between two readings is one of the growths
+the model allows, because a test may grow its level by any amount; the
+clock read a test compares with is the one taken after the last statement
+before the test (the extractor makes anything else opaque), so the read it
+compares with ran before it. Tying the row's level to a read of the same
+step only removes growths the real row could not have without the read
+seeing them, since the row holds that same stamp until another statement
+runs.
+
+## Refinement
+
+A violation of a user promise can come from the model stopping too early.
+A step whose new value leaves the range is not followed further; when that
+value is uncommitted and breaks the promise, the model cannot see what the
+run does next (roll back, or fix the value before its commit), so it counts
+the step as a violation, as if the run committed the value as it is. Corpus
+case 42 is the shape: a top-up adds an input inside a transaction, reads
+the row back and throws, rolling back, when it is over the limit. From a
+balance of 1, a top-up of 6 makes 7, outside `-2..6`, and before refinement
+the model stopped there and reported a violation the rollback rules out.
+
+Such a violation is recorded apart (a `promise` event whose `from` is
+`uncommitted`). When every violation found at a statement is of that kind,
+anabasis *refines* the model and checks the promise again from scratch:
+
+- **What widens.** The range a computed value is followed in (`Followed` in
+  the module), by its width on each side: `-2..6` becomes `-10..14`.
+  Values the model *chooses* (inputs, values the extractor could not name,
+  what code it cannot follow sets, the first values of a row nothing
+  creates) are still chosen in the range of "The range" above. Widening
+  those too would never end: a top-up of the largest input on the largest
+  balance leaves every range that holds the input.
+- **When a refined verdict is kept.** Only when the refined model stopped
+  at no value at all (no `bound` event): then every run is followed to its
+  end. A refined round that still stops somewhere asks for another round,
+  for the statements where it stopped. After `MAX_REFINEMENTS` (3) rounds
+  without such a model, or when a round fails, the unrefined verdict is
+  reported, with a note naming the statements and the rounds tried.
+- **The report** lists each round of a kept refinement: the range before
+  and after, and the statements that asked for it (in the notes, and in
+  `refinements` in the JSON).
+
+**Why it keeps the contract.** Call the unrefined model M, with followed
+range V (the range of chosen values), and a refined one M', with followed
+range F, which contains V. Both have the same initial states, the same
+choices and the same steps. The followed range appears only in the rule
+that stops at a state where a computed value is outside it, and in the
+events that rule raises (`bound`, and the `uncommitted` violation). So
+every behaviour of M is a behaviour of M', or a prefix of one that M cut
+at a state with a value in F but not in V.
+
+M' is kept only when it stops nowhere. Then every behaviour of the model
+from the chosen values is followed to its end, by the rules every other
+step follows; the violations it finds (each checked on the committed row,
+at the commit) contain every violation the code can have from those
+choices, and it holds every behaviour of M. What M' drops is what M's stops stood for: an
+`uncommitted` violation said "the run may go on to commit this value", and
+M' computes what the run goes on to do. A refined round that stops
+somewhere is not kept, because a stop is a new place where it would not
+know what comes next: one that keeps the promise raises no violation, so
+the run that later commits a breaking value would pass (the cross-review
+found this: from 5, a top-up of 6 leaves 11, followed, then a write of
+-1000 stops at -989, keeping the promise; the run adds 1000 back and
+commits 11, which goes unseen). Then M's verdict
+stands, which is what anabasis reported before refinement. So refinement
+only replaces a verdict with one from a model that follows every run to
+its end, and never takes away a step the code can make. A pass stays what
+it was: within the instance bound and the range of chosen values.
+
+Refinement does not reintroduce filters the IR dropped (a write that may
+miss a row because of a filter on a field the model does not track): the IR
+does not keep those filters, so there is nothing to put back. That needs
+the IR to carry them first (see the decision table in `plan.md`).
 
 ## Running the checker
 
@@ -253,7 +895,7 @@ each entity gets a *slice*, the part of the IR its check reads:
 - the entity itself (states, terminal statuses, generated ids);
 - its transition tables;
 - every process its model keeps, which includes a process that touches
-  nothing of the entity but takes an advisory lock with a constant key (it
+  nothing of the entity but takes a key lock with a constant key (it
   may block the entity's writers);
 - every process with a statement on the entity, which
   `transition-is-guarded` reads;
@@ -320,6 +962,14 @@ plumbing, such as a configured wrapper). A run's entry point is the one
 process every statement of the run fits; when two fit as well, conform stops
 with an error naming them.
 
+**What a provider did.** A trace does not see a provider act. In the
+model conform runs, what each provider did is chosen at the start (nothing
+yet, or one of its outcomes) and the provider's own action is left out:
+it acts once, and an honest answer of nothing is always allowed, so some
+start explains every run an honest provider could make. A fake provider in
+a test that breaks its declared honesty (a FAILED callback after a PAID
+answer) does not conform.
+
 **Which steps a row sees.** Every row of an entity some query returned or
 named by id in its `where` (an `updateMany` returns only a count) is checked
 on its own as the tracked row, against the model of every slice `check`
@@ -332,7 +982,7 @@ in what a write naming the row by id set; a write nobody can attribute, or
 raw SQL that writes, makes the fields it may have set unknown); a read with no unique
 filter is a step of the row it returned; a create, a `read_many`, a bulk
 write and code the extractor cannot follow are always steps (a create of
-another row is a miss); an advisory lock is a step when a parameter is the
+another row is a miss); a key lock is a step when a parameter is the
 key its parts spell for this row (or each row part is a parameter), or when
 it names no row. A nested write is filed as the write plus a `havoc` of the
 other model at the same place: each model takes its own. A statement whose
@@ -355,6 +1005,18 @@ returns a count, which gives the outcome and, for a status literal in its
 `data`, the status, but no values; a bulk write's count says only whether it
 missed. The model's own variables (`known`, `pc`, the committed copy) are not
 observed: they follow from the steps.
+
+**Decimal values in a trace** are written as text (`"10.5"`), and read into
+the model's units exactly; a value that is not a whole number of them is
+never rounded: its statement cannot be told, and the verdict is
+inconclusive. Real amounts are large in units (`10.50` is 105000 units of
+`0.0001`), so conform counts in a coarser unit when it can: the greatest
+common divisor of every value the trace shows, provided every literal of
+the model and its promise is a whole number of it (case 27 counts units of
+`10.50`). The model is linear (sums, differences, comparisons), so a run in
+that unit is a run of the model divided; the coarser model has fewer runs,
+not more, so this can make a trace fail to conform, never conform falsely.
+The report says the unit it used.
 
 **What differs from the model `check` runs.** Only two things, neither of
 which adds or removes a step. The tracked row may start in any state, absent
@@ -428,27 +1090,85 @@ Where the model says more than the code does (false alarms):
   is still checked.
 - `known` keeps every test of the run: a run that tests one status, sees the
   row change, reads it again and tests another, can look stale.
-- Locks on another entity's row are left out, so writes they serialize are
-  interleaved anyway.
+- Locks on another entity's row are left out (except in a model of several
+  rows, by id), so writes they serialize are interleaved anyway.
 - The variants of a process are independent choices: two names that are the
   same row in the code can be different rows in the model.
 
-- A user promise is checked on one row at a time, and a write that leaves the
-  status alone takes no lock in the models of the built-in promises.
+- A violation that still comes from an uncommitted value outside the range
+  after the last refinement is reported, though the run may roll it back
+  (the note says so).
+- A user promise is checked on one row at a time (two, for a promise over
+  two rows), and a write that leaves the status alone takes no lock in the
+  models of the built-in promises.
+- A relation filter on a write is followed for the status (and the tracked
+  numbers) of a related row named by a single-field foreign key; a filter
+  through a list relation (`some`, `every`, `none`), a nested relation or
+  `isNot` is left out, which only matches more rows. A promise reads one
+  related row, through a required relation, and only its status; a filter
+  on that row from a `read` (not a write) is left out too.
+- An aggregation over a `findMany` is followed only as "some listed row has
+  one of these statuses"; a count compared with anything but 0 or 1, a sum,
+  or a predicate on anything but the status is opaque.
 - A test on a tracked field of the row an `update` returns, or of an element
   of a `findMany`, is opaque, so a transaction that writes, reads the result
   and rolls back may look like it commits a broken row.
 - Every input may be negative or zero unless the code tests it: validation
   the extractor does not see (a DTO decorator) is not assumed.
+- A promise over related rows forgets which related row is which: a write
+  of an item by id may move any counted item of the row, and one whose
+  foreign key the filter does not give may be any row's. A take from a count
+  inside a transaction is a havoc of the row. A count whose filter is not
+  exactly one term's is any number.
 - A cut (`cut(fn)` in `anabasis.promises.ts`) makes what the function returns
   any value, so tests on it are opaque: the model gets smaller and less
   precise, never smaller than the code.
+- A lease assumes one clock that only moves forward: clocks of several
+  machines, or one that steps back (an NTP correction), are not modeled.
+  `took` belongs to one run: a worker that takes the lease in one entry
+  point and finishes in another (two routes, two messages) is not fenced by
+  the model, which sees two runs. `conform` does not observe instants, and
+  does not know a write of other fields stamps an `@updatedAt` lease: such a
+  trace fails to conform (loudly). A field that may hold no instant read
+  as `job?.leasedAt!.getTime()` (an optional link before the field) or
+  `.getTime()` with no `?.` counts as long ago, where the code may compare
+  NaN or throw; a clock read after a query was built but before it was
+  awaited (Prisma runs it at the `await`) counts as read after it; a
+  `Date` changed in place through a computed method name or in a library
+  is not seen.
+- A lease: a wait tested in a later step than the read of its stamp grows
+  that stamp alone, not the row, so a takeover that reads, runs another
+  statement, tests the wait and writes fenced on the token it read may look
+  like it takes a live lease. A write's filter on the time field is dropped
+  (`leasedAt: { lt: cutoff }`), so a takeover fenced only by it looks
+  unfenced. A token the code reads back from the row an `update` returned is
+  not a value the IR names, so a finish fenced on it looks unfenced.
+- A provider's answers and callbacks are any value unless it is declared
+  honest, and an honest answer may be nothing at any time.
 
 Where the model may say less (a pass that is not a proof):
+
+- A decimal model follows values on the column's grid only: an input with
+  more places, rounded by the database on write, is not followed (the
+  report says so).
+- A pass under `assume(p, 'honest')` holds for an honest provider whose
+  outcome is decided once, and whose callbacks carry one of its declared
+  outcomes: a provider that fails an attempt and charges on the next, or
+  that sends an intermediate webhook (`PROCESSING`), is not that, and needs
+  its own declaration.
 
 - `no-dead-state`, as above.
 - Everything holds within the instance bound and for one row at a time; a
   user promise also within the range of values, and a step that leaves the
-  range is not followed further (the report notes where).
+  range is not followed further (the report notes where). A promise over two
+  rows holds within the row bound: N rows of its entity, N ids of every
+  other.
+- `conform` does not check the model of a promise over two rows (it follows
+  one row at a time); its report lists it as not checked.
+- A write of a relation that no recognized entry point reaches (an
+  `@OnEvent` handler, a lifecycle hook) is only listed in `uncovered`, as
+  any unreached write: the relation it changes is still read as fixed.
+- A Prisma client extension (soft deletes, a read replica) is modeled as
+  plain queries: an exact read through one may in truth find nothing.
 - A test the IR made opaque, or a condition on a read that found nothing,
   narrows nothing, so `no-stale-transition` does not see it.

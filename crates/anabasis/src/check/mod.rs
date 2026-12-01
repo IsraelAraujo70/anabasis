@@ -6,8 +6,10 @@
 
 mod guarded;
 pub mod model;
+mod related;
 pub mod report;
 pub(crate) mod run;
+pub mod sarif;
 pub(crate) mod tla;
 mod value;
 
@@ -29,6 +31,15 @@ use model::Target;
 pub const DEFAULT_INSTANCES: u32 = 2;
 /// The range of values when `anabasis.toml` does not say.
 pub const DEFAULT_VALUES: (i64, i64) = (-2, 2);
+/// Rows of the entity in the model of a promise over two rows, when
+/// `anabasis.toml` does not say.
+pub const DEFAULT_ROWS: u32 = 2;
+/// Whether the checker treats runs and rows as interchangeable, when
+/// `anabasis.toml` does not say.
+pub const DEFAULT_SYMMETRY: bool = true;
+/// How many times a user promise's model is refined before a violation that
+/// depends on the range is reported as it is.
+pub const MAX_REFINEMENTS: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -36,6 +47,11 @@ pub struct Options {
     pub instances: u32,
     /// The range numeric values and inputs take in user promises' models.
     pub values: (i64, i64),
+    /// Rows of the entity in the model of a promise over two rows.
+    pub rows: u32,
+    /// Let the checker treat the runs of a process, and the rows, as
+    /// interchangeable.
+    pub symmetry: bool,
     /// Where to keep the generated `.tla` and `.cfg`; a temporary directory
     /// that is removed afterwards when `None`.
     pub out: Option<PathBuf>,
@@ -83,6 +99,9 @@ pub struct Slice {
     instances: u32,
     /// For a user promise only.
     values: Option<(i64, i64)>,
+    /// Rows of the entity, for a promise over two rows; 1 otherwise.
+    rows: u32,
+    symmetry: bool,
 }
 
 impl Slice {
@@ -121,11 +140,29 @@ impl Slice {
     pub fn processes(&self) -> &[crate::ir::Process] {
         &self.ir.processes
     }
+
+    /// Rows of the entity in the model: more than one for a promise over
+    /// two rows.
+    pub fn rows(&self) -> u32 {
+        self.rows
+    }
 }
 
 /// The slice of every entity with a status (in the IR's order), then of
-/// every user promise (in the promises file's order).
+/// every user promise (in the promises file's order), with the default
+/// row bound and symmetry.
 pub fn slices(ir: &Ir, instances: u32, values: (i64, i64)) -> Vec<Slice> {
+    slices_with(ir, instances, values, DEFAULT_ROWS, DEFAULT_SYMMETRY)
+}
+
+/// [`slices`] with a row bound and a choice of symmetry.
+pub fn slices_with(
+    ir: &Ir,
+    instances: u32,
+    values: (i64, i64),
+    rows: u32,
+    symmetry: bool,
+) -> Vec<Slice> {
     let mut out: Vec<Slice> = ir
         .entities
         .iter()
@@ -137,7 +174,7 @@ pub fn slices(ir: &Ir, instances: u32, values: (i64, i64)) -> Vec<Slice> {
             // a statement on the entity. A process neither keeps can change
             // nothing in this entity's report.
             let kept: BTreeSet<usize> =
-                model::compile(ir, entity, instances, values, Target::Status)
+                model::compile(ir, entity, instances, values, Target::Status, 1)
                     .procs
                     .iter()
                     .map(|p| p.pid - 1)
@@ -161,10 +198,13 @@ pub fn slices(ir: &Ir, instances: u32, values: (i64, i64)) -> Vec<Slice> {
                         .cloned()
                         .collect(),
                     promises: Vec::new(),
+                    providers: providers_of(ir, &entity.name),
                     uncovered: Vec::new(),
                 },
                 instances,
                 values: None,
+                rows: 1,
+                symmetry,
             }
         })
         .collect();
@@ -175,32 +215,122 @@ pub fn slices(ir: &Ir, instances: u32, values: (i64, i64)) -> Vec<Slice> {
         // The backward slice: the model keeps a process for what it does to
         // the fields the promise names (or for a lock that may block those
         // who do), and nothing else reads the IR.
-        let kept: BTreeSet<usize> =
-            model::compile(ir, entity, instances, values, Target::Promise(promise))
-                .procs
+        let model = model::compile(
+            ir,
+            entity,
+            instances,
+            values,
+            Target::Promise(promise),
+            rows,
+        );
+        let kept: BTreeSet<usize> = model.procs.iter().map(|p| p.pid - 1).collect();
+        // A promise over two rows also reads the entities its relations
+        // reach (a lock on a parent row, a relation read through), and
+        // whether anything writes those relations.
+        let mut entities = vec![entity.clone()];
+        // A promise over related rows reads their entities (their status,
+        // enum fields and foreign keys) to rewrite the IR.
+        for r in promise.related() {
+            if let Some(e) = ir.entities.iter().find(|e| e.name == r.entity)
+                && !entities.iter().any(|x| x.name == e.name)
+            {
+                entities.push(e.clone());
+            }
+        }
+        let mut writers = BTreeSet::new();
+        if model.multi() {
+            let mut todo: Vec<&str> = entity.relations.iter().map(|r| r.entity.as_str()).collect();
+            while let Some(name) = todo.pop() {
+                if entities.iter().any(|e| e.name == name) {
+                    continue;
+                }
+                if let Some(e) = ir.entities.iter().find(|e| e.name == name) {
+                    todo.extend(e.relations.iter().map(|r| r.entity.as_str()));
+                    entities.push(e.clone());
+                }
+            }
+            for (i, p) in ir.processes.iter().enumerate() {
+                if entities[1..].iter().any(|e| changes(&p.body, &e.name)) {
+                    writers.insert(i);
+                }
+            }
+        }
+        // Counts of related rows read the entities of those rows, and the
+        // outbox whose messages the model holds.
+        if model
+            .counters
+            .iter()
+            .any(|c| matches!(c.term, crate::ir::Term::Count { .. }))
+        {
+            let mut names: Vec<String> = model
+                .counters
                 .iter()
-                .map(|p| p.pid - 1)
+                .filter_map(|c| match &c.term {
+                    crate::ir::Term::Count { count } => Some(count.entity.clone()),
+                    _ => None,
+                })
                 .collect();
+            if model.msgs > 0 {
+                names.extend(
+                    ir.processes
+                        .iter()
+                        .filter_map(|p| p.delivery.as_ref())
+                        .map(|d| d.entity.clone()),
+                );
+            }
+            for name in names {
+                if !entities.iter().any(|e| e.name == name)
+                    && let Some(e) = ir.entities.iter().find(|e| e.name == name)
+                {
+                    entities.push(e.clone());
+                }
+            }
+        }
         out.push(Slice {
             ir: Ir {
                 ir: ir.ir,
-                entities: vec![entity.clone()],
+                entities,
                 processes: ir
                     .processes
                     .iter()
                     .enumerate()
-                    .filter(|(i, _)| kept.contains(i))
+                    .filter(|(i, _)| kept.contains(i) || writers.contains(i))
                     .map(|(_, p)| p.clone())
                     .collect(),
                 transition_tables: Vec::new(),
                 promises: vec![promise.clone()],
+                providers: providers_of(ir, &entity.name),
                 uncovered: Vec::new(),
             },
             instances,
             values: Some(values),
+            rows: model.rows,
+            symmetry,
         });
     }
     out
+}
+
+/// Whether some statement in `ops` writes or may change rows of `entity`.
+fn changes(ops: &[Op], entity: &str) -> bool {
+    ops.iter().any(|op| match op {
+        Op::Write { entity: e, .. } | Op::Havoc { entity: e, .. } => e == entity,
+        Op::Transaction { body, .. } | Op::ForEach { body, .. } => changes(body, entity),
+        Op::If {
+            then, otherwise, ..
+        } => changes(then, entity) || changes(otherwise, entity),
+        _ => false,
+    })
+}
+
+/// The providers declared for `entity`: what a callback or an answer about
+/// its rows may say depends on them.
+fn providers_of(ir: &Ir, entity: &str) -> Vec<crate::ir::Provider> {
+    ir.providers
+        .iter()
+        .filter(|p| p.entity == entity)
+        .cloned()
+        .collect()
 }
 
 /// Whether some statement in `ops` is on a row of `entity`.
@@ -210,13 +340,14 @@ fn names(ops: &[Op], entity: &str) -> bool {
         | Op::Read { entity: e, .. }
         | Op::ReadMany { entity: e, .. }
         | Op::Write { entity: e, .. }
+        | Op::Aggregate { entity: e, .. }
         | Op::Havoc { entity: e, .. }
         | Op::Lock {
             lock: Lock::Row { entity: e, .. },
             ..
         } => e == entity,
         Op::Lock {
-            lock: Lock::Advisory { key },
+            lock: Lock::Key { key },
             ..
         } => match key {
             Key::Unknown => false,
@@ -228,7 +359,8 @@ fn names(ops: &[Op], entity: &str) -> bool {
         Op::If {
             then, otherwise, ..
         } => names(then, entity) || names(otherwise, entity),
-        Op::Throw { .. } => false,
+        Op::Throw { .. } | Op::Ask { .. } | Op::Call { .. } => false,
+        Op::Claim { entity: e, .. } => e == entity,
     })
 }
 
@@ -278,7 +410,7 @@ pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremen
     let mut unchanged = Vec::new();
     let mut checked = Vec::new();
     let mut baseline = Baseline::default();
-    for slice in slices(ir, opts.instances, opts.values) {
+    for slice in slices_with(ir, opts.instances, opts.values, opts.rows, opts.symmetry) {
         let key = slice.key();
         let report = match since.entries.get(&key) {
             Some((earlier, report)) if *earlier == slice => report.clone(),
@@ -302,13 +434,16 @@ pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremen
     }
     Ok(Incremental {
         report: Report {
+            check: report::VERSION,
             checker: opts.checker.name().into(),
             entities,
             promises,
             unchanged,
+            not_selected: Vec::new(),
             since: None,
             notes: Vec::new(),
             uncovered: ir.uncovered.clone(),
+            baseline: None,
         },
         checked,
         baseline,
@@ -319,15 +454,41 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
     let start = Instant::now();
     let entity = slice.entity();
     if let (Some(promise), Some(values)) = (slice.promise(), slice.values) {
-        let model = model::compile(
+        let mut model = model::compile(
             &slice.ir,
             entity,
             slice.instances,
             values,
             Target::Promise(promise),
+            slice.rows,
         );
-        let exploration = run::explore(&model, dir, checker)
-            .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
+        model.symmetry = slice.symmetry;
+        let (mut exploration, mut refinements, mut given_up) =
+            explore_refined(&mut model, dir, checker, promise)?;
+        // A field only a filter brought in (a version counter) may leave the
+        // range, and a value out of the range is not followed: the steps
+        // after it would be lost. Then the promise is checked again without
+        // those fields, as if their filters were not there, which only adds
+        // behaviours.
+        let mut wider = None;
+        let left_range = exploration
+            .found
+            .iter()
+            .any(|f| f.event.kind == tla::EventKind::Bound);
+        if left_range && !model.sliced.is_empty() {
+            wider = Some(model.sliced.clone());
+            model = model::compile_named_only(
+                &slice.ir,
+                entity,
+                slice.instances,
+                values,
+                Target::Promise(promise),
+                slice.rows,
+            );
+            model.symmetry = slice.symmetry;
+            (exploration, refinements, given_up) =
+                explore_refined(&mut model, dir, checker, promise)?;
+        }
         // No state at all: no row in the range keeps the promise, so nothing
         // was checked. Never a pass.
         if exploration.distinct == 0 {
@@ -340,20 +501,28 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
                 promise.name
             ));
         }
-        return Ok(SliceReport::Promise(report::promise_report(
-            promise,
-            &model,
-            &exploration,
-            start.elapsed(),
-        )));
+        let mut report =
+            report::promise_report(promise, &model, &exploration, refinements, start.elapsed());
+        report.notes.extend(given_up);
+        if let Some(fields) = wider {
+            report.notes.push(format!(
+                "a value left the range {}..{} with {} in the model, which the promise does not name (a filter brought it in): checked again without it, as if the filters on it were not there",
+                model.values.0,
+                model.values.1,
+                fields.join(", ")
+            ));
+        }
+        return Ok(SliceReport::Promise(report));
     }
-    let model = model::compile(
+    let mut model = model::compile(
         &slice.ir,
         entity,
         slice.instances,
         DEFAULT_VALUES,
         Target::Status,
+        1,
     );
+    model.symmetry = slice.symmetry;
     let exploration =
         run::explore(&model, dir, checker).map_err(|e| miette!("checking {}: {e}", entity.name))?;
     let unguarded = guarded::unguarded(&slice.ir.processes, entity);
@@ -364,6 +533,93 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
         &unguarded,
         start.elapsed(),
     )))
+}
+
+/// Explores `model`, refining it while a violation comes only from an
+/// uncommitted value outside the followed range (`docs/model.md`): the
+/// exploration kept, the refinements tried, and why refinement gave up.
+fn explore_refined(
+    model: &mut model::Model,
+    dir: &Path,
+    checker: &Checker,
+    promise: &UserPromise,
+) -> Result<(run::Exploration, Vec<report::Refinement>, Option<String>), Error> {
+    // Refinement (`docs/model.md`): a violation only an uncommitted value
+    // outside the followed range raised may be a run the model stopped
+    // too early. Follow computed values further and check again. A
+    // refined verdict is kept only when the refined model stopped at no
+    // value at all: a stop there could hide what the run does next, which
+    // the unrefined model covered by its violation. Otherwise, after at
+    // most `MAX_REFINEMENTS` rounds, the unrefined verdict stands.
+    let mut first = run::explore(model, dir, checker)
+        .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
+    let mut runs = first.runs;
+    let mut suspects = report::uncommitted_only(&first);
+    let mut tried: Vec<report::Refinement> = Vec::new();
+    let mut kept = None;
+    let mut failed = None;
+    while !suspects.is_empty() && tried.len() < MAX_REFINEMENTS {
+        let (lo, hi) = model.follow;
+        let width = hi.saturating_sub(lo).max(1);
+        let to = (lo.saturating_sub(width), hi.saturating_add(width));
+        tried.push(report::Refinement {
+            from: model.follow,
+            to,
+            at: suspects.clone(),
+        });
+        model.follow = to;
+        match run::explore(model, dir, checker) {
+            Err(e) => {
+                // The first line only: the rest is the checker's output.
+                failed = Some(e.to_string().lines().next().unwrap_or("").to_owned());
+                break;
+            }
+            Ok(refined) => {
+                runs += refined.runs;
+                suspects = report::stopped_at(&refined);
+                if suspects.is_empty() {
+                    kept = Some(refined);
+                    break;
+                }
+            }
+        }
+    }
+    let (mut exploration, refinements, given_up) = match kept {
+        Some(refined) => (refined, tried, None),
+        None => {
+            model.follow = model.values;
+            let given_up = tried.last().map(|last| {
+                let why = match &failed {
+                    Some(e) => format!("its last round failed ({e})"),
+                    None => format!(
+                        "each round still stopped at a value it could not follow (last at {})",
+                        suspects
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                };
+                format!(
+                    "the violation at {} comes from an uncommitted value outside {}..{}, which the run may still roll back; refinement tried {} round(s), up to {}..{}, and {why}, so this is the unrefined verdict",
+                    tried[0]
+                        .at
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    tried[0].from.0,
+                    tried[0].from.1,
+                    tried.len(),
+                    last.to.0,
+                    last.to.1
+                )
+            });
+            (std::mem::take(&mut first), Vec::new(), given_up)
+        }
+    };
+    exploration.runs = runs;
+    Ok((exploration, refinements, given_up))
 }
 
 struct WorkDir {

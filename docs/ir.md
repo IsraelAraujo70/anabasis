@@ -1,7 +1,15 @@
-# IR, version 3
+# IR, version 13
 
-The IR is the boundary between the extractor (TypeScript + Prisma schema in) and
-the generator (TLA+ out). It is JSON. The extractor is tested up to the IR, the
+The version is the `ir` field; when it goes up is in
+[`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
+[`CHANGELOG.md`](../CHANGELOG.md).
+
+The IR is the boundary between the extractor (TypeScript and a schema in) and
+the generator (TLA+ out). It is JSON, and it names no framework, ORM or
+database: it speaks of entities and their states, statements, transactions,
+isolation levels and locks. What a stack supplies enters through
+[adapters](#adapters), one per kind: v1 has NestJS (framework), Prisma (data
+access) and Postgres (database). The extractor is tested up to the IR, the
 generator from the IR, so both halves can be wrong independently and caught
 independently.
 
@@ -33,7 +41,9 @@ and fails if any of them comes out silently.
 
 Building the corpus against a real Postgres turned up places where the original
 pattern table would have broken the contract. These were open in v0 and are
-now the rule.
+now the rule. They are written in the terms of the v1 stack, where they were
+found; the [adapters](#adapters) section says which part is generic and which
+part each adapter supplies.
 
 1. **A transaction is not one atomic step.** Prisma's `$transaction(fn)` runs at
    the database default, `READ COMMITTED`. Each statement sees the latest
@@ -76,6 +86,302 @@ now the rule.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
 
+## What changed from v12, and why
+
+A promise may now filter, total and test the rows of another model tied
+to its row (#40, corpus cases `29-ledger-double-post`,
+`30-job-batch-complete`, `31-transfer-lock-parent`), and the code's own
+counts and sums of them are followed. These are additions: every v12 IR is
+a v13 IR with the version changed.
+
+1. **Count and sum terms.** The count term of v11 gains two optional keys:
+   `{"count": R}` and the new `{"sum": R}`, where `R` is `{"entity",
+   "field", "where", "of"}`: the rows of `entity` whose foreign key `field`
+   holds the promise row's id and that pass `where` (left out: all of
+   them), a test of their status and enum fields; `of`, for a sum, the
+   integer it totals. `every(t)` is a count of the rows failing `t` that is
+   0, `some(t)` one of the rows passing it above 0. With `where` or a sum,
+   the related entity lists `field` in `relations` and the fields `where`
+   and `of` read in `fields`.
+2. **`aggregate`.** `{"op": "aggregate", "entity", "where", "match",
+   "sum", "bind"}`: a Prisma `count` or `aggregate({ _sum: { f: true } })`
+   whose whole filter is in `where` and `match` (else it is no operation,
+   and a test of its number is opaque). `bind` names the number;
+   `paid._sum.amount ?? 0` is that name. `paid._sum.amount` alone is null
+   over no rows, which no integer is: a value nobody knows.
+
+## What changed from v11, and why
+
+A write may filter on a related row, a promise may read one, and code may
+test the rows a `findMany` returned in memory (#42, corpus cases
+`33-job-queue-paused` and `34-job-claim-parent-filter`). These are
+additions: every v11 IR is a v12 IR with the version changed.
+
+1. **`related` on `write`**: a filter on a row the written row relates to
+   by a single-field foreign key (`queue: { status: ACTIVE }`, or the same
+   under `is`), `[{ "entity", "row", "where", "match" }]`: the write matches
+   a row only while its related row passes `where` (the status) and `match`
+   (tracked numbers). `fk` is the written row's foreign key the filter goes
+   through (two relations to one entity are two keys); `row` is the row that
+   key names in the same `where` (`{"id": "queueId"}`), or `"?"`. `isNot`, a filter on a model
+   that is not an entity, and one on fields the IR does not keep are left
+   out: they only match more rows. Postgres reads the related row at the
+   statement's snapshot and does not lock it ([model.md](model.md#a-related-row)).
+2. **`match` and `exact` on `read_many`**, as on `read` (v8): the
+   comparisons on relations and tracked numbers, and whether the whole
+   `where` is in the IR (a `findMany` with `skip`, `cursor`, `take` or
+   `distinct` never is).
+3. **`{"some": "jobs", "in": [...]}`**, a condition: some row of the list
+   `read_many` `jobs` returned has its status in the list. It is what
+   `jobs.some(j => j.status === S)`, `jobs.filter(j => j.status === S).length
+   > 0` (or `>= 1`, or truthy) and the negation of `jobs.every(...)` say,
+   when the predicate tests nothing but the row's status and reaches no
+   database. Any other predicate leaves the test opaque.
+4. **`via` on a promise's field term**: `{"field": "status", "via":
+   "queueId"}` is the status of the row the foreign key `queueId` names
+   (`j.queue.status`, from `promise<Job & { queue: Queue }>`). A promise
+   over one row reads one relation, a required one, and only its status.
+5. **`throws` on a row `lock`**: the lock throws when it finds no row. An
+   `update` whose `data` changes nothing tracked and whose `where` is only
+   the unique field that names the row, and whose `data` surely sets a
+   column (`queue.update({ where: { id }, data: { lastClaimAt: new Date() }
+   })`: an inline literal, `new X()` or template, which cannot be `undefined`), is a row lock: it
+   serializes with the other writers of that row, and `update` throws on a
+   missing row (an `updateMany` does not). Prisma sends no `UPDATE`, and
+   locks nothing, when `data` sets no column, so a `data` that may be empty
+   or all `undefined` stays out.
+
+## What changed from v10, and why
+
+A consumer fed by an outbox, an idempotency marker and calls to an outside
+API (#45, corpus cases `37-order-outbox-ship` and `38-job-paid-call`).
+These are additions: every v10 IR is a v11 IR with the version changed.
+
+1. **`delivery` on a process**: `{ "entity", "param", "filter", "at" }`,
+   from `delivers(Consumer.prototype.handle, outbox<Row>(m => ...))` in
+   `anabasis.promises.ts`. The process runs only for a row of `entity` that
+   a committed transaction created and that `filter` (text fields equal to
+   literals) matches; `param`, its first parameter, holds that row's
+   fields by name. A model with no `delivery` on a consumer keeps it free,
+   as before. The outbox is an entity, with its `relations`.
+2. **`tags` on a `create`**: the text fields some delivery filters on that
+   the create sets to a literal (`{"topic": "order.paid"}`); a field left
+   out may hold anything, so the row may match any filter on it.
+3. **`claim`**: `{ "entity", "key", "bind", "at" }`, an insert that skips a
+   duplicate key (`createMany({ data: [{ key }], skipDuplicates: true })`)
+   of one row whose unique fields are `key`, on any model, an entity or
+   not; `bind` holds whether it inserted (`{"matched": bind}`, from
+   `.count`). When the code also writes that model another way (a delete,
+   an update, raw SQL), every claim on it has key `"?"` and each such
+   write is in `uncovered`: a marker someone may remove proves nothing.
+4. **`call`**: `{ "target", "args", "at" }`, a call to a function some
+   promise counts (`calls(fn, ...)`), after the function's own statements,
+   with the values of the argument fields the promises read, as the run
+   called it (the callee may change them afterwards). Not a database
+   statement.
+5. **Count terms in a promise**: `{"count": {"entity", "field"}}`, the
+   committed rows of `entity` whose foreign key `field` holds the promise
+   row's id (`rows<Child>(c => c.field === p.id).count()`), and
+   `{"calls": {"target", "row", "match"}}`, the calls to `target` whose
+   argument field `row` holds the row's id and, for each `{"arg", "field"}`
+   of `match` (at most one), whose argument field `arg` equals the row's
+   field `field` when the promise is checked. Both are integers.
+## What changed from v9, and why
+
+Promises about a step and about a row's past (#43). Added fields only: every
+v9 IR reads the same, with `"ir"` bumped (readers deny unknown fields).
+
+| v9 | v10 | Why |
+|---|---|---|
+| `"ir": 9` | `"ir": 10` | the shape grew |
+| a promise is about the row at every moment | `"kind": "step"` (absent means `always`): about every step that changes the committed row | `step<Row>(name, (before, after) => ...)` in `anabasis.promises.ts` |
+| a field term's `row` names one of two rows | in a step, `"row": "before" \| "after"` | a step names the row before and after it |
+| `holds` has `cmp`, `not`, `and`, `or` and provider terms | also `{"ever": e}`: `e` held on the committed row at some moment since the create, up to the moment the enclosing expression is about; fields inside name that moment's row | the row's past, without a variable in the code |
+| `fields` are the `Int` fields promises name | also the `Int` fields the `where` of a write tests, when the write changes the status or a field of an entity a promise names, until the set closes | that filter decides what the promise sees (corpus case 35) |
+
+## What changed from v8, and why
+
+Promises over money speak of `Decimal` columns (#38, corpus case
+`27-wallet-decimal`). These are additions: every v8 IR is a v9 IR with
+the version changed.
+
+1. **Decimal fields.** An entry of `fields` may be `{"name", "at", "type":
+   "decimal", "scale"}`: a decimal column that keeps `scale` places. An
+   integer field has neither key. The model counts a decimal's values as
+   integers in units of `10^-scale` ([model.md](model.md#user-promises)),
+   which Postgres adds and subtracts exactly.
+2. **Decimal literals.** A literal that is not an integer is `{"dec":
+   "10.5"}`, exact and canonical (no trailing zero, no exponent), wherever
+   an integer may be: a value, a `match`, a `set`, a promise term. It is
+   not written in units: a literal compared only with an input has no
+   column to take a scale from, so the model, which knows the unit it
+   counts, converts it. An integer stays an integer.
+3. **Sums and differences.** A value may be `{"plus": [a, b]}` or
+   `{"minus": [a, b]}` (Decimal.js `.plus`, `.minus`; `.negated()` is
+   `{"minus": [0, a]}`), followed exactly wherever a value goes.
+
+## What changed from v7, and why
+
+A promise may now relate two rows (#39): no two holds of one seat are both
+active. The IR carries what relates rows, and only that.
+
+1. **`relations` on an entity**: its foreign keys to other entities, `{
+   "field", "entity", "references", "optional", "at" }` (from Prisma's
+   `@relation(fields: [...], references: [...])`, single-field ones;
+   `optional`, left out when false, for a key that may be null). Only the
+   entities a promise names a foreign key of, and the related ones below,
+   list them; left out when empty.
+2. **Which models are entities.** Besides models with a status enum and
+   models a promise names, the models a relation a promise names points at,
+   and, from those, the models their own relations point at (a seat's show):
+   a lock on the parent row or a relation read through it needs their rows.
+   They usually have no status and no fields: only relations.
+3. **Relations are tracked fields.** A `create` gives each relation of the
+   new row its value in `set`, and a write that changes one has it in `set`
+   (a name, or `"?"` with an `uncovered` entry when the extractor cannot
+   name it: a create's own result is not followed). The relation field
+   counts too (`seat: { connect: { id } }` sets `seatId`), as does the
+   `update` part of an `upsert`; a raw `UPDATE` sets every relation of the
+   table to `"?"`; `connect` or `disconnect` from the side without the key
+   is a nested write into the other model (`havoc`).
+4. **`match` and `exact` on `read`.** A read's comparisons on relations (a
+   plain value or `equals`) and on tracked numbers are kept in `match`, as a
+   write's are. `exact` (left out when false) says the whole `where` is in
+   `where` and `match`, for a read of no unique field of an entity with
+   relations: then whether it finds a row is decided by the rows the model
+   holds. A read with `skip`, `cursor` or `take` is never `exact`.
+5. **`rows` and `row` in a promise.** A promise with two parameters lists
+   their names in `rows`, and each field term says which row it is on
+   (`{"field": "seatId", "row": "a"}`); foreign keys may be compared, for
+   equality only, with foreign keys.
+6. **A read a lock names its row through stays.** `FOR UPDATE` on the show
+   by `seat.showId` keeps the read of the seat in the IR.
+
+The model of a promise over two rows is described in
+[`model.md`](model.md#several-rows).
+
+## What changed from v6, and why
+
+Real backends (#36) guard writes and name rows in ways v6 could not say, so
+correct code came out as a false alarm. Each addition is a field that is
+left out when it does not apply, and no earlier field changed meaning.
+
+1. **`where: {"same_as": <bind>}`.** A write filtered by the status an
+   earlier read saw (`where: { id, status: current.status }`) is a
+   compare-and-set: it matches only while the row still has that status.
+   v4 could only drop such a filter (`"any"`), which made every guarded
+   webhook look like a race (case `20-order-cas-webhook`).
+2. **`set_later` on an entity, and `sets` on a write.** A unique field with
+   no default that no create sets has no value until a write gives it one
+   (a provider's reference, recorded with the status that follows the
+   call), so no run can find the row by it before that write (case
+   `21-payment-provider-ref`). Anything that may give the field a value
+   another way takes it off the list: a create that sets it, `data` the
+   extractor cannot see into, raw SQL that writes the table, `havoc`. So
+   does a lookup by it that may match a row with no value: only Prisma's
+   unique `where` (`findUnique`, `update`, `upsert`) refuses a `null` or
+   missing value, while `findFirst` or `updateMany` read `null` as `IS NULL`
+   and drop an `undefined` filter, and an input may be either. A unique
+   `where` that gives another unique field too drops an `undefined` one and
+   finds the row by the other, and a field a relation stores its key in
+   (`@relation(fields: [...])`) gets a value through `connect`, which no
+   `data` names: neither is listed. A compound unique key (`a_b`, from
+   `@@unique` or `@@id`) counts as another unique field.
+3. **Enum fields in `fields`, and `{"label": ...}` values.** A promise may
+   read an enum that is not the status as a discriminator (a ledger line's
+   `type`, case `24-ledger-entry-type`). Such a field is in `fields` with
+   `enum` and `values`; a create, a write, a filter and a test give it one
+   of its values as a label, or name it on a read (`entry.type`), and the
+   model holds the value's position in `values`.
+4. **App-made ids are `generated`.** Not a new field: a unique field with
+   no default is generated when every create gives it the result of a
+   random id generator of a known package written in its own `data` (`id:
+   uuidv7()`), and at least one does (case `22-order-uuidv7`).
+
+## What changed from v5, and why
+
+Leases (#46): a worker that writes the time it took a row owns it for a
+while, and a later write must not take it over before then. The IR carries
+time only where a lease names it, as it carries numbers only where a
+promise names them.
+
+1. **`times` on every entity**: the `DateTime` fields a lease names, in
+   schema order (left out when empty). An entity a lease names also lists
+   every required integer field in `fields`: the filters that fence a
+   takeover compare them, and the promise does not name them.
+2. **Every write of an entity a lease names** is in the IR, a `write` with
+   no `to` and no `set` when it touches no tracked field: a run that lost
+   the lease must not write the row at all. An `@updatedAt` field a lease
+   names is set to `{"now": true}` by every create and write that does not
+   set it.
+3. **The clock in `set`.** A `create` or `write` sets a time field to
+   `{"now": true}` (the instant the clock gives when the statement runs, from
+   `new Date()` or `Date.now()`), to `null` (no instant), or to `"?"` (any
+   instant, with an `uncovered` entry).
+4. **`elapsed` conditions.** `{"elapsed": "<read>.<field>", "ms": n}`: at
+   least `n` milliseconds have passed since the instant a time field of a
+   read holds, by a clock read after the last statement before the test. It
+   is how `Date.now() < job.leasedAt.getTime() + LEASE_MS` reads (negated),
+   in any arrangement of `+`, `-`, `<`, `<=`, `>`, `>=`, `getTime()`,
+   `valueOf()`, unary `+`, `new Date(...)` and `?? 0` (a `Date` plus a number
+   is a string, and `stamp?.getTime()` with no `?? 0` may be NaN: both
+   opaque). A field that holds no
+   instant counts as long ago, as JavaScript's `null` (and `?? 0`) does in a
+   comparison. Any other comparison of times is `"opaque"`, with an
+   `uncovered` entry.
+5. **Lease promises.** A promise holds either `holds` or `lease`: `{"field",
+   "ms", "kind"}`, `kind` `after_expiry` or `fenced`. `lease<Job>('job-lease',
+   (j) => j.leasedAt, LEASE_MS)` gives two of them, `job-lease/after-expiry`
+   and `job-lease/fenced` ([model.md](model.md#leases)).
+
+## What changed from v4, and why
+
+A provider, a queue or a webhook has no code to read. v5 carries what
+`anabasis.promises.ts` declares about one (#22): its outcomes, where the
+code hears from it, and whether it is trusted. Additions only: an IR with
+no declared provider is its v4 form with `"ir": 5`.
+
+1. **`providers`.** Each declared provider: its `name`, the `entity` whose
+   rows it acts on, its `outcomes` and `honest` (from `assume(p,
+   'honest')`), at its declaration. What it did with a row is its phantom
+   state; the database does not hold it.
+2. **`callback` on a process.** The provider calls this entry point to
+   report what it did: `row` names the row by the process inputs, and
+   `outcome` is the input that carries the outcome.
+3. **The `ask` operation.** A call of a function linked by `answers`: it
+   asks the provider about the row `row` and binds its answer (an outcome,
+   or nothing) to `bind`. It is not a database statement and is kept only
+   when a condition tests its answer.
+4. **`outcome` conditions.** `{"outcome": <name>, "in" | "not_in": [...]}`
+   tests an answer bind or a callback's outcome input against outcomes;
+   `null` in the list is no answer (`undefined`).
+5. **Provider terms in promises.** `{"provider": <name>, "in" | "not_in":
+   [...]}` tests what the provider did with the row; `null` is nothing yet.
+
+## What changed from v3, and why
+
+v3 spoke the language of the v1 stack: isolation levels were Prisma's names,
+the lock on a computed key was Postgres' advisory lock, and two triggers were
+named after a broker and a library. Each one is now a generic meaning, and the
+adapter that supplies it is in the code (`crates/anabasis/src/adapter/`) and
+in [Adapters](#adapters). The change is renames only: no corpus verdict,
+location, state count or not-covered entry moved, and every `expected-ir.json`
+is its v3 form with these applied.
+
+| v3 | v4 | Why |
+|---|---|---|
+| `"ir": 3` | `"ir": 4` | the shape changed |
+| `"isolation": "ReadCommitted"` (Prisma's names) | `"read_committed"` (the SQL standard's, snake case): `read_uncommitted`, `read_committed`, `repeatable_read`, `snapshot`, `serializable`, `unknown` | a level is the database's semantics, not the ORM's spelling. The level is the one the database runs: Postgres runs `ReadUncommitted` as `read_committed`, and has no `Snapshot` (`unknown`) |
+| lock `"kind": "advisory"` | `"kind": "key"` | the meaning is "an exclusive lock on a key the code computes, held until the transaction ends"; `pg_advisory_xact_lock` is how Postgres supplies it |
+| trigger `{"kind": "kafka", "topic": t}` | `{"kind": "message", "transport": "kafka", "channel": t}` | the model treats every delivered message alike; the broker is a label for the report |
+| trigger `{"kind": "bullmq", "queue": q}` | `{"kind": "message", "transport": "bullmq", "channel": q}` | a job is a message on a queue |
+| trigger `{"kind": "event", "pattern": p}` | `{"kind": "message", "channel": p}` | the same, when the framework does not say which transport |
+
+Kept on purpose: `status` keeps its `enum` key (an enumeration is generic; it
+names the type that lists the states), `fields` stays the integer fields a
+promise names, and `uncovered` reasons still quote the code they point at
+(`$transaction`, `pg_advisory_lock`): they describe the user's code, not the IR.
+
 ## What changed from v2, and why
 
 Promises a user writes (M4) talk about counters and balances, so the IR
@@ -87,8 +393,9 @@ criterion.
 2. **Entities without a status.** A model a promise names is an entity even
    with no status enum: `status` is `null` and `states` is empty, and the five
    built-in promises do not apply to it.
-3. **`fields` on every entity**: the `Int` fields some promise names. Only
-   these numbers are in the IR. A write that touches one of them (and not the
+3. **`fields` on every entity**: the `Int` fields some promise names (and,
+   since v10, those a write's filter tests when the write changes what a
+   promise names). Only these numbers are in the IR. A write that touches one of them (and not the
    status) is a `write` with no `to`; a create says the value of each.
 4. **Integers in conditions and filters.** A comparison of integers the IR
    can name is a condition (`cmp`), and a write's filter on a tracked field is
@@ -154,41 +461,106 @@ and the fourteen expected IRs forced these changes.
 ## Shape
 
 ```text
-{ ir, entities[], processes[], transition_tables[], promises[], uncovered[] }
+{ ir, entities[], processes[], transition_tables[], promises[], providers[], uncovered[] }
 ```
 
-**Entity**: a Prisma model with a field named `status` typed by an enum, or
-one a user promise names. `status` gives the field, the enum and its location
-(`null` when the model has no status enum); `states` lists the enum values in
-order with their locations; `default` comes from `@default` (or is `null`);
-`terminal` comes from `anabasis.toml`; `generated` lists the unique fields no
-run can know before a create made the row (see "What changed from v1"), in
-schema order; `fields` lists the `Int` fields some promise names, in schema
-order (left out when empty).
+**Entity**: a kind of record (a table, a model) whose rows have a state field
+taking one of a fixed list of values, or one a user promise names; the
+data-access adapter says which records and fields these are. `status` gives
+the state field, the name of the type that lists its values (`enum`) and its
+location (`null` when the record has no state field); `states` lists the
+values in order with their locations; `default` is the state a create gets
+when it names none (or `null`); `terminal` comes from `anabasis.toml`;
+`generated` lists the unique fields no run can know before a create made the
+row (see "What changed from v1"), in schema order; `set_later` lists the
+unique fields no row has a value in until a write gives it one (see "What
+changed from v6"), in schema order (left out when empty); `fields` lists the
+fields besides the status some promise names (and every required integer of
+an entity a lease names), in schema order (left out when empty): `{ "name",
+"at" }` for an integer, plus `"enum"` (the type's name) and `"values"` (in
+order) for an enum, or `"type": "decimal"` and `"scale"` for a decimal that
+keeps `scale` places; `times` lists the time fields a lease names, in schema
+order (left out when empty); `relations` lists its foreign keys to other
+entities (see "What changed from v7").
 
-**Promise**: `{ "name", "entity", "at", "holds" }`, from
-`anabasis.promises.ts`. `holds` is `{"cmp": [a, op, b]}`, `{"not": e}`,
-`{"and": [...]}` or `{"or": [...]}`, where a term is `{"field": "<name>"}`
-(the status or a tracked field), an integer, or a status name, and `op` is
-one of `=`, `!=`, `<`, `<=`, `>`, `>=`.
+**Promise**: `{ "name", "entity", "at", "rows", "holds" }`, from
+`anabasis.promises.ts`. `rows` (left out for a promise on one row) names
+the two rows of a promise over two different rows. `holds` is `{"cmp": [a,
+op, b]}`, `{"not": e}`, `{"and": [...]}` or `{"or": [...]}`, where a term is
+`{"field": "<name>"}` (the status, a tracked field or a relation; with
+`"row"`, on that row), an integer, a decimal literal (`{"dec": "0.5"}`),
+or a status or enum value name, and `op`
+is one of `=`, `!=`, `<`, `<=`, `>`, `>=` (the status and an enum field are
+compared with one of their values, by `=` and `!=` only, and a relation
+with a relation, by `=` and `!=`); or `{"provider": <name>, "in" |
+"not_in": [...]}`, what that provider did with the row against its outcomes
+(`null`: nothing yet; not in a promise over two rows). A term may also be
+a count, an integer: `{"count": {"entity", "field"}}`, the committed rows
+of `entity` whose foreign key `field` holds the row's id, or `{"calls":
+{"target", "row", "match"}}`, the calls to `target` whose argument field
+`row` holds the row's id and whose argument field `arg` equals the row's
+field `field` for each `{"arg", "field"}` of `match` (at most one); neither
+in a promise over two rows (see "What changed from v10").
+**Promise**: `{ "name", "entity", "kind"?, "at", "rows"?, "holds" }`, from
+`anabasis.promises.ts`. `kind` is absent for `promise` (the row at every
+moment) and `"step"` for `step` (every step that changes what its model
+holds of the committed row; it must hold when the row is the same before
+and after). `rows` (left out for a promise on one row) names the two rows
+of a promise over two different rows. `holds` is `{"cmp": [a, op, b]}`,
+`{"not": e}`, `{"and": [...]}`, `{"or": [...]}` or `{"ever": e}`, where a
+term is `{"field": "<name>"}` (the status, a tracked field or a relation;
+with `"row"`, on that row: one of `rows`, or in a step, outside `ever`,
+`"before"` or `"after"`), an integer, a decimal literal (`{"dec": "0.5"}`),
+or a status or enum value name, or a count or a sum of related rows
+(`{"count": R}`, `{"sum": R}`, in a promise over one row, outside `ever`;
+see "What changed from v12"), and
+`op` is one of `=`, `!=`, `<`, `<=`, `>`, `>=` (the status and an enum field
+are compared with one of their values, or with themselves on the other row
+of a step or of a promise over two rows, by `=` and `!=` only, and a
+relation, which only a promise over two rows names, with a relation, by `=`
+and `!=`); or `{"provider": <name>, "in" | "not_in": [...]}`, what that provider
+did with the row against its outcomes (`null`: nothing yet; in a promise
+over one row only, outside `ever`). `{"ever": e}` (from `ever(row, ...)`,
+in a promise over one row) holds when `e` held on the committed row at some
+moment since it was created, up to the moment the enclosing expression is
+about (now, in a `promise`; the row before the step, in a `step`); inside
+it, fields name that moment's row.
+
+**Provider**: `{ "name", "entity", "outcomes", "honest", "at" }`, from
+`anabasis.promises.ts`: an outside system that does one thing per row of
+`entity`, at any moment, ending in one of `outcomes`, decided once. With
+`honest`, its answers and callbacks say only what it already did; without
+it, they may say anything. Left out when there is none.
+
+A promise may also be `{ "name", "entity", "at", "lease" }`: `lease` is
+`{"field": <time field>, "ms": <length>, "kind": "after_expiry" | "fenced"}`.
 
 **Process**: an entry point that can run at any time, any number of times, with
 any input, with up to N instances at once. `id` is `Class.method`. `trigger`
-says what it is, for the report; the model treats them all alike, which covers
-duplicate and out-of-order delivery:
+says what starts it, for the report; the model treats them all alike, which
+covers duplicate and out-of-order delivery. The framework adapter finds them
+([NestJS](#framework-nestjs)):
 
-| `kind` | From | Field |
+| `kind` | Meaning | Fields |
 |---|---|---|
-| `http` | `@Controller` + `@Get`/`@Post`/... | `route`: `"POST /orders/:id/ship"` |
-| `kafka` | `@EventPattern`/`@MessagePattern` when the app uses `Transport.KAFKA` | `topic` |
-| `event` | the same on another transport | `pattern` |
-| `bullmq` | `@Processor(queue)` + its `process` method | `queue` |
-| `cron` | `@Cron` | `schedule`: the expression, or the `CronExpression` member |
+| `http` | a request | `route`: `"POST /orders/:id/ship"` |
+| `message` | a message or job delivered from outside | `channel` (a topic, a pattern, a queue); `transport` (`kafka`, `bullmq`), left out when the framework does not say |
+| `cron` | a schedule | `schedule`: the expression, or the name of a constant for it |
 
 `body` is the code that runs, with services, helpers and wrappers inlined.
+`callback` (left out when absent) is `{ "provider", "row", "outcome" }`: the
+provider calls this process to report what it did with the row `row`, and
+the input `outcome` carries it. The extractor writes it only when both are
+plain parameters of the method (or properties of one); otherwise the link
+is listed in `uncovered` and the process stays adversarial.
+`delivery` (left out when absent) is `{ "entity", "param", "filter", "at" }`:
+the process runs only for a row of the outbox `entity` that a committed
+transaction created and `filter` matches, with that row's fields in its
+first parameter `param` (see "What changed from v10").
 
 **Transition table**: a module-level `const` whose name ends in `_PREDECESSORS`,
-mapping each status to the statuses it may come from. `entity` comes from its
+mapping each status to the statuses it may come from (a TypeScript
+convention, not a library's). `entity` comes from its
 `Record<XStatus, XStatus[]>` type (or from the keys); `predecessors` lists the
 statuses in enum order. A table the extractor cannot read is listed in
 `uncovered`.
@@ -203,18 +575,26 @@ decorators.
 
 ## Operations
 
-| `op` | Fields | From |
-|---|---|---|
-| `create` | `entity`, `status`: `{ "default": true }`, a status, or `"unknown"`; `set` | `create`, `upsert` (its `create` part) |
-| `read` | `entity`, `row`, `where`, `bind`, `on_no_match` | `findUnique(OrThrow)`, `findFirst(OrThrow)` |
-| `read_many` | `entity`, `where`, `bind` | `findMany`, when a loop walks it |
-| `write` | `entity`, `row`, `where`, optional `match`, optional `to`, optional `set`, `on_no_match`, optional `bind` | `update`, `updateMany`, the `update` part of `upsert`, raw `UPDATE` |
-| `lock` | `kind`: `row` (with `entity`, `row`) or `advisory` (with `key`) | `FOR UPDATE`, `pg_advisory_xact_lock` |
-| `transaction` | `isolation`, optional `wrapper`, `body` | `$transaction(fn)`, configured wrappers |
-| `if` | `cond`, `then`, optional `else` | `if`, `?:`, `&&`/`\|\|`, `switch` arms |
-| `for_each` | optional `source`, `bind`, `body` | `for ... of` |
-| `throw` | | `throw` |
-| `havoc` | `entity` | what the extractor cannot follow |
+Each database operation is one statement: one atomic step another run can
+interleave with. The last column says what supplies it in v1; the adapters'
+tables below give the details.
+
+| `op` | Fields | Meaning | v1 source |
+|---|---|---|---|
+| `create` | `entity`, `status`: `{ "default": true }`, a status, or `"unknown"`; `set`; `tags` (an outbox row's text fields a delivery filters on, set to a literal) | inserts one row | Prisma `create`, `upsert` |
+| `read` | `entity`, `row`, `where`, optional `match`, optional `exact`, `bind`, `on_no_match` | reads one row | Prisma `findUnique`, `findFirst` |
+| `read_many` | `entity`, `where`, `bind` | reads the rows a loop walks | Prisma `findMany` |
+| `write` | `entity`, `row`, `where`, optional `match`, optional `to`, optional `set`, optional `sets`, `on_no_match`, optional `bind` | updates the rows it matches | Prisma `update`, `updateMany`, `upsert`; a raw `UPDATE` (Postgres) |
+| `lock` | `kind`: `row` (with `entity`, `row`) or `key` (with `key`) | an exclusive lock held until the transaction ends | Postgres `FOR UPDATE`, `pg_advisory_xact_lock` |
+| `transaction` | `isolation`, optional `wrapper`, `body` | its statements' locks and rollback, at a level | Prisma `$transaction(fn)`, configured wrappers |
+| `if` | `cond`, `then`, optional `else` | a branch | TypeScript `if`, `?:`, `&&`/`\|\|`, `switch` arms |
+| `for_each` | optional `source`, `bind`, `body` | a loop | TypeScript `for ... of` |
+| `throw` | | ends the run, rolling back the transactions it leaves | TypeScript `throw` |
+| `aggregate` | `entity`, `where`, optional `match`, optional `sum`, `bind` | reads how many rows match, or the total of `sum` over them | Prisma `count`, `aggregate({ _sum })` |
+| `havoc` | `entity` | anything may happen to rows of the entity | what the extractor cannot follow |
+| `ask` | `provider`, `row`, `bind` | asks a provider about one row; `bind` is its answer, or nothing. Not a statement | a call of a function `answers` links |
+| `claim` | `entity` (any model), `key`, `bind` | inserts one row unless its unique `key` exists; `bind` says whether it inserted | `createMany({ data: [{ key }], skipDuplicates: true })` |
+| `call` | `target`, `args` | a call some promise counts, with the argument fields it reads. Not a statement | a call of a function `calls` names |
 
 Every operation also has `at`, and `via` when it was inlined.
 
@@ -222,35 +602,56 @@ Every operation also has `at`, and `via` when it was inlined.
   SQL) or `{ "<unique field>": "<name>" }`. `"?"` as the name means the
   extractor could not name the value; it equals nothing.
 - `where` is what the statement's filter says about the status: `"any"`,
-  `{ "in": [...] }` or `{ "not_in": [...] }`. Prisma's literal, `equals`, `in`,
-  `notIn`, `not`, `AND`, `OR` and `NOT` all map onto these; a filter on
-  something the IR does not track is dropped, which only matches more rows.
+  `{ "in": [...] }` or `{ "not_in": [...] }`. The data-access adapter maps its
+  filter forms onto these; a filter on something the IR does not track is
+  dropped, which only matches more rows. On a `write`, `{ "same_as": <bind> }`
+  asks for the status the read `bind` saw: a compare-and-set, given only when
+  nothing else in the filter speaks of the status. It matches only when that
+  read saw the row the write names and the row still has that status; when
+  the read saw another row (or none), it says nothing.
+- `sets` on a `write` lists the entity's `set_later` fields its `data` gives
+  a value (left out when empty).
 - `to` is a status or `"unknown"`; a write that leaves the status alone has
   none (it is in the IR for a tracked field it sets).
-- A **value** is an integer, or a name (see below) of an integer: an input
+- A **value** is a number: an integer, a decimal literal (`{"dec":
+  "10.5"}`), a sum or difference of two values (`{"plus": [a, b]}`,
+  `{"minus": [a, b]}`), or a name (see below) of a number: an input
   (`"qty"`, `"body.amount"`), a tracked field of a read (`"product.stock"`)
-  or of an element of a list the IR does not track. `"?"` is any integer.
+  or of an element of a list the IR does not track. `"?"` is any value. A
+  value of an enum field is `{ "label": "<value>" }`, or the name of such a
+  field of a read (`"entry.type"`).
 - `set` on a `create` gives every tracked field of the new row its value:
-  what `data` says, else the schema's integer `@default`, else `"?"`. On a
-  `write` it gives each tracked field the write touches a value (`set`,
-  or a plain value), `{"add": v}` (`increment`) or `{"sub": v}`
-  (`decrement`); `multiply`, `divide` and anything the extractor cannot
-  evaluate are `"?"`, with an `uncovered` entry.
-- `match` is what the write's filter says about tracked fields:
-  `[{"field", "op", "value"}]`, all of which the row must satisfy. Only the
-  top level of the `where` and its `AND` are read (`equals`, `not`, `lt`,
-  `lte`, `gt`, `gte`, a plain value); a comparison left out only matches more
-  rows.
-- `on_no_match` is `"throw"` (`update`, `findUniqueOrThrow`) or `"noop"`
-  (`updateMany`, `findUnique`).
-- `isolation` is Prisma's level as written, `"ReadCommitted"` when none is
-  given (the Postgres default), or `"unknown"` when it is not a literal. The
-  generator treats `"unknown"` as `ReadCommitted`, the weakest.
+  what the statement says, else the schema's integer default, else `"?"`. On
+  a `write` it gives each tracked field the write touches a value,
+  `{"add": v}` or `{"sub": v}`; anything else, and anything the extractor
+  cannot evaluate, is `"?"`, with an `uncovered` entry. A time field is set to
+  `{"now": true}`, `null` or `"?"` (on a `create`: what the statement says,
+  else `{"now": true}` for `@default(now())`, `null` for an optional field
+  with no default, else `"?"`).
+- `match` is what a write's or read's filter says about tracked fields and
+  relations: `[{"field", "op", "value"}]`, all of which the row must
+  satisfy; a comparison left out only matches more rows. `exact` on a read
+  says nothing was left out (see "What changed from v7").
+- `on_no_match` is `"throw"` (the statement fails when no row matches) or
+  `"noop"` (it does nothing).
+- `isolation` is the level the transaction runs at, in the SQL standard's
+  names: `read_uncommitted`, `read_committed`, `repeatable_read`, `snapshot`,
+  `serializable`, or `unknown` when the extractor cannot read it. The
+  data-access adapter reads the level the code asks for, and the database
+  adapter says which level it gets (its default when the code asks for none,
+  and a stronger level when the database runs a request so). Only
+  `serializable` changes the model (one atomic step that may abort); every
+  other level, `unknown` included, lets each statement be its own step, the
+  weakest.
 - `for_each` runs its body any number of times, zero included; with a `source`,
   an element that is the tracked row matched the `read_many`'s `where` when it
   ran. `break` and `continue` end an iteration, which "any number of times"
-  already covers.
-- `key` is `"unknown"` or `{ "fn": <SQL function or null>, "parts": [...] }`, a
+  already covers; with a label (`break outer`, also through `a: b:`), they end
+  an iteration of the loop the label names, or leave the labeled block; a
+  plain `break` passes labeled blocks by.
+- `key` is `"unknown"` or `{ "fn": <function or null>, "parts": [...] }`: the
+  parts concatenated, inside the function the database adapter found around
+  them (`hashtext` in Postgres; compared, never evaluated), a
   part being a string or `{ "row": <entity>, "field": <field>, "value": <name> }`:
   the value of that field of the row named `value` in this process (the same
   name as in a `row`). A part becomes a row part only when exactly one
@@ -271,10 +672,17 @@ is named after its source (`due[]`).
 **Conditions.** `cond` is `"opaque"` (depends on data outside the model, so both
 branches are possible), `{ "status": <bind>, "in" | "not_in": [...] }`,
 `{ "matched": <bind> }` (the read found its row, or the write matched one),
-`{ "cmp": [a, op, b] }` (two values, never two literals, compare so), or
-`and` / `or` / `not` of those. A `cmp` appears only when the project tracks a
+`{ "cmp": [a, op, b] }` (two values, never two literals, compare so),
+`{ "elapsed": <read>.<time field>, "ms": n }` (see "What changed from v5"),
+`{ "outcome": <name>, "in" | "not_in": [...] }` (an `ask` answer or a
+callback's outcome input is one of those outcomes; `null` is no answer), or
+`and` / `or` / `not` of those. A test of what a provider said is a condition
+only through a declared link (`answers`, `callback`); anything else about a
+string stays opaque. A `cmp` appears only when the project tracks a
 numeric field; an equality needs a literal or a tracked field on one side
-(two inputs compared for equality are as often strings as numbers). A field of
+(two inputs compared for equality are as often strings as numbers). A tracked
+enum field is compared only with one of its labels, by `=` (`!==` is a `not`
+of it); anything else about it is `"opaque"`. A field of
 a read that found no row makes a `cmp` false and its negation true
 (`p?.stock < qty` is false), so a negated `cmp` stays a `not`. Negations are pushed down to the atoms (a
 negated status test flips `in` and `not_in`), tests of the same bind are
@@ -282,6 +690,45 @@ merged, and one `"opaque"` stands for all of them in an `and` or `or`. A
 status test on a read that found no row sees no status: `in` is false and
 `not_in` true (in the code, `order?.status !== X` is true; without `?.` the
 access throws, which ends the same way for the guard).
+
+### Constant tables
+
+A module-level object whose values are plain data (strings, numbers,
+booleans, and arrays and objects of them) and that nothing changes, directly,
+through a local alias or a destructured copy of one of its parts, through
+a callback that receives one (`forEach`, `map`), through any method that
+does more than read it (`valueOf()` hands it out, `__defineGetter__` changes
+it), or through a direct `eval` in a file that imports it, is a table (a module-level alias may be
+exported, so it counts as a change): `OUTCOME_STATUS`,
+`NEXT_STEPS`. An index by a literal or an enum member folds to that key's
+value. An index by a name the IR does not hold (an input, a field of a read)
+splits the rest of the enclosing block on the key: one opaque `if` per key of
+the table, at the index, each branch running the rest of the block with
+every lookup by that same name folded to the key's value. Two tables indexed
+by the same name stay tied, and so does a later test of what they returned.
+A TypeScript type is no promise at run time, so one more branch takes a key
+the table lacks. There the lookup is `undefined`, or a member of
+`Object.prototype` when the key is `constructor` or `toString`: never one of
+the table's values, but not surely `undefined` either, so a test against
+`undefined` is opaque, and reading a property of it may throw (unless
+through `?.`). Prisma leaves a field set to `undefined` alone (that
+write has no `to`) and rejects a function, which fails the statement, a
+failure the model already has. Only a key the database guarantees goes
+without that branch: a required status, or a required enum field, of a read
+with no `select` or `omit`, whose every value the table has. A default
+(`status = X` in a parameter or a destructuring) takes such a lookup as
+either the default or not; on any value that may be `undefined` (an input
+too), what evaluating the default runs is under an opaque `if`. A binding that outlives the split block (a
+`var`) is afterwards any of the values the branches left it.
+
+On the way, an equality of two constants (`"DONE" === "DONE"`, `undefined
+=== "DONE"`) is decided, and an `if` or `?:` on it runs one side only; a
+`for ... of` over a constant array runs its body once per element; after
+an iteration that may `break` or `continue`, the rest of the loop is under an
+opaque `if` (it may run or not: more runs than the code has, never fewer). Splits nest at most three deep, on tables of at most sixteen keys,
+and an unrolled array has at most sixteen elements; past that, or on a
+table the extractor does not trust, the lookup is an unknown value, with the
+`uncovered` entry that brings.
 
 ## What is in the IR
 
@@ -303,12 +750,19 @@ The IR keeps what can change which status steps run, and nothing else:
 
 ## Not understood
 
-Each of these becomes the operation shown plus an `uncovered` entry:
+Each of these becomes the operation shown plus an `uncovered` entry. The
+TypeScript patterns (loops, `try`/`catch`, dynamic dispatch, values changed in
+memory) are the core's; the rows that name a Prisma call, raw SQL or a
+decorator are what the Prisma, Postgres and NestJS adapters do with what they
+cannot map, and another adapter lists its own.
 
 | Pattern | IR |
 |---|---|
 | `data` the extractor cannot see into, a status it cannot evaluate | `write`/`create` of `"unknown"` |
 | a value of a tracked field it cannot evaluate (arithmetic, a call, `multiply`, a spread) | that field set to `"?"` |
+| a `Date` changed in place anywhere in the project (`setTime`, `setHours`, ...): no instant the code holds is trusted | every comparison of times `"opaque"`, every written instant `"?"` |
+| an instant written into a lease's time field that is not the clock or `null` (a value from the request, `new Date(Date.now() + n)`) | that field set to `"?"` |
+| a comparison of times other than the clock against one time field of a read plus a constant (two fields, a time from the request, equality, scaling), or with a clock read before a statement that runs before the comparison (in a loop, before the iteration) | `"opaque"` |
 | raw SQL `UPDATE` on a tracked table | `write` of `"unknown"` to `"*"`, every tracked field `"?"` |
 | other raw SQL writes, SQL built at run time or from fragments (`Prisma.raw`, `Prisma.join`), `CALL`/`DO` | `havoc` |
 | a model or method picked at run time (`prisma[model]`, `prisma.order[method]`) | `havoc` |
@@ -316,13 +770,14 @@ Each of these becomes the operation shown plus an `uncovered` entry:
 | statements started together: two or more under `Promise.all`/`allSettled`, any under `race`/`any` (it settles while they run) | `havoc` of every entity |
 | the client or a tx handed to a function the extractor cannot read, or a callback that reaches the database handed to a library (`Promise.all(ids.map(...))`) | `havoc` of every entity |
 | a call on an injected interface or abstract class whose implementations reach the database | `havoc` of every entity |
-| `try`/`catch` around database work (a catch that only rethrows is fine) | `havoc` of every entity |
+| `try`/`catch` whose `try` block can reach the database (a catch that only rethrows is fine; a `try` that reaches none is an `if` on an opaque condition around the catch, see the TypeScript patterns below) | `havoc` of every entity |
+| a configured ambient wrapper whose body is not the one shape modeled (see the Prisma adapter) | `havoc` of every entity |
 | `while`, `for (;;)`, `for ... in` around database work | `havoc` of every entity |
 | recursion that reaches the database | `havoc` of every entity |
 | `delete`, `deleteMany`, `createMany`, other model methods | `havoc` |
 | a nested write into a tracked model through a relation | `havoc` |
 | a statement on the client inside a transaction (it runs outside it) | `havoc` |
-| an object or array changed after it was built (`list.push(...)`, `delete where.status`), handed to other code, or copied while it holds other objects | treated as unknown: a `data` becomes a write of `"unknown"`, a filter `"any"`, a list in a test `"opaque"` |
+| an object or array changed after it was built (`list.push(...)`, `delete where.status`), handed to other code, or copied while it holds other objects | treated as unknown: a `data` becomes a write of `"unknown"`, a filter `"any"`, a list in a test `"opaque"`. Handed to a function or a static or object-literal method of the project that neither changes the parameter that receives it nor hands it on (a mapper, a predicate such as `isPaid(order)`), it stays known. The function must have a body, be declared once and not reassigned, and not read `arguments` or call `eval` (default values of its parameters included). A method of a `const` object literal counts only when every reference to that object, in its file and in the files that import it, reads one of its members (an alias, an argument or a write may replace the method), no file loads its module with `import()`, and the object has no method that reads `this`, no getter or setter and no property with a computed name. A static method of a class never counts: there are too many ways to replace one. A method that calls back with the value (`forEach`, `map`, `reduce`, ...) hands it on, and a file that calls `eval` keeps nothing known |
 | a property written in memory anywhere in the project (`x.status = ...`, `delete x.id`, `Object.assign`, a computed key), or a read or input handed to code that may change it | values of that property are not trusted: a status test becomes `"opaque"`, a row name through it `"?"`, an object that could gain it unknown |
 | a class field the code assigns anywhere (`this.step = ...`, `this.step++`), instance or static, or any field once `this` is handed to a call (`set(this, 'step', 1)`) or a writer like `Object.assign` is taken as a value | not its initial value: unknown (a database handle it starts with is kept) |
 | a value chosen at run time (a `?:`, a `??` fallback, a reassignment) that may be the client, a delegate or a function that reaches the database | `havoc` of every entity when called |
@@ -333,15 +788,133 @@ Each of these becomes the operation shown plus an `uncovered` entry:
 | a method or function field with a decorator v1 does not read (`@OnEvent`, `@Interval`, `@Process`, ...), a lifecycle hook, or module-level code (including callbacks it hands to `setInterval` and the like), that reaches the database | nothing (`uncovered` only, at the method) |
 | a write no recognized entry point reaches | nothing (`uncovered` only) |
 
+## Adapters
+
+The IR above is generic. Three kinds of adapter translate a stack into it,
+each in a module of its own under `crates/anabasis/src/adapter/`:
+
+| Kind | Question it answers | v1 | In the code |
+|---|---|---|---|
+| framework | where the entry points are, and what starts each one | NestJS | `adapter/nestjs.rs`, behind the `Framework` trait |
+| data access | which records, state fields and unique fields exist; which calls read, write, lock or open a transaction; which database the project uses | Prisma | `adapter/prisma/` (the schema reader, Prisma's names, the datasource) and the call layer the extractor runs, `extract/prisma.rs` |
+| database | what a raw statement, an isolation level and a failed statement mean under concurrency | Postgres | `adapter/postgres.rs`, behind the `Database` trait |
+
+The generator and the checker read only the IR, so they know no adapter; the
+trace reader of `anabasis conform` reads what the Prisma instrumentation wrote
+and asks the database adapter what a raw statement and a failed one mean.
+
+Every adapter keeps the contract. A meaning it maps a feature to must allow
+at least every behaviour the real stack has (Postgres' `REPEATABLE READ` may
+be recorded as `repeatable_read`, which the model runs like
+`read_committed`, never as `serializable`). What it cannot translate becomes
+`havoc` or an `uncovered` entry, as in [Not understood](#not-understood). A
+stack with no adapter is refused, not approximated: a Prisma schema whose
+datasource is not Postgres is an error naming the provider, because another
+database's isolation and locks checked with Postgres' rules could pass code
+that races. A new adapter enters like any new pattern, with corpus cases on
+the real stack (the roadmap's v2 phases).
+
+### Framework: NestJS
+
+| NestJS | IR trigger |
+|---|---|
+| `@Controller(prefix)` + `@Get`/`@Post`/`@Put`/`@Patch`/`@Delete`/`@Options`/`@Head`/`@All` `(path)` | `http`, `route`: `"POST /prefix/path"` |
+| `@EventPattern`/`@MessagePattern(pattern)`, with `Transport.KAFKA` somewhere in the app | `message`, `transport`: `kafka`, `channel`: the topic |
+| the same on another transport | `message` with no `transport`, `channel`: the pattern |
+| `@Processor(queue)` (`@nestjs/bullmq`, `@nestjs/bull`) and its `process` method | `message`, `transport`: `bullmq`, `channel`: the queue |
+| `@Cron(expression)` | `cron`, `schedule`: the expression, or the `CronExpression` member |
+
+Services injected by class are inlined like any helper. Methods with other
+decorators (`@OnEvent`, `@Interval`, `@Process`, ...) and the lifecycle hooks
+(`onModuleInit`, `onApplicationBootstrap`, `onModuleDestroy`,
+`beforeApplicationShutdown`, `onApplicationShutdown`) are not entry points:
+the database work they reach is `uncovered`.
+
+### TypeScript patterns
+
+Some patterns are the core's, not an adapter's, since they are plain
+TypeScript:
+
+| TypeScript | IR |
+|---|---|
+| `try { ... } catch (e) { ... }` whose `try` block reaches no database statement (no Prisma call, no function that makes one, no call that is handed a client) and does not `return`, `break`, `continue` or declare a `var`, and whose catch parameter has no default value | the catch body under an `if` with an opaque condition, at the `catch`; the caught error is an unknown value. What the `try` would emit (tests, throws, returns) leaves the IR: a throw in it goes to the catch, and the catch may run before any of it. Locals the `try` assigns are unknown afterwards, as every local assigned after its declaration is. Case `26-payment-provider-catch` |
+| a `try` that can reach the database, or leaves early | `havoc` when the statement reaches the database (see [Not understood](#not-understood)) |
+
+### Data access: Prisma
+
+| Prisma | IR |
+|---|---|
+| a `model` with a field `status` typed by an `enum` | an entity; `status` names the field and the enum, `states` its values, `default` its `@default` |
+| a `model` a user promise names | an entity (with `status: null` when it has no status enum) |
+| `Int` fields a user promise names | `fields` |
+| `Decimal` fields a user promise names | `fields` with `"type": "decimal"` and the `scale` of `@db.Decimal(p, s)` (`@db.Money`: 2; none: Prisma's `Decimal(65, 30)`); `@db.Decimal` with no arguments has no scale, and a promise naming it is an error |
+| `new Prisma.Decimal(x)`, `Prisma.Decimal(x)` | the value `x`; a decimal string or number is a literal |
+| `.lt`, `.lte`, `.gt`, `.gte`, `.eq` and their long names on a tracked `Decimal` field or a `Prisma.Decimal`; `.isZero()`; `.isFinite()`, `.isNaN()` | `cmp` (`isZero`: `= 0`; `isFinite`: `x = x`, false only on NaN; `isNaN` its negation). `.isNegative()` and `.isPositive()` are `"opaque"`: Decimal.js calls `-0` negative, and the model has one zero |
+| `<`, `===` and the other JavaScript comparisons on a Decimal.js object | `"opaque"`: they compare its text or its reference, never its number |
+| `.plus` / `.add`, `.minus` / `.sub`, `.negated()` of two numbers the IR can name | `{"plus": [a, b]}`, `{"minus": [a, b]}` (`negated`: `{"minus": [0, a]}`) |
+| any other Decimal.js method (`.mul`, `.div`, `.mod`, `.abs`, `.toDecimalPlaces`, ...), `Number(d)` | a value the extractor does not follow: `"?"` with an `uncovered` entry where a write uses it, `"opaque"` in a test |
+| `enum` fields (not the status) a user promise names | `fields`, with `enum` and `values` |
+| a `DateTime` field a lease names | `times`; every required `Int` field of its model in `fields` |
+| `new Date()`, `Date.now()`, `getTime()` of a field in `times` | the clock and a stamp, in `set` (`{"now": true}`) and `elapsed` |
+| `@id` / `@unique` fields with `@default(uuid())`, `cuid()`, `nanoid()` or `ulid()` that no create sets | `generated` (not `autoincrement()` or `sequence()`, whose next value anyone can guess) |
+| `@id` / `@unique` fields with no default that every create sets, in its own `data`, to a call of `v4` or `v7` from `uuid`, `randomUUID` from `node:crypto` or `crypto`, `nanoid` from `nanoid`, `ulid` from `ulid` or `createId` from `@paralleldrive/cuid2` | `generated` (not through a variable, a parameter or a function of the project: the run may hold the id before the create) |
+| optional `@unique` fields with no default that no create sets | `set_later`, unless `data` the extractor cannot see into, raw SQL that writes the table or `havoc` may give them a value, or a lookup other than a unique `where` (`findFirst`, `updateMany`, ...) filters on them |
+| `where.status` set to a read's `status` (`status: order.status`, or `equals`) | `where: {"same_as": "order"}` |
+| `create`, the `create` part of `upsert` | `create`; `set` from `data` (a `Decimal` field also takes a decimal string), else a numeric `@default`, else `"?"` |
+| `findUnique(OrThrow)`, `findFirst(OrThrow)` | `read` (`on_no_match`: `throw` for the `OrThrow` forms, else `noop`) |
+| `findMany`, when a loop walks it | `read_many` |
+| `count({ where })`, `aggregate({ where, _sum: { f: true } })` of a tracked model, when every key of `where` is the status or a tracked field or foreign key compared with a value the IR can name | `aggregate`; any other `count`, `aggregate` or `groupBy` is a number nobody knows |
+| `update`, `updateMany`, the `update` part of `upsert` | `write` (`on_no_match`: `throw` for `update`, `noop` for `updateMany`) |
+| `where.status`: a literal, `equals`, `in`, `notIn`, `not`, `AND`, `OR`, `NOT` | `where` |
+| `where` on a tracked field, top level and its `AND`: `equals`, `not`, `lt`, `lte`, `gt`, `gte`, a plain value | `match` |
+| `data` on a tracked field: a value or `set`; `increment`; `decrement` (`multiply`, `divide`: `"?"`) | `set`: a value, `add`, `sub` |
+| `$transaction(fn)`, `$transaction(fn, { isolationLevel })` | `transaction`; the level from `Prisma.TransactionIsolationLevel.X` or `'X'` in snake case, through the database adapter; no level is the database default; a level that is not a literal is `unknown` |
+| a function configured as a transaction wrapper in `anabasis.toml` | `transaction` with `wrapper`, at the wrapper's call site; the level read from the wrapper's own `$transaction`, `unknown` when its code cannot be read |
+| an ambient wrapper: a configured wrapper whose callback takes no client, when `[transactions] ambient` names the injected clients (`Db`) that send each call to the transaction it keeps in async-local storage | `transaction` with `wrapper` around every statement its callback sends through an ambient client, however deep; outside one, an ambient client is the plain client. The wrapper's body must be exactly `if (<store>.getStore()) return work();` (optional) then `return <client>.$transaction((tx) => <store>.run(tx, work), options)`; `<store>` is one constant `new AsyncLocalStorage()` (imported from `node:async_hooks`) declared in the wrapper's file and not exported, which the file only reads with `getStore()` and enters only in this `run`; `work` appears nowhere else (not in the options, the receiver, an assignment or a default parameter). That the ambient clients read this store is what `anabasis.toml` vouches for: the extractor does not read the proxy. A store another module owns, or one an interceptor also enters, is havoc for that reason. The body is read for the level, and the join branch leaves the IR (no transaction is open there). Any other body (work run twice, outside the store, next to other statements, another store) is `havoc` with an `uncovered` entry, also when called inside an open ambient transaction, where it otherwise joins it |
+| `$queryRaw`, `$executeRaw` and their `Unsafe` forms | the SQL text, with its parameters, handed to the database adapter |
+| `delete`, `deleteMany`, `createMany`, other model methods, nested writes, `$transaction([...])` | `havoc` (see [Not understood](#not-understood)) |
+| a client extension | plain queries, with an `uncovered` entry |
+| the `datasource` `provider` | which database adapter applies |
+
+The trace instrumentation `anabasis init` writes (`anabasis.trace.ts`) is a
+Prisma client extension, so the trace `conform` reads is in Prisma's terms
+too: model operations, raw query text, Prisma's error codes (`P2025`, a row an
+`update` must find, is the only failure the model shows).
+
+### Database: Postgres
+
+| Postgres | IR |
+|---|---|
+| each statement | one atomic step, inside a transaction or not |
+| no isolation level asked for | `read_committed`, the server default |
+| `READ UNCOMMITTED` | `read_committed` (Postgres runs it so) |
+| `REPEATABLE READ`, `SERIALIZABLE` | `repeatable_read`, `serializable` |
+| `SELECT pg_advisory_xact_lock(<key>)`, the key a concatenation of literals and parameters, maybe inside one function (`hashtext`) | `lock` `key`; the function is `fn` |
+| `SELECT ... FROM <table> WHERE <unique column> = $n FOR UPDATE` (or `FOR NO KEY UPDATE`) | `lock` `row` |
+| session, shared and `try` advisory locks, `SKIP LOCKED`, `NOWAIT`, other row locks | nothing, with an `uncovered` entry (a lock only removes interleavings) |
+| `UPDATE` of a tracked table | `write` of `"unknown"` to `"*"`, unguarded |
+| `INSERT`, `DELETE`, `MERGE`, `TRUNCATE`, `COPY` on a tracked table | `havoc` |
+| `CALL`, `DO`, `EXECUTE` | `havoc` of every entity |
+| an error inside a transaction | the transaction aborts and its commit rolls back (what `conform` assumes of a failed statement) |
+
+A `SELECT` that calls a function Postgres does not list as harmless may write;
+`conform` counts such a statement in a trace as one that may change data.
+
+The planned patterns of the next phase (several rows per entity with foreign
+keys, promises over related rows, `Decimal` fields, ambient transactions,
+catch paths, outbox, leases, unique keys) enter this IR by adding fields and
+operations, not by renaming these: the plan's
+[decision table](plan.md#decisions) says where each one goes.
+
 ## Example: `02-order-ship-cancel/buggy`
 
 The wrapper `runTransaction` is configured in `anabasis.toml`; the transaction
-is filed under its call site, at `ReadCommitted` (read from the wrapper).
+is filed under its call site, at `read_committed` (read from the wrapper).
 
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 3,
+  "ir": 13,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -363,7 +936,7 @@ is filed under its call site, at `ReadCommitted` (read from the wrapper).
     { "id": "OrdersController.ship", "trigger": {"kind": "http", "route": "POST /orders/:id/ship"},
       "at": "src/orders/orders.controller.ts:19:3",
       "body": [
-        { "op": "transaction", "isolation": "ReadCommitted", "wrapper": "runTransaction",
+        { "op": "transaction", "isolation": "read_committed", "wrapper": "runTransaction",
           "at": "src/orders/orders.service.ts:16:12", "via": ["src/orders/orders.controller.ts:20:12"],
           "body": [
             { "op": "read", "entity": "Order", "row": {"id": "id"}, "where": "any", "bind": "order",
@@ -383,7 +956,7 @@ is filed under its call site, at `ReadCommitted` (read from the wrapper).
     { "id": "OrdersController.cancel", "trigger": {"kind": "http", "route": "POST /orders/:id/cancel"},
       "at": "src/orders/orders.controller.ts:24:3",
       "body": [
-        { "op": "transaction", "isolation": "ReadCommitted", "wrapper": "runTransaction",
+        { "op": "transaction", "isolation": "read_committed", "wrapper": "runTransaction",
           "at": "src/orders/orders.service.ts:27:12", "via": ["src/orders/orders.controller.ts:25:12"],
           "body": [
             { "op": "read", "entity": "Order", "row": {"id": "id"}, "where": "any", "bind": "order",
@@ -448,7 +1021,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 3,
+  "ir": 13,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],
@@ -468,10 +1041,10 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
     { "id": "AccountsController.failedLogin", "trigger": {"kind": "http", "route": "POST /accounts/:id/failed-logins"},
       "at": "src/accounts/accounts.controller.ts:15:3",
       "body": [
-        { "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:19:12",
+        { "op": "transaction", "isolation": "read_committed", "at": "src/accounts/accounts.service.ts:19:12",
           "via": ["src/accounts/accounts.controller.ts:16:11"],
           "body": [
-            { "op": "lock", "kind": "advisory",
+            { "op": "lock", "kind": "key",
               "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "id"}]},
               "at": "src/accounts/account-lock.ts:8:9",
               "via": ["src/accounts/accounts.controller.ts:16:11", "src/accounts/accounts.service.ts:20:13"] },
@@ -490,10 +1063,10 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
     { "id": "AccountsController.reinstate", "trigger": {"kind": "http", "route": "POST /accounts/:id/reinstate"},
       "at": "src/accounts/accounts.controller.ts:20:3",
       "body": [
-        { "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:55:12",
+        { "op": "transaction", "isolation": "read_committed", "at": "src/accounts/accounts.service.ts:55:12",
           "via": ["src/accounts/accounts.controller.ts:21:12"],
           "body": [
-            { "op": "lock", "kind": "advisory",
+            { "op": "lock", "kind": "key",
               "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "id"}]},
               "at": "src/accounts/account-lock.ts:8:9",
               "via": ["src/accounts/accounts.controller.ts:21:12", "src/accounts/accounts.service.ts:56:13"] },
@@ -518,10 +1091,10 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
           "at": "src/accounts/unlock.cron.ts:17:23" },
         { "op": "for_each", "source": "due", "bind": "due[]", "at": "src/accounts/unlock.cron.ts:21:5",
           "body": [
-            { "op": "transaction", "isolation": "ReadCommitted", "at": "src/accounts/accounts.service.ts:39:12",
+            { "op": "transaction", "isolation": "read_committed", "at": "src/accounts/accounts.service.ts:39:12",
               "via": ["src/accounts/unlock.cron.ts:22:13"],
               "body": [
-                { "op": "lock", "kind": "advisory",
+                { "op": "lock", "kind": "key",
                   "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "due[].id"}]},
                   "at": "src/accounts/account-lock.ts:8:9",
                   "via": ["src/accounts/unlock.cron.ts:22:13", "src/accounts/accounts.service.ts:40:13"] },
@@ -538,14 +1111,14 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
               ] }
           ] }
       ] },
-    { "id": "RiskDecisionsConsumer.onDecision", "trigger": {"kind": "kafka", "topic": "risk.decisions"},
+    { "id": "RiskDecisionsConsumer.onDecision", "trigger": {"kind": "message", "transport": "kafka", "channel": "risk.decisions"},
       "at": "src/risk/risk-decisions.consumer.ts:18:3",
       "body": [
         { "op": "if", "cond": "opaque", "at": "src/risk/risk-decisions.consumer.ts:19:5",
           "then": [
-            { "op": "transaction", "isolation": "ReadCommitted", "at": "src/risk/risk-decisions.consumer.ts:20:11",
+            { "op": "transaction", "isolation": "read_committed", "at": "src/risk/risk-decisions.consumer.ts:20:11",
               "body": [
-                { "op": "lock", "kind": "advisory",
+                { "op": "lock", "kind": "key",
                   "key": {"fn": "hashtext", "parts": [{"row": "Account", "field": "id", "value": "decision.accountId"}]},
                   "at": "src/risk/risk-decisions.consumer.ts:21:13" },
                 { "op": "read", "entity": "Account", "row": {"id": "decision.accountId"}, "where": "any",
@@ -569,7 +1142,7 @@ The fixed twin differs only in the consumer's lock, which now goes through
 `lockAccount` and so has the same key as everyone else:
 
 ```json
-{ "op": "lock", "kind": "advisory",
+{ "op": "lock", "kind": "key",
   "key": {"fn": "hashtext", "parts": ["account:", {"row": "Account", "field": "id", "value": "decision.accountId"}]},
   "at": "src/accounts/account-lock.ts:8:9", "via": ["src/risk/risk-decisions.consumer.ts:22:13"] }
 ```
@@ -587,8 +1160,12 @@ the IR, and why each of its rules keeps the contract.
 
 ## Limits of v1
 
-- Only `status` fields and the `Int` fields promises name are tracked, one row
-  per entity.
+Most of these are limits of the v1 adapters, not of the IR.
+
+- Only `status` fields and the `Int` fields promises name (or filters of the
+  writes that change them test) are tracked, one row per entity. A test in
+  an `if` on an untracked field stays opaque, even when it decides such a
+  write.
 - A tracked field of the row an `update` returns, or of an element of a
   `findMany`, is not a value the IR names: tests on it are opaque.
 - A read's filter on a tracked field is dropped (the read may find a row the
@@ -612,3 +1189,8 @@ the IR, and why each of its rules keeps the contract.
 - Raw SQL is read for locks and written tables only; a stored function that
   writes a tracked table behind a `SELECT` is not seen.
 - The batch form `$transaction([...])` becomes `havoc`.
+- Time enters only through a lease's field. A write's filter on it
+  (`leasedAt: { lt: cutoff }`) is dropped, which only matches more rows, so
+  a takeover fenced only by such a filter is not seen as waiting. A read's
+  time field is tracked only from a `read`, not from an element of a
+  `findMany` (a test on that is opaque in the model).

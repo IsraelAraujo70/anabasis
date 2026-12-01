@@ -1,0 +1,53 @@
+{
+  "ir": 13,
+  "entities": [
+    { "name": "Product", "status": null, "states": [], "default": null, "terminal": [],
+      "generated": ["id"],
+      "fields": [{"name": "stock", "at": "prisma/schema.prisma:13:3"}] }
+  ],
+  "processes": [
+    { "id": "OrdersController.place", "trigger": {"kind": "http", "route": "POST /orders"},
+      "at": "src/orders/orders.controller.ts:14:3",
+      "body": [
+        { "op": "if", "cond": {"cmp": ["body.quantity", "<=", 0]}, "at": "src/orders/orders.service.ts:16:5", "via": ["src/orders/orders.controller.ts:15:12"],
+          "then": [
+            { "op": "throw", "at": "src/orders/orders.service.ts:17:7", "via": ["src/orders/orders.controller.ts:15:12"] }
+          ] },
+        { "op": "transaction", "isolation": "read_committed", "wrapper": "runInTx",
+          "at": "src/orders/orders.service.ts:19:12", "via": ["src/orders/orders.controller.ts:15:12"],
+          "body": [
+            { "op": "lock", "kind": "row", "entity": "Product", "row": {"id": "body.productId"},
+              "at": "src/products/products.repo.ts:18:11",
+              "via": ["src/orders/orders.controller.ts:15:12", "src/orders/orders.service.ts:22:13"] },
+            { "op": "read", "entity": "Product", "row": {"id": "body.productId"}, "where": "any", "bind": "product",
+              "on_no_match": "throw", "at": "src/products/products.repo.ts:13:12",
+              "via": ["src/orders/orders.controller.ts:15:12", "src/orders/orders.service.ts:23:29"] },
+            { "op": "if", "cond": {"cmp": ["product.stock", "<", "body.quantity"]}, "at": "src/orders/orders.service.ts:24:7",
+              "via": ["src/orders/orders.controller.ts:15:12"],
+              "then": [
+                { "op": "throw", "at": "src/orders/orders.service.ts:25:9", "via": ["src/orders/orders.controller.ts:15:12"] }
+              ] },
+            { "op": "write", "entity": "Product", "row": {"id": "body.productId"}, "where": "any",
+              "set": {"stock": {"sub": "body.quantity"}}, "on_no_match": "throw",
+              "at": "src/products/products.repo.ts:22:12",
+              "via": ["src/orders/orders.controller.ts:15:12", "src/orders/orders.service.ts:27:13"] }
+          ] }
+      ] },
+    { "id": "ProductsController.create", "trigger": {"kind": "http", "route": "POST /products"},
+      "at": "src/products/products.controller.ts:14:3",
+      "body": [
+        { "op": "if", "cond": {"cmp": ["body.stock", "<", 0]}, "at": "src/products/products.controller.ts:15:5",
+          "then": [
+            { "op": "throw", "at": "src/products/products.controller.ts:16:7" }
+          ] },
+        { "op": "create", "entity": "Product", "status": {"default": true}, "set": {"stock": "body.stock"},
+          "at": "src/products/products.repo.ts:9:12", "via": ["src/products/products.controller.ts:18:12"] }
+      ] }
+  ],
+  "transition_tables": [],
+  "promises": [
+    { "name": "stock-never-negative", "entity": "Product", "at": "anabasis.promises.ts:4:1",
+      "holds": {"cmp": [{"field": "stock"}, ">=", 0]} }
+  ],
+  "uncovered": []
+}

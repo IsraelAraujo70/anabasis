@@ -1,0 +1,40 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum PaymentStatus {
+  PENDING
+  SETTLED
+  FAILED
+}
+
+enum EntryKind {
+  DEBIT
+  REVERSAL
+}
+
+model Payment {
+  id        String        @id @default(uuid())
+  payerId   String
+  amount    Int
+  status    PaymentStatus @default(PENDING)
+  entries   LedgerEntry[]
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+}
+
+/// Money moved for a payment: the DEBIT when it is taken, a REVERSAL when it
+/// is given back. The ledger is append-only.
+model LedgerEntry {
+  id        String    @id @default(uuid())
+  paymentId String
+  payment   Payment   @relation(fields: [paymentId], references: [id])
+  kind      EntryKind
+  amount    Int
+  createdAt DateTime  @default(now())
+}
