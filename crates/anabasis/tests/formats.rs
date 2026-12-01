@@ -132,6 +132,17 @@ fn the_ir_carries_its_version() {
         0,
     );
     let keys = opens_with_version(&keys, "ir");
+    // A decimal field (`type`, `scale`) and a decimal literal (`dec`).
+    let decimals = run(
+        &[
+            "extract".as_ref(),
+            repo()
+                .join("crates/anabasis/tests/fixtures/unrecognized-values")
+                .as_os_str(),
+        ],
+        0,
+    );
+    let decimals = opens_with_version(&decimals, "ir");
     // 40: a time field, the clock, a wait and a lease.
     let lease = run(
         &[
@@ -171,7 +182,7 @@ fn the_ir_carries_its_version() {
             opens_with_version(&text, "ir")
         })
         .collect();
-    let mut docs = vec![ir, wallet, keys, lease, provider];
+    let mut docs = vec![ir, wallet, keys, decimals, lease, provider];
     docs.extend(precise);
     docs.extend(counted);
     same_shape("ir", &docs);

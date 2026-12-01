@@ -470,8 +470,8 @@ pub fn project(cx: &Context<'_>, entity: &str, id: &str) -> Projection {
             continue;
         };
         let step = match step {
-            Some(s) => s,
-            None => {
+            Some(s) if !s.off_grid => s,
+            _ => {
                 out.untold.push(e);
                 continue;
             }
@@ -500,6 +500,9 @@ struct Step {
     o: Option<&'static str>,
     v: Option<String>,
     n: Option<BTreeMap<String, i64>>,
+    /// A tracked number the trace shows is not a whole number of the
+    /// model's units: the step cannot be told, never rounded.
+    off_grid: bool,
 }
 
 /// What a statement saw or left of the row, as the model words it.
@@ -507,12 +510,13 @@ fn seen(
     row: &Value,
     status: bool,
     model: &Model,
-) -> (Option<String>, Option<BTreeMap<String, i64>>) {
+) -> (Option<String>, Option<BTreeMap<String, i64>>, bool) {
     let v = if status {
         row.get("status").and_then(Value::as_str).map(str::to_owned)
     } else {
         Some(PRESENT.to_owned())
     };
+    let mut off_grid = false;
     // A lease's time field holds a level no trace shows: not observed.
     let observed: Vec<&String> = model
         .nums
@@ -529,25 +533,42 @@ fn seen(
             .map(|f| {
                 let v = row.get(f.as_str())?;
                 // An enum field's value is its index, as in the model.
-                let x = match model.enums.get(f.as_str()) {
-                    Some(values) => {
-                        values.iter().position(|e| Some(e.as_str()) == v.as_str())? as i64
+                if let Some(values) = model.enums.get(f.as_str()) {
+                    let x = values.iter().position(|e| Some(e.as_str()) == v.as_str())? as i64;
+                    return Some(((*f).clone(), x));
+                }
+                let units = match v {
+                    // A nullable field holding null: no value observed.
+                    Value::Null => return None,
+                    Value::Number(x) => x.as_i64().and_then(|x| model.unit().int(x)),
+                    // A decimal, written as text (`"10.5"`), or NaN.
+                    Value::String(s) if s == "NaN" && model.decimal => {
+                        Some(crate::check::model::NAN)
                     }
-                    None => v.as_i64()?,
+                    Value::String(s) => match crate::ir::parse_decimal(s) {
+                        Some(crate::ir::Val::Int(x)) => model.unit().int(x),
+                        Some(crate::ir::Val::Dec { dec }) => model.unit().dec(&dec),
+                        _ => None,
+                    },
+                    _ => None,
                 };
-                Some(((*f).clone(), x))
+                if units.is_none() {
+                    off_grid = true;
+                }
+                units.map(|x| ((*f).clone(), x))
             })
             .collect()
     };
-    (v, n)
+    (v, n, off_grid)
 }
 
 fn hit(row: &Value, status: bool, model: &Model) -> Step {
-    let (v, n) = seen(row, status, model);
+    let (v, n, off_grid) = seen(row, status, model);
     Step {
         o: Some("hit"),
         v,
         n,
+        off_grid,
     }
 }
 
@@ -556,6 +577,7 @@ fn bare(o: Option<&'static str>) -> Step {
         o,
         v: None,
         n: None,
+        off_grid: false,
     }
 }
 
@@ -641,6 +663,7 @@ fn step_of(
                             o: Some("hit"),
                             v,
                             n: None,
+                            off_grid: false,
                         }
                     }
                     None => bare(None),
@@ -798,6 +821,7 @@ pub fn value_span(obs: &[Obs]) -> Option<(i64, i64)> {
         .iter()
         .filter_map(|o| o.n.as_ref())
         .flat_map(|n| n.values().copied())
+        .filter(|v| *v != crate::check::model::NAN)
         .collect();
     Some((*all.iter().min()?, *all.iter().max()?))
 }

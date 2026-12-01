@@ -11,14 +11,22 @@ a change to a format's version is always listed here, under **Formats**.
 
 **Formats**
 
-- IR **v9** (on top of #39's v8): a process fed by an outbox carries
+- IR **v10** (on top of #38's v9): a process fed by an outbox carries
   `delivery` (the outbox entity, the parameter holding the row, the filter);
   a `create` may carry `tags` (text fields a delivery filters on, set to a
   literal); new operations `claim` (an insert that skips a duplicate key,
   with the bind saying whether it inserted) and `call` (a call a promise
   counts, with the argument fields it reads); a promise term may be
   `{"count": {entity, field}}` or `{"calls": {target, row, match}}`. See
-  [`ir.md`](docs/ir.md#what-changed-from-v8-and-why).
+### v1.x, `Decimal` fields in promises (#38)
+
+**Formats**
+
+- IR **v9**: an entry of `fields` may be a decimal, `{"name", "at",
+  "type": "decimal", "scale"}`, and a value or a promise term may be a
+  decimal literal, `{"dec": "10.5"}`, exact, or a sum or difference,
+  `{"plus": [a, b]}` / `{"minus": [a, b]}`. See
+  [`ir.md`](docs/ir.md#what-changed-from-v9-and-why).
 
 **Added**
 
@@ -33,6 +41,11 @@ a change to a format's version is always listed here, under **Formats**.
   on the delivered message's id waits for another run's uncommitted insert
   and inserts nothing after a committed one.
 - Corpus cases `37-order-outbox-ship` and `38-job-paid-call`.
+- Promises over `Decimal` fields (`w.balance.gte(0)`), checked on scaled
+  integers; Decimal.js comparisons, `.plus`, `.minus`, `.negated()` and
+  `new Prisma.Decimal(x)` in the code; conform reads decimals exactly and
+  counts in the coarsest unit the trace allows; corpus case
+  `27-wallet-decimal`.
 
 ### v1.x, several rows, foreign keys and symmetry (#39, #23)
 

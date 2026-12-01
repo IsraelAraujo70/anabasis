@@ -191,6 +191,11 @@ fn has_vals(model: &Model) -> bool {
     !model.nums.is_empty() || !model.refs.is_empty()
 }
 
+/// The set a number of the model ranges over.
+fn nums_set(model: &Model) -> &'static str {
+    if model.decimal { "Nums" } else { "Values" }
+}
+
 /// The model holds what some provider did with the row (`did`).
 fn has_did(model: &Model) -> bool {
     !model.providers.is_empty()
@@ -405,6 +410,7 @@ fn term(model: &Model, t: &Term, other: &Term, env: &Env<'_>, c: &str) -> String
             }
         }
         Term::Int(n) => int(*n),
+        Term::Dec { .. } => unreachable!("a model's promise counts in units (model::in_units)"),
         // A value of the enum field on the other side is its index.
         Term::State(s) => match other {
             Term::Field { field, .. } if model.enums.contains_key(field) => model.enums[field]
@@ -437,12 +443,21 @@ fn op_text(op: CmpOp) -> &'static str {
 
 fn expr(model: &Model, e: &Expr, env: &Env<'_>, d: &str, c: &str) -> String {
     match e {
-        Expr::Cmp { left, op, right } => format!(
-            "({} {} {})",
-            term(model, left, right, env, c),
-            op_text(*op),
-            term(model, right, left, env, c)
-        ),
+        Expr::Cmp { left, op, right } => {
+            let (a, b) = (term(model, left, right, env, c), term(model, right, left, env, c));
+            let numeric = |t: &Term| match t {
+                Term::Field { field, .. } => {
+                    model.nums.contains(field) && !model.enums.contains_key(field)
+                }
+                Term::Int(_) | Term::Dec { .. } | Term::Count { .. } | Term::Calls { .. } => true,
+                Term::State(_) => false,
+            };
+            if numeric(left) || numeric(right) {
+                format!("({})", js_cmp(nums_set(model), &a, *op, &b))
+            } else {
+                format!("({a} {} {b})", op_text(*op))
+            }
+        }
         Expr::Outcome {
             provider,
             negated,
@@ -620,6 +635,13 @@ fn spec_with(model: &Model, observe: bool) -> String {
             int(model.values.1)
         );
     }
+    if model.decimal {
+        let _ = writeln!(
+            out,
+            "\\* A Decimal may be NaN: Decimal.js comparisons with it are false, sums give it.\nNaN == {}\nNums == Values \\cup {{NaN}}\nDAdd(dx, dy) == IF dx = NaN \\/ dy = NaN THEN NaN ELSE dx + dy\nDSub(dx, dy) == IF dx = NaN \\/ dy = NaN THEN NaN ELSE dx - dy",
+            int(super::model::NAN)
+        );
+    }
     if has_vals(model) {
         // Inputs and unknown values are chosen in `Values`; a computed value
         // is followed as long as it stays in `Followed`.
@@ -776,9 +798,16 @@ fn spec_with(model: &Model, observe: bool) -> String {
         } else {
             "InRange(v) == \\A f \\in DOMAIN v : v[f] \\in Followed".to_owned()
         };
+        let fol = if model.decimal {
+            "(Followed \\cup {NaN})"
+        } else {
+            "Followed"
+        };
+        let in_range = in_range.replace("\\in Followed", &format!("\\in {fol}"));
         let _ = writeln!(
             out,
-            "\\* A value computed outside the range: reported, and not followed further.\nBoundEv(n, at) == IF n \\in Followed THEN {{}} ELSE New(Ev(\"bound\", at, \"-\", \"-\"))\n{in_range}"
+            "\\* A value computed outside the range: reported, and not followed further.\nBoundEv(n, at) == IF n \\in {fol} THEN {{}} ELSE New(Ev(\"bound\", at, \"-\", \"-\"))\n{in_range}",
+            fol = fol
         );
     }
     out.push('\n');
@@ -834,7 +863,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
             let any: Vec<String> = model
                 .nums
                 .iter()
-                .map(|f| format!("{f} : Values"))
+                .map(|f| format!("{f} : {}", nums_set(model)))
                 .chain(model.refs.iter().map(|f| format!("{f} : Ids")))
                 .collect();
             init.push(format!(
@@ -1112,6 +1141,8 @@ struct Ssa {
     vlk: String,
     atomic: String,
     l: String,
+    /// The set numbers range over: `Nums` (with NaN) in a decimal model.
+    nums: &'static str,
     ev: String,
     lets: Vec<(String, String)>,
     guards: Vec<String>,
@@ -1214,6 +1245,12 @@ impl Ssa {
         }
     }
 
+    /// The set a value nobody knows is in: numbers (`Values`) are `Nums`,
+    /// with NaN, in a decimal model.
+    fn dom<'d>(&self, dom: &'d str) -> &'d str {
+        if dom == "Values" { self.nums } else { dom }
+    }
+
     /// A value of the model, `dom` the set a value nobody knows is in.
     fn num_in(&mut self, e: &NExpr, dom: &str) -> String {
         match e {
@@ -1221,18 +1258,26 @@ impl Ssa {
             NExpr::Input(f) => format!("{}.{f}", self.l),
             NExpr::BindNum { hit, value } => {
                 // A read that did not find a row of the model says nothing.
-                let any = self.choose("x", dom);
+                let any = self.choose("x", self.dom(dom));
                 format!(
                     "(IF {l}.{hit} \\in {} THEN {any} ELSE {l}.{value})",
                     set(&[NO_ROW, UNKNOWN, FOUND]),
                     l = self.l
                 )
             }
-            NExpr::Any => self.choose("x", "Values"),
+            NExpr::Any => self.choose("x", self.nums),
             NExpr::AnyId => self.choose("x", "Ids"),
             NExpr::Ref { func, of } => {
                 let of = self.num_in(of, "Ids");
                 format!("rf.f{func}[{of}]")
+            }
+            NExpr::Plus(ab) => {
+                let (a, b) = (self.num_in(&ab[0], dom), self.num_in(&ab[1], dom));
+                arith(self.nums, "+", &a, &b)
+            }
+            NExpr::Minus(ab) => {
+                let (a, b) = (self.num_in(&ab[0], dom), self.num_in(&ab[1], dom));
+                arith(self.nums, "-", &a, &b)
             }
         }
     }
@@ -1247,10 +1292,47 @@ impl Ssa {
                     .iter()
                     .find(|x| x.name == *f)
                     .map_or(FieldKind::Input, |x| x.kind);
-                (f.clone(), self.choose("x", domain_of(kind)))
+                (f.clone(), self.choose("x", self.dom(domain_of(kind))))
             })
             .collect();
         self.set_local(&updates);
+    }
+}
+
+/// `a + b` or `a - b`; in a decimal model, NaN when either is.
+fn arith(nums: &str, op: &str, a: &str, b: &str) -> String {
+    match (nums, op) {
+        ("Nums", "+") => format!("DAdd({a}, {b})"),
+        ("Nums", _) => format!("DSub({a}, {b})"),
+        _ => format!("({a} {op} {b})"),
+    }
+}
+
+/// A comparison in the code or the promise, as Decimal.js makes it: in a
+/// decimal model, false when either side is NaN (`.eq` included).
+fn js_cmp(nums: &str, a: &str, op: CmpOp, b: &str) -> String {
+    if nums == "Nums" {
+        format!("({a} # NaN /\\ {b} # NaN /\\ {a} {} {b})", op_text(op))
+    } else {
+        format!("{a} {} {b}", op_text(op))
+    }
+}
+
+/// A comparison of a filter, as Postgres makes it on `numeric`: NaN equals
+/// NaN and is greater than every other value.
+fn sql_cmp(nums: &str, a: &str, op: CmpOp, b: &str) -> String {
+    let plain = format!("{a} {} {b}", op_text(op));
+    if nums != "Nums" {
+        return plain;
+    }
+    match op {
+        CmpOp::Eq | CmpOp::Ne => plain,
+        CmpOp::Lt => format!("(IF {a} = NaN THEN FALSE ELSE IF {b} = NaN THEN TRUE ELSE {plain})"),
+        CmpOp::Le => format!("(IF {b} = NaN THEN TRUE ELSE IF {a} = NaN THEN FALSE ELSE {plain})"),
+        CmpOp::Gt => {
+            format!("(IF {a} = NaN THEN {b} # NaN ELSE IF {b} = NaN THEN FALSE ELSE {plain})")
+        }
+        CmpOp::Ge => format!("(IF {a} = NaN THEN TRUE ELSE IF {b} = NaN THEN FALSE ELSE {plain})"),
     }
 }
 
@@ -1264,21 +1346,26 @@ fn field_dom(model: &Model, i: usize) -> &'static str {
 }
 
 /// A comparison of the model as a TLA+ expression, on the local record `l`.
-fn cmp_text(left: &NExpr, op: CmpOp, right: &NExpr, l: &str) -> String {
-    let side = |e: &NExpr| match e {
-        NExpr::Lit(n) => int(*n),
-        NExpr::Input(f) | NExpr::BindNum { value: f, .. } => format!("{l}.{f}"),
-        NExpr::Any | NExpr::AnyId | NExpr::Ref { .. } => {
-            unreachable!("an unknown operand makes the test opaque")
+fn cmp_text(left: &NExpr, op: CmpOp, right: &NExpr, l: &str, nums: &str) -> String {
+    fn side(e: &NExpr, l: &str, nums: &str) -> String {
+        match e {
+            NExpr::Lit(n) => int(*n),
+            NExpr::Input(f) | NExpr::BindNum { value: f, .. } => format!("{l}.{f}"),
+            NExpr::Plus(ab) => arith(nums, "+", &side(&ab[0], l, nums), &side(&ab[1], l, nums)),
+            NExpr::Minus(ab) => arith(nums, "-", &side(&ab[0], l, nums), &side(&ab[1], l, nums)),
+            NExpr::Any | NExpr::AnyId | NExpr::Ref { .. } => {
+                unreachable!("an unknown operand makes the test opaque")
+            }
         }
-    };
-    format!("{} {} {}", side(left), op_text(op), side(right))
+    }
+    js_cmp(nums, &side(left, l, nums), op, &side(right, l, nums))
 }
 
 /// The status fields of the reads a comparison uses.
 fn hits<'e>(left: &'e NExpr, right: &'e NExpr) -> Vec<&'e str> {
     [left, right]
         .into_iter()
+        .flat_map(NExpr::atoms)
         .filter_map(|e| match e {
             NExpr::BindNum { hit, .. } => Some(hit.as_str()),
             _ => None,
@@ -1286,7 +1373,7 @@ fn hits<'e>(left: &'e NExpr, right: &'e NExpr) -> Vec<&'e str> {
         .collect()
 }
 
-fn can_be(cond: &PCond, value: bool, l: &str) -> String {
+fn can_be(cond: &PCond, value: bool, l: &str, nums: &str) -> String {
     match cond {
         PCond::Opaque => "TRUE".into(),
         // The level was brought to the clock of the test (see `Micro::Branch`).
@@ -1337,7 +1424,7 @@ fn can_be(cond: &PCond, value: bool, l: &str) -> String {
         PCond::Cmp { left, op, right } => {
             // A field of a read that found no row makes the test false; one
             // of a row that may not be the tracked one says nothing.
-            let c = cmp_text(left, *op, right, l);
+            let c = cmp_text(left, *op, right, l, nums);
             let hits = hits(left, right);
             let other: Vec<String> = hits
                 .iter()
@@ -1359,10 +1446,10 @@ fn can_be(cond: &PCond, value: bool, l: &str) -> String {
             }
             format!("({})", parts.join(" \\/ "))
         }
-        PCond::Not(c) => can_be(c, !value, l),
+        PCond::Not(c) => can_be(c, !value, l, nums),
         PCond::And(cs) | PCond::Or(cs) => {
             let all = matches!(cond, PCond::And(_)) == value;
-            let parts: Vec<String> = cs.iter().map(|c| can_be(c, value, l)).collect();
+            let parts: Vec<String> = cs.iter().map(|c| can_be(c, value, l, nums)).collect();
             if all {
                 let parts: Vec<String> = parts.into_iter().filter(|p| p != "TRUE").collect();
                 match parts.len() {
@@ -1404,6 +1491,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         n: 0,
         multi: model.multi(),
         observe,
+        nums: nums_set(model),
         seen: None,
         outcome: None,
         hd: "holder".into(),
@@ -1425,7 +1513,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                 ..
             } => {
                 waits(model, cond, &mut s);
-                s.guard(can_be(cond, *value, &s.l));
+                s.guard(can_be(cond, *value, &s.l, s.nums));
                 for (field, states) in narrows {
                     let l = s.l.clone();
                     s.set_local(&[(
@@ -2294,8 +2382,14 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 String::new()
             };
             for (i, op, e) in matches {
-                let rhs = s.num_in(e, field_dom(model, *i));
-                s.guard(format!("{vv}.{} {} {rhs}", fields[*i], op_text(*op)));
+                let dom = field_dom(model, *i);
+                let rhs = s.num_in(e, dom);
+                let field = format!("{vv}.{}", fields[*i]);
+                if dom == "Ids" {
+                    s.guard(format!("{field} {} {rhs}", op_text(*op)));
+                } else {
+                    s.guard(sql_cmp(s.nums, &field, *op, &rhs));
+                }
             }
             let t = target(s, to, &from);
             let (st, vals, cm, cvals, rl) = (
@@ -2319,8 +2413,8 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                     let old = format!("{vv}.{}", fields[*i]);
                     let v = match u {
                         NUpdate::Set(_) => e,
-                        NUpdate::Add(_) => format!("{old} + {e}"),
-                        NUpdate::Sub(_) => format!("{old} - {e}"),
+                        NUpdate::Add(_) => arith(s.nums, "+", &old, &e),
+                        NUpdate::Sub(_) => arith(s.nums, "-", &old, &e),
                     };
                     updates.push((*i, v));
                 }
@@ -2446,7 +2540,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 let fs: Vec<String> = model
                     .nums
                     .iter()
-                    .map(|f| format!("{f} : Values"))
+                    .map(|f| format!("{f} : {}", nums_set(model)))
                     .chain(model.refs.iter().map(|f| format!("{f} : Ids")))
                     .collect();
                 s.choose("nv", &format!("[{}]", fs.join(", ")))

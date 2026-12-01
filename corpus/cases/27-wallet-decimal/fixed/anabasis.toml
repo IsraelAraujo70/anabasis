@@ -1,0 +1,2 @@
+# What anabasis needs to know that the schema and the code do not say.
+# Wallet has no status: only the promise in anabasis.promises.ts applies.
