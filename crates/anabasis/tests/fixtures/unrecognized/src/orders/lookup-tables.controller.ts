@@ -37,6 +37,8 @@ const PLAN: Record<string, { status: OrderStatus }> = {
   ship: { status: OrderStatus.SHIPPED },
 };
 
+const BY_SPEED: Record<string, OrderStatus> = { rush: OrderStatus.PAID, slow: OrderStatus.SHIPPED };
+
 const SETTLE: Record<string, OrderStatus> = { cash: OrderStatus.PAID, card: OrderStatus.PAID };
 
 /** Constant lookup tables (#44) the extractor must not trust. */
@@ -112,6 +114,27 @@ export class LookupTablesController {
     for (const status of [OrderStatus.PAID, OrderStatus.SHIPPED]) { // expect: {"op": "if", "cond": "opaque"}
       await this.prisma.order.update({ where: { id }, data: { status } });
       if (body.stop) break;
+    }
+  }
+
+  /** A missing key may be `undefined`, which takes the parameter's default. */
+  @Post(':id/speed')
+  async speed(@Param('id') id: string, @Body() body: { speed: string }) {
+    await this.move(id, BY_SPEED[body.speed]);
+  }
+
+  private move(id: string, status: OrderStatus = OrderStatus.CANCELLED) {
+    return this.prisma.order.update({ where: { id }, data: { status } }); // uncovered: any
+  }
+
+  /** `break outer` leaves the outer loop, not the inner one. */
+  @Post(':id/sweep')
+  async sweep(@Param('id') id: string, @Body() body: { stop: boolean }) {
+    outer: for (const first of [OrderStatus.PAID]) {
+      for (const _second of [OrderStatus.SHIPPED]) {
+        if (body.stop) break outer; // expect: {"op": "if", "cond": "opaque", "then": [{"op": "write", "entity": "Order", "row": {"id": "id"}, "where": "any", "to": "PAID", "on_no_match": "throw", "at": "src/orders/lookup-tables.controller.ts:137:13"}]}
+      }
+      await this.prisma.order.update({ where: { id }, data: { status: first } });
     }
   }
 }

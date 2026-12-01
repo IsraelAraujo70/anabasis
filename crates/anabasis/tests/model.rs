@@ -2247,7 +2247,7 @@ fn steps(processes: Vec<Value>) -> Ir {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Step",
             "status": {"field": "status", "enum": "StepStatus", "at": "prisma/schema.prisma:20:3"},
