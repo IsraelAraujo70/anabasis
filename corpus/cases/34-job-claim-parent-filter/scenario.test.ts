@@ -136,6 +136,8 @@ describe('a pause arrives while a claim is in flight', () => {
   });
 });
 
-// M5: both traces conform to their own twin's models; the buggy claim, read
-// against the fixed twin's model, commits where the fixed claim cannot.
-it('the traces conform to the models', () => expectConformance(CASE, 'leaves'));
+// M5: both traces conform to their own twin's models. The promise reads a
+// job and its queue, two rows, which conform does not pair up (it lists the
+// promise as not checked); the models it does check, one row each, see the
+// buggy run as a run of the fixed twin too.
+it('the traces conform to the models', () => expectConformance(CASE, 'conforms'));

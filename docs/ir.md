@@ -1,4 +1,4 @@
-# IR, version 9
+# IR, version 10
 
 The version is the `ir` field; when it goes up is in
 [`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
@@ -85,6 +85,43 @@ part each adapter supplies.
    recognized.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
+
+## What changed from v9, and why
+
+A write may filter on a related row, a promise may read one, and code may
+test the rows a `findMany` returned in memory (#42, corpus cases
+`33-job-queue-paused` and `34-job-claim-parent-filter`). These are
+additions: every v9 IR is a v10 IR with the version changed.
+
+1. **`related` on `write`**: a filter on a row the written row relates to
+   by a single-field foreign key (`queue: { status: ACTIVE }`, or the same
+   under `is`), `[{ "entity", "row", "where", "match" }]`: the write matches
+   a row only while its related row passes `where` (the status) and `match`
+   (tracked numbers). `row` is the row the foreign key names in the same
+   `where` (`{"id": "queueId"}`), or `"?"`. `isNot`, a filter on a model
+   that is not an entity, and one on fields the IR does not keep are left
+   out: they only match more rows. Postgres reads the related row at the
+   statement's snapshot and does not lock it ([model.md](model.md#a-related-row)).
+2. **`match` and `exact` on `read_many`**, as on `read` (v8): the
+   comparisons on relations and tracked numbers, and whether the whole
+   `where` is in the IR (a `findMany` with `skip`, `cursor`, `take` or
+   `distinct` never is).
+3. **`{"some": "jobs", "in": [...]}`**, a condition: some row of the list
+   `read_many` `jobs` returned has its status in the list. It is what
+   `jobs.some(j => j.status === S)`, `jobs.filter(j => j.status === S).length
+   > 0` (or `>= 1`, or truthy) and the negation of `jobs.every(...)` say,
+   when the predicate tests nothing but the row's status and reaches no
+   database. Any other predicate leaves the test opaque.
+4. **`via` on a promise's field term**: `{"field": "status", "via":
+   "queueId"}` is the status of the row the foreign key `queueId` names
+   (`j.queue.status`, from `promise<Job & { queue: Queue }>`). A promise
+   over one row reads one relation, a required one, and only its status.
+5. **`throws` on a row `lock`**: the lock throws when it finds no row. An
+   `update` whose `data` changes nothing tracked and whose `where` is only
+   the unique field that names the row (`queue.update({ where: { id },
+   data: { lastClaimAt } })`) is a row lock: it serializes with the other
+   writers of that row, and `update` throws on a missing row (an
+   `updateMany` does not).
 
 ## What changed from v8, and why
 
@@ -762,7 +799,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 9,
+  "ir": 10,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -869,7 +906,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 9,
+  "ir": 10,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],
@@ -905,6 +942,10 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
                 { "op": "write", "entity": "Account", "row": {"id": "id"}, "where": "any", "to": "LOCKED",
                   "on_no_match": "throw", "at": "src/accounts/accounts.service.ts:24:16",
                   "via": ["src/accounts/accounts.controller.ts:16:11"] }
+              ],
+              "else": [
+                { "op": "lock", "kind": "row", "entity": "Account", "row": {"id": "id"}, "throws": true,
+                  "at": "src/accounts/accounts.service.ts:33:14", "via": ["src/accounts/accounts.controller.ts:16:11"] }
               ] }
           ] }
       ] },

@@ -877,7 +877,7 @@ entries, ignoring the count). The edits these tests make were run on main's
 binary first: they give exactly the findings the tests expect.
 #### #42, write filters on a related row and fields read by `findMany`
 
-Status: corpus cases written (33, 34), extractor and model to come.
+Status: done (extractor, model, IR v10; [how](model.md#a-related-row)).
 
 A write whose `where` filters on a related row (`queue: { status: ACTIVE }`)
 reads that row; today the extractor drops the filter, which only matches more
@@ -896,8 +896,9 @@ Acceptance:
 - `34-job-claim-parent-filter`: the same claim, and a pause that reads every
   job of the queue with `findMany` and counts the running ones in memory. The
   promise `no-job-runs-in-a-paused-queue` is on `Job` and reads its queue
-  through the to-one relation (`j.queue.status`); violated on the buggy twin
-  at the claim, holds on the fixed twin.
+  through the to-one relation (`promise<Job & { queue: Queue }>`,
+  `j.queue.status`); violated on the buggy twin at the claim, holds on the
+  fixed twin.
 - The related row is the one the `where` names by the foreign key
   (`queueId` next to `queue: {...}`); without that equality it is `"?"`, and a
   filter on a row that may not be the tracked one is opaque. Nothing is

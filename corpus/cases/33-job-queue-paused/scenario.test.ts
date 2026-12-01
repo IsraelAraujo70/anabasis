@@ -137,6 +137,8 @@ describe('a pause arrives while a claim is in flight', () => {
   });
 });
 
-// M5: both traces conform to their own twin's models; the buggy claim, read
-// against the fixed twin's model, commits where the fixed claim cannot.
-it('the traces conform to the models', () => expectConformance(CASE, 'leaves'));
+// M5: both traces conform to their own twin's models. The buggy run also
+// reads as a run of the fixed model: what tells them apart is that the buggy
+// claim commits its count of the run, and a trace does not show the commit of
+// a transaction that creates nothing (the fixed claim counts, then rolls back).
+it('the traces conform to the models', () => expectConformance(CASE, 'conforms'));

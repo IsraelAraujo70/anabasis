@@ -422,6 +422,38 @@ pub fn project(cx: &Context<'_>, entity: &str, id: &str) -> Projection {
             })
             .collect();
         let Some(&first_site) = sites.first() else {
+            // A write of another entity whose filter looks at a row of this
+            // one (`queue: { status: ACTIVE }`): the model reads the row
+            // there. The trace does not show what it saw, only that the look
+            // happened, on this row when the query names it.
+            let site = &cx.index.sites[all[0]];
+            let key = site.key();
+            let looks = model
+                .procs
+                .iter()
+                .find(|p| p.id == cx.ir.processes[proc].id)
+                .filter(|p| {
+                    p.stmts
+                        .iter()
+                        .any(|s| s.key() == key && matches!(s.kind, StmtKind::Read { .. }))
+                });
+            if let Some(p) = looks
+                && where_names(&q.args, id)
+            {
+                out.obs.push(Obs {
+                    event: e,
+                    run,
+                    pid: p.pid,
+                    k: 0,
+                    site: Some(all[0]),
+                    key: Some(key),
+                    t: Some("read"),
+                    o: None,
+                    v: None,
+                    n: None,
+                });
+                continue;
+            }
             // Every statement there is of another entity: a write of this one
             // is one the IR does not have.
             if touches(q, model, entity, cx.ir, cx.database) {
@@ -673,6 +705,19 @@ fn step_of(
             Some(false) => None,
             None => Some(None),
         },
+        // An `update` that only locks its row (`data` changes nothing
+        // tracked): locked when it found the row.
+        SiteKind::LockRow {
+            row: Row::Unique { field, .. },
+        } if prisma::is_update(&q.op) => match tracked.is(q, e, field) {
+            Some(true) => Some(Some(bare(Some(match result {
+                Some(r) if r.is_object() && r.get("count").is_none() => "locked",
+                Some(r) if count_of(r).is_some_and(|n| n > 0) => "locked",
+                _ => "miss",
+            })))),
+            Some(false) => None,
+            None => Some(None),
+        },
         SiteKind::LockRow { .. } => {
             let rows = result.and_then(Value::as_array);
             let named = rows.is_some_and(|rs| rs.iter().any(mine))
@@ -732,6 +777,18 @@ fn count_of(v: &Value) -> Option<u64> {
 }
 
 /// The parameters of a raw query, as text.
+/// Whether a Prisma query's `where` gives `id` as the value of one of its
+/// fields (a foreign key, plainly or as `equals`).
+fn where_names(args: &Value, id: &str) -> bool {
+    let Some(w) = args.get("where").and_then(Value::as_object) else {
+        return false;
+    };
+    w.values().any(|v| {
+        let v = v.get("equals").unwrap_or(v);
+        v.as_str() == Some(id)
+    })
+}
+
 fn values(args: &Value) -> Vec<String> {
     let list = match args {
         Value::Object(o) => o.get("values").and_then(Value::as_array).cloned(),

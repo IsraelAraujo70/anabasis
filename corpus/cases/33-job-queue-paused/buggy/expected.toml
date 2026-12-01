@@ -27,5 +27,5 @@ why = """
 `pause` only matches a queue with nothing running, and the claim counts its run on the queue whatever the queue's status, then asks the job only to be PENDING: a job enqueued into a paused queue is claimed, and the paused queue runs it."""
 [[user.paused-queue-runs-nothing.at]]
 file = "src/jobs/jobs.service.ts"
-line = 46
-snippet = "const claimed = await tx.job.updateMany({"
+line = 45
+snippet = "await tx.queue.update({ where: { id: queueId }, data: { running: { increment: 1 } } });"

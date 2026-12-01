@@ -3588,7 +3588,7 @@ fn a_key_outside_the_table_writes_no_status() {
 /// `Purse`: a decimal balance `bal` with `scale` places, no status.
 fn purse_at(scale: u32, promises: Vec<Value>, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 9,
+        "ir": 10,
         "entities": [{
             "name": "Purse",
             "status": null,
