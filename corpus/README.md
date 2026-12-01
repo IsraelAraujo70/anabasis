@@ -59,6 +59,7 @@ committed row breaking them ([how they are checked](../docs/model.md#user-promis
 | `09-wallet-close-deposit` | wallet | `close` tests a zero balance on a read and writes CLOSED in another statement | `closed-wallet-is-empty` (user), transition-is-guarded | a deposit lands in between: a closed wallet keeps the money |
 | `25-order-ambient-tx` | orders through repositories on an ambient client | the stock is read and tested before `runInTx` opens the transaction that locks the row | `stock-never-negative` (user) | two orders for the last unit leave the stock at -1 |
 | `26-payment-provider-catch` | payment provider call in a `try` | the catch writes FAILED by id, with no status in the `where` | terminal-is-final, transition-is-guarded, no-stale-transition | the webhook settles PAID while the call times out; the catch overwrites it and voids a paid charge |
+| `39-payment-honest-provider` | card gateway with store credit, declared provider | `checkout` takes a charge with no answer (a timeout) for a decline and gives the store credit back | `no-credit-back-for-a-charged-card` (user, under `assume(gateway, 'honest')`) | the gateway charged the card and lost its answer: the customer paid and keeps the credit |
 
 Between them the cases use every pattern of the v1 table: `update`,
 `updateMany` and `upsert` with `status` literals, `in`, `notIn` and `not`;
