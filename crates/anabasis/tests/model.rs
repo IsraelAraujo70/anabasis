@@ -18,7 +18,7 @@ fn ir(generated: &[&str], processes: Vec<Value>) -> Ir {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -711,7 +711,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -761,7 +761,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
 /// `Acct` with the promises and processes given.
 fn acct(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 4,
+        "ir": 5,
         "entities": [{
             "name": "Acct",
             "status": {"field": "status", "enum": "AcctStatus", "at": "prisma/schema.prisma:20:3"},
@@ -1904,4 +1904,327 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
         anabasis::conform::render(&report)
     );
     assert!(report.conforms(), "{}", anabasis::conform::render(&report));
+}
+
+// Declared assumptions about a provider (#22): one entity `Pay`, PENDING,
+// PAID or FAILED, with an `Int` field `back` (store credit given back), and a
+// provider `gw` whose outcome for the row is decided once. Each test was seen
+// failing with its rule mutated.
+
+/// `Pay` with the provider `gw` (honest or not), the promise `holds` and the
+/// processes given.
+fn pay_with(honest: bool, holds: Value, processes: Vec<Value>) -> Ir {
+    let value = json!({
+        "ir": 5,
+        "entities": [{
+            "name": "Pay",
+            "status": {"field": "status", "enum": "PayStatus", "at": "prisma/schema.prisma:20:3"},
+            "default": "PENDING",
+            "terminal": ["PAID", "FAILED"],
+            "generated": [],
+            "states": [
+                {"name": "PENDING", "at": "prisma/schema.prisma:2:3"},
+                {"name": "PAID", "at": "prisma/schema.prisma:3:3"},
+                {"name": "FAILED", "at": "prisma/schema.prisma:4:3"},
+            ],
+            "fields": [{"name": "back", "at": "prisma/schema.prisma:21:3"}],
+        }],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": [{"name": "p", "entity": "Pay", "at": "anabasis.promises.ts:9:1", "holds": holds}],
+        "providers": [{"name": "gw", "entity": "Pay", "outcomes": ["PAID", "FAILED"],
+                       "honest": honest, "at": "anabasis.promises.ts:5:1"}],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// `gw(p) !== 'PAID' || p.back === 0`: no credit back for a charged card.
+fn no_credit_when_charged() -> Value {
+    json!({"or": [{"provider": "gw", "not_in": ["PAID"]}, {"cmp": [{"field": "back"}, "=", 0]}]})
+}
+
+fn pay(honest: bool, processes: Vec<Value>) -> Ir {
+    pay_with(honest, no_credit_when_charged(), processes)
+}
+
+/// A process that only creates the row.
+fn pay_open() -> Value {
+    process("Pay.open", 1, vec![pay_create(2)])
+}
+
+fn pay_create(line: u32) -> Value {
+    json!({"op": "create", "entity": "Pay", "status": {"default": true}, "set": {"back": 0},
+           "at": at(line)})
+}
+
+/// `updateMany` of the row `row` from PENDING to `to`, giving the credit
+/// back when `credit`.
+fn pay_settle(row: &str, to: &str, credit: bool, line: u32) -> Value {
+    let set = if credit {
+        json!({"back": 1})
+    } else {
+        json!({})
+    };
+    json!({"op": "write", "entity": "Pay", "row": {"id": row}, "where": {"in": ["PENDING"]},
+           "to": to, "set": set, "on_no_match": "noop", "at": at(line)})
+}
+
+/// The provider's webhook about the row `row` (by `event.paymentId`, or
+/// another field of the event): PAID settles that row, anything else does
+/// `failed`.
+fn pay_webhook_about(row: &str, failed: Value) -> Value {
+    let mut p = process(
+        "Webhook.handle",
+        30,
+        vec![
+            json!({"op": "if", "cond": {"outcome": "event.status", "in": ["PAID"]}, "at": at(31),
+                    "then": [pay_settle("event.paymentId", "PAID", false, 32)],
+                    "else": [failed]}),
+        ],
+    );
+    p["callback"] = json!({"provider": "gw", "row": {"id": row}, "outcome": "event.status"});
+    p
+}
+
+fn pay_webhook(failed: Value) -> Value {
+    pay_webhook_about("event.paymentId", failed)
+}
+
+/// Checkout: creates the row, asks `gw` to charge it, and acts on the
+/// answer. `nothing_fails`: no answer counts as a decline (the planted bug
+/// of case 39).
+fn pay_checkout(nothing_fails: bool) -> Value {
+    let failed = vec![pay_settle("id", "FAILED", true, 16)];
+    let on_failed = if nothing_fails {
+        failed
+    } else {
+        vec![
+            json!({"op": "if", "cond": {"outcome": "o", "in": ["FAILED"]}, "at": at(15),
+                    "then": failed}),
+        ]
+    };
+    process(
+        "Payments.checkout",
+        10,
+        vec![
+            pay_create(11),
+            json!({"op": "ask", "provider": "gw", "row": {"id": "id"}, "bind": "o", "at": at(12)}),
+            json!({"op": "if", "cond": {"outcome": "o", "in": ["PAID"]}, "at": at(13),
+                   "then": [pay_settle("id", "PAID", false, 14)],
+                   "else": on_failed}),
+        ],
+    )
+}
+
+/// A callback says what the provider did only when it is honest; otherwise
+/// it may say FAILED for a card the provider charged (the forged case).
+/// Mutations seen failing it: an honest callback that says anything, and a
+/// callback trusted without `honest`.
+#[test]
+fn an_honest_callback_says_what_the_provider_did() {
+    let fail = pay_settle("event.paymentId", "FAILED", true, 34);
+    let (report, honest) = user_check(&pay(true, vec![pay_open(), pay_webhook(fail.clone())]));
+    assert_eq!(
+        verdict_of(&honest, "p"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, forged) = user_check(&pay(false, vec![pay_open(), pay_webhook(fail)]));
+    assert_eq!(
+        verdict_of(&forged, "p"),
+        (Verdict::Violated, vec![5, 34]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// The outcome is decided once: a FAILED for the row never follows a PAID,
+/// so a fail that ignores the status is still safe with an honest provider.
+/// Mutation seen failing it: a provider that may act again.
+#[test]
+fn the_provider_decides_once() {
+    let fail_anyway = json!({"op": "write", "entity": "Pay", "row": {"id": "event.paymentId"},
+        "where": "any", "to": "FAILED", "set": {"back": 1}, "on_no_match": "noop", "at": at(34)});
+    let (report, s) = user_check(&pay(true, vec![pay_open(), pay_webhook(fail_anyway)]));
+    assert_eq!(
+        verdict_of(&s, "p"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// An honest answer may still be nothing, and the provider may act anyway:
+/// taking no answer for a decline breaks the promise (case 39 buggy), at the
+/// credit and at the provider's step; waiting for the webhook keeps it (case
+/// 39 fixed). Mutation seen failing it: an honest answer that is never
+/// nothing.
+#[test]
+fn an_answer_may_be_nothing_while_the_provider_acts() {
+    let fail = pay_settle("event.paymentId", "FAILED", true, 34);
+    let (report, buggy) = user_check(&pay(
+        true,
+        vec![pay_checkout(true), pay_webhook(fail.clone())],
+    ));
+    assert_eq!(
+        verdict_of(&buggy, "p"),
+        (Verdict::Violated, vec![5, 16]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, fixed) = user_check(&pay(true, vec![pay_checkout(false), pay_webhook(fail)]));
+    assert_eq!(
+        verdict_of(&fixed, "p"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// An honest callback comes only after the provider acted: a PAID webhook
+/// cannot settle a row the provider has not charged yet. Mutation seen
+/// failing it: a callback that may come first, saying anything.
+#[test]
+fn an_honest_callback_comes_after_the_provider_acts() {
+    let paid_means_charged = json!({"or": [
+        {"cmp": [{"field": "status"}, "!=", "PAID"]},
+        {"provider": "gw", "in": ["PAID"]}
+    ]});
+    let ir = pay_with(
+        true,
+        paid_means_charged,
+        vec![
+            pay_open(),
+            pay_webhook(json!({"op": "throw", "at": at(34)})),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "p"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Honesty is about the row the provider names: a webhook that reports on
+/// one payment and writes another says anything about the one it writes.
+/// Mutation seen failing it: the honest word applied whatever row it names.
+#[test]
+fn an_honest_word_about_another_row_says_anything() {
+    let fail = pay_settle("event.paymentId", "FAILED", true, 34);
+    let ir = pay(
+        true,
+        vec![pay_open(), pay_webhook_about("event.otherId", fail)],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "p"),
+        (Verdict::Violated, vec![5, 34]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Conform does not see the provider act: what it did is chosen at the
+/// start. A run of an honest provider conforms; a fake one that answers
+/// PAID and then sends FAILED for the same payment breaks its declared
+/// honesty, and does not. Mutations seen failing it: an honest callback
+/// that says anything, and a provider that conform starts as having done
+/// nothing (with its action left out).
+#[test]
+fn conform_holds_a_provider_to_its_declared_honesty() {
+    let ir = pay(
+        true,
+        vec![
+            pay_checkout(false),
+            pay_webhook(pay_settle("event.paymentId", "FAILED", true, 34)),
+        ],
+    );
+    let run = |webhook_line: u32, to: &str| {
+        conform_lines(
+            &ir,
+            &[
+                traced(
+                    1,
+                    11,
+                    "Pay",
+                    "create",
+                    json!({"data": {"id": "p1"}}),
+                    json!({"id": "p1", "status": "PENDING", "back": 0}),
+                ),
+                traced(
+                    1,
+                    14,
+                    "Pay",
+                    "updateMany",
+                    json!({"where": {"id": "p1", "status": "PENDING"}, "data": {"status": "PAID"}}),
+                    json!({"count": 1}),
+                ),
+                traced(
+                    2,
+                    webhook_line,
+                    "Pay",
+                    "updateMany",
+                    json!({"where": {"id": "p1", "status": "PENDING"}, "data": {"status": to}}),
+                    json!({"count": 0}),
+                ),
+            ],
+        )
+    };
+    let honest = run(32, "PAID");
+    assert!(honest.conforms(), "{}", anabasis::conform::render(&honest));
+    let lying = run(34, "FAILED");
+    assert!(!lying.conforms(), "{}", anabasis::conform::render(&lying));
+}
+
+/// A test against a value the provider does not declare is about a word the
+/// model cannot pin down: both branches. Without that, an adversarial
+/// gateway that answers DECLINED (not one of its declared outcomes) would
+/// make the branch dead, and the credit it gives back would never be seen.
+#[test]
+fn a_test_on_an_undeclared_outcome_is_opaque() {
+    let checkout = process(
+        "Payments.checkout",
+        10,
+        vec![
+            pay_create(11),
+            json!({"op": "ask", "provider": "gw", "row": {"id": "id"}, "bind": "o", "at": at(12)}),
+            json!({"op": "if", "cond": {"outcome": "o", "in": ["DECLINED"]}, "at": at(13),
+                   "then": [pay_settle("id", "FAILED", true, 14)]}),
+        ],
+    );
+    let (report, s) = user_check(&pay(false, vec![checkout]));
+    assert_eq!(
+        verdict_of(&s, "p"),
+        (Verdict::Violated, vec![5, 14]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// An honest answer never says a false outcome, but it may be a value that
+/// is no outcome at all (`null` on a timeout): code that tests only for
+/// `undefined` and takes everything else for a decline breaks the promise.
+#[test]
+fn an_honest_answer_may_be_no_outcome() {
+    let checkout = process(
+        "Payments.checkout",
+        10,
+        vec![
+            pay_create(11),
+            json!({"op": "ask", "provider": "gw", "row": {"id": "id"}, "bind": "o", "at": at(12)}),
+            json!({"op": "if", "cond": {"outcome": "o", "not_in": [null, "PAID"]}, "at": at(13),
+                   "then": [pay_settle("id", "FAILED", true, 14)]}),
+        ],
+    );
+    let (report, s) = user_check(&pay(true, vec![checkout]));
+    assert_eq!(
+        verdict_of(&s, "p"),
+        (Verdict::Violated, vec![5, 14]),
+        "{}",
+        check::report::render(&report)
+    );
 }
