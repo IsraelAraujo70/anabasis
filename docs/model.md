@@ -272,7 +272,10 @@ rules above with these changes.
   Such a field is often a counter (an optimistic-lock `version`) and may
   leave the range, where the model stops following a run: then the
   promise is checked again without the fields only filters brought in, as
-  if those filters were not there, and the report says so.
+  if those filters were not there, and the report says so. Only `Int`
+  fields join this way: an enum field no promise names that a write's
+  filter tests (`where: { kind: DEBIT }`) stays out, and its filter only
+  matches more rows (a possible false alarm, never a missed violation).
 
 ### Steps and history
 
