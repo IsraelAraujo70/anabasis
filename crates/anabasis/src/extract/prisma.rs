@@ -1,4 +1,4 @@
-//! Prisma calls: model delegates (`prisma.order.update(...)`) and the client's                        && data_surely_sets(call)
+//! Prisma calls: model delegates (`prisma.order.update(...)`) and the client's
 //! own methods (`$transaction`, raw SQL). This is the call layer of the
 //! Prisma data-access adapter (`crate::adapter::prisma` holds the rest): it
 //! lives in the extractor because it walks the interpreter's values.
@@ -417,7 +417,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         && matches.is_empty()
                         && related.is_empty()
                         && self.where_only_names_row(&get("where"))
-
+                        && data_surely_sets(call)
                     {
                         self.emit(IOp::LockRow {
                             entity,
