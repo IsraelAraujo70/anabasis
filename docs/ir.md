@@ -483,7 +483,9 @@ re-exports), plus those of `@Global()` modules; a class in several modules
 gets every one of them. The graph says nothing, and the declared type
 decides, for a class no module holds (a factory may build it), for a token
 whose provider is `useExisting`, `useValue` or `useFactory` (not followed
-yet), for a field without `@Inject` (the code fills it), for a constructor
+yet), for a field without `@Inject` (the code fills it; `@Inject()` with no
+token injects it by its type), for a parameter with a decorator the adapter
+cannot read (the project's own `@InjectRepo()` may name another token), for a constructor
 parameter of a parent class when a subclass has a constructor of its own
 (`super(...)` passes it), and when part of the graph cannot be read: a
 spread of providers, an import that is not a module it reads (one through a

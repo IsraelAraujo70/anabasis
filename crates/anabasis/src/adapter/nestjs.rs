@@ -27,8 +27,8 @@ use oxc_ast::ast::{Argument, ArrayExpressionElement, Expression, ObjectPropertyK
 use oxc_span::GetSpan;
 
 use super::{
-    Decorator, Framework, Module, ModuleDecl, ModuleGraph, Provide, ProvideDecl, ProviderDecl,
-    Providers, Token,
+    Decorator, Framework, Injection, Module, ModuleDecl, ModuleGraph, Provide, ProvideDecl,
+    ProviderDecl, Providers, Token,
 };
 use crate::ir::Trigger;
 
@@ -225,12 +225,12 @@ impl Framework for NestJs {
         Some(decl)
     }
 
-    fn injection_token<'a>(&self, decorators: &[Decorator<'a>]) -> Option<&'a Expression<'a>> {
-        find(decorators, &["@nestjs/common"], "Inject")?
-            .args
-            .first()?
-            .as_expression()
-            .map(forward_ref)
+    fn injection_token<'a>(&self, decorators: &[Decorator<'a>]) -> Option<Injection<'a>> {
+        let inject = find(decorators, &["@nestjs/common"], "Inject")?;
+        Some(match inject.args.first().and_then(|a| a.as_expression()) {
+            Some(e) => Injection::Named(forward_ref(e)),
+            None => Injection::ByType,
+        })
     }
 
     fn providers<'a>(

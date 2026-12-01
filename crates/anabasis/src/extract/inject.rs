@@ -15,7 +15,9 @@ use oxc_ast::ast::{Decorator, Expression, TSType, TSTypeAnnotation, TSTypeName};
 use super::Extractor;
 use super::interp::strip_parens;
 use super::value::{ClassRef, Handle, Instance, Value};
-use crate::adapter::{Module, ModuleGraph, Provide, ProvideDecl, ProviderDecl, Providers, Token};
+use crate::adapter::{
+    Injection, Module, ModuleGraph, Provide, ProvideDecl, ProviderDecl, Providers, Token,
+};
 use crate::project::FileId;
 
 /// How many `useExisting` hops a token may take.
@@ -47,10 +49,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
             };
         }
         let decs = self.decorators(file, decorators);
-        let named = self.framework.injection_token(&decs);
-        let token = match named {
-            Some(e) => self.token_of(file, e),
-            None if field => None,
+        // A decorator the adapter cannot see (the project's own, or one
+        // imported through a project file) may name another token.
+        let unread = decs.len() < decorators.len();
+        let token = match self.framework.injection_token(&decs) {
+            Some(Injection::Named(e)) => self.token_of(file, e),
+            Some(Injection::ByType) => ty.and_then(|ty| self.type_token(file, ty)),
+            None if field || unread => None,
             None => ty.and_then(|ty| self.type_token(file, ty)),
         };
         if let Some(token) = token

@@ -124,10 +124,11 @@ pub trait Framework {
     /// The module a class with these decorators declares, if it is one.
     fn module<'a>(&self, class: &[Decorator<'a>]) -> Option<ModuleDecl<'a>>;
 
-    /// The token a constructor parameter or field with these decorators is
-    /// injected by, when a decorator names one (`@Inject(TOKEN)`); without
-    /// one, the token is the parameter's type.
-    fn injection_token<'a>(&self, decorators: &[Decorator<'a>]) -> Option<&'a Expression<'a>>;
+    /// How a constructor parameter or field with these decorators is
+    /// injected, when a decorator says (`@Inject(TOKEN)`, `@Inject()`);
+    /// `None` when none does (a constructor parameter is then injected by
+    /// its type, a field not at all).
+    fn injection_token<'a>(&self, decorators: &[Decorator<'a>]) -> Option<Injection<'a>>;
 
     /// What the container injects for `token` into an instance of the class
     /// `into` (its declaration), given the project's modules.
@@ -254,6 +255,15 @@ pub(crate) enum CallShape {
     Raw,
     /// Opens a transaction.
     Transaction,
+}
+
+/// What the decorators of a parameter or field say about its injection.
+#[derive(Debug, Clone, Copy)]
+pub enum Injection<'a> {
+    /// By the token this expression names (`@Inject(TOKEN)`).
+    Named(&'a Expression<'a>),
+    /// By its declared type (`@Inject()` with no token).
+    ByType,
 }
 
 /// A dependency-injection token, as the extractor resolved it from the code.

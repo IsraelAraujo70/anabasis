@@ -273,7 +273,7 @@ impl Framework for Container {
     fn module<'a>(&self, _: &[Decorator<'a>]) -> Option<ModuleDecl<'a>> {
         None
     }
-    fn injection_token<'a>(&self, _: &[Decorator<'a>]) -> Option<&'a Expression<'a>> {
+    fn injection_token<'a>(&self, _: &[Decorator<'a>]) -> Option<crate::adapter::Injection<'a>> {
         None
     }
     fn providers<'a>(
@@ -693,4 +693,52 @@ export class AppModule {}
 "#;
     let body = process_with("inherited", app, &[], "Runner.run");
     assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn a_decorator_of_the_project_keeps_the_type_from_naming_the_token() {
+    let app = r#"import { Inject, Module } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
+import { ArchivingRepo, CancellingRepo, Repo } from './repos.js';
+
+export const InjectArchive = () => Inject('ARCHIVE');
+
+export class Sweeper {
+  constructor(@InjectArchive() private readonly repo: Repo) {}
+
+  @Cron('* * * * *')
+  async run(id: string) {
+    await this.repo.close(id);
+  }
+}
+
+@Module({
+  providers: [Sweeper, { provide: Repo, useClass: CancellingRepo }, { provide: 'ARCHIVE', useClass: ArchivingRepo }],
+})
+export class AppModule {}
+"#;
+    let body = sweeper_run("own-decorator", app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn a_field_with_an_empty_inject_is_injected_by_its_type() {
+    let app = r#"import { Inject, Module } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
+import { CancellingRepo, Repo } from './repos.js';
+
+export class Sweeper {
+  @Inject() private readonly repo: Repo;
+
+  @Cron('* * * * *')
+  async run(id: string) {
+    await this.repo.close(id);
+  }
+}
+
+@Module({ providers: [Sweeper, { provide: Repo, useClass: CancellingRepo }] })
+export class AppModule {}
+"#;
+    let body = sweeper_run("empty-inject", app);
+    assert_eq!(write_to(&body), Some("CANCELLED"), "{body:#}");
 }
