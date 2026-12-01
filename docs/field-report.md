@@ -57,7 +57,7 @@ from private code.
 | Slug | Repository | Commit | Licence | Project dir | Why |
 |---|---|---|---|---|---|
 | podkrepi | [podkrepi-bg/api](https://github.com/podkrepi-bg/api) | `f112a31849c8d2b5fc65358af2fd8eefff836169` | MIT | `.` (schema at the root, copied to `prisma/`) | A donations platform in production: payments, refunds and recurring donations written by admin routes, a refund route and Stripe webhooks, which Stripe delivers concurrently and out of order. 102 stars, pushed 2026-10-28. |
-| billku | [ribato22/BillKu](https://github.com/ribato22/BillKu) | `5b715df30a4e44e1d74038ff8caf7143dfed1702` | MIT | `.` | Invoicing for small businesses: invoices, payment links paid through a provider webhook, quotations, sales and purchase orders, payroll, two crons. Small (8 stars) but active (pushed 2026-11-14), with the patterns of a typical CRUD backend. Its default database is SQLite (Postgres is an option). |
+| billku | [ribato22/BillKu](https://github.com/ribato22/BillKu) | `5b715df30a4e44e1d74038ff8caf7143dfed1702` | MIT | `.` (datasource set to `postgresql`, as its schema documents) | Invoicing for small businesses: invoices, payment links paid through a provider webhook, quotations, sales and purchase orders, payroll, two crons. Small (8 stars) but active (pushed 2026-11-14), with the patterns of a typical CRUD backend. Its default database is SQLite (Postgres is an option). |
 | vieterp-tpm | [nclamvn/Viet-ERP](https://github.com/nclamvn/Viet-ERP), `apps/TPM-api-nestjs` | `40970cc8847439ab08e7212ce70915afb38c6140` | MIT | `apps/TPM-api-nestjs` | Trade-promotion management on Postgres: 31 status enums (claims, settlements, deductions, disputes, cheques, journals, approvals), each moved by several routes. 568 stars, pushed 2026-04-01. |
 | amplication | [amplication/amplication](https://github.com/amplication/amplication), `packages/amplication-server` | `7656495d27f0dceff89657590c3f14149e45c7a6` | Apache-2.0 (outside `ee/`) | `packages/amplication-server` (schema from `packages/amplication-prisma-db`, copied to `prisma/`) | A large GraphQL backend: builds, deployments and action steps updated from Kafka events and resolvers. 16k stars, pushed 2026-06-30. |
 
@@ -265,9 +265,12 @@ Every finding is in [`field-test/triage.tsv`](field-test/triage.tsv), one per
 - The unsupported findings (86) come from opaque nested writes (55),
   deletes (26), `try`/`catch` (3) and `Promise.all` (2), in processes that
   also have modeled statements.
-- billku runs on SQLite by default. Its races hold there too: the read and
-  the write are separate statements, each its own transaction, and SQLite
-  serializes writes but not a read-then-write across two statements.
+- billku runs on SQLite by default and documents Postgres as the
+  alternative; anabasis now refuses a SQLite datasource (it models Postgres
+  only), so the harness checks billku's Postgres configuration. Its races
+  hold on SQLite too: the read and the write are separate statements, each
+  its own transaction, and SQLite serializes writes but not a
+  read-then-write across two statements.
 
 The rate is measured on 98 findings in three projects, from a diagnostic,
 by one triager, and cross-reviewed once (see below); read it as a first
