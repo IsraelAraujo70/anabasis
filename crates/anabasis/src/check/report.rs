@@ -512,7 +512,7 @@ pub fn promise_report(
             model
                 .beyond
                 .iter()
-                .map(i64::to_string)
+                .map(|n| decimal(n * model.step, model.scale))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));

@@ -485,7 +485,14 @@ pub fn compile_in(
                 .filter_map(|f| f.scale)
                 .max()
                 .map_or(0, crate::ir::unit_scale);
-            decimal = tracked.iter().any(|f| f.scale.is_some());
+            // A project with a decimal field has Decimal.js values in its
+            // code, which may be NaN whatever the promise names (an input
+            // tested with `isFinite`, say). One with none has its Decimal.js
+            // tests opaque (`extract::interp`).
+            decimal = ir
+                .entities
+                .iter()
+                .any(|e| e.fields.iter().any(|f| f.scale.is_some()));
             let nums = tracked.iter().map(|f| f.name.clone()).collect();
             let status_field = status_field.filter(|f| named.contains(f));
             let promise = PromiseModel {

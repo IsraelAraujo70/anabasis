@@ -1009,6 +1009,28 @@ impl<'p, 'a> Extractor<'p, 'a> {
         object_expr: &'a Expression<'a>,
         prop: &'a str,
     ) -> Value<'a> {
+        // With no decimal field tracked, the models have no NaN, which a
+        // Decimal.js test may meet (`isFinite`, or `gt` and `lte` both
+        // false): such a test says nothing they can hold.
+        let is_test = matches!(
+            prop,
+            "gt" | "greaterThan"
+                | "gte"
+                | "greaterThanOrEqualTo"
+                | "lt"
+                | "lessThan"
+                | "lte"
+                | "lessThanOrEqualTo"
+                | "eq"
+                | "equals"
+                | "isZero"
+                | "isFinite"
+                | "isNaN"
+        );
+        if is_test && self.ents.iter().all(|e| e.decimals.is_empty()) {
+            self.eval_args(&call.arguments);
+            return Value::Cond(ICond::Opaque);
+        }
         let op = match prop {
             "gt" | "greaterThan" => Some(CmpOp::Gt),
             "gte" | "greaterThanOrEqualTo" => Some(CmpOp::Ge),

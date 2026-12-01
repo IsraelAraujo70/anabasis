@@ -1011,7 +1011,7 @@ impl<'a> Reader<'_, 'a> {
                 if !fits {
                     return Err(self.error(
                         span,
-                        format!("the literal is not a whole number of the field's units (it keeps {scale} decimal places)"),
+                        format!("the literal is not a whole number of the field's units, or is too large for the model (it counts in 10^-{scale}, at most {} units)", crate::ir::MAX_UNITS),
                     ));
                 }
             }

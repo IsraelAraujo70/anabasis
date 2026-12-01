@@ -102,7 +102,7 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
         (
             "promise<Stock>('a', (s) => s.price.gte('0.001'));",
             "4:28",
-            "not a whole number of the field's units (it keeps 2 decimal places)",
+            "it counts in 10^-2",
         ),
         (
             "promise<Stock>('a', (s) => s.price.gte('ten'));",
@@ -127,7 +127,7 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
         (
             "promise<Stock>('a', (s) => s.plain.gte('0.0000001'));",
             "4:28",
-            "not a whole number of the field's units (it keeps 6 decimal places)",
+            "it counts in 10^-6",
         ),
         (
             "promise<Stock>('a', (s) => s.price.gte(0) && s.units >= 0);",
@@ -559,4 +559,46 @@ fn a_callback_that_is_not_an_entry_point_is_not_covered() {
     );
     assert_eq!(ir.providers.len(), 1);
     assert!(ir.processes.iter().all(|p| p.callback.is_none()));
+}
+
+/// With no decimal field tracked, the models have no NaN, so a Decimal.js
+/// test (which NaN fails both ways) is opaque; once a promise tracks a
+/// decimal field, it is a comparison and NaN is in every model.
+#[test]
+fn decimal_tests_are_opaque_until_a_decimal_field_is_tracked() {
+    let code = "import { Body, Controller, Param, Post } from '@nestjs/common';\n\
+                import { Prisma } from './generated/prisma/client.js';\n\
+                import { PrismaService } from './prisma.service.js';\n\
+                @Controller('lots')\n\
+                export class LotsController {\n\
+                  constructor(private readonly prisma: PrismaService) {}\n\
+                  @Post(':id/fill')\n\
+                  async fill(@Param('id') id: string, @Body() body: { qty: string }) {\n\
+                    const qty = new Prisma.Decimal(body.qty);\n\
+                    if (!qty.isFinite()) {\n\
+                      await this.prisma.stock.update({ where: { id }, data: { units: { decrement: 1 } } });\n\
+                    }\n\
+                  }\n\
+                }\n";
+    let conds = |promises: &str| {
+        let dir = project(
+            &format!("nan-{}", promises.len()),
+            &format!("{HEADER}{promises}\n"),
+        );
+        fs::write(dir.0.join("src/lots.controller.ts"), code).expect("write");
+        let ir: Ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+        let fill = ir
+            .processes
+            .iter()
+            .find(|p| p.id == "LotsController.fill")
+            .expect("fill");
+        serde_json::to_value(&fill.body[0]).expect("json")["cond"].clone()
+    };
+    assert_eq!(conds("promise<Stock>('u', (s) => s.units >= 0);"), "opaque");
+    assert_eq!(
+        conds(
+            "promise<Stock>('u', (s) => s.units >= 0);\npromise<Stock>('p', (s) => s.price.gte(0));"
+        ),
+        serde_json::json!({"not": {"cmp": ["body.qty", "=", "body.qty"]}})
+    );
 }

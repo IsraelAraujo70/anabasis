@@ -218,7 +218,10 @@ rules above with these changes.
   `Decimal(65, 30)`) is counted in millionths, so real amounts stay within
   TLC's 32-bit integers, and finer values are the same bound. A `numeric`
   with no scale (`@db.Decimal` with no arguments) keeps every place, and a
-  promise naming one is an error. Every report of such a model says so.
+  promise naming one is an error. A model holds at most 10^9 units (TLC
+  computes with 32-bit integers): a literal past that in the code is any
+  value, named in a note; in a promise it is an error; in a trace the
+  statement cannot be told. Every report of such a model says so.
 - **NaN.** A Decimal may be NaN (`new Prisma.Decimal('NaN')`), and
   Postgres stores it. In a decimal model every number may be NaN: every
   Decimal.js comparison with it is false (`.eq` included, so `.isFinite()`
@@ -227,7 +230,13 @@ rules above with these changes.
   this, case 27's fixed twin would pass while `withdraw(id, 'NaN')` leaves
   a NaN balance; its twins test `isFinite` for that reason. `<` and `===`
   on a Decimal.js object compare its text or its reference, never its
-  number, so such a test is opaque. Sign only was not enough: after `balance.lt(amount)` and
+  number, so such a test is opaque. In a project that tracks no decimal
+  field, the models have no NaN, so every Decimal.js test is opaque; in
+  one that does, every promise's model has NaN, an `Int` promise's
+  included. Infinity is not in the model: Postgres refuses to store it in
+  a column with a scale, so it only reaches tests and sums that write
+  nothing (`amt.minus(amt)` is NaN, not 0), which the model does not
+  follow. Sign only was not enough: after `balance.lt(amount)` and
   `{ decrement: amount }`, positive minus positive can have any sign, so
   the fixed twin of case 27 would be a false alarm.
 - **Writes.** A write's `match` is tested on the row as the writer finds it

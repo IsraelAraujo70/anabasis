@@ -2742,3 +2742,73 @@ fn conform_reads_null_as_no_value() {
         anabasis::conform::render(&report)
     );
 }
+
+/// A literal too large for the model (5000 at six places is 5e9 units,
+/// past TLC's 32-bit integers and the NaN marker) is any value, named in a
+/// note, and both checkers run.
+#[test]
+fn a_literal_too_large_for_the_model_is_any_value_and_said() {
+    let mut withdraw = purse_withdraw_locked(json!("amt"), json!({"sub": "amt"}));
+    withdraw["body"]
+        .as_array_mut()
+        .expect("a body")
+        .insert(1, throw_if(cmp(json!("amt"), ">", json!(5000)), 10));
+    let ir = purse_at(
+        6,
+        vec![purse_floor()],
+        vec![
+            process("Purse.open", 1, vec![purse_open(2)]),
+            purse_deposit(),
+            withdraw,
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    let text = check::report::render(&report);
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Holds, vec![]),
+        "{text}"
+    );
+    assert!(text.contains("the code uses 5000"), "{text}");
+}
+
+/// In a project with a decimal field, a promise over an `Int` still meets
+/// Decimal.js values in the code: an input that is NaN fails `isFinite`
+/// (`q = q`), and the write on that branch breaks the promise.
+#[test]
+fn nan_reaches_a_model_of_an_integer_in_a_decimal_project() {
+    let mut ir = serde_json::to_value(purse(vec![], vec![])).expect("json");
+    ir["entities"][0]["fields"]
+        .as_array_mut()
+        .expect("fields")
+        .push(json!({"name": "n", "at": "prisma/schema.prisma:13:3"}));
+    ir["promises"] = json!([{"name": "n-floor", "entity": "Purse", "at": "anabasis.promises.ts:5:1",
+                             "holds": {"cmp": [{"field": "n"}, ">=", 0]}}]);
+    ir["processes"] = json!([
+        process(
+            "Purse.open",
+            1,
+            vec![
+                json!({"op": "create", "entity": "Purse", "status": {"default": true},
+                                             "set": {"bal": 0, "n": 0}, "at": at(2)})
+            ]
+        ),
+        process(
+            "Purse.fill",
+            9,
+            vec![
+                json!({"op": "if", "cond": {"not": cmp(json!("q"), "=", json!("q"))}, "at": at(10),
+                        "then": [{"op": "write", "entity": "Purse", "row": {"id": "id"}, "where": "any",
+                                  "set": {"n": {"sub": 1}}, "on_no_match": "throw", "at": at(11)}]})
+            ],
+        ),
+    ]);
+    let ir: Ir = serde_json::from_value(ir).expect("IR");
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "n-floor"),
+        (Verdict::Violated, vec![11]),
+        "{}",
+        check::report::render(&report)
+    );
+}

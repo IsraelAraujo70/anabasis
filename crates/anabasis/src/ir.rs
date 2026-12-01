@@ -815,7 +815,7 @@ impl Dec {
             return None;
         }
         let digits = format!("{int}{frac}{}", "0".repeat(scale as usize - frac.len()));
-        let n: i64 = digits.parse().ok()?;
+        let n: i64 = digits.parse().ok().filter(|n: &i64| *n <= MAX_UNITS)?;
         Some(if neg { -n } else { n })
     }
 }
@@ -851,8 +851,17 @@ pub fn unit_scale(scale: u32) -> u32 {
 
 /// `n` in units of `10^-scale`, when it fits an `i64`.
 pub fn scaled(n: i64, scale: u32) -> Option<i64> {
-    10i64.checked_pow(scale).and_then(|f| n.checked_mul(f))
+    10i64
+        .checked_pow(scale)
+        .and_then(|f| n.checked_mul(f))
+        .filter(|u| u.abs() <= MAX_UNITS)
 }
+
+/// The largest number of units a model holds: TLC computes with 32-bit
+/// integers, and the NaN marker (`check::model::NAN`) lies beyond it. A
+/// literal past it is any value (and noted); a promise literal past it is
+/// an error; a trace value past it cannot be told.
+pub const MAX_UNITS: i64 = 1_000_000_000;
 
 impl Val {
     pub fn unknown() -> Val {
