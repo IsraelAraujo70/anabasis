@@ -1,0 +1,54 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+`ship` and `cancel` read and write in READ COMMITTED transactions with no lock: one commits between the other's read and write."""
+[[promises.terminal-is-final.at]]
+file = "src/orders/orders.service.ts"
+line = 21
+snippet = "return tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });"
+transitions = ["CANCELLED -> SHIPPED", "DELIVERED -> SHIPPED"]
+[[promises.terminal-is-final.at]]
+file = "src/orders/orders.service.ts"
+line = 32
+snippet = "return tx.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });"
+transitions = ["DELIVERED -> CANCELLED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "Neither write constrains the status, and no lock guards the read it depends on."
+[[promises.transition-is-guarded.at]]
+file = "src/orders/orders.service.ts"
+line = 21
+snippet = "return tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });"
+[[promises.transition-is-guarded.at]]
+file = "src/orders/orders.service.ts"
+line = 32
+snippet = "return tx.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = "The status tested on the read can change before the write lands."
+[[promises.no-stale-transition.at]]
+file = "src/orders/orders.service.ts"
+line = 21
+snippet = "return tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });"
+transitions = ["CANCELLED -> SHIPPED", "DELIVERED -> SHIPPED"]
+[[promises.no-stale-transition.at]]
+file = "src/orders/orders.service.ts"
+line = 32
+snippet = "return tx.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });"
+transitions = ["DELIVERED -> CANCELLED", "SHIPPED -> CANCELLED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

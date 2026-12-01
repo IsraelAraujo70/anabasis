@@ -21,7 +21,7 @@ mod taint;
 pub(crate) mod value;
 mod writes;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use oxc_ast::ast::{
@@ -56,6 +56,16 @@ pub(crate) struct EntityInfo {
     /// Unique fields whose value is made when the row is created and that no
     /// create seen so far sets (see `ir::Entity::generated`).
     pub generated: BTreeSet<String>,
+    /// Fields of `generated` with no random default that some create set to
+    /// a random id: only those are generated (a row nothing creates that way
+    /// may carry any id).
+    pub made: BTreeSet<String>,
+    /// Optional unique fields with no default that nothing seen so far may
+    /// have given a value but a write the IR shows (see
+    /// `ir::Entity::set_later`).
+    pub set_later: BTreeSet<String>,
+    /// The tracked enum fields (some of `nums`), with their values.
+    pub enums: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +175,9 @@ pub(crate) struct Extractor<'p, 'a> {
     pub pending_name: Option<String>,
     /// Whether the expression being evaluated is awaited (see `eval`).
     pub awaited: bool,
+    /// How much of `block` was emitted by expressions already awaited: an
+    /// unawaited call does not detach statements its arguments awaited.
+    pub settled: usize,
 }
 
 pub fn extract(project: &Project<'_>, promises: &Promises) -> Result<Ir, miette::Report> {
@@ -190,6 +203,11 @@ pub(crate) fn extract_with(
         }
     }
     processes.sort_by(|a, b| a.at.cmp(&b.at));
+    // A process read later may have taken a field off `set_later`: a write
+    // names only the fields still on it.
+    for process in &mut processes {
+        keep_set_later(&mut process.body, &ex.ents);
+    }
     let transition_tables = ex.transition_tables();
     ex.report_unrecognized_entry_points(&processed);
     ex.report_unused_callbacks();
@@ -252,14 +270,43 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 continue;
             }
             model_entity[index] = Some(ents.len());
+            // A random default, or no default at all (the code must give a
+            // value, maybe a random id).
             let generated = model
                 .unique_fields()
-                .filter(|f| {
-                    f.default
-                        .as_deref()
-                        .is_some_and(|d| p.data.generated_default(d))
+                .filter(|f| match f.default.as_deref() {
+                    Some(d) => p.data.generated_default(d),
+                    None => !f.optional,
                 })
                 .map(|f| f.name.clone())
+                .collect();
+            // A field a relation stores its key in gets a value through the
+            // relation too (`connect`), which no `data` names.
+            let keys: BTreeSet<&str> = model
+                .fields
+                .iter()
+                .flat_map(|f| f.relation_fields.iter().map(String::as_str))
+                .collect();
+            let set_later = model
+                .unique_fields()
+                .filter(|f| f.optional && !f.list && f.default.is_none())
+                .filter(|f| !keys.contains(f.name.as_str()))
+                .map(|f| f.name.clone())
+                .collect();
+            // A field a promise names that is typed by an enum (not the
+            // status): tracked as a value of that enum.
+            let enums: BTreeMap<String, Vec<String>> = model
+                .fields
+                .iter()
+                .filter(|f| named.contains(&f.name) && !f.list)
+                .filter(|f| status.is_none_or(|(s, _)| s.name != f.name))
+                .filter_map(|f| {
+                    let e = p.schema.enum_def(&f.ty)?;
+                    Some((
+                        f.name.clone(),
+                        e.values.iter().map(|(n, _)| n.clone()).collect(),
+                    ))
+                })
                 .collect();
             ents.push(EntityInfo {
                 name: model.name.clone(),
@@ -274,8 +321,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .fields
                     .iter()
                     .filter(|f| {
-                        f.ty == "Int"
-                            && (named.contains(&f.name) || (leased && !f.optional && !f.list))
+                        (f.ty == "Int"
+                            && (named.contains(&f.name) || (leased && !f.optional && !f.list)))
+                            || (enums.contains_key(&f.name) && named.contains(&f.name))
                     })
                     .map(|f| f.name.clone())
                     .collect(),
@@ -286,6 +334,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .map(|f| f.name.clone())
                     .collect(),
                 generated,
+                made: BTreeSet::new(),
+                set_later,
+                enums,
             });
         }
         let track_nums = ents.iter().any(|e| !e.nums.is_empty());
@@ -320,6 +371,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             clock: 0,
             pending_name: None,
             awaited: false,
+            settled: 0,
         }
     }
 
@@ -337,9 +389,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let fields = ent
                 .nums
                 .iter()
-                .map(|f| ir::NumField {
-                    name: f.clone(),
-                    at: loc(model.field(f).expect("a field of the model").at),
+                .map(|f| {
+                    let def = model.field(f).expect("a field of the model");
+                    let values = ent.enums.get(f).cloned().unwrap_or_default();
+                    ir::NumField {
+                        name: f.clone(),
+                        enum_name: (!values.is_empty()).then(|| def.ty.clone()),
+                        values,
+                        at: loc(def.at),
+                    }
                 })
                 .collect();
             let times = ent
@@ -347,12 +405,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 .iter()
                 .map(|f| ir::NumField {
                     name: f.clone(),
+                    enum_name: None,
+                    values: Vec::new(),
                     at: loc(model.field(f).expect("a field of the model").at),
                 })
                 .collect();
             let generated = model
                 .unique_fields()
                 .filter(|f| ent.generated.contains(&f.name))
+                .filter(|f| f.default.is_some() || ent.made.contains(&f.name))
+                .map(|f| f.name.clone())
+                .collect();
+            let set_later: Vec<String> = model
+                .unique_fields()
+                .filter(|f| ent.set_later.contains(&f.name))
                 .map(|f| f.name.clone())
                 .collect();
             let Some(status_field) = &ent.status_field else {
@@ -363,6 +429,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     default: None,
                     terminal: Vec::new(),
                     generated,
+                    set_later,
                     fields,
                     times,
                 });
@@ -402,6 +469,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 default,
                 terminal,
                 generated,
+                set_later,
                 fields,
                 times,
             });
@@ -553,6 +621,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if let Some(body) = &method.value.body {
             self.exec_block(&body.statements);
         }
+        self.settled = 0;
         let ops = ops::eliminate_exits(std::mem::take(&mut self.block), exit);
         self.frames.clear();
         self.callback_outcome = None;
@@ -704,8 +773,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// Anything may happen to `entity` here.
     pub(crate) fn havoc(&mut self, entity: usize, span: Span, why: impl Into<String>) {
-        // Code the extractor cannot follow may create rows with any id.
+        // Code the extractor cannot follow may create rows with any id, and
+        // give any field a value.
         self.ents[entity].generated.clear();
+        self.ents[entity].set_later.clear();
         let site = self.site(span);
         self.emit(IOp::Havoc { entity, site });
         self.uncover(span, why);
@@ -716,6 +787,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let site = self.site(span);
         for entity in 0..self.ents.len() {
             self.ents[entity].generated.clear();
+            self.ents[entity].set_later.clear();
             self.emit(IOp::Havoc {
                 entity,
                 site: site.clone(),
@@ -989,4 +1061,30 @@ pub(crate) fn method_start(p: &Project<'_>, file: FileId, method: &MethodDefinit
         }
     }
     u32::try_from(i).unwrap_or(method.span.start)
+}
+
+/// Keeps in each write's `sets` only the fields the entity sets after it is
+/// created.
+fn keep_set_later(ops: &mut [ir::Op], ents: &[EntityInfo]) {
+    for op in ops {
+        match op {
+            ir::Op::Write { entity, sets, .. } => {
+                let later = ents
+                    .iter()
+                    .find(|e| e.name == *entity)
+                    .map(|e| &e.set_later);
+                sets.retain(|f| later.is_some_and(|l| l.contains(f)));
+            }
+            ir::Op::If {
+                then, otherwise, ..
+            } => {
+                keep_set_later(then, ents);
+                keep_set_later(otherwise, ents);
+            }
+            ir::Op::Transaction { body, .. } | ir::Op::ForEach { body, .. } => {
+                keep_set_later(body, ents)
+            }
+            _ => {}
+        }
+    }
 }

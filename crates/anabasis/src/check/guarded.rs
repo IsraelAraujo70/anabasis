@@ -97,6 +97,8 @@ impl Walk<'_> {
             Where::Any => false,
             Where::In(set) => names.filter(|s| set.contains(*s)).count() < self.entity.states.len(),
             Where::NotIn(set) => names.any(|s| set.contains(s)),
+            // A compare-and-set against the status a read of the entity saw.
+            Where::SameAs(bind) => self.binds.contains_key(bind),
         }
     }
 

@@ -60,7 +60,28 @@ its own create). Without this rule a `FOR UPDATE` could run before the row
 exists, lock nothing, and let the transaction race after the row appears,
 which cannot happen with a generated id (corpus case 02). For a field the
 client chooses, or an `autoincrement()` id anyone can guess, it can, and the
-model allows it.
+model allows it. An id the code makes with a random generator in the
+create's own `data` (`id: uuidv7()`, case 22) is generated too; one it keeps
+in a variable first is not, since the run may lock or read by it before the
+create.
+
+**Fields only a write gives a value.** A field the IR lists in `set_later`
+(an optional unique field no create sets) has no value in a new row, so a
+statement can find the tracked row by it only after a write gave it one
+(the variable `given`, the set of such fields some write set; a create
+empties it). Only a hit waits: before that write the statement may still
+run and miss, which is what it does in the code. Without this rule a
+webhook that finds a payment by the provider's reference could settle it
+before the request that records the reference, and the request's late write
+would land on the settled payment, which cannot happen (corpus case 21).
+The write counts when it lands, before its transaction commits, which only
+lets others find the row sooner. The extractor lists a field only when
+every lookup by it goes through a unique `where`, which refuses a `null` or
+missing value (corpus case 21 shows Prisma refusing both on Postgres); a
+`findFirst` or `updateMany` by an input that is `null` finds exactly the
+rows with no value. When code the extractor cannot follow
+touches the entity, it may give the field a value at any time, and no field
+waits.
 
 ## Steps
 
@@ -99,6 +120,13 @@ feature to one that allows at least every behaviour it has
 - **A write that may not match.** A write whose filter matches the committed
   status waits for the lock; one that does not match does not wait, and does
   nothing.
+- **Compare-and-set.** A write whose filter asks for the status an earlier
+  read of the run saw (`same_as`) matches only when the row, as the writer
+  finds it, still has that status. When that read did not see the tracked
+  row (it read another row, or found none), the filter says nothing about it
+  and the write may land on any status. Such a write is guarded, and it is
+  never stale: it lands on the status the read saw, which the tests on that
+  read allowed (corpus case 20).
 - **Key locks** (Postgres' advisory locks) exclude only holders of the same
   key (`ir.md`), and are
   released when the transaction ends. Taking a key you hold succeeds.
@@ -192,6 +220,12 @@ rules above with these changes.
   absent, and filters on the status are dropped (they only match more rows).
   The report gives the slice: its processes, its statements, which processes
   it grew through, and how many it left out.
+- **Enum fields.** An enum field the promise names (a ledger line's `type`)
+  is held as the position of its value in the enum, an integer like the
+  others: creates set it, a test or a filter compares it with a value, and
+  the report prints the value's name. The range always covers every
+  position. Code the extractor cannot follow may set it to any integer in
+  the range, a position of no value included, which only adds behaviours.
 - **Values.** Each field the promise names is an exact integer, in a range
   declared in `anabasis.toml` (`[check] values = [-2, 2]` by default), with a
   committed copy as for the status. An input (`qty`, `body.amount`) takes any
