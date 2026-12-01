@@ -865,6 +865,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let this = Value::Instance(Rc::new(Instance {
             class,
             fields: None,
+            container: true,
         }));
         self.frames = vec![Frame {
             file: home.file,

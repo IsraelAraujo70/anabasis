@@ -311,6 +311,14 @@ impl Framework for NestJs {
                     found.extend(mine);
                     continue;
                 }
+                // A package's module may bind a string or constant token too
+                // (`ClientsModule.register([{ name: 'ORDERS' }])`), and the
+                // container takes the first import that provides it.
+                let mut seen = BTreeSet::new();
+                if !matches!(token, Token::Class { .. }) && imports_package(graph, home, &mut seen)
+                {
+                    return Providers::Unknown;
+                }
                 for import in &home.imports {
                     let mut seen = BTreeSet::new();
                     found.extend(exported(graph, import, token, &mut seen));
@@ -339,6 +347,30 @@ fn holds(module: &Module<'_>, class: &Token) -> bool {
             matches!(how, Provide::Class { file, symbol }
                 if Token::Class { file: *file, symbol: *symbol } == *class)
         })
+}
+
+/// Whether a module imports a package's module, directly or through a
+/// module of the project that re-exports one.
+fn imports_package(
+    graph: &ModuleGraph<'_>,
+    module: &Module<'_>,
+    seen: &mut BTreeSet<Token>,
+) -> bool {
+    if !seen.insert(module.class.clone()) {
+        return false;
+    }
+    module.imports.iter().any(|i| match i {
+        Token::Package { .. } => true,
+        other => graph.modules.iter().filter(|m| &m.class == other).any(|m| {
+            m.exports.iter().any(|e| matches!(e, Token::Package { .. }))
+                || m.exports.iter().any(|e| {
+                    graph.modules.iter().filter(|x| &x.class == e).any(|x| {
+                        imports_package(graph, x, seen)
+                            || x.exports.iter().any(|y| matches!(y, Token::Package { .. }))
+                    })
+                })
+        }),
+    })
 }
 
 /// What a module's own providers bind `token` to.

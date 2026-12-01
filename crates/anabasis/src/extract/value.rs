@@ -282,6 +282,12 @@ pub struct Instance<'a> {
     /// Fields set by an explicit `new` call; `None` for injected instances,
     /// whose fields come from the constructor's parameter types.
     pub fields: Option<HashMap<String, Value<'a>>>,
+    /// Built by the container in a module the graph reads (an entry point,
+    /// a provider the graph answered with): its injected dependencies may
+    /// come from the graph. An instance the declared type of a field or a
+    /// parameter gives (the old rule) was not seen being built there: its
+    /// dependencies keep their declared types at every level.
+    pub container: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -353,7 +359,10 @@ impl<'a> Value<'a> {
             (Value::Enum(a), Value::Enum(b)) => a == b,
             (Value::Class(a), Value::Class(b)) => a.key() == b.key(),
             (Value::Instance(a), Value::Instance(b)) => {
-                a.fields.is_none() && b.fields.is_none() && a.class.key() == b.class.key()
+                a.fields.is_none()
+                    && b.fields.is_none()
+                    && a.container == b.container
+                    && a.class.key() == b.class.key()
             }
             (Value::Namespace, Value::Namespace) => true,
             (Value::DecimalCtor, Value::DecimalCtor) => true,

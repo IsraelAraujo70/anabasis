@@ -39,9 +39,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
         decorators: &'a [Decorator<'a>],
         ty: Option<&'a TSTypeAnnotation<'a>>,
         declaring: ClassRef<'a>,
-        into: ClassRef<'a>,
+        into: Option<ClassRef<'a>>,
         field: bool,
     ) -> Value<'a> {
+        // `None`: an instance the container was not seen building in a
+        // module the graph reads; its dependencies keep their declared types.
+        let Some(into) = into else {
+            return match ty {
+                Some(ty) => self.value_of_type(file, ty),
+                None => Value::Unknown,
+            };
+        };
         // A configured ambient client is the interpreter's to resolve,
         // whatever the container binds to its class.
         if let Some(TSType::TSTypeReference(r)) = ty.map(|t| &t.type_annotation)
@@ -127,6 +135,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         Value::Instance(Rc::new(Instance {
                             class,
                             fields: None,
+                            container: true,
                         }))
                     }
                 }
@@ -253,6 +262,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         None => {
                             let classes = self.classes_referenced(file, e);
                             graph.built.extend(classes);
+                            // Kept as an import, so a lookup knows a package's
+                            // module is there.
+                            module.imports.push(Token::Package {
+                                specifier: String::new(),
+                                name: "<dynamic module>".into(),
+                            });
                         }
                     }
                 }

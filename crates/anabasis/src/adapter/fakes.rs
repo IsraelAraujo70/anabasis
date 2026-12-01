@@ -1846,3 +1846,68 @@ fn a_property_injection_a_parent_declares_is_inherited() {
         ),
     );
 }
+
+#[test]
+fn an_instance_the_code_builds_through_a_subclass_keeps_declared_types() {
+    let app = r#"import { Module } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
+import { ArchivingRepo, CancellingRepo, Repo } from './repos.js';
+
+export class OrderCloser {
+  constructor(protected readonly repo: Repo) {}
+
+  async close(id: string) {
+    await this.repo.close(id);
+  }
+}
+
+export class LoggingCloser extends OrderCloser {}
+
+export class Sweeper {
+  private readonly closer: OrderCloser;
+
+  constructor(archiving: ArchivingRepo) {
+    this.closer = new LoggingCloser(archiving);
+  }
+
+  @Cron('* * * * *')
+  async run(id: string) {
+    await this.closer.close(id);
+  }
+}
+
+@Module({ providers: [Sweeper, OrderCloser, ArchivingRepo, { provide: Repo, useClass: CancellingRepo }] })
+export class AppModule {}
+"#;
+    let body = sweeper_run("subclass-built", app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn a_string_token_a_package_module_may_bind_is_unknown() {
+    let app = r#"import { Global, Inject, Module } from '@nestjs/common';
+import { ClientsModule, Transport } from '@nestjs/microservices';
+import { Cron } from '@nestjs/schedule';
+import { CancellingRepo, Repo } from './repos.js';
+
+export const ORDERS = 'ORDERS';
+
+export class Sweeper {
+  constructor(@Inject(ORDERS) private readonly orders: Repo) {}
+
+  @Cron('* * * * *')
+  async run(id: string) {
+    await this.orders.close(id);
+  }
+}
+
+@Global()
+@Module({ providers: [{ provide: ORDERS, useClass: CancellingRepo }], exports: [ORDERS] })
+export class LocalOrdersModule {}
+
+@Module({ imports: [ClientsModule.register([{ name: ORDERS, transport: Transport.TCP }])], providers: [Sweeper] })
+export class SweepModule {}
+"#;
+    let body = sweeper_run("package-string-token", app);
+    assert!(only_havoc(&body), "{body:#}");
+}

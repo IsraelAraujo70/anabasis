@@ -1684,6 +1684,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Instance(Rc::new(Instance {
                     class,
                     fields: Some(fields),
+                    container: false,
                 }))
             }
             _ => {
@@ -1919,7 +1920,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 &prop.decorators,
                                 Some(ty),
                                 c,
-                                inst.class,
+                                inst.container.then_some(inst.class),
                                 true,
                             );
                         }
@@ -1969,7 +1970,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             &param.decorators,
                             param.type_annotation.as_deref(),
                             c,
-                            inst.class,
+                            inst.container.then_some(inst.class),
                             false,
                         );
                     }
@@ -2130,6 +2131,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Instance(Rc::new(Instance {
                         class,
                         fields: None,
+                        container: false,
                     }))
                 }
             }

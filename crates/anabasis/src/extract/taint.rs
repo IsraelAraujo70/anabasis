@@ -31,9 +31,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Some(fields) => {
                     let fields: Vec<Value<'a>> = fields.values().cloned().collect();
                     fields.iter().any(|f| self.value_reaches_db(f))
-                        || self.class_reaches_db(inst.class, inst.class)
+                        || self.class_reaches_db(inst.class, inst.class, inst.container)
                 }
-                None => self.class_reaches_db(inst.class, inst.class),
+                None => self.class_reaches_db(inst.class, inst.class, inst.container),
             },
             Value::Func(f) => self.func_reaches_db(f),
             Value::Unresolved(dep) => {
@@ -61,7 +61,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         implementations
             .into_iter()
-            .any(|c| self.class_reaches_db(c, c))
+            .any(|c| self.class_reaches_db(c, c, false))
     }
 
     /// The database calls of every implementation sit behind the `havoc` of
@@ -71,6 +71,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let instance = Value::Instance(Rc::new(Instance {
                 class,
                 fields: None,
+                container: false,
             }));
             for element in &class.class.body.body {
                 if let ClassElement::MethodDefinition(m) = element {
@@ -158,7 +159,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // its dependencies): the class is part of the key, and a function
         // whose `this` is several instances is never cached.
         let this = match &f.this {
-            Value::Instance(i) => i.class.key(),
+            Value::Instance(i) => i.class.key() * 2 + usize::from(i.container),
             Value::OneOf(_) => return self.scan_func(f, false),
             _ => 0,
         };
@@ -247,20 +248,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// those the container gives the class of `this`.
     pub(crate) fn parent_reaches_db(&mut self, parent: ClassRef<'a>, this: &Value<'a>) -> bool {
         match this {
-            Value::Instance(i) => self.class_reaches_db(parent, i.class),
+            Value::Instance(i) => self.class_reaches_db(parent, i.class, i.container),
             Value::OneOf(alts) => {
                 let alts = alts.clone();
                 alts.iter().any(|a| self.parent_reaches_db(parent, a))
             }
-            _ => self.class_reaches_db(parent, parent),
+            _ => self.class_reaches_db(parent, parent, false),
         }
     }
 
     /// Whether `class`, as the declaring class of an instance of `into`
     /// (itself or a subclass), reaches the database: its dependencies are
     /// those the container gives `into`.
-    fn class_reaches_db(&mut self, class: ClassRef<'a>, into: ClassRef<'a>) -> bool {
-        let key = (class.key(), into.key());
+    fn class_reaches_db(
+        &mut self,
+        class: ClassRef<'a>,
+        into: ClassRef<'a>,
+        container: bool,
+    ) -> bool {
+        let key = (class.key(), into.key() * 2 + usize::from(container));
         match self.class_taint.get(&key) {
             Some(Some(done)) => return *done,
             Some(None) => return false,
@@ -273,15 +279,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 .is_some(),
             _ => false,
         });
-        let found = counted || self.scan_class(class, into);
+        let found = counted || self.scan_class(class, into, container);
         self.class_taint.insert(key, Some(found));
         found
     }
 
-    fn scan_class(&mut self, class: ClassRef<'a>, into: ClassRef<'a>) -> bool {
+    fn scan_class(&mut self, class: ClassRef<'a>, into: ClassRef<'a>, container: bool) -> bool {
         let instance = Value::Instance(Rc::new(Instance {
             class,
             fields: None,
+            container,
         }));
         if let Some(ctor) = super::interp::constructor(class) {
             for param in &ctor.params.items {
@@ -291,7 +298,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         &param.decorators,
                         param.type_annotation.as_deref(),
                         class,
-                        into,
+                        container.then_some(into),
                         false,
                     );
                     if self.value_reaches_db(&v) {
@@ -304,8 +311,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
             match element {
                 ClassElement::PropertyDefinition(p) => {
                     if let Some(ty) = &p.type_annotation {
-                        let v =
-                            self.injected(class.file, &p.decorators, Some(ty), class, into, true);
+                        let v = self.injected(
+                            class.file,
+                            &p.decorators,
+                            Some(ty),
+                            class,
+                            container.then_some(into),
+                            true,
+                        );
                         if self.value_reaches_db(&v) {
                             return true;
                         }
@@ -329,7 +342,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         match self.super_class(class) {
-            Some(parent) => self.class_reaches_db(parent, into),
+            Some(parent) => self.class_reaches_db(parent, into, container),
             None => false,
         }
     }
@@ -347,6 +360,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let mut out = vec![Value::Instance(Rc::new(Instance {
             class,
             fields: None,
+            container: true,
         }))];
         for file in 0..self.p.files.len() {
             for c in super::top_level_classes(self.p, file) {
@@ -360,6 +374,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         out.push(Value::Instance(Rc::new(Instance {
                             class: cref,
                             fields: None,
+                            container: true,
                         })));
                         break;
                     }
@@ -635,6 +650,7 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
                     let inst = Value::Instance(Rc::new(Instance {
                         class: parent,
                         fields: None,
+                        container: false,
                     }));
                     self.mark_value(&inst);
                 }
