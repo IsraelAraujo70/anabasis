@@ -233,6 +233,10 @@ rules above with these changes.
   and the model would show changes the code cannot make: in case 35 the
   fixed retry asks `cancellations: 0`, and without the field a cancelled job
   could be retried. A test in an `if` on such a field still stays opaque.
+  Such a field is often a counter (an optimistic-lock `version`) and may
+  leave the range, where the model stops following a run: then the
+  promise is checked again without the fields only filters brought in, as
+  if those filters were not there, and the report says so.
 
 ### Steps and history
 
@@ -268,10 +272,12 @@ moments up to the one the outer looks at. The model adds one boolean per
   through in several, each one a moment of the history. No rule of its own
   is needed (one was tried, and no model told it apart);
 - a row that stops existing keeps its history if it is made again. Today
-  only code the extractor cannot follow removes a row, and that code may
-  then set any status with any history, so no model can tell. When a
-  `delete` operation enters the IR, the history must start again at the
-  create that follows it;
+  only code the extractor cannot follow removes a row, and that code can
+  run from any state, the first one included, where the history is empty:
+  whatever it would do to a fresh row it does there, so the verdicts are
+  the same (the place a finding is reported may differ). When a `delete`
+  operation enters the IR, the history must start again at the create
+  that follows it;
 - a write and its rollback, or two writes in one transaction, are not
   moments: only committed rows are, as for every user promise. A status a
   transaction writes and overwrites before it commits was never stored.

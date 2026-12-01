@@ -334,15 +334,37 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
     let start = Instant::now();
     let entity = slice.entity();
     if let (Some(promise), Some(values)) = (slice.promise(), slice.values) {
-        let model = model::compile(
+        let mut model = model::compile(
             &slice.ir,
             entity,
             slice.instances,
             values,
             Target::Promise(promise),
         );
-        let exploration = run::explore(&model, dir, checker)
+        let mut exploration = run::explore(&model, dir, checker)
             .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
+        // A field only a filter brought in (a version counter) may leave the
+        // range, and a value out of the range is not followed: the steps
+        // after it would be lost. Then the promise is checked again without
+        // those fields, as if their filters were not there, which only adds
+        // behaviours.
+        let mut wider = None;
+        let left_range = exploration
+            .found
+            .iter()
+            .any(|f| f.event.kind == tla::EventKind::Bound);
+        if left_range && !model.sliced.is_empty() {
+            wider = Some(model.sliced.clone());
+            model = model::compile_named_only(
+                &slice.ir,
+                entity,
+                slice.instances,
+                values,
+                Target::Promise(promise),
+            );
+            exploration = run::explore(&model, dir, checker)
+                .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
+        }
         // No state at all: no row in the range keeps the promise, so nothing
         // was checked. Never a pass.
         if exploration.distinct == 0 {
@@ -355,12 +377,16 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
                 promise.name
             ));
         }
-        return Ok(SliceReport::Promise(report::promise_report(
-            promise,
-            &model,
-            &exploration,
-            start.elapsed(),
-        )));
+        let mut report = report::promise_report(promise, &model, &exploration, start.elapsed());
+        if let Some(fields) = wider {
+            report.notes.push(format!(
+                "a value left the range {}..{} with {} in the model, which the promise does not name (a filter brought it in): checked again without it, as if the filters on it were not there",
+                model.values.0,
+                model.values.1,
+                fields.join(", ")
+            ));
+        }
+        return Ok(SliceReport::Promise(report));
     }
     let model = model::compile(
         &slice.ir,

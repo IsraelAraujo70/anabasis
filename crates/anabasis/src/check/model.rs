@@ -64,6 +64,9 @@ pub struct Model {
     pub promise: Option<PromiseModel>,
     /// The numeric fields the model tracks (only for a user promise).
     pub nums: Vec<String>,
+    /// Of those, the ones the promise does not name: a filter of a write it
+    /// depends on brought them in.
+    pub sliced: Vec<String>,
     /// The range values take: the declared one, widened to every literal of
     /// the model and its promise (and one past it), within a limit.
     pub values: (i64, i64),
@@ -396,11 +399,48 @@ pub fn compile(
     values: (i64, i64),
     target: Target<'_>,
 ) -> Model {
+    compile_with(ir, entity, instances, values, target, false)
+}
+
+/// The same model, for a user promise, with only the fields it names: the
+/// fields only a filter brings in (see `promise_fields`) are left out, and
+/// those filters with them, which only adds behaviours.
+pub fn compile_named_only(
+    ir: &Ir,
+    entity: &Entity,
+    instances: u32,
+    values: (i64, i64),
+    target: Target<'_>,
+) -> Model {
+    compile_with(ir, entity, instances, values, target, true)
+}
+
+fn compile_with(
+    ir: &Ir,
+    entity: &Entity,
+    instances: u32,
+    values: (i64, i64),
+    target: Target<'_>,
+    named_only: bool,
+) -> Model {
     let status_field = entity.status.as_ref().map(|s| s.field.clone());
+    let mut sliced = Vec::new();
     let (promise, nums) = match target {
         Target::Status => (None, Vec::new()),
         Target::Promise(p) => {
-            let named = promise_fields(ir, entity, p);
+            let mut own = BTreeSet::new();
+            p.holds.fields(&mut own);
+            let named = if named_only {
+                own.clone()
+            } else {
+                promise_fields(ir, entity, p)
+            };
+            sliced = entity
+                .fields
+                .iter()
+                .filter(|f| named.contains(&f.name) && !own.contains(&f.name))
+                .map(|f| f.name.clone())
+                .collect();
             let nums = entity
                 .fields
                 .iter()
@@ -526,6 +566,7 @@ pub fn compile(
         entity: entity.name.clone(),
         promise,
         nums,
+        sliced,
         values,
         beyond,
         has_inputs,

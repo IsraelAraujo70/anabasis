@@ -1311,6 +1311,15 @@ fn holds_on_an_unchanged_row(e: &Expr) -> bool {
                 let (l, r) = (same(left), same(right));
                 if l == r {
                     B::Const(matches!(op, CmpOp::Eq | CmpOp::Le | CmpOp::Ge))
+                } else if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                    // `a !== b` is `!(a === b)`, and `a === b` is `b === a`.
+                    let (l, r) = if l <= r { (l, r) } else { (r, l) };
+                    let eq = var(atoms, Atom::Cmp(l, CmpOp::Eq, r));
+                    if *op == CmpOp::Ne {
+                        B::Not(Box::new(eq))
+                    } else {
+                        eq
+                    }
                 } else {
                     var(atoms, Atom::Cmp(l, *op, r))
                 }

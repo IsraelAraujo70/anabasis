@@ -159,7 +159,7 @@ criterion.
    with no status enum: `status` is `null` and `states` is empty, and the five
    built-in promises do not apply to it.
 3. **`fields` on every entity**: the `Int` fields some promise names (and,
-   since v5, those a write's filter tests when the write changes what a
+   since v6, those a write's filter tests when the write changes what a
    promise names). Only these numbers are in the IR. A write that touches one of them (and not the
    status) is a `write` with no `to`; a create says the value of each.
 4. **Integers in conditions and filters.** A comparison of integers the IR

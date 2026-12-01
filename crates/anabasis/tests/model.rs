@@ -2604,3 +2604,43 @@ fn havoc_may_pass_through_any_row() {
         check::report::render(&report)
     );
 }
+
+/// A field only a filter brings in (an optimistic-lock counter the promise
+/// does not name) may leave the range before the step that breaks the
+/// promise: the promise is then checked without it, and the violation four
+/// counted writes away is still found.
+#[test]
+fn a_filter_field_that_leaves_the_range_does_not_hide_a_violation() {
+    let counted = |from: &str, to: &str, line: u32| {
+        job_write(
+            &[from],
+            to,
+            json!([{"field": "cancellations", "op": ">=", "value": 0}]),
+            json!({"cancellations": {"add": 1}}),
+            line,
+        )
+    };
+    let processes = vec![
+        job_processes(false).remove(0),
+        process("Job.a", 10, vec![counted("QUEUED", "RUNNING", 11)]),
+        process("Job.b", 20, vec![counted("RUNNING", "RETRY", 21)]),
+        process("Job.c", 30, vec![counted("RETRY", "FAILED", 31)]),
+        process("Job.d", 40, vec![counted("FAILED", "DONE", 41)]),
+    ];
+    let never_done = json!({"name": "never-done", "entity": "Job", "at": "anabasis.promises.ts:1:1",
+        "holds": {"not": status_is(None, "DONE")}});
+    let (report, s) = user_check(&job(vec![never_done], processes));
+    let text = check::report::render(&report);
+    assert_eq!(
+        verdict_of(&s, "never-done"),
+        (Verdict::Violated, vec![41]),
+        "{text}"
+    );
+    assert!(
+        report.promises[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("checked again without it")),
+        "{text}"
+    );
+}

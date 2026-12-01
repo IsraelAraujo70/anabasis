@@ -279,7 +279,8 @@ fn the_subset_is_accepted() {
             "{HEADER}promise<Stock>('a', (s) => !(s.units < -1) && (s.units <= 100 || 3 > s.units));\n\
              promise<Order>('b', (o) => o.status !== 'PAID' || o.status === 'OPEN');\n\
              step<Order>('c', (b, a, ever) => b.status === a.status || !ever((p) => p.status === 'PAID'));\n\
-             promise<Order>('d', (o, ever) => !ever((p) => p.status !== 'OPEN' && ever((q) => q.status === 'OPEN')));\n"
+             promise<Order>('d', (o, ever) => !ever((p) => p.status !== 'OPEN' && ever((q) => q.status === 'OPEN')));\n\
+             step<Order>('e', (b, a) => b.status === 'PAID' || a.status !== 'PAID');\n"
         ),
     );
     let step = serde_json::to_value(ir_promise_of(&dir, "c")).expect("JSON");
@@ -301,7 +302,7 @@ fn the_subset_is_accepted() {
     );
     let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
     let names: Vec<&str> = ir.promises.iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(names, ["a", "b", "c", "d"]);
+    assert_eq!(names, ["a", "b", "c", "d", "e"]);
     assert_eq!(
         serde_json::to_value(&ir.promises[0].holds).expect("JSON"),
         serde_json::json!({"and": [
