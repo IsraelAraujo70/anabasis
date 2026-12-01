@@ -85,7 +85,9 @@ pub(crate) struct Frame<'a> {
     /// The function this frame runs, to stop at recursion.
     pub func: usize,
     /// Enclosing switches and loops: (exit id, is a loop).
-    pub breakables: Vec<(ExitId, bool)>,
+    /// Where `break` and `continue` go: the exit, whether it is a loop,
+    /// and the label of the statement, if any.
+    pub breakables: Vec<(ExitId, bool, Option<String>)>,
     /// The class that declares the running method, for `super`.
     pub home: Option<ClassRef<'a>>,
 }
@@ -129,6 +131,8 @@ pub(crate) struct Extractor<'p, 'a> {
     pub awaited: bool,
     /// The keys the run is split on, and what each branch chose (`lookup`).
     pub(crate) choices: lookup::Choices,
+    /// The label of the loop or switch about to run (`outer: for ...`).
+    pub label: Option<String>,
 }
 
 pub fn extract(project: &Project<'_>, promises: &Promises) -> Result<Ir, miette::Report> {
@@ -241,6 +245,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             pending_name: None,
             awaited: false,
             choices: lookup::Choices::default(),
+            label: None,
         }
     }
 

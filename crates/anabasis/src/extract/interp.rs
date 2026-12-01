@@ -109,20 +109,45 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Statement::SwitchStatement(s) => self.exec_switch(s),
             Statement::ForOfStatement(s) => self.exec_for_of(s),
-            Statement::BreakStatement(_) => {
-                if let Some(&(exit, _)) = self.frame().breakables.last() {
+            Statement::BreakStatement(b) => {
+                let label = b.label.as_ref().map(|l| l.name.as_str());
+                let target = self
+                    .frame()
+                    .breakables
+                    .iter()
+                    .rev()
+                    .find(|(_, _, l)| label.is_none() || l.as_deref() == label);
+                if let Some(&(exit, _, _)) = target {
                     self.emit(IOp::Exit(exit));
                 }
             }
-            Statement::ContinueStatement(_) => {
-                let target = self.frame().breakables.iter().rev().find(|(_, is_loop)| *is_loop);
-                if let Some(&(exit, _)) = target {
+            Statement::ContinueStatement(c) => {
+                let label = c.label.as_ref().map(|l| l.name.as_str());
+                let target = self.frame().breakables.iter().rev().find(|(_, is_loop, l)| {
+                    *is_loop && (label.is_none() || l.as_deref() == label)
+                });
+                if let Some(&(exit, _, _)) = target {
                     self.emit(IOp::Exit(exit));
                 }
             }
-            // Labels only name break/continue targets, which are approximated
-            // by the innermost loop (a loop may stop after any iteration).
-            Statement::LabeledStatement(l) => self.exec(&l.body),
+            // A labeled loop or switch takes the label; any other labeled
+            // statement is a block that `break label` leaves.
+            Statement::LabeledStatement(l) => {
+                let name = l.label.name.as_str().to_owned();
+                match &l.body {
+                    Statement::ForOfStatement(_) | Statement::SwitchStatement(_) => {
+                        self.label = Some(name);
+                        self.exec(&l.body);
+                    }
+                    body => {
+                        let exit = self.fresh_id();
+                        self.frame_mut().breakables.push((exit, false, Some(name)));
+                        let ops = self.capture(|x| x.exec(body));
+                        self.frame_mut().breakables.pop();
+                        self.block.extend(ops::eliminate_exits(ops, exit));
+                    }
+                }
+            }
             Statement::TryStatement(t) => self.exec_try(stmt, t),
             Statement::FunctionDeclaration(_)
             | Statement::EmptyStatement(_)
@@ -201,12 +226,37 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
             BindingPattern::AssignmentPattern(p) => {
-                let value = match value {
-                    Value::Undefined => self.eval(&p.right),
-                    other => other,
-                };
+                let value = self.with_default(value, &p.right);
                 self.bind_pattern(&p.left, value);
             }
+        }
+    }
+
+    /// A parameter or binding with a default: `undefined` takes it; a key
+    /// missing from a table may be `undefined` or not, so it is either, and
+    /// whatever evaluating the default runs may not run.
+    pub(crate) fn with_default(
+        &mut self,
+        value: Value<'a>,
+        default: &'a Expression<'a>,
+    ) -> Value<'a> {
+        match value {
+            Value::Undefined => self.eval(default),
+            Value::Missing => {
+                let mut taken = Value::Unknown;
+                let ops = self.capture(|x| taken = x.eval(default));
+                if !ops.is_empty() {
+                    let site = self.site(default.span());
+                    self.emit(IOp::If {
+                        cond: ICond::Opaque,
+                        site,
+                        then: ops,
+                        otherwise: Vec::new(),
+                    });
+                }
+                self.merge(taken, Value::Missing)
+            }
+            other => other,
         }
     }
 
@@ -334,9 +384,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn exec_switch(&mut self, s: &'a SwitchStatement<'a>) {
+        let label = self.label.take();
         let disc = self.eval(&s.discriminant);
         let exit = self.fresh_id();
-        self.frame_mut().breakables.push((exit, false));
+        self.frame_mut().breakables.push((exit, false, label));
         let mut arms = Vec::new();
         for i in 0..s.cases.len() {
             let case = &s.cases[i];
@@ -372,6 +423,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn exec_for_of(&mut self, s: &'a ForOfStatement<'a>) {
+        let label = self.label.take();
         let source = self.eval(&s.right);
         // A constant array: one body per element, in order. A `break` or
         // `continue` ends its iteration, and the iterations after it may run
@@ -385,7 +437,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             for item in items.iter() {
                 self.bind_pattern(&d.id, item.clone());
                 let exit = self.fresh_id();
-                self.frame_mut().breakables.push((exit, true));
+                self.frame_mut()
+                    .breakables
+                    .push((exit, true, label.clone()));
                 let body = self.capture(|x| x.exec(&s.body));
                 self.frame_mut().breakables.pop();
                 iterations.push((body, exit));
@@ -443,7 +497,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.bind_pattern(pattern, element);
         }
         let exit = self.fresh_id();
-        self.frame_mut().breakables.push((exit, true));
+        self.frame_mut().breakables.push((exit, true, label));
         let body = self.capture(|x| x.exec(&s.body));
         self.frame_mut().breakables.pop();
         let body = ops::eliminate_exits(body, exit);
@@ -2074,10 +2128,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         for (i, param) in params.items.iter().enumerate() {
             let mut value = args.get(i).cloned().unwrap_or(Value::Undefined);
-            if matches!(value, Value::Undefined)
-                && let Some(init) = &param.initializer
-            {
-                value = self.eval(init);
+            if let Some(init) = &param.initializer {
+                value = self.with_default(value, init);
             }
             if let Some(id) = param.pattern.get_binding_identifier()
                 && let Some(symbol) = id.symbol_id.get()
