@@ -1,7 +1,7 @@
 # Changelog
 
-What changed in anabasis, newest first. Nothing is released yet: every
-entry below is on `main`, grouped by milestone, with its pull request. The
+What changed in anabasis, newest first, grouped by milestone, with its pull
+request. The
 output formats and their versions are in [`docs/formats.md`](docs/formats.md);
 a change to a format's version is always listed here, under **Formats**.
 
@@ -11,7 +11,7 @@ a change to a format's version is always listed here, under **Formats**.
 
 **Formats**
 
-- Check report **v4** (was 3, from #24): a new field, `not_selected`, lists
+- Check report **v4** (3 in 0.7.0): a new field, `not_selected`, lists
   the slices `check --entity` left out (absent when empty). A watch line
   keeps `watch`: **1**; its report says `check`: **4**.
 
@@ -27,6 +27,13 @@ a change to a format's version is always listed here, under **Formats**.
   its target; [`docs/field-test/`](docs/field-test/) reruns it from
   scratch, and `examples/check_ir` checks an IR from a file for its
   diagnostic.
+
+## 0.7.0
+
+First published release: prebuilt binaries on GitHub Releases, `cargo install
+anabasis`, and `npm install anabasis`. Everything below this heading up to
+the first milestone is in it. 0.x: the formats are versioned, but the
+command line may still change before 1.0.
 
 ### v1.x, refinement (#24)
 
