@@ -1,0 +1,207 @@
+{
+  "ir": 14,
+  "entities": [
+    {
+      "name": "Payment",
+      "status": {
+        "field": "status",
+        "enum": "PaymentStatus",
+        "at": "prisma/schema.prisma:22:3"
+      },
+      "states": [
+        {
+          "name": "PENDING",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "CAPTURED",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "FAILED",
+          "at": "prisma/schema.prisma:13:3"
+        }
+      ],
+      "default": "PENDING",
+      "terminal": [
+        "CAPTURED",
+        "FAILED"
+      ],
+      "generated": [
+        "id"
+      ]
+    },
+    {
+      "name": "Refund",
+      "status": null,
+      "states": [],
+      "default": null,
+      "terminal": [],
+      "generated": [
+        "id"
+      ],
+      "keys": [
+        [
+          "paymentId"
+        ]
+      ],
+      "relations": [
+        {
+          "field": "paymentId",
+          "entity": "Payment",
+          "references": "id",
+          "at": "prisma/schema.prisma:32:3"
+        }
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "PaymentsController.start",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /payments"
+      },
+      "at": "src/payments/payments.controller.ts:14:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Payment",
+          "status": {
+            "default": true
+          },
+          "at": "src/payments/payments.service.ts:11:12",
+          "via": [
+            "src/payments/payments.controller.ts:15:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ProviderWebhookController.handle",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /webhooks/provider"
+      },
+      "at": "src/payments/provider-webhook.controller.ts:19:3",
+      "body": [
+        {
+          "op": "if",
+          "cond": "opaque",
+          "at": "src/payments/provider-webhook.controller.ts:20:5",
+          "then": [
+            {
+              "op": "write",
+              "entity": "Payment",
+              "row": {
+                "id": "event.paymentId"
+              },
+              "where": {
+                "in": [
+                  "PENDING"
+                ]
+              },
+              "to": "CAPTURED",
+              "on_no_match": "noop",
+              "at": "src/payments/payments.service.ts:15:12",
+              "via": [
+                "src/payments/provider-webhook.controller.ts:21:13"
+              ]
+            }
+          ],
+          "else": [
+            {
+              "op": "transaction",
+              "isolation": "read_committed",
+              "at": "src/payments/payments.service.ts:25:12",
+              "via": [
+                "src/payments/provider-webhook.controller.ts:23:13"
+              ],
+              "body": [
+                {
+                  "op": "write",
+                  "entity": "Payment",
+                  "row": {
+                    "id": "event.paymentId"
+                  },
+                  "where": {
+                    "in": [
+                      "PENDING"
+                    ]
+                  },
+                  "to": "FAILED",
+                  "on_no_match": "noop",
+                  "bind": "failed",
+                  "at": "src/payments/payments.service.ts:26:28",
+                  "via": [
+                    "src/payments/provider-webhook.controller.ts:23:13"
+                  ]
+                },
+                {
+                  "op": "if",
+                  "cond": {
+                    "matched": "failed"
+                  },
+                  "at": "src/payments/payments.service.ts:30:7",
+                  "via": [
+                    "src/payments/provider-webhook.controller.ts:23:13"
+                  ],
+                  "then": [
+                    {
+                      "op": "create",
+                      "entity": "Refund",
+                      "status": {
+                        "default": true
+                      },
+                      "set": {
+                        "paymentId": "event.paymentId"
+                      },
+                      "at": "src/payments/payments.service.ts:31:13",
+                      "via": [
+                        "src/payments/provider-webhook.controller.ts:23:13"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "promises": [
+    {
+      "name": "failed-payment-is-refunded",
+      "entity": "Payment",
+      "at": "anabasis.promises.ts:9:1",
+      "holds": {
+        "or": [
+          {
+            "cmp": [
+              {
+                "field": "status"
+              },
+              "!=",
+              "FAILED"
+            ]
+          },
+          {
+            "cmp": [
+              {
+                "count": {
+                  "entity": "Refund",
+                  "field": "paymentId"
+                }
+              },
+              ">=",
+              1
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "uncovered": []
+}

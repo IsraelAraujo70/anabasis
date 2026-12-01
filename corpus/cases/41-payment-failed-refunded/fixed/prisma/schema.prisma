@@ -1,0 +1,35 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum PaymentStatus {
+  PENDING
+  CAPTURED
+  FAILED
+}
+
+/// The customer's store credit is held when a payment starts; the provider
+/// then captures it or declines.
+model Payment {
+  id          String        @id @default(uuid())
+  orderRef    String
+  amountCents Int
+  status      PaymentStatus @default(PENDING)
+  refund      Refund?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+}
+
+/// Gives a declined payment's held credit back: a payout job credits the
+/// payment's amount for each of these.
+model Refund {
+  id        String   @id @default(uuid())
+  paymentId String   @unique
+  payment   Payment  @relation(fields: [paymentId], references: [id])
+  createdAt DateTime @default(now())
+}

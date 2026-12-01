@@ -430,6 +430,10 @@ neutral domain.
 - Outbox causality and external calls as events (#45, with #22); time and
   leases (#46, done).
 - A baseline of known findings, so CI fails only on new ones (#47).
+- Liveness promises (#26): answered, they are `promise`s on the committed
+  row until repairs can be certain ([why](model.md#promises-about-what-happens-later));
+  corpus case `41-payment-failed-refunded` kills a run between two
+  autocommit writes on Postgres.
 
 Done when: every issue of the milestone is closed, the corpus stays at zero
 false alarms, and everystate and TLC agree on every model.
@@ -1206,7 +1210,10 @@ Each needs a corpus case and its own plan before work starts.
 
 - Refinement against a spec of intent: a person writes a small spec; the
   checker proves every behaviour of the extracted model is allowed by it.
-- Liveness promises ("a PENDING payment is eventually settled or failed").
+- Liveness promises that credit repairs ("a PENDING payment is eventually
+  settled or failed" by a reconciler): need certain repairs first, exact
+  reads and writes in one-row models and declared retries (#86)
+  ([why](model.md#promises-about-what-happens-later)).
 
 ## Open questions for the maintainer
 

@@ -1,5 +1,5 @@
 export { databaseName, databaseUrl } from './db.js';
-export { Interleaver, isQuery, outcome, settledOrBlocked, untilHeld } from './interleave.js';
+export { Crash, Interleaver, isQuery, outcome, settledOrBlocked, untilHeld } from './interleave.js';
 export type { Outcome, Pause, QueryEvent } from './interleave.js';
 export { compile } from './nest.js';
 export type { App } from './nest.js';
