@@ -498,10 +498,15 @@ fn check_slices(
     // files: then one at a time.
     let mut modules = BTreeSet::new();
     let distinct = slices.iter().all(|slice| {
-        modules.insert(tla::module_name_of(
-            &slice.entity().name,
-            slice.promise().map(|p| p.name.as_str()),
-        ))
+        // Lowercase: on a filesystem that ignores case, two names that
+        // differ only in case are one file.
+        modules.insert(
+            tla::module_name_of(
+                &slice.entity().name,
+                slice.promise().map(|p| p.name.as_str()),
+            )
+            .to_ascii_lowercase(),
+        )
     });
     let threads = if distinct { jobs(cores) } else { 1 }
         .min(slices.len())

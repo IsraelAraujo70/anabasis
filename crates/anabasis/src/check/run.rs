@@ -1,8 +1,8 @@
-//! Runs a model checker once on a generated model.
-//!
-//! The run explores the whole state space. A step that is the first to do
-//! an event prints it with the states that led to it (`docs/model.md`,
-//! "Running the checker"); this module reads those back.
+//! Runs a model checker on a generated model: a probe that stops at the
+//! first event, and when there is one, a run that explores the whole state
+//! space where a step that is the first to do an event prints it with the
+//! states that led to it (`docs/model.md`, "Running the checker"); this
+//! module reads those back.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -79,6 +79,8 @@ struct Outcome {
     /// What the checker printed: the events and their traces.
     stdout: String,
     distinct: u64,
+    /// `NoEvent` failed ([`tla::Pass::Probe`]).
+    violated: bool,
 }
 
 /// The memory one checker may take: TLC's heap is three quarters of it, and
@@ -97,8 +99,10 @@ impl std::fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
-/// Writes the model into `dir` and runs `checker` on it once, with up to
-/// `workers` threads (everystate; TLC runs on one).
+/// Writes the model into `dir` and runs `checker` on it, with up to
+/// `workers` threads (everystate; TLC runs on one): for a user promise, a
+/// probe that stops at the first event, and only when it found one (always,
+/// for an entity), the run that reports them all ([`tla::Pass`]).
 pub fn explore(
     model: &Model,
     dir: &Path,
@@ -106,17 +110,43 @@ pub fn explore(
     workers: usize,
 ) -> Result<Exploration, RunError> {
     let name = tla::module_name(model);
-    let write = |file: String, text: String| {
-        fs::write(dir.join(&file), text).map_err(|e| RunError(format!("{file}: {e}")))
+    let write = |pass: tla::Pass| -> Result<(), RunError> {
+        for (file, text) in [
+            (format!("{name}.tla"), tla::spec(model, pass)),
+            (format!("{name}.cfg"), tla::cfg(model, pass)),
+        ] {
+            fs::write(dir.join(&file), text).map_err(|e| RunError(format!("{file}: {e}")))?;
+        }
+        Ok(())
     };
-    write(format!("{name}.tla"), tla::spec(model))?;
-    write(format!("{name}.cfg"), tla::cfg(model))?;
+    // A model of an entity's built-in promises always has events (the
+    // statuses it reaches): no probe.
+    let mut runs = 0;
+    if model.promise.is_some() {
+        write(tla::Pass::Probe)?;
+        let probe = run(checker, dir, &name, workers)?;
+        runs += 1;
+        if !probe.violated {
+            return Ok(Exploration {
+                found: Vec::new(),
+                runs,
+                distinct: probe.distinct,
+            });
+        }
+    }
+    write(tla::Pass::Report)?;
     let outcome = run(checker, dir, &name, workers)?;
     let found = found(&outcome.stdout, &tla::trace_vars(model))
         .map_err(|e| RunError(format!("{name}: {e}\n{}", outcome.stdout)))?;
+    if runs == 1 && found.is_empty() {
+        return Err(RunError(format!(
+            "{name}: the probe found an event and the full run printed none\n{}",
+            outcome.stdout
+        )));
+    }
     Ok(Exploration {
         found,
-        runs: 1,
+        runs: runs + 1,
         distinct: outcome.distinct,
     })
 }
@@ -231,13 +261,19 @@ fn everystate(bin: &Path, dir: &Path, name: &str, workers: usize) -> Result<Outc
     let last = stdout.trim_end().lines().last().unwrap_or("");
     let json: serde_json::Value = serde_json::from_str(last)
         .map_err(|e| fail(&format!("not the JSON it should print ({e})")))?;
-    match json.get("status").and_then(|s| s.as_str()) {
-        Some("ok") => Ok(Outcome {
-            distinct: json.get("distinct").and_then(|d| d.as_u64()).unwrap_or(0),
-            stdout,
-        }),
-        other => Err(fail(&format!("unexpected status {other:?}"))),
-    }
+    let distinct = json.get("distinct").and_then(|d| d.as_u64()).unwrap_or(0);
+    let violated = match json.get("status").and_then(|s| s.as_str()) {
+        Some("ok") => false,
+        Some("invariant") if json.get("name").and_then(|n| n.as_str()) == Some(tla::NO_EVENT) => {
+            true
+        }
+        other => return Err(fail(&format!("unexpected status {other:?}"))),
+    };
+    Ok(Outcome {
+        stdout,
+        distinct,
+        violated,
+    })
 }
 
 fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunError> {
@@ -273,9 +309,11 @@ fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunEr
     let _ = fs::remove_dir_all(&meta);
     let _ = fs::remove_dir_all(&tmp);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    if !stdout.contains("Model checking completed. No error has been found.") {
+    let violated = stdout.contains(&format!("Error: Invariant {} is violated.", tla::NO_EVENT));
+    if !violated && !stdout.contains("Model checking completed. No error has been found.") {
         return Err(RunError(format!(
-            "TLC on {name}: no complete run\n{stdout}\n{}",
+            "TLC on {name}: neither a complete run nor `{}`\n{stdout}\n{}",
+            tla::NO_EVENT,
             String::from_utf8_lossy(&out.stderr)
         )));
     }
@@ -286,7 +324,11 @@ fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunEr
             rest.split(' ').next()?.parse().ok()
         })
         .unwrap_or(0);
-    Ok(Outcome { stdout, distinct })
+    Ok(Outcome {
+        stdout,
+        distinct,
+        violated,
+    })
 }
 
 #[cfg(test)]
@@ -321,7 +363,7 @@ mod tests {
                     )
                 })
                 .collect();
-            let spec = tla::spec(model)
+            let spec = tla::spec(model, tla::Pass::Report)
                 .replacen(
                     "ASSUME TLCSet(1, {})",
                     &format!(
@@ -346,7 +388,11 @@ mod tests {
                 "{name}: the loop's spec"
             );
             fs::write(dir.join(format!("{name}.tla")), spec).unwrap();
-            fs::write(dir.join(format!("{name}.cfg")), tla::cfg(model)).unwrap();
+            fs::write(
+                dir.join(format!("{name}.cfg")),
+                tla::cfg(model, tla::Pass::Report),
+            )
+            .unwrap();
             let out = run(checker, dir, &name, 1).unwrap_or_else(|e| panic!("{e}"));
             let new = found(&out.stdout, &tla::trace_vars(model)).unwrap();
             if new.is_empty() {

@@ -21,6 +21,8 @@ use super::model::{
 };
 use crate::ir::{AFTER, BEFORE, CmpOp, Expr, LeaseKind, PromiseKind, Term};
 
+/// The invariant of [`Pass::Probe`]: no step does an event.
+pub const NO_EVENT: &str = "NoEvent";
 /// The action constraint that prints what a step is the first to do.
 pub const REPORT: &str = "Report";
 /// The first value of every tuple [`REPORT`] prints.
@@ -120,7 +122,7 @@ fn set<S: AsRef<str>>(items: &[S]) -> String {
     format!("{{{}}}", items.join(", "))
 }
 
-pub fn cfg(model: &Model) -> String {
+pub fn cfg(model: &Model, pass: Pass) -> String {
     let mut out = String::new();
     let values = model_values(model, false);
     if !values.is_empty() {
@@ -129,7 +131,11 @@ pub fn cfg(model: &Model) -> String {
     }
     let _ = writeln!(
         out,
-        "SPECIFICATION Spec\nACTION_CONSTRAINT {REPORT}\nVIEW Fingerprint\nCHECK_DEADLOCK FALSE"
+        "SPECIFICATION Spec\n{}\nVIEW Fingerprint\nCHECK_DEADLOCK FALSE",
+        match pass {
+            Pass::Probe => format!("INVARIANT {NO_EVENT}"),
+            Pass::Report => format!("ACTION_CONSTRAINT {REPORT}"),
+        }
     );
     // With no process and one row there is nothing to permute: `Sym` is
     // empty, which TLC rejects.
@@ -573,9 +579,19 @@ pub fn pc_name(node: Option<usize>) -> String {
     }
 }
 
+/// The two runs of `check` on a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pass {
+    /// Stops at the first event (`NoEvent`, with `event` in the
+    /// fingerprint): a model with none is done after it, on every core.
+    Probe,
+    /// Explores everything and prints every event with its trace (`Report`).
+    Report,
+}
+
 /// The module `check` runs.
-pub fn spec(model: &Model) -> String {
-    spec_with(model, false)
+pub fn spec(model: &Model, pass: Pass) -> String {
+    spec_with(model, false, pass)
 }
 
 /// The configuration `conform` runs the observing module with: no action
@@ -593,7 +609,7 @@ pub fn conform_cfg() -> String {
 /// start in any state, absent included, because a trace may start from a
 /// row the test made outside the code.
 pub fn conform_spec(model: &Model) -> String {
-    spec_with(model, true)
+    spec_with(model, true, Pass::Probe)
 }
 
 pub fn outcome_tag(outcome: Outcome) -> &'static str {
@@ -606,7 +622,8 @@ pub fn outcome_tag(outcome: Outcome) -> &'static str {
     }
 }
 
-fn spec_with(model: &Model, observe: bool) -> String {
+fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
+    let report = !observe && pass == Pass::Report;
     let mut out = String::new();
     let name = module_name(model);
     let multi = model.multi();
@@ -761,7 +778,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
     }
     out.push('\n');
     let vars = trace_vars(model);
-    if observe {
+    if !report {
         let _ = writeln!(out, "VARIABLES {}", vars.join(", "));
         let _ = writeln!(out, "vars == <<{}>>", vars.join(", "));
     } else {
@@ -776,11 +793,16 @@ fn spec_with(model: &Model, observe: bool) -> String {
     let fingerprint: Vec<&str> = vars
         .iter()
         .map(String::as_str)
-        .filter(|v| *v != "step" && *v != "event")
+        .filter(|v| *v != "step" && (*v != "event" || !report))
         .collect();
     let _ = writeln!(
         out,
-        "\\* Every variable but `step`, which only says which action ran, `event`, which only says what the step did, and `trail`.\nFingerprint == <<{}>>",
+        "\\* Every variable but `step`, which only says which action ran{}.\nFingerprint == <<{}>>",
+        if report {
+            ", `event`, which only says what the step did, and `trail`"
+        } else {
+            ""
+        },
         fingerprint.join(", ")
     );
     out.push('\n');
@@ -1332,6 +1354,11 @@ fn spec_with(model: &Model, observe: bool) -> String {
     }
     if observe {
         let _ = writeln!(out, "\nSpec == Init /\\ [][Next]_vars");
+    } else if !report {
+        let _ = writeln!(
+            out,
+            "\nSpec == Init /\\ [][Next]_vars\n{NO_EVENT} == event = {{}}"
+        );
     } else {
         let _ = writeln!(
             out,
