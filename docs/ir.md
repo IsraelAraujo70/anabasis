@@ -331,8 +331,10 @@ access throws, which ends the same way for the guard).
 ### Constant tables
 
 A module-level object whose values are plain data (strings, numbers,
-booleans, and arrays and objects of them) and that nothing changes, directly
-or through an alias of one of its arrays, is a table: `OUTCOME_STATUS`,
+booleans, and arrays and objects of them) and that nothing changes, directly,
+through a local alias of one of its arrays, or through a callback that
+receives one (`forEach`, `map`), is a table (a module-level alias may be
+exported, so it counts as a change): `OUTCOME_STATUS`,
 `NEXT_STEPS`. An index by a literal or an enum member folds to that key's
 value. An index by a name the IR does not hold (an input, a field of a read)
 splits the rest of the enclosing block on the key: one opaque `if` per key of
@@ -340,17 +342,22 @@ the table, at the index, each branch running the rest of the block with
 every lookup by that same name folded to the key's value. Two tables indexed
 by the same name stay tied, and so does a later test of what they returned.
 A TypeScript type is no promise at run time, so one more branch takes a key
-the table lacks, where the lookup is `undefined` (and Prisma leaves a field
-set to `undefined` alone: that write has no `to`). Only a key the database
-guarantees goes without it: a required status, or a required enum field of
-a read, whose every value the table has. That trusts the code to
-type-check: a read whose `select` leaves the field out cannot name it.
+the table lacks. There the lookup is `undefined`, or a member of
+`Object.prototype` when the key is `constructor` or `toString`: never one of
+the table's values, but not surely `undefined` either, so a test against
+`undefined` is opaque. Prisma leaves a field set to `undefined` alone (that
+write has no `to`) and rejects a function, which fails the statement, a
+failure the model already has. Only a key the database guarantees goes
+without that branch: a required status, or a required enum field, of a read
+with no `select` or `omit`, whose every value the table has. A binding that
+outlives the split block (a `var`) is afterwards any of the values the
+branches left it.
 
 On the way, an equality of two constants (`"DONE" === "DONE"`, `undefined
 === "DONE"`) is decided, and an `if` or `?:` on it runs one side only; a
-`for ... of` over a constant array runs its body once per element (a `break`
-or `continue` ends its own iteration only, which allows more runs than the
-code has). Splits nest at most three deep, on tables of at most sixteen keys,
+`for ... of` over a constant array runs its body once per element; after
+an iteration that may `break` or `continue`, the rest of the loop is under an
+opaque `if` (it may run or not: more runs than the code has, never fewer). Splits nest at most three deep, on tables of at most sixteen keys,
 and an unrolled array has at most sixteen elements; past that, or on a
 table the extractor does not trust, the lookup is an unknown value, with the
 `uncovered` entry that brings.
