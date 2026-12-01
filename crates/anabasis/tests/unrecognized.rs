@@ -54,6 +54,12 @@ fn memory_fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/memory-writes")
 }
 
+/// Lists handed to project code that reads, changes or keeps them, in a
+/// project that writes no status in memory (#36).
+fn escape_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/escape")
+}
+
 /// `(file, line)` of every marker in the fixture's sources.
 fn markers(root: &Path) -> BTreeMap<(String, u32), Expect> {
     let mut out = BTreeMap::new();
@@ -261,6 +267,7 @@ fn ops_by_line(ops: &[Op], out: &mut BTreeMap<(String, u32), Vec<serde_json::Val
 fn guards_filters_and_rows_are_never_stronger_than_the_code() {
     check_expectations(&fixture(), 14);
     check_expectations(&memory_fixture(), 4);
+    check_expectations(&escape_fixture(), 24);
     check_expectations(&values_fixture(), 2);
     check_expectations(&times_fixture(), 5);
     check_expectations(&updated_at_fixture(), 4);

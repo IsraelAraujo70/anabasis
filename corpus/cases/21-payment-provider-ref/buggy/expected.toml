@@ -1,0 +1,35 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+The webhook finds the payment by the id `submit` already had, so `charge.succeeded` can land while `submit` waits on the provider (SUBMITTING -> PAID). `submit` then records the provider's ref and writes PROCESSING over PAID: its filter only keeps a FAILED payment."""
+[[promises.terminal-is-final.at]]
+file = "src/payments/payments.service.ts"
+line = 29
+snippet = "await this.prisma.payment.updateMany({"
+transitions = ["PAID -> PROCESSING"]
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = "`submit` last wrote SUBMITTING; the webhook moved the payment on before `submit` records the ref."
+[[promises.no-stale-transition.at]]
+file = "src/payments/payments.service.ts"
+line = 29
+snippet = "await this.prisma.payment.updateMany({"
+transitions = ["PAID -> PROCESSING"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
