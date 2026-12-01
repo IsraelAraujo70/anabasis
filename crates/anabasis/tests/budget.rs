@@ -49,6 +49,7 @@ fn check(ir: &Ir, checker: Checker, budget: Budget) -> Report {
             rows: check::DEFAULT_ROWS,
             symmetry: check::DEFAULT_SYMMETRY,
             budget,
+            scope: check::Scope::default(),
             out: None,
         },
     )

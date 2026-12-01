@@ -43,7 +43,20 @@ fn everystate() -> Checker {
     checker
 }
 
-fn run(ir: &Ir, checker: Checker) -> Report {
+/// The scope the project's `anabasis.toml` declares.
+fn scope_of(project: &Project) -> check::Scope {
+    project
+        .config
+        .scope
+        .clone()
+        .map(|v| {
+            v.try_into()
+                .unwrap_or_else(|e| panic!("{}: {e}", project.id()))
+        })
+        .unwrap_or_default()
+}
+
+fn run(ir: &Ir, checker: Checker, scope: check::Scope) -> Report {
     check::check(
         ir,
         &Options {
@@ -53,6 +66,7 @@ fn run(ir: &Ir, checker: Checker) -> Report {
             rows: check::DEFAULT_ROWS,
             symmetry: check::DEFAULT_SYMMETRY,
             budget: check::Budget::HOUR,
+            scope,
             out: None,
         },
     )
@@ -141,7 +155,7 @@ fn every_corpus_project_gets_the_expected_verdict_at_the_expected_places() {
     let checker = everystate();
     let mut failures = Vec::new();
     for project in corpus() {
-        let report = run(&ir_of(&project), checker.clone());
+        let report = run(&ir_of(&project), checker.clone(), scope_of(&project));
         for promise in Promise::ALL {
             let (want, places, exact) = expected(&project, promise);
             let got = to_corpus_verdict(report.verdict(promise));
@@ -191,7 +205,7 @@ fn every_user_promise_gets_the_expected_verdict_at_the_expected_places() {
     let checker = everystate();
     let mut failures = Vec::new();
     for project in corpus() {
-        let report = run(&ir_of(&project), checker.clone());
+        let report = run(&ir_of(&project), checker.clone(), scope_of(&project));
         let got = user_places(&report);
         let want: BTreeMap<String, (anabasis_corpus::Verdict, BTreeSet<String>)> = project
             .expected
@@ -240,7 +254,7 @@ fn every_user_promise_gets_the_expected_verdict_at_the_expected_places() {
 fn counterexamples_end_at_the_offending_write() {
     let checker = everystate();
     for project in corpus() {
-        let report = run(&ir_of(&project), checker.clone());
+        let report = run(&ir_of(&project), checker.clone(), scope_of(&project));
         for entity in &report.entities {
             for p in &entity.promises {
                 for f in &p.findings {
@@ -312,8 +326,8 @@ fn tlc_agrees_with_everystate_on_every_corpus_project() {
                 let (tlc, everystate) = (tlc.clone(), everystate.clone());
                 s.spawn(move || {
                     let ir = ir_of(project);
-                    let a = summary(&run(&ir, everystate));
-                    let b = summary(&run(&ir, tlc));
+                    let a = summary(&run(&ir, everystate, scope_of(project)));
+                    let b = summary(&run(&ir, tlc, scope_of(project)));
                     (project.id(), a, b)
                 })
             })

@@ -1,0 +1,380 @@
+//! The declared scope (#102, `[scope]` in `anabasis.toml`): a check about
+//! some entry points only. It is applied before slicing; every verdict
+//! says what it covers, and an entry point out of scope that a model would
+//! keep is listed, never dropped in silence. No scope, or an empty one,
+//! changes nothing.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anabasis::check::{
+    self, Checker, Options, Pattern, Promise, Report, Scope, TriggerKind, Verdict,
+};
+use anabasis::ir::Ir;
+use common::{BIN, TempDir};
+use serde_json::{Value, json};
+
+fn case(name: &str, variant: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../corpus/cases")
+        .join(name)
+        .join(variant)
+}
+
+fn ir_of(dir: &Path) -> Ir {
+    let path = dir.join("expected-ir.json");
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn run(ir: &Ir, scope: Scope) -> Report {
+    common::require_everystate();
+    check::check(
+        ir,
+        &Options {
+            checker: Checker::everystate(),
+            instances: check::DEFAULT_INSTANCES,
+            values: check::DEFAULT_VALUES,
+            rows: check::DEFAULT_ROWS,
+            symmetry: check::DEFAULT_SYMMETRY,
+            budget: check::Budget::HOUR,
+            scope,
+            out: None,
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn admin_out() -> Scope {
+    Scope {
+        include: vec![],
+        exclude: vec![Pattern::Class("Admin*Controller".into())],
+    }
+}
+
+/// The scope of case 52 is the one its `anabasis.toml` declares.
+#[test]
+fn case_52_declares_the_scope_these_tests_use() {
+    let text = fs::read_to_string(case("52-payment-admin-scope", "fixed").join("anabasis.toml"))
+        .expect("anabasis.toml");
+    let table: toml::Table = toml::from_str(&text).expect("TOML");
+    let scope: Scope = table["scope"].clone().try_into().expect("a scope");
+    assert_eq!(scope, admin_out());
+}
+
+#[test]
+fn the_back_office_breaks_the_fixed_twin_unless_the_scope_leaves_it_out() {
+    let ir = ir_of(&case("52-payment-admin-scope", "fixed"));
+    let whole = run(&ir, Scope::default());
+    assert_eq!(whole.verdict(Promise::TerminalIsFinal), Verdict::Violated);
+    assert_eq!(
+        whole.verdict(Promise::TransitionIsGuarded),
+        Verdict::Violated
+    );
+    assert!(whole.entities.iter().all(|e| e.scope.is_none()));
+
+    let scoped = run(&ir, admin_out());
+    for promise in Promise::ALL {
+        assert_ne!(scoped.verdict(promise), Verdict::Violated, "{promise}");
+    }
+    let scope = scoped.entities[0].scope.as_ref().expect("a scope report");
+    assert_eq!((scope.in_scope, scope.out_of_scope), (4, 2));
+    let excluded: Vec<(&str, bool, String)> = scope
+        .excluded
+        .iter()
+        .map(|x| (x.process.as_str(), x.writes, x.at.to_string()))
+        .collect();
+    assert_eq!(
+        excluded,
+        [(
+            "AdminPaymentsController.overrideStatus",
+            true,
+            "src/admin/admin-payments.controller.ts:18:3".to_owned()
+        )]
+    );
+    let text = check::report::render(&scoped);
+    for line in [
+        "scope: the verdicts are for the 4 entry point(s) in scope; 2 are out of scope",
+        "out of scope, writes rows of this model: AdminPaymentsController.overrideStatus (PATCH /admin/payments/:id/status) at src/admin/admin-payments.controller.ts:18:3",
+    ] {
+        assert!(text.contains(line), "missing `{line}` in\n{text}");
+    }
+}
+
+/// The scope never hides a bug in scope: the buggy twin's webhook still
+/// breaks the promise with the back office left out.
+#[test]
+fn a_bug_in_scope_is_still_found() {
+    let report = run(
+        &ir_of(&case("52-payment-admin-scope", "buggy")),
+        admin_out(),
+    );
+    assert_eq!(report.verdict(Promise::TerminalIsFinal), Verdict::Violated);
+}
+
+/// A user promise's verdict says its scope too, and lists the writers of
+/// the fields it names that the scope left out.
+#[test]
+fn a_user_promise_lists_the_writers_out_of_scope() {
+    let ir = ir_of(&case("08-stock-oversell", "fixed"));
+    let report = run(
+        &ir,
+        Scope {
+            include: vec![],
+            exclude: vec![Pattern::Method("ProductsController.restock".into())],
+        },
+    );
+    let p = &report.promises[0];
+    assert_eq!(p.verdict, Verdict::Holds);
+    let scope = p.scope.as_ref().expect("a scope report");
+    let excluded: Vec<(&str, bool)> = scope
+        .excluded
+        .iter()
+        .map(|x| (x.process.as_str(), x.writes))
+        .collect();
+    assert_eq!(excluded, [("ProductsController.restock", true)]);
+    assert_eq!(
+        scope.in_scope + scope.out_of_scope,
+        ir.processes.len(),
+        "{scope:?}"
+    );
+}
+
+fn at(line: u32) -> String {
+    format!("src/app.ts:{line}:1")
+}
+
+/// `Doc` (OPEN, DONE), written by `close`; `peek` reads it, `report` runs
+/// on a schedule and does nothing to it.
+fn docs() -> Ir {
+    let value = json!({
+        "ir": 14,
+        "entities": [{
+            "name": "Doc",
+            "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:1:3"},
+            "default": "OPEN", "terminal": ["DONE"], "generated": [],
+            "states": [
+                {"name": "OPEN", "at": "prisma/schema.prisma:2:3"},
+                {"name": "DONE", "at": "prisma/schema.prisma:3:3"},
+            ],
+        }],
+        "processes": [
+            {"id": "DocsController.close", "trigger": {"kind": "http", "route": "POST /docs/:id/close"},
+             "at": at(1), "body": [
+                {"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": {"in": ["OPEN"]},
+                 "to": "DONE", "on_no_match": "noop", "at": at(2)}
+             ]},
+            {"id": "DocsController.peek", "trigger": {"kind": "http", "route": "GET /docs/:id"},
+             "at": at(3), "body": [
+                {"op": "read", "entity": "Doc", "row": {"id": "id"}, "where": "any", "bind": "doc",
+                 "on_no_match": "throw", "at": at(4)}
+             ]},
+            {"id": "ReportJob.run", "trigger": {"kind": "cron", "schedule": "0 * * * *"},
+             "at": at(5), "body": []},
+        ],
+        "transition_tables": [],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+fn excluded_of(ir: &Ir, scope: &Scope) -> Option<Vec<(String, bool)>> {
+    let slices = check::slices_with(
+        ir,
+        check::DEFAULT_INSTANCES,
+        check::DEFAULT_VALUES,
+        check::DEFAULT_ROWS,
+        check::DEFAULT_SYMMETRY,
+        scope,
+    );
+    slices[0]
+        .excluded()
+        .map(|xs| xs.iter().map(|x| (x.process.clone(), x.writes)).collect())
+}
+
+/// An excluded entry point that only reads the rows is listed as a reader;
+/// one the model would not keep anyway is only counted.
+#[test]
+fn an_excluded_reader_is_listed_and_one_that_touches_nothing_only_counted() {
+    let ir = docs();
+    let scope = Scope {
+        include: vec![Pattern::Route("POST /docs/*".into())],
+        exclude: vec![],
+    };
+    assert_eq!(
+        excluded_of(&ir, &scope),
+        Some(vec![("DocsController.peek".into(), false)])
+    );
+    let text = {
+        let report = run(&ir, scope);
+        let s = report.entities[0].scope.clone().expect("a scope report");
+        assert_eq!((s.in_scope, s.out_of_scope), (1, 2));
+        check::report::render(&report)
+    };
+    assert!(
+        text.contains(
+            "out of scope, reads or locks rows of this model: DocsController.peek (GET /docs/:id)"
+        ),
+        "{text}"
+    );
+}
+
+/// Each kind of pattern selects what it names.
+#[test]
+fn patterns_match_by_class_method_route_and_trigger() {
+    let ir = docs();
+    let admitted = |pat: Pattern| -> Vec<String> {
+        let scope = Scope {
+            include: vec![pat],
+            exclude: vec![],
+        };
+        ir.processes
+            .iter()
+            .filter(|p| scope.admits(p))
+            .map(|p| p.id.clone())
+            .collect()
+    };
+    let close = || vec!["DocsController.close".to_owned()];
+    assert_eq!(
+        admitted(Pattern::Class("DocsController".into())),
+        ["DocsController.close", "DocsController.peek"]
+    );
+    assert_eq!(admitted(Pattern::Method("*.close".into())), close());
+    assert_eq!(admitted(Pattern::Route("POST /docs/*".into())), close());
+    // No method: the path alone.
+    assert_eq!(
+        admitted(Pattern::Route("/docs/:id".into())),
+        ["DocsController.peek"]
+    );
+    assert_eq!(
+        admitted(Pattern::Trigger(TriggerKind::Cron)),
+        ["ReportJob.run"]
+    );
+    assert!(admitted(Pattern::Trigger(TriggerKind::Message)).is_empty());
+    // Exclude wins over include.
+    let scope = Scope {
+        include: vec![Pattern::Class("DocsController".into())],
+        exclude: vec![Pattern::Method("DocsController.peek".into())],
+    };
+    let ids: Vec<&str> = ir
+        .processes
+        .iter()
+        .filter(|p| scope.admits(p))
+        .map(|p| p.id.as_str())
+        .collect();
+    assert_eq!(ids, ["DocsController.close"]);
+}
+
+/// No scope and an empty one give the same slices, with nothing excluded
+/// and no scope in the report; a scope that admits every entry point keeps
+/// every process the unscoped slice keeps.
+#[test]
+fn no_scope_or_an_empty_one_changes_nothing() {
+    let cases = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/cases");
+    let mut names: Vec<PathBuf> = fs::read_dir(&cases)
+        .expect("the corpus")
+        .map(|e| e.expect("an entry").path())
+        .collect();
+    names.sort();
+    let all = Scope {
+        include: vec![
+            Pattern::Trigger(TriggerKind::Http),
+            Pattern::Trigger(TriggerKind::Message),
+            Pattern::Trigger(TriggerKind::Cron),
+        ],
+        exclude: vec![],
+    };
+    let empty: Scope = toml::from_str("include = []\nexclude = []").expect("a scope");
+    assert_eq!(empty, Scope::default());
+    for dir in names {
+        for variant in ["buggy", "fixed"] {
+            let ir = ir_of(&dir.join(variant));
+            let slices = |scope: &Scope| {
+                check::slices_with(
+                    &ir,
+                    check::DEFAULT_INSTANCES,
+                    check::DEFAULT_VALUES,
+                    check::DEFAULT_ROWS,
+                    check::DEFAULT_SYMMETRY,
+                    scope,
+                )
+            };
+            let plain = check::slices(&ir, check::DEFAULT_INSTANCES, check::DEFAULT_VALUES);
+            assert_eq!(slices(&empty), plain, "{}", dir.display());
+            assert!(plain.iter().all(|s| s.excluded().is_none()));
+            let everything = slices(&all);
+            assert_eq!(everything.len(), plain.len());
+            for (a, b) in everything.iter().zip(&plain) {
+                assert_eq!(a.ir(), b.ir(), "{} {}", dir.display(), a.key());
+                assert_eq!(a.excluded(), Some(&[][..]));
+            }
+        }
+    }
+}
+
+fn check_json(dir: &Path, code: i32) -> Value {
+    let out = Command::new(BIN)
+        .arg("check")
+        .arg(dir)
+        .args(["--format", "json"])
+        .output()
+        .expect("the binary runs");
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut json: Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    for e in json["entities"].as_array_mut().into_iter().flatten() {
+        e["seconds"] = Value::Null;
+    }
+    json
+}
+
+/// On the CLI: case 52 without its `[scope]` fails on the back office; an
+/// empty `[scope]` is the same check as none; a pattern that matches no
+/// entry point is an error, never a scope of nothing.
+#[test]
+fn the_cli_reads_the_scope_from_anabasis_toml() {
+    common::require_everystate();
+    let tmp = TempDir::new("scope-cli");
+    let app = tmp.0.join("app");
+    common::copy_project(&case("52-payment-admin-scope", "fixed"), &app);
+    let config = app.join("anabasis.toml");
+    let text = fs::read_to_string(&config).expect("anabasis.toml");
+    let base = &text[..text.find("[scope]").expect("a [scope]")];
+
+    let scoped = check_json(&app, 0);
+    assert_eq!(
+        scoped["entities"][0]["scope"]["excluded"][0]["process"],
+        "AdminPaymentsController.overrideStatus"
+    );
+
+    fs::write(&config, base).expect("write");
+    let none = check_json(&app, 1);
+    assert!(none["entities"][0].get("scope").is_none(), "{none}");
+    fs::write(&config, format!("{base}[scope]\n")).expect("write");
+    assert_eq!(check_json(&app, 1), none);
+
+    fs::write(
+        &config,
+        format!("{base}[scope]\ninclude = [{{ route = \"POST /webhook/*\" }}]\n"),
+    )
+    .expect("write");
+    let out = Command::new(BIN)
+        .arg("check")
+        .arg(&app)
+        .output()
+        .expect("the binary runs");
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("route = \"POST /webhook/*\" } matches no"),
+        "{err}"
+    );
+}

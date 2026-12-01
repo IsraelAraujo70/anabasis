@@ -11,7 +11,7 @@ use super::model::{Micro, Model, Outcome, StmtKind};
 use super::run::{Exploration, Over, TraceState};
 use super::tla::EventKind;
 use super::value::Value;
-use crate::ir::{Entity, Loc, Uncovered, UserPromise};
+use crate::ir::{Entity, Loc, Trigger, Uncovered, UserPromise};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -76,7 +76,7 @@ impl fmt::Display for Verdict {
 
 /// The version of the JSON report (`check --format json`), in its `check`
 /// field. `docs/formats.md` says when it goes up.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -232,6 +232,32 @@ pub struct EntityReport {
     pub notes: Vec<String>,
     pub promises: Vec<PromiseReport>,
     pub growth: Growth,
+    /// With a declared scope: what its verdicts are about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ScopeReport>,
+}
+
+/// What the verdicts of a model are about under a declared scope.
+#[derive(Debug, Clone, Serialize)]
+pub struct ScopeReport {
+    /// Entry points of the project in scope.
+    pub in_scope: usize,
+    /// Entry points of the project out of it.
+    pub out_of_scope: usize,
+    /// The ones out of it that this model would otherwise keep: each may
+    /// break what the verdicts say holds.
+    pub excluded: Vec<Excluded>,
+}
+
+/// An entry point the scope left out of a model that would keep it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Excluded {
+    pub process: String,
+    pub trigger: Trigger,
+    pub at: Loc,
+    /// It creates, writes or may change rows the model holds; otherwise it
+    /// only reads or locks them.
+    pub writes: bool,
 }
 
 /// Where a model's state space comes from: its bounds, whether the checker
@@ -386,6 +412,9 @@ pub struct UserReport {
     pub seconds: f64,
     pub notes: Vec<String>,
     pub growth: Growth,
+    /// With a declared scope: what the verdict is about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ScopeReport>,
 }
 
 /// One round of refinement: the range computed values are followed in went
@@ -693,6 +722,7 @@ pub fn entity_report(
         notes,
         promises,
         growth: growth(model),
+        scope: None,
     }
 }
 
@@ -827,6 +857,7 @@ pub fn promise_report(
         seconds: elapsed.as_secs_f64(),
         notes,
         growth: growth(model),
+        scope: None,
     }
 }
 
@@ -1344,6 +1375,7 @@ pub fn render(report: &Report) -> String {
             p.slice.left_out
         );
         let _ = writeln!(out, "{}", growth_line(&p.growth, p.instances));
+        scope_lines(&mut out, p.scope.as_ref());
         for note in &p.notes {
             let _ = writeln!(out, "  note: {note}");
         }
@@ -1377,6 +1409,7 @@ pub fn render(report: &Report) -> String {
             e.seconds
         );
         let _ = writeln!(out, "{}", growth_line(&e.growth, e.instances));
+        scope_lines(&mut out, e.scope.as_ref());
         for note in &e.notes {
             let _ = writeln!(out, "  note: {note}");
         }
@@ -1479,6 +1512,33 @@ pub fn render(report: &Report) -> String {
         }
     }
     out
+}
+
+/// What a model's verdicts are about under a declared scope, as text.
+pub fn scope_text(scope: &ScopeReport) -> Vec<String> {
+    let mut lines = vec![format!(
+        "scope: the verdicts are for the {} entry point(s) in scope; {} are out of scope",
+        scope.in_scope, scope.out_of_scope
+    )];
+    for x in &scope.excluded {
+        let does = if x.writes { "writes" } else { "reads or locks" };
+        let trigger = match &x.trigger {
+            Trigger::Http { route } => route.clone(),
+            Trigger::Message { channel, .. } => format!("message {channel}"),
+            Trigger::Cron { schedule } => format!("cron {schedule}"),
+        };
+        lines.push(format!(
+            "out of scope, {does} rows of this model: {} ({trigger}) at {}",
+            x.process, x.at
+        ));
+    }
+    lines
+}
+
+fn scope_lines(out: &mut String, scope: Option<&ScopeReport>) {
+    for line in scope.map(scope_text).unwrap_or_default() {
+        let _ = writeln!(out, "  {line}");
+    }
 }
 
 /// A finding's mark in the text report: ` (known)`, ` (new)`, or nothing
