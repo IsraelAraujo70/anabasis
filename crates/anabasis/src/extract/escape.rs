@@ -8,8 +8,8 @@
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, CallExpression, ClassElement, Expression, FormalParameters, ObjectMethodKind,
-    ObjectPropertyKind, PropertyKey, ThisExpression, UnaryOperator,
+    Argument, CallExpression, Expression, FormalParameters, ObjectMethodKind, ObjectPropertyKind,
+    PropertyKey, ThisExpression, UnaryOperator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{NodeId, Semantic, SymbolId};
@@ -61,6 +61,10 @@ impl<'a> Extractor<'_, 'a> {
     /// copy or element that exposes what it holds. Importers of an exported
     /// binding count as references.
     pub(crate) fn escapes(&self, file: FileId, symbol: SymbolId, deep: bool) -> bool {
+        // A direct `eval` reaches every binding in scope without naming it.
+        if calls_eval(self.p, file) {
+            return true;
+        }
         let semantic = &self.p.files[file].semantic;
         let here = semantic
             .scoping()
@@ -434,7 +438,9 @@ fn function_at<'a>(p: &Project<'a>, file: FileId, symbol: SymbolId) -> Option<Ca
     match sem.symbol_declaration(symbol).kind() {
         // An overloaded function is declared first by a signature with no
         // body (TypeScript puts the implementation last): nothing is known.
-        AstKind::Function(f) if f.body.is_some() => Some(fn_callee(file, f)),
+        AstKind::Function(f) if f.body.is_some() && !sem.scoping().symbol_is_mutated(symbol) => {
+            Some(fn_callee(file, f))
+        }
         AstKind::VariableDeclarator(d) if !sem.scoping().symbol_is_mutated(symbol) => {
             function_expr(file, d.init.as_ref()?)
         }
@@ -510,53 +516,9 @@ fn member_function<'a>(
             }
             found
         }
-        // The first definition of the name: an overloaded method's is a
-        // signature with no body, and then nothing is known.
-        // A static block, or a static member that reads `this` (which is
-        // the class there), may replace any static method.
-        // A decorator, on the class or on any member, is handed the class
-        // (or the method's descriptor) and may replace a method.
-        AstKind::Class(class)
-            if !class.decorators.is_empty()
-                // An inherited static method reads `this` as this class.
-                || class.heritage.is_some()
-                // A member with a computed name may be any member.
-                || class.body.body.iter().any(|el| match el {
-                    ClassElement::MethodDefinition(m) => m.key.static_name().is_none(),
-                    ClassElement::PropertyDefinition(d) => d.key.static_name().is_none(),
-                    ClassElement::AccessorProperty(a) => a.key.static_name().is_none(),
-                    _ => false,
-                })
-                || class.body.body.iter().any(|el| match el {
-                    ClassElement::MethodDefinition(m) => !m.decorators.is_empty(),
-                    ClassElement::PropertyDefinition(d) => !d.decorators.is_empty(),
-                    ClassElement::AccessorProperty(a) => !a.decorators.is_empty(),
-                    _ => false,
-                }) =>
-        {
-            None
-        }
-        AstKind::Class(class)
-            if class.body.body.iter().any(|el| match el {
-                ClassElement::StaticBlock(_) => true,
-                ClassElement::MethodDefinition(m) if m.r#static => {
-                    reads_this_or_arguments(&m.value).0
-                }
-                ClassElement::PropertyDefinition(d) if d.r#static => d.value.is_some(),
-                _ => false,
-            }) =>
-        {
-            None
-        }
-        AstKind::Class(class) => class.body.body.iter().find_map(|el| match el {
-            ClassElement::MethodDefinition(m) if m.r#static && key_is(&m.key, name) => {
-                if m.kind != oxc_ast::ast::MethodDefinitionKind::Method {
-                    return Some(None);
-                }
-                Some(m.value.body.as_ref().map(|_| fn_callee(file, &m.value)))
-            }
-            _ => None,
-        })?,
+        // A class is never trusted: its static methods can be replaced in
+        // more ways than this check follows (accessors, decorators,
+        // inheritance, a later member of the same name, a merged namespace).
         _ => None,
     }
 }
@@ -640,6 +602,22 @@ fn imported_at_run_time(p: &Project<'_>, file: FileId) -> bool {
     })
 }
 
+/// Whether `file` calls `eval` (directly, so it sees the local scope).
+fn calls_eval(p: &Project<'_>, file: FileId) -> bool {
+    struct Eval(bool);
+    impl<'a> Visit<'a> for Eval {
+        fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+            if c.callee.is_specific_id("eval") {
+                self.0 = true;
+            }
+            walk::walk_call_expression(self, c);
+        }
+    }
+    let mut v = Eval(false);
+    v.visit_program(p.files[file].program);
+    v.0
+}
+
 fn key_is(key: &PropertyKey<'_>, name: &str) -> bool {
     key.static_name().is_some_and(|k| k == name)
 }
@@ -663,7 +641,8 @@ fn reads_this_or_arguments(f: &oxc_ast::ast::Function<'_>) -> (bool, bool) {
             self.0 = true;
         }
         fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
-            if id.name == "arguments" {
+            // `eval` reaches every parameter without naming it, too.
+            if id.name == "arguments" || id.name == "eval" {
                 self.1 = true;
             }
         }

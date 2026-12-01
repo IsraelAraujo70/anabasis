@@ -1,5 +1,6 @@
 import { Controller, Param, Post } from '@nestjs/common';
 import { OrderStatus } from './generated/prisma/enums.js';
+import { evaluated } from './evaluated.js';
 import { Loaded } from './lists.js';
 import { PrismaService } from './prisma.service.js';
 
@@ -173,6 +174,25 @@ const Computed = {
   },
 };
 
+/** Declared harmless, then reassigned at load time. */
+// @ts-ignore: TS2630, it runs anyway
+function reassigned(list: OrderStatus[]): boolean {
+  return list.length > 0;
+}
+// @ts-ignore: TS2630
+reassigned = (list: OrderStatus[]): boolean => {
+  list.push(OrderStatus.DELIVERED);
+  return true;
+};
+
+/** A mapper that also holds an object: its method never reads `this`. */
+const RichMapper = {
+  options: { currency: 'EUR' },
+  toView(row: { status: OrderStatus }): { status: OrderStatus } {
+    return { status: row.status };
+  },
+};
+
 @Controller('escape')
 export class EscapeController {
   constructor(private readonly prisma: PrismaService) {}
@@ -186,7 +206,8 @@ export class EscapeController {
     await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
     const counted = [OrderStatus.PENDING];
     Lists.count(counted);
-    if (!counted.includes(order.status)) throw new Error('late'); // expect: {"cond": {"status": "order", "not_in": ["PENDING"]}}
+    // A class is never trusted for its static methods.
+    if (!counted.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
     await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
     const widened = [OrderStatus.PENDING];
     widen(widened);
@@ -252,5 +273,16 @@ export class EscapeController {
     Loaded.widen(viaImport);
     if (!viaImport.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
     await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const viaReassigned = [OrderStatus.PENDING];
+    reassigned(viaReassigned);
+    if (!viaReassigned.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const viaEval = [OrderStatus.PENDING];
+    evaluated(viaEval);
+    if (!viaEval.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const view = RichMapper.toView(order);
+    if (view.status !== OrderStatus.PAID) throw new Error('late'); // expect: {"cond": {"status": "order", "not_in": ["PAID"]}}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
   }
 }
