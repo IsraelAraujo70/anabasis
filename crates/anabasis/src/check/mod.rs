@@ -245,6 +245,37 @@ pub fn slices_with(
                 }
             }
         }
+        // Counts of related rows read the entities of those rows, and the
+        // outbox whose messages the model holds.
+        if model
+            .counters
+            .iter()
+            .any(|c| matches!(c.term, crate::ir::Term::Count { .. }))
+        {
+            let mut names: Vec<String> = model
+                .counters
+                .iter()
+                .filter_map(|c| match &c.term {
+                    crate::ir::Term::Count { count } => Some(count.entity.clone()),
+                    _ => None,
+                })
+                .collect();
+            if model.msgs > 0 {
+                names.extend(
+                    ir.processes
+                        .iter()
+                        .filter_map(|p| p.delivery.as_ref())
+                        .map(|d| d.entity.clone()),
+                );
+            }
+            for name in names {
+                if !entities.iter().any(|e| e.name == name)
+                    && let Some(e) = ir.entities.iter().find(|e| e.name == name)
+                {
+                    entities.push(e.clone());
+                }
+            }
+        }
         out.push(Slice {
             ir: Ir {
                 ir: ir.ir,
@@ -317,7 +348,8 @@ fn names(ops: &[Op], entity: &str) -> bool {
         Op::If {
             then, otherwise, ..
         } => names(then, entity) || names(otherwise, entity),
-        Op::Throw { .. } | Op::Ask { .. } => false,
+        Op::Throw { .. } | Op::Ask { .. } | Op::Call { .. } => false,
+        Op::Claim { entity: e, .. } => e == entity,
     })
 }
 

@@ -65,6 +65,18 @@ fn referenced(ops: &[IOp]) -> HashSet<BindId> {
         for op in ops {
             match op {
                 IOp::Create { set, .. } => val_binds(set.iter().map(|(_, v)| v), out),
+                IOp::Call { args, .. } => val_binds(args.iter().map(|(_, v)| v), out),
+                IOp::Claim { key, .. } => {
+                    for (_, name) in key {
+                        if let Some(Name {
+                            root: Root::Bind(b),
+                            ..
+                        }) = name
+                        {
+                            out.push(*b);
+                        }
+                    }
+                }
                 IOp::Write {
                     set,
                     matches,
@@ -123,7 +135,11 @@ fn prune(ops: Vec<IOp>, after: bool, in_tx: bool, refs: &HashSet<BindId>) -> (Ve
     let mut effect = false;
     for op in ops.into_iter().rev() {
         match op {
-            IOp::Create { .. } | IOp::Write { .. } | IOp::Havoc { .. } => {
+            IOp::Create { .. }
+            | IOp::Write { .. }
+            | IOp::Havoc { .. }
+            | IOp::Claim { .. }
+            | IOp::Call { .. } => {
                 out.push(op);
                 after = true;
                 effect = true;
@@ -329,6 +345,9 @@ impl Render<'_> {
                 IOp::Write { bind, .. } if self.refs.contains(bind) => {
                     self.name(*bind);
                 }
+                IOp::Claim { bind, .. } => {
+                    self.name(*bind);
+                }
                 IOp::If {
                     then, otherwise, ..
                 } => {
@@ -449,11 +468,13 @@ impl Render<'_> {
                 entity,
                 status,
                 set,
+                tags,
                 site,
             } => Op::Create {
                 entity: ent(entity),
                 status: status.clone(),
                 set: set.iter().map(|(f, v)| (f.clone(), self.val(v))).collect(),
+                tags: tags.iter().cloned().collect(),
                 at: site.at.clone(),
                 via: site.via.clone(),
             },
@@ -613,6 +634,33 @@ impl Render<'_> {
                 provider: provider.clone(),
                 row: self.row(row),
                 bind: self.name(*bind),
+                at: site.at.clone(),
+                via: site.via.clone(),
+            },
+            IOp::Claim {
+                model,
+                key,
+                bind,
+                site,
+            } => Op::Claim {
+                entity: model.clone(),
+                key: key
+                    .iter()
+                    .map(|(f, v)| {
+                        let value = match v {
+                            Some(name) => self.render_name(name),
+                            None => "?".into(),
+                        };
+                        (f.clone(), value)
+                    })
+                    .collect(),
+                bind: self.name(*bind),
+                at: site.at.clone(),
+                via: site.via.clone(),
+            },
+            IOp::Call { target, args, site } => Op::Call {
+                target: target.clone(),
+                args: args.iter().map(|(f, v)| (f.clone(), self.val(v))).collect(),
                 at: site.at.clone(),
                 via: site.via.clone(),
             },

@@ -192,6 +192,23 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
             ));
             continue;
         }
+        // A count of related rows or of calls spans other rows and events no
+        // trace shows (a call is not a query): not paired up yet either.
+        let counts = slice.promise().is_some_and(|p| match &p.rule {
+            crate::ir::Rule::Holds(e) => {
+                let mut terms = Vec::new();
+                e.counts(&mut terms);
+                !terms.is_empty()
+            }
+            crate::ir::Rule::Lease(_) => false,
+        });
+        if counts {
+            report.unchecked.push(format!(
+                "{}: a promise that counts related rows or calls is not checked against traces (a trace shows no call, and the count spans other rows)",
+                slice.key()
+            ));
+            continue;
+        }
         let rows = observe::rows(events, &entity);
         // Statements on one named row that found or changed a row, and the
         // ones some row's projection placed (as a step, or untold).

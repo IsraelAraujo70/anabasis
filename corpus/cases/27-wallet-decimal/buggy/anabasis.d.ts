@@ -113,3 +113,46 @@ export declare function assume<Row, Outcome extends string>(
  * writes the row no more). `ms` is a literal or an imported constant.
  */
 export declare function lease<Row>(name: string, takenAt: (row: Row) => Date | null, ms: number): void;
+
+/**
+ * Inside a promise, the rows of another model tied to the promise's row by a
+ * foreign key, as the database has them committed:
+ * `rows<Shipment>((s) => s.orderId === o.id).count() <= 1`.
+ */
+export declare function rows<Row>(where: (row: Row) => boolean): Rows<Row>;
+
+/** The rows `rows(...)` selected. */
+export interface Rows<Row> {
+  /** How many there are. Compare it with an integer literal or an `Int` field of the promise's row. */
+  count(): number;
+}
+
+/**
+ * Inside a promise, how many calls to `fn` (a function that leaves the
+ * process: a paid API, an email) have named the promise's row so far: its
+ * argument is an object, and `where` ties one of its fields to the row's id
+ * and may tie others to `Int` fields of the row:
+ * `calls(GeocoderClient.prototype.geocode, (c) => c.jobId === j.id && c.attempt === j.attempts) <= 1`.
+ * No rollback undoes a call.
+ */
+export declare function calls<Arg>(fn: (arg: Arg) => unknown, where: (arg: Arg) => boolean): number;
+
+/** The rows of an outbox: `outbox<OutboxMessage>((m) => m.topic === 'order.paid')`. */
+export interface Outbox<Row> {
+  readonly row: Row;
+}
+
+/**
+ * The rows of `Row` a consumer is fed with; `where` compares text fields of
+ * the row with literals, joined by `&&`.
+ */
+export declare function outbox<Row>(where: (row: Row) => boolean): Outbox<Row>;
+
+/**
+ * `handler` (an entry point) runs only for a row of the outbox that a
+ * committed transaction wrote, with that row's fields as its argument, any
+ * number of times (at least once):
+ * `delivers(OrderPaidConsumer.prototype.onOrderPaid, outbox<OutboxMessage>((m) => m.topic === 'order.paid'))`.
+ * A consumer with no `delivers` may run for any message.
+ */
+export declare function delivers<Row>(handler: (message: Row) => unknown, from: Outbox<Row>): void;
