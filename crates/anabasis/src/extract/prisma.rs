@@ -911,11 +911,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// `IS NULL` (it finds exactly the rows nothing gave a value yet) and
     /// `undefined` drops the filter, and an input may be either.
     fn lookups_by_set_later(&mut self, entity: usize, method: &str, w: &Value<'a>) {
+        if self.ents[entity].set_later.is_empty() {
+            return;
+        }
         if matches!(
             method,
             "findUnique" | "findUniqueOrThrow" | "update" | "upsert" | "delete"
-        ) || self.ents[entity].set_later.is_empty()
-        {
+        ) {
+            // Refused only when it is the one unique field the `where`
+            // gives: with another, an `undefined` one is dropped and the
+            // other finds the row.
+            if let Value::Object(obj) = w {
+                let model = &self.p.schema.models[self.ents[entity].model];
+                let given: Vec<String> = model
+                    .unique_fields()
+                    .filter(|f| !matches!(obj.get(&f.name), Value::Undefined))
+                    .map(|f| f.name.clone())
+                    .collect();
+                if given.len() > 1 {
+                    for f in &given {
+                        self.ents[entity].set_later.remove(f);
+                    }
+                }
+            }
             return;
         }
         let Value::Object(obj) = w else {

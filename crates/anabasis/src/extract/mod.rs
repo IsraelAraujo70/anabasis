@@ -251,9 +251,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 })
                 .map(|f| f.name.clone())
                 .collect();
+            // A field a relation stores its key in gets a value through the
+            // relation too (`connect`), which no `data` names.
+            let keys: BTreeSet<&str> = model
+                .fields
+                .iter()
+                .flat_map(|f| f.relation_fields.iter().map(String::as_str))
+                .collect();
             let set_later = model
                 .unique_fields()
                 .filter(|f| f.optional && !f.list && f.default.is_none())
+                .filter(|f| !keys.contains(f.name.as_str()))
                 .map(|f| f.name.clone())
                 .collect();
             // A field a promise names that is typed by an enum (not the

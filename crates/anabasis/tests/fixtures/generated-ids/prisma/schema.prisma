@@ -85,9 +85,10 @@ model Token {
 // #36: fields only a write gives a value.
 // Set by an update, never by a create.
 model Charge {
-  id          String  @id @default(uuid())
-  providerRef String? @unique
-  status      Status  @default(OPEN)
+  id          String      @id @default(uuid())
+  providerRef String?     @unique
+  status      Status      @default(OPEN)
+  settlement  Settlement?
 }
 
 // A create sets it too.
@@ -107,6 +108,22 @@ model Transfer {
 // Given a value by an update, but also looked up by `updateMany`, where an
 // input that is null finds the rows that have none.
 model Receipt {
+  id          String  @id @default(uuid())
+  providerRef String? @unique
+  status      Status  @default(OPEN)
+}
+
+// The key of a relation: `connect` gives it a value, which no `data` names.
+model Settlement {
+  id          String  @id @default(uuid())
+  providerRef String? @unique
+  charge      Charge? @relation(fields: [providerRef], references: [providerRef])
+  status      Status  @default(OPEN)
+}
+
+// Looked up by a unique `where` that gives another unique field too: an
+// `undefined` reference is dropped, and the other field finds the row.
+model Payout {
   id          String  @id @default(uuid())
   providerRef String? @unique
   status      Status  @default(OPEN)

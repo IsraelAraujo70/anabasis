@@ -46,6 +46,8 @@ fn only_ids_no_create_can_set_are_generated() {
         ("Refund", vec!["id"]),
         ("Transfer", vec!["id"]),
         ("Receipt", vec!["id"]),
+        ("Settlement", vec!["id"]),
+        ("Payout", vec!["id"]),
     ]
     .into();
     assert_eq!(got, want);
@@ -72,7 +74,9 @@ fn only_fields_nothing_but_a_write_gives_a_value_are_set_later() {
         .collect();
     // Order's `ref` is required, Refund's is set by a create, Transfer's by
     // raw SQL, Receipt's is looked up by `updateMany` (a null input finds the
-    // rows with none); only Charge's is given by an update alone.
+    // rows with none), Settlement's is a relation's key (`connect` sets it),
+    // Payout's is looked up with its id too (an `undefined` reference is
+    // dropped); only Charge's is given by an update alone.
     let want: BTreeMap<&str, Vec<&str>> = [("Charge", vec!["providerRef"])].into();
     assert_eq!(got, want);
     let sets = |name: &str| -> Vec<Vec<String>> {

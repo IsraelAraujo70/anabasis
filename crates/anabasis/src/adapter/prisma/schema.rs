@@ -57,6 +57,9 @@ pub struct FieldDef {
     pub default: Option<String>,
     /// The column name: `@map("...")`, or the field name.
     pub column: String,
+    /// For a relation field, the scalar fields of this model it stores in
+    /// (`@relation(fields: [...])`): a write through the relation sets them.
+    pub relation_fields: Vec<String>,
 }
 
 impl Schema {
@@ -239,12 +242,14 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
         unique: false,
         default: None,
         column: name.into(),
+        relation_fields: Vec::new(),
     };
     for (attr, args) in attributes(rest) {
         match attr {
             "id" => field.id = true,
             "unique" => field.unique = true,
             "default" => field.default = args.map(|a| a.trim().to_owned()),
+            "relation" => field.relation_fields = args.map(relation_fields).unwrap_or_default(),
             "map" => {
                 if let Some(column) = args.and_then(|a| unquote(a.trim())) {
                     field.column = column;
@@ -254,6 +259,25 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
         }
     }
     Ok(field)
+}
+
+/// The names in `fields: [a, b]` of a `@relation(...)`'s arguments.
+fn relation_fields(args: &str) -> Vec<String> {
+    let Some(start) = args.find("fields:") else {
+        return Vec::new();
+    };
+    let rest = &args[start + "fields:".len()..];
+    let (Some(open), Some(close)) = (rest.find('['), rest.find(']')) else {
+        return Vec::new();
+    };
+    if close < open {
+        return Vec::new();
+    }
+    rest[open + 1..close]
+        .split(',')
+        .map(|f| f.trim().to_owned())
+        .filter(|f| !f.is_empty())
+        .collect()
 }
 
 /// `@name` or `@name(args)` attributes on a field line, with balanced

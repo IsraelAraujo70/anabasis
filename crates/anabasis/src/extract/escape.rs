@@ -352,6 +352,10 @@ fn callee_of<'a>(p: &Project<'a>, file: FileId, callee: &Expression<'_>) -> Opti
             };
             let symbol = symbol_of(p, file, id.reference_id.get()?)?;
             let (file, symbol) = declared(p, file, symbol, 0)?;
+            // `Lists.widen = ...` anywhere replaces what the declaration says.
+            if written_through_anywhere(p, file, symbol) {
+                return None;
+            }
             member_function(p, file, symbol, m.property.name.as_str())
         }
         _ => None,
@@ -459,12 +463,52 @@ fn member_function<'a>(
         // signature with no body, and then nothing is known.
         AstKind::Class(class) => class.body.body.iter().find_map(|el| match el {
             ClassElement::MethodDefinition(m) if m.r#static && key_is(&m.key, name) => {
+                if m.kind != oxc_ast::ast::MethodDefinitionKind::Method {
+                    return Some(None);
+                }
                 Some(m.value.body.as_ref().map(|_| fn_callee(file, &m.value)))
             }
             _ => None,
         })?,
         _ => None,
     }
+}
+
+/// Whether code in the file that declares `symbol`, or in a file that
+/// imports it, writes into it through a property (`x.m = ...`,
+/// `x["m"] = ...`, `delete x.m`), a mutating method, or a writer such as
+/// `Object.assign` (which `escapes` counts as handing it on).
+fn written_through_anywhere(p: &Project<'_>, file: FileId, symbol: SymbolId) -> bool {
+    let written = |sem: &Semantic<'_>, s: SymbolId| {
+        sem.scoping()
+            .get_resolved_references(s)
+            .any(|r| member_written(sem, r.node_id(), 0))
+    };
+    if written(&p.files[file].semantic, symbol) {
+        return true;
+    }
+    let names: Vec<&String> = p.files[file]
+        .exports
+        .iter()
+        .filter(|(_, e)| matches!(e, Export::Local(s) if *s == symbol))
+        .map(|(n, _)| n)
+        .collect();
+    for (other, source) in p.files.iter().enumerate() {
+        for (local, import) in &source.imports {
+            if p.resolve(other, &import.specifier) != Some(file) {
+                continue;
+            }
+            let imported = match &import.name {
+                ImportName::Named(n) => n.as_str(),
+                ImportName::Default => "default",
+                ImportName::Namespace => return true,
+            };
+            if names.iter().any(|n| n.as_str() == imported) && written(&source.semantic, *local) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn key_is(key: &PropertyKey<'_>, name: &str) -> bool {

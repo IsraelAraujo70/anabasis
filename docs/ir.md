@@ -107,7 +107,11 @@ left out when it does not apply, and no earlier field changed meaning.
    does a lookup by it that may match a row with no value: only Prisma's
    unique `where` (`findUnique`, `update`, `upsert`) refuses a `null` or
    missing value, while `findFirst` or `updateMany` read `null` as `IS NULL`
-   and drop an `undefined` filter, and an input may be either.
+   and drop an `undefined` filter, and an input may be either. A unique
+   `where` that gives another unique field too drops an `undefined` one and
+   finds the row by the other, and a field a relation stores its key in
+   (`@relation(fields: [...])`) gets a value through `connect`, which no
+   `data` names: neither is listed.
 3. **Enum fields in `fields`, and `{"label": ...}` values.** A promise may
    read an enum that is not the status as a discriminator (a ledger line's
    `type`, case `24-ledger-entry-type`). Such a field is in `fields` with
@@ -461,7 +465,7 @@ cannot map, and another adapter lists its own.
 | `delete`, `deleteMany`, `createMany`, other model methods | `havoc` |
 | a nested write into a tracked model through a relation | `havoc` |
 | a statement on the client inside a transaction (it runs outside it) | `havoc` |
-| an object or array changed after it was built (`list.push(...)`, `delete where.status`), handed to other code, or copied while it holds other objects | treated as unknown: a `data` becomes a write of `"unknown"`, a filter `"any"`, a list in a test `"opaque"`. Handed to a function or a static or object-literal method of the project that neither changes the parameter that receives it nor hands it on (a mapper, a predicate such as `isPaid(order)`), it stays known |
+| an object or array changed after it was built (`list.push(...)`, `delete where.status`), handed to other code, or copied while it holds other objects | treated as unknown: a `data` becomes a write of `"unknown"`, a filter `"any"`, a list in a test `"opaque"`. Handed to a function or a static or object-literal method of the project that neither changes the parameter that receives it nor hands it on (a mapper, a predicate such as `isPaid(order)`), it stays known. A method of a `const` object or a static method of a class counts only when nothing writes into that object or class through a property (`Lists.widen = ...`), and a getter or setter never does |
 | a property written in memory anywhere in the project (`x.status = ...`, `delete x.id`, `Object.assign`, a computed key), or a read or input handed to code that may change it | values of that property are not trusted: a status test becomes `"opaque"`, a row name through it `"?"`, an object that could gain it unknown |
 | a class field the code assigns anywhere (`this.step = ...`, `this.step++`), instance or static, or any field once `this` is handed to a call (`set(this, 'step', 1)`) or a writer like `Object.assign` is taken as a value | not its initial value: unknown (a database handle it starts with is kept) |
 | a value chosen at run time (a `?:`, a `??` fallback, a reassignment) that may be the client, a delegate or a function that reaches the database | `havoc` of every entity when called |

@@ -39,6 +39,28 @@ class Lists {
   }
 }
 
+/** Declared harmless, replaced at load time. */
+const Swapped = {
+  widen(list: OrderStatus[]): boolean {
+    return list.length > 0;
+  },
+};
+Swapped.widen = (list: OrderStatus[]): boolean => {
+  list.push(OrderStatus.DELIVERED);
+  return true;
+};
+
+/** A static method replaced after its class. */
+class Replaced {
+  static widen(list: OrderStatus[]): boolean {
+    return list.length > 0;
+  }
+}
+Replaced.widen = (list: OrderStatus[]): boolean => {
+  list.push(OrderStatus.DELIVERED);
+  return true;
+};
+
 @Controller('escape')
 export class EscapeController {
   constructor(private readonly prisma: PrismaService) {}
@@ -69,6 +91,14 @@ export class EscapeController {
     const grown = [OrderStatus.PENDING];
     Lists.grow(grown);
     if (!grown.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const swapped = [OrderStatus.PENDING];
+    Swapped.widen(swapped);
+    if (!swapped.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const replaced = [OrderStatus.PENDING];
+    Replaced.widen(replaced);
+    if (!replaced.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
     await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
   }
 }

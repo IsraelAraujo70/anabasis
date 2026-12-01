@@ -106,4 +106,29 @@ export class RowsController {
   settledReceipt(@Body() body: { ref: string }) {
     return this.prisma.receipt.updateMany({ where: { providerRef: body.ref }, data: { status: 'CLOSED' } });
   }
+
+  @Post('settlements')
+  createSettlement() {
+    return this.prisma.settlement.create({ data: {} });
+  }
+
+  @Post('settlements/:id/settled')
+  settled(@Param('id') id: string, @Body() body: { ref: string }) {
+    return this.prisma.settlement.update({ where: { providerRef: body.ref }, data: { status: 'CLOSED' } });
+  }
+
+  @Post('payouts')
+  createPayout() {
+    return this.prisma.payout.create({ data: {} });
+  }
+
+  @Post('payouts/:id/sent')
+  sentPayout(@Param('id') id: string, @Body() body: { ref: string }) {
+    return this.prisma.payout.update({ where: { id }, data: { providerRef: body.ref } });
+  }
+
+  @Post('payouts/:id/paid')
+  paidPayout(@Param('id') id: string, @Body() body: { ref: string }) {
+    return this.prisma.payout.update({ where: { id, providerRef: body.ref }, data: { status: 'CLOSED' } });
+  }
 }
