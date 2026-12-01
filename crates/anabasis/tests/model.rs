@@ -2979,6 +2979,117 @@ fn an_enum_field_discriminates_the_rows_a_promise_constrains() {
     );
 }
 
+// ----- #37: ambient transactions and catch paths --------------------------
+//
+// Neither pattern needs a new kind of operation: an ambient transaction is a
+// `transaction` around the statements its callback sends through the ambient
+// client, and a catch that only a non-database call can enter is an `if`
+// whose condition is opaque. These tests pin the verdicts the extractor's
+// IR for them must give (cases 25 and 26).
+
+/// A debit through the ambient client, as case 25 places an order: the read
+/// and its test before `runInTx` opened the transaction race with a second
+/// debit even though the transaction locks the row; with the read inside the
+/// transaction, after the lock, they do not.
+#[test]
+fn a_lock_taken_after_the_read_protects_nothing_the_code_tested() {
+    let open = process("Acct.open", 1, vec![acct_create(json!(1), 2)]);
+    let lock =
+        json!({"op": "lock", "kind": "row", "entity": "Acct", "row": {"id": "id"}, "at": at(13)});
+    let debit = |read_in_tx: bool| {
+        let read = vec![
+            acct_read("a", 14),
+            throw_if(cmp(json!("a.bal"), "<", json!("amt")), 15),
+        ];
+        let write = acct_write(json!("any"), json!([]), json!({"sub": "amt"}), 17);
+        let mut body = vec![throw_if(cmp(json!("amt"), "<=", json!(0)), 11)];
+        if read_in_tx {
+            let mut inner = vec![lock.clone()];
+            inner.extend(read);
+            inner.push(write);
+            body.push(tx("read_committed", 12, inner));
+        } else {
+            body.extend(read);
+            body.push(tx("read_committed", 12, vec![lock.clone(), write]));
+        }
+        process("Acct.debit", 10, body)
+    };
+    let (report, before) = user_check(&acct(
+        vec![floor("bal-floor", 0)],
+        vec![open.clone(), debit(false)],
+    ));
+    assert_eq!(
+        verdict_of(&before, "bal-floor"),
+        (Verdict::Violated, vec![17]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, inside) = user_check(&acct(vec![floor("bal-floor", 0)], vec![open, debit(true)]));
+    assert_eq!(
+        verdict_of(&inside, "bal-floor"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A charge that tests NEW, calls a provider and, on the catch path the
+/// provider's failure opens, voids the row, as case 26 does. A webhook may
+/// finish the row in between. A void by id alone overwrites the terminal
+/// DONE; a void whose `where` keeps NEW does not.
+#[test]
+fn a_catch_path_is_one_more_branch_after_the_read() {
+    let charge = |filter: Value| {
+        process(
+            "Doc.charge",
+            10,
+            vec![
+                read("doc", "id", 11),
+                guard_throw("doc", &["NEW"], 12),
+                json!({"op": "if", "cond": "opaque", "at": at(14), "then": [
+                    write(by_id("id"), filter, "VOID", 16),
+                    {"op": "throw", "at": at(17)},
+                ]}),
+            ],
+        )
+    };
+    let webhook = process(
+        "Doc.settle",
+        20,
+        vec![write(by_id("id"), json!({"in": ["NEW"]}), "DONE", 21)],
+    );
+    let create = process("Doc.create", 1, vec![create(2)]);
+    let report = check(&ir(
+        &["id"],
+        vec![create.clone(), charge(json!("any")), webhook.clone()],
+    ));
+    assert_eq!(
+        offending(&report, Promise::TerminalIsFinal),
+        vec![(16, "DONE -> VOID".to_owned())],
+        "{}",
+        check::report::render(&report)
+    );
+    assert_eq!(
+        offending(&report, Promise::NoStaleTransition),
+        vec![(16, "DONE -> VOID".to_owned())]
+    );
+    assert_eq!(
+        offending(&report, Promise::TransitionIsGuarded),
+        vec![(16, String::new())]
+    );
+    let report = check(&ir(
+        &["id"],
+        vec![create, charge(json!({"in": ["NEW"]})), webhook],
+    ));
+    for promise in [
+        Promise::TerminalIsFinal,
+        Promise::TransitionIsGuarded,
+        Promise::NoStaleTransition,
+    ] {
+        assert_eq!(report.verdict(promise), Verdict::Holds, "{promise}");
+    }
+}
+
 // Promises about a step and about history (#43): one entity `Job`, QUEUED,
 // RUNNING, RETRY, CANCELLED, FAILED, DONE (terminal), with an `Int` field
 // `cancellations`. A promise with `"kind": "step"` names `{"field", "row":
