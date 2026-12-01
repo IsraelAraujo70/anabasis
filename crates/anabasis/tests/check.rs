@@ -50,6 +50,8 @@ fn run(ir: &Ir, checker: Checker) -> Report {
             checker,
             instances: check::DEFAULT_INSTANCES,
             values: check::DEFAULT_VALUES,
+            rows: check::DEFAULT_ROWS,
+            symmetry: check::DEFAULT_SYMMETRY,
             out: None,
         },
     )
@@ -85,7 +87,9 @@ fn reported(report: &Report, promise: Promise) -> Places {
         for p in entity.promises.iter().filter(|p| p.promise == promise) {
             for f in &p.findings {
                 match f {
-                    Finding::Write { at, transitions } => {
+                    Finding::Write {
+                        at, transitions, ..
+                    } => {
                         out.entry(format!("{}:{}", at.file, at.line))
                             .or_default()
                             .extend(
@@ -94,7 +98,7 @@ fn reported(report: &Report, promise: Promise) -> Places {
                                     .map(|t| format!("{} -> {}", t.from, t.to)),
                             );
                     }
-                    Finding::Unguarded { at } => {
+                    Finding::Unguarded { at, .. } => {
                         out.entry(format!("{}:{}", at.file, at.line)).or_default();
                     }
                     Finding::State { state, .. } => {
@@ -238,7 +242,10 @@ fn counterexamples_end_at_the_offending_write() {
         for entity in &report.entities {
             for p in &entity.promises {
                 for f in &p.findings {
-                    let Finding::Write { at, transitions } = f else {
+                    let Finding::Write {
+                        at, transitions, ..
+                    } = f
+                    else {
                         continue;
                     };
                     for t in transitions {

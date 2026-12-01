@@ -2,6 +2,12 @@
 //! generator. `docs/ir.md` describes every field and the rules behind it; this
 //! module is its executable form.
 //!
+//! The IR names no framework, ORM or database: an entity is a kind of record
+//! with a state field, a transaction has a standard isolation level, a lock
+//! is on a row or on a key. What the stack supplies (NestJS entry points,
+//! Prisma's schema and calls, Postgres' SQL and semantics) is translated into
+//! these terms by the adapters in `crate::adapter`.
+//!
 //! The JSON shape is part of the contract (expected IRs in the corpus are
 //! compared against it), so the small enums below serialize through explicit
 //! representation types instead of serde's defaults.
@@ -12,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,11 +30,41 @@ pub struct Ir {
     /// From `anabasis.promises.ts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub promises: Vec<UserPromise>,
+    /// Outside systems declared in `anabasis.promises.ts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<Provider>,
     pub uncovered: Vec<Uncovered>,
 }
 
-/// A Prisma model with a `status` field typed by an enum, or one a user
-/// promise names.
+/// An outside system (a payment gateway, a carrier, a queue) and what it did
+/// with each row of `entity`: nothing yet, then one of `outcomes`, decided
+/// once. The database does not hold it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provider {
+    pub name: String,
+    pub entity: String,
+    pub outcomes: Vec<String>,
+    /// Its answers and callbacks say only what it already did. Otherwise
+    /// they may say anything.
+    pub honest: bool,
+    pub at: Loc,
+}
+
+/// A process the provider calls to report what it did with a row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Callback {
+    pub provider: String,
+    /// The row it reports on, named by the process inputs.
+    pub row: Row,
+    /// The input that carries the outcome.
+    pub outcome: String,
+}
+
+/// A kind of record (a table, a model) whose rows have a state field taking
+/// one of a fixed list of values, or one a user promise names. The
+/// data-access adapter says which records and fields these are.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entity {
@@ -37,25 +73,61 @@ pub struct Entity {
     pub status: Option<StatusField>,
     /// In enum order.
     pub states: Vec<State>,
-    /// From `@default(...)` on the status field.
+    /// The state a create gives the row when it names none (the schema's
+    /// default).
     pub default: Option<String>,
     /// From `anabasis.toml`.
     pub terminal: Vec<String>,
     /// Unique fields whose value is drawn at random when the row is created
-    /// (`@default(uuid())`, `cuid()`, `nanoid()`, `ulid()`) and that no create
-    /// in the code sets: no run can name the row by them before a create made
-    /// it. In schema order.
+    /// and that no create in the code sets: no run can name the row by them
+    /// before a create made it. In schema order.
     pub generated: Vec<String>,
-    /// The `Int` fields some user promise names, in schema order. Only these
-    /// numeric fields are in the IR.
+    /// Unique fields with no default that no create sets and nothing the
+    /// extractor cannot follow may set: the row has no value in them until a
+    /// write sets one (`Op::Write::sets`), so no run can find the row by them
+    /// before that. In schema order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_later: Vec<String>,
+    /// The fields some user promise names besides the status, in schema
+    /// order: integers, and enums (`values`). Only these fields are in the IR.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<NumField>,
+    /// The time fields some lease names, in schema order: each holds an
+    /// instant the clock gave, or none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub times: Vec<NumField>,
+    /// Foreign keys to other entities: a field whose value is the id of a
+    /// row of `entity`. In schema order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<Relation>,
 }
 
+/// A field of an entity whose value names a row of another entity: the row
+/// whose `references` field (its id) equals it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Relation {
+    pub field: String,
+    pub entity: String,
+    pub references: String,
+    /// The foreign key may be null: then it names no row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    pub at: Loc,
+}
+
+/// A field a user promise names: an integer, or, with `values`, an enum
+/// that is not the status (a discriminator such as a ledger line's type).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NumField {
     pub name: String,
+    /// The enum's type name, for an enum field.
+    #[serde(default, rename = "enum", skip_serializing_if = "Option::is_none")]
+    pub enum_name: Option<String>,
+    /// The enum's values, in order, for an enum field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
     pub at: Loc,
 }
 
@@ -63,6 +135,7 @@ pub struct NumField {
 #[serde(deny_unknown_fields)]
 pub struct StatusField {
     pub field: String,
+    /// The name of the type that lists the states.
     #[serde(rename = "enum")]
     pub enum_name: String,
     pub at: Loc,
@@ -83,28 +156,30 @@ pub struct Process {
     pub id: String,
     pub trigger: Trigger,
     pub at: Loc,
+    /// The provider calls it to report what it did with a row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback: Option<Callback>,
     pub body: Vec<Op>,
 }
 
+/// What starts a process, for the report: the model treats every kind alike
+/// (any time, any number of times, any input), which covers duplicate and
+/// out-of-order delivery.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Trigger {
-    Http {
-        route: String,
+    /// A request: `"POST /orders/:id/ship"`.
+    Http { route: String },
+    /// A message or job delivered from outside: a topic, a pattern, a queue.
+    Message {
+        /// The messaging system, as the framework adapter names it (`kafka`,
+        /// `bullmq`); absent when the framework does not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<String>,
+        channel: String,
     },
-    Kafka {
-        topic: String,
-    },
-    /// A microservice message on a transport other than Kafka.
-    Event {
-        pattern: String,
-    },
-    Bullmq {
-        queue: String,
-    },
-    Cron {
-        schedule: String,
-    },
+    /// A schedule: the expression, or the name of a constant for it.
+    Cron { schedule: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -125,6 +200,14 @@ pub enum Op {
         row: Row,
         #[serde(rename = "where")]
         filter: Where,
+        /// What the filter says about tracked fields (numbers and
+        /// relations): every one must hold for a row to match.
+        #[serde(default, rename = "match", skip_serializing_if = "Vec::is_empty")]
+        matches: Vec<FieldCmp>,
+        /// Every part of the filter is in `where` and `match`: the read
+        /// finds a row whenever one matches.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact: bool,
         bind: String,
         on_no_match: OnNoMatch,
         at: Loc,
@@ -155,6 +238,9 @@ pub enum Op {
         /// What it does to tracked numeric fields.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         set: BTreeMap<String, Update>,
+        /// The `set_later` fields of the entity it gives a value.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sets: Vec<String>,
         on_no_match: OnNoMatch,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bind: Option<String>,
@@ -170,7 +256,7 @@ pub enum Op {
         via: Vec<Loc>,
     },
     Transaction {
-        isolation: String,
+        isolation: Isolation,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wrapper: Option<String>,
         at: Loc,
@@ -203,6 +289,17 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         via: Vec<Loc>,
     },
+    /// A call that asks `provider` about one row and returns what it did
+    /// with it, or nothing; `bind` names the answer. Not a database
+    /// statement.
+    Ask {
+        provider: String,
+        row: Row,
+        bind: String,
+        at: Loc,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        via: Vec<Loc>,
+    },
     /// Code the extractor could not follow may create, write or delete rows
     /// of `entity`, any number of times, with any status.
     Havoc {
@@ -213,13 +310,32 @@ pub enum Op {
     },
 }
 
+/// An exclusive lock held until the transaction around it ends.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Lock {
-    /// `SELECT ... FOR UPDATE` on one row.
+    /// On one row: excludes every write to it and every other lock on it.
     Row { entity: String, row: Row },
-    /// `pg_advisory_xact_lock`.
-    Advisory { key: Key },
+    /// On a key the code computes: excludes only holders of an equal key.
+    Key { key: Key },
+}
+
+/// A transaction's isolation level, in the SQL standard's names. The
+/// database adapter says which level a transaction gets when the code asks
+/// for none, and which one it really gets for each level the code asks for.
+/// Only `Serializable` changes the model: such a transaction is one atomic
+/// step. Every other level, `Unknown` included, lets each statement be its
+/// own step, which allows the most interleavings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Isolation {
+    ReadUncommitted,
+    ReadCommitted,
+    RepeatableRead,
+    Snapshot,
+    Serializable,
+    /// Not a literal the extractor could read.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,6 +465,8 @@ pub enum Where {
     Any,
     In(Vec<String>),
     NotIn(Vec<String>),
+    /// The status an earlier read (the bind) saw: a compare-and-set.
+    SameAs(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -362,6 +480,9 @@ enum WhereRepr {
     NotIn {
         not_in: Vec<String>,
     },
+    SameAs {
+        same_as: String,
+    },
 }
 
 impl From<Where> for WhereRepr {
@@ -370,6 +491,7 @@ impl From<Where> for WhereRepr {
             Where::Any => WhereRepr::Any("any".into()),
             Where::In(states) => WhereRepr::In { states },
             Where::NotIn(not_in) => WhereRepr::NotIn { not_in },
+            Where::SameAs(same_as) => WhereRepr::SameAs { same_as },
         }
     }
 }
@@ -382,6 +504,7 @@ impl TryFrom<WhereRepr> for Where {
             WhereRepr::Any(s) => Err(format!("where must be \"any\" or an object, not {s:?}")),
             WhereRepr::In { states } => Ok(Where::In(states)),
             WhereRepr::NotIn { not_in } => Ok(Where::NotIn(not_in)),
+            WhereRepr::SameAs { same_as } => Ok(Where::SameAs(same_as)),
         }
     }
 }
@@ -407,6 +530,21 @@ pub enum Cond {
         op: CmpOp,
         right: Val,
     },
+    /// At least `ms` milliseconds have passed since the instant `stamp` (a
+    /// time field of a read) holds, by the clock read where the test runs.
+    /// A stamp that holds none, or a read that found no row, counts as
+    /// long ago: the test holds.
+    Elapsed {
+        stamp: String,
+        ms: i64,
+    },
+    /// An answer of a provider or the outcome input of a callback is in /
+    /// not in `outcomes`; `None` is no answer.
+    Outcome {
+        value: String,
+        negated: bool,
+        outcomes: Vec<Option<String>>,
+    },
     Not(Box<Cond>),
     And(Vec<Cond>),
     Or(Vec<Cond>),
@@ -430,6 +568,19 @@ enum CondRepr {
     },
     Cmp {
         cmp: (Val, CmpOp, Val),
+    },
+    Elapsed {
+        elapsed: String,
+        ms: i64,
+    },
+    OutcomeIn {
+        outcome: String,
+        #[serde(rename = "in")]
+        outcomes: Vec<Option<String>>,
+    },
+    OutcomeNotIn {
+        outcome: String,
+        not_in: Vec<Option<String>>,
     },
     Not {
         not: Box<CondRepr>,
@@ -466,6 +617,23 @@ impl From<Cond> for CondRepr {
             Cond::Cmp { left, op, right } => CondRepr::Cmp {
                 cmp: (left, op, right),
             },
+            Cond::Elapsed { stamp, ms } => CondRepr::Elapsed { elapsed: stamp, ms },
+            Cond::Outcome {
+                value,
+                negated: false,
+                outcomes,
+            } => CondRepr::OutcomeIn {
+                outcome: value,
+                outcomes,
+            },
+            Cond::Outcome {
+                value,
+                negated: true,
+                outcomes,
+            } => CondRepr::OutcomeNotIn {
+                outcome: value,
+                not_in: outcomes,
+            },
             Cond::Not(inner) => CondRepr::Not {
                 not: Box::new((*inner).into()),
             },
@@ -499,6 +667,17 @@ impl TryFrom<CondRepr> for Cond {
             CondRepr::Cmp {
                 cmp: (left, op, right),
             } => Cond::Cmp { left, op, right },
+            CondRepr::Elapsed { elapsed, ms } => Cond::Elapsed { stamp: elapsed, ms },
+            CondRepr::OutcomeIn { outcome, outcomes } => Cond::Outcome {
+                value: outcome,
+                negated: false,
+                outcomes,
+            },
+            CondRepr::OutcomeNotIn { outcome, not_in } => Cond::Outcome {
+                value: outcome,
+                negated: true,
+                outcomes: not_in,
+            },
             CondRepr::Not { not } => Cond::Not(Box::new(Cond::try_from(*not)?)),
             CondRepr::And { and } => Cond::And(
                 and.into_iter()
@@ -514,14 +693,15 @@ impl TryFrom<CondRepr> for Cond {
     }
 }
 
-/// An advisory lock key. Two keys conflict only when they are equal, and
-/// `Unknown` is equal to nothing.
+/// A lock key. Two keys conflict only when they are equal, and `Unknown` is
+/// equal to nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "KeyRepr", into = "KeyRepr")]
 pub enum Key {
     Unknown,
     Known {
-        /// The SQL function around the concatenated parts (`hashtext`), if any.
+        /// The function the database adapter found applied to the
+        /// concatenated parts (`hashtext`), if any: compared, never evaluated.
         func: Option<String>,
         parts: Vec<KeyPart>,
     },
@@ -573,12 +753,48 @@ impl TryFrom<KeyRepr> for Key {
 
 /// An integer the IR can name: a literal, or a name rooted at the process
 /// inputs and binds (`"qty"`, `"product.stock"`). `"?"` is a value the
-/// extractor could not name: any integer.
+/// extractor could not name: any integer. A value of an enum field is a
+/// label (`{"label": "DEBIT"}`), or the name of such a field of a read.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Val {
     Int(i64),
     Name(String),
+    Label {
+        label: String,
+    },
+    /// For a time field: the instant the clock gives when the statement
+    /// runs (`{"now": true}`).
+    Now(Now),
+    /// For a time field: no instant (`null`).
+    Null,
+}
+
+/// The marker of [`Val::Now`]: serialized as `{"now": true}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Now;
+
+impl Serialize for Now {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(1))?;
+        map.serialize_entry("now", &true)?;
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Now {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Repr {
+            now: bool,
+        }
+        match Repr::deserialize(d)? {
+            Repr { now: true } => Ok(Now),
+            Repr { now: false } => Err(serde::de::Error::custom("`now` is always true")),
+        }
+    }
 }
 
 impl Val {
@@ -692,30 +908,157 @@ pub struct FieldCmp {
 /// A promise from `anabasis.promises.ts`: what must hold for every row of
 /// `entity`, at every moment.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "UserPromiseRepr", into = "UserPromiseRepr")]
 pub struct UserPromise {
     pub name: String,
     pub entity: String,
     pub at: Loc,
-    pub holds: Expr,
+    /// The names of the rows the promise speaks of, when it speaks of two
+    /// different rows at once (`(a, b) => ...`); empty for one row.
+    pub rows: Vec<String>,
+    pub rule: Rule,
+}
+
+/// What a user promise asks.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Rule {
+    /// `holds` must be true of every committed row, at every moment.
+    Holds(Expr),
+    /// One of the two promises of a lease.
+    Lease(Lease),
+}
+
+impl UserPromise {
+    /// Every field the promise is about: those `holds` names, or the
+    /// lease's time field.
+    pub fn fields(&self, out: &mut std::collections::BTreeSet<String>) {
+        match &self.rule {
+            Rule::Holds(e) => e.fields(out),
+            Rule::Lease(l) => {
+                out.insert(l.field.clone());
+            }
+        }
+    }
+}
+
+/// A lease (`lease<Row>(name, r => r.takenAt, ms)`): a run that writes the
+/// clock into `field` owns the row for `ms` milliseconds, or until another
+/// run writes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lease {
+    pub field: String,
+    pub ms: i64,
+    pub kind: LeaseKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseKind {
+    /// A run takes a row another run holds only once that lease ran out.
+    AfterExpiry,
+    /// A run whose lease another run took writes the row no more.
+    Fenced,
+}
+
+impl LeaseKind {
+    pub const ALL: [LeaseKind; 2] = [LeaseKind::AfterExpiry, LeaseKind::Fenced];
+
+    /// The suffix of the promise's name: `job-lease/after-expiry`.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            LeaseKind::AfterExpiry => "after-expiry",
+            LeaseKind::Fenced => "fenced",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserPromiseRepr {
+    name: String,
+    entity: String,
+    at: Loc,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rows: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    holds: Option<Expr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease: Option<Lease>,
+}
+
+impl From<UserPromise> for UserPromiseRepr {
+    fn from(p: UserPromise) -> Self {
+        let (holds, lease) = match p.rule {
+            Rule::Holds(e) => (Some(e), None),
+            Rule::Lease(l) => (None, Some(l)),
+        };
+        UserPromiseRepr {
+            name: p.name,
+            entity: p.entity,
+            at: p.at,
+            rows: p.rows,
+            holds,
+            lease,
+        }
+    }
+}
+
+impl TryFrom<UserPromiseRepr> for UserPromise {
+    type Error = String;
+    fn try_from(r: UserPromiseRepr) -> Result<Self, String> {
+        let rule = match (r.holds, r.lease) {
+            (Some(e), None) => Rule::Holds(e),
+            (None, Some(l)) => Rule::Lease(l),
+            _ => {
+                return Err(format!(
+                    "promise {}: give exactly one of `holds` and `lease`",
+                    r.name
+                ));
+            }
+        };
+        Ok(UserPromise {
+            name: r.name,
+            entity: r.entity,
+            at: r.at,
+            rows: r.rows,
+            rule,
+        })
+    }
 }
 
 /// A promise's expression: comparisons of the row's fields and literals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "ExprRepr", into = "ExprRepr")]
 pub enum Expr {
-    Cmp { left: Term, op: CmpOp, right: Term },
+    Cmp {
+        left: Term,
+        op: CmpOp,
+        right: Term,
+    },
+    /// What `provider` did with the row is in / not in `outcomes`; `None` is
+    /// nothing yet.
+    Outcome {
+        provider: String,
+        negated: bool,
+        outcomes: Vec<Option<String>>,
+    },
     Not(Box<Expr>),
     And(Vec<Expr>),
     Or(Vec<Expr>),
 }
 
-/// A field of the row (the status, or a tracked `Int`), an integer, or a
-/// status name.
+/// A field of the row (the status, or a tracked `Int` or enum), an integer,
+/// or a status or enum value name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Term {
-    Field { field: String },
+    /// `row` names which row, in a promise over two rows.
+    Field {
+        field: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        row: Option<String>,
+    },
     Int(i64),
     State(String),
 }
@@ -723,10 +1066,27 @@ pub enum Term {
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum ExprRepr {
-    Cmp { cmp: (Term, CmpOp, Term) },
-    Not { not: Box<ExprRepr> },
-    And { and: Vec<ExprRepr> },
-    Or { or: Vec<ExprRepr> },
+    Cmp {
+        cmp: (Term, CmpOp, Term),
+    },
+    OutcomeIn {
+        provider: String,
+        #[serde(rename = "in")]
+        outcomes: Vec<Option<String>>,
+    },
+    OutcomeNotIn {
+        provider: String,
+        not_in: Vec<Option<String>>,
+    },
+    Not {
+        not: Box<ExprRepr>,
+    },
+    And {
+        and: Vec<ExprRepr>,
+    },
+    Or {
+        or: Vec<ExprRepr>,
+    },
 }
 
 impl From<Expr> for ExprRepr {
@@ -734,6 +1094,19 @@ impl From<Expr> for ExprRepr {
         match value {
             Expr::Cmp { left, op, right } => ExprRepr::Cmp {
                 cmp: (left, op, right),
+            },
+            Expr::Outcome {
+                provider,
+                negated: false,
+                outcomes,
+            } => ExprRepr::OutcomeIn { provider, outcomes },
+            Expr::Outcome {
+                provider,
+                negated: true,
+                outcomes,
+            } => ExprRepr::OutcomeNotIn {
+                provider,
+                not_in: outcomes,
             },
             Expr::Not(e) => ExprRepr::Not {
                 not: Box::new((*e).into()),
@@ -755,6 +1128,16 @@ impl TryFrom<ExprRepr> for Expr {
             ExprRepr::Cmp {
                 cmp: (left, op, right),
             } => Expr::Cmp { left, op, right },
+            ExprRepr::OutcomeIn { provider, outcomes } => Expr::Outcome {
+                provider,
+                negated: false,
+                outcomes,
+            },
+            ExprRepr::OutcomeNotIn { provider, not_in } => Expr::Outcome {
+                provider,
+                negated: true,
+                outcomes: not_in,
+            },
             ExprRepr::Not { not } => Expr::Not(Box::new(Expr::try_from(*not)?)),
             ExprRepr::And { and } => Expr::And(
                 and.into_iter()
@@ -776,13 +1159,26 @@ impl Expr {
         match self {
             Expr::Cmp { left, right, .. } => {
                 for t in [left, right] {
-                    if let Term::Field { field } = t {
+                    if let Term::Field { field, .. } = t {
                         out.insert(field.clone());
                     }
                 }
             }
+            Expr::Outcome { .. } => {}
             Expr::Not(e) => e.fields(out),
             Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| e.fields(out)),
+        }
+    }
+
+    /// Every provider the expression reads.
+    pub fn providers(&self, out: &mut std::collections::BTreeSet<String>) {
+        match self {
+            Expr::Cmp { .. } => {}
+            Expr::Outcome { provider, .. } => {
+                out.insert(provider.clone());
+            }
+            Expr::Not(e) => e.providers(out),
+            Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| e.providers(out)),
         }
     }
 }

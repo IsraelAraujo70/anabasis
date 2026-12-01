@@ -1,0 +1,344 @@
+{
+  "ir": 8,
+  "entities": [
+    {
+      "name": "Order",
+      "status": {
+        "field": "status",
+        "enum": "OrderStatus",
+        "at": "prisma/schema.prisma:22:3"
+      },
+      "states": [
+        {
+          "name": "PENDING",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "PAID",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "SHIPPED",
+          "at": "prisma/schema.prisma:13:3"
+        },
+        {
+          "name": "DELIVERED",
+          "at": "prisma/schema.prisma:14:3"
+        },
+        {
+          "name": "CANCELLED",
+          "at": "prisma/schema.prisma:15:3"
+        }
+      ],
+      "default": "PENDING",
+      "terminal": [
+        "DELIVERED",
+        "CANCELLED"
+      ],
+      "generated": [
+        "id"
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "OrdersController.create",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /orders"
+      },
+      "at": "src/orders/orders.controller.ts:14:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Order",
+          "status": {
+            "default": true
+          },
+          "at": "src/orders/orders.service.ts:11:12",
+          "via": [
+            "src/orders/orders.controller.ts:15:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.cancel",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /orders/:id/cancel"
+      },
+      "at": "src/orders/orders.controller.ts:20:3",
+      "body": [
+        {
+          "op": "read",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": "any",
+          "bind": "current",
+          "on_no_match": "throw",
+          "at": "src/orders/orders.service.ts:19:27",
+          "via": [
+            "src/orders/orders.controller.ts:21:12"
+          ]
+        },
+        {
+          "op": "if",
+          "cond": {
+            "status": "current",
+            "not_in": [
+              "PENDING",
+              "PAID"
+            ]
+          },
+          "at": "src/orders/orders.service.ts:20:5",
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/orders/orders.service.ts:21:7",
+              "via": [
+                "src/orders/orders.controller.ts:21:12"
+              ]
+            }
+          ],
+          "via": [
+            "src/orders/orders.controller.ts:21:12"
+          ]
+        },
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "same_as": "current"
+          },
+          "to": "CANCELLED",
+          "on_no_match": "noop",
+          "at": "src/orders/orders.service.ts:23:25",
+          "via": [
+            "src/orders/orders.controller.ts:21:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "WebhooksController.handle",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /webhooks/fulfilment"
+      },
+      "at": "src/webhooks/webhooks.controller.ts:16:3",
+      "body": [
+        {
+          "op": "if",
+          "cond": "opaque",
+          "at": "src/webhooks/webhooks.controller.ts:18:7",
+          "then": [
+            {
+              "op": "read",
+              "entity": "Order",
+              "row": {
+                "id": "event.orderId"
+              },
+              "where": "any",
+              "bind": "current",
+              "on_no_match": "throw",
+              "at": "src/orders/orders.service.ts:19:27",
+              "via": [
+                "src/webhooks/webhooks.controller.ts:19:15"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": {
+                "status": "current",
+                "not_in": [
+                  "PENDING"
+                ]
+              },
+              "at": "src/orders/orders.service.ts:20:5",
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/orders/orders.service.ts:21:7",
+                  "via": [
+                    "src/webhooks/webhooks.controller.ts:19:15"
+                  ]
+                }
+              ],
+              "via": [
+                "src/webhooks/webhooks.controller.ts:19:15"
+              ]
+            },
+            {
+              "op": "write",
+              "entity": "Order",
+              "row": {
+                "id": "event.orderId"
+              },
+              "where": {
+                "same_as": "current"
+              },
+              "to": "PAID",
+              "on_no_match": "noop",
+              "at": "src/orders/orders.service.ts:23:25",
+              "via": [
+                "src/webhooks/webhooks.controller.ts:19:15"
+              ]
+            }
+          ],
+          "else": [
+            {
+              "op": "if",
+              "cond": "opaque",
+              "at": "src/webhooks/webhooks.controller.ts:21:7",
+              "then": [
+                {
+                  "op": "read",
+                  "entity": "Order",
+                  "row": {
+                    "id": "event.orderId"
+                  },
+                  "where": "any",
+                  "bind": "current#2",
+                  "on_no_match": "throw",
+                  "at": "src/orders/orders.service.ts:19:27",
+                  "via": [
+                    "src/webhooks/webhooks.controller.ts:22:15"
+                  ]
+                },
+                {
+                  "op": "if",
+                  "cond": {
+                    "status": "current#2",
+                    "not_in": [
+                      "PAID"
+                    ]
+                  },
+                  "at": "src/orders/orders.service.ts:20:5",
+                  "then": [
+                    {
+                      "op": "throw",
+                      "at": "src/orders/orders.service.ts:21:7",
+                      "via": [
+                        "src/webhooks/webhooks.controller.ts:22:15"
+                      ]
+                    }
+                  ],
+                  "via": [
+                    "src/webhooks/webhooks.controller.ts:22:15"
+                  ]
+                },
+                {
+                  "op": "write",
+                  "entity": "Order",
+                  "row": {
+                    "id": "event.orderId"
+                  },
+                  "where": {
+                    "same_as": "current#2"
+                  },
+                  "to": "SHIPPED",
+                  "on_no_match": "noop",
+                  "at": "src/orders/orders.service.ts:23:25",
+                  "via": [
+                    "src/webhooks/webhooks.controller.ts:22:15"
+                  ]
+                }
+              ],
+              "else": [
+                {
+                  "op": "if",
+                  "cond": "opaque",
+                  "at": "src/webhooks/webhooks.controller.ts:24:7",
+                  "then": [
+                    {
+                      "op": "read",
+                      "entity": "Order",
+                      "row": {
+                        "id": "event.orderId"
+                      },
+                      "where": "any",
+                      "bind": "current#3",
+                      "on_no_match": "throw",
+                      "at": "src/orders/orders.service.ts:19:27",
+                      "via": [
+                        "src/webhooks/webhooks.controller.ts:25:15"
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "cond": {
+                        "status": "current#3",
+                        "not_in": [
+                          "SHIPPED"
+                        ]
+                      },
+                      "at": "src/orders/orders.service.ts:20:5",
+                      "then": [
+                        {
+                          "op": "throw",
+                          "at": "src/orders/orders.service.ts:21:7",
+                          "via": [
+                            "src/webhooks/webhooks.controller.ts:25:15"
+                          ]
+                        }
+                      ],
+                      "via": [
+                        "src/webhooks/webhooks.controller.ts:25:15"
+                      ]
+                    },
+                    {
+                      "op": "write",
+                      "entity": "Order",
+                      "row": {
+                        "id": "event.orderId"
+                      },
+                      "where": {
+                        "same_as": "current#3"
+                      },
+                      "to": "DELIVERED",
+                      "on_no_match": "noop",
+                      "at": "src/orders/orders.service.ts:23:25",
+                      "via": [
+                        "src/webhooks/webhooks.controller.ts:25:15"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [
+    {
+      "name": "ORDER_PREDECESSORS",
+      "entity": "Order",
+      "at": "src/orders/order-transitions.ts:4:14",
+      "predecessors": {
+        "PENDING": [],
+        "PAID": [
+          "PENDING"
+        ],
+        "SHIPPED": [
+          "PAID"
+        ],
+        "DELIVERED": [
+          "SHIPPED"
+        ],
+        "CANCELLED": [
+          "PENDING",
+          "PAID"
+        ]
+      }
+    }
+  ],
+  "uncovered": []
+}

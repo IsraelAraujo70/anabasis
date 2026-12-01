@@ -18,7 +18,7 @@ fn ir(generated: &[&str], processes: Vec<Value>) -> Ir {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 3,
+        "ir": 6,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -81,6 +81,8 @@ fn run(ir: &Ir, checker: Checker) -> Report {
             checker,
             instances: check::DEFAULT_INSTANCES,
             values: check::DEFAULT_VALUES,
+            rows: check::DEFAULT_ROWS,
+            symmetry: check::DEFAULT_SYMMETRY,
             out: None,
         },
     )
@@ -117,12 +119,14 @@ fn offending(report: &Report, promise: Promise) -> Vec<(u32, String)> {
         for p in e.promises.iter().filter(|p| p.promise == promise) {
             for f in &p.findings {
                 match f {
-                    Finding::Write { at, transitions } => {
+                    Finding::Write {
+                        at, transitions, ..
+                    } => {
                         for t in transitions {
                             out.push((at.line, format!("{} -> {}", t.from, t.to)));
                         }
                     }
-                    Finding::Unguarded { at } => out.push((at.line, String::new())),
+                    Finding::Unguarded { at, .. } => out.push((at.line, String::new())),
                     Finding::State { state, .. } => out.push((0, state.clone())),
                 }
             }
@@ -146,7 +150,7 @@ fn an_uncommitted_write_is_seen_by_its_transaction_only() {
                 "Doc.tryVoid",
                 10,
                 vec![tx(
-                    "ReadCommitted",
+                    "read_committed",
                     11,
                     vec![
                         write(by_id("id"), json!("any"), "VOID", 12),
@@ -170,7 +174,7 @@ fn an_uncommitted_write_is_seen_by_its_transaction_only() {
                 "Doc.lockedReopenVoid",
                 30,
                 vec![tx(
-                    "ReadCommitted",
+                    "read_committed",
                     31,
                     vec![
                         json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"id": "id"},
@@ -243,14 +247,14 @@ fn read_then_write(isolation: &str) -> Ir {
 /// SERIALIZABLE.
 #[test]
 fn a_serializable_transaction_is_one_step() {
-    let racy = check(&read_then_write("ReadCommitted"));
+    let racy = check(&read_then_write("read_committed"));
     assert_eq!(
         offending(&racy, Promise::TerminalIsFinal),
         vec![(25, "VOID -> DONE".into()), (35, "DONE -> VOID".into())],
         "{}",
         check::report::render(&racy)
     );
-    let atomic = check(&read_then_write("Serializable"));
+    let atomic = check(&read_then_write("serializable"));
     for promise in [Promise::TerminalIsFinal, Promise::NoStaleTransition] {
         assert_eq!(
             atomic.verdict(promise),
@@ -339,7 +343,7 @@ fn only_a_client_chosen_id_can_name_a_row_before_it_exists() {
                 name,
                 line,
                 vec![tx(
-                    "ReadCommitted",
+                    "read_committed",
                     line + 1,
                     vec![
                         json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"id": "id"},
@@ -443,7 +447,7 @@ fn a_lock_guards_only_writes_to_its_row() {
                 "Doc.move",
                 10,
                 vec![tx(
-                    "ReadCommitted",
+                    "read_committed",
                     11,
                     vec![
                         json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"id": "a"},
@@ -522,7 +526,7 @@ fn a_serializable_transaction_starts_at_its_first_statement() {
                     read("doc", "id", 21),
                     guard_throw("doc", &["OPEN"], 22),
                     tx(
-                        "Serializable",
+                        "serializable",
                         24,
                         vec![write(by_id("id"), json!("any"), "DONE", 25)],
                     ),
@@ -549,7 +553,7 @@ fn an_id_can_leak_before_the_create_commits() {
             name,
             line,
             vec![tx(
-                "ReadCommitted",
+                "read_committed",
                 line + 1,
                 vec![
                     json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"id": "id"},
@@ -567,7 +571,7 @@ fn an_id_can_leak_before_the_create_commits() {
             process(
                 "Doc.create",
                 1,
-                vec![tx("ReadCommitted", 2, vec![create(3)])],
+                vec![tx("read_committed", 2, vec![create(3)])],
             ),
             step("Doc.finish", 10, "DONE"),
             step("Doc.void", 20, "VOID"),
@@ -592,7 +596,7 @@ fn an_id_made_at_creation_is_needed_only_when_it_is_used() {
             "Doc.selfMade",
             1,
             vec![tx(
-                "ReadCommitted",
+                "read_committed",
                 2,
                 vec![
                     create_as("VOID", 3),
@@ -638,7 +642,7 @@ fn a_test_the_write_does_not_depend_on_guards_nothing() {
                 "Doc.move",
                 10,
                 vec![tx(
-                    "ReadCommitted",
+                    "read_committed",
                     11,
                     vec![
                         json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"id": "id"},
@@ -668,7 +672,7 @@ fn a_serializable_create_can_leak_its_id_before_it_commits() {
             name,
             line,
             vec![tx(
-                "ReadCommitted",
+                "read_committed",
                 line + 1,
                 vec![
                     json!({"op": "lock", "kind": "row", "entity": "Doc", "row": {"id": "id"},
@@ -686,7 +690,7 @@ fn a_serializable_create_can_leak_its_id_before_it_commits() {
             process(
                 "Doc.create",
                 1,
-                vec![tx("Serializable", 2, vec![create(3)])],
+                vec![tx("serializable", 2, vec![create(3)])],
             ),
             step("Doc.finish", 10, "DONE"),
             step("Doc.void", 20, "VOID"),
@@ -711,7 +715,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 3,
+        "ir": 6,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -730,7 +734,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
                 json!({"op": "if", "cond": {"not": {"matched": "started"}}, "at": at(12),
                        "then": [{"op": "throw", "at": at(13)}]}),
                 json!({"op": "for_each", "bind": "g", "at": at(14), "body": [
-                    tx("ReadCommitted", 15, vec![
+                    tx("read_committed", 15, vec![
                         json!({"op": "for_each", "bind": "i", "at": at(16), "body": [
                             json!({"op": "if", "cond": "opaque", "at": at(17),
                                    "then": [write(by_id("id"), json!({"in": ["OPEN"]}), "HELD", 18)],
@@ -761,7 +765,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
 /// `Acct` with the promises and processes given.
 fn acct(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 3,
+        "ir": 6,
         "entities": [{
             "name": "Acct",
             "status": {"field": "status", "enum": "AcctStatus", "at": "prisma/schema.prisma:20:3"},
@@ -914,7 +918,7 @@ fn a_user_promise_is_checked_on_the_committed_row() {
                 vec![
                     throw_if(cmp(json!("amt"), "<=", json!(0)), 11),
                     tx(
-                        "ReadCommitted",
+                        "read_committed",
                         12,
                         vec![
                             json!({"op": "lock", "kind": "row", "entity": "Acct", "row": {"id": "id"},
@@ -1049,7 +1053,7 @@ fn a_comparison_on_a_read_that_found_no_row_is_false() {
                 vec![
                     throw_if(cmp(json!("amt"), "<=", json!(0)), 11),
                     tx(
-                        "ReadCommitted",
+                        "read_committed",
                         12,
                         vec![
                             json!({"op": "lock", "kind": "row", "entity": "Acct", "row": {"id": "id"},
@@ -1192,6 +1196,8 @@ fn a_promise_no_row_in_the_range_keeps_is_an_error() {
             checker: Checker::everystate(),
             instances: check::DEFAULT_INSTANCES,
             values: check::DEFAULT_VALUES,
+            rows: check::DEFAULT_ROWS,
+            symmetry: check::DEFAULT_SYMMETRY,
             out: None,
         },
     );
@@ -1202,11 +1208,36 @@ fn a_promise_no_row_in_the_range_keeps_is_an_error() {
     assert!(err.contains("nothing could be checked"), "{err}");
 }
 
-/// An uncommitted value that leaves the range cannot be followed to its
-/// commit, so the promise is checked on it there (line 12). From a balance
-/// of 3, the debit stays in the range and the commit breaks it (line 13).
+/// `name`: `bal <= ceiling`.
+fn ceiling(name: &str, ceiling: i64) -> Value {
+    json!({"name": name, "entity": "Acct", "at": "anabasis.promises.ts:1:1",
+           "holds": {"cmp": [{"field": "bal"}, "<=", ceiling]}})
+}
+
+/// One refinement as the tests compare it: range before, range after, the
+/// lines that asked for it.
+type Round = ((i64, i64), (i64, i64), Vec<u32>);
+
+/// The refinements of the report of `name`.
+fn refinements(report: &Report, name: &str) -> Vec<Round> {
+    report
+        .promises
+        .iter()
+        .find(|p| p.promise == name)
+        .unwrap_or_else(|| panic!("no report for {name}"))
+        .refinements
+        .iter()
+        .map(|r| (r.from, r.to, r.at.iter().map(|l| l.line).collect()))
+        .collect()
+}
+
+/// A debit of 5 from 0 leaves -5 uncommitted, outside the range -2..6: a
+/// violation at line 12 that only that value raised. Every refined round
+/// still stops somewhere (a debit that misses and a credit that lands grow
+/// the balance without end), and a stop could hide what the run does next,
+/// so no refined verdict is kept: the unrefined one stands, with a note.
 #[test]
-fn an_uncommitted_value_past_the_range_is_checked_where_it_leaves() {
+fn a_refined_model_that_still_stops_keeps_the_unrefined_verdict() {
     let ir = acct(
         vec![floor("bal-floor", 0)],
         vec![
@@ -1215,7 +1246,7 @@ fn an_uncommitted_value_past_the_range_is_checked_where_it_leaves() {
                 "Acct.batch",
                 10,
                 vec![tx(
-                    "ReadCommitted",
+                    "read_committed",
                     11,
                     vec![
                         acct_write(json!("any"), json!([]), json!({"sub": 5}), 12),
@@ -1231,6 +1262,179 @@ fn an_uncommitted_value_past_the_range_is_checked_where_it_leaves() {
         (Verdict::Violated, vec![12, 13]),
         "{}",
         check::report::render(&report)
+    );
+    assert_eq!(refinements(&report, "bal-floor"), vec![]);
+    let notes = &report.promises[0].notes;
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(&at(12)) && n.contains("unrefined verdict")),
+        "{notes:?}"
+    );
+}
+
+/// From the cross-review: from 5, a top-up of 6 leaves 11 uncommitted,
+/// outside -2..6, a violation only that value raised. A refined round
+/// follows the 11, then stops at -989, which keeps the promise, so it
+/// raises no violation; but the run goes on to commit 11. Keeping that
+/// round's verdict would be a false pass. A round that stops anywhere is
+/// not kept.
+#[test]
+fn a_refined_round_that_stops_on_a_value_keeping_the_promise_is_not_kept() {
+    let ir = acct(
+        vec![ceiling("bal-limit", 5)],
+        vec![
+            process(
+                "Acct.open",
+                1,
+                vec![
+                    throw_if(
+                        json!({"or": [cmp(json!("body.bal"), "<=", json!(0)),
+                                      cmp(json!("body.bal"), ">", json!(5))]}),
+                        2,
+                    ),
+                    acct_create(json!("body.bal"), 4),
+                ],
+            ),
+            process(
+                "Acct.reserve",
+                10,
+                vec![
+                    throw_if(cmp(json!("body.amt"), "<=", json!(0)), 11),
+                    tx(
+                        "read_committed",
+                        12,
+                        vec![
+                            acct_write(json!("any"), json!([]), json!({"add": "body.amt"}), 13),
+                            acct_write(json!("any"), json!([]), json!({"sub": 1000}), 14),
+                            acct_write(json!("any"), json!([]), json!({"add": 1000}), 15),
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    let (verdict, lines) = verdict_of(&s, "bal-limit");
+    assert_eq!(
+        verdict,
+        Verdict::Violated,
+        "{}",
+        check::report::render(&report)
+    );
+    assert!(lines.contains(&13), "{lines:?}");
+    assert_eq!(refinements(&report, "bal-limit"), vec![]);
+}
+
+/// Corpus case 42: a top-up adds an input inside a transaction, reads the
+/// row back and throws (rolling back) when it is over the limit. From 1, a
+/// top-up of 6 makes 7, outside -2..6: before refinement the model stopped
+/// there and reported a violation the rollback rules out. The same top-up
+/// without a transaction, undone by a second write, commits 7 for everyone
+/// to see: refinement never touches that violation, which a committed value
+/// raised.
+#[test]
+fn a_value_past_the_range_is_followed_to_its_rollback() {
+    let top_up = |in_tx: bool| {
+        let mut body = vec![
+            acct_write(json!("any"), json!([]), json!({"add": "body.amt"}), 13),
+            acct_read("again", 14),
+        ];
+        let over = cmp(json!("again.bal"), ">", json!(5));
+        if in_tx {
+            body.push(throw_if(over, 15));
+            vec![
+                throw_if(cmp(json!("body.amt"), "<=", json!(0)), 11),
+                tx("read_committed", 12, body),
+            ]
+        } else {
+            body.push(json!({"op": "if", "cond": over, "at": at(15), "then": [
+                acct_write(json!("any"), json!([]), json!({"sub": "body.amt"}), 16),
+            ]}));
+            let mut ops = vec![throw_if(cmp(json!("body.amt"), "<=", json!(0)), 11)];
+            ops.extend(body);
+            ops
+        }
+    };
+    let project = |in_tx: bool| {
+        acct(
+            vec![ceiling("bal-limit", 5)],
+            vec![
+                process(
+                    "Acct.open",
+                    1,
+                    vec![
+                        throw_if(
+                            json!({"or": [cmp(json!("body.bal"), "<=", json!(0)),
+                                          cmp(json!("body.bal"), ">", json!(5))]}),
+                            2,
+                        ),
+                        acct_create(json!("body.bal"), 4),
+                    ],
+                ),
+                process("Acct.topUp", 10, top_up(in_tx)),
+            ],
+        )
+    };
+
+    let (report, s) = user_check(&project(true));
+    assert_eq!(
+        verdict_of(&s, "bal-limit"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+    assert_eq!(
+        refinements(&report, "bal-limit"),
+        vec![((-2, 6), (-10, 14), vec![13])]
+    );
+
+    let (report, s) = user_check(&project(false));
+    assert_eq!(
+        verdict_of(&s, "bal-limit"),
+        (Verdict::Violated, vec![13]),
+        "{}",
+        check::report::render(&report)
+    );
+    assert_eq!(refinements(&report, "bal-limit"), vec![]);
+}
+
+/// Refinement stops after `MAX_REFINEMENTS` rounds: a debit of 1000 leaves
+/// every range the refinements reach, and the unrefined verdict is
+/// reported, with a note that says why.
+#[test]
+fn refinement_stops_at_its_limit() {
+    let ir = acct(
+        vec![floor("bal-floor", 0)],
+        vec![
+            process("Acct.open", 1, vec![acct_create(json!(0), 2)]),
+            process(
+                "Acct.batch",
+                10,
+                vec![tx(
+                    "read_committed",
+                    11,
+                    vec![
+                        acct_write(json!("any"), json!([]), json!({"sub": 1000}), 12),
+                        acct_write(json!("any"), json!([]), json!({"add": 1000}), 13),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Violated, vec![12]),
+        "{}",
+        check::report::render(&report)
+    );
+    assert_eq!(refinements(&report, "bal-floor"), vec![]);
+    let notes = &report.promises[0].notes;
+    assert!(
+        notes.iter().any(|n| n.contains(&at(12))
+            && n.contains(&format!("tried {} round(s)", check::MAX_REFINEMENTS))),
+        "{notes:?}"
     );
 }
 
@@ -1258,6 +1462,8 @@ fn a_literal_at_the_edge_of_a_wide_declared_range_is_covered() {
             checker: Checker::everystate(),
             instances: check::DEFAULT_INSTANCES,
             values: (0, 50),
+            rows: check::DEFAULT_ROWS,
+            symmetry: check::DEFAULT_SYMMETRY,
             out: None,
         },
     )
@@ -1293,6 +1499,7 @@ fn conform_lines(ir: &Ir, lines: &[String]) -> anabasis::conform::Report {
         std::path::Path::new(TRACE_ROOT),
         &events,
         &anabasis::conform::Options {
+            database: &anabasis::adapter::postgres::POSTGRES,
             everystate: std::env::var_os("ANABASIS_EVERYSTATE")
                 .map(Into::into)
                 .unwrap_or_else(|| "everystate".into()),
@@ -1557,7 +1764,7 @@ fn conform_takes_the_commit_pause_of_a_transaction_that_may_create() {
             "Doc.ensure",
             10,
             vec![tx(
-                "ReadCommitted",
+                "read_committed",
                 11,
                 vec![
                     read("d", "id", 12),
@@ -1861,7 +2068,7 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
             "Doc.open",
             10,
             vec![tx(
-                "ReadCommitted",
+                "read_committed",
                 11,
                 vec![write(by_id("id"), json!("any"), "OPEN", 12)],
             )],
@@ -1903,4 +2110,1472 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
         anabasis::conform::render(&report)
     );
     assert!(report.conforms(), "{}", anabasis::conform::render(&report));
+}
+
+// Several rows per entity, foreign keys and symmetry (#39, #23). Entities:
+// `Show` and `Seat` (rows only; a seat names its show), `Hold` (ACTIVE or
+// GONE, naming its seat), and the promise that no two holds of one seat are
+// both ACTIVE.
+
+fn rel(field: &str, entity: &str, line: u32) -> Value {
+    json!({"field": field, "entity": entity, "references": "id",
+           "at": format!("prisma/schema.prisma:{line}:3")})
+}
+
+/// `processes` over Show, Seat and Hold, with the promise over two holds.
+fn seats(processes: Vec<Value>) -> Ir {
+    let value = json!({
+        "ir": 6,
+        "entities": [
+            {"name": "Hold",
+             "status": {"field": "status", "enum": "HoldStatus", "at": "prisma/schema.prisma:30:3"},
+             "default": "ACTIVE", "terminal": ["GONE"], "generated": ["id"],
+             "states": [
+                 {"name": "ACTIVE", "at": "prisma/schema.prisma:24:3"},
+                 {"name": "GONE", "at": "prisma/schema.prisma:25:3"},
+             ],
+             "relations": [rel("seatId", "Seat", 31)]},
+            {"name": "Seat", "status": null, "default": null, "terminal": [], "generated": ["id"],
+             "states": [], "relations": [rel("showId", "Show", 15)]},
+            {"name": "Show", "status": null, "default": null, "terminal": [], "generated": ["id"],
+             "states": []},
+        ],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": [{
+            "name": "one-active-hold-per-seat", "entity": "Hold", "at": "anabasis.promises.ts:1:1",
+            "rows": ["a", "b"],
+            "holds": {"or": [
+                {"cmp": [{"field": "seatId", "row": "a"}, "!=", {"field": "seatId", "row": "b"}]},
+                {"cmp": [{"field": "status", "row": "a"}, "!=", "ACTIVE"]},
+                {"cmp": [{"field": "status", "row": "b"}, "!=", "ACTIVE"]},
+            ]},
+        }],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// A show and seats of it.
+fn make_show() -> Value {
+    process(
+        "Shows.create",
+        1,
+        vec![
+            json!({"op": "create", "entity": "Show", "status": {"default": true}, "at": at(2)}),
+            json!({"op": "for_each", "bind": "labels[]", "at": at(3), "body": [
+                {"op": "create", "entity": "Seat", "status": {"default": true},
+                 "set": {"showId": "?"}, "at": at(4)},
+            ]}),
+        ],
+    )
+}
+
+/// `hold(seatId)`: reads the seat, looks for an ACTIVE hold of it (`exact`:
+/// the IR keeps the whole filter), throws when it finds one, creates one.
+/// `lock` goes first in a transaction around the test and the create.
+fn hold_with(lock: Option<Value>, exact: bool) -> Value {
+    let look_and_create = vec![
+        json!({"op": "read", "entity": "Hold", "row": "*", "where": {"in": ["ACTIVE"]},
+               "match": [{"field": "seatId", "op": "=", "value": "seatId"}], "exact": exact,
+               "bind": "taken", "on_no_match": "noop", "at": at(13)}),
+        json!({"op": "if", "cond": {"matched": "taken"}, "at": at(14),
+               "then": [{"op": "throw", "at": at(15)}]}),
+        json!({"op": "create", "entity": "Hold", "status": {"default": true},
+               "set": {"seatId": "seatId"}, "at": at(17)}),
+    ];
+    let seat = json!({"op": "read", "entity": "Seat", "row": {"id": "seatId"}, "where": "any",
+                      "bind": "seat", "on_no_match": "throw", "at": at(11)});
+    let body = match lock {
+        None => [vec![seat], look_and_create].concat(),
+        Some(lock) => vec![
+            seat,
+            tx("read_committed", 12, [vec![lock], look_and_create].concat()),
+        ],
+    };
+    process("Holds.hold", 10, body)
+}
+
+fn hold(lock: Option<Value>) -> Value {
+    hold_with(lock, true)
+}
+
+fn release() -> Value {
+    process(
+        "Holds.release",
+        20,
+        vec![
+            json!({"op": "write", "entity": "Hold", "row": {"id": "id"}, "where": {"in": ["ACTIVE"]},
+               "to": "GONE", "on_no_match": "noop", "at": at(21)}),
+        ],
+    )
+}
+
+fn lock_show(value: &str) -> Value {
+    json!({"op": "lock", "kind": "row", "entity": "Show", "row": {"id": value}, "at": at(12)})
+}
+
+/// The report of a check with `rows` rows and symmetry on or off; TLC must
+/// agree with everystate on verdicts, locations and states.
+fn rows_check(ir: &Ir, rows: u32, symmetry: bool) -> (Report, Vec<(String, Verdict, Vec<u32>)>) {
+    let go = |checker| {
+        check::check(
+            ir,
+            &Options {
+                checker,
+                instances: check::DEFAULT_INSTANCES,
+                values: check::DEFAULT_VALUES,
+                rows,
+                symmetry,
+                out: std::env::var_os("ANABASIS_OUT").map(Into::into),
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"))
+    };
+    let summary = |r: &Report| {
+        r.promises
+            .iter()
+            .map(|p| {
+                let lines = p.findings.iter().map(|f| f.at.line).collect();
+                (p.promise.clone(), p.verdict, lines)
+            })
+            .collect::<Vec<_>>()
+    };
+    let report = go(Checker::everystate());
+    match Checker::tlc() {
+        Ok(tlc) => {
+            let reference = go(tlc);
+            assert_eq!(
+                summary(&reference),
+                summary(&report),
+                "TLC (left) and everystate (right) disagree"
+            );
+            let states = |r: &Report| r.promises.iter().map(|p| p.states).collect::<Vec<_>>();
+            assert_eq!(states(&reference), states(&report), "state counts differ");
+        }
+        Err(e) if std::env::var_os("ANABASIS_REQUIRE_TLC").is_some() => panic!("{e:?}"),
+        Err(_) => {}
+    }
+    let s = summary(&report);
+    (report, s)
+}
+
+/// Two holds of one seat both find no ACTIVE hold and both create one: the
+/// promise over two rows breaks at the create. A model of one row cannot
+/// show it.
+#[test]
+fn two_rows_can_break_a_promise_over_pairs() {
+    let (report, summary) = user_check(&seats(vec![make_show(), hold(None), release()]));
+    assert_eq!(
+        verdict_of(&summary, "one-active-hold-per-seat"),
+        (Verdict::Violated, vec![17]),
+        "{}",
+        check::report::render(&report)
+    );
+    // Two rows, both created by a hold: one active hold alone keeps it.
+    let p = &report.promises[0];
+    assert_eq!(p.growth.rows, 2);
+    let creates = p.findings[0]
+        .trace
+        .iter()
+        .filter(|s| s.at.line == 17)
+        .count();
+    assert_eq!(creates, 2, "{}", check::report::render(&report));
+}
+
+/// The show's row lock, taken by the seat's own `showId`, makes the test and
+/// the create one hold at a time per show: the promise holds. This needs the
+/// lock on another entity's row, the relation read from the seat (fixed:
+/// nothing writes it), and the exact read.
+#[test]
+fn a_lock_on_the_parent_row_serializes_the_holds_of_its_children() {
+    let (report, summary) = user_check(&seats(vec![
+        make_show(),
+        hold(Some(lock_show("seat.showId"))),
+        release(),
+    ]));
+    assert_eq!(
+        verdict_of(&summary, "one-active-hold-per-seat"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// The same lock keyed by an input the client chooses (`showId`), not by the
+/// seat's own show: two holds of one seat can lock two shows, and race.
+#[test]
+fn a_lock_keyed_by_an_unrelated_input_protects_nothing() {
+    let (report, summary) = user_check(&seats(vec![
+        make_show(),
+        hold(Some(lock_show("showId"))),
+        release(),
+    ]));
+    assert_eq!(
+        verdict_of(&summary, "one-active-hold-per-seat"),
+        (Verdict::Violated, vec![17]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// When something may change the seat's show, `seat.showId` is no fixed
+/// value: two reads of one seat may see two shows, and the lock protects
+/// nothing.
+#[test]
+fn a_relation_something_writes_is_no_fixed_value() {
+    let move_seat = process(
+        "Seats.move",
+        30,
+        vec![
+            json!({"op": "write", "entity": "Seat", "row": {"id": "id"}, "where": "any",
+               "set": {"showId": "showId"}, "on_no_match": "throw", "at": at(31)}),
+        ],
+    );
+    let (report, summary) = user_check(&seats(vec![
+        make_show(),
+        hold(Some(lock_show("seat.showId"))),
+        release(),
+        move_seat,
+    ]));
+    assert_eq!(
+        verdict_of(&summary, "one-active-hold-per-seat"),
+        (Verdict::Violated, vec![17]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A read whose whole filter the IR keeps (`exact`) finds a committed match
+/// when there is one. Without `exact` the read may miss (a filter the IR
+/// dropped), and the promise breaks even behind the lock.
+#[test]
+fn a_read_whose_whole_filter_is_kept_is_exact() {
+    let lock = || Some(lock_show("seat.showId"));
+    let (_, exact) = user_check(&seats(vec![
+        make_show(),
+        hold_with(lock(), true),
+        release(),
+    ]));
+    assert_eq!(
+        verdict_of(&exact, "one-active-hold-per-seat").0,
+        Verdict::Holds
+    );
+    let (report, loose) = user_check(&seats(vec![
+        make_show(),
+        hold_with(lock(), false),
+        release(),
+    ]));
+    assert_eq!(
+        verdict_of(&loose, "one-active-hold-per-seat"),
+        (Verdict::Violated, vec![17]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Symmetry (#23): the runs of a process, the rows and the ids are
+/// interchangeable, so the checker keeps one state per permutation. Verdicts
+/// and locations stay, the state count goes down, and TLC and everystate
+/// agree on both counts. (`docs/model.md` records 3 rows, which take
+/// minutes without symmetry.)
+#[test]
+fn symmetry_keeps_the_verdict_and_shrinks_the_states() {
+    for lock in [None, Some(lock_show("seat.showId"))] {
+        let ir = seats(vec![make_show(), hold(lock.clone()), release()]);
+        let (with, a) = rows_check(&ir, 2, true);
+        let (without, b) = rows_check(&ir, 2, false);
+        assert_eq!(a, b, "symmetry changed a verdict");
+        let states = |r: &Report| r.promises[0].states;
+        assert!(
+            states(&with) < states(&without),
+            "{} states with symmetry, {} without",
+            states(&with),
+            states(&without)
+        );
+        assert_eq!(with.promises[0].growth.rows, 2);
+        assert!(with.promises[0].growth.symmetry && !without.promises[0].growth.symmetry);
+    }
+}
+
+/// The report gives the row bound of the model of a promise over two rows,
+/// and one row for every other model.
+#[test]
+fn the_report_gives_the_row_bound() {
+    let (report, _) = rows_check(&seats(vec![make_show(), hold(None), release()]), 2, true);
+    assert_eq!(report.promises[0].growth.rows, 2);
+    assert!(report.entities.iter().all(|e| e.growth.rows == 1));
+    assert_eq!(report.promises[0].growth.by_process[0].0, "Holds.hold");
+    let text = check::report::render(&report);
+    assert!(text.contains("states: 2 row(s)"), "{text}");
+}
+
+// Declared assumptions about a provider (#22): one entity `Pay`, PENDING,
+// PAID or FAILED, with an `Int` field `back` (store credit given back), and a
+// provider `gw` whose outcome for the row is decided once. Each test was seen
+// failing with its rule mutated.
+
+/// `Pay` with the provider `gw` (honest or not), the promise `holds` and the
+/// processes given.
+fn pay_with(honest: bool, holds: Value, processes: Vec<Value>) -> Ir {
+    let value = json!({
+        "ir": 6,
+        "entities": [{
+            "name": "Pay",
+            "status": {"field": "status", "enum": "PayStatus", "at": "prisma/schema.prisma:20:3"},
+            "default": "PENDING",
+            "terminal": ["PAID", "FAILED"],
+            "generated": [],
+            "states": [
+                {"name": "PENDING", "at": "prisma/schema.prisma:2:3"},
+                {"name": "PAID", "at": "prisma/schema.prisma:3:3"},
+                {"name": "FAILED", "at": "prisma/schema.prisma:4:3"},
+            ],
+            "fields": [{"name": "back", "at": "prisma/schema.prisma:21:3"}],
+        }],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": [{"name": "p", "entity": "Pay", "at": "anabasis.promises.ts:9:1", "holds": holds}],
+        "providers": [{"name": "gw", "entity": "Pay", "outcomes": ["PAID", "FAILED"],
+                       "honest": honest, "at": "anabasis.promises.ts:5:1"}],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// `gw(p) !== 'PAID' || p.back === 0`: no credit back for a charged card.
+fn no_credit_when_charged() -> Value {
+    json!({"or": [{"provider": "gw", "not_in": ["PAID"]}, {"cmp": [{"field": "back"}, "=", 0]}]})
+}
+
+fn pay(honest: bool, processes: Vec<Value>) -> Ir {
+    pay_with(honest, no_credit_when_charged(), processes)
+}
+
+/// A process that only creates the row.
+fn pay_open() -> Value {
+    process("Pay.open", 1, vec![pay_create(2)])
+}
+
+fn pay_create(line: u32) -> Value {
+    json!({"op": "create", "entity": "Pay", "status": {"default": true}, "set": {"back": 0},
+           "at": at(line)})
+}
+
+/// `updateMany` of the row `row` from PENDING to `to`, giving the credit
+/// back when `credit`.
+fn pay_settle(row: &str, to: &str, credit: bool, line: u32) -> Value {
+    let set = if credit {
+        json!({"back": 1})
+    } else {
+        json!({})
+    };
+    json!({"op": "write", "entity": "Pay", "row": {"id": row}, "where": {"in": ["PENDING"]},
+           "to": to, "set": set, "on_no_match": "noop", "at": at(line)})
+}
+
+/// The provider's webhook about the row `row` (by `event.paymentId`, or
+/// another field of the event): PAID settles that row, anything else does
+/// `failed`.
+fn pay_webhook_about(row: &str, failed: Value) -> Value {
+    let mut p = process(
+        "Webhook.handle",
+        30,
+        vec![
+            json!({"op": "if", "cond": {"outcome": "event.status", "in": ["PAID"]}, "at": at(31),
+                    "then": [pay_settle("event.paymentId", "PAID", false, 32)],
+                    "else": [failed]}),
+        ],
+    );
+    p["callback"] = json!({"provider": "gw", "row": {"id": row}, "outcome": "event.status"});
+    p
+}
+
+fn pay_webhook(failed: Value) -> Value {
+    pay_webhook_about("event.paymentId", failed)
+}
+
+/// Checkout: creates the row, asks `gw` to charge it, and acts on the
+/// answer. `nothing_fails`: no answer counts as a decline (the planted bug
+/// of case 39).
+fn pay_checkout(nothing_fails: bool) -> Value {
+    let failed = vec![pay_settle("id", "FAILED", true, 16)];
+    let on_failed = if nothing_fails {
+        failed
+    } else {
+        vec![
+            json!({"op": "if", "cond": {"outcome": "o", "in": ["FAILED"]}, "at": at(15),
+                    "then": failed}),
+        ]
+    };
+    process(
+        "Payments.checkout",
+        10,
+        vec![
+            pay_create(11),
+            json!({"op": "ask", "provider": "gw", "row": {"id": "id"}, "bind": "o", "at": at(12)}),
+            json!({"op": "if", "cond": {"outcome": "o", "in": ["PAID"]}, "at": at(13),
+                   "then": [pay_settle("id", "PAID", false, 14)],
+                   "else": on_failed}),
+        ],
+    )
+}
+
+/// A callback says what the provider did only when it is honest; otherwise
+/// it may say FAILED for a card the provider charged (the forged case).
+/// Mutations seen failing it: an honest callback that says anything, and a
+/// callback trusted without `honest`.
+#[test]
+fn an_honest_callback_says_what_the_provider_did() {
+    let fail = pay_settle("event.paymentId", "FAILED", true, 34);
+    let (report, honest) = user_check(&pay(true, vec![pay_open(), pay_webhook(fail.clone())]));
+    assert_eq!(
+        verdict_of(&honest, "p"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, forged) = user_check(&pay(false, vec![pay_open(), pay_webhook(fail)]));
+    assert_eq!(
+        verdict_of(&forged, "p"),
+        (Verdict::Violated, vec![5, 34]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// The outcome is decided once: a FAILED for the row never follows a PAID,
+/// so a fail that ignores the status is still safe with an honest provider.
+/// Mutation seen failing it: a provider that may act again.
+#[test]
+fn the_provider_decides_once() {
+    let fail_anyway = json!({"op": "write", "entity": "Pay", "row": {"id": "event.paymentId"},
+        "where": "any", "to": "FAILED", "set": {"back": 1}, "on_no_match": "noop", "at": at(34)});
+    let (report, s) = user_check(&pay(true, vec![pay_open(), pay_webhook(fail_anyway)]));
+    assert_eq!(
+        verdict_of(&s, "p"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// An honest answer may still be nothing, and the provider may act anyway:
+/// taking no answer for a decline breaks the promise (case 39 buggy), at the
+/// credit and at the provider's step; waiting for the webhook keeps it (case
+/// 39 fixed). Mutation seen failing it: an honest answer that is never
+/// nothing.
+#[test]
+fn an_answer_may_be_nothing_while_the_provider_acts() {
+    let fail = pay_settle("event.paymentId", "FAILED", true, 34);
+    let (report, buggy) = user_check(&pay(
+        true,
+        vec![pay_checkout(true), pay_webhook(fail.clone())],
+    ));
+    assert_eq!(
+        verdict_of(&buggy, "p"),
+        (Verdict::Violated, vec![5, 16]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, fixed) = user_check(&pay(true, vec![pay_checkout(false), pay_webhook(fail)]));
+    assert_eq!(
+        verdict_of(&fixed, "p"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// An honest callback comes only after the provider acted: a PAID webhook
+/// cannot settle a row the provider has not charged yet. Mutation seen
+/// failing it: a callback that may come first, saying anything.
+#[test]
+fn an_honest_callback_comes_after_the_provider_acts() {
+    let paid_means_charged = json!({"or": [
+        {"cmp": [{"field": "status"}, "!=", "PAID"]},
+        {"provider": "gw", "in": ["PAID"]}
+    ]});
+    let ir = pay_with(
+        true,
+        paid_means_charged,
+        vec![
+            pay_open(),
+            pay_webhook(json!({"op": "throw", "at": at(34)})),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "p"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Honesty is about the row the provider names: a webhook that reports on
+/// one payment and writes another says anything about the one it writes.
+/// Mutation seen failing it: the honest word applied whatever row it names.
+#[test]
+fn an_honest_word_about_another_row_says_anything() {
+    let fail = pay_settle("event.paymentId", "FAILED", true, 34);
+    let ir = pay(
+        true,
+        vec![pay_open(), pay_webhook_about("event.otherId", fail)],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "p"),
+        (Verdict::Violated, vec![5, 34]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Conform does not see the provider act: what it did is chosen at the
+/// start. A run of an honest provider conforms; a fake one that answers
+/// PAID and then sends FAILED for the same payment breaks its declared
+/// honesty, and does not. Mutations seen failing it: an honest callback
+/// that says anything, and a provider that conform starts as having done
+/// nothing (with its action left out).
+#[test]
+fn conform_holds_a_provider_to_its_declared_honesty() {
+    let ir = pay(
+        true,
+        vec![
+            pay_checkout(false),
+            pay_webhook(pay_settle("event.paymentId", "FAILED", true, 34)),
+        ],
+    );
+    let run = |webhook_line: u32, to: &str| {
+        conform_lines(
+            &ir,
+            &[
+                traced(
+                    1,
+                    11,
+                    "Pay",
+                    "create",
+                    json!({"data": {"id": "p1"}}),
+                    json!({"id": "p1", "status": "PENDING", "back": 0}),
+                ),
+                traced(
+                    1,
+                    14,
+                    "Pay",
+                    "updateMany",
+                    json!({"where": {"id": "p1", "status": "PENDING"}, "data": {"status": "PAID"}}),
+                    json!({"count": 1}),
+                ),
+                traced(
+                    2,
+                    webhook_line,
+                    "Pay",
+                    "updateMany",
+                    json!({"where": {"id": "p1", "status": "PENDING"}, "data": {"status": to}}),
+                    json!({"count": 0}),
+                ),
+            ],
+        )
+    };
+    let honest = run(32, "PAID");
+    assert!(honest.conforms(), "{}", anabasis::conform::render(&honest));
+    let lying = run(34, "FAILED");
+    assert!(!lying.conforms(), "{}", anabasis::conform::render(&lying));
+}
+
+/// A test against a value the provider does not declare is about a word the
+/// model cannot pin down: both branches. Without that, an adversarial
+/// gateway that answers DECLINED (not one of its declared outcomes) would
+/// make the branch dead, and the credit it gives back would never be seen.
+#[test]
+fn a_test_on_an_undeclared_outcome_is_opaque() {
+    let checkout = process(
+        "Payments.checkout",
+        10,
+        vec![
+            pay_create(11),
+            json!({"op": "ask", "provider": "gw", "row": {"id": "id"}, "bind": "o", "at": at(12)}),
+            json!({"op": "if", "cond": {"outcome": "o", "in": ["DECLINED"]}, "at": at(13),
+                   "then": [pay_settle("id", "FAILED", true, 14)]}),
+        ],
+    );
+    let (report, s) = user_check(&pay(false, vec![checkout]));
+    assert_eq!(
+        verdict_of(&s, "p"),
+        (Verdict::Violated, vec![5, 14]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// An honest answer never says a false outcome, but it may be a value that
+/// is no outcome at all (`null` on a timeout): code that tests only for
+/// `undefined` and takes everything else for a decline breaks the promise.
+#[test]
+fn an_honest_answer_may_be_no_outcome() {
+    let checkout = process(
+        "Payments.checkout",
+        10,
+        vec![
+            pay_create(11),
+            json!({"op": "ask", "provider": "gw", "row": {"id": "id"}, "bind": "o", "at": at(12)}),
+            json!({"op": "if", "cond": {"outcome": "o", "not_in": [null, "PAID"]}, "at": at(13),
+                   "then": [pay_settle("id", "FAILED", true, 14)]}),
+        ],
+    );
+    let (report, s) = user_check(&pay(true, vec![checkout]));
+    assert_eq!(
+        verdict_of(&s, "p"),
+        (Verdict::Violated, vec![5, 14]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+// Time and leases (#46): a lease on `Job.leasedAt` for 30 000 ms gives the
+// promises `job-lease/after-expiry` and `job-lease/fenced`, checked on an
+// abstract clock (`docs/model.md`, "Leases").
+
+/// `Job`: QUEUED, RUNNING, DONE (terminal); the tracked `Int` `token`, the
+/// time field `leasedAt`, and the lease `job-lease` on it.
+fn job(processes: Vec<Value>) -> Ir {
+    let promise = |kind: &str| {
+        json!({"name": format!("job-lease/{}", kind.replace('_', "-")), "entity": "Job",
+               "at": "anabasis.promises.ts:5:1",
+               "lease": {"field": "leasedAt", "ms": 30000, "kind": kind}})
+    };
+    let value = json!({
+        "ir": 6,
+        "entities": [{
+            "name": "Job",
+            "status": {"field": "status", "enum": "JobStatus", "at": "prisma/schema.prisma:20:3"},
+            "default": "QUEUED",
+            "terminal": ["DONE"],
+            "generated": ["id"],
+            "states": [
+                {"name": "QUEUED", "at": "prisma/schema.prisma:2:3"},
+                {"name": "RUNNING", "at": "prisma/schema.prisma:3:3"},
+                {"name": "DONE", "at": "prisma/schema.prisma:4:3"},
+            ],
+            "fields": [{"name": "token", "at": "prisma/schema.prisma:22:3"}],
+            "times": [{"name": "leasedAt", "at": "prisma/schema.prisma:21:3"}],
+        }],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": [promise("after_expiry"), promise("fenced")],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// Creates a queued job that nobody holds (`leasedAt` null).
+fn enqueue() -> Value {
+    process(
+        "Job.enqueue",
+        1,
+        vec![
+            json!({"op": "create", "entity": "Job", "status": {"default": true},
+                     "set": {"token": 0, "leasedAt": null}, "at": at(2)}),
+        ],
+    )
+}
+
+/// A write by id from `from`, taking the lease with the delivery's `attempt`
+/// as token; `fence` adds a filter on the token.
+fn take_write(from: &str, to: Option<&str>, fence: Option<&str>, line: u32) -> Value {
+    let mut w = json!({"op": "write", "entity": "Job", "row": {"id": "id"}, "where": {"in": [from]},
+                       "set": {"token": "attempt", "leasedAt": {"now": true}},
+                       "on_no_match": "throw", "at": at(line)});
+    if let Some(to) = to {
+        w["to"] = json!(to);
+    }
+    if let Some(v) = fence {
+        w["match"] = json!([{"field": "token", "op": "=", "value": v}]);
+    }
+    w
+}
+
+/// Takes a queued job, and ends: its run holds the lease no more, but the
+/// lease is still the job's.
+fn take() -> Value {
+    process(
+        "Job.take",
+        10,
+        vec![take_write("QUEUED", Some("RUNNING"), None, 11)],
+    )
+}
+
+/// A redelivery of a running job: reads it, refuses one that is not
+/// running; with `clock`, refuses while the lease runs; with `fence`, refuses an older delivery and writes only if
+/// the token is still the one it read.
+fn reclaim(clock: bool, fence: bool) -> Value {
+    let mut body = vec![
+        json!({"op": "read", "entity": "Job", "row": {"id": "id"}, "where": "any",
+               "bind": "j", "on_no_match": "throw", "at": at(21)}),
+        // Only a running job is taken over: a queued one is the first take's.
+        throw_if(json!({"status": "j", "not_in": ["RUNNING"]}), 23),
+    ];
+    if clock {
+        body.push(throw_if(
+            json!({"not": {"elapsed": "j.leasedAt", "ms": 30000}}),
+            22,
+        ));
+    }
+    if fence {
+        body.push(throw_if(cmp(json!("attempt"), "<=", json!("j.token")), 24));
+    }
+    body.push(take_write("RUNNING", None, fence.then_some("j.token"), 26));
+    process("Job.reclaim", 20, body)
+}
+
+/// Takes a queued job and finishes it in the same run; `fence` finishes only
+/// while the token is still the run's own.
+fn work(fence: bool) -> Value {
+    let mut finish = json!({"op": "write", "entity": "Job", "row": {"id": "id"},
+                            "where": {"in": ["RUNNING"]}, "to": "DONE", "on_no_match": "noop",
+                            "at": at(33)});
+    if fence {
+        finish["match"] = json!([{"field": "token", "op": "=", "value": "attempt"}]);
+    }
+    process(
+        "Job.work",
+        30,
+        vec![take_write("QUEUED", Some("RUNNING"), None, 31), finish],
+    )
+}
+
+/// Case 40's buggy takeover never reads the clock: it takes a lease that has
+/// not run out, held by a run that already ended (the lease outlives its
+/// run). Seen failing with the after-expiry event removed, and with the
+/// holder of a run that ends set to nobody.
+#[test]
+fn a_takeover_that_never_reads_the_clock_takes_a_live_lease() {
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), reclaim(false, false)]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![26]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Case 40's fixed takeover: the clock read right after the read says the
+/// lease ran out, and the write is fenced on the token read with it, so the
+/// stamp it overwrites is the one that ran out. Time passes between the read
+/// and the test for the stamp and the row alike. Seen failing (a false
+/// alarm) with the row left behind when the stamp read in the same step
+/// grows, and with a wait that holds whatever the stamp's level.
+#[test]
+fn a_fenced_takeover_after_the_wait_keeps_the_lease() {
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), reclaim(true, true)]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Testing the wait on the read is not enough: two redeliveries both read
+/// the expired lease, the first takes it, and the second overwrites a lease
+/// that just started. Seen failing with the holder not taken by a write of
+/// the clock.
+#[test]
+fn a_wait_tested_on_the_read_needs_a_fence() {
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), reclaim(true, false)]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![26]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Case 40's buggy finish asks only for a RUNNING job: a run whose lease a
+/// takeover took still writes DONE. The run's token in the finish's filter
+/// stops it. Seen failing with the fenced event removed, and with the run's
+/// record of its take reset after the step that took.
+#[test]
+fn a_finish_without_the_token_writes_after_losing_the_lease() {
+    let (report, buggy) = user_check(&job(vec![enqueue(), work(false), reclaim(true, true)]));
+    assert_eq!(
+        verdict_of(&buggy, "job-lease/fenced"),
+        (Verdict::Violated, vec![33]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, fixed) = user_check(&job(vec![enqueue(), work(true), reclaim(true, true)]));
+    assert_eq!(
+        verdict_of(&fixed, "job-lease/fenced"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A test of time the model does not follow is opaque: both branches. A
+/// takeover guarded only by one is a violation, never a silent pass.
+#[test]
+fn a_time_test_the_model_does_not_follow_guards_nothing() {
+    let mut opaque = reclaim(false, true);
+    opaque["body"]
+        .as_array_mut()
+        .expect("a body")
+        .insert(1, throw_if(json!("opaque"), 22));
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), opaque]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![26]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// An instant the extractor cannot read may be the clock: a takeover that
+/// writes one over a live lease, without reading the clock, takes it. Seen
+/// failing with the holder of an unreadable instant never this run.
+#[test]
+fn an_unreadable_instant_may_take_the_lease() {
+    let mut any = reclaim(false, false);
+    let body = any["body"].as_array_mut().expect("a body");
+    let last = body.len() - 1;
+    body[last]["set"]["leasedAt"] = json!("?");
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), any]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![26]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Code the extractor cannot follow may write the clock over a live lease,
+/// for the run it is in. Seen failing with havoc's holder never this run.
+#[test]
+fn code_the_extractor_cannot_follow_may_take_the_lease() {
+    let havoc = process(
+        "Job.sync",
+        40,
+        vec![json!({"op": "havoc", "entity": "Job", "at": at(41)})],
+    );
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), havoc]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![11, 41]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A write that touches nothing the model tracks still writes the row: a
+/// run that lost the lease and then writes it breaks `fenced`. Seen failing
+/// with such writes left out of the fenced model.
+#[test]
+fn a_write_of_nothing_tracked_after_losing_the_lease_is_not_fenced() {
+    let mut w = work(true);
+    w["body"][1] = json!({"op": "write", "entity": "Job", "row": {"id": "id"},
+                          "where": {"in": ["RUNNING"]}, "on_no_match": "noop", "at": at(33)});
+    let (report, summary) = user_check(&job(vec![enqueue(), w, reclaim(true, true)]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/fenced"),
+        (Verdict::Violated, vec![33]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+// #36, the precision pack. Each test pairs the new form with the form the
+// IR had before it, so it fails when the rule is mutated back.
+
+/// A write whose filter asks for the status an earlier read saw lands only
+/// while the row is still in it: no stale transition, and it is guarded.
+#[test]
+fn a_compare_and_set_on_a_status_read_earlier_is_a_guard() {
+    let advance = |filter: Value| {
+        let step = |name: &str, line: u32, allowed: &[&str], to: &str| {
+            process(
+                name,
+                line,
+                vec![
+                    read("doc", "id", line + 1),
+                    guard_throw("doc", allowed, line + 2),
+                    write(by_id("id"), filter.clone(), to, line + 4),
+                ],
+            )
+        };
+        ir(
+            &["id"],
+            vec![
+                process("Doc.create", 1, vec![create(2)]),
+                step("Doc.finish", 10, &["OPEN"], "DONE"),
+                step("Doc.void", 20, &["NEW", "OPEN"], "VOID"),
+                process(
+                    "Doc.open",
+                    30,
+                    vec![write(by_id("id"), json!({"in": ["NEW"]}), "OPEN", 31)],
+                ),
+            ],
+        )
+    };
+    let cas = check(&advance(json!({"same_as": "doc"})));
+    for promise in [
+        Promise::TerminalIsFinal,
+        Promise::TransitionIsGuarded,
+        Promise::NoStaleTransition,
+    ] {
+        assert_eq!(
+            cas.verdict(promise),
+            Verdict::Holds,
+            "{promise}\n{}",
+            check::report::render(&cas)
+        );
+    }
+    // The filter dropped, as before #36: the same code races.
+    let dropped = check(&advance(json!("any")));
+    assert_eq!(
+        offending(&dropped, Promise::TerminalIsFinal),
+        vec![(14, "VOID -> DONE".into()), (24, "DONE -> VOID".into())]
+    );
+    assert_eq!(
+        dropped.verdict(Promise::TransitionIsGuarded),
+        Verdict::Violated
+    );
+}
+
+/// A compare-and-set against a read of another row (a name the IR cannot
+/// show equal) says nothing about the tracked row's status: when the read
+/// is not the tracked row, the write may land on any status.
+#[test]
+fn a_compare_and_set_against_another_row_guards_nothing() {
+    let ir = ir(
+        &[],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Doc.finish",
+                10,
+                vec![
+                    read("other", "otherId", 11),
+                    guard_throw("other", &["OPEN"], 12),
+                    write(by_id("id"), json!({"same_as": "other"}), "DONE", 14),
+                ],
+            ),
+            process(
+                "Doc.void",
+                20,
+                vec![write(by_id("id"), json!({"in": ["NEW"]}), "VOID", 21)],
+            ),
+        ],
+    );
+    let report = check(&ir);
+    assert_eq!(
+        offending(&report, Promise::TerminalIsFinal),
+        vec![(14, "VOID -> DONE".into())],
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A compare-and-set against a read no test looks at: the model still holds
+/// what that read saw, for the write to compare with (it once read a field
+/// the run's record did not have, and the checker stopped).
+#[test]
+fn a_compare_and_set_keeps_the_read_it_compares_with() {
+    let ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Doc.zap",
+                10,
+                vec![
+                    read("other", "otherId", 11),
+                    write(by_id("id"), json!({"same_as": "other"}), "VOID", 12),
+                ],
+            ),
+            process(
+                "Doc.finish",
+                20,
+                vec![write(by_id("id"), json!({"in": ["NEW"]}), "DONE", 21)],
+            ),
+        ],
+    );
+    let report = check(&ir);
+    assert_eq!(
+        offending(&report, Promise::TerminalIsFinal),
+        vec![(12, "DONE -> VOID".into())],
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// The IR of a row only a write gives a lookup field: `submit` sets `ref`
+/// together with OPEN, after claiming the row; `settle` finds it by `ref`.
+fn set_later_ir(set_later: &[&str], havoc: bool) -> Ir {
+    let mut settle = vec![write(
+        json!({"ref": "event.ref"}),
+        json!({"in": ["NEW", "OPEN"]}),
+        "DONE",
+        21,
+    )];
+    if havoc {
+        settle.push(json!({"op": "havoc", "entity": "Doc", "at": at(22)}));
+    }
+    let mut value = serde_json::to_value(ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Doc.submit",
+                10,
+                vec![
+                    // Claims the row once: a second submit throws here.
+                    json!({"op": "write", "entity": "Doc", "row": {"id": "id"},
+                           "where": {"in": ["NEW"]}, "to": "OPEN", "on_no_match": "throw", "at": at(11)}),
+                    json!({"op": "write", "entity": "Doc", "row": {"id": "id"},
+                           "where": {"not_in": ["VOID"]}, "to": "OPEN", "sets": ["ref"],
+                           "on_no_match": "noop", "at": at(12)}),
+                ],
+            ),
+            process("Doc.settle", 20, settle),
+        ],
+    ))
+    .expect("json");
+    value["entities"][0]["set_later"] = json!(set_later);
+    serde_json::from_value::<Ir>(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// A row named by a field nothing gives a value until a write does (no
+/// default, no create sets it) cannot be found by it before that write.
+#[test]
+fn a_row_named_by_a_field_only_a_write_sets_is_found_after_that_write() {
+    let after = check(&set_later_ir(&["ref"], false));
+    assert_eq!(
+        after.verdict(Promise::TerminalIsFinal),
+        Verdict::Holds,
+        "{}",
+        check::report::render(&after)
+    );
+    // A lookup that may hit at any time, as before #36: `settle` takes the
+    // NEW row to DONE and the late write lands on it.
+    let any_time = check(&set_later_ir(&[], false));
+    assert_eq!(
+        offending(&any_time, Promise::TerminalIsFinal),
+        vec![(12, "DONE -> OPEN".into())]
+    );
+}
+
+/// Code the extractor cannot follow may give the field a value at any time,
+/// so the model does not wait for a write, even when the IR lists the field.
+/// Here no write gives `ref` a value: only that havoc lets `settle` find the
+/// row, and `settle`'s own transition shows it did.
+#[test]
+fn havoc_lets_a_set_later_field_be_found_at_any_time() {
+    let mut value = serde_json::to_value(ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Doc.settle",
+                20,
+                vec![write(
+                    json!({"ref": "event.ref"}),
+                    json!({"in": ["DONE"]}),
+                    "OPEN",
+                    21,
+                )],
+            ),
+            process(
+                "Doc.sync",
+                30,
+                vec![json!({"op": "havoc", "entity": "Doc", "at": at(31)})],
+            ),
+        ],
+    ))
+    .expect("json");
+    value["entities"][0]["set_later"] = json!(["ref"]);
+    let ir: Ir = serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"));
+    let report = check(&ir);
+    assert!(
+        offending(&report, Promise::TerminalIsFinal).contains(&(21, "DONE -> OPEN".into())),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// `Acct` with an enum `kind` (DEBIT, FEE) besides its status, and the
+/// promise `kind != DEBIT || bal <= 1`. `book` reads the row, refuses one
+/// that is not a DEBIT, and adds one to `bal`: as a compare-and-set on
+/// `kind` and `bal` (`guarded`), or after the read alone.
+fn ledger(guarded: bool, test_kind: bool) -> Ir {
+    let label = |v: &str| json!({"label": v});
+    let read_kind = json!({"op": "read", "entity": "Acct", "row": {"id": "id"}, "where": "any",
+                           "bind": "e", "on_no_match": "throw", "at": at(11)});
+    let not_debit = if test_kind {
+        json!({"not": {"cmp": ["e.kind", "=", label("DEBIT")]}})
+    } else {
+        json!("opaque")
+    };
+    let book = if guarded {
+        acct_write(
+            json!("any"),
+            json!([{"field": "kind", "op": "=", "value": label("DEBIT")},
+                   {"field": "bal", "op": "=", "value": 0}]),
+            json!({"add": 1}),
+            13,
+        )
+    } else {
+        acct_write(json!("any"), json!([]), json!({"add": 1}), 13)
+    };
+    let create = |kind: &str, line: u32| {
+        json!({"op": "create", "entity": "Acct", "status": {"default": true},
+               "set": {"bal": 0, "kind": label(kind)}, "at": at(line)})
+    };
+    let mut value = serde_json::to_value(acct(
+        vec![
+            json!({"name": "debit-booked-once", "entity": "Acct", "at": "anabasis.promises.ts:1:1",
+                   "holds": {"or": [{"cmp": [{"field": "kind"}, "!=", "DEBIT"]},
+                                    {"cmp": [{"field": "bal"}, "<=", 1]}]}}),
+            json!({"name": "only-debits-book", "entity": "Acct", "at": "anabasis.promises.ts:2:1",
+                   "holds": {"or": [{"cmp": [{"field": "kind"}, "=", "DEBIT"]},
+                                    {"cmp": [{"field": "bal"}, "=", 0]}]}}),
+        ],
+        vec![
+            process("Acct.debit", 1, vec![create("DEBIT", 2)]),
+            process("Acct.fee", 3, vec![create("FEE", 4)]),
+            process(
+                "Acct.book",
+                10,
+                vec![read_kind, throw_if(not_debit, 12), book],
+            ),
+        ],
+    ))
+    .expect("json");
+    value["entities"][0]["fields"] = json!([
+        {"name": "kind", "enum": "Kind", "values": ["DEBIT", "FEE"], "at": "prisma/schema.prisma:22:3"},
+        {"name": "bal", "at": "prisma/schema.prisma:21:3"},
+    ]);
+    serde_json::from_value::<Ir>(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// A non-status enum a promise names is tracked: creates set it, a test on
+/// a read and a filter of a write see it, and the promise reads it as a
+/// discriminator of its own row.
+#[test]
+fn an_enum_field_discriminates_the_rows_a_promise_constrains() {
+    let (_, guarded) = user_check(&ledger(true, true));
+    assert_eq!(verdict_of(&guarded, "debit-booked-once").0, Verdict::Holds);
+    assert_eq!(verdict_of(&guarded, "only-debits-book").0, Verdict::Holds);
+    // A race between the read and the increment books twice.
+    let (_, racy) = user_check(&ledger(false, true));
+    assert_eq!(
+        verdict_of(&racy, "debit-booked-once"),
+        (Verdict::Violated, vec![13])
+    );
+    assert_eq!(verdict_of(&racy, "only-debits-book").0, Verdict::Holds);
+    // Without the test on `kind` (an opaque condition, as before #36), a
+    // FEE row may be booked too.
+    let (_, blind) = user_check(&ledger(false, false));
+    assert_eq!(
+        verdict_of(&blind, "only-debits-book"),
+        (Verdict::Violated, vec![13])
+    );
+}
+
+// ----- #37: ambient transactions and catch paths --------------------------
+//
+// Neither pattern needs a new kind of operation: an ambient transaction is a
+// `transaction` around the statements its callback sends through the ambient
+// client, and a catch that only a non-database call can enter is an `if`
+// whose condition is opaque. These tests pin the verdicts the extractor's
+// IR for them must give (cases 25 and 26).
+
+/// A debit through the ambient client, as case 25 places an order: the read
+/// and its test before `runInTx` opened the transaction race with a second
+/// debit even though the transaction locks the row; with the read inside the
+/// transaction, after the lock, they do not.
+#[test]
+fn a_lock_taken_after_the_read_protects_nothing_the_code_tested() {
+    let open = process("Acct.open", 1, vec![acct_create(json!(1), 2)]);
+    let lock =
+        json!({"op": "lock", "kind": "row", "entity": "Acct", "row": {"id": "id"}, "at": at(13)});
+    let debit = |read_in_tx: bool| {
+        let read = vec![
+            acct_read("a", 14),
+            throw_if(cmp(json!("a.bal"), "<", json!("amt")), 15),
+        ];
+        let write = acct_write(json!("any"), json!([]), json!({"sub": "amt"}), 17);
+        let mut body = vec![throw_if(cmp(json!("amt"), "<=", json!(0)), 11)];
+        if read_in_tx {
+            let mut inner = vec![lock.clone()];
+            inner.extend(read);
+            inner.push(write);
+            body.push(tx("read_committed", 12, inner));
+        } else {
+            body.extend(read);
+            body.push(tx("read_committed", 12, vec![lock.clone(), write]));
+        }
+        process("Acct.debit", 10, body)
+    };
+    let (report, before) = user_check(&acct(
+        vec![floor("bal-floor", 0)],
+        vec![open.clone(), debit(false)],
+    ));
+    assert_eq!(
+        verdict_of(&before, "bal-floor"),
+        (Verdict::Violated, vec![17]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, inside) = user_check(&acct(vec![floor("bal-floor", 0)], vec![open, debit(true)]));
+    assert_eq!(
+        verdict_of(&inside, "bal-floor"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A charge that tests NEW, calls a provider and, on the catch path the
+/// provider's failure opens, voids the row, as case 26 does. A webhook may
+/// finish the row in between. A void by id alone overwrites the terminal
+/// DONE; a void whose `where` keeps NEW does not.
+#[test]
+fn a_catch_path_is_one_more_branch_after_the_read() {
+    let charge = |filter: Value| {
+        process(
+            "Doc.charge",
+            10,
+            vec![
+                read("doc", "id", 11),
+                guard_throw("doc", &["NEW"], 12),
+                json!({"op": "if", "cond": "opaque", "at": at(14), "then": [
+                    write(by_id("id"), filter, "VOID", 16),
+                    {"op": "throw", "at": at(17)},
+                ]}),
+            ],
+        )
+    };
+    let webhook = process(
+        "Doc.settle",
+        20,
+        vec![write(by_id("id"), json!({"in": ["NEW"]}), "DONE", 21)],
+    );
+    let create = process("Doc.create", 1, vec![create(2)]);
+    let report = check(&ir(
+        &["id"],
+        vec![create.clone(), charge(json!("any")), webhook.clone()],
+    ));
+    assert_eq!(
+        offending(&report, Promise::TerminalIsFinal),
+        vec![(16, "DONE -> VOID".to_owned())],
+        "{}",
+        check::report::render(&report)
+    );
+    assert_eq!(
+        offending(&report, Promise::NoStaleTransition),
+        vec![(16, "DONE -> VOID".to_owned())]
+    );
+    assert_eq!(
+        offending(&report, Promise::TransitionIsGuarded),
+        vec![(16, String::new())]
+    );
+    let report = check(&ir(
+        &["id"],
+        vec![create, charge(json!({"in": ["NEW"]})), webhook],
+    ));
+    for promise in [
+        Promise::TerminalIsFinal,
+        Promise::TransitionIsGuarded,
+        Promise::NoStaleTransition,
+    ] {
+        assert_eq!(report.verdict(promise), Verdict::Holds, "{promise}");
+    }
+}
+
+// Constant lookup tables (#44): `OUTCOME_STATUS[outcome]` and
+// `NEXT_STEPS[step.type]`, indexed by a value the model does not hold. The
+// extractor splits the run on the table's keys (an opaque `if` per key) and
+// folds the rest of the run with that key's value, so a later test of the
+// looked-up value is decided per branch instead of being opaque. These tests
+// pin, on hand-written IR, what that split must keep: the value written and
+// the count of rows created stay together on each branch (corpus case 36).
+
+/// `Step`: PENDING, RUNNING, DONE, FAILED (DONE and FAILED terminal), with
+/// the `Int` field `deps` (how many steps it created when it finished) and
+/// the promise `status = DONE or deps = 0`.
+fn steps(processes: Vec<Value>) -> Ir {
+    let states: Vec<Value> = ["PENDING", "RUNNING", "DONE", "FAILED"]
+        .iter()
+        .enumerate()
+        .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
+        .collect();
+    let value = json!({
+        "ir": 6,
+        "entities": [{
+            "name": "Step",
+            "status": {"field": "status", "enum": "StepStatus", "at": "prisma/schema.prisma:20:3"},
+            "default": "PENDING",
+            "terminal": ["DONE", "FAILED"],
+            "generated": ["id"],
+            "states": states,
+            "fields": [{"name": "deps", "at": "prisma/schema.prisma:21:3"}],
+        }],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": [{"name": "no-deps-before-done", "entity": "Step",
+                      "at": "anabasis.promises.ts:1:1",
+                      "holds": {"or": [{"cmp": [{"field": "status"}, "=", "DONE"]},
+                                       {"cmp": [{"field": "deps"}, "=", 0]}]}}],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+fn step_create(line: u32) -> Value {
+    json!({"op": "create", "entity": "Step", "status": {"default": true}, "set": {"deps": 0},
+           "at": at(line)})
+}
+
+/// The finishing write: RUNNING -> `to` (or the status left alone when `to`
+/// is `None`, an index outside the table), with `deps` set to `deps`.
+fn step_finish(to: Option<&str>, deps: i64, line: u32) -> Value {
+    let mut w = json!({"op": "write", "entity": "Step", "row": {"id": "id"},
+                       "where": {"in": ["RUNNING"]}, "set": {"deps": deps},
+                       "on_no_match": "noop", "at": at(line)});
+    if let Some(to) = to {
+        w["to"] = json!(to);
+    }
+    w
+}
+
+/// One branch per key: `if (opaque) first else if (opaque) second ...`.
+fn split(mut branches: Vec<Vec<Value>>, line: u32) -> Vec<Value> {
+    let last = branches.pop().expect("a table has a key");
+    branches.into_iter().rev().fold(last, |rest, then| {
+        vec![json!({"op": "if", "cond": "opaque", "at": at(line), "then": then, "else": rest})]
+    })
+}
+
+/// `NEXT_STEPS` has arrays of lengths 1, 2 and 0. `OUTCOME_STATUS` sends
+/// SUCCEEDED, FAILED and RETRY to DONE, FAILED and PENDING. `gated` is the
+/// fixed twin: the next steps only when the status is DONE.
+fn finish(gated: bool, outcome_status: &[Option<&str>]) -> Value {
+    let by_outcome = outcome_status
+        .iter()
+        .map(|to| {
+            let by_type = [1, 2, 0]
+                .iter()
+                .map(|&len| {
+                    let len = if gated && *to != Some("DONE") { 0 } else { len };
+                    let mut body = vec![step_finish(*to, len, 33)];
+                    body.extend((0..len).map(|_| step_create(41)));
+                    body
+                })
+                .collect();
+            split(by_type, 32)
+        })
+        .collect();
+    process(
+        "StepsService.finish",
+        26,
+        vec![tx("read_committed", 27, split(by_outcome, 30))],
+    )
+}
+
+fn plan_processes(finish: Value) -> Vec<Value> {
+    vec![
+        process("StepsService.startPlan", 10, vec![step_create(12)]),
+        process(
+            "StepsService.claim",
+            14,
+            vec![json!({"op": "write", "entity": "Step", "row": {"id": "id"},
+                        "where": {"in": ["PENDING"]}, "to": "RUNNING",
+                        "on_no_match": "noop", "at": at(16)})],
+        ),
+        finish,
+    ]
+}
+
+/// The buggy twin counts the next steps on every branch, so FAILED and
+/// PENDING are written with `deps` above zero; the fixed twin, split per key
+/// and folded, writes them only with DONE.
+#[test]
+fn a_split_lookup_keeps_the_written_status_and_the_created_count_together() {
+    let table = [Some("DONE"), Some("FAILED"), Some("PENDING")];
+    let (report, buggy) = user_check(&steps(plan_processes(finish(false, &table))));
+    assert_eq!(
+        verdict_of(&buggy, "no-deps-before-done"),
+        (Verdict::Violated, vec![33]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, fixed) = user_check(&steps(plan_processes(finish(true, &table))));
+    assert_eq!(
+        verdict_of(&fixed, "no-deps-before-done"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Mutation of the split: the lookup joined over every value (status any of
+/// the table's, the count any of the lengths, chosen apart) loses the tie the
+/// fixed twin relies on, and raises the false alarm the split exists to avoid.
+#[test]
+fn a_lookup_joined_over_its_values_loses_the_tie_and_false_alarms() {
+    let joined = process(
+        "StepsService.finish",
+        26,
+        vec![tx(
+            "read_committed",
+            27,
+            split(
+                ["DONE", "FAILED", "PENDING"]
+                    .iter()
+                    .map(|to| {
+                        split(
+                            [0, 1, 2]
+                                .iter()
+                                .map(|&len| vec![step_finish(Some(to), len, 33)])
+                                .collect(),
+                            32,
+                        )
+                    })
+                    .collect(),
+                30,
+            ),
+        )],
+    );
+    let (report, s) = user_check(&steps(plan_processes(joined)));
+    assert_eq!(
+        verdict_of(&s, "no-deps-before-done"),
+        (Verdict::Violated, vec![33]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A key the table does not have (`outcome` comes from a request body, so
+/// its type is no promise) reads `undefined`, and Prisma leaves the status
+/// alone: that branch writes no status. It must stay in the model; with the
+/// fixed twin's gate it writes `deps = 0` on a RUNNING row, which holds.
+#[test]
+fn a_key_outside_the_table_writes_no_status() {
+    let table = [Some("DONE"), Some("FAILED"), Some("PENDING"), None];
+    let (report, fixed) = user_check(&steps(plan_processes(finish(true, &table))));
+    assert_eq!(
+        verdict_of(&fixed, "no-deps-before-done"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, buggy) = user_check(&steps(plan_processes(finish(false, &[None]))));
+    assert_eq!(
+        verdict_of(&buggy, "no-deps-before-done"),
+        (Verdict::Violated, vec![33]),
+        "{}",
+        check::report::render(&report)
+    );
 }

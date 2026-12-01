@@ -149,6 +149,10 @@ pub struct EntityConfig {
 pub struct TransactionConfig {
     /// Functions that run their callback inside `prisma.$transaction`.
     pub wrappers: Vec<String>,
+    /// Injected clients that follow the transaction an ambient wrapper keeps
+    /// in async-local storage.
+    #[serde(default)]
+    pub ambient: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

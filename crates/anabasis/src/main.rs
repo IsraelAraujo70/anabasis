@@ -30,7 +30,8 @@ enum Command {
         format: Format,
     },
     /// Generate a TLA+ model per entity, run the model checker on it, and
-    /// report each promise. Exits 0 when every promise holds, 1 when one is
+    /// report each promise. Exits 0 when every promise holds (with a baseline,
+    /// `anabasis.baseline.toml`: when no finding is new), 1 when one is
     /// violated, 2 on an error.
     Check {
         /// Project root: the directory with `prisma/schema.prisma` and `anabasis.toml`.
@@ -43,13 +44,22 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
         /// Output format.
-        #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
-        format: ReportFormat,
+        #[arg(long, value_enum, default_value_t = CheckFormat::Text)]
+        format: CheckFormat,
         /// Check only the entities whose model may differ from the one at
         /// the merge base of REF and HEAD, uncommitted changes included
         /// (`HEAD` for those alone). Needs the project in a git repository.
-        #[arg(long, value_name = "REF")]
+        #[arg(long, value_name = "REF", conflicts_with = "entity")]
         changed: Option<String>,
+        /// Check only this entity (its built-in promises and the user
+        /// promises about it). Repeat it for several; the others are listed
+        /// as not selected.
+        #[arg(long, value_name = "NAME")]
+        entity: Vec<String>,
+        /// Rewrite `anabasis.baseline.toml` so it accepts every finding of a
+        /// full check, keeping each kept entry's `reason`. Exits 0 once written.
+        #[arg(long, conflicts_with_all = ["changed", "entity"])]
+        update_baseline: bool,
     },
     /// Check that the runs a test recorded with `anabasis.trace.ts` are
     /// behaviours of the project's models, with `everystate conform`. Exits 0
@@ -105,6 +115,17 @@ enum ReportFormat {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum CheckFormat {
+    /// For people: verdicts, offending writes and one counterexample each.
+    Text,
+    /// Everything, including every counterexample.
+    Json,
+    /// A SARIF 2.1.0 log for code scanning: each violation at its line, with
+    /// its counterexamples; the JSON report in the run's properties.
+    Sarif,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum Format {
     /// The intermediate representation (docs/ir.md).
     Json,
@@ -154,26 +175,55 @@ fn main() -> ExitCode {
             out,
             format,
             changed,
+            entity,
+            update_baseline,
         } => {
+            if matches!(format, CheckFormat::Sarif) && (changed.is_some() || !entity.is_empty()) {
+                // Code scanning would read the entities left unchecked as
+                // fixed and close their alerts.
+                let flag = if changed.is_some() {
+                    "--changed"
+                } else {
+                    "--entity"
+                };
+                eprintln!(
+                    "--format sarif needs the full check: with {flag}, the entities not checked would have no results, and code scanning would close their alerts as fixed"
+                );
+                return ExitCode::from(2);
+            }
             let report = checker.checker().and_then(|c| match &changed {
                 Some(rev) => anabasis::check_changed(&project, c, out, rev),
+                None if !entity.is_empty() => anabasis::check_entities(&project, c, out, &entity),
+                None if update_baseline => anabasis::update_baseline(&project, c, out),
                 None => anabasis::check_project(&project, c, out),
             });
             match report {
                 Ok(report) => {
-                    match format {
-                        ReportFormat::Text => {
-                            print!("{}", anabasis::check::report::render(&report))
+                    let json = match format {
+                        CheckFormat::Text => {
+                            print!("{}", anabasis::check::report::render(&report));
+                            None
                         }
-                        ReportFormat::Json => match serde_json::to_string_pretty(&report) {
-                            Ok(json) => println!("{json}"),
+                        CheckFormat::Json => Some(serde_json::to_string_pretty(&report)),
+                        CheckFormat::Sarif => match anabasis::sarif_root(&project) {
+                            Ok(root) => Some(serde_json::to_string_pretty(
+                                &anabasis::check::sarif::render(&report, &root),
+                            )),
                             Err(e) => {
-                                eprintln!("cannot serialize the report: {e}");
+                                eprintln!("{e:?}");
                                 return ExitCode::from(2);
                             }
                         },
+                    };
+                    match json {
+                        None => {}
+                        Some(Ok(json)) => println!("{json}"),
+                        Some(Err(e)) => {
+                            eprintln!("cannot serialize the report: {e}");
+                            return ExitCode::from(2);
+                        }
                     }
-                    if report.violated() {
+                    if report.failed() {
                         ExitCode::FAILURE
                     } else {
                         ExitCode::SUCCESS
