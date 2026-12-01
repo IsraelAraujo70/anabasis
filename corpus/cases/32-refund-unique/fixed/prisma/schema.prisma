@@ -13,7 +13,7 @@ model Refund {
   providerRefundId String   @unique
   paymentId        String
   amount           Int
-  credits          Credit[]
+  credit           Credit?
   createdAt        DateTime @default(now())
 }
 
@@ -22,10 +22,9 @@ model Credit {
   id               String   @id @default(uuid())
   refundId         String
   refund           Refund   @relation(fields: [refundId], references: [id])
-  providerRefundId String
   amount           Int
   createdAt        DateTime @default(now())
 
-  // One credit per provider refund, whatever the code above it checks.
-  @@unique([providerRefundId])
+  // One credit per refund, whatever the code above it checks.
+  @@unique([refundId])
 }

@@ -1,5 +1,5 @@
 {
-  "ir": 13,
+  "ir": 14,
   "entities": [
     { "name": "Job", "status": {"field": "status", "enum": "JobStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "QUEUED", "terminal": ["DONE"], "generated": ["id"],

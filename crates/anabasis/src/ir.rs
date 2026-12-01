@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,6 +100,12 @@ pub struct Entity {
     /// row of `entity`. In schema order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relations: Vec<Relation>,
+    /// For the related rows a promise totals or counts (`rows<Child>`): the
+    /// unique keys of the model a create may collide on, each as its
+    /// fields, in schema order. A key made only of `generated` fields is
+    /// left out: no two creates draw the same value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<Vec<String>>,
 }
 
 /// A field of an entity whose value names a row of another entity: the row
@@ -269,6 +275,11 @@ pub enum Op {
         /// a literal. A field left out may hold anything.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         tags: BTreeMap<String, String>,
+        /// What the create does when a unique key of the new row is taken:
+        /// fail (`create`, `createMany`), or insert nothing and go on
+        /// (`createMany` with `skipDuplicates`).
+        #[serde(default, skip_serializing_if = "OnConflict::is_throw")]
+        on_conflict: OnConflict,
         at: Loc,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         via: Vec<Loc>,
@@ -478,6 +489,23 @@ pub enum Isolation {
 pub enum OnNoMatch {
     Throw,
     Noop,
+}
+
+/// What a create does when a unique key of the new row is taken.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnConflict {
+    /// The statement fails: the run stops, its transaction rolls back.
+    #[default]
+    Throw,
+    /// Nothing is inserted and the run goes on.
+    Skip,
+}
+
+impl OnConflict {
+    fn is_throw(&self) -> bool {
+        *self == Self::Throw
+    }
 }
 
 /// The status a `create` gives the new row.

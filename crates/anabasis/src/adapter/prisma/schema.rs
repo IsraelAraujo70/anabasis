@@ -41,6 +41,9 @@ pub struct ModelDef {
     /// The table name: `@@map("...")`, or the model name.
     pub table: String,
     pub fields: Vec<FieldDef>,
+    /// Keys declared on the model, `@@id([...])` and `@@unique([...])`, in
+    /// the order written: the fields of each.
+    pub block_keys: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,10 +117,37 @@ impl ModelDef {
         })
     }
 
-    /// Fields that identify one row on their own: `@id` first, then `@unique`.
+    /// Fields that identify one row on their own: `@id` first, then
+    /// `@unique` (or a `@@unique` / `@@id` of that field alone).
     pub fn unique_fields(&self) -> impl Iterator<Item = &FieldDef> {
+        let alone = |f: &FieldDef| {
+            self.block_keys
+                .iter()
+                .any(|k| k.len() == 1 && k[0] == f.name)
+        };
         let ids = self.fields.iter().filter(|f| f.id);
-        ids.chain(self.fields.iter().filter(|f| f.unique && !f.id))
+        ids.chain(
+            self.fields
+                .iter()
+                .filter(move |f| (f.unique || alone(f)) && !f.id),
+        )
+    }
+
+    /// Every unique key of the model, as the fields it is made of: `@id` and
+    /// `@unique` fields in field order, then `@@id` and `@@unique` in the
+    /// order written (a key written twice is listed once).
+    pub fn keys(&self) -> Vec<Vec<String>> {
+        let mut keys: Vec<Vec<String>> = Vec::new();
+        let fields = self.fields.iter().filter(|f| f.id || f.unique);
+        for k in fields
+            .map(|f| vec![f.name.clone()])
+            .chain(self.block_keys.iter().cloned())
+        {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        keys
     }
 }
 
@@ -184,6 +214,7 @@ pub fn parse(text: &str) -> Result<Schema, SchemaError> {
                     name: name.into(),
                     table: name.into(),
                     fields: Vec::new(),
+                    block_keys: Vec::new(),
                 }),
                 "generator" => Block::Generator,
                 "datasource" => Block::Datasource,
@@ -214,6 +245,16 @@ pub fn parse(text: &str) -> Result<Schema, SchemaError> {
                 if let Some(attr) = trimmed.strip_prefix("@@") {
                     if let Some(table) = attr.strip_prefix("map").and_then(string_arg) {
                         m.table = table;
+                    }
+                    let name = &attr[..attr
+                        .find(|c: char| !c.is_ascii_alphanumeric())
+                        .unwrap_or(attr.len())];
+                    if name == "unique" || name == "id" {
+                        m.block_keys
+                            .push(key_fields(&attr[name.len()..]).ok_or_else(|| SchemaError {
+                                line: line_no,
+                                message: format!("`@@{name}` whose fields cannot be read"),
+                            })?);
                     }
                     continue;
                 }
@@ -413,6 +454,24 @@ fn string_arg(text: &str) -> Option<String> {
     unquote(first)
 }
 
+/// The fields of `([a, b], name: "x")` or `(fields: [a, b])`; a field may
+/// carry arguments (`a(sort: Desc)`).
+fn key_fields(text: &str) -> Option<Vec<String>> {
+    let inner = text.trim().strip_prefix('(')?.strip_suffix(')')?.trim();
+    let inner = inner.strip_prefix("fields:").map_or(inner, str::trim);
+    let list = inner.strip_prefix('[')?;
+    let list = &list[..list.find(']')?];
+    let fields: Vec<String> = list
+        .split(',')
+        .map(|f| {
+            let f = f.trim();
+            f[..f.find('(').unwrap_or(f.len())].trim().to_owned()
+        })
+        .filter(|f| !f.is_empty())
+        .collect();
+    (!fields.is_empty()).then_some(fields)
+}
+
 fn unquote(text: &str) -> Option<String> {
     text.strip_prefix('"')?.strip_suffix('"').map(str::to_owned)
 }
@@ -520,6 +579,41 @@ model Order {
         assert!(order.field("items").unwrap().list);
         let unique: Vec<_> = order.unique_fields().map(|f| f.name.as_str()).collect();
         assert_eq!(unique, ["id", "ref"]);
+    }
+
+    #[test]
+    fn reads_every_unique_key_composite_ones_included() {
+        let schema = parse(
+            r#"
+model Seat {
+  id      String @id @default(uuid())
+  code    String @unique
+  showId  String
+  row     Int
+  number  Int
+  orderId String
+  @@unique([showId, row(sort: Desc), number], name: "place")
+  @@unique(fields: [orderId])
+  @@unique([code])
+  @@index([showId])
+}
+"#,
+        )
+        .unwrap();
+        let seat = schema.model("Seat").unwrap();
+        assert_eq!(
+            seat.keys(),
+            [
+                vec!["id"],
+                vec!["code"],
+                vec!["showId", "row", "number"],
+                vec!["orderId"]
+            ]
+        );
+        // A key of one field identifies a row, however it is written.
+        let unique: Vec<_> = seat.unique_fields().map(|f| f.name.as_str()).collect();
+        assert_eq!(unique, ["id", "code", "orderId"]);
+        assert!(parse("model A {\n  id String @id\n  @@unique()\n}\n").is_err());
     }
 
     #[test]

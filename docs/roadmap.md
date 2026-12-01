@@ -1126,8 +1126,9 @@ Acceptance:
 
 #### Unique constraints (#41)
 
-Status: phase A (corpus case written, extractor and model wait for #28,
-#39 and #40).
+Status: done (IR v14; [how](model.md#unique-keys)). Case 32 gives its
+verdicts on everystate and TLC, and its scenario shows the double credit on
+Postgres in the buggy twin only.
 
 Corpus case `32-refund-unique`: the provider posts `refund.created` (a
 `Refund` row, `providerRefundId @unique`) and `refund.succeeded` (a
@@ -1135,46 +1136,50 @@ Corpus case `32-refund-unique`: the provider posts `refund.created` (a
 at the same time. Both twins check for a credit before inserting one. The
 buggy twin has no unique key on `Credit`, so two deliveries at once both
 pass the check and credit the refund twice; the fixed twin adds
-`@@unique([providerRefundId])` and inserts with `createMany({ skipDuplicates:
-true })`. The promise `credits-within-refund` on `Refund`: the sum of its
-credits' amounts is at most its amount.
+`@@unique([refundId])` and inserts with `createMany({ skipDuplicates: true
+})`. The promise `credits-within-refund` on `Refund`:
+`rows<Credit>((c) => c.refundId === r.id).sum((c) => c.amount) <= r.amount`.
 
 Done when:
 
 - The schema parser reads every unique key of a model: `@id`, `@unique`,
-  `@@id([...])` and `@@unique([...])`, composite ones included (a
-  `@@unique` or `@@id` with a `name:` or `map:` argument too). `@@index` is
-  not a key.
-- The IR lists each entity's unique keys, and a `create` names the value it
-  gives each field of a key (or `"?"`), with what happens when the key is
-  taken: `"throw"` for `create` and the create part of `upsert`, `"skip"`
-  for `createMany({ skipDuplicates: true })`, and `"throw"` for `createMany`
-  without it. A `createMany` whose `data` is a literal array becomes one
-  create per element; any other `data` stays `havoc` with an `uncovered`
-  entry.
-- The model follows Postgres: a create whose key a committed row holds
-  fails (the run stops and its transaction rolls back) or, with `"skip"`,
-  does nothing and the run goes on; a create whose key another run's
-  uncommitted row holds waits until that transaction ends. Two creates with
-  the same values and no key make two rows. A composite key conflicts only
-  when every field is equal. A value the IR cannot name (`"?"`) may or may
-  not conflict.
-- Until #37 lands, a `try`/`catch` around a create stays `havoc`; with #37,
-  a catch that only a unique violation can reach becomes the path the run
-  takes when the key is taken.
-- Each rule has a hand-written-IR test in `tests/model.rs`, seen failing
-  with the rule mutated: a taken key stops the run; `"skip"` goes on; no
-  key, two rows; a composite key with one field different does not
-  conflict; a create waits for an uncommitted row with its key and fails
-  once it commits, or succeeds once it rolls back.
+  `@@id([...])` and `@@unique([...])`, composite ones included (with
+  `fields:`, `name:` or `map:` too). `@@index` is not a key. A key of one
+  field written `@@unique([f])` names a row as `@unique` does.
+- ~~The IR lists each entity's unique keys, and a `create` names the value
+  it gives each field of a key~~: `keys` is on the entities whose rows a
+  promise counts or totals (the only place the model reads them, as
+  `fields` lists only what promises name), without keys made only of
+  generated ids; a `create` carries `on_conflict` (`"skip"` for
+  `createMany({ skipDuplicates: true })`, left out for `"throw"`). A
+  `createMany` whose `data` is written out row by row becomes one create
+  per row; any other `data` stays `havoc` with an `uncovered` entry.
+- The model follows Postgres where it can tell: a related row's key that
+  is its foreign key alone is counted on the promise row, and a create
+  whose key is taken fails (the run stops and its transaction rolls back)
+  or, with `"skip"`, inserts nothing and goes on. Two creates with no key
+  make two rows. ~~A composite key conflicts only when every field is
+  equal~~ and ~~a create waits for another run's uncommitted row~~: any
+  other key may let a row in whenever it runs, and a create sees only the
+  committed rows and its own; both only add behaviours (a possible false
+  alarm with keyed creates in concurrent transactions, never a false pass).
+- Until #37's rule changes, a `try`/`catch` around a create stays `havoc`:
+  #37 turns into a path only a catch that no database error can reach.
+- Each rule has a hand-written-IR test in `tests/unique.rs`, seen failing
+  with the rule mutated: no key, two rows; a key on the foreign key is
+  taken; a skip goes on and a failure stops; a key the model does not
+  count lets a second row in; a skip on such a key may insert nothing. The
+  fixed twin of case 32, edited (no key, no skip, a wider key, rows the
+  extractor cannot see into), gives the verdict the edit calls for.
 - `32-refund-unique` gives its verdicts on everystate and TLC with the same
   state counts (buggy: `credits-within-refund` violated at the credit
   insert; fixed: holds), its scenario shows the double credit on Postgres
-  in the buggy twin only, both traces conform (M5), and a replayed
-  `refund.created` fails on the unique key in both twins.
-- Conformance: a create that a trace shows failing on a unique key is the
-  model's failing create, not a run stopped for a reason the code does not
-  show (today's rule in the decision table).
+  in the buggy twin only, and a replayed `refund.created` fails on the
+  unique key in both twins.
+- ~~Conformance: a create that a trace shows failing on a unique key is the
+  model's failing create~~: `conform` lists promises over related rows as
+  not checked (#40), and on any other model a failing create is a run that
+  stops there, today's rule. Both traces of case 32 conform.
 
 ## v2, adapters beyond NestJS, Prisma and Postgres
 

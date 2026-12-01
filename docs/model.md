@@ -551,6 +551,39 @@ A pass holds within the instance bound and the range of values, as for any
 promise. No row bound applies: the model counts related rows, it does not
 hold them, and a count is only bounded by the range.
 
+### Unique keys
+
+A unique key of the related rows (#41) is in the model when it is their
+foreign key alone (`@@unique([refundId])` or `refundId String @unique` on
+Credit): then a promise row has at most one of them. The model counts all
+of them on the promise row, a number like the terms' (every create adds 1,
+moves and havocs follow the rules above), and a create of one:
+
+- **finds its key taken** when that count is not 0: a `create` (or a
+  `createMany` without `skipDuplicates`) fails there, its run stops and its
+  transaction rolls back; a `createMany` with `skipDuplicates` inserts
+  nothing and goes on. Either way it adds to no number.
+- **sees the committed rows and its own pending ones**, not another run's
+  uncommitted row. Postgres makes such a create wait, then fail or skip once
+  the other commits: leaving the wait out only adds behaviours (both may
+  land), so two creates in concurrent transactions may be a false alarm,
+  never a false pass.
+
+Any other key, a composite one with the foreign key and more fields
+included, does not tell the model when it is taken: a create of a row with
+such a key may land whenever it runs. A failing create needs nothing more,
+since a run that stops at a statement is a run the model already has. A
+skip needs nothing more today either: the write standing for a related
+create may find no row and add nothing, as every write may, which is the
+skipped run (`tests/unique.rs` fails if that stops being so).
+
+Outside related rows, `skipDuplicates` changes nothing in the model:
+`createMany` returns no row, so no later step of the run names the row it
+made, and the row a skip leaves behind is one an earlier create made, which
+the model already follows. A plain count of related rows (#45's counters)
+does not read keys yet: its creates always land, which only adds
+behaviours.
+
 ## A related row
 
 A write may filter on a row it relates to by a foreign key (`queue: {

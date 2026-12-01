@@ -5,6 +5,7 @@ import {
   connectSql,
   databaseName,
   databaseUrl,
+  expectConformance,
   Interleaver,
   isQuery,
   outcome,
@@ -123,6 +124,7 @@ describe('a refund.created delivered twice', () => {
   });
 });
 
-// M5 gate, turned on in phase B once the extractor follows `createMany` and
-// the unique keys (#41): both traces conform to their own twin's models.
-it.todo('the traces conform to the models');
+// M5: both traces conform to their own twin's models; the buggy run, read
+// against the fixed twin's model, has a credit insert the fixed IR has no
+// statement for: the fix moved it.
+it('the traces conform to the models', () => expectConformance(CASE, 'outside'));

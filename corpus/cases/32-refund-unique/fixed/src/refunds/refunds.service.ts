@@ -16,14 +16,14 @@ export class RefundsService {
   /** `refund.succeeded`: the money went back; credit the customer's balance once. */
   async succeeded(providerRefundId: string) {
     const refund = await this.prisma.refund.findUniqueOrThrow({ where: { providerRefundId } });
-    const credited = await this.prisma.credit.findFirst({ where: { providerRefundId } });
+    const credited = await this.prisma.credit.findFirst({ where: { refundId: refund.id } });
     if (credited) {
       return { credited: 0 };
     }
     // Two deliveries can both pass the check above before either inserts:
-    // only the unique key on Credit makes the second insert a no-op.
+    // only the unique key on the credit's refund makes the second insert a no-op.
     const { count } = await this.prisma.credit.createMany({
-      data: [{ refundId: refund.id, providerRefundId, amount: refund.amount }],
+      data: [{ refundId: refund.id, amount: refund.amount }],
       skipDuplicates: true,
     });
     return { credited: count };

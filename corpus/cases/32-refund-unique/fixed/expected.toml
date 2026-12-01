@@ -28,4 +28,4 @@ why = "No model has a status enum."
 [user.credits-within-refund]
 verdict = "holds"
 why = """
-`@@unique([providerRefundId])` on Credit keeps one credit per provider refund, and `createMany` with `skipDuplicates` skips the second insert instead of failing. A refund's provider id is itself unique, so a refund gets at most one credit, of its own amount. A replayed `refund.created` fails on the refund's unique key and its run stops, leaving the first refund as it was."""
+`@@unique([refundId])` on Credit keeps one credit per refund, and `createMany` with `skipDuplicates` skips the second insert instead of failing, so a refund's credits never add up past its one credit of its own amount. A replayed `refund.created` fails on the refund's unique key and its run stops, leaving the first refund as it was."""

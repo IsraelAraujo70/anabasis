@@ -22,7 +22,6 @@ model Credit {
   id               String   @id @default(uuid())
   refundId         String
   refund           Refund   @relation(fields: [refundId], references: [id])
-  providerRefundId String
   amount           Int
   createdAt        DateTime @default(now())
 }

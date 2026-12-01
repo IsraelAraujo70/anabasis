@@ -16,11 +16,11 @@ export class RefundsService {
   /** `refund.succeeded`: the money went back; credit the customer's balance once. */
   async succeeded(providerRefundId: string) {
     const refund = await this.prisma.refund.findUniqueOrThrow({ where: { providerRefundId } });
-    const credited = await this.prisma.credit.findFirst({ where: { providerRefundId } });
+    const credited = await this.prisma.credit.findFirst({ where: { refundId: refund.id } });
     if (credited) {
       return { credited: 0 };
     }
-    await this.prisma.credit.create({ data: { refundId: refund.id, providerRefundId, amount: refund.amount } });
+    await this.prisma.credit.create({ data: { refundId: refund.id, amount: refund.amount } });
     return { credited: 1 };
   }
 }

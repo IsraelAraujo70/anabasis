@@ -28,8 +28,8 @@ why = "No model has a status enum."
 [user.credits-within-refund]
 verdict = "violated"
 why = """
-Two deliveries of the same `refund.succeeded` both look for a credit, both find none, and both insert one: the customer gets the refund twice and the credits add up to twice its amount. Nothing in the database stops a second credit of the same provider refund. A replay that arrives after the first credit is caught by the check; one that arrives during it is not."""
+Two deliveries of the same `refund.succeeded` both look for a credit, both find none, and both insert one: the customer gets the refund twice and the credits add up to twice its amount. Nothing in the database stops a second credit of the same refund. A replay that arrives after the first credit is caught by the check; one that arrives during it is not."""
 [[user.credits-within-refund.at]]
 file = "src/refunds/refunds.service.ts"
 line = 23
-snippet = "await this.prisma.credit.create({ data: { refundId: refund.id, providerRefundId, amount: refund.amount } });"
+snippet = "await this.prisma.credit.create({ data: { refundId: refund.id, amount: refund.amount } });"

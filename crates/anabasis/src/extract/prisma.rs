@@ -13,7 +13,7 @@ use super::ops::{BindId, IOp, IRelated, IRow, IUpdate, IVal, Name};
 use super::value::{Handle, Obj, RowVal, Value};
 use super::{BindKind, Extractor};
 use crate::adapter;
-use crate::ir::{CmpOp, CreateStatus, Isolation, OnNoMatch, To, Where};
+use crate::ir::{CmpOp, CreateStatus, Isolation, OnConflict, OnNoMatch, To, Where};
 
 /// Methods of a model delegate.
 pub(crate) const MODEL_METHODS: [&str; 17] = [
@@ -398,24 +398,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
             "count" | "aggregate" => self.count_rows(entity, method, &arg, site),
             "groupBy" => Value::Unknown,
             "create" => {
-                let data = get("data");
-                self.created_with(entity, &data);
-                self.nested_writes(span, model, &data);
-                let status = match self.data_status(entity, &data, span) {
-                    None => CreateStatus::Default,
-                    Some(To::State(s)) => CreateStatus::State(s),
-                    Some(To::Unknown) => CreateStatus::Unknown,
-                };
-                let mut set = self.create_nums(entity, &data, span);
-                set.extend(self.create_rels(entity, &data, span));
-                let tags = self.create_tags(entity, &data);
-                self.emit(IOp::Create {
-                    entity,
-                    status,
-                    set,
-                    tags,
-                    site,
-                });
+                self.create_row(entity, model, &get("data"), OnConflict::Throw, span, site);
+                Value::Unknown
+            }
+            // Rows written out in the call: one create each, in order (Prisma
+            // inserts them in one statement; no other run sees part of it,
+            // and a row whose key is taken fails it whole unless skipped).
+            "createMany" => {
+                match (literal_rows(&get("data")), on_conflict(&get("skipDuplicates"))) {
+                    (Some(rows), Some(on_conflict)) => {
+                        for data in rows {
+                            self.create_row(entity, model, &data, on_conflict, span, site.clone());
+                        }
+                    }
+                    _ => self.havoc(
+                        entity,
+                        span,
+                        format!("`createMany` on {name} is not modeled: anything may happen to {name} rows here"),
+                    ),
+                }
                 Value::Unknown
             }
             "update" | "updateMany" | "updateManyAndReturn" => {
@@ -509,6 +510,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     status,
                     set,
                     tags,
+                    on_conflict: OnConflict::Throw,
                     site: site.clone(),
                 };
                 let to = self.data_status(entity, &update, span);
@@ -656,6 +658,36 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }))
             }
         }
+    }
+
+    /// One row created with `data`, as `create` or an element of `createMany`.
+    fn create_row(
+        &mut self,
+        entity: usize,
+        model: usize,
+        data: &Value<'a>,
+        on_conflict: OnConflict,
+        span: Span,
+        site: super::ops::Site,
+    ) {
+        self.created_with(entity, data);
+        self.nested_writes(span, model, data);
+        let status = match self.data_status(entity, data, span) {
+            None => CreateStatus::Default,
+            Some(To::State(s)) => CreateStatus::State(s),
+            Some(To::Unknown) => CreateStatus::Unknown,
+        };
+        let mut set = self.create_nums(entity, data, span);
+        set.extend(self.create_rels(entity, data, span));
+        let tags = self.create_tags(entity, data);
+        self.emit(IOp::Create {
+            entity,
+            status,
+            set,
+            tags,
+            on_conflict,
+            site,
+        });
     }
 
     /// `createMany({ data: [{ key: v }], skipDuplicates: true })` of one row
@@ -1807,5 +1839,28 @@ fn whole_row(arg: &Value<'_>) -> bool {
             matches!(o.get("select"), Value::Undefined) && matches!(o.get("omit"), Value::Undefined)
         }
         _ => false,
+    }
+}
+
+/// The rows of a `createMany`'s `data` when the code writes each out: an
+/// array of objects the extractor sees whole (or one object). `None` for
+/// anything else.
+fn literal_rows<'a>(data: &Value<'a>) -> Option<Vec<Value<'a>>> {
+    let rows = match data {
+        Value::Array(items) => items.as_ref().clone(),
+        Value::Object(_) => vec![data.clone()],
+        _ => return None,
+    };
+    rows.iter()
+        .all(|r| matches!(r, Value::Object(o) if !o.opaque))
+        .then_some(rows)
+}
+
+/// What `skipDuplicates` asks for, when the extractor can tell.
+fn on_conflict(skip: &Value<'_>) -> Option<OnConflict> {
+    match skip {
+        Value::Bool(true) => Some(OnConflict::Skip),
+        Value::Bool(false) | Value::Undefined => Some(OnConflict::Throw),
+        _ => None,
     }
 }
