@@ -1,6 +1,8 @@
 //! Statements and expressions: the symbolic run of one entry point.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+
+use super::BindId;
 use std::rc::Rc;
 
 use oxc_ast::ast::{
@@ -1263,6 +1265,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             {
                 ICond::Matched(*bind).not()
             }
+            (Value::Tally { list, states }, Value::Num(n))
+            | (Value::Num(n), Value::Tally { list, states })
+                if *n == 0.0 =>
+            {
+                some_of(*list, states).not()
+            }
             (Value::Row(r), Value::Null) | (Value::Null, Value::Row(r)) => {
                 ICond::Matched(r.bind).not()
             }
@@ -1569,6 +1577,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Cond(c) => c.clone(),
             Value::Row(r) => ICond::Matched(r.bind),
             Value::Count(bind) => ICond::Matched(*bind),
+            Value::Tally { list, states } => some_of(*list, states),
             _ => ICond::Opaque,
         }
     }
@@ -1759,6 +1768,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match object {
             Value::Object(o) => o.get(key),
             Value::Array(items) if key == "length" => Value::Num(items.len() as f64),
+            Value::Rows { bind, entity, .. } if key == "length" => Value::Tally {
+                list: *bind,
+                states: Some(self.ents[*entity].states.clone()),
+            },
+            Value::Filtered { list, states } if key == "length" => Value::Tally {
+                list: *list,
+                states: states.clone(),
+            },
             Value::Name(n) => {
                 if self.writes.writes(key) || self.dirty.contains(&n.root) {
                     return Value::Unknown;
@@ -2540,6 +2557,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let data = self.p.data;
                 data.model_call(self, call, *h, *model, prop)
             }
+            Value::Rows {
+                bind,
+                entity,
+                has_status: true,
+                nums,
+            } if matches!(prop, "filter" | "some" | "every") => {
+                let (bind, entity, nums) = (*bind, *entity, nums.clone());
+                match self.row_predicate(call, bind, entity, nums) {
+                    Some(states) => self.aggregate(prop, bind, entity, states),
+                    None => self.unknown_call(call, Some((object_expr, prop))),
+                }
+            }
             Value::Array(items) if prop == "includes" => {
                 let args = self.eval_args(&call.arguments);
                 let states: Option<Vec<String>> = items
@@ -2578,6 +2607,73 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
             _ => self.unknown_call(call, Some((object_expr, prop))),
+        }
+    }
+
+    /// The statuses a predicate handed to `filter`, `some` or `every` on the
+    /// rows of `findMany` `list` holds for, when it reaches no database and
+    /// tests nothing but the row's status (`(job) => job.status === RUNNING`).
+    fn row_predicate(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        list: BindId,
+        entity: usize,
+        nums: Rc<BTreeSet<String>>,
+    ) -> Option<Vec<String>> {
+        let [arg] = call.arguments.as_slice() else {
+            return None;
+        };
+        let f = match self.eval(arg.as_expression()?) {
+            Value::Func(f) => f,
+            _ => return None,
+        };
+        if self.value_reaches_db(&Value::Func(f.clone())) {
+            return None;
+        }
+        let element = self.new_bind(
+            BindKind::Element,
+            Some(entity),
+            Some("each".into()),
+            Some(list),
+        );
+        let row = Value::Row(Rc::new(RowVal {
+            bind: element,
+            entity,
+            row: ops::IRow::All,
+            has_status: true,
+            nums,
+        }));
+        let before = self.block.len();
+        let result = self.call_func(&f, vec![row], call.span);
+        if self.block.len() != before {
+            self.block.truncate(before);
+            return None;
+        }
+        let cond = self.to_cond(&result);
+        predicate_states(&cond, element, &self.ents[entity].states)
+    }
+
+    /// `filter`, `some` or `every` with a predicate that holds on `states`.
+    fn aggregate(&self, prop: &str, list: BindId, entity: usize, states: Vec<String>) -> Value<'a> {
+        match prop {
+            "filter" => Value::Filtered {
+                list,
+                states: Some(states),
+            },
+            "some" => Value::Cond(ICond::Some { list, states }),
+            // Every row holds it: none holds its negation.
+            _ => Value::Cond(
+                ICond::Some {
+                    list,
+                    states: self.ents[entity]
+                        .states
+                        .iter()
+                        .filter(|s| !states.contains(s))
+                        .cloned()
+                        .collect(),
+                }
+                .not(),
+            ),
         }
     }
 
@@ -3364,9 +3460,18 @@ impl<'a> Value<'a> {
 fn count_comparison<'a>(op: BinaryOperator, left: &Value<'a>, right: &Value<'a>) -> ICond {
     use BinaryOperator as B;
     // Normalize to `count <op> n`.
-    let (bind, op, n) = match (left, right) {
-        (Value::Count(b), Value::Num(n)) => (*b, op, *n),
-        (Value::Num(n), Value::Count(b)) => {
+    // What "at least one" is for the counted value: a write matched, or
+    // some listed row has one of the statuses.
+    let some = |v: &Value<'a>| match v {
+        Value::Count(b) => Some(ICond::Matched(*b)),
+        Value::Tally { list, states } => Some(some_of(*list, states)),
+        _ => None,
+    };
+    let (some, op, n) = match (left, right) {
+        (counted, Value::Num(n)) if some(counted).is_some() => {
+            (some(counted).expect("checked"), op, *n)
+        }
+        (Value::Num(n), counted) if some(counted).is_some() => {
             let flipped = match op {
                 B::GreaterThan => B::LessThan,
                 B::GreaterEqualThan => B::LessEqualThan,
@@ -3374,16 +3479,56 @@ fn count_comparison<'a>(op: BinaryOperator, left: &Value<'a>, right: &Value<'a>)
                 B::LessEqualThan => B::GreaterEqualThan,
                 other => other,
             };
-            (*b, flipped, *n)
+            (some(counted).expect("checked"), flipped, *n)
         }
         _ => return ICond::Opaque,
     };
     match (op, n) {
-        (B::GreaterThan, 0.0) => ICond::Matched(bind),
-        (B::GreaterEqualThan, 1.0) => ICond::Matched(bind),
-        (B::LessThan, 1.0) => ICond::Matched(bind).not(),
-        (B::LessEqualThan, 0.0) => ICond::Matched(bind).not(),
+        (B::GreaterThan, 0.0) | (B::GreaterEqualThan, 1.0) => some,
+        (B::LessThan, 1.0) | (B::LessEqualThan, 0.0) => some.not(),
         _ => ICond::Opaque,
+    }
+}
+
+/// "Some listed row has its status in `states`"; opaque for a predicate the
+/// extractor could not read.
+fn some_of(list: BindId, states: &Option<Vec<String>>) -> ICond {
+    match states {
+        Some(states) => ICond::Some {
+            list,
+            states: states.clone(),
+        },
+        None => ICond::Opaque,
+    }
+}
+
+/// The statuses for which a predicate over one row holds, when it tests
+/// nothing but that row's status.
+fn predicate_states(cond: &ICond, element: BindId, all: &[String]) -> Option<Vec<String>> {
+    let not = |s: Vec<String>| all.iter().filter(|x| !s.contains(x)).cloned().collect();
+    match cond {
+        ICond::Status {
+            bind,
+            negated,
+            states,
+        } if *bind == element => {
+            let states: Vec<String> = all.iter().filter(|x| states.contains(x)).cloned().collect();
+            Some(if *negated { not(states) } else { states })
+        }
+        ICond::Not(c) => predicate_states(c, element, all).map(not),
+        ICond::And(cs) => cs.iter().try_fold(all.to_vec(), |acc, c| {
+            let s = predicate_states(c, element, all)?;
+            Some(acc.into_iter().filter(|x| s.contains(x)).collect())
+        }),
+        ICond::Or(cs) => cs.iter().try_fold(Vec::new(), |mut acc: Vec<String>, c| {
+            for x in predicate_states(c, element, all)? {
+                if !acc.contains(&x) {
+                    acc.push(x);
+                }
+            }
+            Some(acc)
+        }),
+        _ => None,
     }
 }
 

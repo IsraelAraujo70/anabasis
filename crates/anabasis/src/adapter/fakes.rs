@@ -138,6 +138,7 @@ impl DataAccess for Store {
             set: Vec::new(),
             sets: Vec::new(),
             same_as: None,
+            related: Vec::new(),
             on_no_match: OnNoMatch::Noop,
             bind,
             site,

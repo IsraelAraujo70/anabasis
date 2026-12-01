@@ -175,6 +175,10 @@ fn the_ir_carries_its_version() {
         "20-order-cas-webhook",
         "21-payment-provider-ref",
         "24-ledger-entry-type",
+        // 33, 34: a relation filter, a list's `some`, a promise through a
+        // relation, a lock that throws.
+        "33-job-queue-paused",
+        "34-job-claim-parent-filter",
     ]
     .iter()
     .map(|c| {

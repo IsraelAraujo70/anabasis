@@ -52,6 +52,17 @@ pub enum Value<'a> {
         /// The tracked numeric fields the rows carry.
         nums: Rc<BTreeSet<String>>,
     },
+    /// `rows.filter(pred)` on what `findMany` returned: the rows whose
+    /// status is in `states` (`None`: a predicate the extractor cannot read).
+    Filtered {
+        list: BindId,
+        states: Option<Vec<String>>,
+    },
+    /// The `length` of such rows: how many have their status in `states`.
+    Tally {
+        list: BindId,
+        states: Option<Vec<String>>,
+    },
     /// What a write returned.
     WriteResult(BindId),
     /// How many rows a write changed.

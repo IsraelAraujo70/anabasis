@@ -463,6 +463,69 @@ its local record), largest first: the factor each run of that process
 multiplies the states by. It is read from the model, not from the run, so it
 costs nothing and is the same on both checkers.
 
+## A related row
+
+A write may filter on a row it relates to by a foreign key (`queue: {
+status: ACTIVE }`), and a promise may read one (`j.queue.status`, from
+`promise<Job & { queue: Queue }>`). Both read a second row, and Postgres
+reads it in a way of its own: an `UPDATE ... WHERE EXISTS (...)` evaluates
+the related row at the statement's snapshot, does not lock it, and does not
+read it again when it waits for the written row. So the model reads it in a
+step of its own, before the write, and only a transaction that already
+holds the related row's lock sees it unchanged until it writes.
+
+- **A write of another entity filtering on the tracked row** (case 33: the
+  claim of a job asks its queue to be ACTIVE; the promise is on Queue). The
+  write itself is not in the model (its row is not the entity's), but a
+  read of the tracked row stands at its place, and whether the write
+  matched is "the row it saw passed the filter, and then maybe" (its own
+  row decides the rest). When the related row a write names is not the
+  tracked one, its filter is opaque, as before.
+- **The related row in the model** (case 34: the promise is on Job and reads
+  its queue's status). The model holds, next to the tracked row, its own
+  related row, `par`: a row of the related entity with a status, a
+  committed copy, a lock and an existence, and no numbers. The row
+  variables become functions over `Rows`, the slots and `par`; symmetry
+  permutes the slots only. A statement on the related entity hits `par`
+  when the row it names is `par`: a choice per name and run, as for the
+  tracked row (a name rooted in a loop, or `"?"`, is chosen at the
+  statement). Creates of the related entity make `par` when it is absent;
+  code the extractor cannot follow sets it to any status, or none.
+- **A filter on `par` in a write of the tracked row**, through the foreign
+  key that names `par` (a filter through another relation to the same
+  entity is another row's, and left out): a read of `par` before the write,
+  and the write matches only if what it saw passes. When
+  the foreign key in the same `where` names a row that is not `par`, the
+  tracked row (whose related row is `par`) cannot match.
+- **The foreign key**: the tracked row is created only while `par` exists
+  for the creating transaction (Postgres waits for a related row another
+  transaction is creating). The relation is required, and nothing deletes
+  rows, so `par` exists as long as the tracked row does.
+- **A key that changes**: a write that may set the tracked row's foreign
+  key (`data: { queueId }`, `queue: { connect }`, raw SQL), or code the
+  extractor cannot follow on the entity, gives `par` any status, or none,
+  at that step: the row now relates to another row.
+- **A row lock that throws** (`update` of a row it only locks) ends the run
+  when it finds no row.
+- **Lists of the related row's children**: a `read_many` of the entity
+  filtered on `par`'s foreign key alone (`exact`, and a snapshot no older
+  than the statement) lists the tracked row exactly when it matches; one
+  whose key names another row does not list it; anything else may miss it.
+  A test `some` row of the list has a status (`rows.some(...)`,
+  `rows.filter(...).length > 0`, `!rows.every(...)`) holds when the tracked
+  row is listed with one of them, and is opaque otherwise: the rows the
+  model does not hold decide.
+- **The promise** reads `par`'s committed status next to the tracked row's:
+  `\A x \in Slots : Holds1(hst[x], hv[x], hst[par])`.
+
+A write that changes nothing tracked still takes the lock of the row it
+names when nothing else in its `where` can keep it from matching and its
+`data` surely sets a column (Prisma sends no `UPDATE` for `{}` or for
+values that are all `undefined`): the extractor writes it as a row lock (case 34's claim stamps the queue first,
+so that a pause waits for it). Without that lock the claim and the pause
+are a write skew (each reads the other's row before the other commits),
+and the model finds it (`tests/related.rs`).
+
 ## Providers and declared assumptions
 
 A payment gateway, a carrier or a queue has no code to read. With nothing
@@ -950,6 +1013,15 @@ Where the model says more than the code does (false alarms):
 - A user promise is checked on one row at a time (two, for a promise over
   two rows), and a write that leaves the status alone takes no lock in the
   models of the built-in promises.
+- A relation filter on a write is followed for the status (and the tracked
+  numbers) of a related row named by a single-field foreign key; a filter
+  through a list relation (`some`, `every`, `none`), a nested relation or
+  `isNot` is left out, which only matches more rows. A promise reads one
+  related row, through a required relation, and only its status; a filter
+  on that row from a `read` (not a write) is left out too.
+- An aggregation over a `findMany` is followed only as "some listed row has
+  one of these statuses"; a count compared with anything but 0 or 1, a sum,
+  or a predicate on anything but the status is opaque.
 - A test on a tracked field of the row an `update` returns, or of an element
   of a `findMany`, is opaque, so a transaction that writes, reads the result
   and rolls back may look like it commits a broken row.
