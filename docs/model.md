@@ -290,6 +290,62 @@ when a charge gets no answer and keeps the promise under the honest
 gateway; without `assume(gateway, 'honest')` a forged FAILED for a charged
 card breaks it, at the same write (`tests/model.rs`).
 
+## Leases
+
+`lease<Job>('job-lease', (j) => j.leasedAt, LEASE_MS)` declares that a run
+which writes the clock into `leasedAt` owns the row for `LEASE_MS`, or until
+another run writes the clock there. It gives two promises, each checked on a
+model of its own, built as a user promise's with these changes.
+
+- **What it keeps.** The status (its filters say which rows a takeover can
+  match), every integer field of the entity (the filters that fence a
+  takeover compare them; a lease's IR tracks them all), and the time field.
+- **The clock.** Time is abstract and only moves forward. The model never
+  holds an instant: the time field holds a *level*, how many of the waits
+  the code and the lease compare with (`thresholds`, in milliseconds,
+  ascending) have passed since the instant the row holds. A write of the
+  clock sets the level of a stamp the clock just gave (the waits of zero or
+  less have passed); `null` sets the last level (long ago, as JavaScript
+  reads it in a comparison); anything else, any level. Time passes where a
+  test reads it: a test of a wait (`elapsed`) first lets the level the read
+  saw grow by any amount, and when the read ran in the same step, the row it
+  read grows with it, because it still holds that same stamp (the read saw
+  the committed row, or this run's own when it holds the row's lock).
+  A wait then holds when the level reached it, or when the read found no
+  row. A stamp read in an earlier step grows alone: the row may hold another
+  one by now.
+- **The holder.** The model keeps which run holds the lease (`holder`, with
+  a committed copy that a commit or rollback updates as it does the status):
+  a write of the clock that changes the row makes its run the holder; `null`,
+  nobody; any other value, or code the extractor cannot follow, any of this
+  run, nobody, or nobody alive (`GONE`): an instant the extractor cannot
+  read may be the clock, and such a write is checked as a take when it
+  makes this run the holder. A run that ends while holding the lease leaves it to `GONE`: the
+  lease outlives its run until it runs out or another run takes it.
+- **`<name>/after-expiry`.** A write of the clock that changes the row while
+  another run (alive or ended) holds it, and the level the writer finds is
+  below the lease's length, is a violation at that write. Taking a row
+  nobody holds, and the holder writing the clock again (a renewal), are not.
+- **`<name>/fenced`.** A run remembers that it took the lease (`took`). Any
+  later write of that run that changes the row while another run holds the
+  lease is a violation at that write, a write of fields the model does not
+  track included (a lease's IR keeps every write of its entity). A run past its lease that nobody took
+  over may still write: the lease is lost when it is taken over, not when it
+  runs out.
+
+`conform` does not observe the level (a trace shows instants, and when time
+passed is not in it): a step's observed values leave the time field out.
+
+Why this keeps the contract: a level only grows, as time does; every amount
+of time the code could see pass between two readings is one of the growths
+the model allows, because a test may grow its level by any amount; the
+clock read a test compares with is the one taken after the last statement
+before the test (the extractor makes anything else opaque), so the read it
+compares with ran before it. Tying the row's level to a read of the same
+step only removes growths the real row could not have without the read
+seeing them, since the row holds that same stamp until another statement
+runs.
+
 ## Refinement
 
 A violation of a user promise can come from the model stopping too early.
@@ -585,6 +641,26 @@ Where the model says more than the code does (false alarms):
 - A cut (`cut(fn)` in `anabasis.promises.ts`) makes what the function returns
   any value, so tests on it are opaque: the model gets smaller and less
   precise, never smaller than the code.
+- A lease assumes one clock that only moves forward: clocks of several
+  machines, or one that steps back (an NTP correction), are not modeled.
+  `took` belongs to one run: a worker that takes the lease in one entry
+  point and finishes in another (two routes, two messages) is not fenced by
+  the model, which sees two runs. `conform` does not observe instants, and
+  does not know a write of other fields stamps an `@updatedAt` lease: such a
+  trace fails to conform (loudly). A field that may hold no instant read
+  as `job?.leasedAt!.getTime()` (an optional link before the field) or
+  `.getTime()` with no `?.` counts as long ago, where the code may compare
+  NaN or throw; a clock read after a query was built but before it was
+  awaited (Prisma runs it at the `await`) counts as read after it; a
+  `Date` changed in place through a computed method name or in a library
+  is not seen.
+- A lease: a wait tested in a later step than the read of its stamp grows
+  that stamp alone, not the row, so a takeover that reads, runs another
+  statement, tests the wait and writes fenced on the token it read may look
+  like it takes a live lease. A write's filter on the time field is dropped
+  (`leasedAt: { lt: cutoff }`), so a takeover fenced only by it looks
+  unfenced. A token the code reads back from the row an `update` returned is
+  not a value the IR names, so a finish fenced on it looks unfenced.
 - A provider's answers and callbacks are any value unless it is declared
   honest, and an honest answer may be nothing at any time.
 

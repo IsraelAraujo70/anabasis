@@ -693,14 +693,66 @@ fn row_text(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
     } else {
         "cvals"
     });
-    for f in &model.nums {
-        let v = vals
-            .and_then(|r| r.field(f))
-            .and_then(Value::as_int)
-            .map_or("?".to_owned(), |n| n.to_string());
-        parts.push(format!("{f} {v}"));
+    for (i, f) in model.nums.iter().enumerate() {
+        let v = vals.and_then(|r| r.field(f)).and_then(Value::as_int);
+        match &model.lease {
+            Some(lease) if lease.field == i => {
+                parts.push(format!("{f} {}", stamp_text(model, lease, v, state, mine)));
+            }
+            _ => parts.push(format!(
+                "{f} {}",
+                v.map_or("?".to_owned(), |n| n.to_string())
+            )),
+        }
     }
     parts.join(", ")
+}
+
+/// A lease's time field in a counterexample: how long ago it was stamped,
+/// between the waits the model compares with, and which run holds it.
+fn stamp_text(
+    model: &Model,
+    lease: &super::model::LeaseModel,
+    level: Option<i64>,
+    state: &TraceState,
+    mine: bool,
+) -> String {
+    let t = &lease.thresholds;
+    let ago = match level {
+        None => "?".to_owned(),
+        Some(l) if l <= 0 => format!("under {} ms ago", t[0]),
+        Some(l) if l >= lease.max => format!("{} ms ago or more (or none)", t[t.len() - 1]),
+        Some(l) => format!("{} to {} ms ago", t[l as usize - 1], t[l as usize]),
+    };
+    let holder = state
+        .vars
+        .get(if mine || !model.has_tx {
+            "holder"
+        } else {
+            "cholder"
+        })
+        .map(|v| v.items().to_vec());
+    let by = match holder.as_deref() {
+        Some([p, k]) => match (p.as_int(), k.as_int()) {
+            (Some(0), Some(0)) => "held by nobody".to_owned(),
+            (Some(0), _) => "held by a run that ended".to_owned(),
+            (Some(p), Some(k)) => {
+                let id = model
+                    .procs
+                    .iter()
+                    .find(|q| q.pid as i64 == p)
+                    .map_or("?", |q| q.id.as_str());
+                format!("held by {id} #{k}")
+            }
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    if by.is_empty() {
+        format!("stamped {ago}")
+    } else {
+        format!("stamped {ago}, {by}")
+    }
 }
 
 /// A counterexample, step by step, in the code's words. `last_to` is the

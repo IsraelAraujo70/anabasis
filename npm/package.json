@@ -1,6 +1,6 @@
 {
   "name": "anabasis",
-  "version": "0.0.0",
+  "version": "0.7.0",
   "description": "Derives TLA+ models from a NestJS + Prisma backend and model-checks promises about it",
   "license": "MIT",
   "repository": {
@@ -23,10 +23,10 @@
     "everystate": "0.4.4"
   },
   "optionalDependencies": {
-    "anabasis-darwin-arm64": "0.0.0",
-    "anabasis-darwin-x64": "0.0.0",
-    "anabasis-linux-arm64": "0.0.0",
-    "anabasis-linux-x64": "0.0.0",
-    "anabasis-win32-x64": "0.0.0"
+    "anabasis-darwin-arm64": "0.7.0",
+    "anabasis-darwin-x64": "0.7.0",
+    "anabasis-linux-arm64": "0.7.0",
+    "anabasis-linux-x64": "0.7.0",
+    "anabasis-win32-x64": "0.7.0"
   }
 }

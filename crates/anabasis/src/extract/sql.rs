@@ -100,6 +100,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let set: Vec<(String, IUpdate)> = ent
                         .nums
                         .iter()
+                        .chain(&ent.times)
                         .map(|f| (f.clone(), IUpdate::Set(IVal::Unknown)))
                         .collect();
                     let what = if set.is_empty() {
