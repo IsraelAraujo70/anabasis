@@ -3579,3 +3579,585 @@ fn a_key_outside_the_table_writes_no_status() {
         check::report::render(&report)
     );
 }
+
+// ---------------------------------------------------------------------------
+// `Decimal` fields (#38): a tracked field carries its `scale`, the model
+// counts units of `10^-scale`, and a literal that is not an integer is
+// `{"dec": "0.1"}`.
+
+/// `Purse`: a decimal balance `bal` with `scale` places, no status.
+fn purse_at(scale: u32, promises: Vec<Value>, processes: Vec<Value>) -> Ir {
+    let value = json!({
+        "ir": 9,
+        "entities": [{
+            "name": "Purse",
+            "status": null,
+            "default": null,
+            "terminal": [],
+            "generated": ["id"],
+            "states": [],
+            "fields": [{"name": "bal", "at": "prisma/schema.prisma:12:3", "type": "decimal", "scale": scale}],
+        }],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": promises,
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+fn purse(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
+    purse_at(4, promises, processes)
+}
+
+fn purse_floor() -> Value {
+    json!({"name": "bal-floor", "entity": "Purse", "at": "anabasis.promises.ts:4:1",
+           "holds": {"cmp": [{"field": "bal"}, ">=", 0]}})
+}
+
+fn purse_open(line: u32) -> Value {
+    json!({"op": "create", "entity": "Purse", "status": {"default": true}, "set": {"bal": 0},
+           "at": at(line)})
+}
+
+fn purse_read(bind: &str, line: u32) -> Value {
+    json!({"op": "read", "entity": "Purse", "row": {"id": "id"}, "where": "any", "bind": bind,
+           "on_no_match": "throw", "at": at(line)})
+}
+
+fn purse_write(set: Value, line: u32) -> Value {
+    json!({"op": "write", "entity": "Purse", "row": {"id": "id"}, "where": "any",
+           "set": {"bal": set}, "on_no_match": "throw", "at": at(line)})
+}
+
+fn purse_lock(line: u32) -> Value {
+    json!({"op": "lock", "kind": "row", "entity": "Purse", "row": {"id": "id"}, "at": at(line)})
+}
+
+/// `if (!amt.isFinite() || amt.lte(0)) throw`: only NaN is not equal to
+/// itself.
+fn refuse_amount(line: u32) -> Value {
+    throw_if(
+        json!({"or": [{"not": cmp(json!("amt"), "=", json!("amt"))}, cmp(json!("amt"), "<=", json!(0))]}),
+        line,
+    )
+}
+
+fn purse_deposit() -> Value {
+    process(
+        "Purse.deposit",
+        5,
+        vec![refuse_amount(6), purse_write(json!({"add": "amt"}), 8)],
+    )
+}
+
+/// A withdrawal behind a row lock that tests `test` on the balance it read
+/// and takes `take`.
+fn purse_withdraw_locked(test: Value, take: Value) -> Value {
+    process(
+        "Purse.withdraw",
+        9,
+        vec![
+            refuse_amount(10),
+            tx(
+                "read_committed",
+                11,
+                vec![
+                    purse_lock(11),
+                    purse_read("w", 12),
+                    throw_if(cmp(json!("w.bal"), "<", test), 13),
+                    purse_write(take, 15),
+                ],
+            ),
+        ],
+    )
+}
+
+/// Case 27 in miniature: `balance.lt(amount)` on a read, then `{ decrement:
+/// amount }`. Apart, a second debit lands in between; in one transaction
+/// behind `FOR UPDATE`, it cannot. Scaled integers follow both: sign only
+/// would make the locked debit a false alarm (positive minus positive).
+#[test]
+fn a_decimal_debit_tested_on_a_read_races_unless_locked() {
+    let racy = process(
+        "Purse.withdraw",
+        9,
+        vec![
+            refuse_amount(10),
+            purse_read("w", 12),
+            throw_if(cmp(json!("w.bal"), "<", json!("amt")), 13),
+            tx(
+                "read_committed",
+                14,
+                vec![purse_write(json!({"sub": "amt"}), 15)],
+            ),
+        ],
+    );
+    let locked = purse_withdraw_locked(json!("amt"), json!({"sub": "amt"}));
+    for (debit, expected) in [
+        (racy, (Verdict::Violated, vec![15])),
+        (locked, (Verdict::Holds, vec![])),
+    ] {
+        let ir = purse(
+            vec![purse_floor()],
+            vec![
+                process("Purse.open", 1, vec![purse_open(2)]),
+                purse_deposit(),
+                debit,
+            ],
+        );
+        let (report, s) = user_check(&ir);
+        assert_eq!(
+            verdict_of(&s, "bal-floor"),
+            expected,
+            "{}",
+            check::report::render(&report)
+        );
+    }
+}
+
+/// Integer and decimal literals count the same units: at one place, a
+/// debit that tests `bal < 1` and takes `0.1` keeps the floor; one that
+/// tests `bal < 0.1` and takes `1` (ten times as much) breaks it.
+#[test]
+fn integer_and_decimal_literals_count_the_same_units() {
+    for (test, take, expected) in [
+        (
+            json!(1),
+            json!({"sub": {"dec": "0.1"}}),
+            (Verdict::Holds, vec![]),
+        ),
+        (
+            json!({"dec": "0.1"}),
+            json!({"sub": 1}),
+            (Verdict::Violated, vec![15]),
+        ),
+    ] {
+        let ir = purse_at(
+            1,
+            vec![purse_floor()],
+            vec![
+                process("Purse.open", 1, vec![purse_open(2)]),
+                purse_deposit(),
+                purse_withdraw_locked(test.clone(), take.clone()),
+            ],
+        );
+        let (report, s) = user_check(&ir);
+        assert_eq!(
+            verdict_of(&s, "bal-floor"),
+            expected,
+            "test {test}, take {take}\n{}",
+            check::report::render(&report)
+        );
+    }
+}
+
+/// A literal finer than the unit cannot be held: a test on it goes both
+/// ways and a value made from it is any value, and the report says so.
+#[test]
+fn a_literal_finer_than_the_unit_is_any_value_and_said() {
+    let ir = purse_at(
+        1,
+        vec![purse_floor()],
+        vec![
+            process("Purse.open", 1, vec![purse_open(2)]),
+            purse_deposit(),
+            purse_withdraw_locked(json!({"dec": "0.05"}), json!({"sub": {"dec": "0.05"}})),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    let text = check::report::render(&report);
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Violated, vec![15]),
+        "{text}"
+    );
+    assert!(text.contains("the code uses 0.05"), "{text}");
+}
+
+/// `amount.plus(fee)` is followed exactly: a debit that tests the sum and
+/// takes the sum keeps the floor; one that tests the amount alone and takes
+/// the sum breaks it. `.negated()` is `0 - x`: adding the negated sum is
+/// the same debit.
+#[test]
+fn plus_and_minus_are_followed_exactly() {
+    let total = json!({"plus": ["amt", "fee"]});
+    for (test, take, expected) in [
+        (
+            total.clone(),
+            json!({"sub": total.clone()}),
+            (Verdict::Holds, vec![]),
+        ),
+        (
+            total.clone(),
+            json!({"add": {"minus": [0, total.clone()]}}),
+            (Verdict::Holds, vec![]),
+        ),
+        (
+            json!("amt"),
+            json!({"sub": total.clone()}),
+            (Verdict::Violated, vec![15]),
+        ),
+    ] {
+        let mut withdraw = purse_withdraw_locked(test.clone(), take.clone());
+        withdraw["body"].as_array_mut().expect("a body").insert(
+            0,
+            throw_if(
+                json!({"or": [{"not": cmp(json!("fee"), "=", json!("fee"))},
+                                  cmp(json!("fee"), "<", json!(0))]}),
+                10,
+            ),
+        );
+        let ir = purse(
+            vec![purse_floor()],
+            vec![
+                process("Purse.open", 1, vec![purse_open(2)]),
+                purse_deposit(),
+                withdraw,
+            ],
+        );
+        let (report, s) = user_check(&ir);
+        assert_eq!(
+            verdict_of(&s, "bal-floor"),
+            expected,
+            "test {test}, take {take}\n{}",
+            check::report::render(&report)
+        );
+    }
+}
+
+/// A value the extractor cannot follow (`.mul`, a rounding) is
+/// any value: a debit that is safe with `{ sub: amt }` breaks the floor
+/// once its amount becomes `"?"`.
+#[test]
+fn a_decimal_value_the_extractor_cannot_follow_is_any_value() {
+    for (take, expected) in [
+        (json!({"sub": "amt"}), (Verdict::Holds, vec![])),
+        (json!({"sub": "?"}), (Verdict::Violated, vec![15])),
+    ] {
+        let ir = purse(
+            vec![purse_floor()],
+            vec![
+                process("Purse.open", 1, vec![purse_open(2)]),
+                purse_deposit(),
+                purse_withdraw_locked(json!("amt"), take.clone()),
+            ],
+        );
+        let (report, s) = user_check(&ir);
+        assert_eq!(
+            verdict_of(&s, "bal-floor"),
+            expected,
+            "take {take}\n{}",
+            check::report::render(&report)
+        );
+    }
+}
+
+/// Every report of a model with a decimal field says what unit values
+/// count, and that rounding of finer inputs is not followed.
+#[test]
+fn a_decimal_model_states_its_unit() {
+    let ir = purse(
+        vec![purse_floor()],
+        vec![
+            process("Purse.open", 1, vec![purse_open(2)]),
+            purse_deposit(),
+        ],
+    );
+    let (report, _) = user_check(&ir);
+    let text = check::report::render(&report);
+    assert!(text.contains("values count units of 0.0001"), "{text}");
+    assert!(text.contains("is not followed"), "{text}");
+}
+
+/// A debit read and written apart, for conform: open, deposit, withdraw.
+fn purse_racy() -> Ir {
+    purse(
+        vec![purse_floor()],
+        vec![
+            process("Purse.open", 1, vec![purse_open(2)]),
+            purse_deposit(),
+            process(
+                "Purse.withdraw",
+                9,
+                vec![
+                    refuse_amount(10),
+                    purse_read("w", 12),
+                    throw_if(cmp(json!("w.bal"), "<", json!("amt")), 13),
+                    purse_write(json!({"sub": "amt"}), 15),
+                ],
+            ),
+        ],
+    )
+}
+
+/// A purse trace: 10.5 deposited, read, and the balance the debit left.
+fn purse_trace(left: &str) -> Vec<String> {
+    let row = |bal: &str| json!({"id": "p1", "bal": bal});
+    vec![
+        traced(1, 2, "Purse", "create", json!({"data": {}}), row("0")),
+        traced(
+            2,
+            8,
+            "Purse",
+            "update",
+            json!({"where": {"id": "p1"}, "data": {"bal": {"increment": "10.5"}}}),
+            row("10.5"),
+        ),
+        traced(
+            3,
+            12,
+            "Purse",
+            "findUniqueOrThrow",
+            json!({"where": {"id": "p1"}}),
+            row("10.5"),
+        ),
+        traced(
+            3,
+            15,
+            "Purse",
+            "update",
+            json!({"where": {"id": "p1"}, "data": {"bal": {"decrement": "10.5"}}}),
+            row(left),
+        ),
+    ]
+}
+
+/// Conform reads a decimal the trace writes as text exactly, in the
+/// model's unit (coarsened to what the trace shows): a debit that leaves
+/// 0 conforms; one that leaves -0.5 took more than the 10.5 it tested
+/// against, which no run of the model does.
+#[test]
+fn conform_reads_decimals_exactly() {
+    let ok = conform_lines(&purse_racy(), &purse_trace("0"));
+    assert!(ok.conforms(), "{}", anabasis::conform::render(&ok));
+    let text = anabasis::conform::render(&ok);
+    assert!(text.contains("values count units of"), "{text}");
+    let bad = conform_lines(&purse_racy(), &purse_trace("-0.5"));
+    assert!(!bad.conforms(), "{}", anabasis::conform::render(&bad));
+    assert!(
+        bad.rows.iter().all(|r| r.untold.is_empty()),
+        "{}",
+        anabasis::conform::render(&bad)
+    );
+}
+
+/// A value finer than the column (`0.00005` at four places) is never
+/// rounded: the statement cannot be told, and the verdict is inconclusive.
+#[test]
+fn conform_never_rounds_a_decimal() {
+    let report = conform_lines(&purse_racy(), &purse_trace("0.00005"));
+    assert!(!report.conforms(), "{}", anabasis::conform::render(&report));
+    assert_eq!(
+        report.rows[0].untold.len(),
+        1,
+        "{}",
+        anabasis::conform::render(&report)
+    );
+}
+
+/// A Decimal may be NaN: `amt.lte(0)` is false on it, so a debit that only
+/// tests that, and the balance it read, writes NaN, which breaks
+/// `bal.gte(0)`. Testing `isFinite` (`amt = amt`) rules it out.
+#[test]
+fn a_nan_amount_breaks_a_decimal_promise_unless_ruled_out() {
+    for (guard, expected) in [
+        (
+            throw_if(cmp(json!("amt"), "<=", json!(0)), 10),
+            (Verdict::Violated, vec![15]),
+        ),
+        (refuse_amount(10), (Verdict::Holds, vec![])),
+    ] {
+        let mut withdraw = purse_withdraw_locked(json!("amt"), json!({"sub": "amt"}));
+        withdraw["body"][0] = guard.clone();
+        let ir = purse(
+            vec![purse_floor()],
+            vec![
+                process("Purse.open", 1, vec![purse_open(2)]),
+                purse_deposit(),
+                withdraw,
+            ],
+        );
+        let (report, s) = user_check(&ir);
+        assert_eq!(
+            verdict_of(&s, "bal-floor"),
+            expected,
+            "guard {guard}\n{}",
+            check::report::render(&report)
+        );
+    }
+}
+
+/// A filter is Postgres's comparison, where NaN is greater than every
+/// number: `bal >= NaN` matches no row, so a conditional debit by a NaN
+/// amount changes nothing (Decimal.js would say the same; a plain integer
+/// comparison with the NaN marker would not).
+#[test]
+fn a_filter_compares_nan_as_postgres_does() {
+    let debit = process(
+        "Purse.withdraw",
+        9,
+        vec![
+            throw_if(cmp(json!("amt"), "<=", json!(0)), 10),
+            json!({"op": "write", "entity": "Purse", "row": {"id": "id"}, "where": "any",
+                   "match": [{"field": "bal", "op": ">=", "value": "amt"}],
+                   "set": {"bal": {"sub": "amt"}}, "on_no_match": "noop", "at": at(15)}),
+        ],
+    );
+    let ir = purse(
+        vec![purse_floor()],
+        vec![
+            process("Purse.open", 1, vec![purse_open(2)]),
+            purse_deposit(),
+            debit,
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A trace that shows a NaN balance is read as NaN, not as an unknown
+/// value: a debit that leaves NaN conforms to a model with no `isFinite`
+/// test, and the row's values are told.
+#[test]
+fn conform_reads_a_nan_balance() {
+    let mut ir = serde_json::to_value(purse_racy()).expect("json");
+    ir["processes"][2]["body"][0] = throw_if(cmp(json!("amt"), "<=", json!(0)), 10);
+    let ir: Ir = serde_json::from_value(ir).expect("IR");
+    let report = conform_lines(&ir, &purse_trace("NaN"));
+    assert!(report.conforms(), "{}", anabasis::conform::render(&report));
+    assert!(
+        report.rows.iter().all(|r| r.untold.is_empty()),
+        "{}",
+        anabasis::conform::render(&report)
+    );
+}
+
+/// A column that keeps more places than the model's finest unit (Prisma's
+/// default `Decimal(65, 30)`) is counted in millionths: the race and its
+/// fix read the same as at four places, and the report says the unit.
+#[test]
+fn a_column_finer_than_the_unit_counts_millionths() {
+    let racy = process(
+        "Purse.withdraw",
+        9,
+        vec![
+            refuse_amount(10),
+            purse_read("w", 12),
+            throw_if(cmp(json!("w.bal"), "<", json!("amt")), 13),
+            purse_write(json!({"sub": "amt"}), 15),
+        ],
+    );
+    let locked = purse_withdraw_locked(json!("amt"), json!({"sub": "amt"}));
+    for (debit, expected) in [
+        (racy, (Verdict::Violated, vec![15])),
+        (locked, (Verdict::Holds, vec![])),
+    ] {
+        let ir = purse_at(
+            30,
+            vec![purse_floor()],
+            vec![
+                process("Purse.open", 1, vec![purse_open(2)]),
+                purse_deposit(),
+                debit,
+            ],
+        );
+        let (report, s) = user_check(&ir);
+        let text = check::report::render(&report);
+        assert_eq!(verdict_of(&s, "bal-floor"), expected, "{text}");
+        assert!(text.contains("values count units of 0.000001"), "{text}");
+    }
+}
+
+/// A nullable number holding null shows no value: the statement is told,
+/// not left inconclusive.
+#[test]
+fn conform_reads_null_as_no_value() {
+    let report = conform_lines(&purse_racy(), &purse_trace("0"));
+    assert!(report.conforms(), "{}", anabasis::conform::render(&report));
+    let mut lines = purse_trace("0");
+    let mut read: Value = serde_json::from_str(&lines[2]).expect("json");
+    read["result"]["bal"] = Value::Null;
+    lines[2] = read.to_string();
+    let report = conform_lines(&purse_racy(), &lines);
+    assert!(
+        report.rows.iter().all(|r| r.untold.is_empty()),
+        "{}",
+        anabasis::conform::render(&report)
+    );
+}
+
+/// A literal too large for the model (5000 at six places is 5e9 units,
+/// past TLC's 32-bit integers and the NaN marker) is any value, named in a
+/// note, and both checkers run.
+#[test]
+fn a_literal_too_large_for_the_model_is_any_value_and_said() {
+    let mut withdraw = purse_withdraw_locked(json!("amt"), json!({"sub": "amt"}));
+    withdraw["body"]
+        .as_array_mut()
+        .expect("a body")
+        .insert(1, throw_if(cmp(json!("amt"), ">", json!(5000)), 10));
+    let ir = purse_at(
+        6,
+        vec![purse_floor()],
+        vec![
+            process("Purse.open", 1, vec![purse_open(2)]),
+            purse_deposit(),
+            withdraw,
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    let text = check::report::render(&report);
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Holds, vec![]),
+        "{text}"
+    );
+    assert!(text.contains("the code uses 5000"), "{text}");
+}
+
+/// In a project with a decimal field, a promise over an `Int` still meets
+/// Decimal.js values in the code: an input that is NaN fails `isFinite`
+/// (`q = q`), and the write on that branch breaks the promise.
+#[test]
+fn nan_reaches_a_model_of_an_integer_in_a_decimal_project() {
+    let mut ir = serde_json::to_value(purse(vec![], vec![])).expect("json");
+    ir["entities"][0]["fields"]
+        .as_array_mut()
+        .expect("fields")
+        .push(json!({"name": "n", "at": "prisma/schema.prisma:13:3"}));
+    ir["promises"] = json!([{"name": "n-floor", "entity": "Purse", "at": "anabasis.promises.ts:5:1",
+                             "holds": {"cmp": [{"field": "n"}, ">=", 0]}}]);
+    ir["processes"] = json!([
+        process(
+            "Purse.open",
+            1,
+            vec![
+                json!({"op": "create", "entity": "Purse", "status": {"default": true},
+                                             "set": {"bal": 0, "n": 0}, "at": at(2)})
+            ]
+        ),
+        process(
+            "Purse.fill",
+            9,
+            vec![
+                json!({"op": "if", "cond": {"not": cmp(json!("q"), "=", json!("q"))}, "at": at(10),
+                        "then": [{"op": "write", "entity": "Purse", "row": {"id": "id"}, "where": "any",
+                                  "set": {"n": {"sub": 1}}, "on_no_match": "throw", "at": at(11)}]})
+            ],
+        ),
+    ]);
+    let ir: Ir = serde_json::from_value(ir).expect("IR");
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "n-floor"),
+        (Verdict::Violated, vec![11]),
+        "{}",
+        check::report::render(&report)
+    );
+}

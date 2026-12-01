@@ -617,6 +617,22 @@ pub fn promise_report(
             model.entity
         ));
     }
+    if model.scale > 0 {
+        let (lo, hi) = model.values;
+        notes.push(format!(
+            "values count units of {} (the range {lo}..{hi} is {}..{}), and may be NaN: a value with more places is not followed (the database rounds an input to the places its column keeps, while a test in the code sees it unrounded; a column that keeps more than {} places is counted in this unit)",
+            decimal(model.step, model.scale),
+            decimal(lo * model.step, model.scale),
+            decimal(hi * model.step, model.scale),
+            crate::ir::MAX_UNIT_SCALE,
+        ));
+    }
+    if !model.off_grid.is_empty() {
+        notes.push(format!(
+            "the code uses {}, which is not a whole number of the model's units: tests on it go both ways and values made from it are any value",
+            model.off_grid.join(", ")
+        ));
+    }
     if !model.beyond.is_empty() {
         let (lo, hi) = model.values;
         notes.push(format!(
@@ -624,7 +640,7 @@ pub fn promise_report(
             model
                 .beyond
                 .iter()
-                .map(i64::to_string)
+                .map(|n| decimal(n * model.step, model.scale))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
@@ -851,13 +867,24 @@ fn row_text(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
                             .ok()
                             .and_then(|i| values.get(i).cloned())
                             .unwrap_or_else(|| format!("(no value {n})")),
-                        None => n.to_string(),
+                        None if model.decimal && n == super::model::NAN => "NaN".to_owned(),
+                        None => decimal(n * model.step, model.scale),
                     }
                 })
             )),
         }
     }
     parts.join(", ")
+}
+
+/// `n` units of `10^-scale`, as a decimal: `-10500` at scale 4 is `-1.0500`.
+pub fn decimal(n: i64, scale: u32) -> String {
+    if scale == 0 {
+        return n.to_string();
+    }
+    let digits = format!("{:0>width$}", n.unsigned_abs(), width = scale as usize + 1);
+    let (int, frac) = digits.split_at(digits.len() - scale as usize);
+    format!("{}{int}.{frac}", if n < 0 { "-" } else { "" })
 }
 
 /// A lease's time field in a counterexample: how long ago it was stamped,

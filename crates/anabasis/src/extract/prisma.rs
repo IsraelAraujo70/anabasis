@@ -1012,7 +1012,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 IVal::Label(d.trim().to_owned())
                             }
                             Some(_) => IVal::Unknown,
-                            None => d.trim().parse::<i64>().map_or(IVal::Unknown, IVal::Int),
+                            None => match crate::ir::parse_decimal(d.trim().trim_matches('"')) {
+                                Some(crate::ir::Val::Int(n)) => IVal::Int(n),
+                                Some(crate::ir::Val::Dec { dec }) => IVal::Dec(dec),
+                                _ => IVal::Unknown,
+                            },
                         },
                         None => IVal::Unknown,
                     }
@@ -1091,7 +1095,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         let val = match key.as_str() {
                             "set" => self.field_val(entity, &field, v),
                             _ if self.ents[entity].enums.contains_key(&field) => None,
-                            _ => self.num_val(v),
+                            _ => self.field_val(entity, &field, v),
                         }
                         .unwrap_or(IVal::Unknown);
                         match (key.as_str(), val) {
@@ -1138,7 +1142,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// A value of a tracked field of `entity`: for an enum field, one of its
-    /// values or a tracked enum field of a read; otherwise an integer.
+    /// values or a tracked enum field of a read; otherwise a number (a
+    /// `Decimal` field also takes a decimal string, as Prisma does).
     pub(crate) fn field_val(&self, entity: usize, field: &str, v: &Value<'a>) -> Option<IVal> {
         match self.ents[entity].enums.get(field) {
             Some(values) => match v {
@@ -1149,7 +1154,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 },
                 _ => None,
             },
-            None => self.num_val(v),
+            None => match v {
+                Value::Str(_) if self.ents[entity].decimals.contains(field) => {
+                    self.num_val(&Value::Decimal(std::rc::Rc::new(v.clone())))
+                }
+                other => self.num_val(other),
+            },
         }
     }
 
