@@ -1158,7 +1158,15 @@ deadline: anabasis kills the checker when it passes, with every process it
 started (the npm `everystate` is a launcher that runs the real checker as
 its child).
 
-A model stopped either way is **too large, not covered**: every promise of it
+Building a model is inside the budget too (#116): a model not built by its
+deadline, or with an entry point that starts in more cases than a run has
+states (one case per choice of which rows it names are the tracked one,
+each a state of its own), is too large without a checker run, and the note
+says it was stopped while it was being built. So is the model `check`
+builds first to decide what a slice keeps; that slice then keeps every
+process with a statement on the entity.
+
+A model stopped any of these ways is **too large, not covered**: every promise of it
 gets the verdict `too-large` (never `holds`), with a note naming the limit,
 and the report keeps its slice size and the line that says where the states
 grew. Nothing found before the stop is shown: a partial exploration may have
@@ -1321,15 +1329,23 @@ precision for soundness; following which setters stay in scope is #107.
 
 The scope is an assumption of the check, not a fact about the code: the IR
 keeps every process, and `extract` and `conform` ignore the scope. `check`
-applies it to the processes before slicing, then slices as before. Each
-slice also keeps the processes out of scope that its slice over every
-process would have kept, and the report states, on every verdict of the
-model, how many entry points are in scope and out of it, and lists those
-excluded processes: `writes` when one creates, writes or may change rows the
-model holds, or makes a call a promise counts, otherwise it only reads or locks them (and leaving it out may
-hide a lock that serializes writers in scope). An entry point the model
-would not keep is only counted. A not-covered entry of an excluded process
-stays in the list: the code is still there.
+applies it to the processes before slicing, then slices only the processes
+in scope: no model is built over the ones out of it (#116), so on a large
+project the check of a few entry points costs what it would on a copy that
+has only those. The report states, on every verdict of the model, how many
+entry points are in scope and out of it, and lists the excluded processes
+the model could keep, read off each one's own statements: one with a
+statement on an entity the slice holds (or on an outbox whose rows its
+promise counts), a lock on a key whose rows are all of those entities (a
+constant key included), or, for a promise that counts calls, a call. The
+list may name a process the model would not keep (a write of a field the
+promise does not name), never leave out one it would; `tests/scope.rs`
+checks that on every corpus project, with each entry point alone in scope
+and alone left out. Each is `writes` when it creates, writes or may change
+rows the slice holds, or makes a call, otherwise it only reads or locks
+them (and leaving it out may hide a lock that serializes writers in scope).
+An entry point the list does not name is only counted. A not-covered entry
+of an excluded process stays in the list: the code is still there.
 
 No scope, or an empty one, is the check of every process; the report then
 has no `scope`. Changing the scope changes the slices, so `watch` and

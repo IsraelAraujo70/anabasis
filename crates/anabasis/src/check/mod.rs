@@ -711,9 +711,8 @@ pub(crate) fn check_since_of(
     opts.scope.validate(ir).map_err(|e| miette!("{e}"))?;
     let mut notes = Vec::new();
     if !opts.scope.is_empty() {
-        let scoped = opts.scope.apply(ir);
-        for (e, s) in ir.entities.iter().zip(&scoped.entities) {
-            if e.set_later != s.set_later {
+        for e in &ir.entities {
+            if !e.set_later.is_empty() && opts.scope.leaves_out_a_writer_of(ir, &e.name) {
                 notes.push(format!(
                     "the scope leaves out entry points that write {}: lookups by {} may find a row before any write in scope set it",
                     e.name,
