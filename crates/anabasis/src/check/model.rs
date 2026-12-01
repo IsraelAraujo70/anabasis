@@ -197,8 +197,8 @@ pub struct Model {
     /// that row, `par`, held next to the tracked one.
     pub parent: Option<ParentModel>,
     /// The havoc-only processes the model runs as another one
-    /// ([`Model::collapse_havoc`]).
-    pub collapsed: Vec<String>,
+    /// ([`compile_collapsed`]): pid and name.
+    pub collapsed: Vec<(usize, String)>,
 }
 
 /// The row a promise reads through a foreign key of the tracked row: the
@@ -239,54 +239,60 @@ impl Model {
     pub fn tracked(&self) -> Vec<&String> {
         self.nums.iter().chain(&self.refs).collect()
     }
+}
 
-    /// Runs the havoc-only processes of the same shape as one: the first
-    /// stays, and each of its statements stands for the matching statement
-    /// of every other one ([`Stmt::places`]), which leaves the model. Why
-    /// that keeps every behaviour is in `docs/model.md` ("Havoc-only
-    /// processes"). Not for a lease's model, where a havoc may take the
-    /// lease for the run it is in, nor for `conform`, whose traces name
-    /// every process.
-    pub fn collapse_havoc(&mut self) {
-        if self.lease.is_some() {
+/// Runs the havoc-only processes of the same shape as one, as the model's
+/// processes are built: the first stays, and each of its statements stands
+/// for the matching statement of every other one ([`Stmt::places`]), which
+/// leaves the model before it takes any memory. Why that keeps every
+/// behaviour is in `docs/model.md` ("Havoc-only processes"). Not for a
+/// lease's model, where a havoc may take the lease for the run it is in, nor
+/// for `conform`, whose traces name every process.
+#[derive(Default)]
+struct Collapse {
+    /// The process standing for each shape, by its index in the model.
+    shapes: BTreeMap<String, usize>,
+    /// The processes that run as another one: pid and name.
+    collapsed: Vec<(usize, String)>,
+}
+
+impl Collapse {
+    fn push(&mut self, procs: &mut Vec<Proc>, mut proc: Proc) {
+        let place = |s: &Stmt| Place {
+            process: proc.id.clone(),
+            at: s.at.clone(),
+            via: s.via.clone(),
+        };
+        let Some(shape) = havoc_only(&proc) else {
+            procs.push(proc);
             return;
-        }
-        let mut shapes: BTreeMap<String, usize> = BTreeMap::new();
-        let mut procs: Vec<Proc> = Vec::with_capacity(self.procs.len());
-        for mut proc in std::mem::take(&mut self.procs) {
-            let place = |s: &Stmt| Place {
-                process: proc.id.clone(),
-                at: s.at.clone(),
-                via: s.via.clone(),
-            };
-            let Some(shape) = havoc_only(&proc) else {
+        };
+        match self.shapes.get(&shape) {
+            Some(&i) => {
+                for (kept, s) in procs[i].stmts.iter_mut().zip(&proc.stmts) {
+                    kept.places.push(place(s));
+                }
+                self.collapsed.push((proc.pid, proc.id.clone()));
+            }
+            None => {
+                let places: Vec<Place> = proc.stmts.iter().map(place).collect();
+                for (s, p) in proc.stmts.iter_mut().zip(places) {
+                    s.places = vec![p];
+                }
+                self.shapes.insert(shape, procs.len());
                 procs.push(proc);
-                continue;
-            };
-            match shapes.get(&shape) {
-                Some(&i) => {
-                    for (kept, s) in procs[i].stmts.iter_mut().zip(&proc.stmts) {
-                        kept.places.push(place(s));
-                    }
-                    self.collapsed.push(proc.id.clone());
-                }
-                None => {
-                    let places: Vec<Place> = proc.stmts.iter().map(place).collect();
-                    for (s, p) in proc.stmts.iter_mut().zip(places) {
-                        s.places = vec![p];
-                    }
-                    shapes.insert(shape, procs.len());
-                    procs.push(proc);
-                }
             }
         }
-        // A process that stands for no other one stays as it was.
-        for proc in &mut procs {
+    }
+
+    /// A process that stands for no other one stays as it was.
+    fn finish(self, procs: &mut [Proc]) -> Vec<(usize, String)> {
+        for proc in procs {
             if proc.stmts.iter().all(|s| s.places.len() < 2) {
                 proc.stmts.iter_mut().for_each(|s| s.places.clear());
             }
         }
-        self.procs = procs;
+        self.collapsed
     }
 }
 
@@ -419,7 +425,7 @@ pub struct Stmt {
     /// entity.
     pub parent: bool,
     /// For a statement of a process the model runs for several havoc-only
-    /// ones ([`Model::collapse_havoc`]): every place it stands for, its own
+    /// ones ([`compile_collapsed`]): every place it stands for, its own
     /// first. Empty otherwise.
     pub places: Vec<Place>,
 }
@@ -834,20 +840,6 @@ impl Unit {
     }
 }
 
-/// The same model as [`compile`], for a user promise, with only the fields
-/// it names: the fields only a filter brings in (see `promise_fields`) are
-/// left out, and those filters with them, which only adds behaviours.
-pub fn compile_named_only(
-    ir: &Ir,
-    entity: &Entity,
-    instances: u32,
-    values: (i64, i64),
-    target: Target<'_>,
-    rows: u32,
-) -> Model {
-    compile_with(ir, entity, instances, values, target, rows, 1, true)
-}
-
 /// [`compile`], counting values in `step` units of the finest decimal
 /// scale: only conform uses a step other than 1, and only when every
 /// literal of the model is a whole number of steps.
@@ -860,7 +852,29 @@ pub fn compile_in(
     rows: u32,
     step: i64,
 ) -> Model {
-    compile_with(ir, entity, instances, values, target, rows, step, false)
+    compile_with(
+        ir, entity, instances, values, target, rows, step, false, false,
+    )
+}
+
+/// [`compile`] for `check`: the havoc-only processes of the same shape run
+/// as one ([`Model::collapsed`]), merged as they are built, so a model never
+/// holds them all. With `named_only`, for a user promise, only the fields
+/// it names are tracked: the fields only a filter brings in (see
+/// `promise_fields`) are left out, and those filters with them, which only
+/// adds behaviours.
+pub fn compile_collapsed(
+    ir: &Ir,
+    entity: &Entity,
+    instances: u32,
+    values: (i64, i64),
+    target: Target<'_>,
+    rows: u32,
+    named_only: bool,
+) -> Model {
+    compile_with(
+        ir, entity, instances, values, target, rows, 1, named_only, true,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -873,6 +887,7 @@ fn compile_with(
     rows: u32,
     step: i64,
     named_only: bool,
+    collapse: bool,
 ) -> Model {
     // A promise over related rows: its model is the one of the IR rewritten
     // so that the related rows are numbers on the promise's row.
@@ -1196,6 +1211,9 @@ fn compile_with(
         children: &children,
         outbox: outbox.as_ref(),
     };
+    // A havoc may take a lease for the run it is in: a lease's model
+    // collapses nothing.
+    let mut collapsing = (collapse && lease.is_none()).then(Collapse::default);
     for (i, process) in ir.processes.iter().enumerate() {
         let mut c = ProcCompiler::new(ir, entity, &states, &mut keys, &mut shared, &mutable, mode);
         c.delivery = process
@@ -1204,9 +1222,13 @@ fn compile_with(
             .filter(|d| outbox.as_ref().is_some_and(|o| o.entity == d.entity));
         c.index(&process.body, None);
         if let Some(proc) = c.finish(i + 1, process) {
-            procs.push(proc);
+            match &mut collapsing {
+                Some(collapse) => collapse.push(&mut procs, proc),
+                None => procs.push(proc),
+            }
         }
     }
+    let collapsed = collapsing.map_or_else(Vec::new, |c| c.finish(&mut procs));
     // A provider is in the model when the promise reads what it did, or
     // when a step hears from it honestly about the tracked row. Otherwise
     // what it says is any value, which needs no state.
@@ -1356,7 +1378,7 @@ fn compile_with(
         },
         marks: marks_or_msgs.0,
         counters,
-        collapsed: Vec::new(),
+        collapsed,
     }
 }
 
@@ -4879,9 +4901,13 @@ fn off_grid(ir: &Ir, unit: Unit) -> Vec<String> {
             _ => {}
         }
     }
+    // One process at a time: the whole IR as a JSON value would take
+    // several times its memory on a large project.
     let mut out = BTreeSet::new();
-    let processes = serde_json::to_value(&ir.processes).expect("IR serializes");
-    walk(&processes, unit, &mut out);
+    for process in &ir.processes {
+        let process = serde_json::to_value(process).expect("IR serializes");
+        walk(&process, unit, &mut out);
+    }
     out.into_iter().collect()
 }
 

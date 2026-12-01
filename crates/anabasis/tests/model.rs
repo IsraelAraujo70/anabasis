@@ -339,6 +339,13 @@ fn havoc_may_break_every_transition_promise_where_it_is() {
 /// `n` processes that only run code the extractor cannot follow on `Doc`,
 /// at lines 100, 110, ..., next to a create and a guarded close.
 fn havoc_only_ir(n: u32) -> Ir {
+    havoc_only_ir_with(n, |line| {
+        vec![json!({"op": "havoc", "entity": "Doc", "at": at(line + 1)})]
+    })
+}
+
+/// [`havoc_only_ir`], each process running `body(line)`.
+fn havoc_only_ir_with(n: u32, body: impl Fn(u32) -> Vec<Value>) -> Ir {
     let mut processes = vec![
         process("Doc.create", 1, vec![create(2)]),
         process(
@@ -349,13 +356,99 @@ fn havoc_only_ir(n: u32) -> Ir {
     ];
     for i in 0..n {
         let line = 100 + 10 * i;
-        processes.push(process(
-            &format!("Legacy.run{i}"),
-            line,
-            vec![json!({"op": "havoc", "entity": "Doc", "at": at(line + 1)})],
-        ));
+        processes.push(process(&format!("Legacy.run{i}"), line, body(line)));
     }
     ir(&["id"], processes)
+}
+
+/// `steps` times: code the extractor cannot follow, under a test it cannot
+/// read, then a throw under another such test (lines `line + 1`,
+/// `line + 2`, ...), the shape of a real handler around calls it cannot
+/// follow.
+fn opaque_steps(line: u32, steps: u32) -> Vec<Value> {
+    (0..steps)
+        .flat_map(|j| {
+            let l = line + 1 + 3 * j;
+            [
+                json!({"op": "if", "cond": "opaque", "at": at(l), "then": [
+                    {"op": "havoc", "entity": "Doc", "at": at(l + 1)}
+                ], "otherwise": []}),
+                json!({"op": "if", "cond": "opaque", "at": at(l + 2), "then": [
+                    {"op": "throw", "at": at(l + 2)}
+                ], "otherwise": []}),
+            ]
+        })
+        .collect()
+}
+
+/// A test the model cannot read leaves no mark on a step, so the ways past
+/// it are one (`docs/model.md`, "Paths"): the steps of a process grow with
+/// the square of its statements, not with 2 to the number of such tests.
+/// Seen failing with every way enumerated: 1,382 steps with 8 havocs,
+/// 20,742 with 12 (the bound below is 1,000).
+#[test]
+fn tests_the_model_cannot_read_do_not_multiply_the_steps() {
+    let steps = |n: u32| {
+        let ir = ir(
+            &["id"],
+            vec![process("Legacy.run", 100, opaque_steps(100, n))],
+        );
+        let model = check::model::compile(
+            &ir,
+            &ir.entities[0],
+            check::DEFAULT_INSTANCES,
+            check::DEFAULT_VALUES,
+            check::model::Target::Status,
+            1,
+        );
+        model.procs.iter().map(|p| p.actions.len()).sum::<usize>()
+    };
+    let (eight, twelve) = (steps(8), steps(12));
+    assert!(
+        twelve < 1_000,
+        "{eight} steps with 8 havocs, {twelve} with 12"
+    );
+    // Still every havoc, each where it is, and the throws after them.
+    let report = check(&havoc_only_ir_with(1, |line| opaque_steps(line, 3)));
+    let lines: BTreeSet<u32> = offending(&report, Promise::NoStaleTransition)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect();
+    assert_eq!(lines, BTreeSet::from([102, 105, 108]));
+}
+
+/// Havoc-only processes that may also throw run as one too: a throw outside
+/// a transaction only ends the run. The model does not grow with their
+/// number, and every place is reported with a trace that ends in its own
+/// process. Seen failing without the throw in `havoc_only`: 31,104 states
+/// with 2 processes, more than the budget with 6.
+#[test]
+fn havoc_only_processes_that_throw_run_as_one() {
+    let body = |line| opaque_steps(line, 2);
+    let states = |n: u32| check(&havoc_only_ir_with(n, body)).entities[0].states;
+    assert_eq!(states(2), states(6));
+    let report = check(&havoc_only_ir_with(3, body));
+    let mut seen = BTreeSet::new();
+    for p in &report.entities[0].promises {
+        for f in &p.findings {
+            if let Finding::Write {
+                at, transitions, ..
+            } = f
+            {
+                for t in transitions {
+                    let last = t.trace.last().expect("a step");
+                    assert_eq!(
+                        last.process,
+                        format!("Legacy.run{}", (at.line - 100) / 10),
+                        "{}",
+                        check::report::render(&report)
+                    );
+                    seen.insert(at.line);
+                }
+            }
+        }
+    }
+    assert_eq!(seen, BTreeSet::from([102, 105, 112, 115, 122, 125]));
 }
 
 /// The havoc-only processes of a model run as one (`docs/model.md`,

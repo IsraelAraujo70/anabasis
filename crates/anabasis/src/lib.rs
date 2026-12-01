@@ -337,6 +337,7 @@ fn load(dir: &Path) -> Result<Loaded, Report> {
     check_config(&project)?;
     let promises = promises::read(&project)?;
     let ir = extract::extract(&project, &promises)?;
+    memlog("after extract");
     let functions = baseline::Functions::of(&project);
     Ok(Loaded {
         ir,
@@ -400,4 +401,25 @@ fn check_config(project: &project::Project<'_>) -> Result<(), Report> {
         }
     }
     Ok(())
+}
+
+/// TEMP #106 instrumentation.
+pub fn memlog(at: &str) {
+    if std::env::var_os("ANABASIS_MEMLOG").is_some() {
+        let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let get = |k: &str| {
+            s.lines()
+                .find(|l| l.starts_with(k))
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("0")
+                .to_owned()
+        };
+        eprintln!(
+            "MEMLOG {at}: rss_kb={} hwm_kb={}",
+            get("VmRSS"),
+            get("VmHWM")
+        );
+    }
 }

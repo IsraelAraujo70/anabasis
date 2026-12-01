@@ -102,6 +102,32 @@ when it is `serializable`.
 A run that reaches its end without running a statement on the entity did
 nothing to it and is not a step.
 
+### Paths
+
+A step is a path through the code between two statements: the tests it
+passes (each with the value it takes), a throw, a transaction end, a loop
+iteration. A havoc may also do nothing, so a path may go past it to a later
+statement. On code the extractor cannot follow, the tests are opaque
+(`if` on a call result, a flag, an environment variable) and come one after
+the other between havocs: with every way past each test a path of its own,
+a process with M such tests had about 2^M steps, and one handler of a real
+project took 258,917 steps for 20 statements (#106: `check --entity` passed
+6 GB before writing a model).
+
+An opaque test that narrows nothing (`PCond::Opaque`, no `known` to narrow)
+leaves no mark on a step: its guard is `TRUE`, it sets no variable, waits for
+no lease level and is not shown in a trace. Two paths that differ only in
+the way they went past such tests are the same step, with the same guard
+and the same effect. So those tests are left out of the paths, and the paths
+from each point of the code are computed once, for every way to reach that
+point (`ProcCompiler::walk`), keeping each path once in the order the full
+enumeration would have met it first. The model's transitions are the same
+set as before, and the first step that reaches a state is the same one, so
+the states, verdicts, places and traces are the same: on the corpus every
+report is identical on everystate and TLC, before and after. A process
+with M such tests now has a number of steps of the order of the square of
+its statements.
+
 ## The database
 
 These are the generic semantics the IR's statements, isolation levels and
@@ -177,8 +203,9 @@ that are havoc-only and of the same shape run as one of them.
 - every statement is a havoc (of the row, of a count, of the outbox),
   outside a transaction, with no generated id or `set_later` field to wait
   for;
-- every step only runs statements: no test, transaction end, loop, input or
-  provider word in it;
+- every step only runs statements, and may end the run with a throw: no
+  test, transaction end, loop, input or provider word in it (an opaque test
+  that narrows nothing is not in a step: see "Paths");
 - every step it can take from any point, it can also take from idle,
   ending idle (the same statement and the same outcomes).
 
@@ -213,8 +240,11 @@ the processes P1..Pn of one shape, M' for the model where only P1 runs.
   has Pi's steps), it is enabled whenever Pi's was (an idle run of P1 is
   always there: those steps leave P1's runs idle, and the guard is on shared
   variables only), and it makes the same change to shared variables with
-  the same event, raised at Pi's place too. The other processes see the same
-  states, so the rest of the behaviour follows unchanged. How many runs of
+  the same event, raised at Pi's place too. A throw outside a transaction
+  only sends the run back to idle, so a step that ends with one is still a
+  step from idle to idle with the same change to shared variables. The other
+  processes see the same states, so the rest of the behaviour follows
+  unchanged. How many runs of
   havoc-only processes are in progress at once makes no difference: such a
   run holds no lock, no lease and no uncommitted write.
 - *M has every behaviour of M'* (no new false alarm). A behaviour of M' is
@@ -223,9 +253,12 @@ the processes P1..Pn of one shape, M' for the model where only P1 runs.
   from idle to idle (Pi has not run, so all its runs are idle), which by the
   same argument changes the same shared variables.
 
-The state counts change (fewer runs), and so does the line of the report
-that says where the states grew; the verdicts, places and transitions do
-not. `tests/model.rs` checks that the model does not grow with the number
+The processes are merged as the model is built (`compile_collapsed`), so
+a model never holds a process per havoc-only one; the slice (`check::slices`)
+asks the same model which processes it keeps, those it runs as another one
+included. The state counts change (fewer runs), and so does the line of the
+report that says where the states grew; the verdicts, places and
+transitions do not. `tests/model.rs` checks that the model does not grow with the number
 of havoc-only processes and that each is reported at its place, with a
 trace ending in it, on everystate and TLC (seen failing without the
 collapse: 54 states with 2 such processes, 4,374 with 6).
