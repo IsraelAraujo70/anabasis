@@ -330,8 +330,9 @@ Every operation also has `at`, and `via` when it was inlined.
 - `for_each` runs its body any number of times, zero included; with a `source`,
   an element that is the tracked row matched the `read_many`'s `where` when it
   ran. `break` and `continue` end an iteration, which "any number of times"
-  already covers; with a label (`break outer`), they end an iteration of the
-  loop the label names, or leave the labeled block.
+  already covers; with a label (`break outer`, also through `a: b:`), they end
+  an iteration of the loop the label names, or leave the labeled block; a
+  plain `break` passes labeled blocks by.
 - `key` is `"unknown"` or `{ "fn": <function or null>, "parts": [...] }`: the
   parts concatenated, inside the function the database adapter found around
   them (`hashtext` in Postgres; compared, never evaluated), a
@@ -375,8 +376,8 @@ access throws, which ends the same way for the guard).
 
 A module-level object whose values are plain data (strings, numbers,
 booleans, and arrays and objects of them) and that nothing changes, directly,
-through a local alias of one of its arrays, or through a callback that
-receives one (`forEach`, `map`), is a table (a module-level alias may be
+through a local alias or a destructured copy of one of its parts, or
+through a callback that receives one (`forEach`, `map`), is a table (a module-level alias may be
 exported, so it counts as a change): `OUTCOME_STATUS`,
 `NEXT_STEPS`. An index by a literal or an enum member folds to that key's
 value. An index by a name the IR does not hold (an input, a field of a read)
@@ -388,13 +389,15 @@ A TypeScript type is no promise at run time, so one more branch takes a key
 the table lacks. There the lookup is `undefined`, or a member of
 `Object.prototype` when the key is `constructor` or `toString`: never one of
 the table's values, but not surely `undefined` either, so a test against
-`undefined` is opaque. Prisma leaves a field set to `undefined` alone (that
+`undefined` is opaque, and reading a property of it may throw (unless
+through `?.`). Prisma leaves a field set to `undefined` alone (that
 write has no `to`) and rejects a function, which fails the statement, a
 failure the model already has. Only a key the database guarantees goes
 without that branch: a required status, or a required enum field, of a read
 with no `select` or `omit`, whose every value the table has. A default
 (`status = X` in a parameter or a destructuring) takes such a lookup as
-either the default or not. A binding that outlives the split block (a
+either the default or not; on any value that may be `undefined` (an input
+too), what evaluating the default runs is under an opaque `if`. A binding that outlives the split block (a
 `var`) is afterwards any of the values the branches left it.
 
 On the way, an equality of two constants (`"DONE" === "DONE"`, `undefined
