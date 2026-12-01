@@ -213,8 +213,21 @@ rules above with these changes.
   goes both ways, a value made from it is any value, and a note names it.
   Values are whole units: an input with more places than the column is
   rounded by Postgres when written, while a test in the code sees it
-  unrounded, and the model does not follow that. Every report of such a
-  model says so. Sign only was not enough: after `balance.lt(amount)` and
+  unrounded, and the model does not follow that. The finest unit is
+  `0.000001`: a column that keeps more places (Prisma's default
+  `Decimal(65, 30)`) is counted in millionths, so real amounts stay within
+  TLC's 32-bit integers, and finer values are the same bound. A `numeric`
+  with no scale (`@db.Decimal` with no arguments) keeps every place, and a
+  promise naming one is an error. Every report of such a model says so.
+- **NaN.** A Decimal may be NaN (`new Prisma.Decimal('NaN')`), and
+  Postgres stores it. In a decimal model every number may be NaN: every
+  Decimal.js comparison with it is false (`.eq` included, so `.isFinite()`
+  is `x = x`), a sum with it is NaN, and a write's filter compares it as
+  Postgres does (NaN equals NaN and is greater than every number). Without
+  this, case 27's fixed twin would pass while `withdraw(id, 'NaN')` leaves
+  a NaN balance; its twins test `isFinite` for that reason. `<` and `===`
+  on a Decimal.js object compare its text or its reference, never its
+  number, so such a test is opaque. Sign only was not enough: after `balance.lt(amount)` and
   `{ decrement: amount }`, positive minus positive can have any sign, so
   the fixed twin of case 27 would be a false alarm.
 - **Writes.** A write's `match` is tested on the row as the writer finds it

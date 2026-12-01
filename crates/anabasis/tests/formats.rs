@@ -193,6 +193,69 @@ fn the_check_report_carries_its_version() {
         );
         docs.push(opens_with_version(&text, "check"));
     }
+    // A baseline (#47) that accepts all but one finding, and holds one entry
+    // no finding matches: known, new and stale all appear.
+    let dir = TempDir::new("formats-baseline");
+    let app = dir.0.join("app");
+    common::copy_project(&case("buggy"), &app);
+    fs::write(
+        app.join("anabasis.baseline.toml"),
+        r#"baseline = 1
+
+[[finding]]
+promise = "transition-is-guarded"
+entity = "Order"
+file = "src/orders/orders.service.ts"
+function = "OrdersService.ship"
+reason = "accepted"
+
+[[finding]]
+promise = "terminal-is-final"
+entity = "Order"
+file = "src/orders/orders.service.ts"
+function = "OrdersService.gone"
+transition = "CANCELLED -> SHIPPED"
+opaque = true
+
+[[finding]]
+promise = "no-dead-state"
+entity = "Order"
+state = "PAID"
+dead = "dead-end"
+reason = "no longer found either"
+"#,
+    )
+    .expect("write the baseline");
+    let text = run(
+        &[
+            "check".as_ref(),
+            app.as_os_str(),
+            "--format".as_ref(),
+            "json".as_ref(),
+        ],
+        1,
+    );
+    let with_baseline = opens_with_version(&text, "check");
+    assert_eq!(with_baseline["baseline"]["known"], 1);
+    assert_eq!(
+        with_baseline["baseline"]["stale"].as_array().map(Vec::len),
+        Some(2)
+    );
+    docs.push(with_baseline);
+    // An empty baseline on 09: user-promise findings carry their mark.
+    let wallet = dir.0.join("wallet");
+    common::copy_project(&corpus("09-wallet-close-deposit", "buggy"), &wallet);
+    fs::write(wallet.join("anabasis.baseline.toml"), "baseline = 1\n").expect("write");
+    let text = run(
+        &[
+            "check".as_ref(),
+            wallet.as_os_str(),
+            "--format".as_ref(),
+            "json".as_ref(),
+        ],
+        1,
+    );
+    docs.push(opens_with_version(&text, "check"));
     same_shape("check", &docs);
 }
 

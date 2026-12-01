@@ -498,9 +498,10 @@ the database work they reach is `uncovered`.
 | a `model` with a field `status` typed by an `enum` | an entity; `status` names the field and the enum, `states` its values, `default` its `@default` |
 | a `model` a user promise names | an entity (with `status: null` when it has no status enum) |
 | `Int` fields a user promise names | `fields` |
-| `Decimal` fields a user promise names | `fields` with `"type": "decimal"` and the `scale` of `@db.Decimal(p, s)` (`@db.Money`: 2; none: Prisma's `Decimal(65, 30)`) |
+| `Decimal` fields a user promise names | `fields` with `"type": "decimal"` and the `scale` of `@db.Decimal(p, s)` (`@db.Money`: 2; none: Prisma's `Decimal(65, 30)`); `@db.Decimal` with no arguments has no scale, and a promise naming it is an error |
 | `new Prisma.Decimal(x)`, `Prisma.Decimal(x)` | the value `x`; a decimal string or number is a literal |
-| `.lt`, `.lte`, `.gt`, `.gte`, `.eq` and their long names on a tracked `Decimal` field or a `Prisma.Decimal`; `.isZero()` | `cmp` (`isZero`: `= 0`). `.isNegative()` and `.isPositive()` are `"opaque"`: Decimal.js calls `-0` negative, and the model has one zero |
+| `.lt`, `.lte`, `.gt`, `.gte`, `.eq` and their long names on a tracked `Decimal` field or a `Prisma.Decimal`; `.isZero()`; `.isFinite()`, `.isNaN()` | `cmp` (`isZero`: `= 0`; `isFinite`: `x = x`, false only on NaN; `isNaN` its negation). `.isNegative()` and `.isPositive()` are `"opaque"`: Decimal.js calls `-0` negative, and the model has one zero |
+| `<`, `===` and the other JavaScript comparisons on a Decimal.js object | `"opaque"`: they compare its text or its reference, never its number |
 | `.plus` / `.add`, `.minus` / `.sub`, `.negated()` of two numbers the IR can name | `{"plus": [a, b]}`, `{"minus": [a, b]}` (`negated`: `{"minus": [0, a]}`) |
 | any other Decimal.js method (`.mul`, `.div`, `.mod`, `.abs`, `.toDecimalPlaces`, ...), `Number(d)` | a value the extractor does not follow: `"?"` with an `uncovered` entry where a write uses it, `"opaque"` in a test |
 | `@id` / `@unique` fields with `@default(uuid())`, `cuid()`, `nanoid()` or `ulid()` that no create sets | `generated` (not `autoincrement()` or `sequence()`, whose next value anyone can guess) |
