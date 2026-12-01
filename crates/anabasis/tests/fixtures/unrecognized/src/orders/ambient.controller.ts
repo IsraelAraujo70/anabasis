@@ -13,6 +13,19 @@ async function runInTxBroken<T>(work: () => Promise<T>): Promise<T> {
 }
 
 const store = new AsyncLocalStorage<object>();
+const requestContext = new AsyncLocalStorage<object>();
+
+/** The one shape modeled. */
+function runInTxGood<T>(work: () => Promise<T>): Promise<T> {
+  if (store.getStore()) return work();
+  return base.$transaction((tx) => store.run(tx, work));
+}
+
+/** Joins whenever a request context is set, which is not a transaction. */
+function runOtherStore<T>(work: () => Promise<T>): Promise<T> {
+  if (requestContext.getStore()) return work();
+  return base.$transaction((tx) => store.run(tx, work));
+}
 const base = new PrismaClient();
 
 /** Runs `work` once outside the transaction too. */
@@ -64,6 +77,23 @@ export class AmbientController {
   @Post(':id/audited')
   audited(@Param('id') id: string) {
     return runAudited(async () => { // uncovered: any
+      await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    });
+  }
+
+  /** A wrapper in the wrong shape, called inside an open transaction. */
+  @Post(':id/nested')
+  nested(@Param('id') id: string) {
+    return runInTxGood(async () => {
+      await runTwice(async () => { // uncovered: any
+        await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+      });
+    });
+  }
+
+  @Post(':id/other-store')
+  otherStore(@Param('id') id: string) {
+    return runOtherStore(async () => { // uncovered: any
       await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
     });
   }

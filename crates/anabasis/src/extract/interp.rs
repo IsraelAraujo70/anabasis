@@ -433,6 +433,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if let Some(handler) = &t.handler
             && !block_db
             && !super::taint::leaves_early(&t.block.body)
+            && !declares_var(&t.block.body)
             && finalizer_plain
         {
             self.exec_catch_path(t, handler);
@@ -452,7 +453,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// (tests, throws, returns) leaves the IR: a throw in it goes to the
     /// catch, and the catch may run before any of it. Locals it assigns are
     /// already unknown: a local assigned after its declaration always is
-    /// (`binding_value`), so the catch never sees a value the `try` set.
+    /// (`binding_value`), so the catch never sees a value the `try` set. A
+    /// `var` the `try` declares, visible after it whether or not its
+    /// initializer ran, keeps the rule from applying (`declares_var`).
     fn exec_catch_path(&mut self, t: &'a TryStatement<'a>, handler: &'a CatchClause<'a>) {
         self.capture(|x| x.exec_block(&t.block.body));
         let then = self.capture(|x| {
@@ -1980,7 +1983,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     ) -> Value<'a> {
         let args = self.eval_args(&call.arguments);
         if let Some((at, work)) = self.ambient_callback(&args) {
-            if self.ambient.is_none() && !ambient_shape(&func, func.bound.len() + at) {
+            if !self.ambient_shape_ok(&func, func.bound.len() + at) {
                 for arg in &call.arguments {
                     if let Some(e) = arg.as_expression() {
                         self.mark_sites(e);
@@ -2030,6 +2033,46 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             _ => None,
         })
+    }
+
+    /// Whether `func` is an ambient wrapper in the one shape modeled, with
+    /// its `work` parameter never reassigned and both `<store>` receivers one
+    /// constant `new AsyncLocalStorage()` (the store the ambient clients
+    /// read, which `anabasis.toml` vouches for).
+    fn ambient_shape_ok(&mut self, func: &Rc<Func<'a>>, work_at: usize) -> bool {
+        let Some(shape) = ambient_shape(func, work_at) else {
+            return false;
+        };
+        let file = func.file;
+        if shape.work.is_none_or(|w| self.is_mutated(file, w)) {
+            return false;
+        }
+        let symbols: Vec<Option<SymbolId>> = shape
+            .stores
+            .iter()
+            .map(|id| self.symbol_of(file, id))
+            .collect();
+        let Some(Some(store)) = symbols.first().copied() else {
+            return false;
+        };
+        if symbols.iter().any(|s| *s != Some(store)) || self.is_mutated(file, store) {
+            return false;
+        }
+        let Some((decl_file, decl)) = self.declaration_of(file, store, 0) else {
+            return false;
+        };
+        let oxc_ast::AstKind::VariableDeclarator(d) = self.p.files[decl_file]
+            .semantic
+            .symbol_declaration(decl)
+            .kind()
+        else {
+            return false;
+        };
+        let Some(Expression::NewExpression(n)) = d.init.as_ref().map(strip_parens) else {
+            return false;
+        };
+        matches!(strip_parens(&n.callee), Expression::Identifier(c)
+            if self.imported_name(decl_file, c).as_deref() == Some("AsyncLocalStorage"))
     }
 
     /// An ambient wrapper: inside an open ambient transaction it joins it;
@@ -2684,41 +2727,51 @@ pub(crate) fn lower_first(name: &str) -> String {
     }
 }
 
-/// Whether an ambient wrapper is exactly the shape whose behaviour the
-/// extractor models: an optional `if (<store>.getStore()) return work();`
-/// (joining a transaction already open), then
-/// `return <client>.$transaction((tx) => <store>.run(tx, work), options?)`,
-/// with `work` the parameter at `work_at`. Anything else (work run twice,
-/// outside the store, or next to other code) is not.
-fn ambient_shape(func: &Func<'_>, work_at: usize) -> bool {
+/// An ambient wrapper in the one shape the extractor models: an optional
+/// `if (<store>.getStore()) return work();` (joining a transaction already
+/// open), then `return <client>.$transaction((tx) => <store>.run(tx, work),
+/// options?)`, with `work` the parameter at `work_at`. Gives the `work`
+/// parameter and the `<store>` receivers, which the caller checks are one
+/// `AsyncLocalStorage` and that `work` is never reassigned.
+struct Shape<'b, 'a> {
+    work: Option<SymbolId>,
+    stores: Vec<&'b IdentifierReference<'a>>,
+}
+
+fn ambient_shape<'b, 'a>(func: &'b Func<'a>, work_at: usize) -> Option<Shape<'b, 'a>> {
     let (params, body) = match func.kind {
-        FuncKind::Function(f) => match &f.body {
-            Some(b) => (&f.params, Body::Stmts(&b.statements)),
-            None => return false,
-        },
+        FuncKind::Function(f) => (&f.params, Body::Stmts(&f.body.as_ref()?.statements)),
         FuncKind::Arrow(a) => (&a.params, Body::of_arrow(&a.body)),
     };
-    let Some(work) = params
+    let id = params
         .items
-        .get(work_at)
-        .and_then(|p| p.pattern.get_binding_identifier())
-        .map(|id| id.name.as_str())
-    else {
-        return false;
-    };
-    match body {
-        Body::Expr(e) => is_store_transaction(e, work),
+        .get(work_at)?
+        .pattern
+        .get_binding_identifier()?;
+    let work = id.name.as_str();
+    let mut stores = Vec::new();
+    let tx = match body {
+        Body::Expr(e) => e,
         Body::Stmts(stmts) => {
             let (join, last) = match stmts {
                 [last] => (None, last),
                 [join, last] => (Some(join), last),
-                _ => return false,
+                _ => return None,
             };
-            join.is_none_or(|j| is_join(j, work))
-                && matches!(last, Statement::ReturnStatement(r)
-                    if r.argument.as_ref().is_some_and(|e| is_store_transaction(e, work)))
+            if let Some(join) = join {
+                stores.push(join_store(join, work)?);
+            }
+            match last {
+                Statement::ReturnStatement(r) => r.argument.as_ref()?,
+                _ => return None,
+            }
         }
-    }
+    };
+    stores.push(store_transaction(tx, work)?);
+    Some(Shape {
+        work: id.symbol_id.get(),
+        stores,
+    })
 }
 
 /// A function's body: statements, or the expression an arrow returns.
@@ -2762,63 +2815,90 @@ fn is_call_of(e: &Expression<'_>, work: &str) -> bool {
             && matches!(strip_parens(&c.callee), Expression::Identifier(id) if id.name == work))
 }
 
-/// `<receiver>.<method>(...)`: the call, when the callee is that member.
-fn method_call<'b, 'a>(e: &'b Expression<'a>, method: &str) -> Option<&'b CallExpression<'a>> {
+/// `<store>.<method>(...)` with `<store>` a plain identifier: the call and
+/// the identifier.
+fn store_call<'b, 'a>(
+    e: &'b Expression<'a>,
+    method: &str,
+) -> Option<(&'b CallExpression<'a>, &'b IdentifierReference<'a>)> {
     let Expression::CallExpression(c) = unwrap_await(e) else {
         return None;
     };
     let member = strip_parens(&c.callee).as_member_expression()?;
-    (prop_name(member) == Some(method)).then_some(c)
+    if prop_name(member) != Some(method) {
+        return None;
+    }
+    match strip_parens(member.object()) {
+        Expression::Identifier(id) => Some((c, id)),
+        _ => None,
+    }
 }
 
-/// `if (<store>.getStore()) return work();`
-fn is_join(stmt: &Statement<'_>, work: &str) -> bool {
+/// `if (<store>.getStore()) return work();`: the store.
+fn join_store<'b, 'a>(stmt: &'b Statement<'a>, work: &str) -> Option<&'b IdentifierReference<'a>> {
     let Statement::IfStatement(s) = stmt else {
-        return false;
+        return None;
     };
-    let test = method_call(&s.test, "getStore").is_some_and(|c| c.arguments.is_empty());
+    let (call, store) = store_call(&s.test, "getStore")?;
     let body = match &s.consequent {
         Statement::BlockStatement(b) => match b.body.as_slice() {
-            [only] => Some(only),
-            _ => None,
+            [only] => only,
+            _ => return None,
         },
-        other => Some(other),
+        other => other,
     };
-    let returns_work = matches!(body, Some(Statement::ReturnStatement(r))
+    let returns_work = matches!(body, Statement::ReturnStatement(r)
         if r.argument.as_ref().is_some_and(|e| is_call_of(e, work)));
-    test && s.alternate.is_none() && returns_work
+    (call.arguments.is_empty() && s.alternate.is_none() && returns_work).then_some(store)
 }
 
-/// `<client>.$transaction((tx) => <store>.run(tx, work), options?)`
-fn is_store_transaction(e: &Expression<'_>, work: &str) -> bool {
-    let Some(call) = method_call(e, "$transaction") else {
-        return false;
+/// `<client>.$transaction((tx) => <store>.run(tx, work), options?)`: the store.
+fn store_transaction<'b, 'a>(
+    e: &'b Expression<'a>,
+    work: &str,
+) -> Option<&'b IdentifierReference<'a>> {
+    let Expression::CallExpression(call) = unwrap_await(e) else {
+        return None;
     };
-    if call.arguments.is_empty() || call.arguments.len() > 2 {
-        return false;
+    let member = strip_parens(&call.callee).as_member_expression()?;
+    if prop_name(member) != Some("$transaction")
+        || call.arguments.is_empty()
+        || call.arguments.len() > 2
+    {
+        return None;
     }
     let (params, body) = match &call.arguments[0] {
         Argument::ArrowFunctionExpression(a) => (&a.params, Body::of_arrow(&a.body)),
-        Argument::FunctionExpression(f) => match &f.body {
-            Some(b) => (&f.params, Body::Stmts(&b.statements)),
-            None => return false,
-        },
-        _ => return false,
+        Argument::FunctionExpression(f) => (&f.params, Body::Stmts(&f.body.as_ref()?.statements)),
+        _ => return None,
     };
     let [param] = params.items.as_slice() else {
-        return false;
+        return None;
     };
-    let Some(tx) = param
-        .pattern
-        .get_binding_identifier()
-        .map(|id| id.name.as_str())
-    else {
-        return false;
-    };
-    let run = body.only_return();
-    let Some(run) = run.and_then(|e| method_call(e, "run")) else {
-        return false;
-    };
+    let tx = param.pattern.get_binding_identifier()?.name.as_str();
+    let (run, store) = store_call(body.only_return()?, "run")?;
     matches!(run.arguments.as_slice(), [Argument::Identifier(a), Argument::Identifier(b)]
         if a.name == tx && b.name == work)
+    .then_some(store)
+}
+
+/// Whether `stmts` declare a `var` (outside nested functions): it outlives
+/// the block, holding its initial value or `undefined`.
+fn declares_var(stmts: &[Statement<'_>]) -> bool {
+    struct Vars(bool);
+    impl<'a> oxc_ast_visit::Visit<'a> for Vars {
+        fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+            if it.kind.is_var() {
+                self.0 = true;
+            }
+            oxc_ast_visit::walk::walk_variable_declaration(self, it);
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_semantic::ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+    }
+    let mut v = Vars(false);
+    for stmt in stmts {
+        oxc_ast_visit::Visit::visit_statement(&mut v, stmt);
+    }
+    v.0
 }

@@ -125,6 +125,18 @@ export class RoundTwoController {
     await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
   }
 
+  /** A `var` in the try outlives it, unset when the call throws first. */
+  @Post(':id/hoisted')
+  async hoisted(@Param('id') id: string, @Body() body: { raw: string }) {
+    try { // uncovered: any
+      JSON.parse(body.raw);
+      var next = OrderStatus.SHIPPED;
+    } catch {
+      await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    }
+    await this.prisma.order.update({ where: { id }, data: { status: next ?? OrderStatus.PAID } }); // uncovered: any
+  }
+
   /** A decorated field holding a handler. */
   @OnEvent('order.cancel')
   handle = async (id: string) => this.orders.setStatus(id, OrderStatus.CANCELLED); // uncovered: only

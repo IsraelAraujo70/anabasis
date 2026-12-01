@@ -7,5 +7,5 @@ terminal = ["DELIVERED", "CANCELLED"]
 
 [transactions]
 # Ambient wrappers whose body is not the one shape modeled (see ambient.controller.ts).
-wrappers = ["runInTxBroken", "runTwice", "runMaybe", "runAudited"]
+wrappers = ["runInTxBroken", "runTwice", "runMaybe", "runAudited", "runInTxGood", "runOtherStore"]
 ambient = ["AmbientDb"]
