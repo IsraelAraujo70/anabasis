@@ -1,0 +1,50 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+`send` reads the payout under its transfer's lock, but `cancel` takes no lock: it commits CANCELLED between `send`'s read and its write, and a cancelled payout is sent (or the other way round)."""
+[[promises.terminal-is-final.at]]
+file = "src/payouts/payouts.service.ts"
+line = 30
+snippet = "return tx.payout.update({ where: { id }, data: { status: PayoutStatus.SENT } });"
+transitions = ["CANCELLED -> SENT"]
+[[promises.terminal-is-final.at]]
+file = "src/payouts/payouts.service.ts"
+line = 41
+snippet = "return tx.payout.update({ where: { id }, data: { status: PayoutStatus.CANCELLED } });"
+transitions = ["SENT -> CANCELLED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "`cancel` writes CANCELLED with no status in its `where` and no lock before the read it tested."
+[[promises.transition-is-guarded.at]]
+file = "src/payouts/payouts.service.ts"
+line = 41
+snippet = "return tx.payout.update({ where: { id }, data: { status: PayoutStatus.CANCELLED } });"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = "The status each one tested can change before its write lands: `cancel` waits for no lock."
+[[promises.no-stale-transition.at]]
+file = "src/payouts/payouts.service.ts"
+line = 30
+snippet = "return tx.payout.update({ where: { id }, data: { status: PayoutStatus.SENT } });"
+transitions = ["CANCELLED -> SENT"]
+[[promises.no-stale-transition.at]]
+file = "src/payouts/payouts.service.ts"
+line = 41
+snippet = "return tx.payout.update({ where: { id }, data: { status: PayoutStatus.CANCELLED } });"
+transitions = ["SENT -> CANCELLED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

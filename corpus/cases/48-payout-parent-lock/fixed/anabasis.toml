@@ -1,0 +1,4 @@
+# What anabasis needs to know that the schema and the code do not say.
+
+[entities.Payout]
+terminal = ["SENT", "CANCELLED"]
