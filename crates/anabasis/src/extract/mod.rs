@@ -227,6 +227,9 @@ pub(crate) struct Extractor<'p, 'a> {
     /// inside when the open ambient transaction began.
     pub loops: u32,
     pub ambient_loops: u32,
+    /// How many bodies of a `try` around database work the run is inside
+    /// (`ops::route_to_catch`).
+    pub tries: u32,
     next_id: u32,
     /// Grows at every database statement and loop iteration: a clock read
     /// with an older value was taken before a statement that came after it.
@@ -635,6 +638,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             lost_queues: HashSet::new(),
             loops: 0,
             ambient_loops: 0,
+            tries: 0,
             next_id: 0,
             clock: 0,
             pending_name: None,

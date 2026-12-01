@@ -669,7 +669,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         t: &'a TryStatement<'a>,
         handler: &'a CatchClause<'a>,
     ) -> bool {
+        let nested = self.tries > 0;
+        self.tries += 1;
         let body = self.capture(|x| x.exec_block(&t.block.body));
+        self.tries -= 1;
         let caught = self.capture(|x| {
             if let Some(param) = &handler.param {
                 x.bind_pattern(&param.pattern, Value::Unknown);
@@ -678,7 +681,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         });
         let site = self.site(handler.span);
         let after = self.fresh_id();
-        let Some(mut routed) = ops::route_to_catch(body, &caught, &site, after) else {
+        let Some(mut routed) = ops::route_to_catch(body, &caught, &site, after, nested) else {
             return false;
         };
         self.block.append(&mut routed);
