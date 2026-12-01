@@ -25,6 +25,14 @@ export class TillsController {
     if (till.cash === amount) { // expect: {"op": "if", "cond": "opaque"}
       throw new ConflictException('the same object');
     }
+    // `>` on two Decimal.js objects compares their text: never a number.
+    if (till.cash > amount) { // expect: {"op": "if", "cond": "opaque"}
+      throw new ConflictException('compared as text');
+    }
+    switch (till.cash) {
+      case amount: // expect: {"op": "if", "cond": "opaque"}
+        throw new ConflictException('the same object');
+    }
     if (till.cash.isNegative()) { // expect: {"op": "if", "cond": "opaque"}
       throw new ConflictException('-0 is negative to Decimal.js');
     }
