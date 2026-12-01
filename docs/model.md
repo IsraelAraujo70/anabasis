@@ -1230,6 +1230,37 @@ havoc process already makes that slow. With a budget large enough for main
 to finish (K = 2 and 3), both sides report the same verdicts, places and
 transitions; main explores 3^K times the states.
 
+After #101, the processes the extractor cannot follow still blew up
+`check --entity` on a real project (826 processes, about 77,000 havocs):
+past 6 GB in about 7 s, no model written. The steps of each process, not the
+number of processes, took the memory: tests the model cannot read between
+havocs multiplied the paths ("Paths"). The `performance` job now also
+generates the synthetic project with 430 routes (the number of such
+processes per entity on that project) of 8 stored-procedure calls each, each
+under an opaque test and followed by an opaque throw: 654 processes, 113,520
+havocs. `check --entity Payment` runs there with a 20 s / 40 s budget, and
+the job fails if the largest process peaks over 512 MB, a fixed bound, or
+if a verdict of Payment is missing. Release builds, 5 rounds interleaved,
+8 vCPU sandbox (load 3.5 to 4.2), peak memory the sum of the resident
+sizes of `anabasis` and its checkers sampled every 50 ms:
+
+| Routes | Before (main) | After |
+|---|---|---|
+| 215 | | 20.4 s (20.3–20.4), 423 MB (423–425), every verdict |
+| 430 | killed at the 6 GB cap in 21.7 s (20.9–22.5), no report, 5 of 5 | 20.7 s (20.6–20.7), 610 MB (610–610), every verdict |
+| 860 | | 21.2 s (21.2–21.3), 979 MB (977–981), every verdict |
+
+The time is the budget: the status model and `payment-done-is-empty` stop
+at 20 s (`too-large`), `payment-amount-never-negative` is violated. The
+largest process alone is 250 MB at 430 routes (what the job measures).
+What still grows with the routes, about 0.85 MB each: the IR itself, the
+copy of its processes in each of the three slices (`anabasis`, 0.39 MB
+per route, measured stage by stage), and the places of the collapsed
+process in each module, which every checker step expands (#110). On the
+real project, `check --entity` gave verdicts on its four checked entities
+in 5 to 12 s with peaks of 306 to 575 MB (one run each, on a shared
+machine: not vetted).
+
 ## Declared scope
 
 A real backend has hundreds of entry points. A promise is often meant for a

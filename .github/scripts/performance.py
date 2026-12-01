@@ -51,7 +51,7 @@ PEAK = (
     "import resource, subprocess, sys\n"
     "r = subprocess.run(sys.argv[1:], stdout=sys.stdout)\n"
     "print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, file=sys.stderr)\n"
-    "sys.exit(r.returncode)\n"
+    "sys.exit(r.returncode if r.returncode >= 0 else 128 - r.returncode)\n"
 )
 
 
@@ -152,7 +152,10 @@ def large(anabasis, summary):
     *errors, peak = out.stderr.strip().splitlines() or ["0"]
     peak_mb = int(peak) / 1024
     if out.returncode not in (0, 1, 3):
-        fail(f"check --entity on the large-IR project exited {out.returncode}\n" + "\n".join(errors))
+        fail(
+            f"check --entity on the large-IR project exited {out.returncode} "
+            f"(137: killed, out of memory), peak {peak_mb:.0f} MB\n" + "\n".join(errors)
+        )
     report = json.loads(out.stdout)
     slices = [p["verdict"] for e in report["entities"] for p in e["promises"]]
     slices += [p["verdict"] for p in report["promises"]]

@@ -637,7 +637,6 @@ pub(crate) fn check_since_of(
     .into_iter()
     .map(|slice| slice.budgeted(&opts.budget))
     .collect();
-    crate::memlog("after slices_of");
     let changed: Vec<&Slice> = all.iter().filter(|slice| !reusable(since, slice)).collect();
     let mut fresh =
         check_slices(&changed, &opts.checker, &dir.path, &opts.budget, end)?.into_iter();
@@ -824,7 +823,6 @@ fn check_slice(
             false,
         );
         model.symmetry = slice.symmetry;
-        crate::memlog("compiled+collapsed");
         // With a field only a filter brought in, this model may be dropped
         // for a wider one (below): which one, and its refinement, read only
         // the events, so its traces wait until it is kept.
@@ -853,7 +851,6 @@ fn check_slice(
                 true,
             );
             model.symmetry = slice.symmetry;
-            crate::memlog("compiled+collapsed");
             (exploration, refinements, given_up) =
                 explore_refined(&mut model, dir, checker, promise, budget, true)?;
         } else if sliced && exploration.over.is_none() && !exploration.found.is_empty() {
@@ -905,7 +902,6 @@ fn check_slice(
         false,
     );
     model.symmetry = slice.symmetry;
-    crate::memlog("compiled+collapsed");
     let exploration = run::explore(&model, dir, checker, budget, true)
         .map_err(|e| miette!("checking {}: {e}", entity.name))?;
     let unguarded = guarded::unguarded(&slice.ir.processes, entity);
