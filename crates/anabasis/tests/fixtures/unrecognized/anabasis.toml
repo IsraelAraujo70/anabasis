@@ -8,5 +8,5 @@ terminal = ["DELIVERED", "CANCELLED"]
 [transactions]
 # Ambient wrappers whose body is not a shape modeled (see ambient.controller.ts
 # and after-commit.controller.ts).
-wrappers = ["runInTxBroken", "runTwice", "runMaybe", "runAudited", "runInTxGood", "runOtherStore", "runFakeStore", "runSwapped", "runOptionWork", "runIntercepted", "runImportedStore", "runAcme", "runExported", "runQueued", "runHooksEarly", "runPending"]
+wrappers = ["runInTxBroken", "runTwice", "runMaybe", "runAudited", "runInTxGood", "runOtherStore", "runFakeStore", "runSwapped", "runOptionWork", "runIntercepted", "runImportedStore", "runAcme", "runExported", "runQueued", "runHooksEarly", "runPending", "runSolo", "runCopied", "runLost"]
 ambient = ["AmbientDb"]

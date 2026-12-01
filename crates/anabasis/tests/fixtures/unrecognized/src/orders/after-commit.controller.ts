@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { registerHooks } from '@acme/hooks';
-import { Controller, Param, Post } from '@nestjs/common';
+import { Body, Controller, Param, Post } from '@nestjs/common';
 import { PrismaClient } from '../generated/prisma/client.js';
 import { OrderStatus } from '../generated/prisma/enums.js';
 import { AmbientDb } from './ambient.controller.js';
@@ -48,6 +48,44 @@ async function runPending<T>(work: () => Promise<T>): Promise<T> {
   return result;
 }
 
+/** The modeled shape, but some code hands the queue to a package. */
+const lostStore = new AsyncLocalStorage<{ client: object; afterCommit: Hook[] }>();
+async function runLost<T>(work: () => Promise<T>): Promise<T> {
+  if (lostStore.getStore()) return work();
+  const afterCommit: Hook[] = [];
+  const result = await base.$transaction((client) => lostStore.run({ client, afterCommit }, work));
+  for (const hook of afterCommit) await hook();
+  return result;
+}
+
+/** The modeled shape with no join: a nested call opens a second transaction. */
+const soloStore = new AsyncLocalStorage<{ client: object; afterCommit: Hook[] }>();
+async function runSolo<T>(work: () => Promise<T>): Promise<T> {
+  const afterCommit: Hook[] = [];
+  const result = await base.$transaction((client) => soloStore.run({ client, afterCommit }, work));
+  for (const hook of afterCommit) await hook();
+  return result;
+}
+
+/** The modeled shape, but some code copies the context out of the store. */
+const copiedStore = new AsyncLocalStorage<{ client: object; afterCommit: Hook[] }>();
+async function runCopied<T>(work: () => Promise<T>): Promise<T> {
+  if (copiedStore.getStore()) return work();
+  const afterCommit: Hook[] = [];
+  const result = await base.$transaction((client) => copiedStore.run({ client, afterCommit }, work));
+  for (const hook of afterCommit) await hook();
+  return result;
+}
+export function hooksOf(): Hook[] {
+  const { client, ...rest } = copiedStore.getStore()!;
+  return rest.afterCommit;
+}
+
+/** Queues `fn` from a helper whose frame is gone when the hook runs. */
+async function schedule(fn: () => Promise<unknown>): Promise<void> {
+  await afterCommit(() => fn());
+}
+
 /** After-commit hooks the extractor cannot follow (#98). */
 @Controller('after-commit')
 export class AfterCommitController {
@@ -62,11 +100,35 @@ export class AfterCommitController {
     });
   }
 
+  /** A hook queued under a condition runs any number of times, or not at all. */
+  @Post(':id/maybe-hook')
+  maybeHook(@Param('id') id: string, @Body() body: { cancel: boolean }) {
+    return runQueued(async () => { // expect: {"op": "for_each"}
+      if (body.cancel) await schedule(() => this.db.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } })); // expect: {"op": "write", "to": "CANCELLED"}
+    });
+  }
+
+  @Post(':id/solo')
+  solo(@Param('id') id: string) {
+    return runSolo(async () => { // uncovered: any
+      await runSolo(async () => { // uncovered: any
+        await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+      });
+    });
+  }
+
+  @Post(':id/copied')
+  copied(@Param('id') id: string) {
+    return runCopied(async () => { // uncovered: any
+      await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    });
+  }
+
   /** The queue handed to a package, which may queue anything. */
   @Post(':id/lost-queue')
   lostQueue(@Param('id') id: string) {
-    return runQueued(async () => { // uncovered: any
-      const context = queueStore.getStore();
+    return runLost(async () => { // uncovered: any
+      const context = lostStore.getStore();
       registerHooks(context?.afterCommit);
       await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
     });
@@ -86,7 +148,7 @@ export class AfterCommitController {
       const context = pendingStore.getStore();
       if (!context) return;
       context.pending = [];
-      context.pending.push(() => this.db.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } })); // uncovered: any
+      context.pending.push(() => this.db.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } }));
     });
   }
 }

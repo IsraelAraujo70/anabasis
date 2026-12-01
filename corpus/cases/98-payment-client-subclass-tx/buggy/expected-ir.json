@@ -55,15 +55,19 @@
                 { "op": "throw", "at": "src/payments/payments.service.ts:41:9", "via": ["src/payments/payments.controller.ts:25:12"] }
               ] }
           ] },
-        { "op": "if", "cond": "opaque", "at": "src/payments/gateway.client.ts:27:5",
-          "via": ["src/payments/payments.controller.ts:25:12", "src/payments/payments.service.ts:44:15", "src/payments/gateway.client.ts:13:12"],
-          "then": [
-            { "op": "throw", "at": "src/payments/gateway.client.ts:28:7",
-              "via": ["src/payments/payments.controller.ts:25:12", "src/payments/payments.service.ts:44:15", "src/payments/gateway.client.ts:13:12"] }
-          ] },
-        { "op": "write", "entity": "Payment", "row": {"id": "id"}, "where": "any", "to": "VOIDED",
-          "on_no_match": "throw", "at": "src/payments/payments.repo.ts:23:12",
-          "via": ["src/payments/payments.controller.ts:25:12", "src/payments/payments.service.ts:45:15"] }
+        { "op": "for_each", "bind": "hook", "at": "src/payments/payments.service.ts:37:12",
+          "via": ["src/payments/payments.controller.ts:25:12"],
+          "body": [
+            { "op": "if", "cond": "opaque", "at": "src/payments/gateway.client.ts:27:5",
+              "via": ["src/payments/payments.controller.ts:25:12", "src/payments/payments.service.ts:44:15", "src/payments/gateway.client.ts:13:12"],
+              "then": [
+                { "op": "throw", "at": "src/payments/gateway.client.ts:28:7",
+                  "via": ["src/payments/payments.controller.ts:25:12", "src/payments/payments.service.ts:44:15", "src/payments/gateway.client.ts:13:12"] }
+              ] },
+            { "op": "write", "entity": "Payment", "row": {"id": "id"}, "where": "any", "to": "VOIDED",
+              "on_no_match": "throw", "at": "src/payments/payments.repo.ts:23:12",
+              "via": ["src/payments/payments.controller.ts:25:12", "src/payments/payments.service.ts:45:15"] }
+          ] }
       ] },
     { "id": "PaymentsController.refund", "trigger": {"kind": "http", "route": "POST /payments/:id/refund"},
       "at": "src/payments/payments.controller.ts:29:3",

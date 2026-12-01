@@ -217,8 +217,9 @@ pub(crate) struct Extractor<'p, 'a> {
     pub ambient_ctx: Option<(interp::AmbientStore, u32)>,
     /// The transaction the last ambient wrapper body opened.
     pub ambient_opened: Option<u32>,
-    /// The hooks queued on each ambient transaction's after-commit queue.
-    pub after_commit: HashMap<u32, Vec<Rc<value::Func<'a>>>>,
+    /// What each hook queued on an ambient transaction's after-commit
+    /// queue does, run outside every transaction.
+    pub after_commit: HashMap<u32, Vec<Vec<IOp>>>,
     /// Ambient transactions whose after-commit queue some code the
     /// extractor does not follow may have received.
     pub lost_queues: HashSet<u32>,

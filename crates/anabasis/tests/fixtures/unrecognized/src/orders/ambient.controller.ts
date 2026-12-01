@@ -7,7 +7,10 @@ import { PrismaClient } from '../generated/prisma/client.js';
 import { OrderStatus } from '../generated/prisma/enums.js';
 
 /** The client a proxy sends to the transaction in async-local storage. */
-export abstract class AmbientDb extends PrismaClient {}
+export abstract class AmbientDb extends PrismaClient {
+  /** Implemented by the proxy, which the extractor does not read. */
+  abstract archive(id: string): Promise<void>;
+}
 
 /** Configured as an ambient wrapper, but it never opens a transaction. */
 async function runInTxBroken<T>(work: () => Promise<T>): Promise<T> {
@@ -215,6 +218,12 @@ export class AmbientController {
     return runExported(async () => { // uncovered: any
       await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
     });
+  }
+
+  /** An abstract method of the client's subclass: its body is elsewhere. */
+  @Post(':id/abstract')
+  async abstractCall(@Param('id') id: string) {
+    await this.db.archive(id); // uncovered: any
   }
 
   /** The ambient client handed to a package. */

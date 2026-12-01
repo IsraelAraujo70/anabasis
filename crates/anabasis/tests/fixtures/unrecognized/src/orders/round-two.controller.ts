@@ -95,6 +95,27 @@ export class RoundTwoController {
     }
   }
 
+  /**
+   * A dependency of the client's subclass, called through one of its methods
+   * (this project hands `this` to code that may write any field, so the
+   * method itself is not followed either).
+   */
+  @Post(':id/relay')
+  async relay(@Param('id') id: string) {
+    await this.prisma.relay(id); // uncovered: any
+  }
+
+  /** A `var` in the catch outlives it, unset when the try does not throw. */
+  @Post(':id/catch-var')
+  async catchVar(@Param('id') id: string) {
+    try { // uncovered: any
+      await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.PAID } });
+    } catch {
+      var failed = true;
+    }
+    if (!failed) await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+  }
+
   /** A method two subclasses of the client declare (#98): which one runs is not known. */
   @Post(':id/touch')
   async touch(@Param('id') id: string) {
