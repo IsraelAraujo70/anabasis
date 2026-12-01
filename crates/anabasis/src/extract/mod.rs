@@ -49,9 +49,11 @@ pub(crate) struct EntityInfo {
     /// `None` when the model has no status enum.
     pub status_field: Option<String>,
     pub states: Vec<String>,
-    /// The `Int` fields user promises name, in schema order (every required
-    /// one, for an entity with a lease).
+    /// The `Int` and `Decimal` fields user promises name, in schema order
+    /// (and every required `Int`, for an entity with a lease).
     pub nums: Vec<String>,
+    /// Of those, the `Decimal` ones: Decimal.js values in the code.
+    pub decimals: BTreeSet<String>,
     /// The `DateTime` fields leases name, in schema order.
     pub times: Vec<String>,
     /// Unique fields whose value is made when the row is created and that no
@@ -388,10 +390,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .fields
                     .iter()
                     .filter(|f| {
-                        (f.ty == "Int"
-                            && (named.contains(&f.name) || (leased && !f.optional && !f.list)))
+                        ((f.ty == "Int" || f.scale.is_some())
+                            && (named.contains(&f.name)
+                                || (leased && f.ty == "Int" && !f.optional && !f.list)))
                             || (enums.contains_key(&f.name) && named.contains(&f.name))
                     })
+                    .map(|f| f.name.clone())
+                    .collect(),
+                decimals: model
+                    .fields
+                    .iter()
+                    .filter(|f| f.scale.is_some() && named.contains(&f.name))
                     .map(|f| f.name.clone())
                     .collect(),
                 times: model
@@ -493,6 +502,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         enum_name: (!values.is_empty()).then(|| def.ty.clone()),
                         values,
                         at: loc(def.at),
+                        scale: def.scale,
                     }
                 })
                 .collect();
@@ -504,6 +514,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     enum_name: None,
                     values: Vec::new(),
                     at: loc(model.field(f).expect("a field of the model").at),
+                    scale: None,
                 })
                 .collect();
             let generated = model

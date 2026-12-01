@@ -11,3 +11,8 @@ model Meter {
   id      String @id @default(uuid())
   reading Int    @default(0)
 }
+
+model Till {
+  id   String  @id @default(uuid())
+  cash Decimal @default(0) @db.Decimal(12, 2)
+}
