@@ -132,7 +132,16 @@ fn the_ir_carries_its_version() {
         0,
     );
     let keys = opens_with_version(&keys, "ir");
-    same_shape("ir", &[ir, wallet, keys]);
+    // 35: a step promise, `ever`, and a field only a write's filter tests.
+    let jobs = run(
+        &[
+            "extract".as_ref(),
+            corpus("35-job-step-history", "fixed").as_os_str(),
+        ],
+        0,
+    );
+    let jobs = opens_with_version(&jobs, "ir");
+    same_shape("ir", &[ir, wallet, keys, jobs]);
 }
 
 #[test]

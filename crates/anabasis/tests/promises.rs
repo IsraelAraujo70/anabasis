@@ -176,7 +176,7 @@ fn the_subset_is_accepted() {
              promise<Order>('d', (o, ever) => !ever((p) => p.status !== 'OPEN' && ever((q) => q.status === 'OPEN')));\n"
         ),
     );
-    let step = serde_json::to_value(&ir_promise_of(&dir, "c")).expect("JSON");
+    let step = serde_json::to_value(ir_promise_of(&dir, "c")).expect("JSON");
     assert_eq!(
         step,
         serde_json::json!({"name": "c", "entity": "Order", "kind": "step", "at": "anabasis.promises.ts:6:1",
@@ -185,7 +185,7 @@ fn the_subset_is_accepted() {
             {"not": {"ever": {"cmp": [{"field": "status"}, "=", "PAID"]}}}
         ]}})
     );
-    let nested = serde_json::to_value(&ir_promise_of(&dir, "d").holds).expect("JSON");
+    let nested = serde_json::to_value(ir_promise_of(&dir, "d").holds).expect("JSON");
     assert_eq!(
         nested,
         serde_json::json!({"not": {"ever": {"and": [

@@ -270,8 +270,9 @@ false alarms, and everystate and TLC agree on every model.
 
 #### Promises about a step and about history (#43)
 
-Status: phase A (corpus case and declarations); the extractor and the model
-wait for the stack-neutral IR (#28).
+Status: done (IR v5; [how](model.md#steps-and-history)). Case 35 gives its
+verdicts on everystate and TLC, and its scenario's traces conform to their
+own twin's models.
 
 Two forms join `promise` in `anabasis.promises.ts`, typed by the
 `anabasis.d.ts` that `anabasis init` writes:
@@ -314,13 +315,15 @@ Acceptance:
   (at `start` and at `finish`, after cancel, the worker's stop report and a
   retry that asks only for FAILED); the fixed twin, whose retry also asks
   for no cancel, passes both; the same verdicts and state counts on
-  everystate and TLC; the scenario shows the path on Postgres and its trace
-  conforms to both twins' models.
+  everystate and TLC; the scenario shows the path on Postgres, each twin's
+  trace conforms to its own models, and the buggy trace leaves the fixed
+  twin's model.
 - Every rule above has a hand-written-IR test in `tests/model.rs`, seen
   failing with the rule mutated: `ever` remembers a status the row left, a
   filter that decides a kept write joins the slice, `ever` in a step stops
   before it, a create is not a step, the history is the committed rows, a
-  row nothing creates may have any past, `ever` nests.
+  row nothing creates may have any past, `ever` nests, code the extractor
+  cannot follow may pass through any row.
 
 ## v2, adapters beyond NestJS, Prisma and Postgres
 

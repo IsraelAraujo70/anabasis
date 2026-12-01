@@ -7,6 +7,23 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### v1.x, promises about a step and about history (#43)
+
+**Formats**
+
+- IR **v5**: a promise may have `"kind": "step"` (every step that changes
+  the committed row), a field term in a step names `"row": "before"` or
+  `"after"`, and `holds` gains `{"ever": e}` (the row's past). `fields` also
+  holds the `Int` fields a write's filter tests when the write changes what
+  a promise names. See [`ir.md`](docs/ir.md#what-changed-from-v4-and-why).
+
+**Added**
+
+- `step<Row>(name, (before, after, ever) => ...)` and `ever(r => ...)` in
+  `anabasis.promises.ts`, checked with one history boolean per `ever`, only
+  in the models that use it ([how](docs/model.md#steps-and-history)).
+- Corpus case `35-job-step-history`.
+
 ### v1.0, stack-neutral IR (#56)
 
 **Formats**

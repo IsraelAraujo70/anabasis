@@ -2175,11 +2175,20 @@ fn the_history_is_the_committed_rows() {
 }
 
 /// A row nothing creates may have had any past: its history starts as any
-/// value that agrees with the row, so a FAILED job may have been cancelled,
-/// and the retry that ignores cancels breaks the promise.
+/// value that agrees with the row, so a FAILED job may have been cancelled
+/// (no code here cancels it), and the retry that ignores cancels breaks the
+/// promise.
 #[test]
 fn a_row_nothing_creates_may_have_any_past() {
+    // Nothing creates the row, and nothing in the code cancels it or leaves
+    // CANCELLED: a FAILED job was cancelled only in its unknown past.
     let mut processes = job_processes(false);
+    processes[3] = process(
+        "Job.fail",
+        30,
+        vec![job_write(&["RUNNING"], "FAILED", json!([]), json!({}), 31)],
+    );
+    processes.remove(4);
     processes.remove(0);
     let (report, s) = user_check(&job(vec![cancelled_never_done()], processes));
     assert_eq!(
@@ -2239,10 +2248,10 @@ fn ever_nests() {
     );
 }
 
-/// Code the extractor cannot follow may pass through any rows before it
-/// stops: a job it takes from QUEUED to DONE may have been CANCELLED on the
-/// way. Here only one such run can start from QUEUED (it holds the row's
-/// lock and tests the status), so only that inner path breaks the promise.
+/// Code the extractor cannot follow may pass through any rows: a job it
+/// leaves DONE may have been CANCELLED on the way. It names no row, so the
+/// lock and the test before it do not stop it from running again from any
+/// state, and the history sees each row it leaves.
 #[test]
 fn havoc_may_pass_through_any_row() {
     let legacy = process(

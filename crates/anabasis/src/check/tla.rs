@@ -699,9 +699,6 @@ struct Ssa {
     rl: String,
     adv: String,
     atomic: String,
-    /// Code the extractor cannot follow ran: per `ever`, whether it also
-    /// passed through a row that `ever` asks about.
-    hist_extra: Option<String>,
     l: String,
     ev: String,
     lets: Vec<(String, String)>,
@@ -899,7 +896,6 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         rl: "rowLock".into(),
         adv: "adv".into(),
         atomic: "atomic".into(),
-        hist_extra: None,
         l: "l0".into(),
         ev: "ev0".into(),
         lets: vec![("ev0".into(), "{}".into())],
@@ -1002,19 +998,9 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         } else {
             (s.st.clone(), s.vals.clone())
         };
-        // The history after the step: the committed row it leaves joins it,
-        // and code the extractor cannot follow may have passed through any.
+        // The history after the step: the committed row it leaves joins it.
         let h1 = if has_hist(model) {
-            let mut h = s.bind("h", hist_after(model, "hist", &cs1, &cv1));
-            if let Some(extra) = &s.hist_extra {
-                let f: Vec<String> = (0..evers(model).len())
-                    .map(|i| {
-                        let f = ever_field(i);
-                        format!("{f} |-> {h}.{f} \\/ {extra}.{f}")
-                    })
-                    .collect();
-                h = s.bind("h", format!("[{}]", f.join(", ")));
-            }
+            let h = s.bind("h", hist_after(model, "hist", &cs1, &cv1));
             hist_next = Some(h.clone());
             h
         } else {
@@ -1416,9 +1402,6 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             s.adv = s.bind("adv", format!("[{} EXCEPT !.{f} = me]", s.adv));
         }
         (StmtKind::Havoc, Outcome::Changed) => {
-            if has_hist(model) {
-                s.hist_extra = Some(s.choose("hx", &hist_type(model)));
-            }
             let v = s.choose("t", &format!("States \\cup {{{}}}", string(ABSENT)));
             let nv = if has_vals(model) {
                 let fields: Vec<String> =

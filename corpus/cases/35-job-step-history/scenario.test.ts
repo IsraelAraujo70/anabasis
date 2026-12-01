@@ -99,7 +99,8 @@ describe('a cancelled job is retried after its worker reports the stopped attemp
   });
 });
 
-// M5: both traces conform to their own twin's models; the buggy run, read
-// against the fixed twin's model, has a write the fixed IR has no statement
-// for: the fix moved the retry's write.
-it('the traces conform to the models', () => expectConformance(CASE, 'outside'));
+// M5: both traces conform to their own twin's models. The buggy run, read
+// against the fixed twin's model, leaves it: its retry write is not in the
+// fixed IR (the fix moved it), and the fixed model cannot then start the job,
+// which is still FAILED there, with one cancel counted.
+it('the traces conform to the models', () => expectConformance(CASE, 'leaves'));
