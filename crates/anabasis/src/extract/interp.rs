@@ -2025,6 +2025,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                 }
                 self.mark_value_sites(&Value::Func(func.clone()));
+                let params = match func.kind {
+                    FuncKind::Function(f) => &f.params,
+                    FuncKind::Arrow(a) => &a.params,
+                };
+                for init in params.items.iter().filter_map(|p| p.initializer.as_deref()) {
+                    self.mark_sites(init);
+                }
                 self.havoc_all(
                     call.span,
                     format!("the ambient wrapper `{wrapper}` is not `if (store.getStore()) return work(); return prisma.$transaction((tx) => store.run(tx, work), options);`: anything may happen to tracked rows here"),

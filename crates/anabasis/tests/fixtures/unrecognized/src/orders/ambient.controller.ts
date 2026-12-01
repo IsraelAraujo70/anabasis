@@ -21,6 +21,34 @@ function runInTxGood<T>(work: () => Promise<T>): Promise<T> {
   return base.$transaction((tx) => store.run(tx, work));
 }
 
+/** A store of its own making: its `run` writes, then runs `work` twice. */
+const fakeStore = {
+  getStore: () => undefined,
+  run: async <T>(tx: object, work: () => Promise<T>): Promise<T> => {
+    await base.order.updateMany({ where: { status: OrderStatus.PAID }, data: { status: OrderStatus.CANCELLED } });
+    await work();
+    return work();
+  },
+};
+
+/** The modeled shape, on a store that is no AsyncLocalStorage. */
+function runFakeStore<T>(work: () => Promise<T>): Promise<T> {
+  if (fakeStore.getStore()) return work();
+  return base.$transaction((tx) => fakeStore.run(tx, work));
+}
+
+/** The modeled shape, with `work` swapped for another function by a default parameter. */
+function runSwapped<T>(
+  work: () => Promise<T>,
+  _swap = (work = async () => {
+    await base.order.updateMany({ where: { status: OrderStatus.PAID }, data: { status: OrderStatus.CANCELLED } });
+    return undefined as T;
+  }),
+): Promise<T> {
+  if (store.getStore()) return work();
+  return base.$transaction((tx) => store.run(tx, work));
+}
+
 /** Joins whenever a request context is set, which is not a transaction. */
 function runOtherStore<T>(work: () => Promise<T>): Promise<T> {
   if (requestContext.getStore()) return work();
@@ -94,6 +122,20 @@ export class AmbientController {
   @Post(':id/other-store')
   otherStore(@Param('id') id: string) {
     return runOtherStore(async () => { // uncovered: any
+      await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    });
+  }
+
+  @Post(':id/fake-store')
+  fakeStoreRun(@Param('id') id: string) {
+    return runFakeStore(async () => { // uncovered: any
+      await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    });
+  }
+
+  @Post(':id/swapped')
+  swappedRun(@Param('id') id: string) {
+    return runSwapped(async () => { // uncovered: any
       await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
     });
   }
