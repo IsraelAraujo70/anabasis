@@ -650,8 +650,12 @@ fn check_slice(
             slice.rows,
         );
         model.symmetry = slice.symmetry;
+        // With a field only a filter brought in, this model may be dropped
+        // for a wider one (below): which one, and its refinement, read only
+        // the events, so its traces wait until it is kept.
+        let sliced = !model.sliced.is_empty();
         let (mut exploration, mut refinements, mut given_up) =
-            explore_refined(&mut model, dir, checker, promise, budget)?;
+            explore_refined(&mut model, dir, checker, promise, budget, !sliced)?;
         // A field only a filter brought in (a version counter) may leave the
         // range, and a value out of the range is not followed: the steps
         // after it would be lost. Then the promise is checked again without
@@ -674,7 +678,14 @@ fn check_slice(
             );
             model.symmetry = slice.symmetry;
             (exploration, refinements, given_up) =
-                explore_refined(&mut model, dir, checker, promise, budget)?;
+                explore_refined(&mut model, dir, checker, promise, budget, true)?;
+        } else if sliced && exploration.over.is_none() && !exploration.found.is_empty() {
+            // Kept: its traces, from the model as refinement left it.
+            let traced = run::explore(&model, dir, checker, budget, true)
+                .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
+            exploration.runs += traced.runs;
+            exploration.over = traced.over;
+            exploration.found = traced.found;
         }
         if let Some(over) = exploration.over {
             let mut report =
@@ -716,7 +727,7 @@ fn check_slice(
         1,
     );
     model.symmetry = slice.symmetry;
-    let exploration = run::explore(&model, dir, checker, budget)
+    let exploration = run::explore(&model, dir, checker, budget, true)
         .map_err(|e| miette!("checking {}: {e}", entity.name))?;
     let unguarded = guarded::unguarded(&slice.ir.processes, entity);
     let mut report =
@@ -736,6 +747,7 @@ fn explore_refined(
     checker: &Checker,
     promise: &UserPromise,
     budget: run::Budget,
+    traces: bool,
 ) -> Result<(run::Exploration, Vec<report::Refinement>, Option<String>), Error> {
     // Refinement (`docs/model.md`): a violation only an uncommitted value
     // outside the followed range raised may be a run the model stopped
@@ -744,7 +756,7 @@ fn explore_refined(
     // value at all: a stop there could hide what the run does next, which
     // the unrefined model covered by its violation. Otherwise, after at
     // most `MAX_REFINEMENTS` rounds, the unrefined verdict stands.
-    let mut first = run::explore(model, dir, checker, budget)
+    let mut first = run::explore(model, dir, checker, budget, traces)
         .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
     if first.over.is_some() {
         return Ok((first, Vec::new(), None));
@@ -764,7 +776,7 @@ fn explore_refined(
             at: suspects.clone(),
         });
         model.follow = to;
-        match run::explore(model, dir, checker, budget) {
+        match run::explore(model, dir, checker, budget, traces) {
             Err(e) => {
                 // The first line only: the rest is the checker's output.
                 failed = Some(e.to_string().lines().next().unwrap_or("").to_owned());

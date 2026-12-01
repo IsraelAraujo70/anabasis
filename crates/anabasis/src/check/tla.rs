@@ -137,7 +137,9 @@ pub fn cfg(model: &Model, pass: Pass) -> String {
         "SPECIFICATION Spec\n{}\nVIEW Fingerprint\nCHECK_DEADLOCK FALSE",
         match pass {
             Pass::Probe => format!("INVARIANT {NO_EVENT}\nINVARIANT {BUDGET}"),
-            Pass::Report => format!("ACTION_CONSTRAINT {REPORT}\nINVARIANT {BUDGET}"),
+            Pass::Events | Pass::Report => {
+                format!("ACTION_CONSTRAINT {REPORT}\nINVARIANT {BUDGET}")
+            }
         }
     );
     // With no process and one row there is nothing to permute: `Sym` is
@@ -599,8 +601,11 @@ pub fn pc_name(node: Option<usize>) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pass {
     /// Stops at the first event (`NoEvent`, with `event` in the
-    /// fingerprint): a model with none is done after it, on every core.
+    /// fingerprint): a model with none is done after it.
     Probe,
+    /// Explores everything and prints every event, without its trace: what a
+    /// decision that reads only the events needs (`Report`, no `trail`).
+    Events,
     /// Explores everything and prints every event with its trace (`Report`).
     Report,
 }
@@ -639,7 +644,8 @@ pub fn outcome_tag(outcome: Outcome) -> &'static str {
 }
 
 fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
-    let report = !observe && pass == Pass::Report;
+    let report = !observe && pass != Pass::Probe;
+    let trail = !observe && pass == Pass::Report;
     let mut out = String::new();
     let name = module_name(model);
     let multi = model.multi();
@@ -693,6 +699,20 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
                 .map(|i| run_value(proc.pid, i))
                 .collect();
             let _ = writeln!(out, "{} == {{{}}}", runs_name(model, proc), runs.join(", "));
+        }
+        // `step` is outside the fingerprint, and a variable outside it that
+        // a permutation changes can decide which permutation of a state
+        // stands for it, and so count one state twice: `step` holds the
+        // run's number, which no permutation changes.
+        let arms: Vec<String> = model
+            .procs
+            .iter()
+            .flat_map(|proc| {
+                (1..=model.instances).map(move |i| format!("x = {} -> {i}", run_value(proc.pid, i)))
+            })
+            .collect();
+        if !arms.is_empty() {
+            let _ = writeln!(out, "RunNo(x) == CASE {}", arms.join(" [] "));
         }
     } else {
         let runs: Vec<String> = (1..=model.instances).map(|i| i.to_string()).collect();
@@ -795,7 +815,7 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
     }
     out.push('\n');
     let vars = trace_vars(model);
-    if !report {
+    if !trail {
         let _ = writeln!(out, "VARIABLES {}", vars.join(", "));
         let _ = writeln!(out, "vars == <<{}>>", vars.join(", "));
     } else {
@@ -816,7 +836,7 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
         out,
         "\\* Every variable but `step`, which only says which action ran{}.\nFingerprint == <<{}>>",
         if report {
-            ", `event`, which only says what the step did, and `trail`"
+            ", and `event`, which only says what the step did"
         } else {
             ""
         },
@@ -1377,13 +1397,18 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
             "\nSpec == Init /\\ [][Next]_vars\n{NO_EVENT} == event = {{}}"
         );
     } else {
+        let (spec, states) = if trail {
+            (
+                "Init /\\ trail = <<>> /\\ [][Next /\\ trail' = Append(trail, ToString(Snap))]_vars",
+                "Append(trail', ToString(Snap'))",
+            )
+        } else {
+            ("Init /\\ [][Next]_vars", "<<>>")
+        };
+        let _ = writeln!(out, "\nSpec == {spec}");
         let _ = writeln!(
             out,
-            "\nSpec == Init /\\ trail = <<>> /\\ [][Next /\\ trail' = Append(trail, ToString(Snap))]_vars"
-        );
-        let _ = writeln!(
-            out,
-            "\\* A step prints the events it is the first to do, with its trace, and adds them to register {FOUND_REGISTER}; a step marked `Halt` is not followed further.\nASSUME TLCSet({FOUND_REGISTER}, {{}})\n{REPORT} ==\n    LET new == event' \\ ({{Halt}} \\cup TLCGet({FOUND_REGISTER}))\n    IN /\\ \\/ new = {{}}\n          \\/ /\\ PrintT(<<{}, new, Append(trail', ToString(Snap'))>>)\n             /\\ TLCSet({FOUND_REGISTER}, TLCGet({FOUND_REGISTER}) \\cup new)\n       /\\ Halt \\notin event'",
+            "\\* A step prints the events it is the first to do, with its trace, and adds them to register {FOUND_REGISTER}; a step marked `Halt` is not followed further.\nASSUME TLCSet({FOUND_REGISTER}, {{}})\n{REPORT} ==\n    \\/ event' = {{}}\n    \\/ LET new == event' \\ ({{Halt}} \\cup TLCGet({FOUND_REGISTER}))\n       IN  /\\ \\/ new = {{}}\n              \\/ /\\ PrintT(<<{}, new, {states}>>)\n                 /\\ TLCSet({FOUND_REGISTER}, TLCGet({FOUND_REGISTER}) \\cup new)\n           /\\ Halt \\notin event'",
             string(FOUND_MARK)
         );
     }
@@ -1515,22 +1540,26 @@ impl Ssa {
     }
 
     /// Where `go_on` is false (always, with `None`), the step is taken only
-    /// when it has something to report, and the model is not followed
-    /// further: `Halt` in `event` tells `Report` to drop the state once it
-    /// printed what no earlier step did.
+    /// when it does an event no earlier step did (`New`), and the model is
+    /// not followed further: `Halt` in `event` tells `Report` to drop the
+    /// state once it printed it.
     fn halt_unless(&mut self, go_on: Option<String>) {
         let ev = self.ev.clone();
-        match &go_on {
-            Some(c) => self.guard(format!("({c} \\/ {ev} # {{}})")),
-            None => self.guard(format!("{ev} # {{}}")),
+        if self.observe {
+            match &go_on {
+                Some(c) => self.guard(format!("({c} \\/ {ev} # {{}})")),
+                None => self.guard(format!("{ev} # {{}}")),
+            }
+            return;
         }
-        if !self.observe {
-            let halt = match go_on {
-                Some(c) => format!("(IF {c} THEN {{}} ELSE {{Halt}})"),
-                None => "{Halt}".into(),
-            };
-            self.ev = self.bind("ev", format!("{ev} \\cup {halt}"));
-        }
+        // `ev` never holds `Halt`, so `go_on \/ ev # {}` is this, with
+        // `go_on` evaluated once (a checker does not keep a `LET`'s value).
+        let marked = match go_on {
+            Some(c) => format!("IF {c} THEN {ev} ELSE {ev} \\cup {{Halt}}"),
+            None => format!("{ev} \\cup {{Halt}}"),
+        };
+        self.ev = self.bind("ev", marked);
+        self.guard(format!("{} # {{Halt}}", self.ev));
     }
 
     fn set_local(&mut self, updates: &[(String, String)]) {
@@ -2223,11 +2252,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
             string(s.outcome.map_or("hit", outcome_tag)),
         ));
     } else {
-        // With symmetry the run is text, which no permutation changes:
-        // `step` is outside the fingerprint, and a variable outside it that
-        // a permutation changes could decide which permutation of the state
-        // stands for it, and so count one state twice.
-        let k = if model.symmetry { "ToString(k)" } else { "k" };
+        let k = if model.symmetry { "RunNo(k)" } else { "k" };
         finals.push(format!(
             "step' = [p |-> {}, k |-> {k}, a |-> {}]",
             proc.pid, action.id

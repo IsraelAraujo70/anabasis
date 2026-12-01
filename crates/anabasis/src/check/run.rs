@@ -51,11 +51,7 @@ impl TraceState {
             self.vars
                 .get("step")
                 .and_then(|s| s.field(f))
-                .and_then(|v| match v {
-                    // A run of a model with symmetry is a model value.
-                    Value::Str(s) => super::tla::run_number(s).map(|n| n as i64),
-                    other => other.as_int(),
-                })
+                .and_then(Value::as_int)
                 .unwrap_or(0) as usize
         };
         (get("p"), get("k"), get("a"))
@@ -129,14 +125,16 @@ impl std::error::Error for RunError {}
 
 /// Writes the model into `dir` and runs `checker` on it: for a user
 /// promise, a probe that stops at the first event, and only when it found
-/// one (always, for an entity), the run that reports them all
-/// ([`tla::Pass`]). Each run is held to `budget`: the first one that reaches
-/// it ends the exploration with [`Exploration::over`] set.
+/// one (always, for an entity), the run that reports them all, with their
+/// traces when `traces` ([`tla::Pass`]; without, each [`Found::trace`] is
+/// empty). Each run is held to `budget`: the first one that reaches it ends
+/// the exploration with [`Exploration::over`] set.
 pub fn explore(
     model: &Model,
     dir: &Path,
     checker: &Checker,
     budget: Budget,
+    traces: bool,
 ) -> Result<Exploration, RunError> {
     let name = tla::module_name(model);
     let write = |file: String, text: String| {
@@ -169,11 +167,16 @@ pub fn explore(
             _ => return Ok(result),
         }
     }
-    let Some(outcome) = run_pass(tla::Pass::Report)? else {
+    let pass = if traces {
+        tla::Pass::Report
+    } else {
+        tla::Pass::Events
+    };
+    let Some(outcome) = run_pass(pass)? else {
         return Ok(result);
     };
     // A run stopped by its distinct states printed what it found until then.
-    result.found = found(&outcome.stdout, &tla::trace_vars(model))
+    result.found = found(&outcome.stdout, &tla::trace_vars(model), traces)
         .map_err(|e| RunError(format!("{name}: {e}\n{}", outcome.stdout)))?;
     if probed && result.over.is_none() && result.found.is_empty() {
         return Err(RunError(format!(
@@ -186,8 +189,8 @@ pub fn explore(
 
 /// Every event in the order the checker printed it: each tuple
 /// `<<mark, events, trace>>` holds the events a step was the first to do and
-/// the states from the initial one to that step.
-fn found(stdout: &str, vars: &[String]) -> Result<Vec<Found>, String> {
+/// the states from the initial one to that step (none without `traces`).
+fn found(stdout: &str, vars: &[String], traces: bool) -> Result<Vec<Found>, String> {
     let mark = format!("<<\"{}\"", tla::FOUND_MARK);
     let mut out: Vec<Found> = Vec::new();
     let mut rest = stdout;
@@ -223,8 +226,12 @@ fn found(stdout: &str, vars: &[String]) -> Result<Vec<Found>, String> {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        if trace.is_empty() {
-            return Err("an empty counterexample".into());
+        if trace.is_empty() == traces {
+            return Err(format!(
+                "a counterexample of {} states, {} traces",
+                trace.len(),
+                if traces { "with" } else { "without" }
+            ));
         }
         let trace = Rc::new(trace);
         let events = events_of(events)?;
@@ -515,8 +522,8 @@ mod tests {
                     1,
                 )
                 .replacen(
-                    "    IN /\\ \\/ new = {}",
-                    "    IN /\\ ~TLCGet(2)\n       /\\ \\/ new = {}",
+                    "       IN  /\\ \\/ new = {}",
+                    "       IN  /\\ ~TLCGet(2)\n           /\\ \\/ new = {}",
                     1,
                 )
                 .replacen(
@@ -536,7 +543,7 @@ mod tests {
             )
             .unwrap();
             let out = run(checker, dir, &name, far()).unwrap_or_else(|e| panic!("{e}"));
-            let new = found(&out.stdout, &tla::trace_vars(model)).unwrap();
+            let new = found(&out.stdout, &tla::trace_vars(model), true).unwrap();
             if new.is_empty() {
                 return seen;
             }
@@ -602,7 +609,8 @@ mod tests {
                     rows,
                 );
                 m.symmetry = slice.symmetry;
-                let once = explore(&m, &dir, &checker, budget()).unwrap_or_else(|e| panic!("{e}"));
+                let once =
+                    explore(&m, &dir, &checker, budget(), true).unwrap_or_else(|e| panic!("{e}"));
                 let looped = explore_loop(&m, &dir, &checker);
                 assert_eq!(
                     by_event(&once.found),
