@@ -279,7 +279,10 @@ impl Framework for Container {
     fn may_declare_module(&self, _: &[oxc_ast::ast::Argument<'_>]) -> bool {
         false
     }
-    fn is_module_decorator(&self, _: &str, _: &str) -> bool {
+    fn is_metadata_decorator(&self, _: &str, _: &str) -> bool {
+        false
+    }
+    fn writes_container_metadata(&self, _: &str, _: &str, _: Option<&str>) -> bool {
         false
     }
     fn is_lazy_reference(&self, _: &str) -> bool {
@@ -1557,5 +1560,77 @@ export class FakeModule {}
 export class SweepModule {}
 "#;
     let body = sweeper_run("symbol-for", app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn a_factory_that_is_a_static_member_leaves_the_graph_incomplete() {
+    let app = format!(
+        "{APP_HEAD}
+import {{ PrismaClient }} from '@prisma/client';
+
+export class Factories {{
+  static make() {{
+    return new Sweeper(new ArchivingRepo(new PrismaClient()));
+  }}
+}}
+
+@Module({{ providers: [Sweeper, {{ provide: Repo, useClass: CancellingRepo }}, {{ provide: 'ARCHIVER', useFactory: Factories.make }}] }})
+export class AppModule {{}}
+"
+    );
+    let body = sweeper_run("static-factory", &app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn an_injection_decorator_applied_by_hand_leaves_the_graph_incomplete() {
+    let app = r#"import { Inject, Module } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
+import { ArchivingRepo, CancellingRepo, Repo } from './repos.js';
+
+export function Archiving(): ClassDecorator {
+  return (target) => {
+    Inject('ARCH')(target, undefined as never, 0);
+  };
+}
+
+@Archiving()
+export class Sweeper {
+  constructor(private readonly repo: Repo) {}
+
+  @Cron('* * * * *')
+  async run(id: string) {
+    await this.repo.close(id);
+  }
+}
+
+@Module({ providers: [Sweeper, { provide: Repo, useClass: CancellingRepo }, { provide: 'ARCH', useClass: ArchivingRepo }] })
+export class AppModule {}
+"#;
+    let body = sweeper_run("inject-by-hand", app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn module_metadata_written_by_reflection_leaves_the_graph_incomplete() {
+    let app = format!(
+        "{APP_HEAD}
+export function ExportsRepo(): ClassDecorator {{
+  return (t) => Reflect.defineMetadata('exports', [Repo], t);
+}}
+
+@ExportsRepo()
+@Module({{ providers: [{{ provide: Repo, useClass: ArchivingRepo }}] }})
+export class ArchModule {{}}
+
+@Module({{ providers: [{{ provide: Repo, useClass: CancellingRepo }}], exports: [Repo] }})
+export class CancelModule {{}}
+
+@Module({{ imports: [ArchModule, CancelModule], providers: [Sweeper] }})
+export class SweepModule {{}}
+"
+    );
+    let body = sweeper_run("reflect-exports", &app);
     assert!(only_havoc(&body), "{body:#}");
 }

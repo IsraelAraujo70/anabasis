@@ -250,8 +250,20 @@ impl Framework for NestJs {
         })
     }
 
-    fn is_module_decorator(&self, package: &str, name: &str) -> bool {
-        package == "@nestjs/common" && name == "Module"
+    fn is_metadata_decorator(&self, package: &str, name: &str) -> bool {
+        package == "@nestjs/common" && matches!(name, "Module" | "Inject")
+    }
+
+    fn writes_container_metadata(&self, package: &str, name: &str, key: Option<&str>) -> bool {
+        if package != "@nestjs/common" || name != "SetMetadata" {
+            return false;
+        }
+        match key {
+            None => true,
+            Some(k) => {
+                k.contains(':') || matches!(k, "imports" | "exports" | "providers" | "controllers")
+            }
+        }
     }
 
     fn is_lazy_reference(&self, name: &str) -> bool {

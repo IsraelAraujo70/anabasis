@@ -364,7 +364,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 continue;
             };
             match self.p.files[f].semantic.symbol_declaration(s).kind() {
-                AstKind::Class(_) => out.push(Token::Class { file: f, symbol: s }),
+                // `new X(...)` builds X; any other use (`X.make`, a static
+                // member) may run code that builds anything.
+                AstKind::Class(_) => {
+                    let node = scoping.get_reference(r).node_id();
+                    let nodes = self.p.files[file].semantic.nodes();
+                    let span = oxc_span::GetSpan::span(&nodes.kind(node));
+                    let built_by_new = matches!(nodes.kind(nodes.parent_id(node)),
+                        AstKind::NewExpression(n) if oxc_span::GetSpan::span(&n.callee) == span);
+                    if !built_by_new {
+                        return None;
+                    }
+                    out.push(Token::Class { file: f, symbol: s });
+                }
                 AstKind::Function(_) => return None,
                 // A constant may hold instances built ahead (`new Marker(new
                 // Repo())`): the code may hand any of them out.
@@ -410,14 +422,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         let Some(symbol) = reference.symbol_id() else {
                             continue;
                         };
-                        // The module decorator itself, used other than as one.
-                        if self.is_module_decorator(file, symbol)
+                        // A container decorator (`Module`, `Inject`) used
+                        // other than directly as one writes metadata the
+                        // graph does not read.
+                        if self.is_metadata_decorator(file, symbol)
                             && !self.decorates_directly(file, node.id())
                         {
                             graph.incomplete.push((
                                 file,
                                 id.span,
-                                "a module decorator used other than on a class".into(),
+                                "a container decorator used other than directly".into(),
                             ));
                             continue;
                         }
@@ -474,6 +488,28 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             file,
                             prop.span,
                             "a provider declared outside a module decorator".into(),
+                        ));
+                    }
+                    // Reflection writing what the container reads.
+                    AstKind::StaticMemberExpression(m)
+                        if m.object.is_specific_id("Reflect")
+                            && self.symbol_free(file, &m.object)
+                            && matches!(
+                                m.property.name.as_str(),
+                                "defineMetadata" | "metadata" | "decorate"
+                            ) =>
+                    {
+                        graph.incomplete.push((
+                            file,
+                            m.span,
+                            "metadata written by reflection".into(),
+                        ));
+                    }
+                    AstKind::CallExpression(call) if self.writes_metadata(file, call) => {
+                        graph.incomplete.push((
+                            file,
+                            call.span,
+                            "metadata the container reads written by a call".into(),
                         ));
                     }
                     // `require(...)` and `import(...)`: modules the
@@ -566,6 +602,34 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
+    /// Whether a call writes metadata the container reads, per the framework
+    /// adapter (`SetMetadata('exports', ...)`).
+    fn writes_metadata(&self, file: FileId, call: &oxc_ast::ast::CallExpression<'a>) -> bool {
+        let Expression::Identifier(id) = strip_parens(&call.callee) else {
+            return false;
+        };
+        let scoping = self.p.files[file].semantic.scoping();
+        let Some(symbol) = id
+            .reference_id
+            .get()
+            .and_then(|r| scoping.get_reference(r).symbol_id())
+        else {
+            return false;
+        };
+        let Some(import) = self.p.files[file].imports.get(&symbol) else {
+            return false;
+        };
+        let crate::project::ImportName::Named(name) = &import.name else {
+            return false;
+        };
+        let key = match call.arguments.first() {
+            Some(oxc_ast::ast::Argument::StringLiteral(s)) => s.value.as_str(),
+            _ => None,
+        };
+        self.framework
+            .writes_container_metadata(&import.specifier, name, key)
+    }
+
     /// Whether an identifier expression names a global (no binding).
     fn symbol_free(&self, file: FileId, e: &Expression<'a>) -> bool {
         let Expression::Identifier(id) = e else {
@@ -582,14 +646,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// Whether the symbol is the framework's module decorator, imported.
-    fn is_module_decorator(&self, file: FileId, symbol: oxc_semantic::SymbolId) -> bool {
+    fn is_metadata_decorator(&self, file: FileId, symbol: oxc_semantic::SymbolId) -> bool {
         self.p.files[file]
             .imports
             .get(&symbol)
             .is_some_and(|import| {
                 self.p.resolve(file, &import.specifier).is_none()
                     && matches!(&import.name, crate::project::ImportName::Named(n)
-                        if self.framework.is_module_decorator(&import.specifier, n))
+                        if self.framework.is_metadata_decorator(&import.specifier, n))
             })
     }
 

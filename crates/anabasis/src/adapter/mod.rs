@@ -135,8 +135,15 @@ pub trait Framework {
     /// the module decorator): then the graph may miss its bindings.
     fn may_declare_module(&self, args: &[Argument<'_>]) -> bool;
 
-    /// Whether `name`, imported from `package`, is the module decorator.
-    fn is_module_decorator(&self, package: &str, name: &str) -> bool;
+    /// Whether `name`, imported from `package`, is a decorator the container
+    /// reads its graph from (NestJS: `Module`, `Inject`): used other than
+    /// directly as a decorator, it writes metadata the graph does not see.
+    fn is_metadata_decorator(&self, package: &str, name: &str) -> bool;
+
+    /// Whether a call of `name` imported from `package`, with metadata key
+    /// `key` (`None` when not a literal), may write what the container reads
+    /// (NestJS: `SetMetadata('exports', ...)`).
+    fn writes_container_metadata(&self, package: &str, name: &str, key: Option<&str>) -> bool;
 
     /// Whether a call of `name` is the framework's lazy reference to a class
     /// (NestJS: `forwardRef(() => X)`), which its metadata reads through.
