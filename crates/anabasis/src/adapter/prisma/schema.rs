@@ -27,6 +27,9 @@ pub struct Schema {
     pub generator_outputs: Vec<String>,
     /// `provider` of each `datasource` block, with its line.
     pub datasource_providers: Vec<(String, u32)>,
+    /// `relationMode = "prisma"`: the database has no foreign keys, so a
+    /// required relation does not prove the related row exists.
+    pub emulated_relations: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +152,7 @@ pub fn parse(text: &str) -> Result<Schema, SchemaError> {
         models: Vec::new(),
         generator_outputs: Vec::new(),
         datasource_providers: Vec::new(),
+        emulated_relations: false,
     };
     let mut open: Option<(Block, u32)> = None;
     for (index, raw) in text.lines().enumerate() {
@@ -230,12 +234,14 @@ pub fn parse(text: &str) -> Result<Schema, SchemaError> {
             }
             Block::Datasource => {
                 let mut kv = trimmed.splitn(2, '=');
-                if let (Some(key), Some(value)) = (kv.next(), kv.next())
-                    && key.trim() == "provider"
-                {
+                if let (Some(key), Some(value)) = (kv.next(), kv.next()) {
                     let value = value.trim();
-                    let provider = unquote(value).unwrap_or_else(|| value.to_owned());
-                    schema.datasource_providers.push((provider, line_no));
+                    let value = unquote(value).unwrap_or_else(|| value.to_owned());
+                    match key.trim() {
+                        "provider" => schema.datasource_providers.push((value, line_no)),
+                        "relationMode" => schema.emulated_relations |= value == "prisma",
+                        _ => {}
+                    }
                 }
             }
             Block::Other => {}
