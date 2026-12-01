@@ -1,0 +1,15 @@
+# Field test: written before the first check, from the enum names and
+# Stripe's semantics, not tuned to the results (see docs/field-report.md).
+
+[entities.Payment]
+terminal = ["refund", "deleted"]
+
+[entities.RecurringDonation]
+# Stripe: a canceled or incomplete_expired subscription never comes back.
+terminal = ["canceled", "incompleteExpired"]
+
+[entities.Transfer]
+terminal = ["succeeded", "cancelled", "declined", "invalid"]
+
+[entities.Withdrawal]
+terminal = ["succeeded", "cancelled", "declined", "invalid"]

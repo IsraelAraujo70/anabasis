@@ -1,0 +1,32 @@
+# Field test: written before the first check, from the enum names, not
+# tuned to the results (see docs/field-report.md).
+
+[entities.Invoice]
+terminal = ["paid"]
+
+[entities.PaymentLink]
+terminal = ["PAID", "EXPIRED", "CANCELLED"]
+
+[entities.Quotation]
+terminal = ["converted"]
+
+[entities.SalesOrder]
+terminal = ["fulfilled", "cancelled"]
+
+[entities.CreditNote]
+terminal = ["applied", "cancelled"]
+
+[entities.PurchaseOrder]
+terminal = ["received", "cancelled"]
+
+[entities.Payroll]
+terminal = ["paid"]
+
+[entities.DeleteRequest]
+terminal = ["completed", "rejected", "canceled"]
+
+[entities.MarketplaceOrder]
+terminal = ["delivered", "cancelled", "returned"]
+
+[entities.MeteraiRequest]
+terminal = ["stamped"]
