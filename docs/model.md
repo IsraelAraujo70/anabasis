@@ -164,6 +164,72 @@ feature to one that allows at least every behaviour it has
   guarded: the report shows those violations at its location, with the reason
   in "not covered".
 
+## Havoc-only processes
+
+A process the extractor cannot follow at all is only havocs: on a large
+project, hundreds of them (#101). Each would run as its own N instances, and
+every action names every process's variable, so the module grew with their
+number squared (930 MB with 427 of them). Instead the processes of a model
+that are havoc-only and of the same shape run as one of them.
+
+**What a havoc-only process is** (`model::havoc_only`). In the model:
+
+- every statement is a havoc (of the row, of a count, of the outbox),
+  outside a transaction, with no generated id or `set_later` field to wait
+  for;
+- every step only runs statements: no test, transaction end, loop, input or
+  provider word in it;
+- every step it can take from any point, it can also take from idle,
+  ending idle (the same statement and the same outcomes).
+
+Two such processes have the same shape when their statements (kind, and
+whether on the related row), steps and local fields are equal: they differ
+only in their names and places. A lease's model collapses nothing (a havoc
+may take the lease for the run it is in, so the run's identity matters),
+and neither does `conform` (a trace names every process).
+
+**The one process and its places.** The first process of each shape
+stays. Each of its statements carries the places of the matching statement
+in every process of that shape (`Stmt::places`), and its events are raised
+under a token that `Places(at)` in the module turns into all of them:
+the step's `event` is `Expand` of its events, one at each place, and
+`Report` prints each the first time a step does it. So a violation of
+the separate processes is still reported at each of their places. Its
+trace is the collapsed process's, with the last step shown as the process
+whose place the event is at; the report has a note listing the processes
+that ran as another one.
+
+**Why it keeps every behaviour, and adds none.** Write M for the model with
+the processes P1..Pn of one shape, M' for the model where only P1 runs.
+
+- *M' has every behaviour of M.* A step of a havoc-only process reads and
+  writes only shared variables and its own run's `pc` and `known`; outside
+  a transaction and with no lease it never reads which run it is (`me`: its
+  test `atomic \in {NONE, me}` is `atomic = NONE`, since such a run never
+  opens a `Serializable` transaction), and
+  `pc` only decides which steps it may take. Replace each step of a run of
+  any Pi at its j-th statement by the step of a run of P1 that goes from
+  idle to idle at its j-th statement: it exists (third rule above, and P1
+  has Pi's steps), it is enabled whenever Pi's was (an idle run of P1 is
+  always there: those steps leave P1's runs idle, and the guard is on shared
+  variables only), and it makes the same change to shared variables with
+  the same event, raised at Pi's place too. The other processes see the same
+  states, so the rest of the behaviour follows unchanged. How many runs of
+  havoc-only processes are in progress at once makes no difference: such a
+  run holds no lock, no lease and no uncommitted write.
+- *M has every behaviour of M'* (no new false alarm). A behaviour of M' is
+  one of M where P1 takes the same steps; an event the last step raises at
+  Pi's place is the event of the same step taken instead by a run of Pi
+  from idle to idle (Pi has not run, so all its runs are idle), which by the
+  same argument changes the same shared variables.
+
+The state counts change (fewer runs), and so does the line of the report
+that says where the states grew; the verdicts, places and transitions do
+not. `tests/model.rs` checks that the model does not grow with the number
+of havoc-only processes and that each is reported at its place, with a
+trace ending in it, on everystate and TLC (seen failing without the
+collapse: 54 states with 2 such processes, 4,374 with 6).
+
 ## Loops
 
 A `for_each` runs its body any number of times. When it walks a `read_many` of
@@ -1104,6 +1170,32 @@ cores (49.6 s / 4 = 12.4 s), so 14.7 s is 3.7 times faster, under the
 49.6 s): one run per model instead of one per event. On the GitHub runner
 those four models take about 26 s each when they run together, against 10 s
 in the sandbox.
+
+`check --entity X` builds only the slices and models of the entities it
+names (#101); the others are listed as not selected without being
+compiled. On the synthetic project plus K routes that each call a stored
+procedure through raw SQL (K havoc-only processes that reach every entity,
+the shape #101 met on a real monorepo), `check --entity Payment`, release
+builds, 5 runs per side interleaved, 8 vCPU sandbox (load 1 to 5). Both
+sides were measured before #91 (one checker run per model, models side by
+side) reached main; #91 changes the times, which were not measured again:
+
+| K | Before (main): time, peak memory, verdicts | After: time, peak memory, verdicts |
+|---|---|---|
+| 0 | 0.7 s, 86 MB, all | 0.5 s, 84 MB, all, the same |
+| 8 | 100.2 s (100.1–100.2), 145 MB, none: every model too large | 18.7 s (18.3–20.4), 85 MB, all |
+| 427 | 101.9 s (101.7–102.9), 1,934 MB (1,925–1,946), none: too large | 19.9 s (18.6–20.7), 157 MB (156–157), all |
+
+Peak memory is the sum of the resident sizes of `anabasis` and its checker,
+sampled every 50 ms. Before, each model of Payment was 5.8 MB of TLA+ with
+427 processes (every action names every process's variable): the checker
+had not finished its initial states when the 60 s budget killed it, and
+the check stopped at the 100 s total. After, the models are 28 to 57 KB,
+the same for any K from 1 up; the time is the model of
+`payment-done-is-empty` (3 checker runs, 810 states, 18 s), which a single
+havoc process already makes that slow. With a budget large enough for main
+to finish (K = 2 and 3), both sides report the same verdicts, places and
+transitions; main explores 3^K times the states.
 
 ## Checking again only what changed
 

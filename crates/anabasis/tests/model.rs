@@ -2,6 +2,8 @@
 //! the corpus does not pin down on its own (`docs/model.md`). Each asserts a
 //! verdict the rule decides, so a test fails when the rule stops holding.
 
+use std::collections::BTreeSet;
+
 use anabasis::check::{self, Checker, Finding, Options, Promise, Report, Verdict};
 use anabasis::ir::Ir;
 use serde_json::{Value, json};
@@ -331,6 +333,124 @@ fn havoc_may_break_every_transition_promise_where_it_is() {
         );
     }
     assert_eq!(report.verdict(Promise::NoDeadState), Verdict::Holds);
+}
+
+/// `n` processes that only run code the extractor cannot follow on `Doc`,
+/// at lines 100, 110, ..., next to a create and a guarded close.
+fn havoc_only_ir(n: u32) -> Ir {
+    let mut processes = vec![
+        process("Doc.create", 1, vec![create(2)]),
+        process(
+            "Doc.close",
+            3,
+            vec![write(by_id("id"), json!({"in": ["OPEN"]}), "DONE", 4)],
+        ),
+    ];
+    for i in 0..n {
+        let line = 100 + 10 * i;
+        processes.push(process(
+            &format!("Legacy.run{i}"),
+            line,
+            vec![json!({"op": "havoc", "entity": "Doc", "at": at(line + 1)})],
+        ));
+    }
+    ir(&["id"], processes)
+}
+
+/// The havoc-only processes of a model run as one (`docs/model.md`,
+/// "Havoc-only processes"): the model does not grow with their number, and
+/// every one of them is still reported where it is, with a trace that ends
+/// in it. Seen failing without the collapse: the states and the module grew
+/// with every process.
+#[test]
+fn havoc_only_processes_do_not_grow_the_model() {
+    let size = |n: u32| {
+        let dir =
+            std::env::temp_dir().join(format!("anabasis-havoc-only-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let report = check::check(
+            &havoc_only_ir(n),
+            &Options {
+                checker: Checker::everystate(),
+                instances: check::DEFAULT_INSTANCES,
+                values: check::DEFAULT_VALUES,
+                rows: check::DEFAULT_ROWS,
+                symmetry: check::DEFAULT_SYMMETRY,
+                budget: check::Budget::HOUR,
+                out: Some(dir.clone()),
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let module = std::fs::read_to_string(dir.join("Anabasis_Doc.tla")).expect("the module");
+        let _ = std::fs::remove_dir_all(&dir);
+        (
+            report.entities[0].states,
+            report.entities[0].processes,
+            module.len(),
+        )
+    };
+    let (few, many) = (size(2), size(6));
+    assert_eq!((few.0, few.1), (many.0, many.1), "states and processes");
+    // Only the list of places grows: one location per process.
+    let per_process = (many.2 - few.2) / 4;
+    assert!(
+        per_process < 40,
+        "{per_process} bytes of module per process"
+    );
+
+    // Every place is still reported, on both checkers, each with a trace
+    // whose last step is that process at that place.
+    let report = check(&havoc_only_ir(5));
+    let lines: BTreeSet<u32> = offending(&report, Promise::NoStaleTransition)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect();
+    assert_eq!(lines, BTreeSet::from([101, 111, 121, 131, 141]));
+    assert_eq!(report.verdict(Promise::TerminalIsFinal), Verdict::Violated);
+    for p in &report.entities[0].promises {
+        for f in &p.findings {
+            if let Finding::Write {
+                at, transitions, ..
+            } = f
+            {
+                for t in transitions {
+                    let last = t.trace.last().expect("a step");
+                    assert_eq!(
+                        (last.at.line, last.process.as_str()),
+                        (
+                            at.line,
+                            format!("Legacy.run{}", (at.line - 101) / 10).as_str()
+                        ),
+                        "{}",
+                        check::report::render(&report)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The same for a user promise: every havoc-only process breaks it where
+/// it is.
+#[test]
+fn havoc_only_processes_each_break_a_user_promise() {
+    let mut processes = vec![process("Acct.open", 1, vec![acct_create(json!(0), 2)])];
+    for i in 0..4u32 {
+        let line = 100 + 10 * i;
+        processes.push(process(
+            &format!("Acct.legacy{i}"),
+            line,
+            vec![json!({"op": "havoc", "entity": "Acct", "at": at(line + 1)})],
+        ));
+    }
+    let (report, s) = user_check(&acct(vec![floor("bal-floor", 0)], processes));
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Violated, vec![101, 111, 121, 131]),
+        "{}",
+        check::report::render(&report)
+    );
+    assert_eq!(report.promises[0].slice.by_process.len(), 2);
 }
 
 /// A lock on a row that does not exist yet locks nothing. With an id made at

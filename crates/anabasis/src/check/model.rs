@@ -195,6 +195,9 @@ pub struct Model {
     /// For a promise that reads the row's related row (`j.queue.status`):
     /// that row, `par`, held next to the tracked one.
     pub parent: Option<ParentModel>,
+    /// The havoc-only processes the model runs as another one
+    /// ([`Model::collapse_havoc`]).
+    pub collapsed: Vec<String>,
 }
 
 /// The row a promise reads through a foreign key of the tracked row: the
@@ -235,6 +238,92 @@ impl Model {
     pub fn tracked(&self) -> Vec<&String> {
         self.nums.iter().chain(&self.refs).collect()
     }
+
+    /// Runs the havoc-only processes of the same shape as one: the first
+    /// stays, and each of its statements stands for the matching statement
+    /// of every other one ([`Stmt::places`]), which leaves the model. Why
+    /// that keeps every behaviour is in `docs/model.md` ("Havoc-only
+    /// processes"). Not for a lease's model, where a havoc may take the
+    /// lease for the run it is in, nor for `conform`, whose traces name
+    /// every process.
+    pub fn collapse_havoc(&mut self) {
+        if self.lease.is_some() {
+            return;
+        }
+        let mut shapes: BTreeMap<String, usize> = BTreeMap::new();
+        let mut procs: Vec<Proc> = Vec::with_capacity(self.procs.len());
+        for mut proc in std::mem::take(&mut self.procs) {
+            let place = |s: &Stmt| Place {
+                process: proc.id.clone(),
+                at: s.at.clone(),
+                via: s.via.clone(),
+            };
+            let Some(shape) = havoc_only(&proc) else {
+                procs.push(proc);
+                continue;
+            };
+            match shapes.get(&shape) {
+                Some(&i) => {
+                    for (kept, s) in procs[i].stmts.iter_mut().zip(&proc.stmts) {
+                        kept.places.push(place(s));
+                    }
+                    self.collapsed.push(proc.id.clone());
+                }
+                None => {
+                    let places: Vec<Place> = proc.stmts.iter().map(place).collect();
+                    for (s, p) in proc.stmts.iter_mut().zip(places) {
+                        s.places = vec![p];
+                    }
+                    shapes.insert(shape, procs.len());
+                    procs.push(proc);
+                }
+            }
+        }
+        // A process that stands for no other one stays as it was.
+        for proc in &mut procs {
+            if proc.stmts.iter().all(|s| s.places.len() < 2) {
+                proc.stmts.iter_mut().for_each(|s| s.places.clear());
+            }
+        }
+        self.procs = procs;
+    }
+}
+
+/// The shape of a havoc-only process, without its places; `None` for any
+/// other process. A havoc-only process has only havocs outside a
+/// transaction, its steps only run them (no test, transaction end, loop,
+/// input or provider), and every step it can take from anywhere it can also
+/// take from idle and end idle: then a run of it never needs a state of its
+/// own to do what another run does. Two processes of the same shape have the
+/// same steps, with the same effects.
+fn havoc_only(proc: &Proc) -> Option<String> {
+    let havocs = proc.stmts.iter().all(|s| {
+        matches!(
+            s.kind,
+            StmtKind::Havoc | StmtKind::CountHavoc { .. } | StmtKind::MsgHavoc
+        ) && !s.in_tx
+            && !s.atomic
+            && !s.needs_born
+            && s.needs_set.is_none()
+    });
+    let only_runs = |a: &Action| a.micro.iter().all(|m| matches!(m, Micro::Run { .. }));
+    let micro = |a: &Action| format!("{:?}", a.micro);
+    let from_idle = |a: &Action| {
+        proc.actions
+            .iter()
+            .any(|b| b.from.is_none() && b.to.is_none() && b.stmt == a.stmt && micro(b) == micro(a))
+    };
+    let steps =
+        !proc.actions.is_empty() && proc.actions.iter().all(|a| only_runs(a) && from_idle(a));
+    (havocs && steps).then(|| {
+        let stmts: Vec<_> = proc.stmts.iter().map(|s| (&s.kind, s.parent)).collect();
+        let actions: Vec<_> = proc
+            .actions
+            .iter()
+            .map(|a| (a.id, a.from, a.stmt, &a.micro, a.to, &a.resets))
+            .collect();
+        format!("{stmts:?} {:?} {actions:?}", proc.fields)
+    })
 }
 
 pub struct Proc {
@@ -323,6 +412,19 @@ pub struct Stmt {
     /// On the related row `par` (`Model::parent`), not on a row of the
     /// entity.
     pub parent: bool,
+    /// For a statement of a process the model runs for several havoc-only
+    /// ones ([`Model::collapse_havoc`]): every place it stands for, its own
+    /// first. Empty otherwise.
+    pub places: Vec<Place>,
+}
+
+/// A statement of a havoc-only process that another one stands for in the
+/// model: where it is, and in which process.
+#[derive(Debug, Clone)]
+pub struct Place {
+    pub process: String,
+    pub at: Loc,
+    pub via: Vec<Loc>,
 }
 
 impl Stmt {
@@ -1248,6 +1350,7 @@ fn compile_with(
         },
         marks: marks_or_msgs.0,
         counters,
+        collapsed: Vec::new(),
     }
 }
 
@@ -2689,6 +2792,7 @@ impl<'m> ProcCompiler<'m> {
             needs_born: false,
             needs_set: None,
             parent: false,
+            places: Vec::new(),
         })
     }
 
@@ -3704,6 +3808,7 @@ impl<'m> ProcCompiler<'m> {
                             needs_born: false,
                             needs_set: None,
                             parent: false,
+                            places: Vec::new(),
                         });
                         let stmt = self.stmts.len() - 1;
                         end = self.add(G::Stmt { stmt, next: end });

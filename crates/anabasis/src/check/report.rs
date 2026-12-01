@@ -488,6 +488,26 @@ pub struct SliceSize {
     pub left_out: usize,
 }
 
+/// What the model ran as another process: havoc-only processes of the same
+/// shape (`docs/model.md`, "Havoc-only processes").
+fn collapsed_note(model: &Model) -> Vec<String> {
+    if model.collapsed.is_empty() {
+        return Vec::new();
+    }
+    const SHOWN: usize = 5;
+    let mut names = model.collapsed[..model.collapsed.len().min(SHOWN)].join(", ");
+    if model.collapsed.len() > SHOWN {
+        names.push_str(&format!(" and {} more", model.collapsed.len() - SHOWN));
+    }
+    let (n, them) = match model.collapsed.len() {
+        1 => ("1 process".to_owned(), "runs"),
+        n => (format!("{n} processes"), "run"),
+    };
+    vec![format!(
+        "{n} whose statements are all havocs (code anabasis cannot follow, or rows tied to this one that it cannot count) {them} as another of the same shape, which takes every step any of them can: {names}"
+    )]
+}
+
 /// One step of a counterexample.
 #[derive(Debug, Clone, Serialize)]
 pub struct Step {
@@ -506,7 +526,7 @@ pub fn entity_report(
     unguarded: &[Loc],
     elapsed: Duration,
 ) -> EntityReport {
-    let mut notes = Vec::new();
+    let mut notes = collapsed_note(model);
     if !model.starts_absent {
         notes.push(format!(
             "nothing in the code creates {}: the row may start in any status",
@@ -550,7 +570,7 @@ pub fn entity_report(
                         from: f.event.from.clone(),
                         to: f.event.to.clone(),
                         baseline: None,
-                        trace: translate(model, &f.trace, &f.event.to),
+                        trace: translate(model, &f.trace, &f.event.to, &f.event.at),
                     })
                     .collect();
                 transitions.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
@@ -683,7 +703,7 @@ pub fn promise_report(
     refinements: Vec<Refinement>,
     elapsed: Duration,
 ) -> UserReport {
-    let mut notes = Vec::new();
+    let mut notes = collapsed_note(model);
     if !model.starts_absent {
         notes.push(format!(
             "nothing in the code creates {}: the row may start with any values that keep the promise",
@@ -730,7 +750,7 @@ pub fn promise_report(
                         at: parse_loc(&found.event.at),
                         function: None,
                         baseline: None,
-                        trace: translate(model, &found.trace, "-"),
+                        trace: translate(model, &found.trace, "-", &found.event.at),
                     });
             }
             EventKind::Bound if found.event.from == "messages" => {
@@ -1029,7 +1049,7 @@ fn stamp_text(
 /// A counterexample, step by step, in the code's words. `last_to` is the
 /// status the last step wrote (the event's), which a rollback in the same
 /// step hides from the state after it.
-pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step> {
+pub fn translate(model: &Model, trace: &[TraceState], last_to: &str, last_at: &str) -> Vec<Step> {
     let steps_total = trace.len().saturating_sub(1);
     let mut steps = Vec::new();
     if let Some(first) = trace.first()
@@ -1262,11 +1282,21 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
                 _ => {}
             }
         }
+        // A step of a process that stands for several havoc-only ones is
+        // shown as the one that raised the event, when it did: any of them
+        // could have taken the step (`docs/model.md`).
+        let place = (i + 1 == steps_total)
+            .then(|| stmt.places.iter().find(|p| p.at.to_string() == last_at))
+            .flatten();
+        let (process, at, via) = match place {
+            Some(p) => (p.process.clone(), p.at.clone(), p.via.clone()),
+            None => (proc.id.clone(), stmt.at.clone(), stmt.via.clone()),
+        };
         steps.push(Step {
-            process: proc.id.clone(),
+            process,
             run: k,
-            at: stmt.at.clone(),
-            via: stmt.via.clone(),
+            at,
+            via,
             what,
         });
     }
