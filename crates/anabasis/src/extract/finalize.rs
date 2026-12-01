@@ -120,6 +120,12 @@ fn prune(ops: Vec<IOp>, after: bool, in_tx: bool, refs: &HashSet<BindId>) -> (Ve
                 }
             }
             IOp::LockRow { .. } | IOp::LockKey { .. } => out.push(op),
+            // An answer nothing tests changes no step.
+            IOp::Ask { bind, .. } => {
+                if refs.contains(&bind) {
+                    out.push(op);
+                }
+            }
             IOp::Throw { .. } => {
                 if after || in_tx {
                     out.push(op);
@@ -318,6 +324,9 @@ impl Render<'_> {
                     self.name_defs(body);
                 }
                 IOp::Tx { body, .. } => self.name_defs(body),
+                IOp::Ask { bind, .. } => {
+                    self.name(*bind);
+                }
                 _ => {}
             }
         }
@@ -490,13 +499,9 @@ impl Render<'_> {
                         (f.clone(), u)
                     })
                     .collect(),
-                // Only the fields that are still set-later once the whole
-                // project is read.
-                sets: sets
-                    .iter()
-                    .filter(|f| self.ents[*entity].set_later.contains(*f))
-                    .cloned()
-                    .collect(),
+                // Filtered against the final `set_later` once every process
+                // is read (`extract`).
+                sets: sets.clone(),
                 on_no_match: *on_no_match,
                 bind: self.refs.contains(bind).then(|| self.name(*bind)),
                 at: site.at.clone(),
@@ -560,6 +565,18 @@ impl Render<'_> {
             },
             IOp::Havoc { entity, site } => Op::Havoc {
                 entity: ent(entity),
+                at: site.at.clone(),
+                via: site.via.clone(),
+            },
+            IOp::Ask {
+                provider,
+                row,
+                bind,
+                site,
+            } => Op::Ask {
+                provider: provider.clone(),
+                row: self.row(row),
+                bind: self.name(*bind),
                 at: site.at.clone(),
                 via: site.via.clone(),
             },
@@ -627,6 +644,15 @@ impl Render<'_> {
                 }
             }
             ICond::Matched(bind) => Cond::Matched(self.name(*bind)),
+            ICond::Outcome {
+                value,
+                negated,
+                outcomes,
+            } => Cond::Outcome {
+                value: self.render_name(value),
+                negated: *negated,
+                outcomes: outcomes.clone(),
+            },
             ICond::Cmp { left, op, right } => Cond::Cmp {
                 left: self.val(left),
                 op: *op,
@@ -651,6 +677,15 @@ fn nnf(cond: ICond, negated: bool) -> ICond {
             bind,
             negated: n ^ negated,
             states,
+        },
+        ICond::Outcome {
+            value,
+            negated: n,
+            outcomes,
+        } => ICond::Outcome {
+            value,
+            negated: n ^ negated,
+            outcomes,
         },
         ICond::Matched(bind) if negated => ICond::Matched(bind).not(),
         ICond::Matched(bind) => ICond::Matched(bind),

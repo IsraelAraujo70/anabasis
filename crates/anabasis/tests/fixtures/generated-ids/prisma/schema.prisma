@@ -103,3 +103,11 @@ model Transfer {
   providerRef String? @unique
   status      Status  @default(OPEN)
 }
+
+// Given a value by an update, but also looked up by `updateMany`, where an
+// input that is null finds the rows that have none.
+model Receipt {
+  id          String  @id @default(uuid())
+  providerRef String? @unique
+  status      Status  @default(OPEN)
+}

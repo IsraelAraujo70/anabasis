@@ -91,4 +91,19 @@ export class RowsController {
     await this.prisma.transfer.create({ data: {} });
     await this.prisma.$executeRaw`UPDATE "Transfer" SET "providerRef" = ${body.ref}`;
   }
+
+  @Post('receipts')
+  createReceipt() {
+    return this.prisma.receipt.create({ data: {} });
+  }
+
+  @Post('receipts/:id/sent')
+  sentReceipt(@Param('id') id: string, @Body() body: { ref: string }) {
+    return this.prisma.receipt.update({ where: { id }, data: { providerRef: body.ref } });
+  }
+
+  @Post('receipts/settled')
+  settledReceipt(@Body() body: { ref: string }) {
+    return this.prisma.receipt.updateMany({ where: { providerRef: body.ref }, data: { status: 'CLOSED' } });
+  }
 }

@@ -132,6 +132,15 @@ fn the_ir_carries_its_version() {
         0,
     );
     let keys = opens_with_version(&keys, "ir");
+    // 39: a provider, a callback, a call that asks it, tests of what it said.
+    let provider = run(
+        &[
+            "extract".as_ref(),
+            corpus("39-payment-honest-provider", "buggy").as_os_str(),
+        ],
+        0,
+    );
+    let provider = opens_with_version(&provider, "ir");
     // 20, 21, 24: a compare-and-set, a field only a write sets, an enum field.
     let precise: Vec<Value> = [
         "20-order-cas-webhook",
@@ -144,7 +153,7 @@ fn the_ir_carries_its_version() {
         opens_with_version(&text, "ir")
     })
     .collect();
-    let mut docs = vec![ir, wallet, keys];
+    let mut docs = vec![ir, wallet, keys, provider];
     docs.extend(precise);
     same_shape("ir", &docs);
 }

@@ -45,6 +45,7 @@ fn only_ids_no_create_can_set_are_generated() {
         ("Charge", vec!["id"]),
         ("Refund", vec!["id"]),
         ("Transfer", vec!["id"]),
+        ("Receipt", vec!["id"]),
     ]
     .into();
     assert_eq!(got, want);
@@ -70,19 +71,23 @@ fn only_fields_nothing_but_a_write_gives_a_value_are_set_later() {
         })
         .collect();
     // Order's `ref` is required, Refund's is set by a create, Transfer's by
-    // raw SQL; only Charge's is given by an update alone.
+    // raw SQL, Receipt's is looked up by `updateMany` (a null input finds the
+    // rows with none); only Charge's is given by an update alone.
     let want: BTreeMap<&str, Vec<&str>> = [("Charge", vec!["providerRef"])].into();
     assert_eq!(got, want);
-    let sets: Vec<Vec<String>> = ir
-        .processes
-        .iter()
-        .flat_map(|p| &p.body)
-        .filter_map(|op| match op {
-            anabasis::ir::Op::Write { entity, sets, .. } if entity == "Charge" => {
-                Some(sets.clone())
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(sets, vec![vec!["providerRef".to_owned()]]);
+    let sets = |name: &str| -> Vec<Vec<String>> {
+        ir.processes
+            .iter()
+            .flat_map(|p| &p.body)
+            .filter_map(|op| match op {
+                anabasis::ir::Op::Write { entity, sets, .. } if entity == name => {
+                    Some(sets.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(sets("Charge"), vec![vec!["providerRef".to_owned()]]);
+    // The update was read before the lookup that took the field off.
+    assert_eq!(sets("Receipt"), vec![Vec::<String>::new(), Vec::new()]);
 }

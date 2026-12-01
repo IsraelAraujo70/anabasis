@@ -1,4 +1,4 @@
-# IR, version 5
+# IR, version 6
 
 The version is the `ir` field; when it goes up is in
 [`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
@@ -86,9 +86,9 @@ part each adapter supplies.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
 
-## What changed from v4, and why
+## What changed from v5, and why
 
-Real backends (#36) guard writes and name rows in ways v4 could not say, so
+Real backends (#36) guard writes and name rows in ways v5 could not say, so
 correct code came out as a false alarm. Each addition is a field that is
 left out when it does not apply, and no earlier field changed meaning.
 
@@ -103,7 +103,11 @@ left out when it does not apply, and no earlier field changed meaning.
    call), so no run can find the row by it before that write (case
    `21-payment-provider-ref`). Anything that may give the field a value
    another way takes it off the list: a create that sets it, `data` the
-   extractor cannot see into, raw SQL that writes the table, `havoc`.
+   extractor cannot see into, raw SQL that writes the table, `havoc`. So
+   does a lookup by it that may match a row with no value: only Prisma's
+   unique `where` (`findUnique`, `update`, `upsert`) refuses a `null` or
+   missing value, while `findFirst` or `updateMany` read `null` as `IS NULL`
+   and drop an `undefined` filter, and an input may be either.
 3. **Enum fields in `fields`, and `{"label": ...}` values.** A promise may
    read an enum that is not the status as a discriminator (a ledger line's
    `type`, case `24-ledger-entry-type`). Such a field is in `fields` with
@@ -114,6 +118,30 @@ left out when it does not apply, and no earlier field changed meaning.
    no default is generated when every create gives it the result of a
    random id generator of a known package written in its own `data` (`id:
    uuidv7()`), and at least one does (case `22-order-uuidv7`).
+
+## What changed from v4, and why
+
+A provider, a queue or a webhook has no code to read. v5 carries what
+`anabasis.promises.ts` declares about one (#22): its outcomes, where the
+code hears from it, and whether it is trusted. Additions only: an IR with
+no declared provider is its v4 form with `"ir": 5`.
+
+1. **`providers`.** Each declared provider: its `name`, the `entity` whose
+   rows it acts on, its `outcomes` and `honest` (from `assume(p,
+   'honest')`), at its declaration. What it did with a row is its phantom
+   state; the database does not hold it.
+2. **`callback` on a process.** The provider calls this entry point to
+   report what it did: `row` names the row by the process inputs, and
+   `outcome` is the input that carries the outcome.
+3. **The `ask` operation.** A call of a function linked by `answers`: it
+   asks the provider about the row `row` and binds its answer (an outcome,
+   or nothing) to `bind`. It is not a database statement and is kept only
+   when a condition tests its answer.
+4. **`outcome` conditions.** `{"outcome": <name>, "in" | "not_in": [...]}`
+   tests an answer bind or a callback's outcome input against outcomes;
+   `null` in the list is no answer (`undefined`).
+5. **Provider terms in promises.** `{"provider": <name>, "in" | "not_in":
+   [...]}` tests what the provider did with the row; `null` is nothing yet.
 
 ## What changed from v3, and why
 
@@ -217,7 +245,7 @@ and the fourteen expected IRs forced these changes.
 ## Shape
 
 ```text
-{ ir, entities[], processes[], transition_tables[], promises[], uncovered[] }
+{ ir, entities[], processes[], transition_tables[], promises[], providers[], uncovered[] }
 ```
 
 **Entity**: a kind of record (a table, a model) whose rows have a state field
@@ -239,8 +267,16 @@ and `"values"` (in order) for an enum.
 `anabasis.promises.ts`. `holds` is `{"cmp": [a, op, b]}`, `{"not": e}`,
 `{"and": [...]}` or `{"or": [...]}`, where a term is `{"field": "<name>"}`
 (the status or a tracked field), an integer, or a status or enum value name,
-and `op` is one of `=`, `!=`, `<`, `<=`, `>`, `>=`; the status and an enum
-field are compared with one of their values, by `=` and `!=` only.
+and `op` is one of `=`, `!=`, `<`, `<=`, `>`, `>=` (the status and an enum
+field are compared with one of their values, by `=` and `!=` only); or
+`{"provider": <name>, "in" | "not_in": [...]}`, what that provider did with
+the row against its outcomes (`null`: nothing yet).
+
+**Provider**: `{ "name", "entity", "outcomes", "honest", "at" }`, from
+`anabasis.promises.ts`: an outside system that does one thing per row of
+`entity`, at any moment, ending in one of `outcomes`, decided once. With
+`honest`, its answers and callbacks say only what it already did; without
+it, they may say anything. Left out when there is none.
 
 **Process**: an entry point that can run at any time, any number of times, with
 any input, with up to N instances at once. `id` is `Class.method`. `trigger`
@@ -255,6 +291,11 @@ covers duplicate and out-of-order delivery. The framework adapter finds them
 | `cron` | a schedule | `schedule`: the expression, or the name of a constant for it |
 
 `body` is the code that runs, with services, helpers and wrappers inlined.
+`callback` (left out when absent) is `{ "provider", "row", "outcome" }`: the
+provider calls this process to report what it did with the row `row`, and
+the input `outcome` carries it. The extractor writes it only when both are
+plain parameters of the method (or properties of one); otherwise the link
+is listed in `uncovered` and the process stays adversarial.
 
 **Transition table**: a module-level `const` whose name ends in `_PREDECESSORS`,
 mapping each status to the statuses it may come from (a TypeScript
@@ -289,6 +330,7 @@ tables below give the details.
 | `for_each` | optional `source`, `bind`, `body` | a loop | TypeScript `for ... of` |
 | `throw` | | ends the run, rolling back the transactions it leaves | TypeScript `throw` |
 | `havoc` | `entity` | anything may happen to rows of the entity | what the extractor cannot follow |
+| `ask` | `provider`, `row`, `bind` | asks a provider about one row; `bind` is its answer, or nothing. Not a statement | a call of a function `answers` links |
 
 Every operation also has `at`, and `via` when it was inlined.
 
@@ -358,8 +400,12 @@ is named after its source (`due[]`).
 **Conditions.** `cond` is `"opaque"` (depends on data outside the model, so both
 branches are possible), `{ "status": <bind>, "in" | "not_in": [...] }`,
 `{ "matched": <bind> }` (the read found its row, or the write matched one),
-`{ "cmp": [a, op, b] }` (two values, never two literals, compare so), or
-`and` / `or` / `not` of those. A `cmp` appears only when the project tracks a
+`{ "cmp": [a, op, b] }` (two values, never two literals, compare so),
+`{ "outcome": <name>, "in" | "not_in": [...] }` (an `ask` answer or a
+callback's outcome input is one of those outcomes; `null` is no answer), or
+`and` / `or` / `not` of those. A test of what a provider said is a condition
+only through a declared link (`answers`, `callback`); anything else about a
+string stays opaque. A `cmp` appears only when the project tracks a
 numeric field; an equality needs a literal or a tracked field on one side
 (two inputs compared for equality are as often strings as numbers). A tracked
 enum field is compared only with one of its labels, by `=` (`!==` is a `not`
@@ -478,7 +524,7 @@ the database work they reach is `uncovered`.
 | `enum` fields (not the status) a user promise names | `fields`, with `enum` and `values` |
 | `@id` / `@unique` fields with `@default(uuid())`, `cuid()`, `nanoid()` or `ulid()` that no create sets | `generated` (not `autoincrement()` or `sequence()`, whose next value anyone can guess) |
 | `@id` / `@unique` fields with no default that every create sets, in its own `data`, to a call of `v4` or `v7` from `uuid`, `randomUUID` from `node:crypto` or `crypto`, `nanoid` from `nanoid`, `ulid` from `ulid` or `createId` from `@paralleldrive/cuid2` | `generated` (not through a variable, a parameter or a function of the project: the run may hold the id before the create) |
-| optional `@unique` fields with no default that no create sets | `set_later`, unless `data` the extractor cannot see into, raw SQL that writes the table or `havoc` may give them a value |
+| optional `@unique` fields with no default that no create sets | `set_later`, unless `data` the extractor cannot see into, raw SQL that writes the table or `havoc` may give them a value, or a lookup other than a unique `where` (`findFirst`, `updateMany`, ...) filters on them |
 | `where.status` set to a read's `status` (`status: order.status`, or `equals`) | `where: {"same_as": "order"}` |
 | `create`, the `create` part of `upsert` | `create`; `set` from `data`, else an integer `@default`, else `"?"` |
 | `findUnique(OrThrow)`, `findFirst(OrThrow)` | `read` (`on_no_match`: `throw` for the `OrThrow` forms, else `noop`) |
@@ -532,7 +578,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 5,
+  "ir": 6,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -639,7 +685,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 5,
+  "ir": 6,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],
