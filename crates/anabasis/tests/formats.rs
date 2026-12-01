@@ -269,6 +269,22 @@ reason = "no longer found either"
         1,
     );
     docs.push(opens_with_version(&text, "check"));
+    // `--entity` lists the entities it left out.
+    let fixture = repo().join("crates/anabasis/tests/fixtures/two-entities");
+    let text = run(
+        &[
+            "check".as_ref(),
+            fixture.as_os_str(),
+            "--entity".as_ref(),
+            "Order".as_ref(),
+            "--format".as_ref(),
+            "json".as_ref(),
+        ],
+        0,
+    );
+    let selected = opens_with_version(&text, "check");
+    assert_eq!(selected["not_selected"][0], "Invoice");
+    docs.push(selected);
     same_shape("check", &docs);
 }
 

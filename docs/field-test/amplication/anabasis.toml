@@ -1,0 +1,17 @@
+# Field test: written before the first check, from the enum names, not
+# tuned to the results (see docs/field-report.md).
+
+[entities.Build]
+terminal = ["Completed", "Failed", "Invalid", "Canceled"]
+
+[entities.ActionStep]
+terminal = ["Success", "Failed"]
+
+[entities.Deployment]
+terminal = ["Removed"]
+
+[entities.OutdatedVersionAlert]
+terminal = ["Resolved", "Ignored", "Canceled"]
+
+[entities.Subscription]
+terminal = ["Deleted"]

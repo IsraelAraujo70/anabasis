@@ -1,0 +1,5 @@
+# slug	repository	commit	licence	project dir	schema (copied to <project dir>/prisma/schema.prisma when elsewhere)	datasource (set when the project documents another than its default)
+podkrepi	https://github.com/podkrepi-bg/api	f112a31849c8d2b5fc65358af2fd8eefff836169	MIT	.	schema.prisma	-
+billku	https://github.com/ribato22/BillKu	5b715df30a4e44e1d74038ff8caf7143dfed1702	MIT	.	prisma/schema.prisma	postgresql
+vieterp-tpm	https://github.com/nclamvn/Viet-ERP	40970cc8847439ab08e7212ce70915afb38c6140	MIT	apps/TPM-api-nestjs	apps/TPM-api-nestjs/prisma/schema.prisma	-
+amplication	https://github.com/amplication/amplication	7656495d27f0dceff89657590c3f14149e45c7a6	Apache-2.0 (outside ee/)	packages/amplication-server	packages/amplication-prisma-db/prisma/schema.prisma	-
