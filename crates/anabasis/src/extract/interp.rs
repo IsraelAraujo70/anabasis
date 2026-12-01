@@ -432,6 +432,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .is_none_or(|f| !finalizer_db && !super::taint::leaves_early(&f.body));
         if let Some(handler) = &t.handler
             && !block_db
+            && !super::taint::leaves_early(&t.block.body)
             && finalizer_plain
         {
             self.exec_catch_path(t, handler);
@@ -443,7 +444,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         );
     }
 
-    /// A `try` that reaches no database statement: only its other calls (a
+    /// A `try` that reaches no database statement and does not leave early
+    /// (`return`, `break`, `continue`, which would skip what follows only
+    /// when the catch is not taken): only its other calls (a
     /// provider, a parser) can throw into the catch, so the catch is one more
     /// path from where the `try` began, taken or not. What the `try` emits
     /// (tests, throws, returns) leaves the IR: a throw in it goes to the
@@ -1976,7 +1979,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
         wrapper: String,
     ) -> Value<'a> {
         let args = self.eval_args(&call.arguments);
-        if let Some(work) = self.ambient_callback(&args) {
+        if let Some((at, work)) = self.ambient_callback(&args) {
+            if self.ambient.is_none() && !ambient_shape(&func, func.bound.len() + at) {
+                for arg in &call.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        self.mark_sites(e);
+                    }
+                }
+                self.mark_value_sites(&Value::Func(func.clone()));
+                self.havoc_all(
+                    call.span,
+                    format!("the ambient wrapper `{wrapper}` is not `if (store.getStore()) return work(); return prisma.$transaction((tx) => store.run(tx, work), options);`: anything may happen to tracked rows here"),
+                );
+                return Value::Unknown;
+            }
             return self.ambient_wrapper_call(call, &func, args, &work, wrapper);
         }
         let start = self.block.len();
@@ -2000,17 +2016,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// The callback of a call to a configured wrapper that is ambient: the
     /// project names ambient clients, and the callback takes no client.
-    fn ambient_callback(&self, args: &[Value<'a>]) -> Option<Rc<Func<'a>>> {
+    fn ambient_callback(&self, args: &[Value<'a>]) -> Option<(usize, Rc<Func<'a>>)> {
         if self.p.config.transactions.ambient.is_empty() {
             return None;
         }
-        args.iter().find_map(|a| match a {
+        args.iter().enumerate().find_map(|(i, a)| match a {
             Value::Func(f) => {
                 let params = match f.kind {
                     FuncKind::Function(func) => &func.params,
                     FuncKind::Arrow(arrow) => &arrow.params,
                 };
-                (params.items.is_empty() && params.rest.is_none()).then(|| f.clone())
+                (params.items.is_empty() && params.rest.is_none()).then(|| (i, f.clone()))
             }
             _ => None,
         })
@@ -2666,4 +2682,143 @@ pub(crate) fn lower_first(name: &str) -> String {
         Some(first) => first.to_lowercase().chain(chars).collect(),
         None => String::new(),
     }
+}
+
+/// Whether an ambient wrapper is exactly the shape whose behaviour the
+/// extractor models: an optional `if (<store>.getStore()) return work();`
+/// (joining a transaction already open), then
+/// `return <client>.$transaction((tx) => <store>.run(tx, work), options?)`,
+/// with `work` the parameter at `work_at`. Anything else (work run twice,
+/// outside the store, or next to other code) is not.
+fn ambient_shape(func: &Func<'_>, work_at: usize) -> bool {
+    let (params, body) = match func.kind {
+        FuncKind::Function(f) => match &f.body {
+            Some(b) => (&f.params, Body::Stmts(&b.statements)),
+            None => return false,
+        },
+        FuncKind::Arrow(a) => (&a.params, Body::of_arrow(&a.body)),
+    };
+    let Some(work) = params
+        .items
+        .get(work_at)
+        .and_then(|p| p.pattern.get_binding_identifier())
+        .map(|id| id.name.as_str())
+    else {
+        return false;
+    };
+    match body {
+        Body::Expr(e) => is_store_transaction(e, work),
+        Body::Stmts(stmts) => {
+            let (join, last) = match stmts {
+                [last] => (None, last),
+                [join, last] => (Some(join), last),
+                _ => return false,
+            };
+            join.is_none_or(|j| is_join(j, work))
+                && matches!(last, Statement::ReturnStatement(r)
+                    if r.argument.as_ref().is_some_and(|e| is_store_transaction(e, work)))
+        }
+    }
+}
+
+/// A function's body: statements, or the expression an arrow returns.
+enum Body<'b, 'a> {
+    Stmts(&'b [Statement<'a>]),
+    Expr(&'b Expression<'a>),
+}
+
+impl<'b, 'a> Body<'b, 'a> {
+    fn of_arrow(body: &'b ArrowFunctionBody<'a>) -> Self {
+        match body {
+            ArrowFunctionBody::FunctionBody(b) => Body::Stmts(&b.statements),
+            other => match other.as_expression() {
+                Some(e) => Body::Expr(e),
+                None => Body::Stmts(&[]),
+            },
+        }
+    }
+
+    /// The one value it returns, when that is all it does.
+    fn only_return(&self) -> Option<&'b Expression<'a>> {
+        match self {
+            Body::Expr(e) => Some(e),
+            Body::Stmts([Statement::ReturnStatement(r)]) => r.argument.as_ref(),
+            Body::Stmts(_) => None,
+        }
+    }
+}
+
+fn unwrap_await<'b, 'a>(e: &'b Expression<'a>) -> &'b Expression<'a> {
+    match strip_parens(e) {
+        Expression::AwaitExpression(a) => unwrap_await(&a.argument),
+        other => other,
+    }
+}
+
+/// `work()`, awaited or not.
+fn is_call_of(e: &Expression<'_>, work: &str) -> bool {
+    matches!(unwrap_await(e), Expression::CallExpression(c)
+        if c.arguments.is_empty()
+            && matches!(strip_parens(&c.callee), Expression::Identifier(id) if id.name == work))
+}
+
+/// `<receiver>.<method>(...)`: the call, when the callee is that member.
+fn method_call<'b, 'a>(e: &'b Expression<'a>, method: &str) -> Option<&'b CallExpression<'a>> {
+    let Expression::CallExpression(c) = unwrap_await(e) else {
+        return None;
+    };
+    let member = strip_parens(&c.callee).as_member_expression()?;
+    (prop_name(member) == Some(method)).then_some(c)
+}
+
+/// `if (<store>.getStore()) return work();`
+fn is_join(stmt: &Statement<'_>, work: &str) -> bool {
+    let Statement::IfStatement(s) = stmt else {
+        return false;
+    };
+    let test = method_call(&s.test, "getStore").is_some_and(|c| c.arguments.is_empty());
+    let body = match &s.consequent {
+        Statement::BlockStatement(b) => match b.body.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        },
+        other => Some(other),
+    };
+    let returns_work = matches!(body, Some(Statement::ReturnStatement(r))
+        if r.argument.as_ref().is_some_and(|e| is_call_of(e, work)));
+    test && s.alternate.is_none() && returns_work
+}
+
+/// `<client>.$transaction((tx) => <store>.run(tx, work), options?)`
+fn is_store_transaction(e: &Expression<'_>, work: &str) -> bool {
+    let Some(call) = method_call(e, "$transaction") else {
+        return false;
+    };
+    if call.arguments.is_empty() || call.arguments.len() > 2 {
+        return false;
+    }
+    let (params, body) = match &call.arguments[0] {
+        Argument::ArrowFunctionExpression(a) => (&a.params, Body::of_arrow(&a.body)),
+        Argument::FunctionExpression(f) => match &f.body {
+            Some(b) => (&f.params, Body::Stmts(&b.statements)),
+            None => return false,
+        },
+        _ => return false,
+    };
+    let [param] = params.items.as_slice() else {
+        return false;
+    };
+    let Some(tx) = param
+        .pattern
+        .get_binding_identifier()
+        .map(|id| id.name.as_str())
+    else {
+        return false;
+    };
+    let run = body.only_return();
+    let Some(run) = run.and_then(|e| method_call(e, "run")) else {
+        return false;
+    };
+    matches!(run.arguments.as_slice(), [Argument::Identifier(a), Argument::Identifier(b)]
+        if a.name == tx && b.name == work)
 }

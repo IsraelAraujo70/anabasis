@@ -113,6 +113,18 @@ export class RoundTwoController {
     }
   }
 
+  /** A try with no database statement that returns: the catch is not just one more path. */
+  @Post(':id/early')
+  async early(@Param('id') id: string) {
+    try { // uncovered: any
+      await fetch(`https://carrier.invalid/orders/${id}`, { method: 'POST' });
+      return;
+    } catch {
+      await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    }
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+  }
+
   /** A decorated field holding a handler. */
   @OnEvent('order.cancel')
   handle = async (id: string) => this.orders.setStatus(id, OrderStatus.CANCELLED); // uncovered: only

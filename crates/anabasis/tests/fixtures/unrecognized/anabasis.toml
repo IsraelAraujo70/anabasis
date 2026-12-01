@@ -6,6 +6,6 @@
 terminal = ["DELIVERED", "CANCELLED"]
 
 [transactions]
-# An ambient wrapper whose body opens no transaction (see ambient.controller.ts).
-wrappers = ["runInTxBroken"]
+# Ambient wrappers whose body is not the one shape modeled (see ambient.controller.ts).
+wrappers = ["runInTxBroken", "runTwice", "runMaybe", "runAudited"]
 ambient = ["AmbientDb"]
