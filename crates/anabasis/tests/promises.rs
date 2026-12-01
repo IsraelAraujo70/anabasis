@@ -550,3 +550,59 @@ fn a_callback_that_is_not_an_entry_point_is_not_covered() {
     assert_eq!(ir.providers.len(), 1);
     assert!(ir.processes.iter().all(|p| p.callback.is_none()));
 }
+
+/// In a step, two fields compare only as one field before and after: the
+/// status against another enum field (a string against an index in the
+/// model) is an error at its place, and so is a field against itself on the
+/// same row.
+#[test]
+fn a_step_compares_two_fields_only_as_one_field_before_and_after() {
+    let with_kind = |name: &str, line: &str| {
+        let dir = project(name, &format!("{HEADER}{line}\n"));
+        let schema = dir.0.join("prisma/schema.prisma");
+        let text = fs::read_to_string(&schema)
+            .expect("the schema")
+            .replace(
+                "enum OrderStatus {",
+                "enum OrderKind {\n  RETAIL\n  BULK\n}\n\nenum OrderStatus {",
+            )
+            .replace(
+                "  status OrderStatus @default(OPEN)\n",
+                "  status OrderStatus @default(OPEN)\n  kind   OrderKind   @default(RETAIL)\n",
+            );
+        fs::write(&schema, text).expect("write the schema");
+        dir
+    };
+
+    let dir = with_kind(
+        "step-same-field",
+        "step<Order>('a', (b, a) => b.kind === a.kind || a.kind !== 'BULK');",
+    );
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        serde_json::to_value(&ir.promises[0]).expect("JSON")["holds"],
+        serde_json::json!({"or": [
+            {"cmp": [{"field": "kind", "row": "before"}, "=", {"field": "kind", "row": "after"}]},
+            {"cmp": [{"field": "kind", "row": "after"}, "!=", "BULK"]}
+        ]})
+    );
+
+    for (i, line) in [
+        "step<Order>('a', (b, a) => b.status === a.kind || a.status === 'OPEN');",
+        "step<Order>('a', (b, a) => b.kind === b.kind || a.kind === 'BULK');",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = with_kind(&format!("step-two-fields-{i}"), line);
+        let err = match anabasis::extract(&dir.0) {
+            Ok(_) => panic!("`{line}` was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.starts_with(&format!("{FILE}:4:28:"))
+                && err.contains("compare the status or enum field with one of its values"),
+            "`{line}`: got `{err}`"
+        );
+    }
+}
