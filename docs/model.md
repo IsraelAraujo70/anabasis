@@ -437,7 +437,9 @@ The runs of a process are interchangeable: a model starts every run idle,
 and no action names one. So are the slots and the ids of a model of several
 rows. `[check] symmetry` (on by default) declares them so (`SYMMETRY`, the
 permutations of each process's runs, of the slots and of the ids, all at
-once), and the checker keeps one state per permutation. No event and no
+once), and the checker keeps one state per permutation (the variables
+outside the fingerprint hold text, so they never split one:
+[Running the checker](#running-the-checker)). No event and no
 constant names a run, a slot or an id, so every event a permuted state has,
 the original has too. everystate and TLC give the same verdicts and the same
 state counts with it (`tests/model.rs`, and the corpus suite runs with it).
@@ -448,8 +450,8 @@ explored), 2 concurrent runs of each process, everystate:
 
 | Rows | Without symmetry | With symmetry | Factor |
 |---|---|---|---|
-| 2 | 4,548 states | 737 states | 6.2 |
-| 3 | 1,060,410 states (114 s) | 20,592 states (11.6 s) | 51.5 |
+| 2 | 4,548 states | 689 states | 6.6 |
+| 3 | 1,060,410 states (114 s) | 20,352 states (11.6 s before #91, 4.1 s after) | 52.1 |
 
 Case `30-job-batch-complete` (#40) does not land on this model: its
 promises count related rows, and their models hold one Batch row and
@@ -953,8 +955,17 @@ the IR to carry them first (see the decision table in `plan.md`).
 
 The promises are not TLA+ properties. A step records what it does in the
 variable `event`: a transition that breaks a promise, a status reached, a
-way out of a status. One run of the checker explores the whole state space,
-and the action constraint `Report`, which every step goes through (to a
+way out of a status.
+
+A user promise is first *probed*: the only invariant is `event = {}`, with
+`event` in the fingerprint, and the run stops at the first step that does
+an event. A promise that holds has no such step, so the probe explores
+everything and the check ends there, in one run that uses every core. A
+model of an entity's built-in promises always has events (the statuses it
+reaches) and skips the probe.
+
+When there is an event, one run of the checker explores the whole state
+space, and the action constraint `Report`, which every step goes through (to a
 state seen before too), prints the events of the step that no earlier step
 did, with the states from the initial one to it. The run keeps those states
 in `trail`, a ghost variable outside the fingerprint, and register 1
@@ -1005,21 +1016,32 @@ promise) side by side: as many at once as there are cores and, on Linux,
 2 GB of available memory for each (`ANABASIS_JOBS` sets the number). A
 model checked alone gets every core (`-workers`); TLC always runs on one
 worker and a heap of 1.5 GB. everystate evaluates `PrintT` and `TLCSet`
-in its sequential search, so within one model the run is sequential: the
-cores go to the models side by side.
+in its sequential search, so the run that reports is sequential; the probe
+is not, which is why a promise that holds costs less than before even on
+one model.
 
 The whole corpus (66 projects, 110 models), `anabasis check` on each from
-its sources, on a 4-core machine with 15 GB:
+its sources, one project after another, on a shared 4-core machine with
+15 GB (load 2 to 4 from other work, so take ±20%). The corpus models are
+small (most under 100 states), so these times are mostly starting the
+checker (about 70 ms for everystate, 1 s for a JVM), and two models at a
+time is the most a project of the corpus has to run in parallel:
 
 | | Checker runs | everystate | TLC |
 |---|---|---|---|
-| Before #91 (a loop of runs, one model at a time) | 441 | BEFORE_ES | BEFORE_TLC |
-| One run per model, one model at a time (`ANABASIS_JOBS=1`) | 111 | AFTER_ES1 | AFTER_TLC1 |
-| One run per model, two at a time (`ANABASIS_JOBS=2`) | 111 | AFTER_ES2 | AFTER_TLC2 |
+| Before #91 (a loop of runs, one model at a time) | 441 | 30.9 s | 453 s |
+| After, one model at a time (`ANABASIS_JOBS=1`) | 145 | 14.1 s | 159 s |
+| After, two at a time (`ANABASIS_JOBS=2`) | 145 | 10.7 s | 126 s |
 
 Runs per model went from 1 to 16 (4.0 on average; 11 for case 02's
-`Order`) to 1, and to 2 for the one promise of the corpus that
-[refinement](#refinement) checks again.
+`Order`) to 1 (76 models: every entity, and every promise that holds) or 2
+(33 promises with a violation; 3 for the one that
+[refinement](#refinement) checks again).
+
+The largest model, case 28's fixed twin with 3 rows (20,352 states, no
+event), alone: 12.1 s before, 4.2 s after (the probe on 4 cores; with one
+worker it takes as long as before, and the run that keeps traces about
+40% more).
 
 everystate runs the models (`-json`); TLC (`tla2tools.jar`) is the reference,
 and the tests check that both give the same verdicts, places, transitions and

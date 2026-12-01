@@ -1217,8 +1217,9 @@ project, in a CI job.
 **One run per model, every core (#91): done** ([how](model.md#running-the-checker)).
 - One checker run finds every event: an action constraint prints each event
   the first time a step does it, with its trace, instead of a loop of runs
-  that each stopped at the first new event. Corpus: 441 checker runs to 111
-  (one per model, two for a refined promise).
+  that each stopped at the first new event. A user promise is probed first:
+  one that holds ends after a run with no trace kept, on every core.
+  Corpus: 441 checker runs to 145.
 - Models are checked side by side, as many as there are cores and 2 GB of
   available memory each (`ANABASIS_JOBS` overrides it); a model checked
   alone gets every core. TLC runs with a 1.5 GB heap.
