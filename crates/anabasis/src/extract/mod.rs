@@ -358,6 +358,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     field: fk.name.clone(),
                     entity: target.to_owned(),
                     references: refd.to_owned(),
+                    optional: fk.optional,
                     at: loc(fk.at),
                 })
                 .collect();

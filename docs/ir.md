@@ -92,8 +92,10 @@ A promise may now relate two rows (#39): no two holds of one seat are both
 active. The IR carries what relates rows, and only that.
 
 1. **`relations` on an entity**: its foreign keys to other entities, `{
-   "field", "entity", "references", "at" }` (from Prisma's `@relation(fields:
-   [...], references: [...])`, single-field ones). Left out when empty.
+   "field", "entity", "references", "optional", "at" }` (from Prisma's
+   `@relation(fields: [...], references: [...])`, single-field ones;
+   `optional`, left out when false, for a key that may be null). Left out
+   when empty.
 2. **Which models are entities.** Besides models with a status enum and
    models a promise names, the models a relation a promise names points at,
    and, from those, the models their own relations point at (a seat's show):
@@ -102,13 +104,17 @@ active. The IR carries what relates rows, and only that.
 3. **Relations are tracked fields.** A `create` gives each relation of the
    new row its value in `set`, and a write that changes one has it in `set`
    (a name, or `"?"` with an `uncovered` entry when the extractor cannot
-   name it: a create's own result is not followed).
+   name it: a create's own result is not followed). The relation field
+   counts too (`seat: { connect: { id } }` sets `seatId`), as does the
+   `update` part of an `upsert`; a raw `UPDATE` sets every relation of the
+   table to `"?"`; `connect` or `disconnect` from the side without the key
+   is a nested write into the other model (`havoc`).
 4. **`match` and `exact` on `read`.** A read's comparisons on relations (a
    plain value or `equals`) and on tracked numbers are kept in `match`, as a
    write's are. `exact` (left out when false) says the whole `where` is in
    `where` and `match`, for a read of no unique field of an entity with
    relations: then whether it finds a row is decided by the rows the model
-   holds.
+   holds. A read with `skip`, `cursor` or `take` is never `exact`.
 5. **`rows` and `row` in a promise.** A promise with two parameters lists
    their names in `rows`, and each field term says which row it is on
    (`{"field": "seatId", "row": "a"}`); foreign keys may be compared, for

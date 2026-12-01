@@ -100,6 +100,9 @@ pub struct Relation {
     pub field: String,
     pub entity: String,
     pub references: String,
+    /// The foreign key may be null: then it names no row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
     pub at: Loc,
 }
 

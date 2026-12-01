@@ -94,6 +94,15 @@ impl ModelDef {
         out
     }
 
+    /// The relation field (`seat Seat @relation(fields: [seatId], ...)`)
+    /// whose foreign key is `fk`.
+    pub fn relation_field(&self, fk: &str) -> Option<&str> {
+        self.fields.iter().find_map(|f| match &f.relation {
+            Some((fields, _)) if fields.len() == 1 && fields[0] == fk => Some(f.name.as_str()),
+            _ => None,
+        })
+    }
+
     /// Fields that identify one row on their own: `@id` first, then `@unique`.
     pub fn unique_fields(&self) -> impl Iterator<Item = &FieldDef> {
         let ids = self.fields.iter().filter(|f| f.id);

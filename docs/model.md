@@ -264,13 +264,29 @@ Every other model keeps one row.
   as the reader sees them (committed, or its own transaction's). When its
   row is not one of the model's, it found a row of the unbounded rest
   (`found`: matched, with a status and values nobody knows) or nothing. A
-  read that is not exact may still miss, as before.
+  read that is not exact may still miss, as before. A read with `skip`,
+  `cursor` or `take` is not exact (it may skip the one row that matches),
+  and neither is one inside a transaction at `repeatable_read`, `snapshot`
+  or an unknown level: its snapshot, taken at the transaction's first
+  statement, misses a row another transaction committed later, even
+  behind a lock.
 - **Locks on another entity's row.** A row lock on another entity's row by
   its id (`FOR UPDATE` on the show, by `seat.showId`) is a lock on that id
   (`vlk`), held until the transaction ends. When the id comes from a
-  relation, the row exists (the foreign key says so) and the lock is always
-  taken; otherwise it may find no row and lock nothing. With one row, such a
-  lock is still left out.
+  required relation, the row exists (the foreign key says so) and the lock
+  is always taken; otherwise (an optional relation may be null, an input
+  may name no row) it may find no row and lock nothing. With one row, such
+  a lock is still left out.
+- **What changes a relation.** A write that sets the foreign key, or the
+  relation field (`seat: { connect: { id } }`, whose id it sets;
+  `disconnect` or anything else there sets an unknown id), the `update`
+  part of an `upsert`, a raw `UPDATE` of the table (any id), and, from the
+  side without the key, `connect` or `disconnect` (`seats: { connect }`,
+  which changes the other rows: code the extractor cannot follow there).
+- **Providers.** A provider acts once per row; the model of several rows
+  keeps no provider state, so what a declared provider says there is any
+  value, as if nothing were declared, and a promise over two rows may not
+  read one.
 - **Keys.** An advisory key naming one row of the entity is a key per slot;
   one naming more rows is left out (only removes exclusion).
 - **Writes of no one row** (`updateMany`, raw `UPDATE`) change every slot of
@@ -619,5 +635,10 @@ Where the model may say less (a pass that is not a proof):
   other.
 - `conform` does not check the model of a promise over two rows (it follows
   one row at a time); its report lists it as not checked.
+- A write of a relation that no recognized entry point reaches (an
+  `@OnEvent` handler, a lifecycle hook) is only listed in `uncovered`, as
+  any unreached write: the relation it changes is still read as fixed.
+- A Prisma client extension (soft deletes, a read replica) is modeled as
+  plain queries: an exact read through one may in truth find nothing.
 - A test the IR made opaque, or a condition on a read that found nothing,
   narrows nothing, so `no-stale-transition` does not see it.

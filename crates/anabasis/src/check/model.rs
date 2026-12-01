@@ -533,10 +533,13 @@ pub fn compile(
     let mut keys = Vec::new();
     let mut shared = Shared::default();
     let mut procs = Vec::new();
+    // A provider acts once per row; the model of several rows holds no
+    // phantom state per row, so there what it says is any value, as if
+    // nothing were declared.
     let providers: Vec<&Provider> = ir
         .providers
         .iter()
-        .filter(|p| p.entity == entity.name)
+        .filter(|p| p.entity == entity.name && rows == 1)
         .collect();
     let read = match target {
         Target::Promise(p) => {
@@ -811,6 +814,9 @@ struct ProcCompiler<'m> {
     slots: BTreeMap<Class, (String, Option<usize>)>,
     /// Inputs that name rows (ids).
     id_inputs: BTreeSet<String>,
+    /// The isolation of each transaction around the statement being
+    /// specialized, outermost first.
+    tx_iso: Vec<Isolation>,
     /// Input names the process uses: their field, and the loop they are new
     /// in (`None`: fixed for the run).
     inputs: BTreeMap<String, (String, Option<usize>)>,
@@ -933,6 +939,7 @@ impl<'m> ProcCompiler<'m> {
             mutable,
             slots: BTreeMap::new(),
             id_inputs: BTreeSet::new(),
+            tx_iso: Vec::new(),
             inputs: BTreeMap::new(),
             num_fields: BTreeSet::new(),
             entity,
@@ -1717,7 +1724,20 @@ impl<'m> ProcCompiler<'m> {
                     // the status drops, or a comparison it cannot evaluate,
                     // makes the read inexact).
                     let mut atoms = Vec::new();
+                    // A snapshot older than the statement (`repeatable_read`,
+                    // `snapshot`, or a level nobody knows) may miss a row
+                    // committed since the transaction began, even behind a
+                    // lock.
+                    let fresh = self.tx_iso.first().is_none_or(|i| {
+                        matches!(
+                            i,
+                            Isolation::ReadCommitted
+                                | Isolation::ReadUncommitted
+                                | Isolation::Serializable
+                        )
+                    });
                     let mut whole = *exact
+                        && fresh
                         && mode.multi
                         && (mode.status || *filter == Where::Any);
                     if mode.multi {
@@ -1893,8 +1913,17 @@ impl<'m> ProcCompiler<'m> {
                     }
                     // A foreign key names a row that exists, unless code the
                     // extractor cannot follow may delete it.
-                    let sure = matches!(value, NExpr::Ref { .. })
-                        && !self.mutable.contains(&(entity.clone(), "*".into()));
+                    // A foreign key that may be null names no row.
+                    let sure = match &value {
+                        NExpr::Ref { func, .. } => {
+                            let (owner, field) = &self.shared.ref_fns[*func];
+                            self.ir.entities.iter().any(|e| {
+                                e.name == *owner
+                                    && e.relations.iter().any(|r| r.field == *field && !r.optional)
+                            })
+                        }
+                        _ => false,
+                    } && !self.mutable.contains(&(entity.clone(), "*".into()));
                     let family = match self.shared.vlocks.iter().position(|e| e == entity) {
                         Some(i) => i,
                         None => {
@@ -1978,7 +2007,9 @@ impl<'m> ProcCompiler<'m> {
                 Op::Transaction {
                     isolation, body, ..
                 } => {
+                    self.tx_iso.push(*isolation);
                     let body = self.specialize(body, assign);
+                    self.tx_iso.pop();
                     if has_stmt(&body) {
                         out.push(SNode::Tx {
                             atomic: *isolation == Isolation::Serializable,

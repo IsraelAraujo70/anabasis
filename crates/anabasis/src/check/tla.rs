@@ -600,9 +600,15 @@ fn spec_with(model: &Model, observe: bool) -> String {
                 expr(model, &promise.holds, &env, "hd"),
                 abs = string(ABSENT),
             );
+            // With no tracked field there is no record: its place is empty.
+            let (params, va, vb) = if has_vals(model) {
+                ("hst, hv", "hv[x]", "hv[y]")
+            } else {
+                ("hst", "<<>>", "<<>>")
+            };
             let _ = writeln!(
                 out,
-                "Holds(hst, hv) == \\A x, y \\in Slots : x # y => Holds2(hst[x], hv[x], hst[y], hv[y])"
+                "Holds({params}) == \\A x, y \\in Slots : x # y => Holds2(hst[x], {va}, hst[y], {vb})"
             );
         } else {
             let params = row_args(model, "hst", "hv", "hd");
@@ -1626,7 +1632,9 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                     s.cvals = s.put("cv", &cvals, r, &row_vals);
                 }
             }
-            s.born = s.put("born", &born, r, "TRUE");
+            if model.has_born {
+                s.born = s.put("born", &born, r, "TRUE");
+            }
             if model.promise.is_none() {
                 s.ev = s.bind("ev", format!("{} \\cup ReachEv({t})", s.ev));
             }
@@ -1992,7 +2000,14 @@ fn bulk_write(
         let vv = s.view_vals_at(model, Some("x"));
         let mut ex = Vec::new();
         for (i, u) in changes {
-            let e = s.num_in(u.expr(), field_dom(model, *i));
+            // A value nobody knows may differ from row to row.
+            let e = match u.expr() {
+                NExpr::Any | NExpr::AnyId => {
+                    let f = s.choose("x", &format!("[Slots -> {}]", field_dom(model, *i)));
+                    format!("{f}[x]")
+                }
+                other => s.num_in(other, field_dom(model, *i)),
+            };
             let old = format!("{vv}.{}", fields[*i]);
             let v = match u {
                 NUpdate::Set(_) => e,
