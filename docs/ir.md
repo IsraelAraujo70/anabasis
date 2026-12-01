@@ -698,8 +698,9 @@ decides, for a class no module holds (a factory may build it), for a token
 whose provider is `useExisting`, `useValue` or `useFactory` (not followed
 yet), for a field without `@Inject` (the code fills it; `@Inject()` with no
 token injects it by its type), for a class the code of a
-`useValue` or `useFactory` provider names (it may build its own instance,
-which the framework runs too), for a parameter with a decorator other than `@Inject`, `@Optional`,
+`useValue` or `useFactory` provider names, directly or in the instances a
+constant it names holds (it may hand out its own instance, which the
+framework runs too), for a parameter with a decorator other than `@Inject`, `@Optional`,
 `@Self`, `@SkipSelf` or `@Host` (the project's own `@InjectRepo()` or a
 package's `@InjectRepository()` may name another token), for a constructor
 parameter of a parent class when a subclass has a constructor of its own

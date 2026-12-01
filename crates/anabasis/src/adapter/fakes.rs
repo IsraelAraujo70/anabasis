@@ -1024,3 +1024,68 @@ export class WorkerModule {}
     );
     assert!(only_havoc(&body), "{body:#}");
 }
+
+#[test]
+fn an_instance_a_constant_holds_for_a_value_provider_is_built_by_code() {
+    let app = format!(
+        "{APP_HEAD}
+import {{ PrismaClient }} from '@prisma/client';
+
+export const legacy = new Sweeper(new ArchivingRepo(new PrismaClient()));
+
+@Module({{
+  providers: [Sweeper, {{ provide: Repo, useClass: CancellingRepo }}, {{ provide: 'LEGACY', useValue: legacy }}],
+}})
+export class AppModule {{}}
+"
+    );
+    let body = sweeper_run("constant-instance", &app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+/// Copies a project, without installed or generated code.
+fn copy_project(from: &Path, to: &Path) {
+    for entry in fs::read_dir(from).expect("read dir") {
+        let entry = entry.expect("entry");
+        let name = entry.file_name();
+        if matches!(name.to_str(), Some("node_modules" | "generated")) {
+            continue;
+        }
+        let path = entry.path();
+        let target = to.join(&name);
+        if path.is_dir() {
+            fs::create_dir_all(&target).expect("mkdir");
+            copy_project(&path, &target);
+        } else {
+            fs::copy(&path, &target).expect("copy");
+        }
+    }
+}
+
+#[test]
+fn a_configured_ambient_client_stays_ambient_whatever_the_module_binds() {
+    let case =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/cases/25-order-ambient-tx/fixed");
+    let root =
+        std::env::temp_dir().join(format!("anabasis-adapters-{}-ambient", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("mkdir");
+    copy_project(&case, &root);
+    let dir = Dir(root);
+    let module = dir.path().join("src/prisma/prisma.module.ts");
+    let text = fs::read_to_string(&module).expect("module");
+    let bound = text.replace(
+        "{ provide: Db, useFactory: ambientDb, inject: [PrismaService] }",
+        "{ provide: Db, useClass: PrismaService }",
+    );
+    assert_ne!(text, bound, "the case's module changed: update this test");
+
+    let ir = |dir: &Path| {
+        let allocator = Allocator::default();
+        let project = Project::load(&allocator, dir).expect("load");
+        serde_json::to_string(&bodies(&project, nest(&project))).expect("json")
+    };
+    let factory = ir(dir.path());
+    fs::write(&module, bound).expect("write");
+    assert_eq!(ir(dir.path()), factory);
+}

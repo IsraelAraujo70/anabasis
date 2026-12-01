@@ -42,6 +42,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
         into: ClassRef<'a>,
         field: bool,
     ) -> Value<'a> {
+        // A configured ambient client is the interpreter's to resolve,
+        // whatever the container binds to its class.
+        if let Some(TSType::TSTypeReference(r)) = ty.map(|t| &t.type_annotation)
+            && let TSTypeName::IdentifierReference(id) = &r.type_name
+            && self
+                .p
+                .config
+                .transactions
+                .ambient
+                .iter()
+                .any(|a| a == id.name.as_str())
+        {
+            return match ty {
+                Some(ty) => self.value_of_type(file, ty),
+                None => Value::Unknown,
+            };
+        }
         if !field && self.constructor_below(declaring, into) {
             return match ty {
                 Some(ty) => self.value_of_type(file, ty),
@@ -313,10 +330,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
             match self.p.files[f].semantic.symbol_declaration(s).kind() {
                 AstKind::Class(_) => out.push(Token::Class { file: f, symbol: s }),
                 AstKind::Function(_) => return None,
-                _ => match self.module_value(f, s) {
-                    super::value::Value::Func(_) | super::value::Value::Unknown => return None,
-                    _ => {}
-                },
+                // A constant may hold instances built ahead (`new Marker(new
+                // Repo())`): the code may hand any of them out.
+                _ => {
+                    let v = self.module_value(f, s);
+                    if !instances_in(&v, &mut out, 0) {
+                        return None;
+                    }
+                }
             }
         }
         Some(out)
@@ -471,6 +492,37 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             _ => false,
         }
+    }
+}
+
+/// Collects the classes of the instances inside `v` into `out`; `false`
+/// when `v` may hold something the extractor cannot see (a function, an
+/// unknown value), which may build anything.
+fn instances_in(v: &Value<'_>, out: &mut Vec<Token>, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match v {
+        Value::Instance(i) => {
+            out.push(class_token(i.class));
+            match &i.fields {
+                Some(fields) => fields.values().all(|f| instances_in(f, out, depth + 1)),
+                None => true,
+            }
+        }
+        Value::Object(o) => {
+            !o.opaque && o.props.iter().all(|(_, v)| instances_in(v, out, depth + 1))
+        }
+        Value::Array(items) | Value::OneOf(items) => {
+            items.iter().all(|v| instances_in(v, out, depth + 1))
+        }
+        // A class held in a constant (`const Impl = PgRepo`) may be built too.
+        Value::Class(c) => {
+            out.push(class_token(*c));
+            true
+        }
+        Value::Func(_) | Value::Unknown | Value::Reaching(_) | Value::Unresolved(_) => false,
+        _ => true,
     }
 }
 
