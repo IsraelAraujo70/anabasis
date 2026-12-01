@@ -1,0 +1,39 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user.no-credit-back-for-a-charged-card]
+verdict = "violated"
+why = """
+The charge gets no answer (a timeout), `checkout` takes that for a decline and `fail` returns the store credit, while the gateway charged the card: the honest gateway may act and then lose its answer. Its PAID webhook then finds a FAILED payment and changes nothing. The break shows at the write that gives the credit back (the gateway charged first) and at the gateway's own step (it charges after the credit went back)."""
+[[user.no-credit-back-for-a-charged-card.at]]
+file = "anabasis.promises.ts"
+line = 8
+snippet = "const gateway = provider<Payment, 'PAID' | 'FAILED'>('gateway', ['PAID', 'FAILED']);"
+[[user.no-credit-back-for-a-charged-card.at]]
+file = "src/payments/payments.service.ts"
+line = 45
+snippet = "await this.prisma.payment.updateMany({"
+
+[[uncovered]]
+file = "src/payments/payments.service.ts"
+line = 45
+snippet = "await this.prisma.payment.updateMany({"
+why = "The store credit given back is `payment.storeCredit`, a field no promise names: modeled as any value."

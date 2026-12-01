@@ -1,5 +1,5 @@
 {
-  "ir": 5,
+  "ir": 6,
   "entities": [
     { "name": "Show", "status": null, "states": [], "default": null, "terminal": [], "generated": ["id"] },
     { "name": "Seat", "status": null, "states": [], "default": null, "terminal": [], "generated": ["id"],

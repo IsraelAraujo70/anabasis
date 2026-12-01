@@ -11,11 +11,11 @@ a change to a format's version is always listed here, under **Formats**.
 
 **Formats**
 
-- IR **v5**: entities carry `relations` (foreign keys to other entities);
+- IR **v6**: entities carry `relations` (foreign keys to other entities);
   the models a promise's relation points at, and theirs, are entities; a
   `create` and a write set relations in `set`; a `read` carries `match`
   and `exact`; a promise over two rows carries `rows`, and its field terms
-  `row`. See [`ir.md`](docs/ir.md#what-changed-from-v4-and-why).
+  `row`. See [`ir.md`](docs/ir.md#what-changed-from-v5-and-why).
 - Check report **v2**: every entity and user promise report gains `growth`
   (row bound, symmetry, local states per run of each process).
 - Watch line **v2**: it holds a check report v2.
@@ -31,6 +31,26 @@ a change to a format's version is always listed here, under **Formats**.
   `28-booking-seats` goes from 1,060,410 to 20,592 states with 3 rows.
 - The report says where the states grew.
 - Corpus case `28-booking-seats`.
+
+### v1.x, declared assumptions about providers (#22)
+
+**Formats**
+
+- IR **v5**: `providers` (each declared provider, its outcomes and whether
+  it is honest), `callback` on a process, the `ask` operation, `outcome`
+  conditions and provider terms in promises. Additions only: an IR with no
+  provider is its v4 form. See
+  [`ir.md`](docs/ir.md#what-changed-from-v4-and-why).
+
+**Added**
+
+- `anabasis.promises.ts` declares a provider (`provider`), the calls that
+  ask it about a row (`answers`), the entry points it calls (`callback`)
+  and `assume(p, 'honest')`; a promise may read what the provider did. The
+  model holds that as phantom state, decided once; nothing declared stays
+  adversarial ([model.md](docs/model.md#providers-and-declared-assumptions)).
+- Corpus case `39-payment-honest-provider`: a charge with no answer taken
+  for a decline gives store credit back for a charged card.
 
 ### v1.0, stack-neutral IR (#56)
 
