@@ -649,6 +649,7 @@ pub fn promise_report(
     }
     let mut findings: BTreeMap<String, UserFinding> = BTreeMap::new();
     let mut bounds = BTreeSet::new();
+    let mut messages = BTreeSet::new();
     for found in &exploration.found {
         match found.event.kind {
             EventKind::Promise => {
@@ -661,11 +662,21 @@ pub fn promise_report(
                         trace: translate(model, &found.trace, "-"),
                     });
             }
+            EventKind::Bound if found.event.from == "messages" => {
+                messages.insert(found.event.at.clone());
+            }
             EventKind::Bound => {
                 bounds.insert(found.event.at.clone());
             }
             _ => {}
         }
+    }
+    if !messages.is_empty() {
+        notes.push(format!(
+            "more outbox messages about one row than the model holds ({}, the instance bound) at {}: not followed past there, so a pass holds only within that bound",
+            model.msgs,
+            messages.into_iter().collect::<Vec<_>>().join(", ")
+        ));
     }
     if !bounds.is_empty() {
         notes.push(format!(

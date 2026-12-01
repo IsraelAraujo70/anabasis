@@ -4407,3 +4407,31 @@ fn calls_are_counted_per_key_and_no_rollback_undoes_one() {
         check::report::render(&report)
     );
 }
+
+/// Two counts of the same child model by two foreign keys: a create that
+/// sets both counts in both, each through its own key.
+#[test]
+fn each_count_of_one_child_model_counts_through_its_own_key() {
+    let holds = json!({"and": [
+        {"cmp": [{"count": {"entity": "Box", "field": "ordId"}}, ">=", 0]},
+        {"cmp": [{"count": {"entity": "Box", "field": "retOfId"}}, "<=", 1]},
+    ]});
+    let mut ir = serde_json::to_value(ord_ir(
+        holds,
+        vec![ord_create_proc(), pay_ord(false), ship(true, false, false)],
+    ))
+    .expect("JSON");
+    ir["entities"][2]["relations"]
+        .as_array_mut()
+        .expect("relations")
+        .push(json!({"field": "retOfId", "entity": "Ord", "references": "id", "at": "prisma/schema.prisma:42:3"}));
+    ir["processes"][2]["body"][0]["body"][0]["set"]["retOfId"] = json!("m.ordId");
+    let ir: Ir = serde_json::from_value(ir).unwrap_or_else(|e| panic!("not IR: {e}"));
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "p"),
+        (Verdict::Violated, vec![24]),
+        "{}",
+        check::report::render(&report)
+    );
+}

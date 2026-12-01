@@ -907,12 +907,38 @@ impl<'p, 'a> Extractor<'p, 'a> {
         for p in processes.iter() {
             claimed(&p.body, &mut models);
         }
-        let written: BTreeSet<String> = self
+        let mut written: BTreeSet<String> = self
             .untracked_writes
             .iter()
             .filter(|(m, _)| models.contains(m))
             .map(|(m, _)| m.clone())
             .collect();
+        // A marker with a relation may lose rows the code never names: a
+        // cascade from the row it points at, a nested write from the other
+        // side. Not trusted either, listed at the model.
+        let rel = self.p.schema_rel.clone();
+        for model in &models {
+            let Some(def) = self.p.schema.model(model) else {
+                continue;
+            };
+            let related = def
+                .fields
+                .iter()
+                .find(|f| self.p.schema.model(&f.ty).is_some());
+            if let Some(f) = related {
+                written.insert(model.clone());
+                self.uncovered.insert(Uncovered {
+                    at: Loc {
+                        file: rel.clone(),
+                        line: f.at.line,
+                        column: f.at.column,
+                    },
+                    why: format!(
+                        "{model}, whose rows an insert that skips duplicates marks, is related to another model: a cascade or a nested write may remove a marker, so it is not trusted and dedupes nothing"
+                    ),
+                });
+            }
+        }
         for (model, at) in &self.untracked_writes {
             if written.contains(model) {
                 self.uncovered.insert(Uncovered {

@@ -1901,6 +1901,19 @@ pub fn describe_kind(kind: &StmtKind) -> &'static str {
     }
 }
 
+/// Code the extractor cannot follow may leave a count at any value: the
+/// promise may break here. Reported at once, instead of choosing every
+/// value (a count per key would multiply the states by every function from
+/// keys to counts), and not followed further: what comes after depends on
+/// a value the model no longer knows.
+fn count_lost(at: &str, s: &mut Ssa) {
+    s.ev = s.bind(
+        "ev",
+        format!("{} \\cup New(Ev(\"promise\", {at}, \"-\", \"-\"))", s.ev),
+    );
+    s.guard(format!("{} # {{}}", s.ev));
+}
+
 /// The end of a transaction for the counts and the outbox: a commit counts
 /// the rows the run created and sends its messages; a rollback forgets
 /// both, and frees its markers.
@@ -2514,7 +2527,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
         (StmtKind::LockVal { .. }, Outcome::Miss) => {}
         (StmtKind::Havoc, Outcome::Changed) => {
             if has_cnt(model) {
-                s.cnt = s.choose("cn", &cnt_init(model, true).replacen("cnt \\in ", "", 1));
+                count_lost(&at, s);
             }
             let r = if multi {
                 Some(s.choose("r", "Slots"))
@@ -2676,7 +2689,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             s.ev = s.bind(
                 "ev",
                 format!(
-                    "{} \\cup (IF {k} = 0 THEN New(Ev(\"bound\", {at}, \"-\", \"-\")) ELSE {{}})",
+                    "{} \\cup (IF {k} = 0 THEN New(Ev(\"bound\", {at}, \"messages\", \"-\")) ELSE {{}})",
                     s.ev
                 ),
             );
@@ -2721,17 +2734,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 s.set_local(&[(f.clone(), string(v))]);
             }
         }
-        (StmtKind::CountHavoc { counter }, Outcome::Changed) => {
-            let c = cnt_field(*counter);
-            let dom = if model.counters[*counter].keyed {
-                "[Followed -> Counts]"
-            } else {
-                "Counts"
-            };
-            let v = s.choose("cv", dom);
-            let cnt = s.cnt.clone();
-            s.cnt = s.bind("cn", format!("[{cnt} EXCEPT !.{c} = {v}]"));
-        }
+        (StmtKind::CountHavoc { .. }, Outcome::Changed) => count_lost(&at, s),
         (StmtKind::MsgHavoc, Outcome::Changed) => {
             let msg = s.msg.clone();
             let any = s.choose("mh", "[MsgSlots -> {\"absent\", \"sent\"}]");

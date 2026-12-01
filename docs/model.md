@@ -481,9 +481,16 @@ additions.
   commits (the run's own `pend` field), and forgotten when it rolls back.
   A count of calls is a function from the value of the argument the
   promise compares to a count: a call names the tracked row through its
-  argument, counts at once, and no rollback undoes it. A count is any
-  value after code the extractor cannot follow touches the counted rows or
-  the tracked row, or after a write moves a counted row's foreign key.
+  argument, counts at once, and no rollback undoes it. Two counts of one
+  child model by two foreign keys each count a create through their own
+  key. Code the extractor cannot follow that touches the counted rows or
+  the tracked row, a write that moves a counted row's foreign key, and a
+  counted function the extractor loses (handed to code it cannot follow,
+  such as a retry helper, or called recursively: it counts as reaching
+  model state, like a query) leave the count unknown: the step reports the
+  promise as breakable there and is not followed further, rather than
+  choosing every count (a count per key would multiply the states by every
+  function from keys to counts).
 - **The status stays.** A count changes on steps that write no field the
   promise names (a create of another row, a call), so the slice of named
   fields would drop what decides them: a model with a count keeps the
@@ -494,8 +501,8 @@ additions.
   row about the tracked row, matching some consumer's filter (its `tags`),
   takes a free slot: pending, owned by its transaction, until it commits
   (sent) or rolls back (free again); outside a transaction it is sent at
-  once. With no free slot the step is reported as a bound (`bound`) and not
-  followed. A sent message stays sent: the broker may hold it after the
+  once. With no free slot the step is not followed, and a note names the
+  bound: a pass holds within it, as within the instance bound. A sent message stays sent: the broker may hold it after the
   row is deleted, so code the extractor cannot follow may add messages,
   never take one back.
 - **Delivery.** A run of a consumer fed by the outbox, in the variant where
@@ -510,7 +517,10 @@ additions.
   inserts nothing when it is done or this run's own; another run's
   uncommitted marker makes it wait. Any other claim (another key, a key the
   IR does not name, a message about another row) says nothing: its
-  `matched` test is opaque.
+  `matched` test is opaque. A marker model the code also deletes, updates
+  or writes through raw SQL, or one with a relation (a cascade or a nested
+  write may remove a marker the code never names), is not trusted: every
+  claim on it says nothing, with a not-covered entry.
 - **A free consumer** (no `delivers`, or a parameter the extractor cannot
   name) is modeled as before: any message, any id, any row. On case 37's
   fixed twin that breaks the promise: the marker dedupes a message, and

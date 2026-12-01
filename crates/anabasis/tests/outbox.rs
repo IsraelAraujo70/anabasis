@@ -214,3 +214,117 @@ fn the_new_forms_outside_their_subset_are_errors() {
         }
     }
 }
+
+/// A copy of a corpus twin with `(file, from, to)` edits.
+fn edited(name: &str, case_name: &str, variant: &str, edits: &[(&str, &str, &str)]) -> TempDir {
+    let dir = TempDir::new(&format!("outbox-{name}"));
+    copy_project(&case(case_name, variant), &dir.0);
+    for (file, from, to) in edits {
+        edit(&dir.0.join(file), from, to);
+    }
+    dir
+}
+
+const CALL: &str = "const result = await this.geocoder.geocode({ jobId: job.id, attempt: job.attempts, address: job.address });";
+
+/// A counted call the extractor cannot follow to its call (a retry helper
+/// it cannot read, a recursion) is not zero calls: the count is lost there,
+/// with a not-covered entry, and the promise may break at that place.
+#[test]
+fn a_counted_call_the_extractor_loses_breaks_the_promise_there() {
+    common::require_everystate();
+    let variants = [
+        (
+            "retry",
+            "src/jobs/geocode.processor.ts",
+            CALL,
+            "const req = { jobId: job.id, attempt: job.attempts, address: job.address };\n    const result = await retry(() => this.geocoder.geocode(req));",
+        ),
+        (
+            "recursion",
+            "src/jobs/geocoder.client.ts",
+            "    if (!response?.ok) return { ok: false };",
+            "    if (!response?.ok) return this.geocode(request);",
+        ),
+    ];
+    for (name, file, from, to) in variants {
+        let dir = edited(name, "38-job-paid-call", "fixed", &[(file, from, to)]);
+        let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            ir.uncovered.iter().any(|u| u.at.file == file),
+            "{name}: {:?}",
+            ir.uncovered
+        );
+        assert_eq!(
+            verdict(&run(&ir), "one-paid-call-per-attempt").0,
+            Verdict::Violated,
+            "{name}"
+        );
+    }
+}
+
+/// A marker model with a relation may lose rows the code never names (a
+/// cascade, a nested write): not trusted.
+#[test]
+fn a_related_marker_is_not_trusted() {
+    common::require_everystate();
+    let schema = "prisma/schema.prisma";
+    let dir = edited(
+        "marker-related",
+        "37-order-outbox-ship",
+        "fixed",
+        &[
+            (
+                schema,
+                "model ProcessedMessage {\n  messageId   String   @id\n",
+                "model ProcessedMessage {\n  messageId   String   @id\n  orderId     String?\n  order       Order?   @relation(fields: [orderId], references: [id], onDelete: Cascade)\n",
+            ),
+            (
+                schema,
+                "  outbox    OutboxMessage[]\n",
+                "  outbox    OutboxMessage[]\n  markers   ProcessedMessage[]\n",
+            ),
+        ],
+    );
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        ir.uncovered
+            .iter()
+            .any(|u| u.at.file == schema && u.why.contains("ProcessedMessage")),
+        "{:?}",
+        ir.uncovered
+    );
+    assert_eq!(verdict(&run(&ir), "order-ships-once").0, Verdict::Violated);
+}
+
+/// More messages about one row than the model holds: the step says so in
+/// a note naming the bound, not the range of values.
+#[test]
+fn more_messages_than_the_bound_is_a_note() {
+    common::require_everystate();
+    let create =
+        "      await tx.outboxMessage.create({ data: { topic: ORDER_PAID, orderId: id } });\n";
+    let dir = edited(
+        "messages-bound",
+        "37-order-outbox-ship",
+        "fixed",
+        &[
+            ("src/orders/orders.service.ts", create, &create.repeat(3)),
+            ("anabasis.promises.ts", ".count() <= 1", ".count() <= 2"),
+        ],
+    );
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let report = run(&ir);
+    let p = report
+        .promises
+        .iter()
+        .find(|p| p.promise == "order-ships-once")
+        .expect("the promise");
+    assert!(
+        p.notes
+            .iter()
+            .any(|n| n.contains("outbox messages") && n.contains("instance bound")),
+        "{:?}",
+        p.notes
+    );
+}

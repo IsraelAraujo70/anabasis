@@ -1734,7 +1734,9 @@ impl<'m> ProcCompiler<'m> {
                     lock: Lock::Row { entity, row },
                     ..
                 } if self.mine(entity) => named.extend(self.named_row(row)),
-                Op::Create { entity, set, .. } => named.extend(self.parent_named(entity, set)),
+                Op::Create { entity, set, .. } => {
+                    named.extend(self.parent_named(entity, set).into_iter().map(|(_, n)| n));
+                }
                 Op::Call { target, args, .. } => {
                     named.extend(self.call_named(target, args).into_iter().map(|(_, n)| n));
                 }
@@ -1759,21 +1761,29 @@ impl<'m> ProcCompiler<'m> {
         }
     }
 
-    /// The tracked row a create of a counted child or of an outbox row names
-    /// through its foreign key.
-    fn parent_named(&self, entity: &str, set: &BTreeMap<String, Val>) -> Option<Named> {
-        let (fk, references) =
-            if let Some((_, _, fk, r)) = self.mode.children.iter().find(|(_, e, ..)| e == entity) {
-                (fk, r)
-            } else {
-                let ob = self.mode.outbox.filter(|o| o.entity == entity)?;
-                (&ob.fk, &ob.references)
-            };
-        let value = match set.get(fk) {
+    /// The rows a create names through foreign keys the model follows: per
+    /// counter of rows of its entity (`Some(counter)`), and as an outbox row
+    /// (`None`).
+    fn parent_named(
+        &self,
+        entity: &str,
+        set: &BTreeMap<String, Val>,
+    ) -> Vec<(Option<usize>, Named)> {
+        let value = |fk: &str| match set.get(fk) {
             Some(Val::Name(n)) => n.clone(),
             _ => "?".into(),
         };
-        Some(self.resolve(references, &value))
+        let mut out: Vec<(Option<usize>, Named)> = self
+            .mode
+            .children
+            .iter()
+            .filter(|(_, e, ..)| e == entity)
+            .map(|(i, _, fk, r)| (Some(*i), self.resolve(r, &value(fk))))
+            .collect();
+        if let Some(ob) = self.mode.outbox.filter(|o| o.entity == entity) {
+            out.push((None, self.resolve(&ob.references, &value(&ob.fk))));
+        }
+        out
     }
 
     /// Each counter of calls to `target`, and the row its call names.
@@ -2719,29 +2729,26 @@ impl<'m> ProcCompiler<'m> {
                     via,
                     ..
                 } => {
-                    let child = self.mode.children.iter().find(|(_, e, ..)| e == entity);
-                    let kind = if let Some((counter, ..)) = child {
-                        StmtKind::Child { counter: *counter }
-                    } else {
-                        match self.mode.outbox {
+                    // One step per counter of its rows (each through its own
+                    // foreign key), and one as a message.
+                    for (counter, named) in self.parent_named(entity, set) {
+                        let kind = match counter {
+                            Some(counter) => StmtKind::Child { counter },
                             // A row no consumer's filter can match is no
                             // message of theirs.
-                            Some(ob)
-                                if ob.entity == *entity
-                                    && ob.filters.iter().any(|f| {
-                                        f.iter().all(|(k, v)| tags.get(k).is_none_or(|t| t == v))
-                                    }) =>
+                            None if self.mode.outbox.is_some_and(|ob| {
+                                ob.filters.iter().any(|f| {
+                                    f.iter().all(|(k, v)| tags.get(k).is_none_or(|t| t == v))
+                                })
+                            }) =>
                             {
                                 StmtKind::Message
                             }
-                            _ => continue,
-                        }
-                    };
-                    let Some(named) = self.parent_named(entity, set) else {
-                        continue;
-                    };
-                    let node = Self::stmt(kind, at, via);
-                    out.extend(self.on_row(&named, assign, node, at));
+                            None => continue,
+                        };
+                        let node = Self::stmt(kind, at, via);
+                        out.extend(self.on_row(&named, assign, node, at));
+                    }
                 }
                 Op::Call {
                     target,
