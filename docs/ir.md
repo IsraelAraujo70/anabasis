@@ -97,20 +97,27 @@ promise names them.
    schema order (left out when empty). An entity a lease names also lists
    every required integer field in `fields`: the filters that fence a
    takeover compare them, and the promise does not name them.
-2. **The clock in `set`.** A `create` or `write` sets a time field to
+2. **Every write of an entity a lease names** is in the IR, a `write` with
+   no `to` and no `set` when it touches no tracked field: a run that lost
+   the lease must not write the row at all. An `@updatedAt` field a lease
+   names is set to `{"now": true}` by every create and write that does not
+   set it.
+3. **The clock in `set`.** A `create` or `write` sets a time field to
    `{"now": true}` (the instant the clock gives when the statement runs, from
    `new Date()` or `Date.now()`), to `null` (no instant), or to `"?"` (any
    instant, with an `uncovered` entry).
-3. **`elapsed` conditions.** `{"elapsed": "<read>.<field>", "ms": n}`: at
+4. **`elapsed` conditions.** `{"elapsed": "<read>.<field>", "ms": n}`: at
    least `n` milliseconds have passed since the instant a time field of a
    read holds, by a clock read after the last statement before the test. It
    is how `Date.now() < job.leasedAt.getTime() + LEASE_MS` reads (negated),
    in any arrangement of `+`, `-`, `<`, `<=`, `>`, `>=`, `getTime()`,
-   `valueOf()`, unary `+`, `new Date(...)` and `?? 0`. A field that holds no
+   `valueOf()`, unary `+`, `new Date(...)` and `?? 0` (a `Date` plus a number
+   is a string, and `stamp?.getTime()` with no `?? 0` may be NaN: both
+   opaque). A field that holds no
    instant counts as long ago, as JavaScript's `null` (and `?? 0`) does in a
    comparison. Any other comparison of times is `"opaque"`, with an
    `uncovered` entry.
-4. **Lease promises.** A promise holds either `holds` or `lease`: `{"field",
+5. **Lease promises.** A promise holds either `holds` or `lease`: `{"field",
    "ms", "kind"}`, `kind` `after_expiry` or `fenced`. `lease<Job>('job-lease',
    (j) => j.leasedAt, LEASE_MS)` gives two of them, `job-lease/after-expiry`
    and `job-lease/fenced` ([model.md](model.md#leases)).

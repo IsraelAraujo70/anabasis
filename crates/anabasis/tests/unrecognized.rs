@@ -44,6 +44,11 @@ fn date_setters_fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/date-setters")
 }
 
+/// A lease on an `@updatedAt` field: every write stamps it.
+fn updated_at_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/updated-at")
+}
+
 /// Statuses and ids overwritten in memory: same markers, another project.
 fn memory_fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/memory-writes")
@@ -143,7 +148,7 @@ fn every_pattern_the_extractor_does_not_understand_is_reported() {
     check_uncovered(&fixture(), 40);
     check_uncovered(&memory_fixture(), 5);
     check_uncovered(&values_fixture(), 6);
-    check_uncovered(&times_fixture(), 8);
+    check_uncovered(&times_fixture(), 10);
     check_uncovered(&date_setters_fixture(), 2);
 }
 
@@ -257,7 +262,8 @@ fn guards_filters_and_rows_are_never_stronger_than_the_code() {
     check_expectations(&fixture(), 14);
     check_expectations(&memory_fixture(), 4);
     check_expectations(&values_fixture(), 2);
-    check_expectations(&times_fixture(), 4);
+    check_expectations(&times_fixture(), 5);
+    check_expectations(&updated_at_fixture(), 4);
 }
 
 fn check_expectations(root: &Path, at_least: usize) {

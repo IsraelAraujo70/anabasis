@@ -529,7 +529,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         _ => Value::Unknown,
                     },
                     UnaryOperator::UnaryPlus => match v {
-                        v @ (Value::Num(_) | Value::Time(_)) => v,
+                        v @ Value::Num(_) => v,
+                        Value::Time(t) => Value::Time(Rc::new(t.number())),
                         _ => Value::Unknown,
                     },
                     _ => Value::Unknown,
@@ -775,7 +776,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Time(t)
                         if t.now == 0 && t.k == 0 && matches!(right, Value::Num(n) if n == 0.0) =>
                     {
-                        Value::Time(t)
+                        Value::Time(Rc::new(TimeLin {
+                            nan: false,
+                            ..(*t).clone()
+                        }))
                     }
                     // Never nullish.
                     Value::Str(_)
@@ -882,6 +886,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return self.time_opaque(
                 span,
                 "computes a time in a way the extractor does not follow",
+            );
+        }
+        if d.nan {
+            return self.time_opaque(
+                span,
+                "reads a time field that may hold no instant through `?.` with no `?? 0` (NaN, every comparison false)",
             );
         }
         if d.now == -1 {
@@ -1147,14 +1157,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             if self.writes.date_setters || self.writes.writes_dynamic() {
                 return Value::Time(Rc::new(TimeLin::lost()));
             }
-            return match args.as_slice() {
-                [] => Value::Time(Rc::new(TimeLin::clock(self.clock))),
-                [t @ Value::Time(_)] => t.clone(),
+            let t = match args.as_slice() {
+                [] => TimeLin::clock(self.clock),
+                [Value::Time(t)] => (**t).clone(),
                 [Value::Num(k)] if k.fract() == 0.0 && k.abs() < 1e15 => {
-                    Value::Time(Rc::new(TimeLin::constant(*k as i64)))
+                    TimeLin::constant(*k as i64)
                 }
-                _ => Value::Time(Rc::new(TimeLin::lost())),
+                _ => TimeLin::lost(),
             };
+            return Value::Time(Rc::new(TimeLin { date: true, ..t }));
         }
         if self.constructs_client(&n.callee) {
             if self.pure == 0 {
@@ -1992,9 +2003,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         match &object {
             // A `Date` and the number it stands for are the same here.
-            Value::Time(_) if matches!(prop, "getTime" | "valueOf") => {
+            Value::Time(t) if matches!(prop, "getTime" | "valueOf") => {
                 self.eval_args(&call.arguments);
-                object.clone()
+                // `stamp?.getTime()` on a field that holds no instant is
+                // `undefined`: NaN in arithmetic.
+                let optional = call
+                    .callee
+                    .as_member_expression()
+                    .is_some_and(|m| m.optional());
+                Value::Time(Rc::new(TimeLin {
+                    nan: t.nan || (optional && t.stamp.is_some()),
+                    ..t.number()
+                }))
             }
             Value::Time(_) => {
                 self.eval_args(&call.arguments);

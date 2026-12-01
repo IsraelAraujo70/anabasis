@@ -90,26 +90,30 @@ pub struct TimeLin {
     pub k: i64,
     /// Arithmetic the extractor did not follow went into it.
     pub lost: bool,
+    /// A `Date` object, not the number it stands for: `+` on it builds a
+    /// string.
+    pub date: bool,
+    /// May be `NaN`: a field that may hold no instant read through `?.`
+    /// with no `?? 0` (`undefined` in arithmetic), every comparison false.
+    pub nan: bool,
 }
 
 impl TimeLin {
+    /// `Date.now()`; `new Date()` is the same, as a `Date`.
     pub fn clock(epoch: u64) -> TimeLin {
         TimeLin {
             now: 1,
             epoch: Some(epoch),
-            stamp: None,
-            k: 0,
-            lost: false,
+            ..TimeLin::constant(0)
         }
     }
 
+    /// A time field of a read: a `Date`.
     pub fn stamp(name: Name) -> TimeLin {
         TimeLin {
-            now: 0,
-            epoch: None,
             stamp: Some((name, 1)),
-            k: 0,
-            lost: false,
+            date: true,
+            ..TimeLin::constant(0)
         }
     }
 
@@ -120,6 +124,16 @@ impl TimeLin {
             stamp: None,
             k,
             lost: false,
+            date: false,
+            nan: false,
+        }
+    }
+
+    /// The same instant as a number (`getTime()`, unary `+`).
+    pub fn number(&self) -> TimeLin {
+        TimeLin {
+            date: false,
+            ..self.clone()
         }
     }
 
@@ -148,12 +162,16 @@ impl TimeLin {
             }
             _ => (None, true),
         };
+        // `+` with a `Date` concatenates strings.
+        let concat = sign == 1 && (self.date || other.date);
         TimeLin {
             now: self.now + sign * other.now,
             epoch,
             stamp,
             k: self.k + sign * other.k,
-            lost: lost || self.lost || other.lost,
+            lost: lost || concat || self.lost || other.lost,
+            date: false,
+            nan: self.nan || other.nan,
         }
     }
 }

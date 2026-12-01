@@ -344,7 +344,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.nested_writes(span, model, &data);
                 let to = self.data_status(entity, &data, span);
                 let set = self.data_nums(entity, &data, span);
-                if to.is_none() && set.is_empty() {
+                // A lease asks every write of its row whose run lost it.
+                if to.is_none() && set.is_empty() && self.ents[entity].times.is_empty() {
                     return Value::Unknown;
                 }
                 let base = self.pending_name.take().unwrap_or_else(|| "result".into());
@@ -389,8 +390,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 };
                 let to = self.data_status(entity, &update, span);
                 let set = self.data_nums(entity, &update, span);
+                let leased = !self.ents[entity].times.is_empty();
                 match (to, set) {
-                    (None, set) if set.is_empty() => self.emit(create_op),
+                    (None, set) if set.is_empty() && !leased => self.emit(create_op),
                     (to, set) => {
                         let bind = self.new_bind(
                             BindKind::Write,
@@ -732,6 +734,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let model = &self.p.schema.models[self.ents[entity].model];
                     let def = model.field(&field).expect("a field of the model");
                     match def.default.as_deref().map(str::trim) {
+                        _ if def.updated_at => IVal::Now,
                         Some("now()") => IVal::Now,
                         None if def.optional => IVal::Null,
                         _ => IVal::Unknown,
@@ -801,9 +804,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             out.push((field, update));
         }
         for field in self.ents[entity].times.clone() {
+            // `@updatedAt`: the client writes the clock when `data` does not.
+            let updated_at = self.p.schema.models[self.ents[entity].model]
+                .field(&field)
+                .is_some_and(|f| f.updated_at);
             let val = match data {
+                Value::Undefined if updated_at => IVal::Now,
                 Value::Undefined => continue,
                 Value::Object(o) => match o.get(&field) {
+                    Value::Undefined if updated_at => IVal::Now,
                     Value::Undefined => continue,
                     other => self.time_val(&other),
                 },

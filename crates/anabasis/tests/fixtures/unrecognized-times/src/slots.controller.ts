@@ -78,6 +78,30 @@ export class SlotsController {
     }
   }
 
+  @Post(':id/concat')
+  async concat(@Param('id') id: string) {
+    const slot = await this.prisma.slot.findUniqueOrThrow({ where: { id } });
+    // A Date plus a number is a string.
+    if (Date.now() > (slot.heldAt as unknown as number) + HOLD_MS) { // uncovered: only
+      await this.prisma.slot.update({ where: { id }, data: { heldAt: new Date() } });
+    }
+  }
+
+  @Post(':id/no-fallback')
+  async noFallback(@Param('id') id: string) {
+    const slot = await this.prisma.slot.findUniqueOrThrow({ where: { id } });
+    // No instant: undefined + HOLD_MS is NaN, and the test is false.
+    if (Date.now() >= (slot.heldAt?.getTime() as number) + HOLD_MS) { // uncovered: only
+      await this.prisma.slot.update({ where: { id }, data: { heldAt: new Date() } });
+    }
+  }
+
+  @Post(':id/note')
+  note(@Param('id') id: string) {
+    // Touches no tracked field, but a run that lost the lease must not do it.
+    return this.prisma.slot.update({ where: { id }, data: { note: 'seen' } }); // expect: {"op": "write", "where": "any"}
+  }
+
   @Post(':id/given')
   given(@Param('id') id: string, @Body() body: HoldBody) {
     return this.prisma.slot.update({ where: { id }, data: { heldAt: body.at } }); // uncovered: value

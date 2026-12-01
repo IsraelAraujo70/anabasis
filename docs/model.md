@@ -315,8 +315,10 @@ model of its own, built as a user promise's with these changes.
 - **The holder.** The model keeps which run holds the lease (`holder`, with
   a committed copy that a commit or rollback updates as it does the status):
   a write of the clock that changes the row makes its run the holder; `null`,
-  nobody; any other value, or code the extractor cannot follow, nobody alive
-  (`GONE`). A run that ends while holding the lease leaves it to `GONE`: the
+  nobody; any other value, or code the extractor cannot follow, any of this
+  run, nobody, or nobody alive (`GONE`): an instant the extractor cannot
+  read may be the clock, and such a write is checked as a take when it
+  makes this run the holder. A run that ends while holding the lease leaves it to `GONE`: the
   lease outlives its run until it runs out or another run takes it.
 - **`<name>/after-expiry`.** A write of the clock that changes the row while
   another run (alive or ended) holds it, and the level the writer finds is
@@ -324,7 +326,8 @@ model of its own, built as a user promise's with these changes.
   nobody holds, and the holder writing the clock again (a renewal), are not.
 - **`<name>/fenced`.** A run remembers that it took the lease (`took`). Any
   later write of that run that changes the row while another run holds the
-  lease is a violation at that write. A run past its lease that nobody took
+  lease is a violation at that write, a write of fields the model does not
+  track included (a lease's IR keeps every write of its entity). A run past its lease that nobody took
   over may still write: the lease is lost when it is taken over, not when it
   runs out.
 
@@ -568,6 +571,11 @@ Where the model says more than the code does (false alarms):
 - A cut (`cut(fn)` in `anabasis.promises.ts`) makes what the function returns
   any value, so tests on it are opaque: the model gets smaller and less
   precise, never smaller than the code.
+- A lease assumes one clock that only moves forward: clocks of several
+  machines, or one that steps back (an NTP correction), are not modeled.
+  `took` belongs to one run: a worker that takes the lease in one entry
+  point and finishes in another (two routes, two messages) is not fenced by
+  the model, which sees two runs. `conform` does not observe instants.
 - A lease: a wait tested in a later step than the read of its stamp grows
   that stamp alone, not the row, so a takeover that reads, runs another
   statement, tests the wait and writes fenced on the token it read may look

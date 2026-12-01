@@ -2427,3 +2427,56 @@ fn a_time_test_the_model_does_not_follow_guards_nothing() {
         check::report::render(&report)
     );
 }
+
+/// An instant the extractor cannot read may be the clock: a takeover that
+/// writes one over a live lease, without reading the clock, takes it. Seen
+/// failing with the holder of an unreadable instant never this run.
+#[test]
+fn an_unreadable_instant_may_take_the_lease() {
+    let mut any = reclaim(false, false);
+    let body = any["body"].as_array_mut().expect("a body");
+    let last = body.len() - 1;
+    body[last]["set"]["leasedAt"] = json!("?");
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), any]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![26]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Code the extractor cannot follow may write the clock over a live lease,
+/// for the run it is in. Seen failing with havoc's holder never this run.
+#[test]
+fn code_the_extractor_cannot_follow_may_take_the_lease() {
+    let havoc = process(
+        "Job.sync",
+        40,
+        vec![json!({"op": "havoc", "entity": "Job", "at": at(41)})],
+    );
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), havoc]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![11, 41]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A write that touches nothing the model tracks still writes the row: a
+/// run that lost the lease and then writes it breaks `fenced`. Seen failing
+/// with such writes left out of the fenced model.
+#[test]
+fn a_write_of_nothing_tracked_after_losing_the_lease_is_not_fenced() {
+    let mut w = work(true);
+    w["body"][1] = json!({"op": "write", "entity": "Job", "row": {"id": "id"},
+                          "where": {"in": ["RUNNING"]}, "on_no_match": "noop", "at": at(33)});
+    let (report, summary) = user_check(&job(vec![enqueue(), w, reclaim(true, true)]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/fenced"),
+        (Verdict::Violated, vec![33]),
+        "{}",
+        check::report::render(&report)
+    );
+}

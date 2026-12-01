@@ -724,6 +724,15 @@ fn touches(q: &Query, model: &Model, entity: &str, ir: &Ir, database: &dyn Datab
         None => changes(q, ir, database),
         Some(m) if m != entity => false,
         Some(_) => match q.op.as_str() {
+            // A fenced lease's model has a step for every write of the row.
+            op if prisma::is_update(op)
+                && model
+                    .lease
+                    .as_ref()
+                    .is_some_and(|l| l.kind == crate::ir::LeaseKind::Fenced) =>
+            {
+                true
+            }
             op if prisma::is_update(op) => {
                 let status = model
                     .promise

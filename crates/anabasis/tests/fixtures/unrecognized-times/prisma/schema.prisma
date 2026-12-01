@@ -11,4 +11,5 @@ model Slot {
   id        String    @id @default(uuid())
   heldAt    DateTime?
   createdAt DateTime  @default(now())
+  note      String?
 }

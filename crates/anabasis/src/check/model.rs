@@ -1630,7 +1630,10 @@ impl<'m> ProcCompiler<'m> {
                     // it (for the built-in promises, one that leaves the
                     // status alone: the lock it takes is left out, which only
                     // adds interleavings).
-                    if to.is_none() && updates.is_empty() {
+                    // A fenced lease keeps every write: it asks each whether
+                    // its run lost the lease.
+                    let fenced = self.mode.lease.is_some_and(|l| l.kind == LeaseKind::Fenced);
+                    if to.is_none() && updates.is_empty() && !fenced {
                         continue;
                     }
                     let to = to.unwrap_or(Vals::Keep);
@@ -2233,6 +2236,11 @@ impl<'m> ProcCompiler<'m> {
                     }
                     defs.extend(field.clone());
                 }
+                // Code the extractor cannot follow may write the row, and
+                // take the lease, for the run it is in.
+                StmtKind::Havoc if self.mode.lease.is_some_and(|l| l.kind == LeaseKind::Fenced) => {
+                    uses.insert(TOOK.into());
+                }
                 StmtKind::Create { set, .. } => {
                     for (_, e) in set {
                         e.fields(&mut uses);
@@ -2447,12 +2455,12 @@ impl<'m> ProcCompiler<'m> {
                 matches!(
                     s.kind,
                     StmtKind::Create {
-                        stamp: Some(Stamp::Now),
+                        stamp: Some(Stamp::Now | Stamp::Any),
                         ..
                     } | StmtKind::Write {
-                        stamp: Some(Stamp::Now),
+                        stamp: Some(Stamp::Now | Stamp::Any),
                         ..
-                    }
+                    } | StmtKind::Havoc
                 )
             })
         {
