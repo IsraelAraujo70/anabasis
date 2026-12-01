@@ -93,7 +93,7 @@ export class LookupTablesController {
   @Post(':id/plan')
   async plan(@Param('id') id: string, @Body() body: { step: string }) {
     const plan = PLAN[body.step];
-    if (plan === undefined) throw new Error('unknown step');
+    if (plan === undefined) return;
     await this.prisma.order.update({ where: { id }, data: { status: plan.status } }); // uncovered: any
   }
 
