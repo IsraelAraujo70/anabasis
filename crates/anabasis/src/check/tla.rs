@@ -15,8 +15,8 @@
 use std::fmt::Write as _;
 
 use super::model::{
-    ABSENT, Action, FieldKind, KNOWN, Micro, Model, NExpr, NO_ROW, NUpdate, Outcome, PCond, Proc,
-    StmtKind, UNKNOWN, Vals,
+    ABSENT, Action, FieldKind, Heard, KNOWN, Micro, Model, NExpr, NO_ROW, NOT_YET, NOTHING,
+    NUpdate, OTHER_OUTCOME, Outcome, PCond, Proc, StmtKind, UNKNOWN, Vals,
 };
 use crate::ir::{CmpOp, Expr, PromiseKind, StepRow, Term};
 
@@ -169,6 +169,26 @@ fn hist_type(model: &Model) -> String {
     format!("[{}]", f.join(", "))
 }
 
+/// The model holds what some provider did with the row (`did`).
+fn has_did(model: &Model) -> bool {
+    !model.providers.is_empty()
+}
+
+/// The field of `did` that holds what `provider` did.
+pub fn did_field(model: &Model, provider: &str) -> String {
+    let i = model
+        .providers
+        .iter()
+        .position(|p| p.name == provider)
+        .expect("a provider of the model");
+    format!("d{}", i + 1)
+}
+
+/// What `provider` did, in the record `d`.
+fn did_of(model: &Model, d: &str, provider: &str) -> String {
+    format!("{d}.{}", did_field(model, provider))
+}
+
 fn shared_vars(model: &Model) -> Vec<&'static str> {
     let mut vars = vec!["status"];
     if has_vals(model) {
@@ -188,6 +208,9 @@ fn shared_vars(model: &Model) -> Vec<&'static str> {
     }
     if model.has_born {
         vars.push("born");
+    }
+    if has_did(model) {
+        vars.push("did");
     }
     if has_hist(model) {
         vars.push("hist");
@@ -214,15 +237,19 @@ fn default_of(kind: FieldKind) -> String {
         FieldKind::Listed => string(NO_ROW),
         FieldKind::Known => "States".into(),
         FieldKind::Num | FieldKind::Input => "0".into(),
+        FieldKind::Outcome => string(NOTHING),
     }
 }
 
-/// The arguments of an operator on one row: its status, the record of its
-/// numbers when the model tracks some, and its history when it has one.
-fn row_args(model: &Model, st: &str, vals: &str, hist: &str) -> String {
+/// The arguments that say what a promise reads of the row: its status, its
+/// numbers, what the providers did with it, and its history.
+fn row_args(model: &Model, st: &str, vals: &str, did: &str, hist: &str) -> String {
     let mut args = vec![st.to_owned()];
     if has_vals(model) {
         args.push(vals.to_owned());
+    }
+    if has_did(model) {
+        args.push(did.to_owned());
     }
     if has_hist(model) {
         args.push(hist.to_owned());
@@ -231,8 +258,8 @@ fn row_args(model: &Model, st: &str, vals: &str, hist: &str) -> String {
 }
 
 /// `Holds(...)` applied to a row (see [`row_args`]).
-fn holds(model: &Model, st: &str, vals: &str, hist: &str) -> String {
-    format!("Holds({})", row_args(model, st, vals, hist))
+fn holds(model: &Model, st: &str, vals: &str, did: &str, hist: &str) -> String {
+    format!("Holds({})", row_args(model, st, vals, did, hist))
 }
 
 /// `Hist(...)`: the history once the committed row is `st`, `vals`.
@@ -253,6 +280,8 @@ struct Ctx<'c> {
     /// In a step: the row before and the row after.
     before: (&'c str, &'c str),
     after: (&'c str, &'c str),
+    /// What the providers did (only a `promise` outside `ever` reads it).
+    d: &'c str,
     /// `ever` number `i` as a TLA+ expression.
     ever: &'c dyn Fn(usize) -> String,
 }
@@ -310,6 +339,18 @@ fn expr(model: &Model, e: &Expr, c: &Ctx<'_>) -> String {
                 .position(|x| x == &**e)
                 .expect("every ever of the promise is listed");
             (c.ever)(i)
+        }
+        Expr::Outcome {
+            provider,
+            negated,
+            outcomes,
+        } => {
+            let values: Vec<String> = outcomes
+                .iter()
+                .map(|o| o.clone().unwrap_or_else(|| NOT_YET.into()))
+                .collect();
+            let op = if *negated { "\\notin" } else { "\\in" };
+            format!("({} {op} {})", did_of(model, c.d, provider), set(&values))
         }
         Expr::And(es) | Expr::Or(es) => {
             let sep = if matches!(e, Expr::And(_)) {
@@ -483,6 +524,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
                         v: "hv",
                         before: ("hst", "hv"),
                         after: ("hst", "hv"),
+                        d: "did",
                         ever: &ever,
                     };
                     format!(
@@ -508,8 +550,8 @@ fn spec_with(model: &Model, observe: bool) -> String {
                 fields.join(", ")
             );
         }
-        let row0 = row_args(model, "ps0", "pv0", "ph0");
-        let row1 = row_args(model, "ps1", "pv1", "ph1");
+        let row0 = row_args(model, "ps0", "pv0", "pd0", "ph0");
+        let row1 = row_args(model, "ps1", "pv1", "pd1", "ph1");
         let ever = |i: usize| format!("hh.{}", ever_field(i));
         match promise.kind {
             PromiseKind::Always => {
@@ -518,13 +560,14 @@ fn spec_with(model: &Model, observe: bool) -> String {
                     v: "hv",
                     before: ("hst", "hv"),
                     after: ("hst", "hv"),
+                    d: "hd",
                     ever: &ever,
                 };
                 let _ = writeln!(
                     out,
                     "\\* The promise `{}`, on a row that exists.\nHolds({}) == hst = {} \\/ {}",
                     promise.name,
-                    row_args(model, "hst", "hv", "hh"),
+                    row_args(model, "hst", "hv", "hd", "hh"),
                     string(ABSENT),
                     expr(model, &promise.holds, &c)
                 );
@@ -541,6 +584,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
                     v: "pv0",
                     before: ("ps0", "pv0"),
                     after: ("ps1", "pv1"),
+                    d: "pd0",
                     ever: &|i| format!("ph0.{}", ever_field(i)),
                 };
                 let changed = if has_vals(model) {
@@ -591,6 +635,30 @@ fn spec_with(model: &Model, observe: bool) -> String {
             init.push(format!("vals \\in [{}]", any.join(", ")));
         }
     }
+    if has_did(model) {
+        let fields: Vec<String> = model
+            .providers
+            .iter()
+            .map(|p| {
+                let f = did_field(model, &p.name);
+                if observe {
+                    // A trace does not see the provider act: what it did is
+                    // chosen at the start, and stays (it acts once, and an
+                    // answer of nothing is always allowed).
+                    let mut values = vec![NOT_YET.to_owned()];
+                    values.extend(p.outcomes.iter().cloned());
+                    format!("{f} : {}", set(&values))
+                } else {
+                    format!("{f} |-> {}", string(NOT_YET))
+                }
+            })
+            .collect();
+        if observe {
+            init.push(format!("did \\in [{}]", fields.join(", ")));
+        } else {
+            init.push(format!("did = [{}]", fields.join(", ")));
+        }
+    }
     if has_hist(model) {
         if model.starts_absent && !observe {
             let f: Vec<String> = (0..evers(model).len())
@@ -609,7 +677,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
     }
     // A row nothing creates starts as anything that keeps the promise.
     if model.promise.is_some() && !is_step(model) && !model.starts_absent && !observe {
-        init.push(holds(model, "status", "vals", "hist"));
+        init.push(holds(model, "status", "vals", "did", "hist"));
     }
     if model.has_tx {
         init.push("committed = status".into());
@@ -665,14 +733,25 @@ fn spec_with(model: &Model, observe: bool) -> String {
             names.push(format!("{}(k)", action_name(proc, action)));
         }
     }
-    if names.is_empty() {
+    let mut acts = Vec::new();
+    if !observe {
+        for (i, provider) in model.providers.iter().enumerate() {
+            out.push_str(&provider_text(model, i, provider));
+            out.push('\n');
+            acts.push(provider_name(i));
+        }
+    }
+    let mut next = Vec::new();
+    if !names.is_empty() {
+        next.push(format!("\\E k \\in Runs :\n{}", bullets(&names, 8, "\\/")));
+    }
+    next.extend(acts);
+    if next.is_empty() {
         let _ = writeln!(out, "Next == FALSE");
+    } else if next.len() == 1 {
+        let _ = writeln!(out, "Next ==\n    {}", next[0]);
     } else {
-        let _ = writeln!(
-            out,
-            "Next ==\n    \\E k \\in Runs :\n{}",
-            bullets(&names, 8, "\\/")
-        );
+        let _ = writeln!(out, "Next ==\n{}", bullets(&next, 4, "\\/"));
     }
     let _ = writeln!(out, "\nSpec == Init /\\ [][Next]_vars");
     let _ = writeln!(out, "{INVARIANT} == event = {{}}");
@@ -687,6 +766,58 @@ fn bullets(items: &[String], indent: usize, op: &str) -> String {
         .map(|i| format!("{pad}{op} {i}"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The name of the action in which provider `i` acts.
+pub fn provider_name(i: usize) -> String {
+    format!("Provider{}", i + 1)
+}
+
+/// The provider acts once on the row, at any moment, with one of its
+/// outcomes: only what it did changes, and the promise is checked after.
+fn provider_text(model: &Model, i: usize, provider: &super::model::ModelProvider) -> String {
+    let did = did_of(model, "did", &provider.name);
+    let mut conj = vec![
+        format!("{did} = {}", string(NOT_YET)),
+        format!(
+            "did' = [did EXCEPT !.{} = o]",
+            did_field(model, &provider.name)
+        ),
+    ];
+    let event = match &model.promise {
+        Some(_) => {
+            let (st, vs) = if model.has_tx {
+                ("committed", "cvals")
+            } else {
+                ("status", "vals")
+            };
+            format!(
+                "PromEv({}, {}, {})",
+                row_args(model, st, vs, "did", "hist"),
+                row_args(model, st, vs, "did'", "hist"),
+                string(&provider.at.to_string())
+            )
+        }
+        None => "{}".into(),
+    };
+    conj.push(format!("event' = {event}"));
+    conj.push(format!("step' = [p |-> 0, k |-> 0, a |-> {}]", i + 1));
+    let mut unchanged: Vec<String> = shared_vars(model)
+        .into_iter()
+        .filter(|v| *v != "did" && *v != "event")
+        .map(str::to_owned)
+        .collect();
+    unchanged.extend(model.procs.iter().map(proc_var));
+    conj.push(format!("UNCHANGED <<{}>>", unchanged.join(", ")));
+    let mut out = format!(
+        "\\* The provider `{}` acts on the row.\n{} ==\n",
+        provider.name,
+        provider_name(i)
+    );
+    let _ = writeln!(out, "    \\E o \\in {} :", set(&provider.outcomes));
+    out.push_str(&bullets(&conj, 8, "/\\"));
+    out.push('\n');
+    out
 }
 
 /// The values an action rebinds as it goes.
@@ -828,6 +959,14 @@ fn can_be(cond: &PCond, value: bool, l: &str) -> String {
                 format!("{f} \\notin {s}")
             }
         }
+        PCond::Outcome {
+            field,
+            negated,
+            values,
+        } => {
+            let op = if value != *negated { "\\in" } else { "\\notin" };
+            format!("{l}.{field} {op} {}", set(values))
+        }
         PCond::Matched(field) => {
             let f = format!("{l}.{field}");
             if value {
@@ -930,6 +1069,31 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
             }
             Micro::Pause => s.atomic = "NONE".into(),
             Micro::Choose { fields } => s.choose_inputs(fields),
+            Micro::Hear { field, from } => {
+                let word = match from {
+                    Heard::Callback { provider } => {
+                        // An honest callback comes only after the provider
+                        // acted, and says what it did.
+                        let did = did_of(model, "did", provider);
+                        s.guard(format!("{did} # {}", string(NOT_YET)));
+                        did
+                    }
+                    Heard::Answer { provider } => {
+                        let did = did_of(model, "did", provider);
+                        s.choose(
+                            "w",
+                            &format!(
+                                "(IF {did} = {} THEN {{{n}, {o}}} ELSE {{{did}, {n}, {o}}})",
+                                string(NOT_YET),
+                                n = string(NOTHING),
+                                o = string(OTHER_OUTCOME)
+                            ),
+                        )
+                    }
+                    Heard::Any { values } => s.choose("w", &set(values)),
+                };
+                s.set_local(&[(field.clone(), word)]);
+            }
             Micro::TxEnd { atomic, commit } => {
                 let (st, cm, rl) = (s.st.clone(), s.cm.clone(), s.rl.clone());
                 let (vs, cvs) = (s.vals.clone(), s.cvals.clone());
@@ -1006,8 +1170,8 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         } else {
             String::new()
         };
-        let before = row_args(model, cs0, cv0, "hist");
-        let after = row_args(model, &cs1, &cv1, &h1);
+        let before = row_args(model, cs0, cv0, "did", "hist");
+        let after = row_args(model, &cs1, &cv1, "did", &h1);
         s.ev = s.bind(
             "ev",
             format!("{} \\cup PromEv({before}, {after}, {at})", s.ev),
@@ -1024,7 +1188,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
             } else {
                 String::new()
             };
-            let uncommitted = row_args(model, &s.st.clone(), &s.vals.clone(), &hu);
+            let uncommitted = row_args(model, &s.st.clone(), &s.vals.clone(), "did", &hu);
             s.ev = s.bind(
                 "ev",
                 format!(
@@ -1078,6 +1242,9 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
     }
     if model.has_born {
         finals.push(format!("born' = {}", s.born));
+    }
+    if has_did(model) {
+        finals.push("did' = did".into());
     }
     if let Some(h) = hist_next {
         finals.push(format!("hist' = {h}"));

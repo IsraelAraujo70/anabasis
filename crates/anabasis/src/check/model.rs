@@ -14,8 +14,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    CmpOp, Cond, CreateStatus, Entity, Expr, Ir, Isolation, Key, KeyPart, Loc, Lock, OnNoMatch, Op,
-    PromiseKind, Row, To, Update, UserPromise, Val, Where,
+    Callback, CmpOp, Cond, CreateStatus, Entity, Expr, Ir, Isolation, Key, KeyPart, Loc, Lock,
+    OnNoMatch, Op, PromiseKind, Provider, Row, To, Update, UserPromise, Val, Where,
 };
 
 /// The status of a row that does not exist (yet, or any more).
@@ -29,6 +29,12 @@ pub const UNKNOWN: &str = "other";
 pub const PRESENT: &str = "present";
 /// How wide the range may get to cover the literals of a model.
 pub const MAX_SPAN: i64 = 32;
+/// What a provider did with the row before it does anything.
+pub const NOT_YET: &str = "(not yet)";
+/// A provider's answer that says nothing (`undefined`, a timeout).
+pub const NOTHING: &str = "(nothing)";
+/// A value that is none of a provider's outcomes.
+pub const OTHER_OUTCOME: &str = "(other)";
 
 /// What a model is built to check.
 #[derive(Debug, Clone, Copy)]
@@ -82,6 +88,18 @@ pub struct Model {
     pub keys: Vec<String>,
     pub instances: u32,
     pub procs: Vec<Proc>,
+    /// The providers whose phantom state the model holds: the ones the
+    /// promise reads, and the honest ones some process hears from about the
+    /// tracked row. Each acts once, at any moment, with one of its outcomes.
+    pub providers: Vec<ModelProvider>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelProvider {
+    pub name: String,
+    pub outcomes: Vec<String>,
+    /// The declaration, where a step of the provider is reported.
+    pub at: Loc,
 }
 
 pub struct Proc {
@@ -113,6 +131,9 @@ pub enum FieldKind {
     Num,
     /// An input: a value the run is given, any integer in the range.
     Input,
+    /// What a provider said: an answer to a call, or the outcome a callback
+    /// carries. One of its outcomes, `NOTHING` or `OTHER_OUTCOME`.
+    Outcome,
 }
 
 pub const KNOWN: &str = "known";
@@ -280,6 +301,11 @@ pub enum Micro {
     Choose {
         fields: Vec<String>,
     },
+    /// `field` takes what a provider said.
+    Hear {
+        field: String,
+        from: Heard,
+    },
     /// The statement this step runs.
     Run {
         stmt: usize,
@@ -287,6 +313,20 @@ pub enum Micro {
     },
     /// The run throws here (after rolling back, when in a transaction).
     Throw,
+}
+
+/// Where a provider's word comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Heard {
+    /// An honest callback about the tracked row: it runs only once the
+    /// provider acted, and carries what it did.
+    Callback { provider: String },
+    /// An honest answer about the tracked row: what the provider did, or
+    /// nothing.
+    Answer { provider: String },
+    /// Anything: the provider is not trusted, or the row may not be the
+    /// tracked one.
+    Any { values: Vec<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -319,6 +359,12 @@ pub enum PCond {
         op: CmpOp,
         right: NExpr,
     },
+    /// What a provider said (an `Outcome` field) is in / not in `values`.
+    Outcome {
+        field: String,
+        negated: bool,
+        values: Vec<String>,
+    },
     Not(Box<PCond>),
     And(Vec<PCond>),
     Or(Vec<PCond>),
@@ -328,7 +374,7 @@ impl PCond {
     pub fn fields(&self, out: &mut BTreeSet<String>) {
         match self {
             PCond::Opaque => {}
-            PCond::Status { field, .. } | PCond::Matched(field) => {
+            PCond::Status { field, .. } | PCond::Matched(field) | PCond::Outcome { field, .. } => {
                 out.insert(field.clone());
             }
             PCond::Cmp { left, right, .. } => {
@@ -396,18 +442,58 @@ pub fn compile(
         .collect();
     let mut keys = Vec::new();
     let mut procs = Vec::new();
+    let providers: Vec<&Provider> = ir
+        .providers
+        .iter()
+        .filter(|p| p.entity == entity.name)
+        .collect();
+    let read = match target {
+        Target::Promise(p) => {
+            let mut read = BTreeSet::new();
+            p.holds.providers(&mut read);
+            read
+        }
+        Target::Status => BTreeSet::new(),
+    };
     let mode = Mode {
         promise: promise.is_some(),
         status: status_tracked,
         nums: &nums,
+        providers: &providers,
     };
     for (i, process) in ir.processes.iter().enumerate() {
         let mut c = ProcCompiler::new(entity, &states, &mut keys, mode);
         c.index(&process.body, None);
-        if let Some(proc) = c.finish(i + 1, &process.id, &process.body) {
+        if let Some(proc) = c.finish(i + 1, process) {
             procs.push(proc);
         }
     }
+    // A provider is in the model when the promise reads what it did, or
+    // when a step hears from it honestly about the tracked row. Otherwise
+    // what it says is any value, which needs no state.
+    let mut heard = BTreeSet::new();
+    for proc in &procs {
+        for action in &proc.actions {
+            for m in &action.micro {
+                if let Micro::Hear {
+                    from: Heard::Callback { provider } | Heard::Answer { provider },
+                    ..
+                } = m
+                {
+                    heard.insert(provider.clone());
+                }
+            }
+        }
+    }
+    let providers = providers
+        .iter()
+        .filter(|p| read.contains(&p.name) || heard.contains(&p.name))
+        .map(|p| ModelProvider {
+            name: p.name.clone(),
+            outcomes: p.outcomes.clone(),
+            at: p.at.clone(),
+        })
+        .collect();
     let stmts = || procs.iter().flat_map(|p| p.stmts.iter());
     let has_tx = stmts().any(|s| s.in_tx);
     let has_atomic = stmts().any(|s| s.atomic);
@@ -453,6 +539,7 @@ pub fn compile(
         instances,
         procs,
         states,
+        providers,
     }
 }
 
@@ -495,10 +582,20 @@ struct Named {
 
 #[derive(Debug, Clone)]
 enum BindKind {
-    Read { row: Row },
-    Write { row: Row },
+    Read {
+        row: Row,
+    },
+    Write {
+        row: Row,
+    },
     ReadMany,
-    Element { source: Option<String> },
+    Element {
+        source: Option<String>,
+    },
+    /// What a call to a provider answered.
+    Answer {
+        provider: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -520,6 +617,8 @@ struct Mode<'m> {
     status: bool,
     /// The numeric fields tracked.
     nums: &'m [String],
+    /// The providers declared for the entity.
+    providers: &'m [&'m Provider],
 }
 
 /// What makes two advisory keys equal: the function, then each part's text,
@@ -548,6 +647,10 @@ struct ProcCompiler<'m> {
     graph: Vec<G>,
     /// Values each field can hold right after the statement that sets it.
     domains: BTreeMap<String, Vec<String>>,
+    /// The process's callback link, when the provider calls it.
+    callback: Option<&'m Callback>,
+    /// Fields holding what a provider said, by the name of the value.
+    heard: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -572,6 +675,11 @@ enum SNode {
         body: Vec<SNode>,
     },
     Throw,
+    /// A provider's word lands in `field` (not a statement).
+    Hear {
+        field: String,
+        from: Heard,
+    },
 }
 
 /// One way an iteration can go.
@@ -612,6 +720,11 @@ enum G {
     Choice {
         options: Vec<usize>,
     },
+    Hear {
+        field: String,
+        from: Heard,
+        next: usize,
+    },
     End,
 }
 
@@ -643,6 +756,64 @@ impl<'m> ProcCompiler<'m> {
             stmts: Vec::new(),
             graph: vec![G::End],
             domains: BTreeMap::new(),
+            callback: None,
+            heard: BTreeMap::new(),
+        }
+    }
+
+    fn provider(&self, name: &str) -> Option<&'m Provider> {
+        self.mode.providers.iter().copied().find(|p| p.name == name)
+    }
+
+    /// Every value a provider's word can be when nothing is trusted.
+    fn any_word(provider: &Provider) -> Vec<String> {
+        let mut values = provider.outcomes.clone();
+        values.push(NOTHING.into());
+        values.push(OTHER_OUTCOME.into());
+        values
+    }
+
+    /// The provider whose answer or callback outcome `value` is, if any.
+    fn word_of(&self, value: &str) -> Option<&'m Provider> {
+        if let Some(cb) = self.callback
+            && cb.outcome == value
+        {
+            return self.provider(&cb.provider);
+        }
+        self.binds.get(value).and_then(|b| match &b.kind {
+            BindKind::Answer { provider, .. } => self.provider(provider),
+            _ => None,
+        })
+    }
+
+    /// The field holding what a provider said, by the value's name.
+    fn heard_field(&mut self, value: &str) -> String {
+        let field = outcome_field(value);
+        self.heard.insert(value.into(), field.clone());
+        field
+    }
+
+    /// Where the word in `field` comes from under `assign`: honest about
+    /// the tracked row, or any value.
+    fn source(&self, provider: &Provider, row: &Row, assign: &Assign, answer: bool) -> Heard {
+        let tracked = self
+            .named_row(row)
+            .and_then(|n| Self::tracked(assign, &n))
+            .unwrap_or(false);
+        if provider.honest && tracked {
+            if answer {
+                Heard::Answer {
+                    provider: provider.name.clone(),
+                }
+            } else {
+                Heard::Callback {
+                    provider: provider.name.clone(),
+                }
+            }
+        } else {
+            Heard::Any {
+                values: Self::any_word(provider),
+            }
         }
     }
 
@@ -695,6 +866,12 @@ impl<'m> ProcCompiler<'m> {
                     self.index(otherwise, lp);
                 }
                 Op::Transaction { body, .. } => self.index(body, lp),
+                Op::Ask { provider, bind, .. } => {
+                    let kind = BindKind::Answer {
+                        provider: provider.clone(),
+                    };
+                    self.add_bind(bind, "", kind, lp);
+                }
                 _ => {}
             }
         }
@@ -1065,6 +1242,27 @@ impl<'m> ProcCompiler<'m> {
                 Some(field) => PCond::Matched(field),
                 None => PCond::Opaque,
             },
+            Cond::Outcome {
+                value,
+                negated,
+                outcomes,
+            } => match self.word_of(value) {
+                // A value the provider does not declare: the model cannot
+                // tell it from other undeclared values, so both branches.
+                Some(p) if outcomes.iter().flatten().any(|o| !p.outcomes.contains(o)) => {
+                    PCond::Opaque
+                }
+                Some(_) => PCond::Outcome {
+                    field: self.heard_field(value),
+                    negated: *negated,
+                    values: outcomes
+                        .iter()
+                        .map(|o| o.clone().unwrap_or_else(|| NOTHING.into()))
+                        .collect(),
+                },
+                // A value no declared provider says: both branches.
+                None => PCond::Opaque,
+            },
             Cond::Not(c) => PCond::Not(Box::new(self.cond(c, assign))),
             Cond::And(cs) => PCond::And(cs.iter().map(|c| self.cond(c, assign)).collect()),
             Cond::Or(cs) => PCond::Or(cs.iter().map(|c| self.cond(c, assign)).collect()),
@@ -1126,7 +1324,7 @@ impl<'m> ProcCompiler<'m> {
                     .iter()
                     .chain(tracked.iter().flat_map(|(_, _, b)| b))
                     .find_map(|b| last(&b.nodes)),
-                SNode::Throw => None,
+                SNode::Throw | SNode::Hear { .. } => None,
             })
         }
         last(body).cloned().unwrap_or(Loc {
@@ -1404,6 +1602,18 @@ impl<'m> ProcCompiler<'m> {
                     }
                 }
                 Op::Throw { .. } => out.push(SNode::Throw),
+                Op::Ask {
+                    provider,
+                    row,
+                    bind,
+                    ..
+                } => {
+                    if let Some(p) = self.provider(provider) {
+                        let from = self.source(p, row, assign, true);
+                        let field = outcome_field(bind);
+                        out.push(SNode::Hear { field, from });
+                    }
+                }
                 _ => {}
             }
         }
@@ -1545,6 +1755,11 @@ impl<'m> ProcCompiler<'m> {
                     self.flatten(body, end, Some(*atomic))
                 }
                 SNode::Throw => self.add(G::Throw { tx }),
+                SNode::Hear { field, from } => self.add(G::Hear {
+                    field: field.clone(),
+                    from: from.clone(),
+                    next,
+                }),
                 SNode::Loop {
                     resets,
                     choose,
@@ -1710,6 +1925,14 @@ impl<'m> ProcCompiler<'m> {
                     self.walk(*next, micro.clone(), heads, out);
                 }
             }
+            G::Hear { field, from, next } => {
+                let mut m = micro;
+                m.push(Micro::Hear {
+                    field: field.clone(),
+                    from: from.clone(),
+                });
+                self.walk(*next, m, heads, out);
+            }
         }
     }
 
@@ -1723,7 +1946,11 @@ impl<'m> ProcCompiler<'m> {
         }
         let mut fields = BTreeSet::new();
         cond.fields(&mut fields);
-        let fields: Vec<String> = fields.into_iter().collect();
+        // What a provider said tells nothing about the status.
+        let fields: Vec<String> = fields
+            .into_iter()
+            .filter(|f| !self.heard.values().any(|h| h == f))
+            .collect();
         let domains: Vec<Vec<String>> = fields
             .iter()
             .map(|f| self.domains.get(f).cloned().unwrap_or_default())
@@ -1853,6 +2080,9 @@ impl<'m> ProcCompiler<'m> {
                     uses.insert(KNOWN.into());
                 }
             }
+            G::Hear { field, .. } => {
+                defs.insert(field.clone());
+            }
             _ => {}
         }
         (uses, defs)
@@ -1860,7 +2090,10 @@ impl<'m> ProcCompiler<'m> {
 
     fn successors(&self, node: usize) -> Vec<usize> {
         match &self.graph[node] {
-            G::Stmt { next, .. } | G::TxEnd { next, .. } | G::IterStart { next, .. } => vec![*next],
+            G::Stmt { next, .. }
+            | G::TxEnd { next, .. }
+            | G::IterStart { next, .. }
+            | G::Hear { next, .. } => vec![*next],
             G::Branch {
                 then, otherwise, ..
             } => vec![*then, *otherwise],
@@ -1928,7 +2161,12 @@ impl<'m> ProcCompiler<'m> {
         out
     }
 
-    fn finish(mut self, pid: usize, id: &str, body: &[Op]) -> Option<Proc> {
+    fn finish(mut self, pid: usize, process: &'m crate::ir::Process) -> Option<Proc> {
+        let (id, body) = (process.id.as_str(), process.body.as_slice());
+        self.callback = process
+            .callback
+            .as_ref()
+            .filter(|cb| self.provider(&cb.provider).is_some());
         let mut by_loop = BTreeMap::new();
         self.classes(body, &mut by_loop);
         let top: Vec<Class> = by_loop
@@ -1943,8 +2181,16 @@ impl<'m> ProcCompiler<'m> {
                 .enumerate()
                 .map(|(i, c)| (c.clone(), bits & (1 << i) != 0))
                 .collect();
-            let block = self.specialize(body, &assign);
+            let mut block = self.specialize(body, &assign);
             if has_stmt(&block) {
+                // A callback's outcome is what the provider says when the
+                // run starts.
+                if let Some(cb) = self.callback {
+                    let provider = self.provider(&cb.provider).expect("filtered above");
+                    let from = self.source(provider, &cb.row, &assign, false);
+                    let field = outcome_field(&cb.outcome);
+                    block.insert(0, SNode::Hear { field, from });
+                }
                 entries.push(self.flatten(&block, END, None));
             }
         }
@@ -2087,7 +2333,14 @@ impl<'m> ProcCompiler<'m> {
                         _ => {}
                     }
                 }
-                micro.retain(|m| !matches!(m, Micro::Choose { fields } if fields.is_empty()));
+                micro.retain(|m| match m {
+                    Micro::Choose { fields } => !fields.is_empty(),
+                    // A word no test reads changes nothing, and an honest
+                    // callback that waits for the provider only removes
+                    // behaviours: both left out.
+                    Micro::Hear { field, .. } => used.contains(field),
+                    _ => true,
+                });
                 let resets = used
                     .iter()
                     .filter(|f| to.is_none_or(|t| !live[t].contains(*f)))
@@ -2110,6 +2363,8 @@ impl<'m> ProcCompiler<'m> {
                     FieldKind::Known
                 } else if name.starts_with("m_") {
                     FieldKind::Listed
+                } else if self.heard.values().any(|f| *f == name) || name.starts_with("o_") {
+                    FieldKind::Outcome
                 } else if self.inputs.values().any(|(f, _)| *f == name) {
                     FieldKind::Input
                 } else if self.num_fields.contains(&name) {
@@ -2144,6 +2399,10 @@ fn num_field(bind: &str, field: &str) -> String {
 }
 
 /// The local field holding input `name`.
+fn outcome_field(name: &str) -> String {
+    format!("o_{}", escape(name))
+}
+
 fn input_field(name: &str) -> String {
     format!("i_{}", escape(name))
 }
@@ -2220,6 +2479,7 @@ fn promise_ints(e: &Expr, out: &mut Vec<i64>) {
                 }
             }
         }
+        Expr::Outcome { .. } => {}
         Expr::Not(e) | Expr::Ever(e) => promise_ints(e, out),
         Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| promise_ints(e, out)),
     }
@@ -2324,7 +2584,7 @@ fn creates(block: &[SNode]) -> bool {
             .chain(tracked.iter().flat_map(|(_, _, b)| b))
             .any(|b| creates(&b.nodes)),
         SNode::Tx { body, .. } => creates(body),
-        SNode::Throw => false,
+        SNode::Throw | SNode::Hear { .. } => false,
     })
 }
 
@@ -2343,7 +2603,7 @@ fn has_stmt(block: &[SNode]) -> bool {
                     .is_some_and(|(_, _, bs)| bs.iter().any(|b| has_stmt(&b.nodes)))
         }
         SNode::Tx { body, .. } => has_stmt(body),
-        SNode::Throw => false,
+        SNode::Throw | SNode::Hear { .. } => false,
     })
 }
 
@@ -2351,8 +2611,9 @@ fn has_stmt(block: &[SNode]) -> bool {
 /// value depends on something the model does not know.
 pub fn kleene(cond: &PCond, vals: &BTreeMap<&str, &str>) -> Option<bool> {
     match cond {
-        // Numbers are not in `vals`: only status fields are.
-        PCond::Opaque | PCond::Cmp { .. } => None,
+        // Numbers and what providers said are not in `vals`: only status
+        // fields are.
+        PCond::Opaque | PCond::Cmp { .. } | PCond::Outcome { .. } => None,
         PCond::Status {
             field,
             negated,

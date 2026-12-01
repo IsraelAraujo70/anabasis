@@ -58,6 +58,7 @@ committed row breaking them ([how they are checked](../docs/model.md#user-promis
 | `08-stock-oversell` | inventory, on a model with no status | `reserve` reads the stock, tests it and decrements in three statements | `stock-never-negative` (user) | two reservations of the last unit leave the stock at -1 |
 | `09-wallet-close-deposit` | wallet | `close` tests a zero balance on a read and writes CLOSED in another statement | `closed-wallet-is-empty` (user), transition-is-guarded | a deposit lands in between: a closed wallet keeps the money |
 | `35-job-step-history` | job queue with attempts | `retry` revives a FAILED job without asking whether it was cancelled (the worker's stop report took it CANCELLED -> FAILED) | `starts-only-from-the-queue` (user, a step), `cancelled-never-done` (user, history) | a cancelled job runs again and finishes DONE |
+| `39-payment-honest-provider` | card gateway with store credit, declared provider | `checkout` takes a charge with no answer (a timeout) for a decline and gives the store credit back | `no-credit-back-for-a-charged-card` (user, under `assume(gateway, 'honest')`) | the gateway charged the card and lost its answer: the customer paid and keeps the credit |
 
 Between them the cases use every pattern of the v1 table: `update`,
 `updateMany` and `upsert` with `status` literals, `in`, `notIn` and `not`;

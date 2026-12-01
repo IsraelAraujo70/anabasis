@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,7 +30,36 @@ pub struct Ir {
     /// From `anabasis.promises.ts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub promises: Vec<UserPromise>,
+    /// Outside systems declared in `anabasis.promises.ts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<Provider>,
     pub uncovered: Vec<Uncovered>,
+}
+
+/// An outside system (a payment gateway, a carrier, a queue) and what it did
+/// with each row of `entity`: nothing yet, then one of `outcomes`, decided
+/// once. The database does not hold it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provider {
+    pub name: String,
+    pub entity: String,
+    pub outcomes: Vec<String>,
+    /// Its answers and callbacks say only what it already did. Otherwise
+    /// they may say anything.
+    pub honest: bool,
+    pub at: Loc,
+}
+
+/// A process the provider calls to report what it did with a row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Callback {
+    pub provider: String,
+    /// The row it reports on, named by the process inputs.
+    pub row: Row,
+    /// The input that carries the outcome.
+    pub outcome: String,
 }
 
 /// A kind of record (a table, a model) whose rows have a state field taking
@@ -91,6 +120,9 @@ pub struct Process {
     pub id: String,
     pub trigger: Trigger,
     pub at: Loc,
+    /// The provider calls it to report what it did with a row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback: Option<Callback>,
     pub body: Vec<Op>,
 }
 
@@ -206,6 +238,17 @@ pub enum Op {
         body: Vec<Op>,
     },
     Throw {
+        at: Loc,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        via: Vec<Loc>,
+    },
+    /// A call that asks `provider` about one row and returns what it did
+    /// with it, or nothing; `bind` names the answer. Not a database
+    /// statement.
+    Ask {
+        provider: String,
+        row: Row,
+        bind: String,
         at: Loc,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         via: Vec<Loc>,
@@ -433,6 +476,13 @@ pub enum Cond {
         op: CmpOp,
         right: Val,
     },
+    /// An answer of a provider or the outcome input of a callback is in /
+    /// not in `outcomes`; `None` is no answer.
+    Outcome {
+        value: String,
+        negated: bool,
+        outcomes: Vec<Option<String>>,
+    },
     Not(Box<Cond>),
     And(Vec<Cond>),
     Or(Vec<Cond>),
@@ -456,6 +506,15 @@ enum CondRepr {
     },
     Cmp {
         cmp: (Val, CmpOp, Val),
+    },
+    OutcomeIn {
+        outcome: String,
+        #[serde(rename = "in")]
+        outcomes: Vec<Option<String>>,
+    },
+    OutcomeNotIn {
+        outcome: String,
+        not_in: Vec<Option<String>>,
     },
     Not {
         not: Box<CondRepr>,
@@ -492,6 +551,22 @@ impl From<Cond> for CondRepr {
             Cond::Cmp { left, op, right } => CondRepr::Cmp {
                 cmp: (left, op, right),
             },
+            Cond::Outcome {
+                value,
+                negated: false,
+                outcomes,
+            } => CondRepr::OutcomeIn {
+                outcome: value,
+                outcomes,
+            },
+            Cond::Outcome {
+                value,
+                negated: true,
+                outcomes,
+            } => CondRepr::OutcomeNotIn {
+                outcome: value,
+                not_in: outcomes,
+            },
             Cond::Not(inner) => CondRepr::Not {
                 not: Box::new((*inner).into()),
             },
@@ -525,6 +600,16 @@ impl TryFrom<CondRepr> for Cond {
             CondRepr::Cmp {
                 cmp: (left, op, right),
             } => Cond::Cmp { left, op, right },
+            CondRepr::OutcomeIn { outcome, outcomes } => Cond::Outcome {
+                value: outcome,
+                negated: false,
+                outcomes,
+            },
+            CondRepr::OutcomeNotIn { outcome, not_in } => Cond::Outcome {
+                value: outcome,
+                negated: true,
+                outcomes: not_in,
+            },
             CondRepr::Not { not } => Cond::Not(Box::new(Cond::try_from(*not)?)),
             CondRepr::And { and } => Cond::And(
                 and.into_iter()
@@ -759,6 +844,13 @@ pub enum Expr {
         op: CmpOp,
         right: Term,
     },
+    /// What `provider` did with the row is in / not in `outcomes`; `None` is
+    /// nothing yet.
+    Outcome {
+        provider: String,
+        negated: bool,
+        outcomes: Vec<Option<String>>,
+    },
     Not(Box<Expr>),
     And(Vec<Expr>),
     Or(Vec<Expr>),
@@ -795,11 +887,30 @@ pub enum StepRow {
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum ExprRepr {
-    Cmp { cmp: (Term, CmpOp, Term) },
-    Not { not: Box<ExprRepr> },
-    And { and: Vec<ExprRepr> },
-    Or { or: Vec<ExprRepr> },
-    Ever { ever: Box<ExprRepr> },
+    Cmp {
+        cmp: (Term, CmpOp, Term),
+    },
+    OutcomeIn {
+        provider: String,
+        #[serde(rename = "in")]
+        outcomes: Vec<Option<String>>,
+    },
+    OutcomeNotIn {
+        provider: String,
+        not_in: Vec<Option<String>>,
+    },
+    Not {
+        not: Box<ExprRepr>,
+    },
+    And {
+        and: Vec<ExprRepr>,
+    },
+    Or {
+        or: Vec<ExprRepr>,
+    },
+    Ever {
+        ever: Box<ExprRepr>,
+    },
 }
 
 impl From<Expr> for ExprRepr {
@@ -807,6 +918,19 @@ impl From<Expr> for ExprRepr {
         match value {
             Expr::Cmp { left, op, right } => ExprRepr::Cmp {
                 cmp: (left, op, right),
+            },
+            Expr::Outcome {
+                provider,
+                negated: false,
+                outcomes,
+            } => ExprRepr::OutcomeIn { provider, outcomes },
+            Expr::Outcome {
+                provider,
+                negated: true,
+                outcomes,
+            } => ExprRepr::OutcomeNotIn {
+                provider,
+                not_in: outcomes,
             },
             Expr::Not(e) => ExprRepr::Not {
                 not: Box::new((*e).into()),
@@ -831,6 +955,16 @@ impl TryFrom<ExprRepr> for Expr {
             ExprRepr::Cmp {
                 cmp: (left, op, right),
             } => Expr::Cmp { left, op, right },
+            ExprRepr::OutcomeIn { provider, outcomes } => Expr::Outcome {
+                provider,
+                negated: false,
+                outcomes,
+            },
+            ExprRepr::OutcomeNotIn { provider, not_in } => Expr::Outcome {
+                provider,
+                negated: true,
+                outcomes: not_in,
+            },
             ExprRepr::Not { not } => Expr::Not(Box::new(Expr::try_from(*not)?)),
             ExprRepr::And { and } => Expr::And(
                 and.into_iter()
@@ -858,6 +992,7 @@ impl Expr {
                     }
                 }
             }
+            Expr::Outcome { .. } => {}
             Expr::Not(e) | Expr::Ever(e) => e.fields(out),
             Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| e.fields(out)),
         }
@@ -867,7 +1002,7 @@ impl Expr {
     /// holds them, each once.
     pub fn evers(&self, out: &mut Vec<Expr>) {
         match self {
-            Expr::Cmp { .. } => {}
+            Expr::Cmp { .. } | Expr::Outcome { .. } => {}
             Expr::Not(e) => e.evers(out),
             Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| e.evers(out)),
             Expr::Ever(e) => {
@@ -876,6 +1011,18 @@ impl Expr {
                     out.push((**e).clone());
                 }
             }
+        }
+    }
+
+    /// Every provider the expression reads.
+    pub fn providers(&self, out: &mut std::collections::BTreeSet<String>) {
+        match self {
+            Expr::Cmp { .. } => {}
+            Expr::Outcome { provider, .. } => {
+                out.insert(provider.clone());
+            }
+            Expr::Not(e) | Expr::Ever(e) => e.providers(out),
+            Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| e.providers(out)),
         }
     }
 }
