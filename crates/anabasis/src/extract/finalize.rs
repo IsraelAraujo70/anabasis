@@ -249,10 +249,13 @@ fn prune(
                 out.push(IOp::Block { label, body });
             }
             // What comes before a block's exit goes on after the block.
+            // A status step may follow what comes before a block's exit
+            // when one may follow the block: an effect for the branch around.
             IOp::Exit(t) => {
                 if let Some(follows) = labels.get(&t) {
                     out.push(op);
                     after = *follows;
+                    effect |= *follows;
                 }
             }
         }
@@ -1013,5 +1016,70 @@ fn from_filter(bind: BindId, filter: Filter) -> ICond {
             negated: true,
             states: Vec::new(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::Loc;
+
+    fn site() -> Site {
+        Site {
+            at: Loc {
+                file: "src/a.ts".into(),
+                line: 1,
+                column: 1,
+            },
+            via: Vec::new(),
+        }
+    }
+
+    fn opaque(then: Vec<IOp>) -> IOp {
+        IOp::If {
+            cond: ICond::Opaque,
+            site: site(),
+            then,
+            otherwise: Vec::new(),
+        }
+    }
+
+    fn throws(ops: &[IOp]) -> usize {
+        ops.iter()
+            .map(|op| match op {
+                IOp::Throw { .. } => 1,
+                IOp::If {
+                    then, otherwise, ..
+                } => throws(then) + throws(otherwise),
+                IOp::Block { body, .. } => throws(body),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// A `throw` before an exit to a block that a status step follows
+    /// stops a run that would reach that step: it stays, though the exit
+    /// after it leaves to a block nothing follows.
+    #[test]
+    fn a_throw_before_an_exit_to_a_step_stays() {
+        let ops = vec![IOp::Block {
+            label: 0,
+            body: vec![
+                IOp::Block {
+                    label: 1,
+                    body: vec![
+                        opaque(vec![IOp::Throw { site: site() }]),
+                        opaque(vec![IOp::Exit(1)]),
+                        IOp::Exit(0),
+                    ],
+                },
+                IOp::Havoc {
+                    entity: 0,
+                    site: site(),
+                },
+            ],
+        }];
+        let (pruned, _) = prune(ops, false, false, &HashSet::new(), &HashMap::new());
+        assert_eq!(throws(&pruned), 1);
     }
 }

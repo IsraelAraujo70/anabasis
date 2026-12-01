@@ -690,9 +690,14 @@ fn route(
             ops.push(IOp::Exit(self.to));
             ops
         }
+        /// One of the places `push_place` writes (at the catch's site, its
+        /// length), never an `if` of the code that happens to end the same.
         fn is_place(&self, op: &IOp) -> bool {
-            matches!(op, IOp::If { cond: ICond::Opaque, then, otherwise, .. }
-                if otherwise.is_empty() && matches!(then.last(), Some(IOp::Exit(t)) if *t == self.to))
+            matches!(op, IOp::If { cond: ICond::Opaque, site, then, otherwise }
+                if otherwise.is_empty()
+                    && site.at == self.site.at
+                    && then.len() == self.handler.len() + 1
+                    && matches!(then.last(), Some(IOp::Exit(t)) if *t == self.to))
         }
         /// `if opaque [take]` before `op`, unless it may be just before
         /// already: a place the catch may be taken.
@@ -809,7 +814,14 @@ fn route(
         site,
         to: catch,
     };
+    // The catch may be taken before anything, a test the body starts with
+    // included.
     let mut cut = router.body(body);
+    if !cut.first().is_some_and(|op| router.is_place(op)) {
+        let mut first = Vec::new();
+        router.push_place(&mut first);
+        cut.splice(0..0, first);
+    }
     if !matches!(cut.last(), Some(IOp::Exit(_))) {
         cut.push(IOp::Exit(after));
     }
@@ -1088,13 +1100,15 @@ mod tests {
         assert_eq!(
             routed(inner, vec![havoc(2)]).as_deref(),
             Some(
-                "block99[block97[block98[block96[if[exit96][] if[exit97][] h0 if[exit96][] \
-                 exit98] if[exit97][] h1] if[exit97][] exit99] h2]"
+                "block99[block97[if[exit97][] block98[block96[if[exit96][] if[exit97][] h0 \
+                 if[exit96][] exit98] if[exit97][] h1] if[exit97][] exit99] h2]"
             )
         );
     }
 
-    /// A throw in the runs with no exception takes the catch there.
+    /// A throw in the runs with no exception takes the catch there. The
+    /// catch may also be taken before the test the body starts with: what
+    /// the test narrows does not hold in the catch then.
     #[test]
     fn a_throw_beside_a_return_takes_the_catch() {
         assert_eq!(
@@ -1103,7 +1117,7 @@ mod tests {
                 vec![havoc(1)]
             )
             .as_deref(),
-            Some("block99[block97[if[if[exit97][] exit7][] exit97] h1]")
+            Some("block99[block97[if[exit97][] if[if[exit97][] exit7][] exit97] h1]")
         );
     }
     type Run = (Vec<String>, Option<String>);
@@ -1490,5 +1504,21 @@ mod tests {
         let routed = route_to_catch(body, &[havoc(1)], &site(), 99, 97, false).unwrap();
         let ops = eliminate_exits(routed, 7);
         assert!(well_formed(&ops, &[], usize::MAX), "{}", show(&ops));
+    }
+
+    /// An `if` of the code that ends in a `throw`, just before a
+    /// transaction, stays: only a place the router wrote gives way to the
+    /// transaction's rollback. In both forms.
+    #[test]
+    fn a_throwing_branch_before_a_transaction_stays() {
+        for tail in [vec![], vec![opaque(vec![IOp::Exit(7)])]] {
+            let mut body = vec![
+                opaque(vec![call("s0"), IOp::Throw { site: site() }]),
+                tx(vec![lock_key()]),
+            ];
+            body.extend(tail);
+            let routed = routed(body, vec![havoc(1)]).unwrap();
+            assert!(routed.contains("s0"), "{routed}");
+        }
     }
 }
