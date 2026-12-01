@@ -107,5 +107,6 @@ describe('a late charge.failed, and a back-office override', () => {
 
 // M5: both traces conform to their own twin's models (`conform` reads every
 // process, whatever the scope); the buggy run, read against the fixed
-// twin's model, leaves it at the late failure.
-it('the traces conform to the models', () => expectConformance(CASE, 'leaves'));
+// twin's model, has a write the fixed IR does not (the fix moved the late
+// failure's write a line down).
+it('the traces conform to the models', () => expectConformance(CASE, 'outside'));
