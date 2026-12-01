@@ -42,6 +42,8 @@ fn main() -> ExitCode {
         checker: Checker::everystate(),
         instances,
         values: check::DEFAULT_VALUES,
+        rows: check::DEFAULT_ROWS,
+        symmetry: check::DEFAULT_SYMMETRY,
         out: None,
     };
     match check::check(&ir, &opts) {
