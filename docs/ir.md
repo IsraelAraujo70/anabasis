@@ -97,8 +97,9 @@ additions: every v10 IR is a v11 IR with the version changed.
    by a single-field foreign key (`queue: { status: ACTIVE }`, or the same
    under `is`), `[{ "entity", "row", "where", "match" }]`: the write matches
    a row only while its related row passes `where` (the status) and `match`
-   (tracked numbers). `row` is the row the foreign key names in the same
-   `where` (`{"id": "queueId"}`), or `"?"`. `isNot`, a filter on a model
+   (tracked numbers). `fk` is the written row's foreign key the filter goes
+   through (two relations to one entity are two keys); `row` is the row that
+   key names in the same `where` (`{"id": "queueId"}`), or `"?"`. `isNot`, a filter on a model
    that is not an entity, and one on fields the IR does not keep are left
    out: they only match more rows. Postgres reads the related row at the
    statement's snapshot and does not lock it ([model.md](model.md#a-related-row)).
@@ -118,10 +119,13 @@ additions: every v10 IR is a v11 IR with the version changed.
    over one row reads one relation, a required one, and only its status.
 5. **`throws` on a row `lock`**: the lock throws when it finds no row. An
    `update` whose `data` changes nothing tracked and whose `where` is only
-   the unique field that names the row (`queue.update({ where: { id },
-   data: { lastClaimAt } })`) is a row lock: it serializes with the other
-   writers of that row, and `update` throws on a missing row (an
-   `updateMany` does not).
+   the unique field that names the row, and whose `data` surely sets a
+   column (`queue.update({ where: { id }, data: { lastClaimAt: new Date() }
+   })`: an inline value that cannot be `undefined`), is a row lock: it
+   serializes with the other writers of that row, and `update` throws on a
+   missing row (an `updateMany` does not). Prisma sends no `UPDATE`, and
+   locks nothing, when `data` sets no column, so a `data` that may be empty
+   or all `undefined` stays out.
 
 ## What changed from v9, and why
 
@@ -966,10 +970,6 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
                 { "op": "write", "entity": "Account", "row": {"id": "id"}, "where": "any", "to": "LOCKED",
                   "on_no_match": "throw", "at": "src/accounts/accounts.service.ts:24:16",
                   "via": ["src/accounts/accounts.controller.ts:16:11"] }
-              ],
-              "else": [
-                { "op": "lock", "kind": "row", "entity": "Account", "row": {"id": "id"}, "throws": true,
-                  "at": "src/accounts/accounts.service.ts:33:14", "via": ["src/accounts/accounts.controller.ts:16:11"] }
               ] }
           ] }
       ] },

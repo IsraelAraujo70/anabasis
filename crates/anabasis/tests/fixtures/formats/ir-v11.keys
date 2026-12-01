@@ -104,6 +104,7 @@
 .processes[].body[].body[].op
 .processes[].body[].body[].related
 .processes[].body[].body[].related[].entity
+.processes[].body[].body[].related[].fk
 .processes[].body[].body[].related[].row
 .processes[].body[].body[].related[].row.id
 .processes[].body[].body[].related[].where

@@ -29,7 +29,8 @@ a change to a format's version is always listed here, under **Formats**.
   tracked one.
 - `rows.some(...)`, `rows.filter(...).length > 0` and `rows.every(...)` over
   a `findMany`, when the predicate tests the row's status.
-- An `update` of a row whose `data` changes nothing tracked is a row lock.
+- An `update` of a row by id whose `data` changes nothing tracked, but
+  surely sets a column, is a row lock.
 - Corpus cases `33-job-queue-paused` and `34-job-claim-parent-filter`.
 
 **Fixed**

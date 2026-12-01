@@ -554,6 +554,7 @@ impl Render<'_> {
                     .iter()
                     .map(|r| ir::Related {
                         entity: ent(&r.entity),
+                        fk: r.fk.clone(),
                         row: self.row(&r.row),
                         filter: self.filter(r.entity, &r.filter),
                         matches: r

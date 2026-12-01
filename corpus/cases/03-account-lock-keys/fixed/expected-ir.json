@@ -35,10 +35,6 @@
                 { "op": "write", "entity": "Account", "row": {"id": "id"}, "where": "any", "to": "LOCKED",
                   "on_no_match": "throw", "at": "src/accounts/accounts.service.ts:24:16",
                   "via": ["src/accounts/accounts.controller.ts:16:11"] }
-              ],
-              "else": [
-                { "op": "lock", "kind": "row", "entity": "Account", "row": {"id": "id"}, "throws": true,
-                  "at": "src/accounts/accounts.service.ts:33:14", "via": ["src/accounts/accounts.controller.ts:16:11"] }
               ] }
           ] }
       ] },

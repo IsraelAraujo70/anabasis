@@ -107,7 +107,7 @@ fn throw_unless(bind: &str, line: u32) -> Value {
 
 /// `queue: { status: ACTIVE }` on the queue `queueId` names.
 fn active_queue() -> Value {
-    json!([{"entity": "Queue", "row": {"id": "queueId"}, "where": {"in": ["ACTIVE"]}}])
+    json!([{"entity": "Queue", "fk": "queueId", "row": {"id": "queueId"}, "where": {"in": ["ACTIVE"]}}])
 }
 
 /// The claim of a pending job, `related` its relation filters.
@@ -290,6 +290,20 @@ fn a_row_is_made_only_once_its_related_row_exists() {
     ])]);
     let fk = queues(false, no_job_runs_paused(), related_processes(pause(true, true), claim));
     assert_eq!(verdict(&fk), (Verdict::Holds, vec![]));
+}
+
+/// Only a filter through the foreign key that names the related row reads
+/// it: a claim that asks its queue for nothing and its `origin` (another
+/// relation to Queue) to be ACTIVE runs a job in a paused queue.
+#[test]
+fn a_filter_through_another_foreign_key_reads_another_row() {
+    let related = json!([
+        {"entity": "Queue", "fk": "queueId", "row": {"id": "queueId"}, "where": "any"},
+        {"entity": "Queue", "fk": "originId", "row": {"id": "?"}, "where": {"in": ["ACTIVE"]}},
+    ]);
+    let other = queues(false, no_job_runs_paused(),
+        related_processes(pause(true, true), locked_claim(related, true, true)));
+    assert_eq!(verdict(&other), (Verdict::Violated, vec![41]));
 }
 
 // --- Writes of no one row commit only the rows they wrote (#39) -----------
@@ -482,4 +496,60 @@ fn a_list_of_another_queues_jobs_is_not_this_queues() {
         );
     });
     assert_eq!(v, "violated");
+}
+
+// --- From the cross-review: each was a false pass -------------------------
+
+const SCHEMA: &str = "prisma/schema.prisma";
+const CONTROLLER: &str = "src/jobs/jobs.controller.ts";
+
+/// A filter through another relation to the same entity (`origin`) asks
+/// another row: it does not keep a paused queue out.
+#[test]
+fn a_filter_through_another_relation_is_not_on_the_related_row() {
+    let v = verdict_after(Q34, P34, "rel-34-origin", |d| {
+        edit(
+            &d.join(SCHEMA),
+            "  queue     Queue     @relation(fields: [queueId], references: [id])",
+            "  queue     Queue     @relation(\"queue\", fields: [queueId], references: [id])\n  originId  String\n  origin    Queue     @relation(\"origin\", fields: [originId], references: [id])",
+        );
+        edit(
+            &d.join(SCHEMA),
+            "  jobs        Job[]",
+            "  jobs        Job[]       @relation(\"queue\")\n  origins     Job[]       @relation(\"origin\")",
+        );
+        edit(&d.join(SERVICE), "data: { queueId, payload }", "data: { queueId, originId: queueId, payload }");
+        edit(&d.join(SERVICE), FILTER, "status: JobStatus.PENDING, origin: { status: QueueStatus.ACTIVE } },");
+    });
+    assert_eq!(v, "violated");
+}
+
+/// A running job moved into a paused queue runs in it.
+#[test]
+fn a_job_moved_to_another_queue_relates_to_another_row() {
+    let v = verdict_after(Q34, P34, "rel-34-move", |d| {
+        edit(
+            &d.join(CONTROLLER),
+            "  @Post(':queueId/jobs/:jobId/finish')",
+            "  @Post(':queueId/jobs/:jobId/move')\n  move(@Param('queueId') queueId: string, @Param('jobId') jobId: string) {\n    return this.jobs.move(jobId, queueId);\n  }\n\n  @Post(':queueId/jobs/:jobId/finish')",
+        );
+        edit(
+            &d.join(SERVICE),
+            "  async finish(",
+            "  move(jobId: string, toQueueId: string) {\n    return this.prisma.job.update({ where: { id: jobId }, data: { queueId: toQueueId } });\n  }\n\n  async finish(",
+        );
+    });
+    assert_eq!(v, "violated");
+}
+
+/// Prisma sends no `UPDATE`, and takes no lock, for a `data` that sets no
+/// column: the claim races with the pause again.
+#[test]
+fn an_update_that_sets_nothing_locks_nothing() {
+    for (name, data) in [("rel-34-empty", "{}"), ("rel-34-undefined", "{ lastClaimAt: undefined }")] {
+        let v = verdict_after(Q34, P34, name, |d| {
+            edit(&d.join(SERVICE), "data: { lastClaimAt: new Date() }", &format!("data: {data}"));
+        });
+        assert_eq!(v, "violated", "{name}");
+    }
 }

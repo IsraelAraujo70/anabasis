@@ -1720,7 +1720,10 @@ impl<'m> ProcCompiler<'m> {
                     ..
                 } if self.mine(entity) => {
                     named.extend(self.named_row(row));
-                    for r in related.iter().filter(|r| self.is_parent(&r.entity)) {
+                    for r in related
+                        .iter()
+                        .filter(|r| self.mode.parent.is_some_and(|p| p.fk == r.fk))
+                    {
                         named.push(self.parent_named(&r.row));
                     }
                 }
@@ -2414,6 +2417,25 @@ impl<'m> ProcCompiler<'m> {
                     .collect();
                 out.extend(self.specialize(&reads, assign));
             }
+            // A write that may change the tracked row's foreign key to `par`
+            // (`data: { queueId }`, `queue: { connect }`, raw SQL), or code
+            // the extractor cannot follow on the entity: the row may now
+            // relate to another row, of any status. `par` takes any status,
+            // or none, there.
+            if let Some(p) = self.mode.parent {
+                let moves = match op {
+                    Op::Write { entity, set, .. } => self.mine(entity) && set.contains_key(&p.fk),
+                    Op::Havoc { entity, .. } => self.mine(entity),
+                    _ => false,
+                };
+                if moves {
+                    let (at, via) = match op {
+                        Op::Write { at, via, .. } | Op::Havoc { at, via, .. } => (at, via),
+                        _ => unreachable!("matched above"),
+                    };
+                    out.push(Self::parent_stmt(StmtKind::Havoc, at, via));
+                }
+            }
             match op {
                 // The related row the promise reads (`Model::parent`): its
                 // status, lock and existence, no numbers.
@@ -2825,9 +2847,12 @@ impl<'m> ProcCompiler<'m> {
                         Some(named) => me.on_row(&named, assign, node, at),
                         None => vec![node],
                     };
+                    // Only a filter through the foreign key that names `par`;
+                    // one through another relation to the same entity
+                    // (`origin: {...}`) is another row's, and left out.
                     let rel: Vec<&Related> = related
                         .iter()
-                        .filter(|r| self.is_parent(&r.entity))
+                        .filter(|r| self.mode.parent.is_some_and(|p| p.fk == r.fk))
                         .collect();
                     if rel.is_empty() {
                         out.extend(place(self, node));

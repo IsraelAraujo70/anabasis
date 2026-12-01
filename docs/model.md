@@ -491,14 +491,20 @@ holds the related row's lock sees it unchanged until it writes.
   tracked row (a name rooted in a loop, or `"?"`, is chosen at the
   statement). Creates of the related entity make `par` when it is absent;
   code the extractor cannot follow sets it to any status, or none.
-- **A filter on `par` in a write of the tracked row**: a read of `par`
-  before the write, and the write matches only if what it saw passes. When
+- **A filter on `par` in a write of the tracked row**, through the foreign
+  key that names `par` (a filter through another relation to the same
+  entity is another row's, and left out): a read of `par` before the write,
+  and the write matches only if what it saw passes. When
   the foreign key in the same `where` names a row that is not `par`, the
   tracked row (whose related row is `par`) cannot match.
 - **The foreign key**: the tracked row is created only while `par` exists
   for the creating transaction (Postgres waits for a related row another
   transaction is creating). The relation is required, and nothing deletes
   rows, so `par` exists as long as the tracked row does.
+- **A key that changes**: a write that may set the tracked row's foreign
+  key (`data: { queueId }`, `queue: { connect }`, raw SQL), or code the
+  extractor cannot follow on the entity, gives `par` any status, or none,
+  at that step: the row now relates to another row.
 - **A row lock that throws** (`update` of a row it only locks) ends the run
   when it finds no row.
 - **Lists of the related row's children**: a `read_many` of the entity
@@ -513,8 +519,9 @@ holds the related row's lock sees it unchanged until it writes.
   `\A x \in Slots : Holds1(hst[x], hv[x], hst[par])`.
 
 A write that changes nothing tracked still takes the lock of the row it
-names when nothing else in its `where` can keep it from matching: the
-extractor writes it as a row lock (case 34's claim stamps the queue first,
+names when nothing else in its `where` can keep it from matching and its
+`data` surely sets a column (Prisma sends no `UPDATE` for `{}` or for
+values that are all `undefined`): the extractor writes it as a row lock (case 34's claim stamps the queue first,
 so that a pause waits for it). Without that lock the claim and the pause
 are a write skew (each reads the other's row before the other commits),
 and the model finds it (`tests/related.rs`).

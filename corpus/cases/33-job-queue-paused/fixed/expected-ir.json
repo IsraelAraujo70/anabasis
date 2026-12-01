@@ -50,7 +50,7 @@
             { "op": "write", "entity": "Queue", "row": {"id": "queueId"}, "where": "any", "set": {"running": {"add": 1}},
               "on_no_match": "throw", "at": "src/jobs/jobs.service.ts:45:13", "via": ["src/jobs/jobs.controller.ts:38:12"] },
             { "op": "write", "entity": "Job", "row": {"id": "jobId"}, "where": {"in": ["PENDING"]}, "to": "RUNNING",
-              "related": [{"entity": "Queue", "row": {"id": "queueId"}, "where": {"in": ["ACTIVE"]}}],
+              "related": [{"entity": "Queue", "fk": "queueId", "row": {"id": "queueId"}, "where": {"in": ["ACTIVE"]}}],
               "on_no_match": "noop", "bind": "claimed", "at": "src/jobs/jobs.service.ts:46:29", "via": ["src/jobs/jobs.controller.ts:38:12"] },
             { "op": "if", "cond": {"not": {"matched": "claimed"}}, "at": "src/jobs/jobs.service.ts:50:7", "via": ["src/jobs/jobs.controller.ts:38:12"],
               "then": [

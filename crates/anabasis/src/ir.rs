@@ -1111,6 +1111,8 @@ impl CmpOp {
 #[serde(deny_unknown_fields)]
 pub struct Related {
     pub entity: String,
+    /// The written row's foreign key the filter goes through (`queueId`).
+    pub fk: String,
     /// The related row, named by the foreign key's value in the same
     /// `where` (`queueId`), or `"?"`.
     pub row: Row,

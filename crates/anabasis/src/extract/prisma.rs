@@ -1,4 +1,4 @@
-//! Prisma calls: model delegates (`prisma.order.update(...)`) and the client's
+//! Prisma calls: model delegates (`prisma.order.update(...)`) and the client's                        && data_surely_sets(call)
 //! own methods (`$transaction`, raw SQL). This is the call layer of the
 //! Prisma data-access adapter (`crate::adapter::prisma` holds the rest): it
 //! lives in the extractor because it walks the interpreter's values.
@@ -417,6 +417,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         && matches.is_empty()
                         && related.is_empty()
                         && self.where_only_names_row(&get("where"))
+
                     {
                         self.emit(IOp::LockRow {
                             entity,
@@ -718,6 +719,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             };
             out.push(IRelated {
                 entity: other,
+                fk: fk.name.clone(),
                 row,
                 filter,
                 matches,
@@ -1579,6 +1581,44 @@ fn nested_payloads<'a>(nested: &Obj<'a>) -> Vec<Value<'a>> {
 }
 
 /// The canonical name of a value used to select a row, if it has one.
+/// Whether the call's `data` surely sets a column: an inline object with a
+/// property whose value cannot be `undefined` (a literal, `new X()`, a
+/// template, an object or an array). Prisma sends no `UPDATE`, and takes no
+/// lock, when every value it is given is `undefined` or there is none.
+fn data_surely_sets(call: &CallExpression<'_>) -> bool {
+    use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
+    let defined = |e: &Expression<'_>| {
+        matches!(
+            e,
+            Expression::StringLiteral(_)
+                | Expression::NumericLiteral(_)
+                | Expression::BooleanLiteral(_)
+                | Expression::NullLiteral(_)
+                | Expression::TemplateLiteral(_)
+                | Expression::NewExpression(_)
+                | Expression::ObjectExpression(_)
+                | Expression::ArrayExpression(_)
+        )
+    };
+    let Some(Argument::ObjectExpression(arg)) = call.arguments.first() else {
+        return false;
+    };
+    arg.properties.iter().any(|p| match p {
+        ObjectPropertyKind::ObjectProperty(p)
+            if matches!(&p.key, PropertyKey::StaticIdentifier(k) if k.name == "data") =>
+        {
+            match &p.value {
+                Expression::ObjectExpression(data) => data.properties.iter().any(|d| match d {
+                    ObjectPropertyKind::ObjectProperty(d) => !d.shorthand && defined(&d.value),
+                    _ => false,
+                }),
+                _ => false,
+            }
+        }
+        _ => false,
+    })
+}
+
 pub(crate) fn name_of(v: &Value<'_>) -> Option<Name> {
     match v {
         Value::Name(n) => Some(n.clone()),

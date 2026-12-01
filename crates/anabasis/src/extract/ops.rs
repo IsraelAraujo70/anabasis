@@ -203,6 +203,8 @@ pub struct Site {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct IRelated {
     pub entity: usize,
+    /// The foreign key of the written row the filter goes through.
+    pub fk: String,
     pub row: IRow,
     pub filter: Where,
     pub matches: Vec<(String, CmpOp, IVal)>,
