@@ -1,11 +1,10 @@
-//! Runs a model checker on a generated model until it finds nothing new.
+//! Runs a model checker once on a generated model.
 //!
-//! Each run stops at the first state whose `event` is not empty. The events
-//! of that state go into `Seen` and the checker runs again, so every run
-//! after the first explores until something it has not reported yet. The
-//! last run finds nothing and explores the whole state space.
+//! The run explores the whole state space. A step that is the first to do
+//! an event prints it with the states that led to it (`docs/model.md`,
+//! "Running the checker"); this module reads those back.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -77,9 +76,14 @@ pub struct Exploration {
 }
 
 struct Outcome {
-    trace: Option<Vec<TraceState>>,
+    /// What the checker printed: the events and their traces.
+    stdout: String,
     distinct: u64,
 }
+
+/// The memory one checker may take: TLC's heap is three quarters of it, and
+/// `check` runs no more checkers at once than the available memory holds.
+pub const MEMORY_PER_CHECKER_MB: u64 = 2048;
 
 /// A run cannot go on: the checker failed or printed something unexpected.
 #[derive(Debug)]
@@ -93,67 +97,88 @@ impl std::fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
-const MAX_RUNS: usize = 10_000;
-
-/// Writes the model into `dir` and runs `checker` on it until no run finds
-/// anything new.
-pub fn explore(model: &Model, dir: &Path, checker: &Checker) -> Result<Exploration, RunError> {
+/// Writes the model into `dir` and runs `checker` on it once, with up to
+/// `workers` threads (everystate; TLC runs on one).
+pub fn explore(
+    model: &Model,
+    dir: &Path,
+    checker: &Checker,
+    workers: usize,
+) -> Result<Exploration, RunError> {
     let name = tla::module_name(model);
     let write = |file: String, text: String| {
         fs::write(dir.join(&file), text).map_err(|e| RunError(format!("{file}: {e}")))
     };
     write(format!("{name}.tla"), tla::spec(model))?;
     write(format!("{name}.cfg"), tla::cfg(model))?;
-    let mut seen: Vec<Event> = Vec::new();
-    let mut known: BTreeSet<Event> = BTreeSet::new();
-    let mut result = Exploration::default();
-    loop {
-        if result.runs == MAX_RUNS {
-            return Err(RunError(format!(
-                "{name}: no end after {MAX_RUNS} runs of {}",
-                checker.name()
-            )));
-        }
-        write(
-            format!("{}.tla", tla::seen_module_name(model)),
-            tla::seen_module(model, &seen),
-        )?;
-        let outcome = run(checker, dir, &name)?;
-        result.runs += 1;
-        let Some(trace) = outcome.trace else {
-            result.distinct = outcome.distinct;
-            return Ok(result);
-        };
-        let last = trace
-            .last()
-            .ok_or_else(|| RunError(format!("{name}: an empty counterexample")))?;
-        let events = events_of(last).map_err(|e| RunError(format!("{name}: {e}")))?;
-        let trace = Rc::new(trace);
-        let mut new = 0;
-        for event in events {
-            if known.insert(event.clone()) {
-                new += 1;
-                seen.push(event.clone());
-                result.found.push(Found {
-                    event,
-                    trace: trace.clone(),
-                });
-            }
-        }
-        if new == 0 {
-            return Err(RunError(format!(
-                "{name}: {} reported events it had already seen",
-                checker.name()
-            )));
-        }
-    }
+    let outcome = run(checker, dir, &name, workers)?;
+    let found = found(&outcome.stdout, &tla::trace_vars(model))
+        .map_err(|e| RunError(format!("{name}: {e}\n{}", outcome.stdout)))?;
+    Ok(Exploration {
+        found,
+        runs: 1,
+        distinct: outcome.distinct,
+    })
 }
 
-fn events_of(state: &TraceState) -> Result<Vec<Event>, String> {
-    let event = state
-        .vars
-        .get("event")
-        .ok_or("no `event` in the last state")?;
+/// Every event in the order the checker printed it: each tuple
+/// `<<mark, events, trace>>` holds the events a step was the first to do and
+/// the states from the initial one to that step.
+fn found(stdout: &str, vars: &[String]) -> Result<Vec<Found>, String> {
+    let mark = format!("<<\"{}\"", tla::FOUND_MARK);
+    let mut out: Vec<Found> = Vec::new();
+    let mut rest = stdout;
+    while let Some(at) = rest.find(&mark) {
+        let (value, len) = value::parse_prefix(&rest[at..])
+            .map_err(|e| format!("cannot read what the checker printed: {e}"))?;
+        rest = &rest[at + len..];
+        let [_, events, states] = value.items() else {
+            return Err("a printed event that is not <<mark, events, trace>>".into());
+        };
+        let trace = states
+            .items()
+            .iter()
+            .map(|state| {
+                // A state is printed as text (`ToString`), a tuple of the
+                // variables' values.
+                let text = state.as_str().ok_or("a trace state that is not text")?;
+                let (state, len) = value::parse_prefix(text)
+                    .map_err(|e| format!("cannot read the trace state {text}: {e}"))?;
+                if !text[len..].trim().is_empty() {
+                    return Err(format!("trailing text after the trace state {text}"));
+                }
+                let values = state.items();
+                if values.len() != vars.len() {
+                    return Err(format!(
+                        "a trace state with {} values for {} variables",
+                        values.len(),
+                        vars.len()
+                    ));
+                }
+                Ok(TraceState {
+                    vars: vars.iter().cloned().zip(values.iter().cloned()).collect(),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if trace.is_empty() {
+            return Err("an empty counterexample".into());
+        }
+        let trace = Rc::new(trace);
+        let events = events_of(events)?;
+        for event in events {
+            if out.iter().any(|f| f.event == event) {
+                return Err(format!("the event {event:?} was printed twice"));
+            }
+            out.push(Found {
+                event,
+                trace: trace.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn events_of(event: &Value) -> Result<Vec<Event>, String> {
     let mut out = Vec::new();
     for item in event.items() {
         let get = |f: &str| {
@@ -172,66 +197,45 @@ fn events_of(state: &TraceState) -> Result<Vec<Event>, String> {
         });
     }
     if out.is_empty() {
-        return Err("the invariant failed on a state without events".into());
+        return Err("a step printed without events".into());
     }
     Ok(out)
 }
 
-fn run(checker: &Checker, dir: &Path, name: &str) -> Result<Outcome, RunError> {
+fn run(checker: &Checker, dir: &Path, name: &str, workers: usize) -> Result<Outcome, RunError> {
     match checker {
-        Checker::Everystate { bin } => everystate(bin, dir, name),
+        Checker::Everystate { bin } => everystate(bin, dir, name, workers),
         Checker::Tlc { java, jar } => tlc(java, jar, dir, name),
     }
 }
 
-fn everystate(bin: &Path, dir: &Path, name: &str) -> Result<Outcome, RunError> {
+fn everystate(bin: &Path, dir: &Path, name: &str, workers: usize) -> Result<Outcome, RunError> {
     let out = Command::new(bin)
         .current_dir(dir)
-        .args(["-json", "-workers", "1", "-config"])
+        .arg("-json")
+        .arg("-workers")
+        .arg(workers.max(1).to_string())
+        .arg("-config")
         .arg(format!("{name}.cfg"))
         .arg(format!("{name}.tla"))
         .output()
         .map_err(|e| RunError(format!("cannot run {}: {e}", bin.display())))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let fail = |why: &str| {
         RunError(format!(
             "everystate on {name}: {why}\n{stdout}\n{}",
             String::from_utf8_lossy(&out.stderr)
         ))
     };
-    let json: serde_json::Value = serde_json::from_str(stdout.trim())
+    // What the model prints comes first; the JSON result is the last line.
+    let last = stdout.trim_end().lines().last().unwrap_or("");
+    let json: serde_json::Value = serde_json::from_str(last)
         .map_err(|e| fail(&format!("not the JSON it should print ({e})")))?;
-    let distinct = json.get("distinct").and_then(|d| d.as_u64()).unwrap_or(0);
     match json.get("status").and_then(|s| s.as_str()) {
         Some("ok") => Ok(Outcome {
-            trace: None,
-            distinct,
+            distinct: json.get("distinct").and_then(|d| d.as_u64()).unwrap_or(0),
+            stdout,
         }),
-        Some("invariant") if json.get("name").and_then(|n| n.as_str()) == Some(tla::INVARIANT) => {
-            let steps = json
-                .get("trace")
-                .and_then(|t| t.as_array())
-                .ok_or_else(|| fail("no trace"))?;
-            let mut trace = Vec::new();
-            for step in steps {
-                let state = step
-                    .get("state")
-                    .and_then(|s| s.as_object())
-                    .ok_or_else(|| fail("a trace step without a state"))?;
-                let mut vars = BTreeMap::new();
-                for (k, v) in state {
-                    let text = v.as_str().ok_or_else(|| fail("a value that is not text"))?;
-                    let parsed = value::parse(text)
-                        .map_err(|e| fail(&format!("cannot read `{k}` = {text}: {e}")))?;
-                    vars.insert(k.clone(), parsed);
-                }
-                trace.push(TraceState { vars });
-            }
-            Ok(Outcome {
-                trace: Some(trace),
-                distinct,
-            })
-        }
         other => Err(fail(&format!("unexpected status {other:?}"))),
     }
 }
@@ -244,9 +248,12 @@ fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunEr
     // its own.
     let tmp = dir.join(format!("{name}.tmp"));
     fs::create_dir_all(&tmp).map_err(|e| RunError(format!("{}: {e}", tmp.display())))?;
+    // One worker: with several, which step is the first to do an event
+    // depends on how the workers interleave.
     let out = Command::new(java)
         .current_dir(dir)
         .arg(format!("-Djava.io.tmpdir={}", tmp.display()))
+        .arg(format!("-Xmx{}m", MEMORY_PER_CHECKER_MB * 3 / 4))
         .args(["-XX:+UseParallelGC", "-cp"])
         .arg(jar)
         .args([
@@ -266,12 +273,12 @@ fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunEr
     let _ = fs::remove_dir_all(&meta);
     let _ = fs::remove_dir_all(&tmp);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let fail = |why: &str| {
-        RunError(format!(
-            "TLC on {name}: {why}\n{stdout}\n{}",
+    if !stdout.contains("Model checking completed. No error has been found.") {
+        return Err(RunError(format!(
+            "TLC on {name}: no complete run\n{stdout}\n{}",
             String::from_utf8_lossy(&out.stderr)
-        ))
-    };
+        )));
+    }
     let distinct = stdout
         .lines()
         .find_map(|l| {
@@ -279,62 +286,139 @@ fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunEr
             rest.split(' ').next()?.parse().ok()
         })
         .unwrap_or(0);
-    if stdout.contains("Model checking completed. No error has been found.") {
-        return Ok(Outcome {
-            trace: None,
-            distinct,
-        });
+    Ok(Outcome { stdout, distinct })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::Path;
+
+    use super::super::model::{self, Model, Target};
+    use super::super::{DEFAULT_INSTANCES, DEFAULT_VALUES, slices};
+    use super::{Checker, Event, Found, explore, found, run};
+    use crate::check::tla;
+    use crate::ir::Ir;
+
+    /// The rerun loop `check` ran before one run sufficed: each run stops at
+    /// the first step that does an event no earlier run found (the register
+    /// starts with those, and a flag in register 2 drops every step after the
+    /// first print), and the next run starts knowing it.
+    fn explore_loop(model: &Model, dir: &Path, checker: &Checker) -> Vec<Found> {
+        let name = tla::module_name(model);
+        let mut seen: Vec<Found> = Vec::new();
+        loop {
+            let known: Vec<String> = seen
+                .iter()
+                .map(|f| {
+                    format!(
+                        "[k |-> \"{}\", at |-> \"{}\", from |-> \"{}\", to |-> \"{}\"]",
+                        f.event.kind.tag(),
+                        f.event.at,
+                        f.event.from,
+                        f.event.to
+                    )
+                })
+                .collect();
+            let spec = tla::spec(model)
+                .replacen(
+                    "ASSUME TLCSet(1, {})",
+                    &format!(
+                        "ASSUME TLCSet(1, {{{}}}) /\\ TLCSet(2, FALSE)",
+                        known.join(", ")
+                    ),
+                    1,
+                )
+                .replacen(
+                    "    IN /\\ \\/ new = {}",
+                    "    IN /\\ ~TLCGet(2)\n       /\\ \\/ new = {}",
+                    1,
+                )
+                .replacen(
+                    "/\\ TLCSet(1, TLCGet(1) \\cup new)",
+                    "/\\ TLCSet(1, TLCGet(1) \\cup new)\n             /\\ TLCSet(2, TRUE)",
+                    1,
+                );
+            assert_eq!(
+                spec.matches("TLCGet(2)").count(),
+                1,
+                "{name}: the loop's spec"
+            );
+            fs::write(dir.join(format!("{name}.tla")), spec).unwrap();
+            fs::write(dir.join(format!("{name}.cfg")), tla::cfg(model)).unwrap();
+            let out = run(checker, dir, &name, 1).unwrap_or_else(|e| panic!("{e}"));
+            let new = found(&out.stdout, &tla::trace_vars(model)).unwrap();
+            if new.is_empty() {
+                return seen;
+            }
+            seen.extend(new);
+        }
     }
-    if !stdout.contains(&format!("Error: Invariant {} is violated.", tla::INVARIANT)) {
-        return Err(fail("neither a pass nor the invariant"));
+
+    /// Each event and its counterexample, but `event` in its states: what a
+    /// state records depends on what was found before it, and no report
+    /// reads it.
+    fn by_event(found: &[Found]) -> BTreeMap<Event, Vec<String>> {
+        found
+            .iter()
+            .map(|f| {
+                let states = f
+                    .trace
+                    .iter()
+                    .map(|s| {
+                        let mut vars = s.vars.clone();
+                        vars.remove("event");
+                        format!("{vars:?}")
+                    })
+                    .collect();
+                (f.event.clone(), states)
+            })
+            .collect()
     }
-    let mut trace = Vec::new();
-    let mut current: Option<BTreeMap<String, Value>> = None;
-    let mut pending: Option<(String, String)> = None;
-    let flush = |pending: &mut Option<(String, String)>,
-                 current: &mut Option<BTreeMap<String, Value>>|
-     -> Result<(), RunError> {
-        if let Some((var, text)) = pending.take() {
-            let v = value::parse(&text).map_err(|e| {
-                RunError(format!("TLC on {name}: cannot read `{var}` = {text}: {e}"))
-            })?;
-            if let Some(state) = current.as_mut() {
-                state.insert(var, v);
+
+    /// One run reports every event the rerun loop finds, each with the same
+    /// counterexample, on the first model of every corpus slice.
+    #[test]
+    fn one_run_reports_what_the_rerun_loop_finds() {
+        let checker = Checker::everystate();
+        let projects = anabasis_corpus::load(&anabasis_corpus::cases_dir()).unwrap();
+        let dir = std::env::temp_dir().join(format!("anabasis-loop-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut events = 0;
+        for project in projects {
+            let path = project.dir.join("expected-ir.json");
+            let ir: Ir = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            for slice in slices(&ir, DEFAULT_INSTANCES, DEFAULT_VALUES) {
+                let (target, values, rows) = match (slice.promise(), slice.values) {
+                    (Some(p), Some(v)) => (Target::Promise(p), v, slice.rows),
+                    _ => (Target::Status, DEFAULT_VALUES, 1),
+                };
+                let mut m = model::compile(
+                    &slice.ir,
+                    slice.entity(),
+                    slice.instances,
+                    values,
+                    target,
+                    rows,
+                );
+                m.symmetry = slice.symmetry;
+                let once = explore(&m, &dir, &checker, 1).unwrap_or_else(|e| panic!("{e}"));
+                let looped = explore_loop(&m, &dir, &checker);
+                assert_eq!(
+                    by_event(&once.found),
+                    by_event(&looped),
+                    "{} {}",
+                    project.id(),
+                    slice.key()
+                );
+                events += looped.len();
             }
         }
-        Ok(())
-    };
-    for line in stdout.lines() {
-        if line.starts_with("State ") && line.contains(": <") {
-            flush(&mut pending, &mut current)?;
-            if let Some(state) = current.take() {
-                trace.push(TraceState { vars: state });
-            }
-            current = Some(BTreeMap::new());
-        } else if let Some(rest) = line.strip_prefix("/\\ ") {
-            flush(&mut pending, &mut current)?;
-            if let Some((var, text)) = rest.split_once(" = ") {
-                pending = Some((var.to_owned(), text.to_owned()));
-            }
-        } else if line.trim().is_empty() || line.contains("states generated") {
-            flush(&mut pending, &mut current)?;
-            if let Some(state) = current.take() {
-                trace.push(TraceState { vars: state });
-            }
-        } else if let Some((_, text)) = pending.as_mut() {
-            text.push(' ');
-            text.push_str(line.trim());
-        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            events > 100,
+            "only {events} events: the corpus did not load"
+        );
     }
-    flush(&mut pending, &mut current)?;
-    if let Some(state) = current.take() {
-        trace.push(TraceState { vars: state });
-    }
-    if trace.is_empty() {
-        return Err(fail("no counterexample"));
-    }
-    Ok(Outcome {
-        trace: Some(trace),
-        distinct,
-    })
 }

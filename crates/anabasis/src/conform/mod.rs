@@ -478,10 +478,6 @@ fn check_row(
     };
     write(format!("{name}.tla"), module)?;
     write(format!("{name}.cfg"), tla::conform_cfg())?;
-    write(
-        format!("{}.tla", tla::seen_module_name(&model)),
-        tla::seen_module(&model, &[]),
-    )?;
     let mut lines = vec![serde_json::json!({ "state": {} }).to_string()];
     lines.extend(projection.obs.iter().map(|o| o.json().to_string()));
     write(format!("{name}.jsonl"), lines.join("\n") + "\n")?;

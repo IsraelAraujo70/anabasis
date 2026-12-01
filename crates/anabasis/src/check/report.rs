@@ -1202,6 +1202,12 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
     steps
 }
 
+/// `1 everystate run`, `3 TLC runs`.
+fn checker_runs(runs: usize, checker: &str) -> String {
+    let s = if runs == 1 { "" } else { "s" };
+    format!("{runs} {checker} run{s}")
+}
+
 /// The report as text, for people.
 pub fn render(report: &Report) -> String {
     let mut out = String::new();
@@ -1217,7 +1223,7 @@ pub fn render(report: &Report) -> String {
             .collect();
         let _ = writeln!(
             out,
-            "{} on {} ({}; {} concurrent runs each, values {}..{}; {} states, {} {} runs, {:.1} s)",
+            "{} on {} ({}; {} concurrent runs each, values {}..{}; {} states, {}, {:.1} s)",
             p.promise,
             p.entity,
             p.at,
@@ -1225,8 +1231,7 @@ pub fn render(report: &Report) -> String {
             p.values.0,
             p.values.1,
             p.states,
-            p.runs,
-            report.checker,
+            checker_runs(p.runs, &report.checker),
             p.seconds
         );
         let _ = writeln!(
@@ -1262,8 +1267,13 @@ pub fn render(report: &Report) -> String {
     for e in &report.entities {
         let _ = writeln!(
             out,
-            "{} ({} processes, {} concurrent runs each; {} states, {} {} runs, {:.1} s)",
-            e.entity, e.processes, e.instances, e.states, e.runs, report.checker, e.seconds
+            "{} ({} processes, {} concurrent runs each; {} states, {}, {:.1} s)",
+            e.entity,
+            e.processes,
+            e.instances,
+            e.states,
+            checker_runs(e.runs, &report.checker),
+            e.seconds
         );
         let _ = writeln!(out, "{}", growth_line(&e.growth, e.instances));
         for note in &e.notes {

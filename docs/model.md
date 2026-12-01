@@ -951,18 +951,75 @@ the IR to carry them first (see the decision table in `plan.md`).
 
 ## Running the checker
 
-The promises are not TLA+ properties. A step that does something new records
-it in the variable `event`: a transition that breaks a promise, the first time
-a status is reached, the first transition out of a status. The only invariant
-is `event = {}`. A run of the checker stops at the first such step, with the
-shortest trace to it; anabasis adds what it found to `Seen` (a module of its
-own) and runs the checker again, until a run explores the whole state space
-and finds nothing new. That gives every offending transition at every write,
-each with a trace, from any checker that checks invariants.
+The promises are not TLA+ properties. A step records what it does in the
+variable `event`: a transition that breaks a promise, a status reached, a
+way out of a status. One run of the checker explores the whole state space,
+and the action constraint `Report`, which every step goes through (to a
+state seen before too), prints the events of the step that no earlier step
+did, with the states from the initial one to it. The run keeps those states
+in `trail`, a ghost variable outside the fingerprint, and register 1
+(`TLCSet`) holds the events printed so far. That gives every offending
+transition at every write, each with a shortest trace, from one run of any
+checker that has an action constraint and `PrintT` (#91).
 
-The fingerprint (`VIEW`) is every variable but `step`, which only says which
-action ran and is there to translate the trace. A state with an event differs
-from every state without one, so no event is lost to the fingerprint.
+The fingerprint (`VIEW`) is every variable but `step` (which action ran),
+`event` (what it did) and `trail`. A step that does an event into a state
+seen before still goes through `Report`, so no event is lost to the
+fingerprint.
+
+A step that only exists to report is not followed further: a value
+computed outside the range, a count code anabasis cannot follow left at any
+value, a message with no free slot. Such a step is taken only when it does
+an event, carries `Halt` in `event`, and `Report` drops the state once it
+printed what was new.
+
+With symmetry, the checker picks which permutation of a state stands for
+it by comparing every variable, those outside the fingerprint too. A
+variable outside it that a permutation changes could then make two
+permutations of one state count as two states. So every variable outside
+the fingerprint holds text, which no permutation changes: `trail` holds the
+states as `ToString` gives them, and `step` the run as text.
+
+**Before #91** the only invariant was `event = {}`, with `event` in the
+fingerprint: a run stopped at the first step that did an event no earlier
+run found, anabasis added it to a module `Seen`, and ran again until a run
+found nothing. A run stops at the first step, in the order the checker
+explores, that does an event not in `Seen`; that step is the first step
+that does the event at all (an earlier one would have stopped the run), and
+the steps explored before it are the ones the single run explores before
+it. So one run reports the same events with the same counterexamples, and
+`one_run_reports_what_the_rerun_loop_finds` (`check/run.rs`) checks it on
+every model of the corpus against that loop.
+
+The state counts changed on 6 of the 66 corpus projects, all down (case
+28's `one-active-hold-per-seat`, fixed: 737 to 689 states; cases 29 and
+36 too): before, `step` held the run as a model value, so two permutations
+of a state reached by different runs could count twice. Every verdict,
+place, transition and counterexample of the corpus is the same as before,
+on everystate and on TLC.
+
+### Speed
+
+`check` checks its models (an entity's built-in promises, each user
+promise) side by side: as many at once as there are cores and, on Linux,
+2 GB of available memory for each (`ANABASIS_JOBS` sets the number). A
+model checked alone gets every core (`-workers`); TLC always runs on one
+worker and a heap of 1.5 GB. everystate evaluates `PrintT` and `TLCSet`
+in its sequential search, so within one model the run is sequential: the
+cores go to the models side by side.
+
+The whole corpus (66 projects, 110 models), `anabasis check` on each from
+its sources, on a 4-core machine with 15 GB:
+
+| | Checker runs | everystate | TLC |
+|---|---|---|---|
+| Before #91 (a loop of runs, one model at a time) | 441 | BEFORE_ES | BEFORE_TLC |
+| One run per model, one model at a time (`ANABASIS_JOBS=1`) | 111 | AFTER_ES1 | AFTER_TLC1 |
+| One run per model, two at a time (`ANABASIS_JOBS=2`) | 111 | AFTER_ES2 | AFTER_TLC2 |
+
+Runs per model went from 1 to 16 (4.0 on average; 11 for case 02's
+`Order`) to 1, and to 2 for the one promise of the corpus that
+[refinement](#refinement) checks again.
 
 everystate runs the models (`-json`); TLC (`tla2tools.jar`) is the reference,
 and the tests check that both give the same verdicts, places, transitions and

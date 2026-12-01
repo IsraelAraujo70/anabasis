@@ -94,7 +94,7 @@ anabasis check examples/quickstart
 
 <!-- quickstart: output -->
 ```text
-Invoice (4 processes, 2 concurrent runs each; 5 states, 6 everystate runs, 0.2 s)
+Invoice (4 processes, 2 concurrent runs each; 5 states, 1 everystate run, 0.1 s)
   states: 1 row(s), 2 runs each, symmetry on; local states per run, largest first: InvoicesController.issue (16), InvoicesController.pay (16), InvoicesController.void (16)
   terminal-is-final         violated
     src/invoices/invoices.service.ts:27:24  VOID -> PAID
@@ -135,7 +135,7 @@ anabasis check examples/quickstart
 
 <!-- quickstart: output -->
 ```text
-Invoice (4 processes, 2 concurrent runs each; 5 states, 5 everystate runs, 0.1 s)
+Invoice (4 processes, 2 concurrent runs each; 5 states, 1 everystate run, 0.1 s)
   states: 1 row(s), 2 runs each, symmetry on; local states per run, largest first: InvoicesController.issue (16), InvoicesController.pay (16), InvoicesController.void (16)
   terminal-is-final         holds
   transition-is-guarded     holds
@@ -325,7 +325,7 @@ needs Java and `ANABASIS_TLC_JAR` pointing at `tla2tools.jar`.
 
 ```text
 $ anabasis check corpus/cases/09-wallet-close-deposit/buggy
-closed-wallet-is-empty on Wallet (anabasis.promises.ts:6:1; 2 concurrent runs each, values -2..2; 22 states, 3 everystate runs, 0.2 s)
+closed-wallet-is-empty on Wallet (anabasis.promises.ts:6:1; 2 concurrent runs each, values -2..2; 22 states, 1 everystate run, 0.2 s)
   slice: 4 processes, 5 statements (WalletsController.close 2, WalletsController.deposit 1, ...); 0 processes left out
   violated
     src/wallets/wallets.service.ts:51:14
@@ -338,7 +338,7 @@ closed-wallet-is-empty on Wallet (anabasis.promises.ts:6:1; 2 concurrent runs ea
 
 ```text
 $ anabasis check corpus/cases/02-order-ship-cancel/buggy
-Order (5 processes, 2 concurrent runs each; 57 states, 11 everystate runs, 0.2 s)
+Order (5 processes, 2 concurrent runs each; 57 states, 1 everystate run, 0.2 s)
   terminal-is-final         violated
     src/orders/orders.service.ts:21:14  CANCELLED -> SHIPPED, DELIVERED -> SHIPPED
       how CANCELLED -> SHIPPED happens:
