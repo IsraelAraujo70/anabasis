@@ -5308,8 +5308,8 @@ fn a_count_no_term_stands_for_is_any_value_each_time() {
 
 /// A related write that may match no row (`updateMany` of an item by id and
 /// status, its box named by the filter) may change no count: shutting the
-/// box after it does not prove a DONE item (review of #40: the model added
-/// one whenever the box was there).
+/// box after it does not prove a DONE item. The second review of #40 asked
+/// for it; the write's miss covers it.
 #[test]
 fn a_related_write_may_find_no_row() {
     let confirm = process(
