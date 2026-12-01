@@ -353,7 +353,7 @@ fn callee_of<'a>(p: &Project<'a>, file: FileId, callee: &Expression<'_>) -> Opti
             let symbol = symbol_of(p, file, id.reference_id.get()?)?;
             let (file, symbol) = declared(p, file, symbol, 0)?;
             // `Lists.widen = ...` anywhere replaces what the declaration says.
-            if written_through_anywhere(p, file, symbol) {
+            if !only_member_reads(p, file, symbol) {
                 return None;
             }
             member_function(p, file, symbol, m.property.name.as_str())
@@ -461,6 +461,20 @@ fn member_function<'a>(
         }
         // The first definition of the name: an overloaded method's is a
         // signature with no body, and then nothing is known.
+        // A static block, or a static member that reads `this` (which is
+        // the class there), may replace any static method.
+        AstKind::Class(class)
+            if class.body.body.iter().any(|el| match el {
+                ClassElement::StaticBlock(_) => true,
+                ClassElement::MethodDefinition(m) if m.r#static => {
+                    reads_this_or_arguments(&m.value).0
+                }
+                ClassElement::PropertyDefinition(d) if d.r#static => d.value.is_some(),
+                _ => false,
+            }) =>
+        {
+            None
+        }
         AstKind::Class(class) => class.body.body.iter().find_map(|el| match el {
             ClassElement::MethodDefinition(m) if m.r#static && key_is(&m.key, name) => {
                 if m.kind != oxc_ast::ast::MethodDefinitionKind::Method {
@@ -474,18 +488,23 @@ fn member_function<'a>(
     }
 }
 
-/// Whether code in the file that declares `symbol`, or in a file that
-/// imports it, writes into it through a property (`x.m = ...`,
-/// `x["m"] = ...`, `delete x.m`), a mutating method, or a writer such as
-/// `Object.assign` (which `escapes` counts as handing it on).
-fn written_through_anywhere(p: &Project<'_>, file: FileId, symbol: SymbolId) -> bool {
-    let written = |sem: &Semantic<'_>, s: SymbolId| {
-        sem.scoping()
-            .get_resolved_references(s)
-            .any(|r| member_written(sem, r.node_id(), 0))
+/// Whether every reference to `symbol`, in the file that declares it and in
+/// the files that import it, reads one of its members (`Lists.m`,
+/// `Lists.m(...)`) without writing it. Anything else (an alias, an argument,
+/// `x.m = ...`, `x["m"]`, `delete x.m`, a cast) may replace a member.
+fn only_member_reads(p: &Project<'_>, file: FileId, symbol: SymbolId) -> bool {
+    let reads = |sem: &Semantic<'_>, s: SymbolId| {
+        sem.scoping().get_resolved_references(s).all(|r| {
+            let nodes = sem.nodes();
+            let span = nodes.kind(r.node_id()).span();
+            matches!(
+                nodes.kind(nodes.parent_id(r.node_id())),
+                AstKind::StaticMemberExpression(m) if m.object.span() == span
+            ) && !member_written(sem, r.node_id(), 0)
+        })
     };
-    if written(&p.files[file].semantic, symbol) {
-        return true;
+    if !reads(&p.files[file].semantic, symbol) {
+        return false;
     }
     let names: Vec<&String> = p.files[file]
         .exports
@@ -501,14 +520,14 @@ fn written_through_anywhere(p: &Project<'_>, file: FileId, symbol: SymbolId) -> 
             let imported = match &import.name {
                 ImportName::Named(n) => n.as_str(),
                 ImportName::Default => "default",
-                ImportName::Namespace => return true,
+                ImportName::Namespace => return false,
             };
-            if names.iter().any(|n| n.as_str() == imported) && written(&source.semantic, *local) {
-                return true;
+            if names.iter().any(|n| n.as_str() == imported) && !reads(&source.semantic, *local) {
+                return false;
             }
         }
     }
-    false
+    true
 }
 
 fn key_is(key: &PropertyKey<'_>, name: &str) -> bool {

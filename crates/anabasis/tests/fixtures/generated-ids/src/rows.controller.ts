@@ -131,4 +131,25 @@ export class RowsController {
   paidPayout(@Param('id') id: string, @Body() body: { ref: string }) {
     return this.prisma.payout.update({ where: { id, providerRef: body.ref }, data: { status: 'CLOSED' } });
   }
+
+  @Post('refills')
+  createRefill(@Body() body: { orderRef: string; amount: number }) {
+    return this.prisma.refill.create({ data: { orderRef: body.orderRef, amount: body.amount } });
+  }
+
+  @Post('refills/sent')
+  sentRefill(@Body() body: { orderRef: string; amount: number; ref: string }) {
+    return this.prisma.refill.update({
+      where: { orderRef_amount: { orderRef: body.orderRef, amount: body.amount } },
+      data: { providerRef: body.ref },
+    });
+  }
+
+  @Post('refills/paid')
+  paidRefill(@Body() body: { orderRef: string; amount: number; ref: string }) {
+    return this.prisma.refill.update({
+      where: { providerRef: body.ref, orderRef_amount: { orderRef: body.orderRef, amount: body.amount } },
+      data: { status: 'CLOSED' },
+    });
+  }
 }

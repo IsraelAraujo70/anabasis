@@ -128,3 +128,14 @@ model Payout {
   providerRef String? @unique
   status      Status  @default(OPEN)
 }
+
+// Looked up by a unique `where` that also gives a compound unique key.
+model Refill {
+  id          String  @id @default(uuid())
+  providerRef String? @unique
+  orderRef    String
+  amount      Int
+  status      Status  @default(OPEN)
+
+  @@unique([orderRef, amount])
+}

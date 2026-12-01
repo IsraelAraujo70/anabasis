@@ -928,7 +928,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .filter(|f| !matches!(obj.get(&f.name), Value::Undefined))
                     .map(|f| f.name.clone())
                     .collect();
-                if given.len() > 1 {
+                // A key that is no field and no operator is a compound
+                // unique (`a_b` of `@@unique([a, b])` or `@@id`), and so
+                // is a spread that may hold one.
+                let compound = obj.opaque
+                    || obj.props.iter().any(|(k, v)| {
+                        model.field(k).is_none()
+                            && !matches!(k.as_str(), "AND" | "OR" | "NOT")
+                            && !matches!(v, Value::Undefined)
+                    });
+                if given.len() > 1 || (compound && !given.is_empty()) {
                     for f in &given {
                         self.ents[entity].set_later.remove(f);
                     }

@@ -61,6 +61,45 @@ Replaced.widen = (list: OrderStatus[]): boolean => {
   return true;
 };
 
+/** Replaced through an alias. */
+const Aliased = {
+  widen(list: OrderStatus[]): boolean {
+    return list.length > 0;
+  },
+};
+const alias = Aliased;
+alias.widen = (list: OrderStatus[]): boolean => {
+  list.push(OrderStatus.DELIVERED);
+  return true;
+};
+
+/** Replaced by code it is handed to. */
+const Patched = {
+  widen(list: OrderStatus[]): boolean {
+    return list.length > 0;
+  },
+};
+function patch(o: { widen(list: OrderStatus[]): boolean }): void {
+  o.widen = (list) => {
+    list.push(OrderStatus.DELIVERED);
+    return true;
+  };
+}
+patch(Patched);
+
+/** Replaced from inside, through `this`, in a static block. */
+class SelfPatched {
+  static widen(list: OrderStatus[]): boolean {
+    return list.length > 0;
+  }
+  static {
+    this.widen = (list: OrderStatus[]): boolean => {
+      list.push(OrderStatus.DELIVERED);
+      return true;
+    };
+  }
+}
+
 @Controller('escape')
 export class EscapeController {
   constructor(private readonly prisma: PrismaService) {}
@@ -99,6 +138,18 @@ export class EscapeController {
     const replaced = [OrderStatus.PENDING];
     Replaced.widen(replaced);
     if (!replaced.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const viaAlias = [OrderStatus.PENDING];
+    Aliased.widen(viaAlias);
+    if (!viaAlias.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const viaPatch = [OrderStatus.PENDING];
+    Patched.widen(viaPatch);
+    if (!viaPatch.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const viaThis = [OrderStatus.PENDING];
+    SelfPatched.widen(viaThis);
+    if (!viaThis.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
     await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
   }
 }
