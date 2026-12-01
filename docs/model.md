@@ -490,7 +490,8 @@ built (`check/related.rs`):
 - **A write of a related row** that moves it into a filter adds 1; one that
   moves it out takes 1, and only when some row is counted there (the
   database finds the row it moves; a number never counts fewer rows than
-  exist). The row it acts on is the one its filter's foreign key names, or
+  exist), and an `updateMany` may also find no row and change nothing.
+  The row it acts on is the one its filter's foreign key names, or
   any row. A write the IR cannot tell the effect of (a bulk write, one that
   changes a foreign key, a total whose old value it does not know) makes the
   number any value; one that sets the foreign key acts on any row, not the

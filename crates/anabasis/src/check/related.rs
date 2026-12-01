@@ -253,13 +253,25 @@ impl Lowerer<'_, '_> {
                 matches,
                 to,
                 set,
+                on_no_match,
                 bind,
                 at,
                 via,
                 ..
-            } if mine(entity) => {
-                self.write(entity, row, filter, matches, to, set, bind, at, via, tx, out)
-            }
+            } if mine(entity) => self.write(
+                entity,
+                row,
+                filter,
+                matches,
+                to,
+                set,
+                *on_no_match,
+                bind,
+                at,
+                via,
+                tx,
+                out,
+            ),
             // Reads of related rows stay, as reads of an entity the model
             // does not hold: the model knows their binds (and the loop each is
             // made in), and a value rooted at one is any value.
@@ -562,6 +574,7 @@ impl Lowerer<'_, '_> {
         matches: &[FieldCmp],
         to: &Option<To>,
         set: &BTreeMap<String, Update>,
+        on_no_match: OnNoMatch,
         bind: &Option<String>,
         at: &Loc,
         via: &[Loc],
@@ -679,6 +692,22 @@ impl Lowerer<'_, '_> {
         }
         if !maybe.is_empty() && sure.is_empty() {
             self.gone.extend(bind.iter().cloned());
+        }
+        if on_no_match == OnNoMatch::Noop {
+            // It may find no related row (a status that moved, an id of
+            // another parent): then it changes no number, which the parent
+            // row it names says nothing about. What it matched is opaque.
+            self.gone.extend(bind.iter().cloned());
+            let mut ops = Vec::new();
+            self.push_writes(parent_row, sure, maybe, guards, None, at, via, &mut ops);
+            out.push(Op::If {
+                cond: Cond::Opaque,
+                at: at.clone(),
+                via: via.to_vec(),
+                then: ops,
+                otherwise: Vec::new(),
+            });
+            return;
         }
         let bind = if sure.is_empty() { None } else { bind.clone() };
         self.push_writes(parent_row, sure, maybe, guards, bind, at, via, out);

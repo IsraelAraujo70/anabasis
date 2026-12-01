@@ -4972,3 +4972,33 @@ fn a_count_no_term_stands_for_is_any_value_each_time() {
     }
     assert_eq!(report.promises[0].verdict, Verdict::Violated, "{}", check::report::render(&report));
 }
+
+/// A related write that may match no row (`updateMany` of an item by id and
+/// status, its box named by the filter) may change no count: shutting the
+/// box after it does not prove a DONE item (review of #40: the model added
+/// one whenever the box was there).
+#[test]
+fn a_related_write_may_find_no_row() {
+    let confirm = process(
+        "confirm",
+        70,
+        vec![
+            json!({"op": "write", "entity": "Item", "row": {"id": "itemId"}, "where": {"in": ["NEW"]},
+                   "match": [{"field": "boxId", "op": "=", "value": "boxId"}],
+                   "to": "DONE", "on_no_match": "noop", "at": at(70)}),
+            json!({"op": "write", "entity": "Box", "row": {"id": "boxId"}, "where": {"in": ["OPEN"]},
+                   "to": "SHUT", "on_no_match": "noop", "at": at(71)}),
+        ],
+    );
+    let promise = box_promise(
+        "shut-has-done",
+        json!({"or": [{"cmp": [{"field": "status"}, "!=", "SHUT"]}, {"cmp": [items(Some(&["DONE"])), ">", 0]}]}),
+    );
+    let (report, s) = user_check(&boxes(vec![promise], vec![open_box(2), confirm]));
+    assert_eq!(
+        verdict_of(&s, "shut-has-done"),
+        (Verdict::Violated, vec![71]),
+        "{}",
+        check::report::render(&report)
+    );
+}
