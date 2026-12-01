@@ -66,12 +66,12 @@ export class OrdersController {
     return this.prisma.$executeRaw`INSERT INTO "Order" (id, status) VALUES (gen_random_uuid(), 'PAID')`; // uncovered: any
   }
 
-  /** A catch that swallows the error: which statements ran before it is unknown. */
+  /** A catch that swallows the error around a write: taken before the write or after it (#99). */
   @Post(':id/retry')
   async retry(@Param('id') id: string) {
-    try { // uncovered: any
-      await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.PENDING } });
-    } catch {
+    try {
+      await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.PENDING } }); // expect: {"op": "write", "to": "PENDING"}
+    } catch { // expect: {"op": "if", "cond": "opaque"}
       return { retried: false };
     }
     return { retried: true };

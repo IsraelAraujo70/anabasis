@@ -181,6 +181,11 @@ impl DataAccess for Prisma {
         })
     }
 
+    /// `$`-methods and model accessors.
+    fn client_member(&self, schema: &Schema, key: &str) -> bool {
+        key.starts_with('$') || self.model_accessor(schema, key).is_some()
+    }
+
     fn opens_transaction(&self, method: &str) -> bool {
         method == "$transaction"
     }
