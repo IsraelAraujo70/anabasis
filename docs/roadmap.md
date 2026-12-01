@@ -436,7 +436,7 @@ false alarms, and everystate and TLC agree on every model.
 
 #### `Decimal` fields (#38)
 
-Status: in review (IR v8).
+Status: in review (IR v9).
 
 **The abstraction: scaled integers.** A `Decimal(p, s)` column holds an
 integer number of `10^-s` units, and Postgres adds and subtracts such
@@ -463,10 +463,10 @@ Acceptance (all met on the pull request):
   scenario shows the balance at `-10.5000` and `0.0000` on Postgres, its
   traces conform (M5) to their own twins, and the buggy trace is outside
   the fixed model.
-- **IR v8.** A `Decimal` field a promise names is in `fields` with `"type":
+- **IR v9.** A `Decimal` field a promise names is in `fields` with `"type":
   "decimal"` and its `scale`; a literal that is not an integer is `{"dec":
   "0.5"}`, exact; sums and differences are `{"plus": [a, b]}` and
-  `{"minus": [a, b]}` ([ir.md](ir.md#what-changed-from-v7-and-why)).
+  `{"minus": [a, b]}` ([ir.md](ir.md#what-changed-from-v8-and-why)).
 - **Promises.** `.gt`, `.gte`, `.lt`, `.lte`, `.eq` and their long names
   on a `Decimal` field, against a number, a decimal string (`'0.01'`) or
   another field. Errors at file:line: a literal that is not a whole number
@@ -514,6 +514,64 @@ Left out: `new Decimal(x)` from the `decimal.js` package (only Prisma's
 re-export is read; a write using another one's value is `"?"` and
 reported), and `+` / `-` on `Int` values, which the same IR forms could
 carry.
+
+#### Several rows, foreign keys and symmetry (#39, #23)
+
+Status: done, in review (IR v8; how it works in
+[`model.md`](model.md#several-rows)). Case 28 gives its verdicts on both
+checkers, symmetry takes it from 1,060,410 to 20,592 states with 3 rows, and
+every new rule has its test. What changed from the list below while doing
+it: the row bound is one number for the model (`[check] rows`), not per
+entity; a create needs no name for its row (a relation read through another
+row is a function fixed for the behaviour); conform lists the model of a
+promise over two rows as not checked; case 30's numbers wait for #40, whose
+promises it needs.
+
+Today a model holds one row per entity, which is enough for promises about
+one row at a time. A promise that relates rows (two holds of one seat, the
+jobs of a batch, a row and the row its foreign key names) needs several rows
+in one model, and the rows cost states, so symmetry comes with it.
+
+Done when:
+
+- `[check] rows` in `anabasis.toml` (2 by default, `[entities.X] rows` per
+  entity) bounds the rows of each entity in a model that needs more than one;
+  a pass holds within it, as within the instance bound, and the report gives
+  the row bound of every model.
+- A promise with two parameters, `(a, b) => ...`, must hold for every two
+  different rows of its entity, and may compare their ids and foreign keys
+  (`a.seatId !== b.seatId`).
+- The IR carries the foreign keys a promise or a statement relates rows by
+  (a field, the entity it references), a model a tracked key references or a
+  row lock names is an entity (with no status and no fields, a row is present
+  or absent), a `create` names its new row, and a read whose whole filter the
+  IR keeps (keys, status, tracked fields) is exact: it finds a matching row
+  when one is committed (or its transaction wrote one) and nothing otherwise.
+- Locks on a row of another entity are modeled (the fixed twin of case 28
+  locks the show).
+- Symmetry: the concurrent runs of a process and the rows of an entity are
+  interchangeable, and the generator says so (`SYMMETRY`), with no event or
+  constant naming one of them. everystate and TLC give the same verdicts and
+  the same state counts with it.
+- The report says where a model's state space grew: per model, the distinct
+  states, the bounds (instances, rows, value range), whether symmetry was
+  used, and the process whose runs account for most states.
+- Case `28-booking-seats` gives the verdicts of its `expected.toml` (buggy:
+  `one-active-hold-per-seat` violated at the create; fixed: holds), with a
+  hand-written `expected-ir.json` per twin and its traces conforming (M5).
+- `docs/model.md` records the states of case 28 and of case 30
+  (`job-batch-complete`, #40) with 3 rows, with and without symmetry, on both
+  checkers.
+- Every new rule of the model (several rows, exact reads, keys, locks on
+  another entity's row, symmetry) has a hand-written-IR test in
+  `tests/model.rs`, seen failing with the rule mutated.
+
+Designed for, not built here: promises over related rows (count, sum, for
+all, exists, #40) are terms of the same `holds` grammar over the rows a key
+relates, which the model already holds; unique constraints (#41) are a
+statement that fails when it would duplicate a key tuple among the rows;
+filters on a related row (#42) are filter terms that go through a key
+(`seat.showId`).
 
 #### #44, constant lookup tables
 

@@ -183,6 +183,15 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
     let dir = WorkDir::new(opts.out.as_deref())?;
     for slice in slices(ir, opts.instances, opts.values) {
         let entity = slice.entity().name.clone();
+        // conform follows one row at a time; a promise over two rows needs
+        // two, which it does not pair up yet.
+        if slice.rows() > 1 {
+            report.unchecked.push(format!(
+                "{}: a promise over two rows is not checked against traces (conform follows one row at a time)",
+                slice.key()
+            ));
+            continue;
+        }
         let rows = observe::rows(events, &entity);
         // Statements on one named row that found or changed a row, and the
         // ones some row's projection placed (as a step, or untold).
@@ -273,7 +282,7 @@ fn slice_model(slice: &Slice, instances: u32, values: (i64, i64)) -> Model {
         Some(p) => Target::Promise(p),
         None => Target::Status,
     };
-    model::compile(slice.ir(), slice.entity(), instances, values, target)
+    model::compile(slice.ir(), slice.entity(), instances, values, target, 1)
 }
 
 /// The statements that changed what the model of `slice` tracks on row
@@ -340,7 +349,7 @@ fn check_row(
         };
         observe::project(&cx, &model.entity, id)
     };
-    let mut first = model::compile(slice.ir(), entity, slice.instances(), declared, target);
+    let mut first = model::compile(slice.ir(), entity, slice.instances(), declared, target, 1);
     let mut projection = project(&first);
     let mut widened = Vec::new();
     // A decimal model counts units of its finest column, and a trace of
@@ -372,8 +381,15 @@ fn check_row(
             Target::Status => true,
         };
         if g > 1 && fits {
-            let model =
-                model::compile_in(slice.ir(), entity, slice.instances(), declared, target, g);
+            let model = model::compile_in(
+                slice.ir(),
+                entity,
+                slice.instances(),
+                declared,
+                target,
+                1,
+                g,
+            );
             if model.off_grid.len() == first.off_grid.len() {
                 widened.push(format!(
                     "values count units of {} (check uses {})",
@@ -386,8 +402,9 @@ fn check_row(
             }
         }
     }
-    let compile =
-        |instances, values| model::compile_in(slice.ir(), entity, instances, values, target, step);
+    let compile = |instances, values| {
+        model::compile_in(slice.ir(), entity, instances, values, target, 1, step)
+    };
     let needed = observe::assign_instances(&mut projection.obs);
     let instances = if needed > slice.instances() {
         widened.push(format!(

@@ -6,6 +6,10 @@
 .report.entities
 .report.entities[].at
 .report.entities[].entity
+.report.entities[].growth
+.report.entities[].growth.by_process
+.report.entities[].growth.rows
+.report.entities[].growth.symmetry
 .report.entities[].instances
 .report.entities[].notes
 .report.entities[].processes

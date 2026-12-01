@@ -41,9 +41,12 @@ pub const DECLARATIONS: &str = r#"// Written by `anabasis init`; anabasis owns t
  * `holds` may compare the row's status, enum and `Int` fields with each other
  * or with literals (an enum field with one of its values), and what a
  * provider did with the row (`gateway(p) === 'PAID'`) with its outcomes,
- * joined by `&&`, `||` and `!`.
+ * joined by `&&`, `||` and `!`. With a second parameter it must hold for
+ * every two different rows, and may also compare their ids and foreign keys:
+ * `promise<SeatHold>('one-active-hold-per-seat', (a, b) =>
+ * a.seatId !== b.seatId || a.status !== 'ACTIVE' || b.status !== 'ACTIVE')`.
  */
-export declare function promise<Row>(name: string, holds: (row: Row) => boolean): void;
+export declare function promise<Row>(name: string, holds: (row: Row, other: Row) => boolean): void;
 
 /**
  * Treat what `fn` returns as any value: `cut(PricingService.prototype.quote)`.
@@ -229,9 +232,10 @@ struct Reader<'p, 'a> {
     consts: Vec<(String, usize)>,
 }
 
-/// The row parameter's name and the model it is a row of.
+/// The row parameters' names (two for a promise over two different rows)
+/// and the model they are rows of.
 struct Row<'s> {
-    param: &'s str,
+    params: Vec<&'s str>,
     model: &'s str,
     providers: &'s [Provider],
 }
@@ -696,18 +700,23 @@ impl<'a> Reader<'_, 'a> {
                 "write the promise as an arrow function: `(p) => ...`",
             ));
         };
-        let param = match arrow.params.items.as_slice() {
-            [p] if arrow.params.rest.is_none() => match p.pattern.get_binding_identifier() {
-                Some(id) if p.initializer.is_none() => id.name.as_str(),
-                _ => return Err(self.error(p.span, "the row parameter must be a plain name")),
-            },
-            _ => {
-                return Err(self.error(
-                    arrow.params.span,
-                    "the function takes exactly one parameter, the row",
-                ));
+        let items = arrow.params.items.as_slice();
+        if items.is_empty() || items.len() > 2 || arrow.params.rest.is_some() {
+            return Err(self.error(
+                arrow.params.span,
+                "the function takes one parameter, the row, or two, two different rows",
+            ));
+        }
+        let mut params = Vec::new();
+        for p in items {
+            match p.pattern.get_binding_identifier() {
+                Some(id) if p.initializer.is_none() => params.push(id.name.as_str()),
+                _ => return Err(self.error(p.span, "a row parameter must be a plain name")),
             }
-        };
+        }
+        if params.len() == 2 && params[0] == params[1] {
+            return Err(self.error(arrow.params.span, "the two rows need two names"));
+        }
         let body = match &arrow.body {
             ArrowFunctionBody::FunctionBody(_) => None,
             other => other.as_expression(),
@@ -718,8 +727,13 @@ impl<'a> Reader<'_, 'a> {
                 "the function's body must be one expression: `(p) => p.stock >= 0`",
             ));
         };
+        let rows: Vec<String> = if params.len() == 2 {
+            params.iter().map(|p| (*p).to_owned()).collect()
+        } else {
+            Vec::new()
+        };
         let row = Row {
-            param,
+            params,
             model: &model_def.name,
             providers,
         };
@@ -746,6 +760,7 @@ impl<'a> Reader<'_, 'a> {
             name,
             entity: model,
             at: self.loc(call.span),
+            rows,
             rule: Rule::Holds(holds),
         })
     }
@@ -856,6 +871,7 @@ impl<'a> Reader<'_, 'a> {
         Ok(LeaseKind::ALL
             .iter()
             .map(|kind| UserPromise {
+                rows: Vec::new(),
                 name: format!("{name}/{}", kind.suffix()),
                 entity: model.clone(),
                 at: self.loc(call.span),
@@ -1004,7 +1020,7 @@ impl<'a> Reader<'_, 'a> {
                     return Err(self.error(call.span, "a comparison takes one argument"));
                 };
                 let left = self.term(row, member.object())?;
-                if !matches!(&left, Term::Field { field } if self.scale(row, field).is_some()) {
+                if !matches!(&left, Term::Field { field, .. } if self.scale(row, field).is_some()) {
                     return Err(self.error(
                         member.object().span(),
                         "Decimal.js methods compare a `Decimal` field of the row",
@@ -1046,7 +1062,7 @@ impl<'a> Reader<'_, 'a> {
                 let left = self.term(row, &b.left)?;
                 let right = self.term(row, &b.right)?;
                 for t in [&left, &right] {
-                    if let Term::Field { field } = t
+                    if let Term::Field { field, .. } = t
                         && self.scale(row, field).is_some()
                     {
                         return Err(self.error(
@@ -1094,12 +1110,23 @@ impl<'a> Reader<'_, 'a> {
             let Some(&(_, i)) = self.consts.iter().find(|(n, _)| n == callee.name.as_str()) else {
                 return Ok(None);
             };
+            // The model of a promise over two rows holds no provider: one
+            // that acts once per row would need one per row.
+            if row.params.len() == 2 {
+                return Err(self.error(
+                    c.span,
+                    "a promise over two rows cannot read a provider: write it over one row",
+                ));
+            }
             match c.arguments.as_slice() {
-                [oxc_ast::ast::Argument::Identifier(a)] if a.name.as_str() == row.param => {}
+                [oxc_ast::ast::Argument::Identifier(a)] if a.name.as_str() == row.params[0] => {}
                 _ => {
                     return Err(self.error(
                         c.span,
-                        format!("a provider reads the row: `{}({})`", callee.name, row.param),
+                        format!(
+                            "a provider reads the row: `{}({})`",
+                            callee.name, row.params[0]
+                        ),
                     ));
                 }
             }
@@ -1168,8 +1195,9 @@ impl<'a> Reader<'_, 'a> {
     ) -> Result<Expr, Report> {
         let model = self.schema.model(row.model).expect("checked by the caller");
         let kind = |t: &Term| match t {
-            Term::Field { field } => match model.field(field) {
+            Term::Field { field, .. } => match model.field(field) {
                 Some(f) if f.ty == "Int" || f.ty == "Decimal" => Kind::Int,
+                _ if model.relations().iter().any(|(fk, ..)| fk.name == *field) => Kind::Ref,
                 _ => Kind::Status,
             },
             Term::Int(_) | Term::Dec { .. } => Kind::Int,
@@ -1177,7 +1205,17 @@ impl<'a> Reader<'_, 'a> {
         };
         let (lk, rk) = (kind(&left), kind(&right));
         if lk != rk {
-            return Err(self.error(span, "compares a status with a number"));
+            return Err(self.error(
+                span,
+                if lk == Kind::Ref || rk == Kind::Ref {
+                    "a foreign key is compared with a foreign key only"
+                } else {
+                    "compares a status with a number"
+                },
+            ));
+        }
+        if lk == Kind::Ref && !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+            return Err(self.error(span, "foreign keys are compared with === or !== only"));
         }
         if !matches!(left, Term::Field { .. }) && !matches!(right, Term::Field { .. }) {
             return Err(self.error(span, "compares two literals: name a field of the row"));
@@ -1188,7 +1226,7 @@ impl<'a> Reader<'_, 'a> {
             let scales: Vec<u32> = [&left, &right]
                 .into_iter()
                 .filter_map(|t| match t {
-                    Term::Field { field } => Some(self.scale(row, field).unwrap_or(0)),
+                    Term::Field { field, .. } => Some(self.scale(row, field).unwrap_or(0)),
                     _ => None,
                 })
                 .collect();
@@ -1228,7 +1266,7 @@ impl<'a> Reader<'_, 'a> {
             let field = [&left, &right]
                 .into_iter()
                 .find_map(|t| match t {
-                    Term::Field { field } => Some(field.as_str()),
+                    Term::Field { field, .. } => Some(field.as_str()),
                     _ => None,
                 })
                 .expect("one side is a field");
@@ -1281,7 +1319,7 @@ impl<'a> Reader<'_, 'a> {
                     return Err(self.error(m.span, "name a field of the row: `p.field`"));
                 };
                 let key = m.property.name.as_str();
-                if object.name.as_str() == row.param {
+                if row.params.contains(&object.name.as_str()) {
                     let Some(field) = model.field(key) else {
                         return Err(self.error(
                             m.span,
@@ -1289,11 +1327,12 @@ impl<'a> Reader<'_, 'a> {
                         ));
                     };
                     let is_enum = self.schema.enum_def(&field.ty).is_some();
-                    if !is_enum && field.ty != "Int" && field.ty != "Decimal" {
+                    let is_ref = model.relations().iter().any(|(fk, ..)| fk.name == key);
+                    if !is_enum && !is_ref && field.ty != "Int" && field.ty != "Decimal" {
                         return Err(self.error(
                             m.span,
                             format!(
-                                "`{key}` is a {}: a promise may name the status, enum, `Int` and `Decimal` fields only",
+                                "`{key}` is a {}: a promise may name the status, enum, `Int` and `Decimal` fields and foreign keys only",
                                 field.ty
                             ),
                         ));
@@ -1310,7 +1349,11 @@ impl<'a> Reader<'_, 'a> {
                             format!("`{key}` may be null or a list: a promise may name required fields only"),
                         ));
                     }
-                    return Ok(Term::Field { field: key.into() });
+                    let which = (row.params.len() == 2).then(|| object.name.as_str().to_owned());
+                    return Ok(Term::Field {
+                        field: key.into(),
+                        row: which,
+                    });
                 }
                 // `WalletStatus.CLOSED`: a member of a Prisma enum.
                 let enum_name = object.name.as_str();
@@ -1448,6 +1491,8 @@ fn object_props<'x, 'a>(e: &'x Expression<'a>) -> Option<Vec<(String, &'x Expres
 enum Kind {
     Int,
     Status,
+    /// A foreign key: compared with foreign keys, for equality.
+    Ref,
 }
 
 /// The comparison a Decimal.js method makes.
