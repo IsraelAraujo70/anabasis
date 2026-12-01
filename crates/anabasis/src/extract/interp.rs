@@ -1108,6 +1108,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn eval_new(&mut self, n: &'a NewExpression<'a>) -> Value<'a> {
         if self.track_times && self.is_global(&n.callee, "Date") {
             let args = self.eval_args(&n.arguments);
+            // A `Date` the code may change in place is not the instant it was.
+            if self.writes.date_setters || self.writes.writes_dynamic() {
+                return Value::Time(Rc::new(TimeLin::lost()));
+            }
             return match args.as_slice() {
                 [] => Value::Time(Rc::new(TimeLin::clock(self.clock))),
                 [t @ Value::Time(_)] => t.clone(),
@@ -1258,6 +1262,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if self.ents[r.entity].times.iter().any(|f| f == key) {
                     if !r.nums.contains(key) {
                         return Value::Unknown;
+                    }
+                    // The `Date` a read returns may be changed in place.
+                    if self.writes.date_setters || self.writes.writes_dynamic() {
+                        return Value::Time(Rc::new(TimeLin::lost()));
                     }
                     return Value::Time(Rc::new(TimeLin::stamp(Name::bind(r.bind).child(key))));
                 }

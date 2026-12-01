@@ -394,6 +394,7 @@ cannot map, and another adapter lists its own.
 |---|---|
 | `data` the extractor cannot see into, a status it cannot evaluate | `write`/`create` of `"unknown"` |
 | a value of a tracked field it cannot evaluate (arithmetic, a call, `multiply`, a spread) | that field set to `"?"` |
+| a `Date` changed in place anywhere in the project (`setTime`, `setHours`, ...): no instant the code holds is trusted | every comparison of times `"opaque"`, every written instant `"?"` |
 | an instant written into a lease's time field that is not the clock or `null` (a value from the request, `new Date(Date.now() + n)`) | that field set to `"?"` |
 | a comparison of times other than the clock against one time field of a read plus a constant (two fields, a time from the request, equality, scaling), or with a clock read before a statement that runs before the comparison (in a loop, before the iteration) | `"opaque"` |
 | raw SQL `UPDATE` on a tracked table | `write` of `"unknown"` to `"*"`, every tracked field `"?"` |

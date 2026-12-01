@@ -39,6 +39,11 @@ fn times_fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unrecognized-times")
 }
 
+/// A `Date` changed in place: every time is any time.
+fn date_setters_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/date-setters")
+}
+
 /// Statuses and ids overwritten in memory: same markers, another project.
 fn memory_fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/memory-writes")
@@ -139,6 +144,7 @@ fn every_pattern_the_extractor_does_not_understand_is_reported() {
     check_uncovered(&memory_fixture(), 5);
     check_uncovered(&values_fixture(), 6);
     check_uncovered(&times_fixture(), 8);
+    check_uncovered(&date_setters_fixture(), 2);
 }
 
 fn check_uncovered(root: &Path, at_least: usize) {
