@@ -56,53 +56,43 @@ async function boot(variant: 'buggy' | 'fixed') {
 
 // No race needed: the provider retries a `charge.failed` from an earlier
 // attempt, and the retry lands after the payment was paid and refunded.
-describe('a late charge.failed arrives after the refund', () => {
+// Out of the declared scope, by design: support staff reopen a refunded
+// payment from the back office, on both twins; without `[scope]` that is
+// what breaks terminal-is-final on the fixed twin. Both payments are
+// created first: `conform` cannot place a write by `providerRef` that a
+// trace shows before the row it may find was created.
+describe('a late charge.failed, and a back-office override', () => {
   it.each([
     {
       variant: 'buggy' as const,
       // The terminal REFUNDED is overwritten: the books say the payment
       // failed, while the customer was charged and refunded.
-      history: ['(new) -> PENDING', 'PENDING -> PAID', 'PAID -> REFUNDED', 'REFUNDED -> FAILED'],
+      late: ['(new) -> PENDING', 'PENDING -> PAID', 'PAID -> REFUNDED', 'REFUNDED -> FAILED'],
     },
     {
       variant: 'fixed' as const,
-      history: ['(new) -> PENDING', 'PENDING -> PAID', 'PAID -> REFUNDED'],
+      late: ['(new) -> PENDING', 'PENDING -> PAID', 'PAID -> REFUNDED'],
     },
-  ])('$variant', async ({ variant, history: expected }) => {
-    const { app, payments, webhook } = await boot(variant);
-    const sql = await connectSql(CASE, variant);
-    try {
-      const providerRef = `ch_${crypto.randomUUID()}`;
-      const payment = await traceRun(() => payments.create('order-1', 4200, providerRef));
-      await traceRun(() => webhook.handle({ type: 'charge.succeeded', providerRef }));
-      await traceRun(() => payments.refund(payment.id));
-      await traceRun(() => webhook.handle({ type: 'charge.failed', providerRef }));
-
-      expect(await history(sql, 'Payment', payment.id)).toEqual(expected);
-    } finally {
-      await sql.end();
-      await app.close();
-    }
-  });
-});
-
-// Out of the declared scope, by design: support staff reopen a refunded
-// payment from the back office on both twins. Without `[scope]` this is
-// what breaks terminal-is-final on the fixed twin.
-describe('the back office sets any status', () => {
-  it.each(['buggy' as const, 'fixed' as const])('%s', async (variant) => {
+  ])('$variant', async ({ variant, late }) => {
     const { app, payments, webhook, admin } = await boot(variant);
     const sql = await connectSql(CASE, variant);
     try {
-      const providerRef = `ch_${crypto.randomUUID()}`;
-      const payment = await traceRun(() => payments.create('order-2', 1500, providerRef));
-      await traceRun(() => webhook.handle({ type: 'charge.succeeded', providerRef }));
-      await traceRun(() => payments.refund(payment.id));
-      await traceRun(() =>
-        admin.overrideStatus(payment.id, { status: 'PAID', note: 'refund reversed by the bank' }),
-      );
+      const lateRef = `ch_${crypto.randomUUID()}`;
+      const overriddenRef = `ch_${crypto.randomUUID()}`;
+      const retried = await traceRun(() => payments.create('order-1', 4200, lateRef));
+      const overridden = await traceRun(() => payments.create('order-2', 1500, overriddenRef));
 
-      expect(await history(sql, 'Payment', payment.id)).toEqual([
+      await traceRun(() => webhook.handle({ type: 'charge.succeeded', providerRef: lateRef }));
+      await traceRun(() => payments.refund(retried.id));
+      await traceRun(() => webhook.handle({ type: 'charge.failed', providerRef: lateRef }));
+      expect(await history(sql, 'Payment', retried.id)).toEqual(late);
+
+      await traceRun(() => webhook.handle({ type: 'charge.succeeded', providerRef: overriddenRef }));
+      await traceRun(() => payments.refund(overridden.id));
+      await traceRun(() =>
+        admin.overrideStatus(overridden.id, { status: 'PAID', note: 'refund reversed by the bank' }),
+      );
+      expect(await history(sql, 'Payment', overridden.id)).toEqual([
         '(new) -> PENDING',
         'PENDING -> PAID',
         'PAID -> REFUNDED',

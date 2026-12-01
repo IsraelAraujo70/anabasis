@@ -255,8 +255,8 @@ pub struct Excluded {
     pub process: String,
     pub trigger: Trigger,
     pub at: Loc,
-    /// It creates, writes or may change rows the model holds; otherwise it
-    /// only reads or locks them.
+    /// It creates, writes or may change rows the model holds, or makes a
+    /// call a promise counts; otherwise it only reads or locks them.
     pub writes: bool,
 }
 
@@ -1521,14 +1521,18 @@ pub fn scope_text(scope: &ScopeReport) -> Vec<String> {
         scope.in_scope, scope.out_of_scope
     )];
     for x in &scope.excluded {
-        let does = if x.writes { "writes" } else { "reads or locks" };
+        let does = if x.writes {
+            "changes"
+        } else {
+            "reads or locks"
+        };
         let trigger = match &x.trigger {
             Trigger::Http { route } => route.clone(),
             Trigger::Message { channel, .. } => format!("message {channel}"),
             Trigger::Cron { schedule } => format!("cron {schedule}"),
         };
         lines.push(format!(
-            "out of scope, {does} rows of this model: {} ({trigger}) at {}",
+            "out of scope, {does} what this model holds: {} ({trigger}) at {}",
             x.process, x.at
         ));
     }

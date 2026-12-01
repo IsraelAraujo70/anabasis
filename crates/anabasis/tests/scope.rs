@@ -98,7 +98,7 @@ fn the_back_office_breaks_the_fixed_twin_unless_the_scope_leaves_it_out() {
     let text = check::report::render(&scoped);
     for line in [
         "scope: the verdicts are for the 4 entry point(s) in scope; 2 are out of scope",
-        "out of scope, writes rows of this model: AdminPaymentsController.overrideStatus (PATCH /admin/payments/:id/status) at src/admin/admin-payments.controller.ts:18:3",
+        "out of scope, changes what this model holds: AdminPaymentsController.overrideStatus (PATCH /admin/payments/:id/status) at src/admin/admin-payments.controller.ts:18:3",
     ] {
         assert!(text.contains(line), "missing `{line}` in\n{text}");
     }
@@ -216,7 +216,7 @@ fn an_excluded_reader_is_listed_and_one_that_touches_nothing_only_counted() {
     };
     assert!(
         text.contains(
-            "out of scope, reads or locks rows of this model: DocsController.peek (GET /docs/:id)"
+            "out of scope, reads or locks what this model holds: DocsController.peek (GET /docs/:id)"
         ),
         "{text}"
     );
@@ -390,12 +390,90 @@ fn a_scope_that_starves_an_outbox_consumer_is_an_error() {
     };
     let err = starved.validate(&ir).expect_err("an error");
     assert!(err.contains("OrderPaidConsumer.onOrderPaid"), "{err}");
+    // Every creator of its outbox in scope: fine.
     let fed = Scope {
-        include: vec![
-            Pattern::Class("OrderPaidConsumer".into()),
-            Pattern::Method("OrdersController.markPaid".into()),
-        ],
-        exclude: vec![],
+        include: vec![],
+        exclude: vec![Pattern::Method("OrdersController.cancel".into())],
     };
     assert_eq!(fed.validate(&ir), Ok(()));
+}
+
+/// A scope with no entry point in it is an error, even when each pattern
+/// matches some: every promise would hold on nothing.
+#[test]
+fn a_scope_with_nothing_in_it_is_an_error() {
+    let scope = Scope {
+        include: vec![Pattern::Class("DocsController".into())],
+        exclude: vec![Pattern::Trigger(TriggerKind::Http)],
+    };
+    let err = scope.validate(&docs()).expect_err("an error");
+    assert!(err.contains("no entry point in scope"), "{err}");
+}
+
+/// With no scope, nothing about the scope is checked: an outbox consumer
+/// whose outbox no create writes is the base's check, not an error.
+#[test]
+fn no_scope_validates_nothing() {
+    let mut ir = ir_of(&case("37-order-outbox-ship", "fixed"));
+    ir.processes.retain(|p| p.id != "OrdersController.markPaid");
+    assert_eq!(Scope::default().validate(&ir), Ok(()));
+}
+
+/// `Doc` with `ref`, empty until `send` sets it; `reopen` finds the row by
+/// `ref` and takes DONE back to OPEN, `close` by id takes it to DONE. With
+/// `send` out of scope, a lookup by `ref` must still find the row: else
+/// `reopen` never runs and terminal-is-final would hold on no run of it.
+#[test]
+fn a_lookup_whose_setters_are_out_of_scope_still_runs() {
+    let value = json!({
+        "ir": 14,
+        "entities": [{
+            "name": "Doc",
+            "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:1:3"},
+            "default": "OPEN", "terminal": ["DONE"], "generated": ["id"], "set_later": ["ref"],
+            "states": [
+                {"name": "OPEN", "at": "prisma/schema.prisma:2:3"},
+                {"name": "DONE", "at": "prisma/schema.prisma:3:3"},
+            ],
+        }],
+        "processes": [
+            {"id": "DocsController.create", "trigger": {"kind": "http", "route": "POST /docs"},
+             "at": at(1), "body": [
+                {"op": "create", "entity": "Doc", "status": {"default": true}, "at": at(2)}
+             ]},
+            {"id": "DocsController.send", "trigger": {"kind": "http", "route": "POST /docs/:id/send"},
+             "at": at(3), "body": [
+                {"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": "any",
+                 "on_no_match": "noop", "sets": ["ref"], "at": at(4)}
+             ]},
+            {"id": "DocsController.close", "trigger": {"kind": "http", "route": "POST /docs/:id/close"},
+             "at": at(5), "body": [
+                {"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": {"in": ["OPEN"]},
+                 "to": "DONE", "on_no_match": "noop", "at": at(6)}
+             ]},
+            {"id": "HookController.reopen", "trigger": {"kind": "http", "route": "POST /hook"},
+             "at": at(7), "body": [
+                {"op": "write", "entity": "Doc", "row": {"ref": "body.ref"}, "where": "any",
+                 "to": "OPEN", "on_no_match": "noop", "at": at(8)}
+             ]},
+        ],
+        "transition_tables": [],
+        "uncovered": [],
+    });
+    let ir: Ir = serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"));
+    assert_eq!(
+        run(&ir, Scope::default()).verdict(Promise::TerminalIsFinal),
+        Verdict::Violated
+    );
+    let scope = Scope {
+        include: vec![],
+        exclude: vec![Pattern::Method("DocsController.send".into())],
+    };
+    let report = run(&ir, scope);
+    assert_eq!(
+        report.verdict(Promise::TerminalIsFinal),
+        Verdict::Violated,
+        "{}",
+        check::report::render(&report)
+    );
 }

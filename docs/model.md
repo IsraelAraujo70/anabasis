@@ -1216,9 +1216,18 @@ A pattern names entry points by `class`, by `method` (`Class.method`), by
 characters. An entry point is in scope when an `include` pattern matches it
 (or there is no `include`) and no `exclude` pattern does. A pattern that
 matches no entry point is an error: a typo in `include` would leave nothing
-in scope, and every promise would hold on nothing. So is a scope that keeps a
-consumer an outbox feeds and leaves out every entry point that creates its
-outbox rows: the consumer would never run.
+in scope, and every promise would hold on nothing. So is a scope with no
+entry point in it, and one that keeps a consumer an outbox feeds while it
+leaves out an entry point that creates its outbox rows: the consumer could
+be left with no message and never run.
+
+Leaving out entry points only takes behaviours away, with one exception
+handled here: a field that stays empty until a write sets it (`set_later`)
+keeps lookups by it from finding the row before that. When every write
+that sets it is out of scope, the field is no longer `set_later` in the
+scoped check: a lookup may find the row at any time, as if a setter left out
+had run. Otherwise the lookups would never find a row, and their promises
+would hold on no run.
 
 The scope is an assumption of the check, not a fact about the code: the IR
 keeps every process, and `extract` and `conform` ignore the scope. `check`
@@ -1227,7 +1236,7 @@ slice also keeps the processes out of scope that its slice over every
 process would have kept, and the report states, on every verdict of the
 model, how many entry points are in scope and out of it, and lists those
 excluded processes: `writes` when one creates, writes or may change rows the
-model holds, otherwise it only reads or locks them (and leaving it out may
+model holds, or makes a call a promise counts, otherwise it only reads or locks them (and leaving it out may
 hide a lock that serializes writers in scope). An entry point the model
 would not keep is only counted. A not-covered entry of an excluded process
 stays in the list: the code is still there.

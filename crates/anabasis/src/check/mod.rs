@@ -471,11 +471,12 @@ fn changes(ops: &[Op], entity: &str) -> bool {
 }
 
 /// Whether some statement in `ops` creates, writes, marks or may change rows
-/// of `entity`.
+/// of `entity`, or makes a call a promise counts.
 fn writes(ops: &[Op], entity: &str) -> bool {
     changes(ops, entity)
         || ops.iter().any(|op| match op {
             Op::Create { entity: e, .. } | Op::Claim { entity: e, .. } => e == entity,
+            Op::Call { .. } => true,
             Op::Transaction { body, .. } | Op::ForEach { body, .. } => writes(body, entity),
             Op::If {
                 then, otherwise, ..
