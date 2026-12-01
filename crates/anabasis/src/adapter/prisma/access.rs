@@ -176,6 +176,10 @@ impl DataAccess for Prisma {
         })
     }
 
+    fn opens_transaction(&self, method: &str) -> bool {
+        method == "$transaction"
+    }
+
     fn is_raw_tag(&self, tag: &Expression<'_>) -> bool {
         strip_parens(tag)
             .as_member_expression()

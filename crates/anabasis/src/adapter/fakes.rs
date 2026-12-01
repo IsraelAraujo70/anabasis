@@ -188,6 +188,9 @@ impl DataAccess for Store {
     fn call_shape(&self, _: &Schema, _: &CallExpression<'_>) -> Option<CallShape> {
         None
     }
+    fn opens_transaction(&self, _: &str) -> bool {
+        false
+    }
     fn is_raw_tag(&self, _: &Expression<'_>) -> bool {
         false
     }

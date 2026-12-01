@@ -234,6 +234,11 @@ pub(crate) trait DataAccess: Sync + std::fmt::Debug {
     /// the safety nets use it for code the interpreter does not run.
     fn call_shape(&self, schema: &Schema, call: &CallExpression<'_>) -> Option<CallShape>;
 
+    /// Whether `client.<method>(callback, options?)` runs `callback` with a
+    /// transaction client inside a new transaction (an ambient wrapper's
+    /// body opens one this way).
+    fn opens_transaction(&self, method: &str) -> bool;
+
     /// Whether a tag of a tagged template runs a raw statement.
     fn is_raw_tag(&self, tag: &Expression<'_>) -> bool;
 

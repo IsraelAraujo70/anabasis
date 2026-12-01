@@ -405,3 +405,61 @@ impl Filter {
         }
     }
 }
+
+/// The one transaction in `ops`, when every other operation around it is a
+/// branch, throw or exit that reaches no database statement; else `ops`.
+pub fn only_transaction(ops: Vec<IOp>) -> Result<IOp, Vec<IOp>> {
+    fn plain(op: &IOp) -> bool {
+        match op {
+            IOp::Throw { .. } | IOp::Exit(_) => true,
+            IOp::If {
+                then, otherwise, ..
+            } => then.iter().chain(otherwise).all(plain),
+            _ => false,
+        }
+    }
+    fn find(ops: &[IOp], count: &mut usize) -> bool {
+        for op in ops {
+            match op {
+                IOp::Tx { .. } => *count += 1,
+                IOp::If {
+                    then, otherwise, ..
+                } => {
+                    for side in [then, otherwise] {
+                        for op in side {
+                            if matches!(op, IOp::Tx { .. }) {
+                                *count += 1;
+                            } else if !plain(op) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                op if plain(op) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+    let mut count = 0;
+    if !find(&ops, &mut count) || count != 1 {
+        return Err(ops);
+    }
+    let mut ops = ops;
+    fn take(ops: &mut Vec<IOp>) -> Option<IOp> {
+        if let Some(i) = ops.iter().position(|op| matches!(op, IOp::Tx { .. })) {
+            return Some(ops.swap_remove(i));
+        }
+        for op in ops.iter_mut() {
+            if let IOp::If {
+                then, otherwise, ..
+            } = op
+                && let Some(tx) = take(then).or_else(|| take(otherwise))
+            {
+                return Some(tx);
+            }
+        }
+        None
+    }
+    take(&mut ops).ok_or(ops)
+}

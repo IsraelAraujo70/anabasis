@@ -161,6 +161,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
             );
             return Value::Unknown;
         }
+        if let Some((work, false)) = self.ambient_pending.clone() {
+            // The ambient wrapper's transaction: its callback hands the
+            // transaction client to async-local storage and runs `work`.
+            self.ambient_pending = Some((work.clone(), true));
+            return self.ambient_transaction(&work, isolation, site, call.span);
+        }
+        if let Some((work, false)) = self.ambient_pending.clone() {
+            // The ambient wrapper's transaction: its callback hands the
+            // transaction client to async-local storage and runs `work`.
+            self.ambient_pending = Some((work.clone(), true));
+            return self.ambient_transaction(&work, isolation, site, call.span);
+        }
         match args.first() {
             Some(Value::Func(callback)) => {
                 let callback = callback.clone();
@@ -1288,7 +1300,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         span,
                         "raw SQL assembled from fragments at run time: anything may happen to tracked rows here",
                     ),
-                    Value::Db(h) => self.raw_sql(span, h, &text, &params),
+                    Value::Db(h) => {
+                        let h = self.here(h);
+                        self.raw_sql(span, h, &text, &params)
+                    }
                     _ => self.havoc_all(
                         span,
                         "raw SQL on a client the extractor cannot identify: anything may happen to tracked rows here",

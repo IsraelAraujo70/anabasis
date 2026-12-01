@@ -508,7 +508,8 @@ cannot map, and another adapter lists its own.
 | statements started together: two or more under `Promise.all`/`allSettled`, any under `race`/`any` (it settles while they run) | `havoc` of every entity |
 | the client or a tx handed to a function the extractor cannot read, or a callback that reaches the database handed to a library (`Promise.all(ids.map(...))`) | `havoc` of every entity |
 | a call on an injected interface or abstract class whose implementations reach the database | `havoc` of every entity |
-| `try`/`catch` around database work (a catch that only rethrows is fine) | `havoc` of every entity |
+| `try`/`catch` whose `try` block can reach the database (a catch that only rethrows is fine; a `try` that reaches none is an `if` on an opaque condition around the catch, see the TypeScript patterns below) | `havoc` of every entity |
+| a configured ambient wrapper whose body is not the one shape modeled (see the Prisma adapter) | `havoc` of every entity |
 | `while`, `for (;;)`, `for ... in` around database work | `havoc` of every entity |
 | recursion that reaches the database | `havoc` of every entity |
 | `delete`, `deleteMany`, `createMany`, other model methods | `havoc` |
@@ -605,6 +606,16 @@ decorators (`@OnEvent`, `@Interval`, `@Process`, ...) and the lifecycle hooks
 `beforeApplicationShutdown`, `onApplicationShutdown`) are not entry points:
 the database work they reach is `uncovered`.
 
+### TypeScript patterns
+
+Some patterns are the core's, not an adapter's, since they are plain
+TypeScript:
+
+| TypeScript | IR |
+|---|---|
+| `try { ... } catch (e) { ... }` whose `try` block reaches no database statement (no Prisma call, no function that makes one, no call that is handed a client) and does not `return`, `break`, `continue` or declare a `var`, and whose catch parameter has no default value | the catch body under an `if` with an opaque condition, at the `catch`; the caught error is an unknown value. What the `try` would emit (tests, throws, returns) leaves the IR: a throw in it goes to the catch, and the catch may run before any of it. Locals the `try` assigns are unknown afterwards, as every local assigned after its declaration is. Case `26-payment-provider-catch` |
+| a `try` that can reach the database, or leaves early | `havoc` when the statement reaches the database (see [Not understood](#not-understood)) |
+
 ### Data access: Prisma
 
 | Prisma | IR |
@@ -628,6 +639,7 @@ the database work they reach is `uncovered`.
 | `data` on a tracked field: a value or `set`; `increment`; `decrement` (`multiply`, `divide`: `"?"`) | `set`: a value, `add`, `sub` |
 | `$transaction(fn)`, `$transaction(fn, { isolationLevel })` | `transaction`; the level from `Prisma.TransactionIsolationLevel.X` or `'X'` in snake case, through the database adapter; no level is the database default; a level that is not a literal is `unknown` |
 | a function configured as a transaction wrapper in `anabasis.toml` | `transaction` with `wrapper`, at the wrapper's call site; the level read from the wrapper's own `$transaction`, `unknown` when its code cannot be read |
+| an ambient wrapper: a configured wrapper whose callback takes no client, when `[transactions] ambient` names the injected clients (`Db`) that send each call to the transaction it keeps in async-local storage | `transaction` with `wrapper` around every statement its callback sends through an ambient client, however deep; outside one, an ambient client is the plain client. The wrapper's body must be exactly `if (<store>.getStore()) return work();` (optional) then `return <client>.$transaction((tx) => <store>.run(tx, work), options)`; `<store>` is one constant `new AsyncLocalStorage()` (imported from `node:async_hooks`) declared in the wrapper's file and not exported, which the file only reads with `getStore()` and enters only in this `run`; `work` appears nowhere else (not in the options, the receiver, an assignment or a default parameter). That the ambient clients read this store is what `anabasis.toml` vouches for: the extractor does not read the proxy. A store another module owns, or one an interceptor also enters, is havoc for that reason. The body is read for the level, and the join branch leaves the IR (no transaction is open there). Any other body (work run twice, outside the store, next to other statements, another store) is `havoc` with an `uncovered` entry, also when called inside an open ambient transaction, where it otherwise joins it |
 | `$queryRaw`, `$executeRaw` and their `Unsafe` forms | the SQL text, with its parameters, handed to the database adapter |
 | `delete`, `deleteMany`, `createMany`, other model methods, nested writes, `$transaction([...])` | `havoc` (see [Not understood](#not-understood)) |
 | a client extension | plain queries, with an `uncovered` entry |
