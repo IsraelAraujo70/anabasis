@@ -430,3 +430,157 @@ fn nestjs_gives_a_class_the_providers_of_its_own_module() {
     // its own.
     assert_eq!(write_to(&ir["Sweeper.run"]), Some("CANCELLED"), "{ir:#}");
 }
+
+/// `Repo` and its two implementations, without a consumer.
+fn repos_only() -> String {
+    REPOS[..REPOS.find("export class Sweeper").expect("Sweeper")].to_owned()
+}
+
+/// A project with the repositories and `src/app.ts`, and the IR of
+/// `Sweeper.run` (a cron) under NestJS.
+fn sweeper_run(name: &str, app: &str) -> Json {
+    let repos = repos_only();
+    let dir = Dir::new(name, &[("src/repos.ts", &repos), ("src/app.ts", app)]);
+    let allocator = Allocator::default();
+    let project = Project::load(&allocator, dir.path()).expect("load");
+    let ir = bodies(&project, nest(&project));
+    ir["Sweeper.run"].clone()
+}
+
+fn only_havoc(body: &Json) -> bool {
+    body.as_array()
+        .is_some_and(|ops| !ops.is_empty() && ops.iter().all(|op| op["op"] == "havoc"))
+}
+
+const APP_HEAD: &str = r#"import { Inject, Module, Global } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
+import { Cron } from '@nestjs/schedule';
+import { ArchivingRepo, CancellingRepo, Repo } from './repos.js';
+
+export class Sweeper {
+  constructor(private readonly repo: Repo) {}
+
+  @Cron('* * * * *')
+  async run(id: string) {
+    await this.repo.close(id);
+  }
+}
+"#;
+
+#[test]
+fn a_field_the_code_fills_is_not_injected_by_its_type() {
+    let app = r#"import { Inject, Module } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
+import { ArchivingRepo, CancellingRepo, Repo } from './repos.js';
+
+export class Sweeper {
+  private repo: Repo;
+
+  constructor(@Inject('ARCHIVE') repo: Repo) {
+    this.repo = repo;
+  }
+
+  @Cron('* * * * *')
+  async run(id: string) {
+    await this.repo.close(id);
+  }
+}
+
+@Module({
+  providers: [Sweeper, { provide: Repo, useClass: CancellingRepo }, { provide: 'ARCHIVE', useClass: ArchivingRepo }],
+})
+export class AppModule {}
+"#;
+    let body = sweeper_run("field", app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn a_class_no_module_holds_gets_nothing_from_the_graph() {
+    let app = format!(
+        "{APP_HEAD}\n@Module({{ providers: [{{ provide: Repo, useClass: CancellingRepo }}] }})\nexport class AppModule {{}}\n"
+    );
+    let body = sweeper_run("homeless", &app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn an_import_the_graph_cannot_read_leaves_it_incomplete() {
+    let app = format!(
+        "{APP_HEAD}
+function makeRepoModule() {{
+  return {{ module: class {{}}, providers: [{{ provide: Repo, useClass: ArchivingRepo }}] }};
+}}
+const RepoModule = makeRepoModule();
+
+@Global()
+@Module({{ providers: [{{ provide: Repo, useClass: CancellingRepo }}], exports: [Repo] }})
+export class SharedModule {{}}
+
+@Module({{ imports: [RepoModule], providers: [Sweeper] }})
+export class AppModule {{}}
+"
+    );
+    let body = sweeper_run("const-import", &app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn an_alias_is_not_resolved_where_it_is_used() {
+    let app = r#"import { Inject, Module } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
+import { ArchivingRepo, CancellingRepo, Repo } from './repos.js';
+
+export class Sweeper {
+  constructor(@Inject('REPO') private readonly repo: Repo) {}
+
+  @Cron('* * * * *')
+  async run(id: string) {
+    await this.repo.close(id);
+  }
+}
+
+@Module({
+  providers: [{ provide: 'CACHE', useClass: ArchivingRepo }, { provide: 'REPO', useExisting: 'CACHE' }],
+  exports: ['REPO'],
+})
+export class InfraModule {}
+
+@Module({ imports: [InfraModule], providers: [Sweeper, { provide: 'CACHE', useClass: CancellingRepo }] })
+export class AppModule {}
+"#;
+    let body = sweeper_run("alias", app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn an_instance_a_factory_builds_is_not_injected_by_the_graph() {
+    let app = format!(
+        "{APP_HEAD}
+@Module({{
+  providers: [
+    {{ provide: Repo, useClass: CancellingRepo }},
+    {{ provide: 'ARCHIVE', useClass: ArchivingRepo }},
+    {{ provide: Sweeper, useFactory: (r: Repo) => new Sweeper(r), inject: ['ARCHIVE'] }},
+  ],
+}})
+export class AppModule {{}}
+"
+    );
+    let body = sweeper_run("factory", &app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn a_package_token_keeps_the_graph_readable() {
+    let app = format!(
+        "{APP_HEAD}
+class Guard {{}}
+
+@Module({{ providers: [Sweeper, {{ provide: Repo, useClass: CancellingRepo }}, {{ provide: APP_GUARD, useClass: Guard }}] }})
+export class AppModule {{}}
+"
+    );
+    let body = sweeper_run("package-token", &app);
+    assert_eq!(write_to(&body), Some("CANCELLED"), "{body:#}");
+}

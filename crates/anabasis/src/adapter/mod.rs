@@ -271,6 +271,8 @@ pub enum Token {
         file: FileId,
         symbol: oxc_semantic::SymbolId,
     },
+    /// A name imported from a package.
+    Package { specifier: String, name: String },
 }
 
 /// How a module provides a token.

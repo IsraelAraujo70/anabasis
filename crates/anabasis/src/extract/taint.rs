@@ -254,6 +254,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         &param.decorators,
                         param.type_annotation.as_deref(),
                         class,
+                        false,
                     );
                     if self.value_reaches_db(&v) {
                         return true;
@@ -265,7 +266,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             match element {
                 ClassElement::PropertyDefinition(p) => {
                     if let Some(ty) = &p.type_annotation {
-                        let v = self.injected(class.file, &p.decorators, Some(ty), class);
+                        let v = self.injected(class.file, &p.decorators, Some(ty), class, true);
                         if self.value_reaches_db(&v) {
                             return true;
                         }

@@ -434,15 +434,19 @@ the real stack (the roadmap's v2 phases).
 | `@Cron(expression)` | `cron`, `schedule`: the expression, or the `CronExpression` member |
 
 Services injected by class are inlined like any helper. Dependency
-injection follows the `@Module` graph: a class gets, for a token, its own
-module's providers, else those its imported modules export (following
+injection follows the `@Module` graph: a class the container builds in a
+module (a class provider, `useClass`, a controller) gets, for a token, that
+module's own providers, else those its imported modules export (following
 re-exports), plus those of `@Global()` modules; a class in several modules
-gets every one of them, and a class in none gets whatever any module binds.
-A class provider, `useClass` and `useExisting` are followed; `useValue` and
-`useFactory` are not yet, and neither is a graph with a part it cannot read
-(a spread of providers, a dynamic module the project builds): there the
-declared type decides. Dynamic modules of packages (`ConfigModule.forRoot()`)
-are assumed not to bind the project's own tokens. Methods with other
+gets every one of them. The graph says nothing, and the declared type
+decides, for a class no module holds (a factory may build it), for a token
+whose provider is `useExisting`, `useValue` or `useFactory` (not followed
+yet), for a field without `@Inject` (the code fills it), and when part of
+the graph cannot be read: a spread of providers, an import that is not a
+module it reads, a module class with a static method (it can build dynamic
+modules). A token imported from a package (`APP_GUARD`) is a token like any
+other, and dynamic modules of packages (`ConfigModule.forRoot()`) are
+assumed not to bind the project's own tokens. Methods with other
 decorators (`@OnEvent`, `@Interval`, `@Process`, ...) and the lifecycle hooks
 (`onModuleInit`, `onApplicationBootstrap`, `onModuleDestroy`,
 `beforeApplicationShutdown`, `onApplicationShutdown`) are not entry points:

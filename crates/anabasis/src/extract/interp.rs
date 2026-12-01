@@ -1174,7 +1174,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         if inst.fields.is_none()
                             && let Some(ty) = &prop.type_annotation
                         {
-                            return self.injected(c.file, &prop.decorators, Some(ty), inst.class);
+                            return self.injected(
+                                c.file,
+                                &prop.decorators,
+                                Some(ty),
+                                inst.class,
+                                true,
+                            );
                         }
                         let v = match &prop.value {
                             Some(init) => {
@@ -1216,6 +1222,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             &param.decorators,
                             param.type_annotation.as_deref(),
                             inst.class,
+                            false,
                         );
                     }
                 }

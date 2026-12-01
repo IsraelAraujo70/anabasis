@@ -246,13 +246,13 @@ impl Framework for NestJs {
             Some(into) => graph.modules.iter().filter(|m| holds(m, into)).collect(),
             None => Vec::new(),
         };
-        let mut found = Vec::new();
+        // A class no module visibly holds is made some other way (a
+        // factory, a module the graph does not show): the graph cannot say.
         if homes.is_empty() {
-            // Not in any module: whatever any module binds the token to.
-            for m in &graph.modules {
-                found.extend(own(m, token));
-            }
-        } else {
+            return Providers::Unknown;
+        }
+        let mut found = Vec::new();
+        {
             for home in homes {
                 let mine = own(home, token);
                 if !mine.is_empty() {
@@ -277,13 +277,15 @@ impl Framework for NestJs {
     }
 }
 
-/// Whether a module holds a class: as a provider, or as a controller.
+/// Whether the container builds instances of a class in a module, injecting
+/// their dependencies there: as a class provider (its own token or
+/// `useClass`), or as a controller. A token a factory or a value provides
+/// does not count: the code builds that instance, not the container.
 fn holds(module: &Module<'_>, class: &Token) -> bool {
     module.declares.contains(class)
-        || module.providers.iter().any(|(token, how)| {
-            token == class
-                || matches!(how, Provide::Class { file, symbol }
-                    if Token::Class { file: *file, symbol: *symbol } == *class)
+        || module.providers.iter().any(|(_, how)| {
+            matches!(how, Provide::Class { file, symbol }
+                if Token::Class { file: *file, symbol: *symbol } == *class)
         })
 }
 
@@ -488,10 +490,19 @@ mod tests {
     ) -> Module<'static> {
         Module {
             class: name(class_name),
-            providers: providers.iter().map(|(t, p)| (name(t), class(p))).collect(),
+            // `("Svc", "Svc")` is a class the module holds (a controller here).
+            providers: providers
+                .iter()
+                .filter(|(t, p)| t != p)
+                .map(|(t, p)| (name(t), class(p)))
+                .collect(),
             imports: imports.iter().map(|m| name(m)).collect(),
             exports: exports.iter().map(|m| name(m)).collect(),
-            declares: Vec::new(),
+            declares: providers
+                .iter()
+                .filter(|(t, p)| t == p)
+                .map(|(t, _)| name(t))
+                .collect(),
             global: false,
         }
     }
@@ -577,6 +588,15 @@ mod tests {
             set(nest.providers(&graph, &name("Repo"), Some(&name("Svc")))),
             Some(vec!["impl:One".to_owned(), "impl:Two".to_owned()])
         );
+    }
+
+    #[test]
+    fn a_class_no_module_holds_gets_nothing() {
+        let graph = ModuleGraph {
+            modules: vec![module("A", &[("Repo", "One")], &[], &[])],
+            incomplete: Vec::new(),
+        };
+        assert!(set(nest().providers(&graph, &name("Repo"), Some(&name("Svc")))).is_none());
     }
 
     #[test]

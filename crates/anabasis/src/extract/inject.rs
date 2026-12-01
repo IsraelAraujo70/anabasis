@@ -24,17 +24,21 @@ const MAX_ALIASES: u32 = 8;
 impl<'p, 'a> Extractor<'p, 'a> {
     /// The value the container injects into a parameter or field of the
     /// class `into`, with these decorators and this declared type.
+    /// A field (`field`) is injected only when a decorator names its
+    /// token; otherwise the code fills it, and its declared type decides.
     pub(crate) fn injected(
         &mut self,
         file: FileId,
         decorators: &'a [Decorator<'a>],
         ty: Option<&'a TSTypeAnnotation<'a>>,
         into: ClassRef<'a>,
+        field: bool,
     ) -> Value<'a> {
         let decs = self.decorators(file, decorators);
         let named = self.framework.injection_token(&decs);
         let token = match named {
             Some(e) => self.token_of(file, e),
+            None if field => None,
             None => ty.and_then(|ty| self.type_token(file, ty)),
         };
         if let Some(token) = token
@@ -75,9 +79,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }))
                     }
                 }
-                Provide::Existing(other) => self.provided(&other, into, depth + 1)?,
-                // Values and factories are code the container runs at boot.
-                Provide::Value { .. } | Provide::Factory { .. } | Provide::Unknown => return None,
+                // An alias resolves in the module that declares it, which
+                // the lookup into `into` does not know; values and
+                // factories are code the container runs at boot.
+                Provide::Existing(_)
+                | Provide::Value { .. }
+                | Provide::Factory { .. }
+                | Provide::Unknown => return None,
             };
             if !values.iter().any(|x| x.same(&v)) {
                 values.push(v);
@@ -163,9 +171,45 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         module.declares.push(t);
                     }
                 }
+                // A module class with a static method may build dynamic
+                // modules (`register`, `forRoot`) whose providers the graph
+                // does not show.
+                let builds = class.body.body.iter().any(
+                    |e| matches!(e, oxc_ast::ast::ClassElement::MethodDefinition(m) if m.r#static),
+                );
+                if builds {
+                    graph.incomplete.push((
+                        file,
+                        class.body.span,
+                        "a module class that can build dynamic modules".into(),
+                    ));
+                }
                 graph.modules.push(module);
             }
         }
+        // An import that is not a module the graph holds (a constant holding
+        // a dynamic module, a class without `@Module` the adapter reads)
+        // may provide anything; a package's module only its own tokens.
+        let unknown: Vec<(FileId, oxc_span::Span, String)> = graph
+            .modules
+            .iter()
+            .flat_map(|m| m.imports.iter().map(move |i| (m, i)))
+            .filter(|(_, i)| {
+                !matches!(i, Token::Package { .. }) && !graph.modules.iter().any(|m| &m.class == *i)
+            })
+            .map(|(m, _)| {
+                let file = match &m.class {
+                    Token::Class { file, .. } => *file,
+                    _ => 0,
+                };
+                (
+                    file,
+                    oxc_span::Span::default(),
+                    "an import that is not a module the extractor reads".to_owned(),
+                )
+            })
+            .collect();
+        graph.incomplete.extend(unknown);
         let graph = Rc::new(graph);
         self.modules = Some(graph.clone());
         graph
@@ -203,7 +247,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match strip_parens(e) {
             Expression::StringLiteral(s) => s.value.as_str().map(|s| Token::Name(s.to_owned())),
             Expression::Identifier(id) => {
-                let (f, symbol) = self.declaration(file, id)?;
+                let Some((f, symbol)) = self.declaration(file, id) else {
+                    return self.package_token(file, id);
+                };
                 match self.p.files[f].semantic.symbol_declaration(symbol).kind() {
                     AstKind::Class(_) => Some(Token::Class { file: f, symbol }),
                     _ => match self.module_value(f, symbol) {
@@ -218,6 +264,27 @@ impl<'p, 'a> Extractor<'p, 'a> {
             },
             _ => None,
         }
+    }
+
+    /// A name imported from a package (`APP_GUARD`, a package's module): an
+    /// opaque token.
+    fn package_token(
+        &self,
+        file: FileId,
+        id: &oxc_ast::ast::IdentifierReference<'a>,
+    ) -> Option<Token> {
+        let scoping = self.p.files[file].semantic.scoping();
+        let symbol = scoping.get_reference(id.reference_id.get()?).symbol_id()?;
+        let import = self.p.files[file].imports.get(&symbol)?;
+        let name = match &import.name {
+            crate::project::ImportName::Named(n) => n.clone(),
+            crate::project::ImportName::Default => "default".into(),
+            crate::project::ImportName::Namespace => return None,
+        };
+        Some(Token::Package {
+            specifier: import.specifier.clone(),
+            name,
+        })
     }
 
     /// The token of a declared type: the class it names.
