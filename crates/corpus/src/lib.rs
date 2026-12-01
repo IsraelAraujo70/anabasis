@@ -136,6 +136,8 @@ pub struct Config {
     #[serde(default)]
     pub entities: BTreeMap<String, EntityConfig>,
     pub transactions: Option<TransactionConfig>,
+    /// The entry points the check is about, as `anabasis` reads it.
+    pub scope: Option<toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -14,6 +14,9 @@ pub struct Config {
     pub transactions: TransactionConfig,
     #[serde(default)]
     pub check: CheckConfig,
+    /// The entry points the check is about.
+    #[serde(default)]
+    pub scope: crate::check::Scope,
 }
 
 #[derive(Debug, Default, Deserialize)]
