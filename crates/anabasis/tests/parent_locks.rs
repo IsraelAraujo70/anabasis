@@ -59,10 +59,10 @@ fn only_a_lock_on_one_parent_for_good_is_kept() {
     let text = fs::read_to_string(dir.join("src/folders.controller.ts")).expect("source");
     let mut want = BTreeMap::new();
     for (i, line) in text.lines().enumerate() {
-        if let Some((_, mark)) = line.split_once("// lock: ") {
-            if mark.trim() != "none" {
-                want.insert(i as u32 + 1, mark.trim().to_owned());
-            }
+        if let Some((_, mark)) = line.split_once("// lock: ")
+            && mark.trim() != "none"
+        {
+            want.insert(i as u32 + 1, mark.trim().to_owned());
         }
     }
     assert_eq!(want.len(), 5, "the fixture lost markers");
