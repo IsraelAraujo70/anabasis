@@ -1013,7 +1013,8 @@ summary has the time.
 
 | When | Time | Checker runs | Machine |
 |---|---|---|---|
-| #92, before #91 (one worker, a run per event) | 58–67 s (3 runs: 67.0, 58.3, 62.6) | 368 | 4 vCPU sandbox |
+| #92, before #91 (one worker, a run per event) | 58–72 s (4 runs: 67.0, 58.3, 62.6, 71.9) | 368 | 4 vCPU sandbox |
+| after #91 | to be measured when #91 is on main | | |
 
 Most of it is the four models of a promise over two rows, 11 to 12 s each:
 their first exploration carries the amount the filters brought in, then the
