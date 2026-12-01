@@ -1,0 +1,34 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum PayoutStatus {
+  PENDING
+  SENT
+  CANCELLED
+}
+
+/// Money received to be paid out to several recipients. Its row lock
+/// serializes everything done to its payouts.
+model Transfer {
+  id        String   @id @default(uuid())
+  amount    Int
+  payouts   Payout[]
+  createdAt DateTime @default(now())
+}
+
+/// One part of a transfer, sent to a recipient or cancelled.
+model Payout {
+  id          String       @id @default(uuid())
+  transferId  String
+  transfer    Transfer     @relation(fields: [transferId], references: [id])
+  recipientId String
+  amount      Int
+  status      PayoutStatus @default(PENDING)
+  createdAt   DateTime     @default(now())
+}

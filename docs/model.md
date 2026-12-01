@@ -1113,7 +1113,9 @@ the Node process seeing two queries return in an order the database did not
 use; a statement inside code the extractor cannot follow (a `try`/`catch`)
 that has no statement of its own in the IR; stacks without source maps;
 work a run starts in the background (a timer, an event handler), whose
-queries inherit the run and fit no entry point.
+queries inherit the run and fit no entry point; a lock on a parent row
+(#36), which is read as a step of every tracked row whose foreign key the
+query was given, so a run on a sibling row can look like it locked this one.
 
 ## Limits
 
@@ -1124,7 +1126,9 @@ Where the model says more than the code does (false alarms):
   is still checked.
 - `known` keeps every test of the run: a run that tests one status, sees the
   row change, reads it again and tests another, can look stale.
-- Locks on another entity's row are left out (except in a model of several
+- Locks on another entity's row are left out (except a lock on the parent
+  of the tracked row through a required foreign key nothing changes, which
+  the extractor turns into a key lock, and in a model of several
   rows, by id), so writes they serialize are interleaved anyway.
 - The variants of a process are independent choices: two names that are the
   same row in the code can be different rows in the model.

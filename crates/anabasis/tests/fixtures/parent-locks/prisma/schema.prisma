@@ -1,0 +1,117 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Status {
+  OPEN
+  DONE
+}
+
+// The parent: no status, no promise.
+model Folder {
+  id    String @id @default(uuid())
+  docs  Doc[]
+  notes Note[]
+  cards Card[]
+  memos Memo[]
+  slips Slip[]
+  tags  Tag[]
+  pins  Pin[]
+}
+
+// A required foreign key nothing changes: its lock is kept.
+model Doc {
+  id       String @id @default(uuid())
+  folderId String
+  folder   Folder @relation(fields: [folderId], references: [id])
+  status   Status @default(OPEN)
+}
+
+// An optional foreign key: null names no row, and the lock locks nothing.
+model Note {
+  id       String  @id @default(uuid())
+  folderId String?
+  folder   Folder? @relation(fields: [folderId], references: [id])
+  status   Status  @default(OPEN)
+}
+
+// A write moves it to another folder.
+model Card {
+  id       String @id @default(uuid())
+  folderId String
+  folder   Folder @relation(fields: [folderId], references: [id])
+  status   Status @default(OPEN)
+}
+
+// `connect` moves it to another folder.
+model Memo {
+  id       String @id @default(uuid())
+  folderId String
+  folder   Folder @relation(fields: [folderId], references: [id])
+  status   Status @default(OPEN)
+}
+
+// Raw SQL updates its table: it may move the row.
+model Slip {
+  id       String @id @default(uuid())
+  folderId String
+  folder   Folder @relation(fields: [folderId], references: [id])
+  status   Status @default(OPEN)
+}
+
+// Code the extractor cannot follow (a `deleteMany`) touches it.
+model Tag {
+  id       String @id @default(uuid())
+  folderId String
+  folder   Folder @relation(fields: [folderId], references: [id])
+  status   Status @default(OPEN)
+}
+
+// Read without `OrThrow`: a missing row's key is null, and locks nothing.
+model Pin {
+  id       String @id @default(uuid())
+  folderId String
+  folder   Folder @relation(fields: [folderId], references: [id])
+  status   Status @default(OPEN)
+}
+
+// A parent whose referenced column a write changes: `ON UPDATE CASCADE`
+// carries the new value into every tab.
+model Shelf {
+  id   String @id @default(uuid())
+  code String @unique
+  tabs Tab[]
+}
+
+model Tab {
+  id        String @id @default(uuid())
+  shelfCode String
+  shelf     Shelf  @relation(fields: [shelfCode], references: [code])
+  status    Status @default(OPEN)
+}
+
+// A parent a third model updates through a nested write: its referenced
+// column may change, and cascades into every sock.
+model Dresser {
+  id      String   @id @default(uuid())
+  drawers Drawer[]
+}
+
+model Drawer {
+  id        String  @id @default(uuid())
+  dresserId String
+  dresser   Dresser @relation(fields: [dresserId], references: [id])
+  socks     Sock[]
+}
+
+model Sock {
+  id       String @id @default(uuid())
+  drawerId String
+  drawer   Drawer @relation(fields: [drawerId], references: [id])
+  status   Status @default(OPEN)
+}

@@ -124,6 +124,8 @@ pub(crate) struct BindInfo {
     pub source: Option<BindId>,
     /// A read without `select` or `omit`: its rows carry every field.
     pub whole_row: bool,
+    /// For a read, the row it selected.
+    pub row: Option<ops::IRow>,
 }
 
 pub(crate) struct Frame<'a> {
@@ -216,6 +218,13 @@ pub(crate) struct Extractor<'p, 'a> {
     /// How much of `block` was emitted by expressions already awaited: an
     /// unawaited call does not detach statements its arguments awaited.
     pub settled: usize,
+    /// Foreign keys some code may change on an existing row (`None`: any
+    /// of the entity's): a lock on the parent row through one of them does
+    /// not stay on one parent.
+    pub moved_keys: BTreeSet<(usize, Option<String>)>,
+    /// The text that opens the key of each lock on a parent row, and the
+    /// entity and foreign key it goes through.
+    pub parent_locks: HashMap<String, (usize, String)>,
     /// The keys the run is split on, and what each branch chose (`lookup`).
     pub(crate) choices: lookup::Choices,
     /// The labels of the loop or switch about to run (`a: b: for ...`).
@@ -295,6 +304,11 @@ fn extract_with(
     // names only the fields still on it.
     for process in &mut processes {
         keep_set_later(&mut process.body, &ex.ents);
+    }
+    // A lock on a parent row through a foreign key some code may change is
+    // not on one parent: it protects nothing.
+    for process in &mut processes {
+        drop_moved_parent_locks(&mut process.body, &ex);
     }
     let transition_tables = ex.transition_tables();
     ex.report_unrecognized_entry_points(&processed);
@@ -588,6 +602,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             choices: lookup::Choices::default(),
             labels: Vec::new(),
             settled: 0,
+            moved_keys: BTreeSet::new(),
+            parent_locks: HashMap::new(),
         }
     }
 
@@ -1172,6 +1188,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // give any field a value.
         self.ents[entity].generated.clear();
         self.ents[entity].set_later.clear();
+        self.moved_keys.insert((entity, None));
         let site = self.site(span);
         self.emit(IOp::Havoc { entity, site });
         self.uncover(span, why);
@@ -1183,6 +1200,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         for entity in 0..self.ents.len() {
             self.ents[entity].generated.clear();
             self.ents[entity].set_later.clear();
+            self.moved_keys.insert((entity, None));
             self.emit(IOp::Havoc {
                 entity,
                 site: site.clone(),
@@ -1206,6 +1224,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             base,
             source,
             whole_row: true,
+            row: None,
         });
         self.binds.len() - 1
     }
@@ -1490,6 +1509,43 @@ pub(crate) fn method_start(p: &Project<'_>, file: FileId, method: &MethodDefinit
 /// A `@default(...)` whose value Prisma or the database draws at random when
 /// the row is created, so nobody can know it before. `autoincrement()` and
 /// `sequence()` are not: the next number can be guessed.
+fn drop_moved_parent_locks(ops: &mut [ir::Op], ex: &Extractor<'_, '_>) {
+    for op in ops {
+        match op {
+            ir::Op::Lock {
+                lock: ir::Lock::Key { key },
+                ..
+            } => {
+                let moved = match key {
+                    ir::Key::Known { parts, .. } => match parts.first() {
+                        Some(ir::KeyPart::Text(t)) => {
+                            ex.parent_locks.get(t).is_some_and(|(e, fk)| {
+                                ex.moved_keys.contains(&(*e, None))
+                                    || ex.moved_keys.contains(&(*e, Some(fk.clone())))
+                            })
+                        }
+                        _ => false,
+                    },
+                    ir::Key::Unknown => false,
+                };
+                if moved {
+                    *key = ir::Key::Unknown;
+                }
+            }
+            ir::Op::If {
+                then, otherwise, ..
+            } => {
+                drop_moved_parent_locks(then, ex);
+                drop_moved_parent_locks(otherwise, ex);
+            }
+            ir::Op::Transaction { body, .. } | ir::Op::ForEach { body, .. } => {
+                drop_moved_parent_locks(body, ex)
+            }
+            _ => {}
+        }
+    }
+}
+
 fn keep_set_later(ops: &mut [ir::Op], ents: &[EntityInfo]) {
     for op in ops {
         match op {

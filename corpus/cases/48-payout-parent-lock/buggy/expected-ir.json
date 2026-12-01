@@ -1,0 +1,228 @@
+{
+  "ir": 14,
+  "entities": [
+    {
+      "name": "Payout",
+      "status": {
+        "field": "status",
+        "enum": "PayoutStatus",
+        "at": "prisma/schema.prisma:32:3"
+      },
+      "states": [
+        {
+          "name": "PENDING",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "SENT",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "CANCELLED",
+          "at": "prisma/schema.prisma:13:3"
+        }
+      ],
+      "default": "PENDING",
+      "terminal": [
+        "SENT",
+        "CANCELLED"
+      ],
+      "generated": [
+        "id"
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "PayoutsController.receive",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /transfers"
+      },
+      "at": "src/payouts/payouts.controller.ts:18:3",
+      "body": []
+    },
+    {
+      "id": "PayoutsController.plan",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /transfers/:id/payouts"
+      },
+      "at": "src/payouts/payouts.controller.ts:23:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Payout",
+          "status": {
+            "default": true
+          },
+          "at": "src/payouts/payouts.service.ts:17:12",
+          "via": [
+            "src/payouts/payouts.controller.ts:24:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "PayoutsController.send",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /payouts/:id/send"
+      },
+      "at": "src/payouts/payouts.controller.ts:28:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/payouts/payouts.service.ts:22:12",
+          "via": [
+            "src/payouts/payouts.controller.ts:29:12"
+          ],
+          "body": [
+            {
+              "op": "lock",
+              "kind": "key",
+              "key": {
+                "fn": null,
+                "parts": [
+                  "Payout.transferId -> Transfer.id FOR UPDATE of ",
+                  {
+                    "row": "Payout",
+                    "field": "id",
+                    "value": "id"
+                  }
+                ]
+              },
+              "at": "src/payouts/payouts.service.ts:25:13",
+              "via": [
+                "src/payouts/payouts.controller.ts:29:12"
+              ]
+            },
+            {
+              "op": "read",
+              "entity": "Payout",
+              "row": {
+                "id": "id"
+              },
+              "where": "any",
+              "bind": "current",
+              "on_no_match": "throw",
+              "at": "src/payouts/payouts.service.ts:26:29",
+              "via": [
+                "src/payouts/payouts.controller.ts:29:12"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": {
+                "status": "current",
+                "not_in": [
+                  "PENDING"
+                ]
+              },
+              "at": "src/payouts/payouts.service.ts:27:7",
+              "via": [
+                "src/payouts/payouts.controller.ts:29:12"
+              ],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/payouts/payouts.service.ts:28:9",
+                  "via": [
+                    "src/payouts/payouts.controller.ts:29:12"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "write",
+              "entity": "Payout",
+              "row": {
+                "id": "id"
+              },
+              "where": "any",
+              "to": "SENT",
+              "on_no_match": "throw",
+              "at": "src/payouts/payouts.service.ts:30:14",
+              "via": [
+                "src/payouts/payouts.controller.ts:29:12"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "PayoutsController.cancel",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /payouts/:id/cancel"
+      },
+      "at": "src/payouts/payouts.controller.ts:33:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/payouts/payouts.service.ts:36:12",
+          "via": [
+            "src/payouts/payouts.controller.ts:34:12"
+          ],
+          "body": [
+            {
+              "op": "read",
+              "entity": "Payout",
+              "row": {
+                "id": "id"
+              },
+              "where": "any",
+              "bind": "current",
+              "on_no_match": "throw",
+              "at": "src/payouts/payouts.service.ts:37:29",
+              "via": [
+                "src/payouts/payouts.controller.ts:34:12"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": {
+                "status": "current",
+                "not_in": [
+                  "PENDING"
+                ]
+              },
+              "at": "src/payouts/payouts.service.ts:38:7",
+              "via": [
+                "src/payouts/payouts.controller.ts:34:12"
+              ],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/payouts/payouts.service.ts:39:9",
+                  "via": [
+                    "src/payouts/payouts.controller.ts:34:12"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "write",
+              "entity": "Payout",
+              "row": {
+                "id": "id"
+              },
+              "where": "any",
+              "to": "CANCELLED",
+              "on_no_match": "throw",
+              "at": "src/payouts/payouts.service.ts:41:14",
+              "via": [
+                "src/payouts/payouts.controller.ts:34:12"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

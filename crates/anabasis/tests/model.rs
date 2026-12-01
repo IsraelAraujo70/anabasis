@@ -5367,3 +5367,134 @@ fn a_related_write_may_find_no_row() {
         check::report::render(&report)
     );
 }
+
+/// `Doc.move`: in a transaction, lock the doc's folder (a parent row, by
+/// `doc.folderId`), read the doc, refuse one that is not NEW, write DONE.
+fn parent_lock_ir() -> Ir {
+    let key = json!({"fn": null, "parts": [
+        anabasis::ir::parent_lock_text("Doc", "folderId", "Folder", "id"),
+        {"row": "Doc", "field": "id", "value": "id"},
+    ]});
+    ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Doc.move",
+                10,
+                vec![
+                    json!({"op": "transaction", "isolation": "read_committed", "at": at(11), "body": [
+                        {"op": "lock", "kind": "key", "key": key, "at": at(12)},
+                        read("doc", "id", 13),
+                        guard_throw("doc", &["NEW"], 14),
+                        write(by_id("id"), json!("any"), "DONE", 16),
+                    ]}),
+                ],
+            ),
+        ],
+    )
+}
+
+/// Trace conformance reads a lock on a parent row as a step of the row whose
+/// foreign key the query was given, and of no other row.
+#[test]
+fn conform_reads_a_lock_on_the_parent_row_by_its_foreign_key() {
+    let ir = parent_lock_ir();
+    let run = |folder: &str| {
+        let lock = json!({"anabasis": 1, "ev": "query", "run": 2, "tx": 1, "model": null, "op": "$queryRaw",
+               "args": {"strings": [r#"SELECT id FROM "Folder" WHERE id = "#, " FOR UPDATE"], "values": [folder]},
+               "result": [{"id": folder}],
+               "site": [format!("{TRACE_ROOT}/src/doc.ts:12:20")],
+               "txSite": [format!("{TRACE_ROOT}/src/doc.ts:11:20")]})
+        .to_string();
+        vec![
+            traced(
+                1,
+                2,
+                "Doc",
+                "create",
+                json!({"data": {"folderId": "f1"}}),
+                json!({"id": "d1", "status": "NEW", "folderId": "f1"}),
+            ),
+            lock,
+            traced_tx(
+                2,
+                1,
+                11,
+                13,
+                "findUniqueOrThrow",
+                json!({"where": {"id": "d1"}}),
+                json!({"id": "d1", "status": "NEW", "folderId": "f1"}),
+            ),
+            traced_tx(
+                2,
+                1,
+                11,
+                16,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "DONE"}}),
+                json!({"id": "d1", "status": "DONE", "folderId": "f1"}),
+            ),
+            commit(2, 1),
+        ]
+    };
+    let own = conform_lines(&ir, &run("f1"));
+    assert!(own.conforms(), "{}", anabasis::conform::render(&own));
+    // The lock of another folder is not this doc's lock: the model, which
+    // takes the doc's lock before its read, cannot show this run.
+    let other = conform_lines(&ir, &run("f2"));
+    assert!(!other.conforms(), "{}", anabasis::conform::render(&other));
+}
+
+/// Two runs that lock the parent of the same doc (its folder, by
+/// `doc.folderId`) before their read exclude each other: no stale
+/// transition. Without the parent lock in one of them, they race.
+#[test]
+fn a_lock_on_the_parent_row_excludes_runs_that_take_it() {
+    let model = |both: bool| {
+        let key = json!({"fn": null, "parts": [
+            anabasis::ir::parent_lock_text("Doc", "folderId", "Folder", "id"),
+            {"row": "Doc", "field": "id", "value": "id"},
+        ]});
+        let step = |name: &str, line: u32, to: &str, locked: bool| {
+            let mut body = Vec::new();
+            if locked {
+                body.push(
+                    json!({"op": "lock", "kind": "key", "key": key.clone(), "at": at(line + 2)}),
+                );
+            }
+            body.extend([
+                read("doc", "id", line + 3),
+                guard_throw("doc", &["NEW"], line + 4),
+                write(by_id("id"), json!("any"), to, line + 6),
+            ]);
+            process(
+                name,
+                line,
+                vec![
+                    json!({"op": "transaction", "isolation": "read_committed", "at": at(line + 1), "body": body}),
+                ],
+            )
+        };
+        ir(
+            &["id"],
+            vec![
+                process("Doc.create", 1, vec![create(2)]),
+                step("Doc.finish", 10, "DONE", true),
+                step("Doc.void", 20, "VOID", both),
+            ],
+        )
+    };
+    let locked = check(&model(true));
+    assert_eq!(
+        locked.verdict(Promise::NoStaleTransition),
+        Verdict::Holds,
+        "{}",
+        check::report::render(&locked)
+    );
+    let racy = check(&model(false));
+    assert_eq!(
+        offending(&racy, Promise::NoStaleTransition),
+        vec![(16, "VOID -> DONE".into()), (26, "DONE -> VOID".into())]
+    );
+}

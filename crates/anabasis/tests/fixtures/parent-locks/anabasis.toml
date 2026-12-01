@@ -1,0 +1,28 @@
+# Locks on a parent row (#36): which ones the model keeps.
+
+[entities.Doc]
+terminal = ["DONE"]
+
+[entities.Note]
+terminal = ["DONE"]
+
+[entities.Card]
+terminal = ["DONE"]
+
+[entities.Memo]
+terminal = ["DONE"]
+
+[entities.Slip]
+terminal = ["DONE"]
+
+[entities.Tag]
+terminal = ["DONE"]
+
+[entities.Pin]
+terminal = ["DONE"]
+
+[entities.Tab]
+terminal = ["DONE"]
+
+[entities.Sock]
+terminal = ["DONE"]

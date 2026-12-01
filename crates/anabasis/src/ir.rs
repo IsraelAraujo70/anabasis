@@ -870,6 +870,21 @@ impl TryFrom<CondRepr> for Cond {
     }
 }
 
+/// The text a lock on a parent row opens its key with: `FOR UPDATE` of the
+/// `parent` row whose `column` is the `fk` of a `child` row, which the key's
+/// row part names. The data-access adapter writes it; trace conformance
+/// reads it back to find which row a lock query was about.
+pub fn parent_lock_text(child: &str, fk: &str, parent: &str, column: &str) -> String {
+    format!("{child}.{fk} -> {parent}.{column} FOR UPDATE of ")
+}
+
+/// The child entity and foreign key of a key opened by [`parent_lock_text`].
+pub fn parse_parent_lock(text: &str) -> Option<(&str, &str)> {
+    let (left, rest) = text.split_once(" -> ")?;
+    rest.ends_with(" FOR UPDATE of ").then_some(())?;
+    left.split_once('.')
+}
+
 /// A lock key. Two keys conflict only when they are equal, and `Unknown` is
 /// equal to nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
