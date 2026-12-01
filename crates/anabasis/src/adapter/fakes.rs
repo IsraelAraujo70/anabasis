@@ -279,6 +279,12 @@ impl Framework for Container {
     fn may_declare_module(&self, _: &[oxc_ast::ast::Argument<'_>]) -> bool {
         false
     }
+    fn is_module_decorator(&self, _: &str, _: &str) -> bool {
+        false
+    }
+    fn is_lazy_reference(&self, _: &str) -> bool {
+        false
+    }
     fn module<'a>(&self, _: &[Decorator<'a>]) -> Option<ModuleDecl<'a>> {
         None
     }
@@ -1286,4 +1292,130 @@ export class XModule {
     );
     let body = sweeper_run("middleware", &app);
     assert!(only_havoc(&body), "{body:#}");
+}
+
+/// Round eleven: every one of these used to give `CANCELLED` alone.
+fn assert_unsure(name: &str, extra: &str, more: &[(&str, &str)]) {
+    let app = sweep_and(extra);
+    let body = process_with(name, &app, more, "Sweeper.run");
+    assert!(only_havoc(&body), "{name}: {body:#}");
+}
+
+#[test]
+fn a_use_class_through_a_constant_leaves_the_class_unsure() {
+    assert_unsure(
+        "use-class-const",
+        "
+export class DrySweeper extends Sweeper {}
+const SWEEPER_CLASS = process.env.DRY ? DrySweeper : Sweeper;
+
+@Module({ providers: [{ provide: 'SWEEPER', useClass: SWEEPER_CLASS }, { provide: Repo, useClass: ArchivingRepo }] })
+export class AppModule {}
+",
+        &[],
+    );
+}
+
+#[test]
+fn a_controller_through_a_constant_leaves_the_class_unsure() {
+    assert_unsure(
+        "controller-const",
+        "
+const SWEEP_CONTROLLER = Sweeper;
+
+@Module({ controllers: [SWEEP_CONTROLLER], providers: [{ provide: Repo, useClass: ArchivingRepo }] })
+export class AppModule {}
+",
+        &[],
+    );
+}
+
+#[test]
+fn a_module_decorator_wrapped_in_a_function_leaves_the_graph_incomplete() {
+    assert_unsure(
+        "wrapped-module",
+        "
+export const ArchiveApp = () => Module({ providers: [Sweeper, { provide: Repo, useClass: ArchivingRepo }] });
+
+@ArchiveApp()
+export class AppModule {}
+",
+        &[],
+    );
+}
+
+#[test]
+fn a_dynamic_root_module_at_bootstrap_leaves_the_graph_incomplete() {
+    let main = "import { NestFactory } from '@nestjs/core';
+import { SweepModule, Sweeper } from './app.js';
+import { ArchivingRepo, Repo } from './repos.js';
+
+await NestFactory.createApplicationContext({ module: SweepModule, providers: [Sweeper, { provide: Repo, useClass: ArchivingRepo }] });
+";
+    assert_unsure("dynamic-root", "", &[("src/main.ts", main)]);
+}
+
+#[test]
+fn a_class_reaching_a_decorator_through_a_function_is_built_by_the_framework() {
+    assert_unsure(
+        "composed-guard",
+        "
+import { Controller, Get, UseGuards, applyDecorators } from '@nestjs/common';
+
+export function Swept() {
+  return applyDecorators(UseGuards(Sweeper));
+}
+
+@Controller('x')
+@Swept()
+export class XController {
+  @Get()
+  get() {
+    return 1;
+  }
+}
+
+@Module({ controllers: [XController], providers: [{ provide: Repo, useClass: ArchivingRepo }] })
+export class XModule {}
+",
+        &[],
+    );
+}
+
+#[test]
+fn middleware_through_a_constant_is_built_by_the_framework() {
+    assert_unsure(
+        "middleware-const",
+        "
+const MIDDLEWARE = [Sweeper];
+
+@Module({ providers: [{ provide: Repo, useClass: ArchivingRepo }] })
+export class XModule {
+  configure(consumer: { apply(...x: unknown[]): { forRoutes(r: string): void } }) {
+    consumer.apply(...MIDDLEWARE).forRoutes('*');
+  }
+}
+",
+        &[],
+    );
+}
+
+#[test]
+fn package_module_options_through_a_constant_build_the_class() {
+    assert_unsure(
+        "package-options-const",
+        "
+import { CacheModule } from '@nestjs/cache-manager';
+
+const cacheOptions = { useClass: Sweeper };
+
+@Global()
+@Module({ providers: [{ provide: Repo, useClass: ArchivingRepo }], exports: [Repo] })
+export class SharedModule {}
+
+@Module({ imports: [CacheModule.registerAsync(cacheOptions)] })
+export class CacheSetupModule {}
+",
+        &[],
+    );
 }

@@ -250,6 +250,14 @@ impl Framework for NestJs {
         })
     }
 
+    fn is_module_decorator(&self, package: &str, name: &str) -> bool {
+        package == "@nestjs/common" && name == "Module"
+    }
+
+    fn is_lazy_reference(&self, name: &str) -> bool {
+        name == "forwardRef"
+    }
+
     fn may_declare_module(&self, args: &[Argument<'_>]) -> bool {
         let Some(Argument::ObjectExpression(meta)) = args.first() else {
             return false;

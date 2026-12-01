@@ -317,52 +317,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             })
             .collect();
         graph.incomplete.extend(unknown);
-        // Classes the framework builds outside `providers` and controllers,
-        // with the dependencies of where they are used: a decorator's
-        // argument (`@UseGuards(AuditGuard)`, `@UseInterceptors(...)`) other
-        // than the module's or an injection token, and what a module's own
-        // methods hand on (`consumer.apply(AuditMiddleware)`).
-        for file in 0..self.p.files.len() {
-            for class in super::top_level_classes(self.p, file) {
-                let mut decorators: Vec<&'a oxc_ast::ast::Decorator<'a>> =
-                    class.decorators.iter().collect();
-                let is_module = self
-                    .framework
-                    .module(&self.decorators(file, &class.decorators))
-                    .is_some();
-                for element in &class.body.body {
-                    match element {
-                        oxc_ast::ast::ClassElement::MethodDefinition(m) => {
-                            decorators.extend(m.decorators.iter());
-                            for p in &m.value.params.items {
-                                decorators.extend(p.decorators.iter());
-                            }
-                            if is_module && let Some(body) = &m.value.body {
-                                let classes = self.classes_in_body(file, body);
-                                graph.built.extend(classes);
-                            }
-                        }
-                        oxc_ast::ast::ClassElement::PropertyDefinition(p) => {
-                            decorators.extend(p.decorators.iter());
-                        }
-                        _ => {}
-                    }
-                }
-                for dec in decorators {
-                    let one = std::slice::from_ref(dec);
-                    let read = self.decorators(file, one);
-                    let skip = self.framework.module(&read).is_some()
-                        || self
-                            .framework
-                            .injection_token(&read)
-                            .is_some_and(|i| !matches!(i, Injection::Unknown));
-                    if !skip {
-                        let classes = self.classes_referenced(file, &dec.expression);
-                        graph.built.extend(classes);
-                    }
-                }
-            }
-        }
+        self.allow_list(&mut graph);
         let graph = Rc::new(graph);
         self.modules = Some(graph.clone());
         graph
@@ -424,21 +379,165 @@ impl<'p, 'a> Extractor<'p, 'a> {
         Some(out)
     }
 
+    /// Where a project class may be named and stay out of `built`, and what
+    /// leaves the graph incomplete, checked over every reference in the
+    /// project (an allow-list: what it does not know is never trusted).
+    ///
+    /// A class named as a value keeps the graph's answer only where the
+    /// graph reads it (the metadata of a module decorator or an injection
+    /// decorator, through arrays, objects and the framework's lazy
+    /// references), as the target of `new` (code builds it, injecting
+    /// nothing), as a parent class, or as the object of a static member.
+    /// Anywhere else (a constant, a spread, another decorator, a function
+    /// argument, the bootstrap) code or the framework may build it with other
+    /// dependencies: it is `built`. A module or provider declaration outside
+    /// a module decorator (a dynamic module written inline, a module
+    /// decorator wrapped in a function) leaves the graph incomplete.
+    fn allow_list(&self, graph: &mut ModuleGraph<'a>) {
+        for file in 0..self.p.files.len() {
+            let sem = &self.p.files[file].semantic;
+            let nodes = sem.nodes();
+            for node in nodes.iter() {
+                match node.kind() {
+                    AstKind::IdentifierReference(id) => {
+                        let Some(r) = id.reference_id.get() else {
+                            continue;
+                        };
+                        let reference = sem.scoping().get_reference(r);
+                        if !reference.is_value() {
+                            continue;
+                        }
+                        let Some(symbol) = reference.symbol_id() else {
+                            continue;
+                        };
+                        // The module decorator itself, used other than as one.
+                        if self.is_module_decorator(file, symbol)
+                            && !self.decorates_directly(file, node.id())
+                        {
+                            graph.incomplete.push((
+                                file,
+                                id.span,
+                                "a module decorator used other than on a class".into(),
+                            ));
+                            continue;
+                        }
+                        let Some((f, s)) = self.declaration_of(file, symbol, 0) else {
+                            continue;
+                        };
+                        if !matches!(
+                            self.p.files[f].semantic.symbol_declaration(s).kind(),
+                            AstKind::Class(_)
+                        ) {
+                            continue;
+                        }
+                        if !self.class_reference_read(file, node.id()) {
+                            graph.built.push(Token::Class { file: f, symbol: s });
+                        }
+                    }
+                    AstKind::ObjectProperty(prop)
+                        if prop.key.is_specific_static_name("provide")
+                            && !self.in_metadata(file, node.id()) =>
+                    {
+                        graph.incomplete.push((
+                            file,
+                            prop.span,
+                            "a provider declared outside a module decorator".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Whether the symbol is the framework's module decorator, imported.
+    fn is_module_decorator(&self, file: FileId, symbol: oxc_semantic::SymbolId) -> bool {
+        self.p.files[file]
+            .imports
+            .get(&symbol)
+            .is_some_and(|import| {
+                self.p.resolve(file, &import.specifier).is_none()
+                    && matches!(&import.name, crate::project::ImportName::Named(n)
+                        if self.framework.is_module_decorator(&import.specifier, n))
+            })
+    }
+
+    /// Whether the reference at `node` is the callee of a decorator.
+    fn decorates_directly(&self, file: FileId, node: oxc_semantic::NodeId) -> bool {
+        let nodes = self.p.files[file].semantic.nodes();
+        let call = nodes.parent_id(node);
+        matches!(nodes.kind(call), AstKind::CallExpression(_))
+            && matches!(nodes.kind(nodes.parent_id(call)), AstKind::Decorator(_))
+    }
+
+    /// Whether a class named at `node` is in a place the graph reads or where
+    /// it is not built by the framework.
+    fn class_reference_read(&self, file: FileId, node: oxc_semantic::NodeId) -> bool {
+        use oxc_span::GetSpan;
+        let nodes = self.p.files[file].semantic.nodes();
+        let span = nodes.kind(node).span();
+        let parent = nodes.parent_id(node);
+        match nodes.kind(parent) {
+            AstKind::NewExpression(n) if n.callee.span() == span => true,
+            AstKind::StaticMemberExpression(m) if m.object.span() == span => true,
+            _ => {
+                // A parent class: `extends X`, whatever node holds it.
+                let extends = [parent, nodes.parent_id(parent)].into_iter().any(|n| {
+                    matches!(nodes.kind(n), AstKind::Class(c)
+                        if c.heritage.as_ref().is_some_and(|h| h.expression.span() == span))
+                });
+                extends || self.in_metadata(file, node)
+            }
+        }
+    }
+
+    /// Whether `node` sits in the metadata of a decorator the framework reads
+    /// (a module's, an injection token's), through arrays, objects and the
+    /// framework's lazy references only.
+    fn in_metadata(&self, file: FileId, node: oxc_semantic::NodeId) -> bool {
+        let nodes = self.p.files[file].semantic.nodes();
+        let mut current = node;
+        for _ in 0..64 {
+            let parent = nodes.parent_id(current);
+            if parent == current {
+                return false;
+            }
+            match nodes.kind(parent) {
+                AstKind::ArrayExpression(_)
+                | AstKind::ObjectProperty(_)
+                | AstKind::ObjectExpression(_)
+                | AstKind::ParenthesizedExpression(_)
+                | AstKind::ArrowFunctionExpression(_)
+                | AstKind::FunctionBody(_)
+                | AstKind::ExpressionStatement(_) => {}
+                AstKind::CallExpression(call) => {
+                    let decorator =
+                        matches!(nodes.kind(nodes.parent_id(parent)), AstKind::Decorator(_));
+                    let lazy = matches!(&call.callee, Expression::Identifier(id)
+                        if self.framework.is_lazy_reference(id.name.as_str()));
+                    if !decorator && !lazy {
+                        return false;
+                    }
+                }
+                AstKind::Decorator(dec) => {
+                    let read = self.decorators(file, std::slice::from_ref(dec));
+                    return self.framework.module(&read).is_some()
+                        || self
+                            .framework
+                            .injection_token(&read)
+                            .is_some_and(|i| !matches!(i, Injection::Unknown));
+                }
+                _ => return false,
+            }
+            current = parent;
+        }
+        false
+    }
+
     /// The project classes an expression names anywhere inside it.
     fn classes_referenced(&self, file: FileId, e: &'a Expression<'a>) -> Vec<Token> {
         let mut ids = Ids(Vec::new());
         oxc_ast_visit::Visit::visit_expression(&mut ids, e);
-        self.classes_of(file, ids.0)
-    }
-
-    /// The project classes a function body names anywhere inside it.
-    fn classes_in_body(
-        &self,
-        file: FileId,
-        body: &'a oxc_ast::ast::FunctionBody<'a>,
-    ) -> Vec<Token> {
-        let mut ids = Ids(Vec::new());
-        oxc_ast_visit::Visit::visit_function_body(&mut ids, body);
         self.classes_of(file, ids.0)
     }
 

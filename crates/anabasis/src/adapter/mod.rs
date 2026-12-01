@@ -135,6 +135,13 @@ pub trait Framework {
     /// the module decorator): then the graph may miss its bindings.
     fn may_declare_module(&self, args: &[Argument<'_>]) -> bool;
 
+    /// Whether `name`, imported from `package`, is the module decorator.
+    fn is_module_decorator(&self, package: &str, name: &str) -> bool;
+
+    /// Whether a call of `name` is the framework's lazy reference to a class
+    /// (NestJS: `forwardRef(() => X)`), which its metadata reads through.
+    fn is_lazy_reference(&self, name: &str) -> bool;
+
     /// What the container injects for `token` into an instance of the class
     /// `into` (its declaration), given the project's modules.
     fn providers<'a>(
