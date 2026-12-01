@@ -1514,3 +1514,48 @@ export default class {}
 ";
     assert_unsure("anonymous-module", "", &[("src/worker.module.ts", worker)]);
 }
+
+#[test]
+fn a_root_module_handed_to_a_project_function_leaves_the_graph_incomplete() {
+    let main = "import { NestFactory } from '@nestjs/core';
+import { SweepModule } from './app.js';
+import { ArchivingRepo, Repo } from './repos.js';
+
+function withProviders(module: unknown, providers: unknown[]) {
+  return { module, providers };
+}
+const binding: Record<string, unknown> = {};
+binding.provide = Repo;
+binding.useClass = ArchivingRepo;
+await NestFactory.createApplicationContext(withProviders(SweepModule, [binding]) as never);
+";
+    assert_unsure("root-helper", "", &[("src/main.ts", main)]);
+}
+
+#[test]
+fn a_constant_token_of_unknown_value_is_not_a_token() {
+    let app = r#"import { Inject, Module } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
+import { ArchivingRepo, CancellingRepo, Repo } from './repos.js';
+
+export const REPO = Symbol.for('orders.repo');
+export const ORDERS_REPO = Symbol.for('orders.repo');
+
+export class Sweeper {
+  constructor(@Inject(REPO) private readonly repo: Repo) {}
+
+  @Cron('* * * * *')
+  async run(id: string) {
+    await this.repo.close(id);
+  }
+}
+
+@Module({ providers: [{ provide: REPO, useClass: CancellingRepo }], exports: [REPO] })
+export class FakeModule {}
+
+@Module({ imports: [FakeModule], providers: [Sweeper, { provide: ORDERS_REPO, useClass: ArchivingRepo }] })
+export class SweepModule {}
+"#;
+    let body = sweeper_run("symbol-for", app);
+    assert!(only_havoc(&body), "{body:#}");
+}

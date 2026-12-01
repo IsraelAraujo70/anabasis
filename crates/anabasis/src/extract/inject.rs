@@ -449,17 +449,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         if !self.class_reference_read(file, node.id()) {
                             graph.built.push(Token::Class { file: f, symbol: s });
-                            // `{ module: AppModule, providers: [...] }`: a
-                            // dynamic module written inline, whatever its
-                            // providers look like.
-                            let parent = nodes.parent_id(node.id());
-                            if matches!(nodes.kind(parent), AstKind::ObjectProperty(p)
-                                if p.key.is_specific_static_name("module"))
+                            // A module class handed on anywhere but straight to
+                            // a package's call (`NestFactory.create(AppModule)`)
+                            // may become a dynamic module with other providers
+                            // (`{ module: AppModule, providers }`, built by any
+                            // code).
+                            let token = Token::Class { file: f, symbol: s };
+                            if graph.modules.iter().any(|m| m.class == token)
+                                && !self.handed_to_package(file, node.id())
                             {
                                 graph.incomplete.push((
                                     file,
                                     id.span,
-                                    "a dynamic module written outside a module decorator".into(),
+                                    "a module class handed on outside the module graph".into(),
                                 ));
                             }
                         }
@@ -516,6 +518,51 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// Whether the reference at `node` is an argument of a call to a
+    /// package's function.
+    fn handed_to_package(&self, file: FileId, node: oxc_semantic::NodeId) -> bool {
+        let nodes = self.p.files[file].semantic.nodes();
+        let parent = nodes.parent_id(node);
+        let AstKind::CallExpression(call) = nodes.kind(parent) else {
+            return false;
+        };
+        let mut root = strip_parens(&call.callee);
+        while let Some(m) = root.as_member_expression() {
+            root = strip_parens(m.object());
+        }
+        let Expression::Identifier(id) = root else {
+            return false;
+        };
+        let scoping = self.p.files[file].semantic.scoping();
+        let Some(symbol) = id
+            .reference_id
+            .get()
+            .and_then(|r| scoping.get_reference(r).symbol_id())
+        else {
+            return false;
+        };
+        self.p.files[file]
+            .imports
+            .get(&symbol)
+            .is_some_and(|import| self.p.resolve(file, &import.specifier).is_none())
+    }
+
+    /// Whether a constant is declared as `Symbol(...)`: a value no other
+    /// declaration can equal.
+    fn declares_unique_symbol(&self, file: FileId, symbol: oxc_semantic::SymbolId) -> bool {
+        match self.p.files[file]
+            .semantic
+            .symbol_declaration(symbol)
+            .kind()
+        {
+            AstKind::VariableDeclarator(d) => matches!(
+                d.init.as_ref().map(strip_parens),
+                Some(Expression::CallExpression(call)) if call.callee.is_specific_id("Symbol")
+            ),
+            _ => false,
         }
     }
 
@@ -685,7 +732,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         super::value::Value::Str(s) => Some(Token::Name(s)),
                         // `const REPO = Repo`: the class itself is the token.
                         super::value::Value::Class(c) => Some(class_token(c)),
-                        _ => Some(Token::Constant { file: f, symbol }),
+                        // A unique `Symbol(...)` is its own declaration; any
+                        // other value the extractor cannot reduce may equal
+                        // another token (`Symbol.for`, a template).
+                        _ if self.declares_unique_symbol(f, symbol) => {
+                            Some(Token::Constant { file: f, symbol })
+                        }
+                        _ => None,
                     },
                 }
             }
