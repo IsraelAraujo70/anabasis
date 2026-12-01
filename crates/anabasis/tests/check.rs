@@ -52,6 +52,7 @@ fn run(ir: &Ir, checker: Checker) -> Report {
             values: check::DEFAULT_VALUES,
             rows: check::DEFAULT_ROWS,
             symmetry: check::DEFAULT_SYMMETRY,
+            budget: check::Budget::default(),
             out: None,
         },
     )
@@ -74,6 +75,7 @@ fn to_corpus_verdict(verdict: Verdict) -> anabasis_corpus::Verdict {
         Verdict::Holds => anabasis_corpus::Verdict::Holds,
         Verdict::Violated => anabasis_corpus::Verdict::Violated,
         Verdict::NotApplicable => anabasis_corpus::Verdict::NotApplicable,
+        Verdict::TooLarge => panic!("a corpus model went over the default budget"),
     }
 }
 

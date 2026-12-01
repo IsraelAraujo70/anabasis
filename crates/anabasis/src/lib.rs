@@ -80,6 +80,13 @@ pub fn update_baseline(
         Err(e) => (Vec::new(), Some(e)),
     };
     let mut report = check_all(dir, checker, out)?;
+    // Its findings are unknown: the new baseline would drop their entries.
+    if report.too_large() {
+        return Err(miette!(
+            "cannot update {}: a model went over its budget, so its findings are unknown; raise `[check.budget]` in anabasis.toml or lower the model's bounds",
+            baseline::FILE
+        ));
+    }
     if let Some(e) = lost {
         report.notes.push(format!(
             "the old {} could not be read, so its reasons are lost: {e}",
@@ -253,8 +260,32 @@ fn options(
             }
         },
         symmetry: config.check.symmetry.unwrap_or(check::DEFAULT_SYMMETRY),
+        budget: budget(config)?,
         out,
     })
+}
+
+fn budget(config: &config::Config) -> Result<check::Budget, Report> {
+    let given = &config.check.budget;
+    let default = check::Budget::default();
+    let budget = check::Budget {
+        seconds: given.seconds.unwrap_or(default.seconds),
+        total: given.total.unwrap_or(default.total),
+        states: given.states.unwrap_or(default.states),
+        exit: given.exit.unwrap_or(default.exit),
+    };
+    if budget.seconds == 0 || budget.total == 0 || budget.states == 0 {
+        return Err(miette!(
+            "anabasis.toml: [check.budget] seconds, total and states must be at least 1"
+        ));
+    }
+    // A model over its budget is never a pass: 0 would let it be one.
+    if budget.exit == 0 {
+        return Err(miette!(
+            "anabasis.toml: [check.budget] exit must not be 0: a model over its budget is not covered, never a pass"
+        ));
+    }
+    Ok(budget)
 }
 
 fn values(config: &config::Config) -> Result<(i64, i64), Report> {

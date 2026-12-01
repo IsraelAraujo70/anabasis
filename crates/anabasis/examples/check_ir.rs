@@ -44,6 +44,7 @@ fn main() -> ExitCode {
         values: check::DEFAULT_VALUES,
         rows: check::DEFAULT_ROWS,
         symmetry: check::DEFAULT_SYMMETRY,
+        budget: check::Budget::default(),
         out: None,
     };
     match check::check(&ir, &opts) {

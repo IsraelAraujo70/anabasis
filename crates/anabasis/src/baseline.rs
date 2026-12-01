@@ -17,7 +17,7 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::{MethodDefinitionKind, PropertyKey};
 use serde::{Deserialize, Serialize};
 
-use crate::check::report::{Finding, Mark, Promise, Report};
+use crate::check::report::{Finding, Mark, Promise, Report, Verdict};
 use crate::ir::Loc;
 use crate::project::Project;
 
@@ -377,6 +377,19 @@ pub fn apply(report: &mut Report, entries: &[Entry]) {
         .iter()
         .map(|p| (format!("promise/{}", p.promise), p.entity.clone()))
         .collect();
+    // A model over its budget has no findings, known or not.
+    let over_entities: Vec<String> = report
+        .entities
+        .iter()
+        .filter(|e| e.promises.iter().any(|p| p.verdict == Verdict::TooLarge))
+        .map(|e| e.entity.clone())
+        .collect();
+    let over_promises: Vec<(String, String)> = report
+        .promises
+        .iter()
+        .filter(|p| p.verdict == Verdict::TooLarge)
+        .map(|p| (format!("promise/{}", p.promise), p.entity.clone()))
+        .collect();
     let (mut known, mut new) = (0, 0);
     let mut found = findings(report);
     found.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
@@ -393,12 +406,18 @@ pub fn apply(report: &mut Report, entries: &[Entry]) {
         .into_values()
         .flatten()
         .filter(|e| {
-            !partial
-                || if e.promise.starts_with("promise/") {
-                    checked_promises.contains(&(e.promise.clone(), e.entity.clone()))
-                } else {
-                    checked_entities.contains(&e.entity)
-                }
+            let over = if e.promise.starts_with("promise/") {
+                over_promises.contains(&(e.promise.clone(), e.entity.clone()))
+            } else {
+                over_entities.contains(&e.entity)
+            };
+            !over
+                && (!partial
+                    || if e.promise.starts_with("promise/") {
+                        checked_promises.contains(&(e.promise.clone(), e.entity.clone()))
+                    } else {
+                        checked_entities.contains(&e.entity)
+                    })
         })
         .cloned()
         .collect();

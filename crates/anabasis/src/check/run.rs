@@ -4,12 +4,17 @@
 //! of that state go into `Seen` and the checker runs again, so every run
 //! after the first explores until something it has not reported yet. The
 //! last run finds nothing and explores the whole state space.
+//!
+//! A [`Budget`] bounds the loop: a run that reaches its distinct states, or
+//! the deadline, stops it, and the exploration says so ([`Over`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use super::model::Model;
 use super::tla::{self, Event, EventKind};
@@ -74,11 +79,34 @@ pub struct Exploration {
     /// Distinct states (as the fingerprint counts them) of the last run,
     /// which explores everything.
     pub distinct: u64,
+    /// Set when the budget stopped the exploration: then nothing says the
+    /// state space was explored, and `found` may miss events.
+    pub over: Option<Over>,
+}
+
+/// How far one exploration may go.
+#[derive(Debug, Clone, Copy)]
+pub struct Budget {
+    /// Distinct states of one run.
+    pub states: u64,
+    /// When the exploration, every run in it, has to end.
+    pub deadline: Instant,
+}
+
+/// Which limit of the [`Budget`] stopped an exploration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Over {
+    /// A run reached this many distinct states.
+    States(u64),
+    /// The deadline passed.
+    Time,
 }
 
 struct Outcome {
     trace: Option<Vec<TraceState>>,
     distinct: u64,
+    /// The run reached its distinct states, or its deadline.
+    over: Option<Over>,
 }
 
 /// A run cannot go on: the checker failed or printed something unexpected.
@@ -97,13 +125,23 @@ const MAX_RUNS: usize = 10_000;
 
 /// Writes the model into `dir` and runs `checker` on it until no run finds
 /// anything new.
-pub fn explore(model: &Model, dir: &Path, checker: &Checker) -> Result<Exploration, RunError> {
+/// Each run is held to `budget`: the first one that reaches it ends the
+/// exploration with [`Exploration::over`] set.
+pub fn explore(
+    model: &Model,
+    dir: &Path,
+    checker: &Checker,
+    budget: Budget,
+) -> Result<Exploration, RunError> {
     let name = tla::module_name(model);
     let write = |file: String, text: String| {
         fs::write(dir.join(&file), text).map_err(|e| RunError(format!("{file}: {e}")))
     };
     write(format!("{name}.tla"), tla::spec(model))?;
-    write(format!("{name}.cfg"), tla::cfg(model))?;
+    write(
+        format!("{name}.cfg"),
+        format!("{}INVARIANT {}\n", tla::cfg(model), tla::BUDGET),
+    )?;
     let mut seen: Vec<Event> = Vec::new();
     let mut known: BTreeSet<Event> = BTreeSet::new();
     let mut result = Exploration::default();
@@ -116,10 +154,19 @@ pub fn explore(model: &Model, dir: &Path, checker: &Checker) -> Result<Explorati
         }
         write(
             format!("{}.tla", tla::seen_module_name(model)),
-            tla::seen_module(model, &seen),
+            tla::seen_module(model, &seen, Some(budget.states)),
         )?;
-        let outcome = run(checker, dir, &name)?;
+        if Instant::now() >= budget.deadline {
+            result.over = Some(Over::Time);
+            return Ok(result);
+        }
+        let outcome = run(checker, dir, &name, budget.deadline)?;
         result.runs += 1;
+        if let Some(over) = outcome.over {
+            result.distinct = outcome.distinct;
+            result.over = Some(over);
+            return Ok(result);
+        }
         let Some(trace) = outcome.trace else {
             result.distinct = outcome.distinct;
             return Ok(result);
@@ -177,21 +224,72 @@ fn events_of(state: &TraceState) -> Result<Vec<Event>, String> {
     Ok(out)
 }
 
-fn run(checker: &Checker, dir: &Path, name: &str) -> Result<Outcome, RunError> {
+fn run(checker: &Checker, dir: &Path, name: &str, deadline: Instant) -> Result<Outcome, RunError> {
     match checker {
-        Checker::Everystate { bin } => everystate(bin, dir, name),
-        Checker::Tlc { java, jar } => tlc(java, jar, dir, name),
+        Checker::Everystate { bin } => everystate(bin, dir, name, deadline),
+        Checker::Tlc { java, jar } => tlc(java, jar, dir, name, deadline),
     }
 }
 
-fn everystate(bin: &Path, dir: &Path, name: &str) -> Result<Outcome, RunError> {
-    let out = Command::new(bin)
-        .current_dir(dir)
-        .args(["-json", "-workers", "1", "-config"])
-        .arg(format!("{name}.cfg"))
-        .arg(format!("{name}.tla"))
-        .output()
-        .map_err(|e| RunError(format!("cannot run {}: {e}", bin.display())))?;
+/// The run that passed its deadline, killed.
+const OVER_TIME: Outcome = Outcome {
+    trace: None,
+    distinct: 0,
+    over: Some(Over::Time),
+};
+
+/// Runs `cmd` to its end, or kills it at `deadline` (`None`).
+fn output_until(cmd: &mut Command, deadline: Instant) -> std::io::Result<Option<Output>> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Read both pipes while waiting, so a full one cannot block the checker.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    Ok(status.map(|status| Output {
+        status,
+        stdout,
+        stderr,
+    }))
+}
+
+fn everystate(bin: &Path, dir: &Path, name: &str, deadline: Instant) -> Result<Outcome, RunError> {
+    let out = output_until(
+        Command::new(bin)
+            .current_dir(dir)
+            .args(["-json", "-workers", "1", "-config"])
+            .arg(format!("{name}.cfg"))
+            .arg(format!("{name}.tla")),
+        deadline,
+    )
+    .map_err(|e| RunError(format!("cannot run {}: {e}", bin.display())))?;
+    let Some(out) = out else {
+        return Ok(OVER_TIME);
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let fail = |why: &str| {
         RunError(format!(
@@ -202,12 +300,19 @@ fn everystate(bin: &Path, dir: &Path, name: &str) -> Result<Outcome, RunError> {
     let json: serde_json::Value = serde_json::from_str(stdout.trim())
         .map_err(|e| fail(&format!("not the JSON it should print ({e})")))?;
     let distinct = json.get("distinct").and_then(|d| d.as_u64()).unwrap_or(0);
+    let invariant = json.get("name").and_then(|n| n.as_str());
     match json.get("status").and_then(|s| s.as_str()) {
         Some("ok") => Ok(Outcome {
             trace: None,
             distinct,
+            over: None,
         }),
-        Some("invariant") if json.get("name").and_then(|n| n.as_str()) == Some(tla::INVARIANT) => {
+        Some("invariant") if invariant == Some(tla::BUDGET) => Ok(Outcome {
+            trace: None,
+            distinct,
+            over: Some(Over::States(distinct)),
+        }),
+        Some("invariant") if invariant == Some(tla::INVARIANT) => {
             let steps = json
                 .get("trace")
                 .and_then(|t| t.as_array())
@@ -230,13 +335,20 @@ fn everystate(bin: &Path, dir: &Path, name: &str) -> Result<Outcome, RunError> {
             Ok(Outcome {
                 trace: Some(trace),
                 distinct,
+                over: None,
             })
         }
         other => Err(fail(&format!("unexpected status {other:?}"))),
     }
 }
 
-fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunError> {
+fn tlc(
+    java: &Path,
+    jar: &Path,
+    dir: &Path,
+    name: &str,
+    deadline: Instant,
+) -> Result<Outcome, RunError> {
     let meta = dir.join(format!("{name}.states"));
     // TLC copies the standard modules (`Integers.tla`) out of its jar into
     // the JVM's temporary directory before parsing them; two TLC runs
@@ -244,27 +356,32 @@ fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunEr
     // its own.
     let tmp = dir.join(format!("{name}.tmp"));
     fs::create_dir_all(&tmp).map_err(|e| RunError(format!("{}: {e}", tmp.display())))?;
-    let out = Command::new(java)
-        .current_dir(dir)
-        .arg(format!("-Djava.io.tmpdir={}", tmp.display()))
-        .args(["-XX:+UseParallelGC", "-cp"])
-        .arg(jar)
-        .args([
-            "tlc2.TLC",
-            "-workers",
-            "1",
-            "-deadlock",
-            "-cleanup",
-            "-metadir",
-        ])
-        .arg(&meta)
-        .arg("-config")
-        .arg(format!("{name}.cfg"))
-        .arg(format!("{name}.tla"))
-        .output()
-        .map_err(|e| RunError(format!("cannot run {}: {e}", java.display())))?;
+    let out = output_until(
+        Command::new(java)
+            .current_dir(dir)
+            .arg(format!("-Djava.io.tmpdir={}", tmp.display()))
+            .args(["-XX:+UseParallelGC", "-cp"])
+            .arg(jar)
+            .args([
+                "tlc2.TLC",
+                "-workers",
+                "1",
+                "-deadlock",
+                "-cleanup",
+                "-metadir",
+            ])
+            .arg(&meta)
+            .arg("-config")
+            .arg(format!("{name}.cfg"))
+            .arg(format!("{name}.tla")),
+        deadline,
+    )
+    .map_err(|e| RunError(format!("cannot run {}: {e}", java.display())))?;
     let _ = fs::remove_dir_all(&meta);
     let _ = fs::remove_dir_all(&tmp);
+    let Some(out) = out else {
+        return Ok(OVER_TIME);
+    };
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let fail = |why: &str| {
         RunError(format!(
@@ -283,6 +400,14 @@ fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunEr
         return Ok(Outcome {
             trace: None,
             distinct,
+            over: None,
+        });
+    }
+    if stdout.contains(&format!("Error: Invariant {} is violated.", tla::BUDGET)) {
+        return Ok(Outcome {
+            trace: None,
+            distinct,
+            over: Some(Over::States(distinct)),
         });
     }
     if !stdout.contains(&format!("Error: Invariant {} is violated.", tla::INVARIANT)) {
@@ -336,5 +461,30 @@ fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunEr
     Ok(Outcome {
         trace: Some(trace),
         distinct,
+        over: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_past_its_deadline_is_killed() {
+        let start = Instant::now();
+        let out = output_until(
+            Command::new("sleep").arg("30"),
+            start + Duration::from_millis(200),
+        )
+        .expect("sleep runs");
+        assert!(out.is_none());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let out = output_until(
+            Command::new("echo").arg("done"),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .expect("echo runs")
+        .expect("echo ends in time");
+        assert_eq!(out.stdout, b"done\n");
+    }
 }

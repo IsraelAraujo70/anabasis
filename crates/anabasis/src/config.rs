@@ -30,6 +30,24 @@ pub struct CheckConfig {
     /// Let the checker treat the runs of a process, and the rows of a
     /// model, as interchangeable (default true).
     pub symmetry: Option<bool>,
+    /// How far each model may go before it is stopped and reported as too
+    /// large.
+    #[serde(default)]
+    pub budget: BudgetConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetConfig {
+    /// Wall time of one model, all its checker runs together, in seconds.
+    pub seconds: Option<u64>,
+    /// Wall time of the whole check, in seconds.
+    pub total: Option<u64>,
+    /// Distinct states of one checker run.
+    pub states: Option<u64>,
+    /// The exit code of `check` when a model is over its budget and no
+    /// promise is violated (default 3).
+    pub exit: Option<u8>,
 }
 
 #[derive(Debug, Default, Deserialize)]

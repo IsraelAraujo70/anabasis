@@ -27,6 +27,7 @@ fn run(ir: &Ir) -> Report {
             values: check::DEFAULT_VALUES,
             rows: check::DEFAULT_ROWS,
             symmetry: check::DEFAULT_SYMMETRY,
+            budget: check::Budget::default(),
             out: None,
         },
     )

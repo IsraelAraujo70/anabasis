@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use super::model::{Micro, Model, Outcome, StmtKind};
-use super::run::{Exploration, TraceState};
+use super::run::{Exploration, Over, TraceState};
 use super::tla::EventKind;
 use super::value::Value;
 use crate::ir::{Entity, Loc, Uncovered, UserPromise};
@@ -57,6 +57,10 @@ pub enum Verdict {
     Violated,
     #[serde(rename = "n/a")]
     NotApplicable,
+    /// The model went over its budget before the checker explored all of
+    /// it: nothing is known, so it is not covered. Never a pass.
+    #[serde(rename = "too-large")]
+    TooLarge,
 }
 
 impl fmt::Display for Verdict {
@@ -65,13 +69,14 @@ impl fmt::Display for Verdict {
             Verdict::Holds => "holds",
             Verdict::Violated => "violated",
             Verdict::NotApplicable => "n/a",
+            Verdict::TooLarge => "too large, not covered",
         })
     }
 }
 
 /// The version of the JSON report (`check --format json`), in its `check`
 /// field. `docs/formats.md` says when it goes up.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -100,6 +105,10 @@ pub struct Report {
     /// says about the findings; absent when it has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline: Option<BaselineSummary>,
+    /// The exit code of `check` when a model is too large and no promise
+    /// fails ([`Report::exit_code`]).
+    #[serde(skip)]
+    pub over_budget_exit: u8,
 }
 
 /// How the findings compare with the baseline.
@@ -152,6 +161,28 @@ impl Report {
                 .promises
                 .iter()
                 .any(|p| bare(p.verdict, p.findings.len()))
+    }
+
+    /// Whether the budget stopped the model of any entity or user promise.
+    pub fn too_large(&self) -> bool {
+        self.entities
+            .iter()
+            .flat_map(|e| &e.promises)
+            .any(|p| p.verdict == Verdict::TooLarge)
+            || self.promises.iter().any(|p| p.verdict == Verdict::TooLarge)
+    }
+
+    /// The exit code of `check`: 1 when it [fails](Report::failed), else
+    /// the configured one when a model is [too large](Report::too_large),
+    /// else 0.
+    pub fn exit_code(&self) -> u8 {
+        if self.failed() {
+            1
+        } else if self.too_large() {
+            self.over_budget_exit
+        } else {
+            0
+        }
     }
 
     /// Whether any promise is violated on any entity, or any user promise.
@@ -364,6 +395,44 @@ pub struct Refinement {
     pub from: (i64, i64),
     pub to: (i64, i64),
     pub at: Vec<Loc>,
+}
+
+/// Why a model has no verdict: the budget stopped its exploration.
+fn over_note(over: Over, found: usize) -> String {
+    let limit = match over {
+        Over::States(n) => format!("a run of the checker reached {n} distinct states"),
+        Over::Time => "the time ran out".to_owned(),
+    };
+    let lost = if found == 0 {
+        String::new()
+    } else {
+        format!(
+            "; {found} event(s) found before the stop are not shown, lower `[check] instances`, `rows` or `values` to see them"
+        )
+    };
+    format!(
+        "too large, not covered: {limit} (`[check.budget]` in anabasis.toml) before the model was explored, so nothing is known about its promises; the states line says where they grew{lost}"
+    )
+}
+
+/// Turns the report of an entity whose exploration the budget stopped into
+/// one without verdicts: what the partial exploration found (or did not
+/// reach) says nothing about the rest.
+pub fn over_budget_entity(report: &mut EntityReport, over: Over, found: usize) {
+    for p in &mut report.promises {
+        p.verdict = Verdict::TooLarge;
+        p.why = None;
+        p.findings.clear();
+    }
+    report.notes.push(over_note(over, found));
+}
+
+/// [`over_budget_entity`] for a user promise.
+pub fn over_budget_promise(report: &mut UserReport, over: Over, found: usize) {
+    report.verdict = Verdict::TooLarge;
+    report.findings.clear();
+    report.refinements.clear();
+    report.notes.push(over_note(over, found));
 }
 
 /// The places where every violation found was raised only by an uncommitted

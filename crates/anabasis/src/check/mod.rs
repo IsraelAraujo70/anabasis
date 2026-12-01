@@ -16,7 +16,7 @@ mod value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use miette::{Report as Error, miette};
@@ -41,6 +41,34 @@ pub const DEFAULT_SYMMETRY: bool = true;
 /// depends on the range is reported as it is.
 pub const MAX_REFINEMENTS: usize = 3;
 
+/// How far each model may go, and what `check` exits with when one goes
+/// further (`[check.budget]` in `anabasis.toml`). The defaults fit a CI job
+/// of two minutes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    /// Wall time of one model, every checker run and refinement in it.
+    pub seconds: u64,
+    /// Wall time of the whole check: a model that starts later than this
+    /// has no time left and is too large.
+    pub total: u64,
+    /// Distinct states of one checker run.
+    pub states: u64,
+    /// The exit code of `check` when a model is too large and no promise
+    /// fails.
+    pub exit: u8,
+}
+
+impl Default for Budget {
+    fn default() -> Budget {
+        Budget {
+            seconds: 60,
+            total: 100,
+            states: 5_000_000,
+            exit: 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub checker: Checker,
@@ -52,6 +80,7 @@ pub struct Options {
     /// Let the checker treat the runs of a process, and the rows, as
     /// interchangeable.
     pub symmetry: bool,
+    pub budget: Budget,
     /// Where to keep the generated `.tla` and `.cfg`; a temporary directory
     /// that is removed afterwards when `None`.
     pub out: Option<PathBuf>,
@@ -405,6 +434,7 @@ pub struct Incremental {
 /// for it, or is listed in [`Report::unchanged`] when it has none.
 pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremental, Error> {
     let dir = WorkDir::new(opts.out.as_deref())?;
+    let end = Instant::now() + Duration::from_secs(opts.budget.total);
     let mut entities = Vec::new();
     let mut promises = Vec::new();
     let mut unchanged = Vec::new();
@@ -416,7 +446,11 @@ pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremen
             Some((earlier, report)) if *earlier == slice => report.clone(),
             _ => {
                 checked.push(key.clone());
-                Some(check_slice(&slice, &opts.checker, &dir.path)?)
+                let budget = run::Budget {
+                    states: opts.budget.states,
+                    deadline: end.min(Instant::now() + Duration::from_secs(opts.budget.seconds)),
+                };
+                Some(check_slice(&slice, &opts.checker, &dir.path, budget)?)
             }
         };
         match &report {
@@ -444,13 +478,19 @@ pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremen
             notes: Vec::new(),
             uncovered: ir.uncovered.clone(),
             baseline: None,
+            over_budget_exit: opts.budget.exit,
         },
         checked,
         baseline,
     })
 }
 
-fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceReport, Error> {
+fn check_slice(
+    slice: &Slice,
+    checker: &Checker,
+    dir: &Path,
+    budget: run::Budget,
+) -> Result<SliceReport, Error> {
     let start = Instant::now();
     let entity = slice.entity();
     if let (Some(promise), Some(values)) = (slice.promise(), slice.values) {
@@ -464,7 +504,7 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
         );
         model.symmetry = slice.symmetry;
         let (mut exploration, mut refinements, mut given_up) =
-            explore_refined(&mut model, dir, checker, promise)?;
+            explore_refined(&mut model, dir, checker, promise, budget)?;
         // A field only a filter brought in (a version counter) may leave the
         // range, and a value out of the range is not followed: the steps
         // after it would be lost. Then the promise is checked again without
@@ -475,7 +515,7 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
             .found
             .iter()
             .any(|f| f.event.kind == tla::EventKind::Bound);
-        if left_range && !model.sliced.is_empty() {
+        if left_range && !model.sliced.is_empty() && exploration.over.is_none() {
             wider = Some(model.sliced.clone());
             model = model::compile_named_only(
                 &slice.ir,
@@ -487,7 +527,13 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
             );
             model.symmetry = slice.symmetry;
             (exploration, refinements, given_up) =
-                explore_refined(&mut model, dir, checker, promise)?;
+                explore_refined(&mut model, dir, checker, promise, budget)?;
+        }
+        if let Some(over) = exploration.over {
+            let mut report =
+                report::promise_report(promise, &model, &exploration, Vec::new(), start.elapsed());
+            report::over_budget_promise(&mut report, over, exploration.found.len());
+            return Ok(SliceReport::Promise(report));
         }
         // No state at all: no row in the range keeps the promise, so nothing
         // was checked. Never a pass.
@@ -523,16 +569,15 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
         1,
     );
     model.symmetry = slice.symmetry;
-    let exploration =
-        run::explore(&model, dir, checker).map_err(|e| miette!("checking {}: {e}", entity.name))?;
+    let exploration = run::explore(&model, dir, checker, budget)
+        .map_err(|e| miette!("checking {}: {e}", entity.name))?;
     let unguarded = guarded::unguarded(&slice.ir.processes, entity);
-    Ok(SliceReport::Entity(report::entity_report(
-        entity,
-        &model,
-        &exploration,
-        &unguarded,
-        start.elapsed(),
-    )))
+    let mut report =
+        report::entity_report(entity, &model, &exploration, &unguarded, start.elapsed());
+    if let Some(over) = exploration.over {
+        report::over_budget_entity(&mut report, over, exploration.found.len());
+    }
+    Ok(SliceReport::Entity(report))
 }
 
 /// Explores `model`, refining it while a violation comes only from an
@@ -543,6 +588,7 @@ fn explore_refined(
     dir: &Path,
     checker: &Checker,
     promise: &UserPromise,
+    budget: run::Budget,
 ) -> Result<(run::Exploration, Vec<report::Refinement>, Option<String>), Error> {
     // Refinement (`docs/model.md`): a violation only an uncommitted value
     // outside the followed range raised may be a run the model stopped
@@ -551,8 +597,11 @@ fn explore_refined(
     // value at all: a stop there could hide what the run does next, which
     // the unrefined model covered by its violation. Otherwise, after at
     // most `MAX_REFINEMENTS` rounds, the unrefined verdict stands.
-    let mut first = run::explore(model, dir, checker)
+    let mut first = run::explore(model, dir, checker, budget)
         .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
+    if first.over.is_some() {
+        return Ok((first, Vec::new(), None));
+    }
     let mut runs = first.runs;
     let mut suspects = report::uncommitted_only(&first);
     let mut tried: Vec<report::Refinement> = Vec::new();
@@ -568,10 +617,15 @@ fn explore_refined(
             at: suspects.clone(),
         });
         model.follow = to;
-        match run::explore(model, dir, checker) {
+        match run::explore(model, dir, checker, budget) {
             Err(e) => {
                 // The first line only: the rest is the checker's output.
                 failed = Some(e.to_string().lines().next().unwrap_or("").to_owned());
+                break;
+            }
+            // The unrefined verdict, which was explored to the end, stands.
+            Ok(refined) if refined.over.is_some() => {
+                failed = Some("it went over the budget".to_owned());
                 break;
             }
             Ok(refined) => {
