@@ -16,7 +16,7 @@ mod value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use miette::{Report as Error, miette};
@@ -41,6 +41,45 @@ pub const DEFAULT_SYMMETRY: bool = true;
 /// depends on the range is reported as it is.
 pub const MAX_REFINEMENTS: usize = 3;
 
+/// How far each model may go, and what `check` exits with when one goes
+/// further (`[check.budget]` in `anabasis.toml`). The defaults fit a CI job
+/// of two minutes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    /// Wall time of one model, every checker run and refinement in it.
+    pub seconds: u64,
+    /// Wall time of the whole check: a model that starts later than this
+    /// has no time left and is too large.
+    pub total: u64,
+    /// Distinct states of one checker run.
+    pub states: u64,
+    /// The exit code of `check` when a model is too large and no promise
+    /// fails.
+    pub exit: u8,
+}
+
+impl Budget {
+    /// An hour for each model and for the check: for tests of verdicts,
+    /// which run many models at once and are not about speed.
+    pub const HOUR: Budget = Budget {
+        seconds: 3600,
+        total: 3600,
+        states: 5_000_000,
+        exit: 3,
+    };
+}
+
+impl Default for Budget {
+    fn default() -> Budget {
+        Budget {
+            seconds: 60,
+            total: 100,
+            states: 5_000_000,
+            exit: 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub checker: Checker,
@@ -52,6 +91,7 @@ pub struct Options {
     /// Let the checker treat the runs of a process, and the rows, as
     /// interchangeable.
     pub symmetry: bool,
+    pub budget: Budget,
     /// Where to keep the generated `.tla` and `.cfg`; a temporary directory
     /// that is removed afterwards when `None`.
     pub out: Option<PathBuf>,
@@ -102,9 +142,20 @@ pub struct Slice {
     /// Rows of the entity, for a promise over two rows; 1 otherwise.
     rows: u32,
     symmetry: bool,
+    /// The budget's limits (seconds, total, states): a model over one budget
+    /// may fit another, or a pass under one may be over another.
+    budget: (u64, u64, u64),
 }
 
 impl Slice {
+    /// The slice checked under `budget`.
+    pub fn budgeted(self, budget: &Budget) -> Slice {
+        Slice {
+            budget: (budget.seconds, budget.total, budget.states),
+            ..self
+        }
+    }
+
     pub fn entity(&self) -> &Entity {
         &self.ir.entities[0]
     }
@@ -205,6 +256,7 @@ pub fn slices_with(
                 values: None,
                 rows: 1,
                 symmetry,
+                budget: (0, 0, 0),
             }
         })
         .collect();
@@ -306,6 +358,7 @@ pub fn slices_with(
             values: Some(values),
             rows: model.rows,
             symmetry,
+            budget: (0, 0, 0),
         });
     }
     out
@@ -371,6 +424,15 @@ enum SliceReport {
     Promise(UserReport),
 }
 
+impl SliceReport {
+    fn too_large(&self) -> bool {
+        match self {
+            SliceReport::Entity(r) => r.promises.iter().any(|p| p.verdict == Verdict::TooLarge),
+            SliceReport::Promise(r) => r.verdict == Verdict::TooLarge,
+        }
+    }
+}
+
 /// What an earlier check knew about each slice: the slice, and its report
 /// when that check ran it.
 #[derive(Debug, Clone, Default)]
@@ -405,21 +467,23 @@ pub struct Incremental {
 /// for it, or is listed in [`Report::unchanged`] when it has none.
 pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremental, Error> {
     let dir = WorkDir::new(opts.out.as_deref())?;
+    let end = Instant::now() + Duration::from_secs(opts.budget.total);
     let mut entities = Vec::new();
     let mut promises = Vec::new();
     let mut unchanged = Vec::new();
     let mut checked = Vec::new();
     let mut baseline = Baseline::default();
-    let all = slices_with(ir, opts.instances, opts.values, opts.rows, opts.symmetry);
-    let changed: Vec<&Slice> = all
-        .iter()
-        .filter(|slice| !matches!(since.entries.get(&slice.key()), Some((earlier, _)) if earlier == *slice))
+    let all: Vec<Slice> = slices_with(ir, opts.instances, opts.values, opts.rows, opts.symmetry)
+        .into_iter()
+        .map(|slice| slice.budgeted(&opts.budget))
         .collect();
-    let mut fresh = check_slices(&changed, &opts.checker, &dir.path)?.into_iter();
+    let changed: Vec<&Slice> = all.iter().filter(|slice| !reusable(since, slice)).collect();
+    let mut fresh =
+        check_slices(&changed, &opts.checker, &dir.path, &opts.budget, end)?.into_iter();
     for slice in all {
         let key = slice.key();
         let report = match since.entries.get(&key) {
-            Some((earlier, report)) if *earlier == slice => report.clone(),
+            Some((_, report)) if reusable(since, &slice) => report.clone(),
             _ => {
                 checked.push(key.clone());
                 fresh.next()
@@ -450,10 +514,22 @@ pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremen
             notes: Vec::new(),
             uncovered: ir.uncovered.clone(),
             baseline: None,
+            over_budget_exit: opts.budget.exit,
         },
         checked,
         baseline,
     })
+}
+
+/// Whether `since` has `slice`'s report to keep. A model too large then may
+/// fit now (a larger budget, or time the other models no longer take): never
+/// reused.
+fn reusable(since: &Baseline, slice: &Slice) -> bool {
+    matches!(
+        since.entries.get(&slice.key()),
+        Some((earlier, report))
+            if earlier == slice && !report.as_ref().is_some_and(SliceReport::too_large)
+    )
 }
 
 /// How many models are checked at once: `ANABASIS_JOBS`, else one per core
@@ -485,13 +561,14 @@ fn jobs(cores: usize) -> usize {
     }
 }
 
-/// Checks `slices` in parallel, [`jobs`] at a time. A thread's checker gets
-/// the cores no other thread runs on (`workers`), so models checked side by
-/// side do not compete for a core.
+/// Checks `slices` in parallel, [`jobs`] at a time. Each model's deadline
+/// starts when it does, and none goes past `end`, the whole check's.
 fn check_slices(
     slices: &[&Slice],
     checker: &Checker,
     dir: &Path,
+    budget: &Budget,
+    end: Instant,
 ) -> Result<Vec<SliceReport>, Error> {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     // Two models whose names spell the same module would write the same
@@ -511,7 +588,6 @@ fn check_slices(
     let threads = if distinct { jobs(cores) } else { 1 }
         .min(slices.len())
         .max(1);
-    let workers = (cores / threads).max(1);
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let mut results: Vec<Option<Result<SliceReport, Error>>> =
@@ -524,7 +600,11 @@ fn check_slices(
                     while !failed.load(Ordering::Relaxed) {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(slice) = slices.get(i) else { break };
-                        let report = check_slice(slice, checker, dir, workers);
+                        let budget = run::Budget {
+                            states: budget.states,
+                            deadline: end.min(Instant::now() + Duration::from_secs(budget.seconds)),
+                        };
+                        let report = check_slice(slice, checker, dir, budget);
                         if report.is_err() {
                             failed.store(true, Ordering::Relaxed);
                         }
@@ -556,7 +636,7 @@ fn check_slice(
     slice: &Slice,
     checker: &Checker,
     dir: &Path,
-    workers: usize,
+    budget: run::Budget,
 ) -> Result<SliceReport, Error> {
     let start = Instant::now();
     let entity = slice.entity();
@@ -571,7 +651,7 @@ fn check_slice(
         );
         model.symmetry = slice.symmetry;
         let (mut exploration, mut refinements, mut given_up) =
-            explore_refined(&mut model, dir, checker, workers, promise)?;
+            explore_refined(&mut model, dir, checker, promise, budget)?;
         // A field only a filter brought in (a version counter) may leave the
         // range, and a value out of the range is not followed: the steps
         // after it would be lost. Then the promise is checked again without
@@ -582,7 +662,7 @@ fn check_slice(
             .found
             .iter()
             .any(|f| f.event.kind == tla::EventKind::Bound);
-        if left_range && !model.sliced.is_empty() {
+        if left_range && !model.sliced.is_empty() && exploration.over.is_none() {
             wider = Some(model.sliced.clone());
             model = model::compile_named_only(
                 &slice.ir,
@@ -594,7 +674,13 @@ fn check_slice(
             );
             model.symmetry = slice.symmetry;
             (exploration, refinements, given_up) =
-                explore_refined(&mut model, dir, checker, workers, promise)?;
+                explore_refined(&mut model, dir, checker, promise, budget)?;
+        }
+        if let Some(over) = exploration.over {
+            let mut report =
+                report::promise_report(promise, &model, &exploration, Vec::new(), start.elapsed());
+            report::over_budget_promise(&mut report, over, exploration.found.len());
+            return Ok(SliceReport::Promise(report));
         }
         // No state at all: no row in the range keeps the promise, so nothing
         // was checked. Never a pass.
@@ -630,16 +716,15 @@ fn check_slice(
         1,
     );
     model.symmetry = slice.symmetry;
-    let exploration = run::explore(&model, dir, checker, workers)
+    let exploration = run::explore(&model, dir, checker, budget)
         .map_err(|e| miette!("checking {}: {e}", entity.name))?;
     let unguarded = guarded::unguarded(&slice.ir.processes, entity);
-    Ok(SliceReport::Entity(report::entity_report(
-        entity,
-        &model,
-        &exploration,
-        &unguarded,
-        start.elapsed(),
-    )))
+    let mut report =
+        report::entity_report(entity, &model, &exploration, &unguarded, start.elapsed());
+    if let Some(over) = exploration.over {
+        report::over_budget_entity(&mut report, over, exploration.found.len());
+    }
+    Ok(SliceReport::Entity(report))
 }
 
 /// Explores `model`, refining it while a violation comes only from an
@@ -649,8 +734,8 @@ fn explore_refined(
     model: &mut model::Model,
     dir: &Path,
     checker: &Checker,
-    workers: usize,
     promise: &UserPromise,
+    budget: run::Budget,
 ) -> Result<(run::Exploration, Vec<report::Refinement>, Option<String>), Error> {
     // Refinement (`docs/model.md`): a violation only an uncommitted value
     // outside the followed range raised may be a run the model stopped
@@ -659,8 +744,11 @@ fn explore_refined(
     // value at all: a stop there could hide what the run does next, which
     // the unrefined model covered by its violation. Otherwise, after at
     // most `MAX_REFINEMENTS` rounds, the unrefined verdict stands.
-    let mut first = run::explore(model, dir, checker, workers)
+    let mut first = run::explore(model, dir, checker, budget)
         .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
+    if first.over.is_some() {
+        return Ok((first, Vec::new(), None));
+    }
     let mut runs = first.runs;
     let mut suspects = report::uncommitted_only(&first);
     let mut tried: Vec<report::Refinement> = Vec::new();
@@ -676,10 +764,15 @@ fn explore_refined(
             at: suspects.clone(),
         });
         model.follow = to;
-        match run::explore(model, dir, checker, workers) {
+        match run::explore(model, dir, checker, budget) {
             Err(e) => {
                 // The first line only: the rest is the checker's output.
                 failed = Some(e.to_string().lines().next().unwrap_or("").to_owned());
+                break;
+            }
+            // The unrefined verdict, which was explored to the end, stands.
+            Ok(refined) if refined.over.is_some() => {
+                failed = Some("it went over the budget".to_owned());
                 break;
             }
             Ok(refined) => {

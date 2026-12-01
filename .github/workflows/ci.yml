@@ -42,6 +42,24 @@ jobs:
         env:
           ANABASIS_REQUIRE_TLC: "1"
 
+  # `check` must fit a CI job (#92): it runs on a large synthetic project
+  # (.github/scripts/synthetic-project.py) under a fixed time limit, and a
+  # slowdown, a model over its budget or a changed verdict fails the build.
+  # The time is in the job summary and docs/model.md.
+  performance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm install -g everystate@0.4.4
+      - run: cargo build --release --locked
+      - run: python3 .github/scripts/performance.py target/release/anabasis --limit 120
+
   # Proves every planted bug in the corpus is real and absent from its fixed
   # twin, by replaying it against a real Postgres, and (M5) that every run
   # the scenarios record conforms to the models anabasis extracts.

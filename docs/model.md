@@ -451,7 +451,7 @@ explored), 2 concurrent runs of each process, everystate:
 | Rows | Without symmetry | With symmetry | Factor |
 |---|---|---|---|
 | 2 | 4,548 states | 689 states | 6.6 |
-| 3 | 1,060,410 states (114 s) | 20,352 states (11.6 s before #91, 4.1 s after) | 52.1 |
+| 3 | 1,060,410 states (114 s) | 20,352 states (11.6 s) | 52.1 |
 
 Case `30-job-batch-complete` (#40) does not land on this model: its
 promises count related rows, and their models hold one Batch row and
@@ -960,7 +960,7 @@ way out of a status.
 A user promise is first *probed*: the only invariant is `event = {}`, with
 `event` in the fingerprint, and the run stops at the first step that does
 an event. A promise that holds has no such step, so the probe explores
-everything and the check ends there, in one run that uses every core. A
+everything and the check ends there, in one run that keeps no trace. A
 model of an entity's built-in promises always has events (the statuses it
 reaches) and skips the probe.
 
@@ -1013,39 +1013,76 @@ on everystate and on TLC.
 
 `check` checks its models (an entity's built-in promises, each user
 promise) side by side: as many at once as there are cores and, on Linux,
-2 GB of available memory for each (`ANABASIS_JOBS` sets the number). A
-model checked alone gets every core (`-workers`); TLC always runs on one
-worker and a heap of 1.5 GB. everystate evaluates `PrintT` and `TLCSet`
-in its sequential search, so the run that reports is sequential; the probe
-is not, which is why a promise that holds costs less than before even on
-one model.
+2 GB of available memory for each (`ANABASIS_JOBS` sets the number). Each
+checker runs on one worker: everystate evaluates `TLCGet` (the budget of
+distinct states) and `PrintT` and `TLCSet` (`Report`) in its sequential
+search, so more workers only cost (12.5 s with 4 against 11.4 s with 1 on
+the probe of case 28's fixed twin with 3 rows). TLC gets a heap of 1.5 GB.
 
-The whole corpus (66 projects, 110 models), `anabasis check` on each from
-its sources, one project after another, on a shared 4-core machine with
-15 GB (load 2 to 4 from other work, so take ±20%). The corpus models are
-small (most under 100 states), so these times are mostly starting the
-checker (about 70 ms for everystate, 1 s for a JVM), and two models at a
-time is the most a project of the corpus has to run in parallel:
-
-| | Checker runs | everystate | TLC |
-|---|---|---|---|
-| Before #91 (a loop of runs, one model at a time) | 441 | 30.9 s | 453 s |
-| After, one model at a time (`ANABASIS_JOBS=1`) | 145 | 14.1 s | 159 s |
-| After, two at a time (`ANABASIS_JOBS=2`) | 145 | 10.7 s | 126 s |
-
-Runs per model went from 1 to 16 (4.0 on average; 11 for case 02's
-`Order`) to 1 (76 models: every entity, and every promise that holds) or 2
-(33 promises with a violation; 3 for the one that
-[refinement](#refinement) checks again).
-
-The largest model, case 28's fixed twin with 3 rows (20,352 states, no
-event), alone: 12.1 s before, 4.2 s after (the probe on 4 cores; with one
-worker it takes as long as before, and the run that keeps traces about
-40% more).
+Checker runs on the corpus (66 projects, 110 models) went from 441 to 145:
+from 1 to 16 per model (4.0 on average; 11 for case 02's `Order`) to 1 (76
+models: every entity, and every promise that holds) or 2 (33 promises with
+a violation; 3 for the one that [refinement](#refinement) checks again).
+The time a project of production size takes is under
+[Performance](#performance).
 
 everystate runs the models (`-json`); TLC (`tla2tools.jar`) is the reference,
 and the tests check that both give the same verdicts, places, transitions and
 number of states on every model.
+
+### The budget
+
+`check` must fit a CI job and never hang one (#92). Each model has a budget,
+`[check.budget]` in `anabasis.toml`:
+
+| Key | Default | What it bounds |
+|---|---|---|
+| `seconds` | 60 | wall time of one model: every checker run, refinement and recheck in it |
+| `total` | 100 | wall time of the whole check: a model that starts later has no time left |
+| `states` | 5,000,000 | distinct states of one checker run |
+| `exit` | 3 | the exit code when a model is over its budget and nothing is violated; not 0 |
+
+The states are counted by the checker itself: every run's configuration has
+a second invariant, `UnderBudget == TLCGet("distinct") < states`, which both
+everystate and TLC evaluate, so the run stops at the first state past the
+budget, at a step or already at the initial states. The time is a
+deadline: anabasis kills the checker when it passes, with every process it
+started (the npm `everystate` is a launcher that runs the real checker as
+its child).
+
+A model stopped either way is **too large, not covered**: every promise of it
+gets the verdict `too-large` (never `holds`), with a note naming the limit,
+and the report keeps its slice size and the line that says where the states
+grew. Nothing found before the stop is shown: a partial exploration may have
+missed what decides a dead state, and a violation it did find is listed
+again once the bounds are lowered (`[check] instances`, `rows`, `values`).
+`check` exits 1 when a promise is violated, else `exit` when a model was
+too large. `--update-baseline` and `--format sarif` refuse to run then
+(the baseline would drop the entries of the models it could not see, and
+code scanning would close their alerts as fixed), and their baseline
+entries are not stale. A slice holds the budget's limits, so a change to
+`[check.budget]` checks every model again under `watch` and `--changed`,
+and `watch` never reuses the report of a model that was too large: it may
+fit now.
+
+### Performance
+
+The `performance` job in CI (`.github/scripts/performance.py`) generates a
+synthetic project (`.github/scripts/synthetic-project.py`: 32 generic
+entities with a lifecycle and an amount, 224 processes, two promises each and
+a promise over two rows on one in eight, a planted stale write in one in
+four), runs `check` on it with a limit of 120 s, and fails on a slower check,
+a model over its budget, or verdicts other than the planted ones. The job
+summary has the time.
+
+| When | Time | Checker runs | Machine |
+|---|---|---|---|
+| #92, before #91 (one worker, a run per event) | 58–72 s (4 runs: 67.0, 58.3, 62.6, 71.9) | 368 | 4 vCPU sandbox |
+| after #91 | to be measured when #91 is on main | | |
+
+Most of it is the four models of a promise over two rows, 11 to 12 s each:
+their first exploration carries the amount the filters brought in, then the
+promise is checked again without it (the note says so).
 
 ## Checking again only what changed
 

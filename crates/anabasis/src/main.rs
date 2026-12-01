@@ -32,7 +32,8 @@ enum Command {
     /// Generate a TLA+ model per entity, run the model checker on it, and
     /// report each promise. Exits 0 when every promise holds (with a baseline,
     /// `anabasis.baseline.toml`: when no finding is new), 1 when one is
-    /// violated, 2 on an error.
+    /// violated, 2 on an error, and otherwise 3 (`[check.budget] exit`) when
+    /// a model went over its budget and is not covered.
     Check {
         /// Project root: the directory with `prisma/schema.prisma` and `anabasis.toml`.
         project: PathBuf,
@@ -198,6 +199,14 @@ fn main() -> ExitCode {
                 None => anabasis::check_project(&project, c, out),
             });
             match report {
+                // Code scanning would read a model with no results as fixed
+                // and close its alerts.
+                Ok(report) if matches!(format, CheckFormat::Sarif) && report.too_large() => {
+                    eprintln!(
+                        "--format sarif needs every model checked: a model went over its budget (`[check.budget]` in anabasis.toml), so it has no results, and code scanning would close its alerts as fixed; raise the budget or run without --format sarif to see which"
+                    );
+                    ExitCode::from(2)
+                }
                 Ok(report) => {
                     let json = match format {
                         CheckFormat::Text => {
@@ -223,11 +232,7 @@ fn main() -> ExitCode {
                             return ExitCode::from(2);
                         }
                     }
-                    if report.failed() {
-                        ExitCode::FAILURE
-                    } else {
-                        ExitCode::SUCCESS
-                    }
+                    ExitCode::from(report.exit_code())
                 }
                 Err(report) => {
                     eprintln!("{report:?}");

@@ -7,6 +7,24 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### v1.x, a budget per model and a performance job (#92)
+
+**Formats**
+
+- Check report **v6**: the verdict `too-large`, for a promise whose model
+  went over its budget before it was explored. No field changed.
+
+**Added**
+
+- `[check.budget]` in `anabasis.toml`: `seconds` (60) and `states`
+  (5,000,000) per model, `total` (100) for the whole check, and `exit` (3),
+  the exit code when a model is too large and nothing is violated. A model
+  over its budget is stopped and reported as too large, not covered, never
+  as a pass. See [`model.md`](docs/model.md#the-budget).
+- The `performance` CI job: `check` on a generated project of 32 entities
+  and 224 processes, within 120 s, with the time in the job summary and in
+  [`model.md`](docs/model.md#performance).
+
 ### v1.x, liveness promises (#26)
 
 **Added**

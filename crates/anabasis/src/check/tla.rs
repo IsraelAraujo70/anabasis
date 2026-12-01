@@ -28,6 +28,9 @@ pub const REPORT: &str = "Report";
 /// The first value of every tuple [`REPORT`] prints.
 pub const FOUND_MARK: &str = "anabasis-found";
 const FOUND_REGISTER: u32 = 1;
+/// The invariant that fails at the first state past the run's budget of
+/// distinct states (`run::Budget`): the run stops there.
+pub const BUDGET: &str = "UnderBudget";
 /// The `from` of a `promise` event that only an uncommitted value outside the
 /// range raised: the model stopped there and assumed the run commits it.
 pub const UNCOMMITTED: &str = "uncommitted";
@@ -133,8 +136,8 @@ pub fn cfg(model: &Model, pass: Pass) -> String {
         out,
         "SPECIFICATION Spec\n{}\nVIEW Fingerprint\nCHECK_DEADLOCK FALSE",
         match pass {
-            Pass::Probe => format!("INVARIANT {NO_EVENT}"),
-            Pass::Report => format!("ACTION_CONSTRAINT {REPORT}"),
+            Pass::Probe => format!("INVARIANT {NO_EVENT}\nINVARIANT {BUDGET}"),
+            Pass::Report => format!("ACTION_CONSTRAINT {REPORT}\nINVARIANT {BUDGET}"),
         }
     );
     // With no process and one row there is nothing to permute: `Sym` is
@@ -189,6 +192,19 @@ pub fn trace_vars(model: &Model) -> Vec<String> {
     vars.push("step".into());
     vars.extend(model.procs.iter().map(proc_var));
     vars
+}
+
+/// The module that holds [`BUDGET`], which `check`'s modules extend: fewer
+/// distinct states than `states` so far.
+pub fn budget_module_name(model: &Model) -> String {
+    format!("{}_Budget", module_name(model))
+}
+
+pub fn budget_module(model: &Model, states: u64) -> String {
+    format!(
+        "---- MODULE {} ----\nEXTENDS Naturals, TLC\n{BUDGET} == TLCGet(\"distinct\") < {states}\n====\n",
+        budget_module_name(model)
+    )
 }
 
 /// The model value of the related row a promise reads (`Model::parent`).
@@ -633,8 +649,9 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
     if model.has_inputs || has_vals(model) || multi || has_cnt(model) || model.msgs > 0 {
         extends.push("Integers");
     }
+    let budget = budget_module_name(model);
     if !observe {
-        extends.extend(["Sequences", "TLC"]);
+        extends.extend([budget.as_str(), "Sequences", "TLC"]);
     }
     if !extends.is_empty() {
         let _ = writeln!(out, "EXTENDS {}", extends.join(", "));

@@ -284,7 +284,9 @@ impl Output {
                 .filter(|p| p.verdict == Verdict::Violated)
                 .map(|p| p.promise.name())
                 .collect();
-            let verdict = if violated.is_empty() {
+            let verdict = if e.promises.iter().any(|p| p.verdict == Verdict::TooLarge) {
+                "too large, not covered".to_owned()
+            } else if violated.is_empty() {
                 "nothing violated".to_owned()
             } else {
                 format!("violated: {}", violated.join(", "))

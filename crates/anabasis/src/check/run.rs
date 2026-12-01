@@ -3,12 +3,17 @@
 //! space where a step that is the first to do an event prints it with the
 //! states that led to it (`docs/model.md`, "Running the checker"); this
 //! module reads those back.
+//!
+//! A [`Budget`] bounds both: a run that reaches its distinct states, or the
+//! deadline, stops, and the exploration says so ([`Over`]).
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use super::model::Model;
 use super::tla::{self, Event, EventKind};
@@ -73,6 +78,27 @@ pub struct Exploration {
     /// Distinct states (as the fingerprint counts them) of the last run,
     /// which explores everything.
     pub distinct: u64,
+    /// Set when the budget stopped the exploration: then nothing says the
+    /// state space was explored, and `found` may miss events.
+    pub over: Option<Over>,
+}
+
+/// How far one exploration may go.
+#[derive(Debug, Clone, Copy)]
+pub struct Budget {
+    /// Distinct states of one run.
+    pub states: u64,
+    /// When the exploration, every run in it, has to end.
+    pub deadline: Instant,
+}
+
+/// Which limit of the [`Budget`] stopped an exploration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Over {
+    /// A run reached this many distinct states.
+    States(u64),
+    /// The deadline passed.
+    Time,
 }
 
 struct Outcome {
@@ -81,6 +107,8 @@ struct Outcome {
     distinct: u64,
     /// `NoEvent` failed ([`tla::Pass::Probe`]).
     violated: bool,
+    /// The run reached its distinct states, or its deadline.
+    over: Option<Over>,
 }
 
 /// The memory one checker may take: TLC's heap is three quarters of it, and
@@ -99,56 +127,61 @@ impl std::fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
-/// Writes the model into `dir` and runs `checker` on it, with up to
-/// `workers` threads (everystate; TLC runs on one): for a user promise, a
-/// probe that stops at the first event, and only when it found one (always,
-/// for an entity), the run that reports them all ([`tla::Pass`]).
+/// Writes the model into `dir` and runs `checker` on it: for a user
+/// promise, a probe that stops at the first event, and only when it found
+/// one (always, for an entity), the run that reports them all
+/// ([`tla::Pass`]). Each run is held to `budget`: the first one that reaches
+/// it ends the exploration with [`Exploration::over`] set.
 pub fn explore(
     model: &Model,
     dir: &Path,
     checker: &Checker,
-    workers: usize,
+    budget: Budget,
 ) -> Result<Exploration, RunError> {
     let name = tla::module_name(model);
-    let write = |pass: tla::Pass| -> Result<(), RunError> {
-        for (file, text) in [
-            (format!("{name}.tla"), tla::spec(model, pass)),
-            (format!("{name}.cfg"), tla::cfg(model, pass)),
-        ] {
-            fs::write(dir.join(&file), text).map_err(|e| RunError(format!("{file}: {e}")))?;
+    let write = |file: String, text: String| {
+        fs::write(dir.join(&file), text).map_err(|e| RunError(format!("{file}: {e}")))
+    };
+    write(
+        format!("{}.tla", tla::budget_module_name(model)),
+        tla::budget_module(model, budget.states),
+    )?;
+    let mut result = Exploration::default();
+    let mut run_pass = |pass: tla::Pass| -> Result<Option<Outcome>, RunError> {
+        write(format!("{name}.tla"), tla::spec(model, pass))?;
+        write(format!("{name}.cfg"), tla::cfg(model, pass))?;
+        if Instant::now() >= budget.deadline {
+            result.over = Some(Over::Time);
+            return Ok(None);
         }
-        Ok(())
+        let outcome = run(checker, dir, &name, budget.deadline)?;
+        result.runs += 1;
+        result.distinct = outcome.distinct;
+        result.over = outcome.over;
+        Ok(Some(outcome))
     };
     // A model of an entity's built-in promises always has events (the
     // statuses it reaches): no probe.
-    let mut runs = 0;
-    if model.promise.is_some() {
-        write(tla::Pass::Probe)?;
-        let probe = run(checker, dir, &name, workers)?;
-        runs += 1;
-        if !probe.violated {
-            return Ok(Exploration {
-                found: Vec::new(),
-                runs,
-                distinct: probe.distinct,
-            });
+    let probed = model.promise.is_some();
+    if probed {
+        match run_pass(tla::Pass::Probe)? {
+            Some(probe) if probe.over.is_none() && probe.violated => {}
+            _ => return Ok(result),
         }
     }
-    write(tla::Pass::Report)?;
-    let outcome = run(checker, dir, &name, workers)?;
-    let found = found(&outcome.stdout, &tla::trace_vars(model))
+    let Some(outcome) = run_pass(tla::Pass::Report)? else {
+        return Ok(result);
+    };
+    // A run stopped by its distinct states printed what it found until then.
+    result.found = found(&outcome.stdout, &tla::trace_vars(model))
         .map_err(|e| RunError(format!("{name}: {e}\n{}", outcome.stdout)))?;
-    if runs == 1 && found.is_empty() {
+    if probed && result.over.is_none() && result.found.is_empty() {
         return Err(RunError(format!(
             "{name}: the probe found an event and the full run printed none\n{}",
             outcome.stdout
         )));
     }
-    Ok(Exploration {
-        found,
-        runs: runs + 1,
-        distinct: outcome.distinct,
-    })
+    Ok(result)
 }
 
 /// Every event in the order the checker printed it: each tuple
@@ -232,24 +265,107 @@ fn events_of(event: &Value) -> Result<Vec<Event>, String> {
     Ok(out)
 }
 
-fn run(checker: &Checker, dir: &Path, name: &str, workers: usize) -> Result<Outcome, RunError> {
+fn run(checker: &Checker, dir: &Path, name: &str, deadline: Instant) -> Result<Outcome, RunError> {
     match checker {
-        Checker::Everystate { bin } => everystate(bin, dir, name, workers),
-        Checker::Tlc { java, jar } => tlc(java, jar, dir, name),
+        Checker::Everystate { bin } => everystate(bin, dir, name, deadline),
+        Checker::Tlc { java, jar } => tlc(java, jar, dir, name, deadline),
     }
 }
 
-fn everystate(bin: &Path, dir: &Path, name: &str, workers: usize) -> Result<Outcome, RunError> {
-    let out = Command::new(bin)
-        .current_dir(dir)
-        .arg("-json")
-        .arg("-workers")
-        .arg(workers.max(1).to_string())
-        .arg("-config")
-        .arg(format!("{name}.cfg"))
-        .arg(format!("{name}.tla"))
-        .output()
-        .map_err(|e| RunError(format!("cannot run {}: {e}", bin.display())))?;
+/// The run that passed its deadline, killed.
+const OVER_TIME: Outcome = Outcome {
+    stdout: String::new(),
+    distinct: 0,
+    violated: false,
+    over: Some(Over::Time),
+};
+
+/// Runs `cmd` to its end, or kills it at `deadline` (`None`), with every
+/// process it started: a checker installed by npm is a launcher that runs
+/// the real one as its child, which would keep the pipes open.
+fn output_until(cmd: &mut Command, deadline: Instant) -> std::io::Result<Option<Output>> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut *cmd, 0);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Read both pipes while waiting, so a full one cannot block the checker.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            kill_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // Past the deadline the output is not read: a process the kill missed
+    // may hold the pipes open, so the threads are left to it.
+    let Some(status) = status else {
+        return Ok(None);
+    };
+    Ok(Some(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    }))
+}
+
+/// Kills the process `pid` and every process it started.
+fn kill_tree(pid: u32) {
+    // The process group `output_until` gave it, with the shell's own
+    // `kill` (slim images have no `kill` program); `dash` takes no `--`.
+    #[cfg(unix)]
+    let mut kill = {
+        let mut c = Command::new("sh");
+        c.args(["-c", "kill -KILL -\"$1\"", "sh", &pid.to_string()]);
+        c
+    };
+    #[cfg(windows)]
+    let mut kill = {
+        let mut c = Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &pid.to_string()]);
+        c
+    };
+    let _ = kill
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+// One worker: `TLCGet` in the budget, and `PrintT` and `TLCSet` in
+// `Report`, send everystate back to its sequential search anyway; the cores
+// go to the models `check` runs side by side.
+fn everystate(bin: &Path, dir: &Path, name: &str, deadline: Instant) -> Result<Outcome, RunError> {
+    let out = output_until(
+        Command::new(bin)
+            .current_dir(dir)
+            .args(["-json", "-workers", "1", "-config"])
+            .arg(format!("{name}.cfg"))
+            .arg(format!("{name}.tla")),
+        deadline,
+    )
+    .map_err(|e| RunError(format!("cannot run {}: {e}", bin.display())))?;
+    let Some(out) = out else {
+        return Ok(OVER_TIME);
+    };
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let fail = |why: &str| {
         RunError(format!(
@@ -262,21 +378,31 @@ fn everystate(bin: &Path, dir: &Path, name: &str, workers: usize) -> Result<Outc
     let json: serde_json::Value = serde_json::from_str(last)
         .map_err(|e| fail(&format!("not the JSON it should print ({e})")))?;
     let distinct = json.get("distinct").and_then(|d| d.as_u64()).unwrap_or(0);
-    let violated = match json.get("status").and_then(|s| s.as_str()) {
-        Some("ok") => false,
-        Some("invariant") if json.get("name").and_then(|n| n.as_str()) == Some(tla::NO_EVENT) => {
-            true
+    let invariant = json.get("name").and_then(|n| n.as_str());
+    let (violated, over) = match json.get("status").and_then(|s| s.as_str()) {
+        Some("ok") => (false, None),
+        // `invariant-init`: the initial states alone are over the budget.
+        Some("invariant" | "invariant-init") if invariant == Some(tla::BUDGET) => {
+            (false, Some(Over::States(distinct)))
         }
+        Some("invariant") if invariant == Some(tla::NO_EVENT) => (true, None),
         other => return Err(fail(&format!("unexpected status {other:?}"))),
     };
     Ok(Outcome {
         stdout,
         distinct,
         violated,
+        over,
     })
 }
 
-fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunError> {
+fn tlc(
+    java: &Path,
+    jar: &Path,
+    dir: &Path,
+    name: &str,
+    deadline: Instant,
+) -> Result<Outcome, RunError> {
     let meta = dir.join(format!("{name}.states"));
     // TLC copies the standard modules (`Integers.tla`) out of its jar into
     // the JVM's temporary directory before parsing them; two TLC runs
@@ -286,37 +412,34 @@ fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunEr
     fs::create_dir_all(&tmp).map_err(|e| RunError(format!("{}: {e}", tmp.display())))?;
     // One worker: with several, which step is the first to do an event
     // depends on how the workers interleave.
-    let out = Command::new(java)
-        .current_dir(dir)
-        .arg(format!("-Djava.io.tmpdir={}", tmp.display()))
-        .arg(format!("-Xmx{}m", MEMORY_PER_CHECKER_MB * 3 / 4))
-        .args(["-XX:+UseParallelGC", "-cp"])
-        .arg(jar)
-        .args([
-            "tlc2.TLC",
-            "-workers",
-            "1",
-            "-deadlock",
-            "-cleanup",
-            "-metadir",
-        ])
-        .arg(&meta)
-        .arg("-config")
-        .arg(format!("{name}.cfg"))
-        .arg(format!("{name}.tla"))
-        .output()
-        .map_err(|e| RunError(format!("cannot run {}: {e}", java.display())))?;
+    let out = output_until(
+        Command::new(java)
+            .current_dir(dir)
+            .arg(format!("-Djava.io.tmpdir={}", tmp.display()))
+            .arg(format!("-Xmx{}m", MEMORY_PER_CHECKER_MB * 3 / 4))
+            .args(["-XX:+UseParallelGC", "-cp"])
+            .arg(jar)
+            .args([
+                "tlc2.TLC",
+                "-workers",
+                "1",
+                "-deadlock",
+                "-cleanup",
+                "-metadir",
+            ])
+            .arg(&meta)
+            .arg("-config")
+            .arg(format!("{name}.cfg"))
+            .arg(format!("{name}.tla")),
+        deadline,
+    )
+    .map_err(|e| RunError(format!("cannot run {}: {e}", java.display())))?;
     let _ = fs::remove_dir_all(&meta);
     let _ = fs::remove_dir_all(&tmp);
+    let Some(out) = out else {
+        return Ok(OVER_TIME);
+    };
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let violated = stdout.contains(&format!("Error: Invariant {} is violated.", tla::NO_EVENT));
-    if !violated && !stdout.contains("Model checking completed. No error has been found.") {
-        return Err(RunError(format!(
-            "TLC on {name}: neither a complete run nor `{}`\n{stdout}\n{}",
-            tla::NO_EVENT,
-            String::from_utf8_lossy(&out.stderr)
-        )));
-    }
     let distinct = stdout
         .lines()
         .find_map(|l| {
@@ -324,10 +447,26 @@ fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunEr
             rest.split(' ').next()?.parse().ok()
         })
         .unwrap_or(0);
+    // "is violated." on a step, "is violated by the initial state:" on an
+    // initial state.
+    let (violated, over) = if stdout.contains("Model checking completed. No error has been found.")
+    {
+        (false, None)
+    } else if stdout.contains(&format!("Error: Invariant {} is violated", tla::BUDGET)) {
+        (false, Some(Over::States(distinct)))
+    } else if stdout.contains(&format!("Error: Invariant {} is violated.", tla::NO_EVENT)) {
+        (true, None)
+    } else {
+        return Err(RunError(format!(
+            "TLC on {name}: neither a complete run nor an invariant it checks\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    };
     Ok(Outcome {
         stdout,
         distinct,
         violated,
+        over,
     })
 }
 
@@ -339,7 +478,10 @@ mod tests {
 
     use super::super::model::{self, Model, Target};
     use super::super::{DEFAULT_INSTANCES, DEFAULT_VALUES, slices};
-    use super::{Checker, Event, Found, explore, found, run};
+    use super::{
+        Budget, Checker, Command, Duration, Event, Found, Instant, explore, found, output_until,
+        run,
+    };
     use crate::check::tla;
     use crate::ir::Ir;
 
@@ -393,7 +535,7 @@ mod tests {
                 tla::cfg(model, tla::Pass::Report),
             )
             .unwrap();
-            let out = run(checker, dir, &name, 1).unwrap_or_else(|e| panic!("{e}"));
+            let out = run(checker, dir, &name, far()).unwrap_or_else(|e| panic!("{e}"));
             let new = found(&out.stdout, &tla::trace_vars(model)).unwrap();
             if new.is_empty() {
                 return seen;
@@ -405,6 +547,17 @@ mod tests {
     /// Each event and its counterexample, but `event` in its states: what a
     /// state records depends on what was found before it, and no report
     /// reads it.
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
+
+    fn budget() -> Budget {
+        Budget {
+            states: 5_000_000,
+            deadline: far(),
+        }
+    }
+
     fn by_event(found: &[Found]) -> BTreeMap<Event, Vec<String>> {
         found
             .iter()
@@ -449,7 +602,7 @@ mod tests {
                     rows,
                 );
                 m.symmetry = slice.symmetry;
-                let once = explore(&m, &dir, &checker, 1).unwrap_or_else(|e| panic!("{e}"));
+                let once = explore(&m, &dir, &checker, budget()).unwrap_or_else(|e| panic!("{e}"));
                 let looped = explore_loop(&m, &dir, &checker);
                 assert_eq!(
                     by_event(&once.found),
@@ -465,6 +618,57 @@ mod tests {
         assert!(
             events > 100,
             "only {events} events: the corpus did not load"
+        );
+    }
+
+    #[test]
+    fn a_run_past_its_deadline_is_killed() {
+        let start = Instant::now();
+        let out = output_until(
+            Command::new("sleep").arg("30"),
+            start + Duration::from_millis(200),
+        )
+        .expect("sleep runs");
+        assert!(out.is_none());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let out = output_until(
+            Command::new("echo").arg("done"),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .expect("echo runs")
+        .expect("echo ends in time");
+        assert_eq!(out.stdout, b"done\n");
+        // A child that outlives its parent's kill would hold the pipes open.
+        let start = Instant::now();
+        let out = output_until(
+            Command::new("sh").args(["-c", "sleep 30; true"]),
+            start + Duration::from_millis(200),
+        )
+        .expect("sh runs");
+        assert!(out.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// A process that left the group (`setsid`) survives the kill and holds
+    /// the pipes: the deadline still ends the wait.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_out_of_the_group_does_not_hold_the_run() {
+        let start = Instant::now();
+        let out = output_until(
+            Command::new("sh").args(["-c", "setsid sleep 3 & wait"]),
+            start + Duration::from_millis(200),
+        )
+        .expect("sh runs");
+        assert!(out.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
         );
     }
 }

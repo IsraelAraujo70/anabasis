@@ -1209,20 +1209,40 @@ Done when:
   not checked (#40), and on any other model a failing create is a run that
   stops there, today's rule. Both traces of case 32 conform.
 
+### Check fits in CI: a budget per model and a performance job (#92)
+
+Status: done in the PR that closes #92.
+
+`anabasis check` has to fit a CI job, one to two minutes on a project of
+production size, and never hang it.
+
+- Each model has a budget of time and distinct states, `[check.budget]` in
+  `anabasis.toml` (60 s and 5,000,000 states per model, 100 s for the whole
+  check). A model over it is stopped and reported as too large, not
+  covered (`too-large` on each of its promises), with its slice size and
+  where its states grew; never as a pass. `check` exits with
+  `[check.budget] exit` (3 by default, never 0) when that is the worst
+  outcome. `tests/budget.rs` checks it on everystate and TLC for both
+  limits, seen failing with the stop read as the end of the exploration and
+  with the report ignoring it.
+- The `performance` job in CI runs `check` on a generated project (32
+  entities, 224 processes) with a limit of 120 s and the planted verdicts;
+  its time is in [`model.md`](model.md#performance), before #91 and after.
+
 ### v1.x, check fits in CI
 
 `anabasis check` should take one to two minutes on a production-sized
 project, in a CI job.
 
-**One run per model, every core (#91): done** ([how](model.md#running-the-checker)).
+**One run per model, models side by side (#91): done** ([how](model.md#running-the-checker)).
 - One checker run finds every event: an action constraint prints each event
   the first time a step does it, with its trace, instead of a loop of runs
   that each stopped at the first new event. A user promise is probed first:
-  one that holds ends after a run with no trace kept, on every core.
+  one that holds ends after a run with no trace kept.
   Corpus: 441 checker runs to 145.
 - Models are checked side by side, as many as there are cores and 2 GB of
-  available memory each (`ANABASIS_JOBS` overrides it); a model checked
-  alone gets every core. TLC runs with a 1.5 GB heap.
+  available memory each (`ANABASIS_JOBS` overrides it). TLC runs with a
+  1.5 GB heap.
 - Every verdict, place, transition and counterexample of the corpus is the
   same as before, on everystate and on TLC. State counts went down on 6
   projects: a run named by a model value outside the fingerprint could make

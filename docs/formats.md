@@ -12,7 +12,7 @@ format; its value is the format's version.
 | Format | Printed by | Field | Version |
 |---|---|---|---|
 | IR | `anabasis extract` | `ir` | 14 |
-| check report | `anabasis check --format json` | `check` | 5 |
+| check report | `anabasis check --format json` | `check` | 6 |
 | conform report | `anabasis conform --format json` | `conform` | 1 |
 | watch line | `anabasis watch --format json`, one per check | `watch` | 1 |
 
