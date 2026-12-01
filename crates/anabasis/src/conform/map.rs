@@ -80,7 +80,9 @@ fn creates(ops: &[Op], out: &mut BTreeSet<String>) {
             Op::Create { entity, .. } | Op::Havoc { entity, .. } => {
                 out.insert(entity.clone());
             }
-            Op::Transaction { body, .. } | Op::ForEach { body, .. } => creates(body, out),
+            Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
+                creates(body, out)
+            }
             Op::If {
                 then, otherwise, ..
             } => {
@@ -163,13 +165,14 @@ impl Index {
                     self.walk(proc, otherwise);
                     continue;
                 }
-                Op::ForEach { body, .. } => {
+                Op::ForEach { body, .. } | Op::Block { body, .. } => {
                     self.walk(proc, body);
                     continue;
                 }
                 // A count or a sum reads and names no row: its query is a
                 // read that changes nothing, counted as such.
                 Op::Throw { .. }
+                | Op::Leave { .. }
                 | Op::Ask { .. }
                 | Op::Aggregate { .. }
                 | Op::Call { .. }

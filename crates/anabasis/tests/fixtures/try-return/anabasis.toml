@@ -1,0 +1,5 @@
+# A try with an early return and a catch (tests/formats.rs): its IR has a
+# block and a leave (#115).
+
+[entities.Job]
+terminal = ["DONE", "FAILED"]

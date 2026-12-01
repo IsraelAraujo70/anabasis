@@ -254,7 +254,9 @@ fn ops_by_line(ops: &[Op], out: &mut BTreeMap<(String, u32), Vec<serde_json::Val
                 ops_by_line(then, out);
                 ops_by_line(otherwise, out);
             }
-            Op::ForEach { body, .. } | Op::Transaction { body, .. } => ops_by_line(body, out),
+            Op::ForEach { body, .. } | Op::Transaction { body, .. } | Op::Block { body, .. } => {
+                ops_by_line(body, out)
+            }
             _ => {}
         }
     }

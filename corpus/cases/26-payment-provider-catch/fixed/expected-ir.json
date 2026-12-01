@@ -1,5 +1,5 @@
 {
-  "ir": 14,
+  "ir": 15,
   "entities": [
     { "name": "Payment", "status": {"field": "status", "enum": "PaymentStatus", "at": "prisma/schema.prisma:21:3"},
       "default": "PENDING", "terminal": ["PAID", "FAILED"], "generated": ["id"],

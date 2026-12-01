@@ -154,7 +154,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         });
                         let ops = self.capture(|x| x.exec(body));
                         self.frame_mut().breakables.pop();
-                        self.block.extend(ops::eliminate_exits(ops, exit));
+                        let site = self.site(body.span());
+                        self.block.extend(ops::eliminate_exits(ops, exit, &site));
                     }
                 }
             }
@@ -465,7 +466,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             });
             let site = self.site(case.span);
-            arms.push((cond, site, ops::eliminate_exits(body, exit)));
+            let body = ops::eliminate_exits(body, exit, &site);
+            arms.push((cond, site, body));
         }
         self.frame_mut().breakables.pop();
         let mut chain = arms
@@ -530,7 +532,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         otherwise: Vec::new(),
                     }];
                 }
-                let mut seq = ops::eliminate_exits(body, exit);
+                let mut seq = ops::eliminate_exits(body, exit, &site);
                 seq.extend(rest);
                 rest = seq;
             }
@@ -582,9 +584,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let body = self.capture(|x| x.exec(&s.body));
         self.clock += 1;
         self.frame_mut().breakables.pop();
-        let body = ops::eliminate_exits(body, exit);
+        let site = self.site(s.span);
+        let body = ops::eliminate_exits(body, exit, &site);
         if !body.is_empty() {
-            let site = self.site(s.span);
             self.emit(IOp::ForEach {
                 source: source_bind,
                 bind,
@@ -681,7 +683,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         });
         let site = self.site(handler.span);
         let after = self.fresh_id();
-        let Some(mut routed) = ops::route_to_catch(body, &caught, &site, after, nested) else {
+        let catch = self.fresh_id();
+        let Some(mut routed) = ops::route_to_catch(body, &caught, &site, after, catch, nested)
+        else {
             return false;
         };
         self.block.append(&mut routed);
@@ -3546,7 +3550,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let ops = self.capture(|x| x.run_body(func.kind));
         let frame = self.frames.pop().expect("frame pushed above");
-        self.block.extend(ops::eliminate_exits(ops, exit));
+        let site = self.site(span);
+        self.block.extend(ops::eliminate_exits(ops, exit, &site));
         let mut returns = frame.returns.into_iter();
         let first = returns.next().unwrap_or(Value::Undefined);
         let value = forget_random(returns.fold(first, |acc, v| self.merge(acc, v)));
@@ -4006,6 +4011,7 @@ fn statements(ops: &[IOp]) -> usize {
             IOp::If {
                 then, otherwise, ..
             } => statements(then) + statements(otherwise),
+            IOp::Block { body, .. } => statements(body),
             IOp::ForEach { body, .. } if !body.is_empty() => 2,
             IOp::Throw { .. } | IOp::Exit(_) | IOp::ForEach { .. } => 0,
             _ => 1,

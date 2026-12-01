@@ -577,7 +577,9 @@ fn kept(model: &model::Model) -> BTreeSet<usize> {
 fn changes(ops: &[Op], entity: &str) -> bool {
     ops.iter().any(|op| match op {
         Op::Write { entity: e, .. } | Op::Havoc { entity: e, .. } => e == entity,
-        Op::Transaction { body, .. } | Op::ForEach { body, .. } => changes(body, entity),
+        Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
+            changes(body, entity)
+        }
         Op::If {
             then, otherwise, ..
         } => changes(then, entity) || changes(otherwise, entity),
@@ -592,7 +594,9 @@ fn writes(ops: &[Op], entity: &str) -> bool {
         || ops.iter().any(|op| match op {
             Op::Create { entity: e, .. } | Op::Claim { entity: e, .. } => e == entity,
             Op::Call { .. } => true,
-            Op::Transaction { body, .. } | Op::ForEach { body, .. } => writes(body, entity),
+            Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
+                writes(body, entity)
+            }
             Op::If {
                 then, otherwise, ..
             } => writes(then, entity) || writes(otherwise, entity),
@@ -632,11 +636,13 @@ fn names(ops: &[Op], entity: &str) -> bool {
                 .iter()
                 .any(|p| matches!(p, KeyPart::Row { row, .. } if row == entity)),
         },
-        Op::Transaction { body, .. } | Op::ForEach { body, .. } => names(body, entity),
+        Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
+            names(body, entity)
+        }
         Op::If {
             then, otherwise, ..
         } => names(then, entity) || names(otherwise, entity),
-        Op::Throw { .. } | Op::Ask { .. } | Op::Call { .. } => false,
+        Op::Throw { .. } | Op::Leave { .. } | Op::Ask { .. } | Op::Call { .. } => false,
         Op::Claim { entity: e, .. } => e == entity,
     })
 }

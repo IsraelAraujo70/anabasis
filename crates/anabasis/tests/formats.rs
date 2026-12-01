@@ -200,7 +200,19 @@ fn the_ir_carries_its_version() {
             opens_with_version(&text, "ir")
         })
         .collect();
-    let mut docs = vec![ir, wallet, keys, decimals, lease, provider, jobs];
+    // A `try` with an early return: a block and a leave (#115).
+    let blocks = run(
+        &[
+            "extract".as_ref(),
+            repo()
+                .join("crates/anabasis/tests/fixtures/try-return")
+                .as_os_str(),
+        ],
+        0,
+    );
+    assert!(blocks.contains("\"leave\""), "{blocks}");
+    let blocks = opens_with_version(&blocks, "ir");
+    let mut docs = vec![ir, wallet, keys, decimals, lease, provider, jobs, blocks];
     docs.extend(precise);
     docs.extend(counted);
     same_shape("ir", &docs);

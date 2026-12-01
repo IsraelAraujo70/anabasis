@@ -1,4 +1,4 @@
-# IR, version 13
+# IR, version 15
 
 The version is the `ir` field; when it goes up is in
 [`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
@@ -85,6 +85,34 @@ part each adapter supplies.
    recognized.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
+
+## What changed from v14, and why
+
+Code that joins again is written once (#115). These are additions: every
+v14 IR is a v15 IR with the version changed, and no corpus IR changed.
+
+1. **`block`** (`label`, `body`) and **`leave`** (`label`): a `leave`
+   inside a block goes on after it. The tree had no other way to write
+   two paths meeting again, so the extractor copied what follows into each
+   path: after an `if` whose two sides both go on and one may `return`,
+   and after a `try` whose catch may be taken, both the runs that take it
+   and the ones that do not. Each such `if` or `try` in a row doubled
+   what follows, and a callee inlined into a `try` multiplied again: on a
+   generated project with the shape of a real backend's queue consumers
+   (`.github/scripts/consumer-project.py`), one consumer was 857 MB of
+   IR; now it is 0.66 MB, growing linearly with the throw points.
+2. The extractor still copies where only one path gets what follows (an
+   `if` with a `return` on one side), so code without such joins keeps
+   its v14 IR. A `try` with a `return`, a `try` inside it or around it,
+   or a call inside it that needed a block, is written
+   `block [block [the body, each place an exception may come from leaving
+   to the catch; leave past the catch]; the catch]`: the body and the
+   catch once each.
+3. Both have `at` (and `via`), like every operation: a block's is where
+   the code that joins is, a `leave` reports its block's. A label names one block of its process, numbered in the order the
+   process opens them. A `leave` never leaves a loop or a transaction: an
+   exit from inside a loop body ends the iteration, and the block is left
+   from just after the loop (`if opaque [leave]`), the runs v14 gave it.
 
 ## What changed from v13, and why
 
@@ -614,6 +642,8 @@ tables below give the details.
 | `if` | `cond`, `then`, optional `else` | a branch | TypeScript `if`, `?:`, `&&`/`\|\|`, `switch` arms |
 | `for_each` | optional `source`, `bind`, `body` | a loop | TypeScript `for ... of` |
 | `throw` | | ends the run, rolling back the transactions it leaves | TypeScript `throw` |
+| `block` | `label`, `body` | its body; a `leave` of its label goes on after it. `at` is where the code that joins is: the function, the `try`, the loop or the labeled block | where two paths join after a `return` or a catch |
+| `leave` | `label` | goes on after the block around it with this label; never out of a loop or a transaction. `at` is its block's | `return`, `break`, `continue`, a catch taken |
 | `aggregate` | `entity`, `where`, optional `match`, optional `sum`, `bind` | reads how many rows match, or the total of `sum` over them | Prisma `count`, `aggregate({ _sum })` |
 | `havoc` | `entity` | anything may happen to rows of the entity | what the extractor cannot follow |
 | `ask` | `provider`, `row`, `bind` | asks a provider about one row; `bind` is its answer, or nothing. Not a statement | a call of a function `answers` links |
@@ -992,7 +1022,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 14,
+  "ir": 15,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -1099,7 +1129,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 14,
+  "ir": 15,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],

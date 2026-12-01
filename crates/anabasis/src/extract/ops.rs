@@ -115,10 +115,6 @@ pub enum IRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ICond {
     Opaque,
-    /// No exception reached the catch of a `try`: opaque, kept apart while
-    /// the run is extracted so an enclosing `try` finds where this one cut
-    /// the body short (`route_to_catch`).
-    Caught,
     Status {
         bind: BindId,
         negated: bool,
@@ -162,7 +158,7 @@ impl ICond {
 
     pub fn binds(&self, out: &mut Vec<BindId>) {
         match self {
-            ICond::Opaque | ICond::Caught => {}
+            ICond::Opaque => {}
             ICond::Status { bind, .. } | ICond::Matched(bind) | ICond::Some { list: bind, .. } => {
                 out.push(*bind)
             }
@@ -334,8 +330,20 @@ pub enum IOp {
         site: Site,
     },
     /// `return`, `break` or `continue`: leaves the frame, switch or loop
-    /// body with this id. Eliminated before the IR is emitted.
+    /// body with this id, or the `Block` with this label. Eliminated before
+    /// the IR is emitted, but for the ones a block takes.
     Exit(ExitId),
+    /// `body`, where `Exit(label)` goes on after the block: a join the
+    /// tree could only write by copying what follows into each way that
+    /// gets there (`eliminate_exits`, `route_to_catch`). Never around an
+    /// exit from inside a loop or a transaction.
+    /// `site`: where the code that joins is (the function, the `try`, the
+    /// loop, the labeled block), which its `leave`s report too.
+    Block {
+        label: ExitId,
+        site: Site,
+        body: Vec<IOp>,
+    },
 }
 
 impl IOp {
@@ -347,6 +355,7 @@ impl IOp {
                 then, otherwise, ..
             } => block_may_exit(then, target) || block_may_exit(otherwise, target),
             IOp::ForEach { body, .. } => block_may_exit(body, target),
+            IOp::Block { label, body, .. } => *label != target && block_may_exit(body, target),
             _ => false,
         }
     }
@@ -369,6 +378,9 @@ fn block_leaves(block: &[IOp], target: ExitId) -> bool {
                 return block_leaves(then, target) && block_leaves(otherwise, target);
             }
             IOp::ForEach { .. } if op.may_exit(target) => return false,
+            IOp::Block { label, body, .. } if op.may_exit(target) => {
+                return !block_may_exit(body, *label) && block_leaves(body, target);
+            }
             _ => {}
         }
     }
@@ -376,8 +388,108 @@ fn block_leaves(block: &[IOp], target: ExitId) -> bool {
 }
 
 /// Restructures `block` so that no `Exit(target)` is left: whatever follows
-/// a branch that may exit moves into the branches that do not.
-pub fn eliminate_exits(block: Vec<IOp>, target: ExitId) -> Vec<IOp> {
+/// a branch that may exit moves into the branches that do not. When that
+/// would copy it into two branches, it would be copied again for each such
+/// branch after them, the IR growing as the product (#115): the block is
+/// `Block(target)` then, its exits leaving it, written once.
+/// `site`: where the code `target` leaves is.
+pub fn eliminate_exits(block: Vec<IOp>, target: ExitId, site: &Site) -> Vec<IOp> {
+    if copies_tail(&[&block], target) {
+        return vec![IOp::Block {
+            label: target,
+            site: site.clone(),
+            body: lift_loop_exits(block, target),
+        }];
+    }
+    copy_tails(block, target)
+}
+
+/// Whether `copy_tails` on the concatenation of `parts` would copy what
+/// follows a branch into both of its sides, or meets a block it may leave
+/// through (whose exits it could not move).
+fn copies_tail(parts: &[&[IOp]], target: ExitId) -> bool {
+    for (i, part) in parts.iter().enumerate() {
+        for (j, op) in part.iter().enumerate() {
+            match op {
+                IOp::Exit(t) if *t == target => return false,
+                IOp::Throw { .. } => return false,
+                IOp::Block { .. } if op.may_exit(target) => return true,
+                IOp::If {
+                    then, otherwise, ..
+                } if op.may_exit(target) => {
+                    let mut tail: Vec<&[IOp]> = vec![&part[j + 1..]];
+                    tail.extend(&parts[i + 1..]);
+                    let follows = tail.iter().any(|p| !p.is_empty());
+                    let side = |branch: &[IOp]| {
+                        if block_leaves(branch, target) {
+                            (false, copies_tail(&[branch], target))
+                        } else {
+                            let mut all = vec![branch];
+                            all.extend(tail.iter().copied());
+                            (follows, copies_tail(&all, target))
+                        }
+                    };
+                    let (then_gets, then_copies) = side(then);
+                    let (otherwise_gets, otherwise_copies) = side(otherwise);
+                    return (then_gets && otherwise_gets) || then_copies || otherwise_copies;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Inside `Block(target)`: an exit from a loop body ends the iteration and
+/// the loop may stop after any iteration, so the block is left from just
+/// after the loop (the runs `copy_tails` gives it), never from inside.
+pub fn lift_loop_exits(ops: Vec<IOp>, target: ExitId) -> Vec<IOp> {
+    let mut out = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            IOp::ForEach {
+                source,
+                bind,
+                site,
+                body,
+            } if block_may_exit(&body, target) => {
+                out.push(IOp::ForEach {
+                    source,
+                    bind,
+                    body: eliminate_exits(body, target, &site),
+                    site: site.clone(),
+                });
+                out.push(IOp::If {
+                    cond: ICond::Opaque,
+                    site,
+                    then: vec![IOp::Exit(target)],
+                    otherwise: Vec::new(),
+                });
+            }
+            IOp::If {
+                cond,
+                site,
+                then,
+                otherwise,
+            } => out.push(IOp::If {
+                cond,
+                site,
+                then: lift_loop_exits(then, target),
+                otherwise: lift_loop_exits(otherwise, target),
+            }),
+            IOp::Block { label, site, body } => out.push(IOp::Block {
+                label,
+                site,
+                body: lift_loop_exits(body, target),
+            }),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// `eliminate_exits` by copying, where no branch gets the tail twice.
+fn copy_tails(block: Vec<IOp>, target: ExitId) -> Vec<IOp> {
     let mut out = Vec::with_capacity(block.len());
     let mut rest = block.into_iter();
     while let Some(op) = rest.next() {
@@ -407,8 +519,8 @@ pub fn eliminate_exits(block: Vec<IOp>, target: ExitId) -> Vec<IOp> {
                 out.push(IOp::If {
                     cond,
                     site,
-                    then: eliminate_exits(then, target),
-                    otherwise: eliminate_exits(otherwise, target),
+                    then: copy_tails(then, target),
+                    otherwise: copy_tails(otherwise, target),
                 });
                 return out;
             }
@@ -421,13 +533,13 @@ pub fn eliminate_exits(block: Vec<IOp>, target: ExitId) -> Vec<IOp> {
                 // An exit inside the loop ends this iteration; the loop may
                 // stop after any iteration anyway. What follows the loop runs
                 // only if no iteration exited, which the model cannot know.
-                let tail = eliminate_exits(rest.collect(), target);
+                let tail = copy_tails(rest.collect(), target);
                 let loop_site = site.clone();
                 out.push(IOp::ForEach {
                     source,
                     bind,
+                    body: eliminate_exits(body, target, &site),
                     site,
-                    body: eliminate_exits(body, target),
                 });
                 if !tail.is_empty() {
                     out.push(IOp::If {
@@ -453,7 +565,9 @@ pub fn has_havoc(ops: &[IOp]) -> bool {
         IOp::If {
             then, otherwise, ..
         } => has_havoc(then) || has_havoc(otherwise),
-        IOp::ForEach { body, .. } | IOp::Tx { body, .. } => has_havoc(body),
+        IOp::ForEach { body, .. } | IOp::Tx { body, .. } | IOp::Block { body, .. } => {
+            has_havoc(body)
+        }
         _ => false,
     })
 }
@@ -476,54 +590,50 @@ pub fn has_havoc(ops: &[IOp]) -> bool {
 /// a counted call keeps those after a rollback, which the catch could not
 /// see: `None`, and the caller keeps the whole `try` a havoc.
 ///
-/// Two ways to write it, with the same runs (#111). Each place the catch
-/// may be taken goes on to what follows the `try`. With no `return`,
-/// `break` or `continue` in the `try` or its catch, and no `try` around
-/// this one (`nested`) or inside it, that code stays once after the `try`,
-/// and the catch is copied to each place. Otherwise that code would be
-/// copied into each place, and again for each such `try` after this one or
-/// around it: the IR would grow as the product of their throw points. So
-/// the catch is written once, `if caught [the body, its throws taking the
-/// catch] else [the body cut short (`Router::stops`); the catch]`, and what
-/// follows is copied at most into the end of each branch and each `throw`.
-/// A `try` inside this one written so hands its exceptions to its own
-/// catch: its cut-short part is kept as it is, and this catch is taken
-/// from inside it before any statement of its body or of its catch, the
-/// same runs as cutting it short too.
+/// Two ways to write it, with the same runs. Each place the catch may be
+/// taken goes on to what follows the `try`. With no `return`, `break` or
+/// `continue` in the `try` or its catch, no `try` around this one
+/// (`nested`) and no block inside it (another `try`, a call whose exits
+/// took one), that code stays once after the `try`, and the catch is
+/// copied to each place (corpus case 99). Otherwise copying would multiply
+/// (#111, #115), so the body and the catch are written once:
+/// `Block(after) [Block(catch) [the body, each place leaving to the catch;
+/// leave to after]; the catch]`. A `try` inside this one written so hands
+/// its exceptions to its own catch; this catch is taken from inside it
+/// before any statement of its body or of its catch, the same runs as its
+/// own catch throwing at once.
 pub fn route_to_catch(
     body: Vec<IOp>,
     handler: &[IOp],
     site: &Site,
     after: ExitId,
+    catch: ExitId,
     nested: bool,
 ) -> Option<Vec<IOp>> {
-    /// Whether `ops` has a `return`, `break` or `continue`, or a `try`
-    /// written with `ICond::Caught`, outside transactions.
-    fn exits_or_caught(ops: &[IOp]) -> bool {
+    /// Whether `ops` has a `return`, `break` or `continue`, or a block,
+    /// outside transactions.
+    fn exits_or_blocks(ops: &[IOp]) -> bool {
         ops.iter().any(|op| match op {
-            IOp::Exit(_) => true,
+            IOp::Exit(_) | IOp::Block { .. } => true,
             IOp::If {
-                cond,
-                then,
-                otherwise,
-                ..
-            } => *cond == ICond::Caught || exits_or_caught(then) || exits_or_caught(otherwise),
-            IOp::ForEach { body, .. } => exits_or_caught(body),
+                then, otherwise, ..
+            } => exits_or_blocks(then) || exits_or_blocks(otherwise),
+            IOp::ForEach { body, .. } => exits_or_blocks(body),
             _ => false,
         })
     }
-    let once = nested || exits_or_caught(&body) || exits_or_caught(handler);
-    route(body, handler, site, after, once)
+    let once = nested || exits_or_blocks(&body) || exits_or_blocks(handler);
+    route(body, handler, site, after, once.then_some(catch))
 }
 
 /// `route_to_catch` with the catch at each place it may be taken, or
-/// (`once`) written once.
+/// (`catch` given) written once.
 fn route(
     body: Vec<IOp>,
     handler: &[IOp],
     site: &Site,
     after: ExitId,
-    once: bool,
+    catch: Option<ExitId>,
 ) -> Option<Vec<IOp>> {
     fn keeps_after_rollback(ops: &[IOp]) -> bool {
         ops.iter().any(|op| match op {
@@ -531,7 +641,9 @@ fn route(
             IOp::If {
                 then, otherwise, ..
             } => keeps_after_rollback(then) || keeps_after_rollback(otherwise),
-            IOp::ForEach { body, .. } | IOp::Tx { body, .. } => keeps_after_rollback(body),
+            IOp::ForEach { body, .. } | IOp::Tx { body, .. } | IOp::Block { body, .. } => {
+                keeps_after_rollback(body)
+            }
             _ => false,
         })
     }
@@ -542,7 +654,7 @@ fn route(
             IOp::If {
                 then, otherwise, ..
             } => rollback_kept(then) || rollback_kept(otherwise),
-            IOp::ForEach { body, .. } => rollback_kept(body),
+            IOp::ForEach { body, .. } | IOp::Block { body, .. } => rollback_kept(body),
             IOp::Tx { body, .. } => keeps_after_rollback(body),
             _ => false,
         })
@@ -561,46 +673,53 @@ fn route(
                     havocked(then, out, sites);
                     havocked(otherwise, out, sites);
                 }
-                IOp::ForEach { body, .. } | IOp::Tx { body, .. } => havocked(body, out, sites),
+                IOp::ForEach { body, .. } | IOp::Tx { body, .. } | IOp::Block { body, .. } => {
+                    havocked(body, out, sites)
+                }
                 _ => {}
             }
         }
     }
     struct Router<'h> {
+        /// The catch's operations, copied to each place; empty when it is
+        /// written once.
         handler: &'h [IOp],
         site: &'h Site,
-        after: ExitId,
+        /// Where a place goes after them: what follows the `try`, or the
+        /// catch written once.
+        to: ExitId,
     }
     impl Router<'_> {
-        /// The catch, then what follows the `try`.
+        /// The catch (copied, or left to), then what follows it.
         fn take(&self) -> Vec<IOp> {
             let mut ops = self.handler.to_vec();
-            ops.push(IOp::Exit(self.after));
+            ops.push(IOp::Exit(self.to));
             ops
         }
-        /// `if opaque [then]`, a place the catch may be taken.
-        fn place(&self, then: Vec<IOp>) -> IOp {
-            IOp::If {
-                cond: ICond::Opaque,
-                site: self.site.clone(),
-                then,
-                otherwise: Vec::new(),
-            }
-        }
+        /// One of the places `push_place` writes (at the catch's site, its
+        /// length), never an `if` of the code that happens to end the same.
         fn is_place(&self, op: &IOp) -> bool {
-            matches!(op, IOp::If { cond: ICond::Opaque, then, otherwise, .. }
-                if otherwise.is_empty() && matches!(then.last(), Some(IOp::Exit(t)) if *t == self.after))
+            matches!(op, IOp::If { cond: ICond::Opaque, site, then, otherwise }
+                if otherwise.is_empty()
+                    && site.at == self.site.at
+                    && then.len() == self.handler.len() + 1
+                    && matches!(then.last(), Some(IOp::Exit(t)) if *t == self.to))
         }
-        /// Where the catch may be taken before `op`, unless it may be just
-        /// before already.
-        fn push_place(&self, out: &mut Vec<IOp>, then: impl FnOnce() -> Vec<IOp>) {
+        /// `if opaque [take]` before `op`, unless it may be just before
+        /// already: a place the catch may be taken.
+        fn push_place(&self, out: &mut Vec<IOp>) {
             if !out.last().is_some_and(|op| self.is_place(op)) {
-                out.push(self.place(then()));
+                out.push(IOp::If {
+                    cond: ICond::Opaque,
+                    site: self.site.clone(),
+                    then: self.take(),
+                    otherwise: Vec::new(),
+                });
             }
         }
-        /// A transaction the catch leaves: `if opaque [its havocs; then]
+        /// A transaction the catch leaves: `if opaque [its havocs; take]
         /// else [the transaction]`, which takes the place before it.
-        fn rollback(&self, tx: IOp, then: Vec<IOp>) -> IOp {
+        fn rollback(&self, tx: IOp) -> IOp {
             let IOp::Tx { body, .. } = &tx else {
                 unreachable!("called on a transaction");
             };
@@ -611,7 +730,7 @@ fn route(
                 .into_iter()
                 .map(|(entity, site)| IOp::Havoc { entity, site })
                 .collect();
-            ops.extend(then);
+            ops.extend(self.take());
             IOp::If {
                 cond: ICond::Opaque,
                 site: self.site.clone(),
@@ -619,14 +738,17 @@ fn route(
                 otherwise: vec![tx],
             }
         }
-        /// The catch at each place it may be taken.
-        fn block(&self, ops: Vec<IOp>) -> Vec<IOp> {
+        /// The catch at each place it may be taken. `inner`: the labels of
+        /// the blocks around `ops` inside the `try`, whose exits stay in it.
+        fn block(&self, ops: Vec<IOp>, inner: &[ExitId]) -> Vec<IOp> {
             let mut out = Vec::with_capacity(ops.len() * 2);
             for op in ops {
                 match op {
                     IOp::Throw { .. } => out.extend(self.take()),
                     IOp::Exit(t) => {
-                        self.push_place(&mut out, || self.take());
+                        if !inner.contains(&t) {
+                            self.push_place(&mut out);
+                        }
                         out.push(IOp::Exit(t));
                     }
                     IOp::If {
@@ -637,8 +759,8 @@ fn route(
                     } => out.push(IOp::If {
                         cond,
                         site,
-                        then: self.block(then),
-                        otherwise: self.block(otherwise),
+                        then: self.block(then, inner),
+                        otherwise: self.block(otherwise, inner),
                     }),
                     IOp::ForEach {
                         source,
@@ -649,169 +771,77 @@ fn route(
                         source,
                         bind,
                         site,
-                        body: self.block(body),
+                        body: self.block(body, inner),
                     }),
+                    IOp::Block { label, site, body } => {
+                        let mut around = inner.to_vec();
+                        around.push(label);
+                        out.push(IOp::Block {
+                            label,
+                            site,
+                            body: self.block(body, &around),
+                        });
+                    }
                     tx @ IOp::Tx { .. } => {
                         if out.last().is_some_and(|op| self.is_place(op)) {
                             out.pop();
                         }
-                        out.push(self.rollback(tx, self.take()));
+                        out.push(self.rollback(tx));
                     }
                     other => {
-                        self.push_place(&mut out, || self.take());
+                        self.push_place(&mut out);
                         out.push(other);
                     }
                 }
             }
             out
         }
-        /// The runs with no exception: each `throw` takes the catch.
-        fn throws(&self, ops: Vec<IOp>) -> Vec<IOp> {
-            let mut out = Vec::with_capacity(ops.len());
-            for op in ops {
-                match op {
-                    IOp::Throw { .. } => out.extend(self.take()),
-                    IOp::If {
-                        cond,
-                        site,
-                        then,
-                        otherwise,
-                    } => out.push(IOp::If {
-                        cond,
-                        site,
-                        then: self.throws(then),
-                        otherwise: self.throws(otherwise),
-                    }),
-                    IOp::ForEach {
-                        source,
-                        bind,
-                        site,
-                        body,
-                    } => out.push(IOp::ForEach {
-                        source,
-                        bind,
-                        site,
-                        body: self.throws(body),
-                    }),
-                    other => out.push(other),
-                }
+        /// `block` on the whole body, the catch may be taken at its end too.
+        fn body(&self, ops: Vec<IOp>) -> Vec<IOp> {
+            let mut out = self.block(ops, &[]);
+            if !matches!(out.last(), Some(IOp::Exit(_))) {
+                self.push_place(&mut out);
             }
             out
-        }
-        /// The runs an exception cuts short, into `out`: `Exit(after)` at
-        /// each place it may come from. One that reaches a `return`,
-        /// `break` or `continue` is cut just before it, a run the catch
-        /// may take too; the run that leaves there is in `throws`.
-        /// `placed`: the last operation of `out` is such a place.
-        fn stops(&self, ops: Vec<IOp>, out: &mut Vec<IOp>, mut placed: bool) {
-            let stop = || vec![IOp::Exit(self.after)];
-            for op in ops {
-                match op {
-                    IOp::Throw { .. } | IOp::Exit(_) => {
-                        out.push(IOp::Exit(self.after));
-                        return;
-                    }
-                    IOp::If {
-                        cond: ICond::Caught,
-                        site,
-                        then,
-                        otherwise,
-                    } => {
-                        // A `try` inside: its cut-short part is the first
-                        // operation of its `else`, then its catch. This
-                        // catch may be taken just before it.
-                        if !placed {
-                            out.push(self.place(stop()));
-                        }
-                        let mut then_out = Vec::new();
-                        self.stops(then, &mut then_out, false);
-                        let mut rest = otherwise.into_iter();
-                        let mut otherwise_out: Vec<IOp> = rest.next().into_iter().collect();
-                        self.stops(rest.collect(), &mut otherwise_out, false);
-                        out.push(IOp::If {
-                            cond: ICond::Caught,
-                            site,
-                            then: then_out,
-                            otherwise: otherwise_out,
-                        });
-                    }
-                    IOp::If {
-                        cond,
-                        site,
-                        then,
-                        otherwise,
-                    } => {
-                        let mut then_out = Vec::new();
-                        self.stops(then, &mut then_out, false);
-                        let mut otherwise_out = Vec::new();
-                        self.stops(otherwise, &mut otherwise_out, false);
-                        out.push(IOp::If {
-                            cond,
-                            site,
-                            then: then_out,
-                            otherwise: otherwise_out,
-                        });
-                    }
-                    IOp::ForEach {
-                        source,
-                        bind,
-                        site,
-                        body,
-                    } => {
-                        let mut body_out = Vec::new();
-                        self.stops(body, &mut body_out, false);
-                        out.push(IOp::ForEach {
-                            source,
-                            bind,
-                            site,
-                            body: body_out,
-                        });
-                    }
-                    tx @ IOp::Tx { .. } => {
-                        // Its rollback takes the place just before it.
-                        if placed {
-                            out.pop();
-                        }
-                        out.push(self.rollback(tx, stop()));
-                    }
-                    other => {
-                        if !placed {
-                            out.push(self.place(stop()));
-                        }
-                        out.push(other);
-                    }
-                }
-                placed = false;
-            }
         }
     }
     if rollback_kept(&body) {
         return None;
     }
-    let router = Router {
-        handler,
-        site,
-        after,
+    let Some(catch) = catch else {
+        let router = Router {
+            handler,
+            site,
+            to: after,
+        };
+        return Some(eliminate_exits(router.body(body), after, site));
     };
-    if !once {
-        let mut out = router.block(body);
-        if !matches!(out.last(), Some(IOp::Exit(_))) {
-            router.push_place(&mut out, || router.take());
-        }
-        return Some(eliminate_exits(out, after));
+    let router = Router {
+        handler: &[],
+        site,
+        to: catch,
+    };
+    // The catch may be taken before anything, a test the body starts with
+    // included.
+    let mut cut = router.body(body);
+    if !cut.first().is_some_and(|op| router.is_place(op)) {
+        let mut first = Vec::new();
+        router.push_place(&mut first);
+        cut.splice(0..0, first);
     }
-    let then = eliminate_exits(router.throws(body.clone()), after);
-    // Cut short before anything; so the cut-short part is one operation.
-    let mut cut = vec![router.place(vec![IOp::Exit(after)])];
-    router.stops(body, &mut cut, true);
-    let mut otherwise = eliminate_exits(cut, after);
-    debug_assert_eq!(otherwise.len(), 1, "the place before the body may exit");
-    otherwise.extend(handler.iter().cloned());
-    Some(vec![IOp::If {
-        cond: ICond::Caught,
+    if !matches!(cut.last(), Some(IOp::Exit(_))) {
+        cut.push(IOp::Exit(after));
+    }
+    let mut ops = vec![IOp::Block {
+        label: catch,
         site: site.clone(),
-        then,
-        otherwise,
+        body: lift_loop_exits(cut, catch),
+    }];
+    ops.extend(handler.iter().cloned());
+    Some(vec![IOp::Block {
+        label: after,
+        site: site.clone(),
+        body: ops,
     }])
 }
 
@@ -964,12 +994,7 @@ mod tests {
             .map(|op| match op {
                 IOp::Havoc { entity, .. } => format!("h{entity}"),
                 IOp::Tx { body, .. } => format!("tx[{}]", show(body)),
-                IOp::If {
-                    cond: ICond::Caught,
-                    then,
-                    otherwise,
-                    ..
-                } => format!("caught[{}][{}]", show(then), show(otherwise)),
+                IOp::Block { label, body, .. } => format!("block{label}[{}]", show(body)),
                 IOp::If {
                     then, otherwise, ..
                 } => format!("if[{}][{}]", show(then), show(otherwise)),
@@ -983,7 +1008,7 @@ mod tests {
     }
 
     fn routed(body: Vec<IOp>, handler: Vec<IOp>) -> Option<String> {
-        route_to_catch(body, &handler, &site(), 99, false).map(|ops| show(&ops))
+        route_to_catch(body, &handler, &site(), 99, 97, false).map(|ops| show(&ops))
     }
 
     fn opaque(then: Vec<IOp>) -> IOp {
@@ -1051,8 +1076,9 @@ mod tests {
         );
     }
     /// A `return` in the `try` would copy what follows into each place the
-    /// catch may be taken (#111): the catch is written once, after the
-    /// body cut short, and the runs with no exception keep the `return`.
+    /// catch may be taken (#111): the body and the catch are written once,
+    /// each place leaving the body for the catch, the end of the body
+    /// leaving past it.
     #[test]
     fn a_return_in_the_try_writes_the_catch_once() {
         assert_eq!(
@@ -1061,25 +1087,37 @@ mod tests {
                 vec![havoc(1)]
             )
             .as_deref(),
-            Some("caught[h0 if[exit7][] h0][if[][h0 if[][if[][h0]]] h1]")
+            Some(
+                "block99[block97[if[exit97][] h0 if[if[exit97][] exit7][] if[exit97][] h0 \
+                 if[exit97][] exit99] h1]"
+            )
         );
     }
 
     /// So is a `try` inside another (`nested`) and the one around it: the
-    /// inner cut-short part is kept, and the outer catch is taken from
-    /// inside it before each statement of its body or of its catch.
+    /// outer catch is taken from inside the inner `try` before each
+    /// statement of its body or of its catch, and an exit to the inner
+    /// catch or past it stays inside.
     #[test]
-    fn a_try_inside_a_try_keeps_its_cut_short_part() {
-        let inner =
-            route_to_catch(vec![havoc(0)], &[havoc(1)], &site(), 98, true).expect("no transaction");
-        assert_eq!(show(&inner), "caught[h0][if[][h0] h1]");
+    fn a_try_inside_a_try_takes_the_outer_catch_inside_it() {
+        let inner = route_to_catch(vec![havoc(0)], &[havoc(1)], &site(), 98, 96, true)
+            .expect("no transaction");
+        assert_eq!(
+            show(&inner),
+            "block98[block96[if[exit96][] h0 if[exit96][] exit98] h1]"
+        );
         assert_eq!(
             routed(inner, vec![havoc(2)]).as_deref(),
-            Some("caught[caught[h0][if[][h0] h1]][if[][caught[if[][h0]][if[][h0] if[][h1]]] h2]")
+            Some(
+                "block99[block97[if[exit97][] block98[block96[if[exit96][] if[exit97][] h0 \
+                 if[exit96][] exit98] if[exit97][] h1] if[exit97][] exit99] h2]"
+            )
         );
     }
 
-    /// A throw in the runs with no exception takes the catch there.
+    /// A throw in the runs with no exception takes the catch there. The
+    /// catch may also be taken before the test the body starts with: what
+    /// the test narrows does not hold in the catch then.
     #[test]
     fn a_throw_beside_a_return_takes_the_catch() {
         assert_eq!(
@@ -1088,7 +1126,7 @@ mod tests {
                 vec![havoc(1)]
             )
             .as_deref(),
-            Some("caught[if[exit7][] h1][if[][if[][]] h1]")
+            Some("block99[block97[if[exit97][] if[if[exit97][] exit7][] exit97] h1]")
         );
     }
     type Run = (Vec<String>, Option<String>);
@@ -1115,6 +1153,18 @@ mod tests {
                             let mut all = done.clone();
                             all.extend(more);
                             if end.is_none() {
+                                next.insert((all, None));
+                            } else {
+                                ended.insert((all, end));
+                            }
+                        }
+                    }
+                    IOp::Block { label, body, .. } => {
+                        let leave = Some(format!("exit{label}"));
+                        for (more, end) in runs(body) {
+                            let mut all = done.clone();
+                            all.extend(more);
+                            if end.is_none() || end == leave {
                                 next.insert((all, None));
                             } else {
                                 ended.insert((all, end));
@@ -1237,8 +1287,8 @@ mod tests {
     fn both_ways_have_the_same_runs() {
         for body in bodies(3) {
             for handler in catches() {
-                let each = route(body.clone(), &handler, &site(), 99, false).expect("each");
-                let once = route(body.clone(), &handler, &site(), 99, true).expect("once");
+                let each = route(body.clone(), &handler, &site(), 99, None).expect("each");
+                let once = route(body.clone(), &handler, &site(), 99, Some(97)).expect("once");
                 if let Err(e) = same_runs(&runs_after(each), &runs_after(once)) {
                     panic!("body {} catch {}: {e}", show(&body), show(&handler));
                 }
@@ -1255,17 +1305,229 @@ mod tests {
                 for (before, after) in [(vec![], vec![]), (vec![call("s0")], vec![call("s1")])] {
                     let outer = |once: bool| {
                         let inside =
-                            route(inner.clone(), &handler, &site(), 98, once).expect("inner");
+                            route(inner.clone(), &handler, &site(), 98, once.then_some(96))
+                                .expect("inner");
                         let mut body = before.clone();
                         body.extend(inside);
                         body.extend(after.clone());
-                        route(body, &[call("c2")], &site(), 99, once).expect("outer")
+                        route(body, &[call("c2")], &site(), 99, once.then_some(97)).expect("outer")
                     };
                     if let Err(e) = same_runs(&runs_after(outer(false)), &runs_after(outer(true))) {
                         panic!("inner {} catch {}: {e}", show(&inner), show(&handler));
                     }
                 }
             }
+        }
+    }
+
+    /// Leaving a block is the same runs as copying what follows into each
+    /// branch that gets there (#115), on every body of up to 3 atoms with
+    /// something after it.
+    #[test]
+    fn a_block_has_the_runs_of_copying() {
+        for mut body in bodies(3) {
+            body.push(call("t9"));
+            let copied = runs(&copy_tails(body.clone(), 7));
+            let block = runs(&eliminate_exits(body.clone(), 7, &site()));
+            assert_eq!(copied, block, "body {}", show(&body));
+        }
+    }
+
+    fn size(ops: &[IOp]) -> usize {
+        ops.iter()
+            .map(|op| {
+                1 + match op {
+                    IOp::If {
+                        then, otherwise, ..
+                    } => size(then) + size(otherwise),
+                    IOp::ForEach { body, .. } | IOp::Tx { body, .. } | IOp::Block { body, .. } => {
+                        size(body)
+                    }
+                    _ => 0,
+                }
+            })
+            .sum()
+    }
+
+    /// A function of `tries` `try` blocks one after another, each with
+    /// `throws` statements, a `return` among them, and `inside` in the
+    /// middle of each (a call inlined there), its exits eliminated as
+    /// the interpreter does at the end of the function.
+    fn function(tries: usize, throws: usize, inside: &[IOp], ids: &mut ExitId) -> Vec<IOp> {
+        let frame = *ids;
+        *ids += 1;
+        let mut body = Vec::new();
+        for _ in 0..tries {
+            let mut block: Vec<IOp> = (0..throws).map(|_| havoc(0)).collect();
+            block.insert(throws / 2, opaque(vec![IOp::Exit(frame)]));
+            block.splice(throws / 2..throws / 2, inside.iter().cloned());
+            let (after, catch) = (*ids, *ids + 1);
+            *ids += 2;
+            body.extend(route_to_catch(block, &[havoc(1)], &site(), after, catch, false).unwrap());
+            body.push(havoc(0));
+        }
+        let ops = eliminate_exits(body, frame, &site());
+        assert!(well_formed(&ops, &[], usize::MAX), "{}", show(&ops));
+        ops
+    }
+
+    /// The IR of `try` blocks with a `return` grows linearly with their
+    /// throw points: one after another, and from a callee inlined in each
+    /// (#115). Copying grew as the product of each `try`'s ways out.
+    #[test]
+    fn tries_with_a_return_grow_linearly() {
+        let mut ids = 1000;
+        let unit = size(&function(1, 6, &[], &mut ids));
+        for tries in [2, 4, 8, 16] {
+            let ops = function(tries, 6, &[], &mut ids);
+            assert!(
+                size(&ops) <= unit * tries + 4,
+                "{tries} tries in a row: {} ops, one is {unit}",
+                size(&ops)
+            );
+        }
+        // A callee of `tries` such blocks inlined in the middle of each of
+        // a caller's `tries` blocks: the product of the throw points, not
+        // more.
+        let callee = function(3, 6, &[], &mut ids);
+        for tries in [1, 2, 4, 8] {
+            let ops = function(tries, 6, &callee, &mut ids);
+            assert!(
+                size(&ops) <= tries * (unit + 2 * size(&callee)) + 4,
+                "{tries} tries around a callee of {}: {} ops",
+                size(&callee),
+                size(&ops)
+            );
+        }
+    }
+
+    /// So with a `try` nested in a `try`, `depth` deep, each with a
+    /// `return`: the size grows with the depth times the throw points.
+    #[test]
+    fn nested_tries_grow_linearly() {
+        let nest = |depth: usize, ids: &mut ExitId| {
+            let frame = *ids;
+            *ids += 1;
+            let mut body = vec![havoc(0), opaque(vec![IOp::Exit(frame)]), havoc(0)];
+            for _ in 0..depth {
+                let (after, catch) = (*ids, *ids + 1);
+                *ids += 2;
+                let mut block = vec![havoc(0), opaque(vec![IOp::Exit(frame)])];
+                block.extend(body);
+                block.push(havoc(0));
+                body = route_to_catch(block, &[havoc(1)], &site(), after, catch, true).unwrap();
+            }
+            eliminate_exits(body, frame, &site())
+        };
+        let mut ids = 1000;
+        for depth in [1, 2, 4, 8, 16] {
+            let ops = nest(depth, &mut ids);
+            // Each level adds its own statements and one place per
+            // statement for each level around it.
+            assert!(
+                size(&ops) <= 12 * (depth + 1) * (depth + 1),
+                "depth {depth}: {} ops",
+                size(&ops)
+            );
+        }
+    }
+
+    /// Whether every exit in `ops` is inside a block of its label, and none
+    /// leaves a loop for a block around the loop. `open`: the labels of
+    /// the blocks around `ops`, innermost last; `in_loop`: how many of them
+    /// are inside the innermost loop around `ops`, counted from the end.
+    fn well_formed(ops: &[IOp], open: &[ExitId], in_loop: usize) -> bool {
+        ops.iter().all(|op| match op {
+            IOp::Exit(t) => open
+                .iter()
+                .rposition(|l| l == t)
+                .is_some_and(|i| i >= open.len() - in_loop.min(open.len())),
+            IOp::If {
+                then, otherwise, ..
+            } => well_formed(then, open, in_loop) && well_formed(otherwise, open, in_loop),
+            IOp::ForEach { body, .. } => well_formed(body, open, 0),
+            IOp::Block { label, body, .. } => {
+                let mut inner = open.to_vec();
+                inner.push(*label);
+                well_formed(body, &inner, in_loop.saturating_add(1))
+            }
+            _ => true,
+        })
+    }
+
+    /// `if (c) { s; if (d) return; s } else { s }; s`, `n` times in a row:
+    /// both sides of each `if` go on, so copying wrote what follows twice
+    /// per `if`, 2^n in all.
+    #[test]
+    fn branches_that_both_go_on_grow_linearly() {
+        let body = |n: usize| -> Vec<IOp> {
+            (0..n)
+                .flat_map(|_| {
+                    [
+                        IOp::If {
+                            cond: ICond::Opaque,
+                            site: site(),
+                            then: vec![call("s0"), opaque(vec![IOp::Exit(7)]), call("s1")],
+                            otherwise: vec![call("s2")],
+                        },
+                        call("s3"),
+                    ]
+                })
+                .collect()
+        };
+        for n in [1, 2, 4, 8, 16] {
+            let ops = eliminate_exits(body(n), 7, &site());
+            assert!(
+                well_formed(&ops, &[], usize::MAX),
+                "n = {n}: {}",
+                show(&ops)
+            );
+            assert!(size(&ops) <= 8 * n + 1, "n = {n}: {} ops", size(&ops));
+        }
+    }
+
+    /// An exit from inside a loop ends the iteration; the block is left
+    /// from after the loop, never from inside it (the model's loops have
+    /// one way out). Both for a `return` and for a catch taken inside.
+    #[test]
+    fn a_block_is_never_left_from_inside_a_loop() {
+        let lp = |body: Vec<IOp>| IOp::ForEach {
+            source: None,
+            bind: 0,
+            site: site(),
+            body,
+        };
+        let body = vec![
+            lp(vec![call("s0"), opaque(vec![IOp::Exit(7)]), call("s1")]),
+            IOp::If {
+                cond: ICond::Opaque,
+                site: site(),
+                then: vec![opaque(vec![IOp::Exit(7)]), call("s2")],
+                otherwise: vec![call("s3")],
+            },
+            call("s4"),
+        ];
+        let ops = eliminate_exits(body.clone(), 7, &site());
+        assert!(matches!(ops[..], [IOp::Block { .. }]), "{}", show(&ops));
+        assert!(well_formed(&ops, &[], usize::MAX), "{}", show(&ops));
+        let routed = route_to_catch(body, &[havoc(1)], &site(), 99, 97, false).unwrap();
+        let ops = eliminate_exits(routed, 7, &site());
+        assert!(well_formed(&ops, &[], usize::MAX), "{}", show(&ops));
+    }
+
+    /// An `if` of the code that ends in a `throw`, just before a
+    /// transaction, stays: only a place the router wrote gives way to the
+    /// transaction's rollback. In both forms.
+    #[test]
+    fn a_throwing_branch_before_a_transaction_stays() {
+        for tail in [vec![], vec![opaque(vec![IOp::Exit(7)])]] {
+            let mut body = vec![
+                opaque(vec![call("s0"), IOp::Throw { site: site() }]),
+                tx(vec![lock_key()]),
+            ];
+            body.extend(tail);
+            let routed = routed(body, vec![havoc(1)]).unwrap();
+            assert!(routed.contains("s0"), "{routed}");
         }
     }
 }

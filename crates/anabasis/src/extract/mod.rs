@@ -937,7 +937,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.exec_block(&body.statements);
         }
         self.settled = 0;
-        let ops = ops::eliminate_exits(std::mem::take(&mut self.block), exit);
+        let site = self.site(method.span);
+        let ops = ops::eliminate_exits(std::mem::take(&mut self.block), exit, &site);
         self.frames.clear();
         self.callback_outcome = None;
         let body = finalize::finalize(ops, &self.binds, &params, &self.ents);
@@ -1008,7 +1009,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             *v = "?".into();
                         }
                     }
-                    ir::Op::Transaction { body, .. } | ir::Op::ForEach { body, .. } => {
+                    ir::Op::Transaction { body, .. }
+                    | ir::Op::ForEach { body, .. }
+                    | ir::Op::Block { body, .. } => {
                         walk(body, models);
                     }
                     ir::Op::If {
@@ -1027,7 +1030,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     ir::Op::Claim { entity, .. } => {
                         out.insert(entity.clone());
                     }
-                    ir::Op::Transaction { body, .. } | ir::Op::ForEach { body, .. } => {
+                    ir::Op::Transaction { body, .. }
+                    | ir::Op::ForEach { body, .. }
+                    | ir::Op::Block { body, .. } => {
                         claimed(body, out);
                     }
                     ir::Op::If {
@@ -1220,6 +1225,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 | IOp::ForEach { .. }
                 | IOp::Throw { .. }
                 | IOp::Exit(_)
+                | IOp::Block { .. }
         ) {
             self.clock += 1;
         }
@@ -1589,9 +1595,9 @@ fn drop_moved_parent_locks(ops: &mut [ir::Op], ex: &Extractor<'_, '_>) {
                 drop_moved_parent_locks(then, ex);
                 drop_moved_parent_locks(otherwise, ex);
             }
-            ir::Op::Transaction { body, .. } | ir::Op::ForEach { body, .. } => {
-                drop_moved_parent_locks(body, ex)
-            }
+            ir::Op::Transaction { body, .. }
+            | ir::Op::ForEach { body, .. }
+            | ir::Op::Block { body, .. } => drop_moved_parent_locks(body, ex),
             _ => {}
         }
     }
@@ -1615,9 +1621,9 @@ fn keep_set_later(ops: &mut [ir::Op], ents: &[EntityInfo]) {
                 keep_set_later(then, ents);
                 keep_set_later(otherwise, ents);
             }
-            ir::Op::Transaction { body, .. } | ir::Op::ForEach { body, .. } => {
-                keep_set_later(body, ents)
-            }
+            ir::Op::Transaction { body, .. }
+            | ir::Op::ForEach { body, .. }
+            | ir::Op::Block { body, .. } => keep_set_later(body, ents),
             _ => {}
         }
     }
