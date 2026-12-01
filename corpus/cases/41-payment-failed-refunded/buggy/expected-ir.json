@@ -1,5 +1,5 @@
 {
-  "ir": 14,
+  "ir": 13,
   "entities": [
     {
       "name": "Payment",
@@ -160,38 +160,7 @@
     {
       "name": "failed-payment-is-refunded",
       "entity": "Payment",
-      "at": "anabasis.promises.ts:7:1",
-      "holds": {
-        "or": [
-          {
-            "cmp": [
-              {
-                "field": "status"
-              },
-              "!=",
-              "FAILED"
-            ]
-          },
-          {
-            "cmp": [
-              {
-                "count": {
-                  "entity": "Refund",
-                  "field": "paymentId"
-                }
-              },
-              ">=",
-              1
-            ]
-          }
-        ]
-      }
-    },
-    {
-      "name": "failed-payment-gets-refunded",
-      "entity": "Payment",
-      "kind": "eventually",
-      "at": "anabasis.promises.ts:15:1",
+      "at": "anabasis.promises.ts:9:1",
       "holds": {
         "or": [
           {

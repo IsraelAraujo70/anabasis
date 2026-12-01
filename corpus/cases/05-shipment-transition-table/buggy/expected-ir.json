@@ -1,5 +1,5 @@
 {
-  "ir": 14,
+  "ir": 13,
   "entities": [
     { "name": "Shipment", "status": {"field": "status", "enum": "ShipmentStatus", "at": "prisma/schema.prisma:23:3"},
       "default": "LABEL_CREATED", "terminal": ["DELIVERED", "RETURNED", "LOST"], "generated": ["id"],

@@ -37,19 +37,6 @@ export declare function promise<Row>(name: string, holds: (row: Row, other: Row)
 export declare function step<Row>(name: string, holds: (before: Row, after: Row) => boolean): void;
 
 /**
- * A row of `Row` that breaks `holds` keeps it again later: a run that left
- * it broken, or died halfway (a crash, a lost connection), is repaired by
- * what runs after it. Every run in progress keeps taking steps until it
- * ends or dies, at most one run dies, and every cron keeps firing; nothing
- * else has to start (a request, a message): `eventually<Payment>(
- * 'failed-payment-gets-refunded', (p) => p.status !== PaymentStatus.FAILED ||
- * rows<Refund>((r) => r.paymentId === p.id).count() >= 1)`. The same
- * expressions as a `promise` over one row. A `promise` says the row never
- * breaks; this says it does not stay broken.
- */
-export declare function eventually<Row>(name: string, holds: (row: Row) => boolean): void;
-
-/**
  * Treat what `fn` returns as any value: `cut(PricingService.prototype.quote)`.
  * Its statements are still followed; the reads that only fed its result leave
  * the model, which gets smaller and less precise.

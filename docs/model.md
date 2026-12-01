@@ -803,55 +803,40 @@ runs.
 
 ## Promises about what happens later
 
-`eventually<Row>(name, (r) => holds)` (#26) asks that a row which breaks
-`holds` does not stay broken: on the committed row, `!holds ~> holds`. It
-reads the same expressions as a `promise` over one row. A `promise` says
-the row never breaks; `eventually` allows it to break and asks that what
-runs afterwards repairs it. Its model is the one a `promise` gets, with
-three changes, and the checker checks a temporal property instead of an
-event.
+"A failed payment ends up refunded" is a liveness promise: it speaks of a
+later moment. everystate and TLC both check liveness (a `PROPERTY` under
+fairness), and #26 built such a form, `eventually`, to find out what it
+can say here. Under the contract it says nothing a `promise` does not, so
+it is not part of anabasis; this section says why, and what would change
+that.
 
-- **A run may die.** At every statement a run stops at, it may die instead
-  of running it (a crash, a lost connection, a statement failing for a
-  reason the code does not show): its transaction rolls back, its locks go,
-  and its instance is idle again; what it committed stays. The report
-  shows the step as "dies before this statement". At most one run dies per
-  behaviour (`dead`, `MAX_DEATHS`): with no bound, a run that repairs the
-  row could die every time, and no row that ever breaks would be repaired.
-  Like the instance bound, a pass holds within it.
-- **Runs in progress keep going.** Every run that started takes steps
-  until it ends or dies (weak fairness on each run's steps from a statement
-  node, its death included). A run cannot stall halfway forever, but it may
-  wait on a lock for as long as the holder keeps it.
-- **Crons keep firing.** A cron starts again and again, and now and then
-  takes each way its code allows to start (weak fairness on each of its
-  start actions: the row it reads, or a miss). Nothing else has to start:
-  no request, message or webhook is assumed to come, so a repair behind one
-  repairs nothing here. Redelivery and retries come with the declared
-  assumptions of providers and outboxes.
+- **A run may die between any two statements** (a crash, a lost
+  connection): what it committed stays, the rest rolls back. A model that
+  leaves this out passes code a crash breaks (corpus case
+  `41-payment-failed-refunded`: FAILED and the refund in two autocommit
+  statements; the scenario kills the run between them on Postgres). So a
+  liveness model must let runs die.
+- **Nothing has to start a run.** No request, message or webhook is
+  promised by the code. Then, from any state whose committed row breaks
+  the promise, the runs in progress may die and nothing else runs: the row
+  stays broken. A liveness promise is violated exactly when a committed row
+  can break it, which is what a `promise` checks.
+- **Assuming that crons keep firing does not help yet.** A repair is
+  certain in the model only when it is a create: every write and read may
+  miss its row (a filter the IR dropped), and a row named by a value the
+  extractor could not name may be another one. So a fair cron may always
+  take the path that misses. Assuming it takes each path now and then
+  forces branches the code may never take, which breaks the contract (seen
+  in review). A "no run in progress" invariant (quiescence) has the same
+  verdicts as a `promise` too, for the first reason.
 
-The temporal property is not an event, so it does not go through the loop
-that reruns the checker: first the loop runs as for any promise (the
-events of values that leave the range), then one more run checks the
-property, with symmetry off (TLC warns that symmetry can hide liveness
-violations). It finds one behaviour that breaks it, if any, as a lasso: the
-steps to a state, then either nothing more (every run idle) or a cycle back
-to an earlier state. The violation is placed at the step into the state
-the behaviour stays in or loops back to, and the report ends the steps
-with what happens forever after. everystate prints the lasso with its last
-state equal to an earlier one, TLC as "Back to state N" or "Stuttering";
-both are read to the same trace.
-
-Why there is no form "holds whenever no run is in progress" (quiescence):
-with the death step it says the same as a `promise`. From any state whose
-committed row breaks `holds`, every run in progress may die, and a death
-rolls back only what is uncommitted, so a state with no run in progress and
-the same committed row is reachable. Without the death step it would pass
-code a crash breaks, which the contract forbids. Corpus case
-`41-payment-failed-refunded` has both promises on the same expression: the
-`promise` is violated at the first of two autocommit writes, the
-`eventually` where the run dies before the second, and the transaction of
-the fixed twin passes both.
+So the liveness promise anabasis checks is a `promise` on the committed
+row: it holds only when no crash between statements can leave the row
+broken, which is what a fix such as case 41's transaction gives. A form
+that credits repairs needs certain repairs first: reads and writes whose
+whole filter the IR keeps that find the row exactly when it matches, in
+models of one row, and declared retries and redelivery (providers, the
+outbox) with their fairness. That is the follow-up issue.
 
 ## Refinement
 
@@ -1139,12 +1124,6 @@ query was given, so a run on a sibling row can look like it locked this one.
 
 Where the model says more than the code does (false alarms):
 
-- In an `eventually` promise's model, a loop may run forever, a run may
-  wait forever for a lock another run holds only while it keeps looping,
-  and a row a cron reads through a filter the IR dropped may be missed
-  every time but for the fairness of each start: a repair the code makes
-  in finitely many steps can look like one that never comes.
-
 - Promises are checked when a write lands, not when its transaction commits:
   a write that is then rolled back, or overwritten by the same transaction,
   is still checked.
@@ -1209,11 +1188,6 @@ Where the model says more than the code does (false alarms):
   honest, and an honest answer may be nothing at any time.
 
 Where the model may say less (a pass that is not a proof):
-
-- An `eventually` promise holds within one death per behaviour, and
-  assumes crons keep firing and take, now and then, each way they may
-  start: a cron that stops, or a filter that keeps a row out of its reach
-  for good, is outside the model.
 
 - A decimal model follows values on the column's grid only: an input with
   more places, rounded by the database on write, is not followed (the

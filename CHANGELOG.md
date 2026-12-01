@@ -7,21 +7,17 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
-### v1.x, promises about what happens later (#26)
-
-**Formats**
-
-- IR **v14** (on top of #40's v13): a promise's `kind` may be
-  `eventually`. See [`ir.md`](docs/ir.md#what-changed-from-v13-and-why).
+### v1.x, liveness promises (#26)
 
 **Added**
 
-- `eventually<Model>(name, (r) => ...)` in promises: a row that breaks the
-  expression keeps it again later. Its model lets a run die before any
-  statement (at most one per behaviour), keeps every run in progress going
-  and every cron firing, and is checked as a temporal property on
-  everystate and TLC, with the lasso in the report. Corpus case
-  `41-payment-failed-refunded`.
+- Corpus case `41-payment-failed-refunded`: FAILED and its refund in two
+  autocommit statements; the scenario kills the run between them on
+  Postgres (`Pause.crash()` in the harness) and the provider's redelivery
+  cannot repair it. No format changed.
+- Liveness promises answered in [`model.md`](docs/model.md#promises-about-what-happens-later):
+  with runs that may die and nothing that has to start, they are
+  `promise`s on the committed row.
 
 ### v1.x, locks on a parent row (#36)
 

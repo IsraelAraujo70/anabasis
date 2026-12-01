@@ -102,7 +102,8 @@ describe('the run that declines a payment dies between its two writes', () => {
   });
 });
 
-// M5: both traces conform to their own twin's models; the buggy run, read
+// M5: both traces conform to their own twin's models (the promise counts
+// related rows, which conform does not check yet); the buggy run, read
 // against the fixed twin's model, has writes the fixed IR files elsewhere
-// (inside the transaction). Needs the promise forms of #26 in the binary.
+// (inside the transaction).
 it('the traces conform to the models', () => expectConformance(CASE, 'outside'));

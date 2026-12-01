@@ -245,8 +245,6 @@ pub struct Proc {
     /// Fields of the local record besides `pc`.
     pub fields: Vec<Field>,
     pub actions: Vec<Action>,
-    /// A cron: in an `eventually` promise's model, it keeps firing.
-    pub cron: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -586,11 +584,6 @@ pub enum Micro {
     },
     /// The run throws here (after rolling back, when in a transaction).
     Throw,
-    /// The run dies here, before the step's statement runs (a crash, a lost
-    /// connection, a statement failing for a reason the code does not
-    /// show), after rolling back its transaction: only in the models of
-    /// promises whose kind lets runs die (#26).
-    Die,
 }
 
 /// Where a provider's word comes from.
@@ -1094,7 +1087,6 @@ fn compile_with(
         counters: &counters,
         children: &children,
         outbox: outbox.as_ref(),
-        deaths: promise.as_ref().is_some_and(|p| p.kind.runs_may_die()),
     };
     for (i, process) in ir.processes.iter().enumerate() {
         let mut c = ProcCompiler::new(ir, entity, &states, &mut keys, &mut shared, &mutable, mode);
@@ -1433,8 +1425,6 @@ struct Mode<'m> {
     /// the foreign key naming the tracked row, the field that references,
     /// its unique fields, and the filters of the consumers fed by it.
     outbox: Option<&'m Outbox>,
-    /// A run may die at every statement it stops at (#26).
-    deaths: bool,
 }
 
 /// An outbox the model holds messages of.
@@ -4349,20 +4339,6 @@ impl<'m> ProcCompiler<'m> {
                     steps.push((Some(t), *stmt, micro, to));
                 }
             }
-            // The run may die before this statement: whatever it left
-            // uncommitted rolls back, and its instance is free. Dying before
-            // the first statement is not having started.
-            if self.mode.deaths {
-                let mut micro = Vec::new();
-                if self.stmts[*stmt].in_tx {
-                    micro.push(Micro::TxEnd {
-                        atomic: self.stmts[*stmt].atomic,
-                        commit: false,
-                    });
-                }
-                micro.push(Micro::Die);
-                steps.push((Some(t), *stmt, micro, None));
-            }
         }
         // The local record holds only the fields some step reads.
         let mut used = BTreeSet::new();
@@ -4572,7 +4548,6 @@ impl<'m> ProcCompiler<'m> {
             stmts: self.stmts,
             fields,
             actions,
-            cron: matches!(process.trigger, crate::ir::Trigger::Cron { .. }),
         })
     }
 }

@@ -613,12 +613,6 @@ pub fn promise_report(
     elapsed: Duration,
 ) -> UserReport {
     let mut notes = Vec::new();
-    if promise.kind == crate::ir::PromiseKind::Eventually {
-        notes.push(format!(
-            "checked over behaviours that go on forever, in which at most {} run dies (before any statement it stops at), every run in progress keeps taking steps, and every cron keeps firing; nothing else has to start a run",
-            super::tla::MAX_DEATHS
-        ));
-    }
     if !model.starts_absent {
         notes.push(format!(
             "nothing in the code creates {}: the row may start with any values that keep the promise",
@@ -661,31 +655,11 @@ pub fn promise_report(
             EventKind::Promise => {
                 findings
                     .entry(found.event.at.clone())
-                    .or_insert_with(|| {
-                        let mut trace = translate(model, &found.trace, "-");
-                        // An `eventually` counterexample goes on forever.
-                        if let Some(lasso) = found.lasso {
-                            trace.push(Step {
-                                process: "(then)".into(),
-                                run: 0,
-                                at: Loc {
-                                    file: "-".into(),
-                                    line: 0,
-                                    column: 0,
-                                },
-                                via: vec![],
-                                what: match lasso {
-                                    None => "no run in progress takes another step, and none has to start: the row stays as it is".into(),
-                                    Some(i) => format!("the runs repeat what they did from the state after step {i} forever, and the row never keeps the promise again"),
-                                },
-                            });
-                        }
-                        UserFinding {
-                            at: parse_loc(&found.event.at),
-                            function: None,
-                            baseline: None,
-                            trace,
-                        }
+                    .or_insert_with(|| UserFinding {
+                        at: parse_loc(&found.event.at),
+                        function: None,
+                        baseline: None,
+                        trace: translate(model, &found.trace, "-"),
                     });
             }
             EventKind::Bound if found.event.from == "messages" => {
@@ -1042,26 +1016,6 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
             continue;
         };
         let stmt = &proc.stmts[action.stmt];
-        // A run that dies before this statement (#26).
-        if action.micro.iter().any(|m| matches!(m, Micro::Die)) {
-            let rolled_back = action
-                .micro
-                .iter()
-                .any(|m| matches!(m, Micro::TxEnd { commit: false, .. }));
-            let what = if rolled_back {
-                "dies before this statement (a crash, a lost connection): its transaction rolls back"
-            } else {
-                "dies before this statement (a crash, a lost connection)"
-            };
-            steps.push(Step {
-                process: proc.id.clone(),
-                run: k,
-                at: stmt.at.clone(),
-                via: stmt.via.clone(),
-                what: what.into(),
-            });
-            continue;
-        }
         let outcome = action.micro.iter().find_map(|m| match m {
             Micro::Run { outcome, .. } => Some(*outcome),
             _ => None,

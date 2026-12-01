@@ -1,8 +1,7 @@
 # What `anabasis check` must report for this project. The corpus tests check
 # every `line` and `snippet` against the source, so they cannot drift.
-# `[user.*]` are the promises of anabasis.promises.ts. An `eventually`
-# violation is placed at the step into the state the behaviour stays in: here,
-# the run dying before the refund's create.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
 
 uncovered = []
 
@@ -25,5 +24,3 @@ why = "No transition table is declared."
 [user.failed-payment-is-refunded]
 verdict = "holds"
 
-[user.failed-payment-gets-refunded]
-verdict = "holds"

@@ -430,44 +430,10 @@ neutral domain.
 - Outbox causality and external calls as events (#45, with #22); time and
   leases (#46, done).
 - A baseline of known findings, so CI fails only on new ones (#47).
-- Promises about what happens later: a row that breaks a promise does not
-  stay broken (#26).
-
-#### Promises about what happens later (#26)
-
-Status: done, in review. One form, `eventually<Row>(name, (r) => holds)`:
-a row that breaks `holds` does not stay broken ([how](model.md#promises-about-what-happens-later)).
-The quiescence form planned in phase A was dropped: with runs that may die,
-it says what a `promise` says (decision in `plan.md` and on #33).
-
-- A run may die before any statement it stops at (at most one per
-  behaviour): its transaction rolls back, what it committed stays.
-- Every run in progress keeps taking steps; every cron keeps firing, and
-  takes each way it may start now and then; nothing else has to start.
-- Checked as a TLA+ property after the usual event loop, on everystate and
-  TLC, with symmetry off; the report shows the lasso.
-
-Corpus case `41-payment-failed-refunded`: when the provider declines,
-`decline` writes FAILED and creates a `Refund`. Buggy: two autocommit
-statements; fixed: one transaction. The scenario kills the run right after
-the FAILED write on Postgres, then redelivers the event: the buggy twin
-stays FAILED with no refund for good, the fixed twin rolled back and then
-refunds. `failed-payment-is-refunded` (a `promise`) is violated at the
-FAILED write, `failed-payment-gets-refunded` (`eventually`) where the run
-dies before the refund; the fixed twin passes both, with the same verdicts
-and state counts on everystate and TLC.
-
-Done when (met):
-
-- `eventually` is accepted in `anabasis.promises.ts` with the expressions
-  of a `promise` over one row, and `anabasis init` declares it; IR v14.
-- Case 41 gives its verdicts on both checkers, and every other case keeps
-  its verdicts and state counts (the death step exists only in these
-  models).
-- Hand-written-IR tests in `tests/model.rs`, each seen failing with its
-  rule mutated: the death step, the rollback of a death, fairness on runs
-  in progress, fairness on a cron's starts, the bound on deaths, and no
-  fairness on other starts.
+- Liveness promises (#26): answered, they are `promise`s on the committed
+  row until repairs can be certain ([why](model.md#promises-about-what-happens-later));
+  corpus case `41-payment-failed-refunded` kills a run between two
+  autocommit writes on Postgres.
 
 Done when: every issue of the milestone is closed, the corpus stays at zero
 false alarms, and everystate and TLC agree on every model.
@@ -1187,9 +1153,10 @@ Each needs a corpus case and its own plan before work starts.
 
 - Refinement against a spec of intent: a person writes a small spec; the
   checker proves every behaviour of the extracted model is allowed by it.
-- Fairness for runs that have not started ("the reconciliation cron fires
-  again", "the provider redelivers"), so `eventually` can speak of recovery
-  by a later run; with #45's declared assumptions.
+- Liveness promises that credit repairs ("a PENDING payment is eventually
+  settled or failed" by a reconciler): need certain repairs first, exact
+  reads and writes in one-row models and declared retries
+  ([why](model.md#promises-about-what-happens-later)).
 
 ## Open questions for the maintainer
 

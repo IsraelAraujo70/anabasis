@@ -189,8 +189,7 @@ fn user_promises_in_expected_toml_are_the_ones_the_project_declares() {
     for project in &projects {
         let file = project.dir.join("anabasis.promises.ts");
         let text = fs::read_to_string(&file).unwrap_or_default();
-        // `promise<M>('name', ...)`, `step<M>('name', ...)` and
-        // `eventually<M>('name', ...)` declare `name`
+        // `promise<M>('name', ...)` and `step<M>('name', ...)` declare `name`
         // (written on the next line when the call is split); `lease<M>('name',
         // ...)` declares the two promises of a lease.
         let joined = text.replace(">(\n", ">(");
@@ -201,7 +200,6 @@ fn user_promises_in_expected_toml_are_the_ones_the_project_declares() {
                 let (rest, suffixes): (_, &[&str]) = match line
                     .strip_prefix("promise<")
                     .or_else(|| line.strip_prefix("step<"))
-                    .or_else(|| line.strip_prefix("eventually<"))
                 {
                     Some(rest) => (Some(rest), &[""]),
                     None => (line.strip_prefix("lease<"), &["/after-expiry", "/fenced"]),

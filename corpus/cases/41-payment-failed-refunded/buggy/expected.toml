@@ -1,8 +1,7 @@
 # What `anabasis check` must report for this project. The corpus tests check
 # every `line` and `snippet` against the source, so they cannot drift.
-# `[user.*]` are the promises of anabasis.promises.ts. An `eventually`
-# violation is placed at the step into the state the behaviour stays in: here,
-# the run dying before the refund's create.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
 
 uncovered = []
 
@@ -31,11 +30,3 @@ file = "src/payments/payments.service.ts"
 line = 23
 snippet = "const failed = await this.prisma.payment.updateMany({"
 
-[user.failed-payment-gets-refunded]
-verdict = "violated"
-why = """
-A run that dies between the two writes (a crash, a lost connection, a failed insert) leaves a FAILED payment with no refund, and nothing repairs it: a redelivered `payment.declined` no longer matches PENDING, and no cron sweeps failed payments."""
-[[user.failed-payment-gets-refunded.at]]
-file = "src/payments/payments.service.ts"
-line = 28
-snippet = "await this.prisma.refund.create({ data: { paymentId: id } });"
