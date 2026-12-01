@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -388,6 +388,25 @@ pub enum Op {
     Ask {
         provider: String,
         row: Row,
+        bind: String,
+        at: Loc,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        via: Vec<Loc>,
+    },
+    /// `count` or `sum` over the rows of `entity` the filter matches: the
+    /// number of rows, or the total of `sum` over them (0 when none match).
+    /// `bind` names the number. Only reads: no lock, no row named.
+    Aggregate {
+        entity: String,
+        #[serde(rename = "where")]
+        filter: Where,
+        /// What the filter says about tracked fields and relations: every
+        /// one must hold for a row to count.
+        #[serde(default, rename = "match", skip_serializing_if = "Vec::is_empty")]
+        matches: Vec<FieldCmp>,
+        /// The field it totals; absent for a count.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sum: Option<String>,
         bind: String,
         at: Loc,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1203,6 +1222,41 @@ pub enum Rule {
 }
 
 impl UserPromise {
+    /// The fields of `entity` the promise reads: its own row's, when it is
+    /// a promise on `entity`, and those of the related rows of `entity` it
+    /// counts or sums.
+    pub fn fields_of(&self, entity: &str, out: &mut std::collections::BTreeSet<String>) {
+        if self.entity == entity {
+            self.fields(out);
+        }
+        // A promise whose model rewrites its related rows reads their keys
+        // and the fields its terms test or total. (A plain count is read
+        // through the counted keys alone.)
+        if self.rewrites_related() {
+            for r in self.related() {
+                if r.entity == entity {
+                    r.fields(out);
+                }
+            }
+        }
+    }
+
+    /// Its model is built on the IR rewritten for its related rows: some
+    /// term filters or totals them (`check::related`). A promise with plain
+    /// counts only is checked with the counts of #45.
+    pub fn rewrites_related(&self) -> bool {
+        self.related().iter().any(|r| r.rewritten())
+    }
+
+    /// The related-rows terms of the promise.
+    pub fn related(&self) -> Vec<&RelatedRows> {
+        let mut out = Vec::new();
+        if let Rule::Holds(e) = &self.rule {
+            e.related(&mut out);
+        }
+        out
+    }
+
     /// Every field the promise is about: those `holds` names, or the
     /// lease's time field.
     pub fn fields(&self, out: &mut std::collections::BTreeSet<String>) {
@@ -1436,10 +1490,15 @@ pub enum Term {
         dec: Dec,
     },
     State(String),
-    /// `rows<Child>((c) => c.field === p.id).count()`: how many committed
-    /// rows of `entity` have the promise row's id in `field`.
+    /// `rows<Child>((c) => c.field === p.id && ...).count()`: how many
+    /// committed rows of `entity` are tied to the promise's row and pass
+    /// `where`.
     Count {
-        count: Children,
+        count: RelatedRows,
+    },
+    /// `rows<Child>(...).sum((c) => c.of)`: the total of `of` over them.
+    Sum {
+        sum: RelatedRows,
     },
     /// `calls(Client.prototype.fn, (c) => c.arg === p.id && ...)`: how many
     /// calls to a function named the promise's row in an argument field.
@@ -1448,12 +1507,46 @@ pub enum Term {
     },
 }
 
-/// The rows of another entity tied to the promise's row by a foreign key.
+/// The rows of another entity tied to the promise's row: those whose
+/// foreign key `field` holds the row's id, and that pass `where`, a test of
+/// their status and enum fields (absent: all of them). `of`, for a sum: the
+/// integer field it totals.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Children {
+pub struct RelatedRows {
     pub entity: String,
     pub field: String,
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Box<Expr>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<String>,
+}
+
+impl RelatedRows {
+    /// A count of every row tied by `field`.
+    pub fn all(entity: String, field: String) -> RelatedRows {
+        RelatedRows {
+            entity,
+            field,
+            filter: None,
+            of: None,
+        }
+    }
+
+    /// The fields of the related entity it reads.
+    pub fn fields(&self, out: &mut std::collections::BTreeSet<String>) {
+        out.insert(self.field.clone());
+        out.extend(self.of.iter().cloned());
+        if let Some(f) = &self.filter {
+            f.fields(out);
+        }
+    }
+
+    /// More than a count of every row tied by the key: the model of a
+    /// promise over it rewrites the related rows (`check::related`).
+    pub fn rewritten(&self) -> bool {
+        self.filter.is_some() || self.of.is_some()
+    }
 }
 
 /// The calls to `target` whose argument field `row` holds the promise row's
@@ -1603,6 +1696,22 @@ impl Expr {
             Expr::Outcome { .. } => {}
             Expr::Not(e) | Expr::Ever(e) => e.fields(out),
             Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| e.fields(out)),
+        }
+    }
+
+    /// Every related-rows term (count or sum) of the expression, in order.
+    pub fn related<'e>(&'e self, out: &mut Vec<&'e RelatedRows>) {
+        match self {
+            Expr::Cmp { left, right, .. } => {
+                for t in [left, right] {
+                    if let Term::Count { count: r } | Term::Sum { sum: r } = t {
+                        out.push(r);
+                    }
+                }
+            }
+            Expr::Outcome { .. } => {}
+            Expr::Not(e) | Expr::Ever(e) => e.related(out),
+            Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| e.related(out)),
         }
     }
 

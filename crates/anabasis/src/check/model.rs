@@ -275,6 +275,9 @@ pub enum FieldKind {
     /// What a provider said: an answer to a call, or the outcome a callback
     /// carries. One of its outcomes, `NOTHING` or `OTHER_OUTCOME`.
     Outcome,
+    /// What the run's transaction has added to a number of related rows and
+    /// not committed yet.
+    Delta,
     /// Which message of the outbox a delivered run got.
     Msg,
     /// Rows a run created in its open transaction, counted when it commits.
@@ -425,6 +428,9 @@ pub enum StmtKind {
         exact: bool,
         /// Several rows: the row it finds is none of the model's.
         other: bool,
+        /// Stands for a count or a sum of related rows: it reads the numbers
+        /// with the run's pending changes, and a miss says nothing.
+        rewritten: bool,
     },
     ReadMany {
         field: Option<String>,
@@ -449,6 +455,10 @@ pub enum StmtKind {
         throws: bool,
         bulk: bool,
         slot: Option<String>,
+        /// Stands for a statement on related rows: it takes no lock on the
+        /// row, in a transaction its changes are the run's until it commits,
+        /// and a miss says nothing about what the code's statement matched.
+        rewritten: bool,
     },
     LockRow {
         slot: Option<String>,
@@ -756,6 +766,21 @@ fn compile_with(
     step: i64,
     named_only: bool,
 ) -> Model {
+    // A promise over related rows: its model is the one of the IR rewritten
+    // so that the related rows are numbers on the promise's row.
+    let lowered;
+    let (ir, entity, target, rewritten) = match target {
+        Target::Promise(p) if p.rewrites_related() => {
+            lowered = super::related::lower(ir, entity, p);
+            (
+                &lowered.ir,
+                &lowered.entity,
+                Target::Promise(&lowered.promise),
+                &lowered.related,
+            )
+        }
+        _ => (ir, entity, target, &EMPTY),
+    };
     let status_field = entity.status.as_ref().map(|s| s.field.clone());
     // A project with a decimal field has Decimal.js values in its code,
     // which may be NaN whatever the promise names (an input tested with
@@ -800,7 +825,12 @@ fn compile_with(
                 .map(|f| f.name.clone())
                 .collect();
             let nums = tracked.iter().map(|f| f.name.clone()).collect();
-            let status_field = status_field.clone().filter(|f| named.contains(f));
+            // The related rows' numbers move with writes the parent's status
+            // decides (a reversal only when the payment left PENDING): such
+            // a model keeps the status.
+            let status_field = status_field
+                .clone()
+                .filter(|f| named.contains(f) || !rewritten.is_empty());
             // The `ever`s of the expression the model checks, in its unit.
             let holds = in_units(holds, Unit { scale, step });
             let mut evers = Vec::new();
@@ -1052,6 +1082,7 @@ fn compile_with(
         set_later: &set_later,
         lease: lease.as_ref(),
         providers: &providers,
+        rewritten,
         parent: parent.as_ref(),
         counters: &counters,
         children: &children,
@@ -1220,6 +1251,14 @@ fn compile_with(
     }
 }
 
+static EMPTY: BTreeSet<Loc> = BTreeSet::new();
+
+/// The local field holding what the run's transaction added to the related
+/// rows' number `field`, until it commits.
+pub fn delta_field(field: &str) -> String {
+    format!("dlt_{}", escape(field))
+}
+
 /// What the processes of one model share besides advisory keys.
 #[derive(Default)]
 struct Shared {
@@ -1331,6 +1370,8 @@ enum BindKind {
     Answer {
         provider: String,
     },
+    /// A count or a sum of rows.
+    Aggregate,
     /// Whether an insert that skips a duplicate inserted; `linked`: its key
     /// is the id of the message the run was delivered.
     Claim {
@@ -1371,6 +1412,8 @@ struct Mode<'m> {
     lease: Option<&'m LeaseModel>,
     /// The providers declared for the entity.
     providers: &'m [&'m Provider],
+    /// The statements that stand for statements on related rows.
+    rewritten: &'m BTreeSet<Loc>,
     /// The related row the promise reads.
     parent: Option<&'m ParentModel>,
     /// The counts the promise reads.
@@ -1788,6 +1831,11 @@ impl<'m> ProcCompiler<'m> {
                     self.index(otherwise, lp);
                 }
                 Op::Transaction { body, .. } => self.index(body, lp),
+                // A count or a sum this model does not stand for: a number
+                // nobody knows (in every iteration of a loop it is in).
+                Op::Aggregate { entity, bind, .. } => {
+                    self.add_bind(bind, entity, BindKind::Aggregate, lp);
+                }
                 Op::Ask { provider, bind, .. } => {
                     let kind = BindKind::Answer {
                         provider: provider.clone(),
@@ -2771,6 +2819,7 @@ impl<'m> ProcCompiler<'m> {
                         matches: Vec::new(),
                         exact: false,
                         other: false,
+                        rewritten: false,
                     };
                     let named = self.related_named(row);
                     let node = Self::stmt(kind, at, via);
@@ -2816,6 +2865,7 @@ impl<'m> ProcCompiler<'m> {
                         throws: *on_no_match == OnNoMatch::Throw && !bulk,
                         bulk: false,
                         slot: None,
+                        rewritten: false,
                     };
                     let node = Self::stmt(kind, at, via);
                     // A write of no one row may or may not include it.
@@ -2947,6 +2997,7 @@ impl<'m> ProcCompiler<'m> {
                             }
                         }
                     }
+                    let rewritten = mode.rewritten.contains(at);
                     let read = |slot, pick, other| StmtKind::Read {
                         field: Some(field.clone()),
                         nums: nums.clone(),
@@ -2957,6 +3008,7 @@ impl<'m> ProcCompiler<'m> {
                         matches: atoms.clone(),
                         exact: whole,
                         other,
+                        rewritten,
                     };
                     match self.named_row(row) {
                         Some(named) => {
@@ -3104,10 +3156,11 @@ impl<'m> ProcCompiler<'m> {
                         }
                     }
                     let bulk = *row == Row::All;
+                    let rewritten = mode.rewritten.contains(at);
                     let field = bind.as_ref().map(|b| bind_field(b));
                     if let Some(field) = &field {
                         let mut domain = self.vals_list(&to);
-                        domain.push(if bulk { UNKNOWN } else { NO_ROW }.into());
+                        domain.push(if bulk || rewritten { UNKNOWN } else { NO_ROW }.into());
                         self.domains.insert(field.clone(), domain);
                     }
                     let same_as = match filter {
@@ -3126,6 +3179,7 @@ impl<'m> ProcCompiler<'m> {
                         throws: *on_no_match == OnNoMatch::Throw && !bulk,
                         bulk,
                         slot: None,
+                        rewritten,
                     };
                     let node = Self::stmt(kind, at, via);
                     let place = |me: &mut Self, node: SNode| match me.named_row(row) {
@@ -3178,6 +3232,7 @@ impl<'m> ProcCompiler<'m> {
                             matches: Vec::new(),
                             exact: false,
                             other: false,
+                            rewritten: false,
                         };
                         out.push(Self::parent_stmt(kind, at, via));
                         conds.push(PCond::Status {
@@ -3616,10 +3671,15 @@ impl<'m> ProcCompiler<'m> {
                         atomic: *atomic,
                         next,
                     });
-                    // A call is seen at once, before the commit: the state
-                    // between a transaction's last call and its commit is
-                    // one others can see, so the commit is a step of its own.
-                    if creates(body) || calls(body) {
+                    // A transaction with pending changes to related rows'
+                    // numbers commits in a step of its own: they take no
+                    // lock, so another transaction may hold pending changes
+                    // too, and read the numbers between this one's last
+                    // statement and its commit. (A serializable one is one
+                    // step: the database aborts one of two that conflict.)
+                    // A call is seen at once, before the commit, so the same
+                    // holds for a transaction that makes one.
+                    if creates(body) || calls(body) || (!*atomic && writes_related(body)) {
                         self.stmts.push(Stmt {
                             kind: StmtKind::Commit {
                                 serializable: *atomic,
@@ -3946,6 +4006,7 @@ impl<'m> ProcCompiler<'m> {
                     for (_, _, e) in matches {
                         e.fields(&mut uses);
                     }
+                    uses.extend(self.read_deltas(&self.stmts[*stmt]));
                 }
                 StmtKind::LockRow { slot, .. } | StmtKind::LockKey { slot, .. } => {
                     uses.extend(slot.clone());
@@ -3981,6 +4042,9 @@ impl<'m> ProcCompiler<'m> {
                         u.expr().fields(&mut uses);
                     }
                     defs.extend(field.clone());
+                    let pending = self.write_deltas(&self.stmts[*stmt]);
+                    uses.extend(pending.iter().cloned());
+                    defs.extend(pending);
                 }
                 // Code the extractor cannot follow may write the row, and
                 // take the lease, for the run it is in.
@@ -4016,11 +4080,16 @@ impl<'m> ProcCompiler<'m> {
             G::Hear { field, .. } => {
                 defs.insert(field.clone());
             }
-            // A commit counts the rows the run created.
+            // A commit counts the rows the run created, and adds its pending
+            // changes to related rows' numbers; both it and a rollback
+            // forget the latter.
             G::TxEnd { .. } => {
                 for i in 0..self.mode.counters.len() {
                     uses.insert(pend_field(i));
                 }
+                let all = self.all_deltas();
+                uses.extend(all.iter().cloned());
+                defs.extend(all);
             }
             _ => {}
         }
@@ -4038,6 +4107,48 @@ impl<'m> ProcCompiler<'m> {
             }
         }
         (uses, defs)
+    }
+
+    /// The pending-change fields a write on related rows keeps: one per
+    /// number it changes, in a transaction.
+    fn write_deltas(&self, stmt: &Stmt) -> Vec<String> {
+        match &stmt.kind {
+            StmtKind::Write {
+                rewritten: true,
+                set,
+                ..
+            } if stmt.in_tx => set
+                .iter()
+                .map(|(i, _)| delta_field(&self.mode.nums[*i]))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The pending-change fields a read of related rows' numbers adds to
+    /// what it sees: those of its own transaction.
+    fn read_deltas(&self, stmt: &Stmt) -> Vec<String> {
+        let all = self.all_deltas();
+        match &stmt.kind {
+            StmtKind::Read {
+                rewritten: true,
+                nums,
+                ..
+            } if stmt.in_tx => nums
+                .iter()
+                .map(|(i, _)| delta_field(&self.mode.nums[*i]))
+                .filter(|f| all.contains(f))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Every pending-change field of the process.
+    fn all_deltas(&self) -> BTreeSet<String> {
+        self.stmts
+            .iter()
+            .flat_map(|s| self.write_deltas(s))
+            .collect()
     }
 
     fn successors(&self, node: usize) -> Vec<usize> {
@@ -4334,6 +4445,8 @@ impl<'m> ProcCompiler<'m> {
                 }
             }
         }
+        // A transaction's pending changes to related rows' numbers.
+        used.extend(self.all_deltas());
         for stmt in &mut self.stmts {
             if let StmtKind::Read { field, .. }
             | StmtKind::ReadMany { field, .. }
@@ -4401,7 +4514,9 @@ impl<'m> ProcCompiler<'m> {
         let fields = used
             .into_iter()
             .map(|name| {
-                let kind = if name == KNOWN {
+                let kind = if name.starts_with("dlt_") {
+                    FieldKind::Delta
+                } else if name == KNOWN {
                     FieldKind::Known
                 } else if name == TOOK {
                     FieldKind::Took
@@ -4764,6 +4879,30 @@ fn creates(block: &[SNode]) -> bool {
             .chain(tracked.iter().flat_map(|(_, _, b)| b))
             .any(|b| creates(&b.nodes)),
         SNode::Tx { body, .. } => creates(body),
+        SNode::Throw | SNode::Hear { .. } => false,
+    })
+}
+
+/// Some statement in `block` stands for a statement on related rows.
+fn writes_related(block: &[SNode]) -> bool {
+    block.iter().any(|n| match n {
+        SNode::Stmt(s) => matches!(
+            s.kind,
+            StmtKind::Write {
+                rewritten: true,
+                ..
+            }
+        ),
+        SNode::If {
+            then, otherwise, ..
+        } => writes_related(then) || writes_related(otherwise),
+        SNode::Tx { body, .. } => writes_related(body),
+        SNode::Loop {
+            untracked, tracked, ..
+        } => untracked
+            .iter()
+            .chain(tracked.iter().flat_map(|(_, _, b)| b))
+            .any(|b| writes_related(&b.nodes)),
         SNode::Throw | SNode::Hear { .. } => false,
     })
 }

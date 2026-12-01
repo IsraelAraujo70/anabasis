@@ -809,3 +809,221 @@ fn decimal_tests_are_opaque_until_a_decimal_field_is_tracked() {
         serde_json::json!({"not": {"cmp": ["body.qty", "=", "body.qty"]}})
     );
 }
+
+/// A copy of corpus case 29 (Payment, and LedgerEntry rows tied to it by
+/// `paymentId`) whose promises file is `promises`.
+fn ledger(name: &str, promises: &str) -> TempDir {
+    let dir = TempDir::new(&format!("promises-{name}"));
+    let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../corpus/cases/29-ledger-double-post/buggy");
+    common::copy_project(&from, &dir.0);
+    fs::write(dir.0.join(FILE), promises).expect("write the promises file");
+    dir
+}
+
+const LEDGER: &str = "import type { LedgerEntry, Payment } from './src/generated/prisma/client.js';\n\
+                      import { EntryKind } from './src/generated/prisma/enums.js';\n\
+                      import { promise, rows } from './anabasis.js';\n";
+
+/// Every way out of the subset of promises over related rows (#40), the
+/// message it gives and where: line 4 is the first after the header.
+#[test]
+fn related_rows_outside_the_subset_are_an_error_at_their_place() {
+    let cases = [
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.kind === EntryKind.DEBIT).count() <= 1);",
+            "4:55",
+            "the filter must tie the rows to the promise's row",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id && p.id === e.paymentId).count() <= 1);",
+            "4:79",
+            "ties the rows to the promise's row twice",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.id === p.id).count() <= 1);",
+            "4:55",
+            "`LedgerEntry.id` is not a foreign key",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId !== p.id).count() <= 1);",
+            "4:55",
+            "tied to the promise's row with ===",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.amount).count() <= 1);",
+            "4:55",
+            "names a Payment by its `id`, not a Payment by its `amount`",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id && e.amount > 0).count() <= 1);",
+            "4:79",
+            "`amount` is not an enum field",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind === p.status).count() <= 1);",
+            "4:90",
+            "`p` is not a row parameter here or a Prisma enum",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).sum((e) => e.kind) <= p.amount);",
+            "4:88",
+            "`kind` is a EntryKind: `sum` totals a required `Int` field",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).filter((e) => e.kind === EntryKind.DEBIT));",
+            "4:30",
+            "`filter` is not supported on `rows(...)`",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).every((e) => e.kind === EntryKind.DEBIT) === true);",
+            "4:30",
+            "is true or false: use it on its own",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).count());",
+            "4:30",
+            "is a number: compare it",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id && rows<LedgerEntry>((x) => x.paymentId === p.id).count() > 0).count() <= 1);",
+            "4:79",
+            "cannot be inside another `rows(...)`",
+        ),
+        (
+            "promise<Payment>('a', (p, q) => rows<LedgerEntry>((e) => e.paymentId === p.id).count() <= 1);",
+            "4:33",
+            "a promise over two rows cannot use `rows(...)`",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).count() <= p.status);",
+            "4:88",
+            "compare a count or a sum with an integer or an `Int` field",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<Payment>((e) => e.id === p.id).count() <= 1);",
+            "4:30",
+            "rows of the promise's own model are not supported",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<Paymnt>((e) => e.id === p.id).count() <= 1);",
+            "4:30",
+            "`Paymnt` is not a model",
+        ),
+    ];
+    for (i, (line, at, message)) in cases.iter().enumerate() {
+        let dir = ledger(&format!("rows-bad-{i}"), &format!("{LEDGER}{line}\n"));
+        let err = match anabasis::extract(&dir.0) {
+            Ok(_) => panic!("`{line}` was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.starts_with(&format!("{FILE}:{at}:")) && err.contains(message),
+            "`{line}`: expected `{FILE}:{at}: ...{message}...`, got `{err}`"
+        );
+    }
+}
+
+/// `every` is a count of the rows failing its test that is 0, `some` one of
+/// the rows passing it above 0, each joined to the filter; the related
+/// model's foreign key and the fields a term reads are in the IR.
+#[test]
+fn every_and_some_are_counts() {
+    let dir = ledger(
+        "rows-good",
+        &format!(
+            "{LEDGER}promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind !== EntryKind.DEBIT).every((e) => e.kind === EntryKind.REVERSAL));\n\
+             promise<Payment>('b', (p) => rows<LedgerEntry>((e) => p.id === e.paymentId).some((e) => e.kind === EntryKind.DEBIT));\n"
+        ),
+    );
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let holds = |i: usize| serde_json::to_value(&ir.promises[i]).expect("JSON")["holds"].clone();
+    let kind = |op: &str, v: &str| serde_json::json!({"cmp": [{"field": "kind"}, op, v]});
+    assert_eq!(
+        holds(0),
+        serde_json::json!({"cmp": [
+            {"count": {"entity": "LedgerEntry", "field": "paymentId", "where": {"and": [
+                kind("!=", "DEBIT"),
+                {"not": kind("=", "REVERSAL")}
+            ]}}},
+            "=", 0
+        ]})
+    );
+    assert_eq!(
+        holds(1),
+        serde_json::json!({"cmp": [
+            {"count": {"entity": "LedgerEntry", "field": "paymentId", "where": kind("=", "DEBIT")}},
+            ">", 0
+        ]})
+    );
+    let entry = ir
+        .entities
+        .iter()
+        .find(|e| e.name == "LedgerEntry")
+        .expect("an entity");
+    assert_eq!(
+        entry
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        ["kind"]
+    );
+    assert_eq!(
+        entry
+            .relations
+            .iter()
+            .map(|r| r.field.as_str())
+            .collect::<Vec<_>>(),
+        ["paymentId"]
+    );
+}
+
+/// The terms of one promise over rows of one model tie them by one foreign
+/// key: the model counts them on the row that key names (review of #40: a
+/// second key would have been counted on the first key's row).
+#[test]
+fn one_promise_ties_the_rows_of_a_model_by_one_key() {
+    let dir = ledger(
+        "rows-two-keys",
+        &format!(
+            "{LEDGER}promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).count() <= 1 && rows<LedgerEntry>((e) => e.otherId === p.id).count() <= 1);\n"
+        ),
+    );
+    common::edit(
+        &dir.0.join("prisma/schema.prisma"),
+        "  kind      EntryKind\n",
+        "  kind      EntryKind\n  otherId   String\n  other     Payment   @relation(\"other\", fields: [otherId], references: [id])\n",
+    );
+    let err = match anabasis::extract(&dir.0) {
+        Ok(_) => panic!("two keys were accepted"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.starts_with(&format!("{FILE}:4:1:")) && err.contains("by `paymentId` and by `otherId`"),
+        "{err}"
+    );
+}
+
+/// `_sum` is null over no rows: the IR names the total only through
+/// `?? 0`; tested as it is, it is a value nobody knows (review of #40).
+#[test]
+fn a_sum_is_a_number_only_through_a_zero_fallback() {
+    let dir = ledger(
+        "rows-sum-null",
+        &format!(
+            "{LEDGER}promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).sum((e) => e.amount) <= p.amount);\n"
+        ),
+    );
+    common::edit(
+        &dir.0.join("src/payments/payments.service.ts"),
+        "  settle(id: string) {\n    return this.prisma.payment.updateMany({",
+        "  async settle(id: string) {\n    const s = await this.prisma.ledgerEntry.aggregate({ where: { paymentId: id }, _sum: { amount: true } });\n    if (s._sum.amount === 0) return;\n    const t = await this.prisma.ledgerEntry.aggregate({ where: { paymentId: id }, _sum: { amount: true } });\n    if ((t._sum.amount ?? 0) > 5) return;\n    return this.prisma.payment.updateMany({",
+    );
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let text = serde_json::to_string(&ir).expect("JSON");
+    // The first test is opaque, the second compares the named total.
+    assert!(text.contains(r#""cond":"opaque""#), "{text}");
+    assert!(text.contains(r#"{"cmp":["t",">",5]}"#), "{text}");
+    assert!(!text.contains(r#"["s","=",0]"#), "{text}");
+}

@@ -87,7 +87,7 @@ fn referenced(ops: &[IOp]) -> HashSet<BindId> {
                     val_binds(matches.iter().map(|(_, _, v)| v), out);
                     out.extend(same_as.iter().copied());
                 }
-                IOp::Read { matches, .. } => {
+                IOp::Read { matches, .. } | IOp::Aggregate { matches, .. } => {
                     val_binds(matches.iter().map(|(_, _, v)| v), out);
                 }
                 // A lock on a row named through a read (its parent row,
@@ -144,7 +144,7 @@ fn prune(ops: Vec<IOp>, after: bool, in_tx: bool, refs: &HashSet<BindId>) -> (Ve
                 after = true;
                 effect = true;
             }
-            IOp::Read { bind, .. } | IOp::ReadMany { bind, .. } => {
+            IOp::Read { bind, .. } | IOp::ReadMany { bind, .. } | IOp::Aggregate { bind, .. } => {
                 if refs.contains(&bind) {
                     out.push(op);
                     after = true;
@@ -339,7 +339,9 @@ impl Render<'_> {
     fn name_defs(&mut self, ops: &[IOp]) {
         for op in ops {
             match op {
-                IOp::Read { bind, .. } | IOp::ReadMany { bind, .. } => {
+                IOp::Read { bind, .. }
+                | IOp::ReadMany { bind, .. }
+                | IOp::Aggregate { bind, .. } => {
                     self.name(*bind);
                 }
                 IOp::Write { bind, .. } if self.refs.contains(bind) => {
@@ -524,6 +526,29 @@ impl Render<'_> {
                     })
                     .collect(),
                 exact: *exact,
+                bind: self.name(*bind),
+                at: site.at.clone(),
+                via: site.via.clone(),
+            },
+            IOp::Aggregate {
+                entity,
+                filter,
+                matches,
+                sum,
+                bind,
+                site,
+            } => Op::Aggregate {
+                entity: ent(entity),
+                filter: self.filter(*entity, filter),
+                matches: matches
+                    .iter()
+                    .map(|(field, op, v)| ir::FieldCmp {
+                        field: field.clone(),
+                        op: *op,
+                        value: self.val(v),
+                    })
+                    .collect(),
+                sum: sum.clone(),
                 bind: self.name(*bind),
                 at: site.at.clone(),
                 via: site.via.clone(),

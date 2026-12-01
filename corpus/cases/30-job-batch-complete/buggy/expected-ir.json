@@ -1,0 +1,640 @@
+{
+  "ir": 13,
+  "entities": [
+    {
+      "name": "Batch",
+      "status": {
+        "field": "status",
+        "enum": "BatchStatus",
+        "at": "prisma/schema.prisma:26:3"
+      },
+      "states": [
+        {
+          "name": "OPEN",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "COMPLETED",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "FAILED",
+          "at": "prisma/schema.prisma:13:3"
+        }
+      ],
+      "default": "OPEN",
+      "terminal": [
+        "COMPLETED",
+        "FAILED"
+      ],
+      "generated": [
+        "id"
+      ]
+    },
+    {
+      "name": "Job",
+      "status": {
+        "field": "status",
+        "enum": "JobStatus",
+        "at": "prisma/schema.prisma:36:3"
+      },
+      "states": [
+        {
+          "name": "PENDING",
+          "at": "prisma/schema.prisma:17:3"
+        },
+        {
+          "name": "DONE",
+          "at": "prisma/schema.prisma:18:3"
+        },
+        {
+          "name": "FAILED",
+          "at": "prisma/schema.prisma:19:3"
+        }
+      ],
+      "default": "PENDING",
+      "terminal": [
+        "DONE",
+        "FAILED"
+      ],
+      "generated": [
+        "id"
+      ],
+      "relations": [
+        {
+          "field": "batchId",
+          "entity": "Batch",
+          "references": "id",
+          "at": "prisma/schema.prisma:34:3"
+        }
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "BatchesController.open",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /batches"
+      },
+      "at": "src/batches/batches.controller.ts:9:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Batch",
+          "status": {
+            "default": true
+          },
+          "at": "src/batches/batches.service.ts:10:12",
+          "via": [
+            "src/batches/batches.controller.ts:10:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BatchesController.addJob",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /batches/:id/jobs"
+      },
+      "at": "src/batches/batches.controller.ts:14:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/batches/batches.service.ts:15:12",
+          "via": [
+            "src/batches/batches.controller.ts:15:12"
+          ],
+          "body": [
+            {
+              "op": "read",
+              "entity": "Batch",
+              "row": {
+                "id": "batchId"
+              },
+              "where": "any",
+              "bind": "batch",
+              "on_no_match": "throw",
+              "at": "src/batches/batches.service.ts:19:27",
+              "via": [
+                "src/batches/batches.controller.ts:15:12"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": {
+                "status": "batch",
+                "not_in": [
+                  "OPEN"
+                ]
+              },
+              "at": "src/batches/batches.service.ts:20:7",
+              "via": [
+                "src/batches/batches.controller.ts:15:12"
+              ],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/batches/batches.service.ts:21:9",
+                  "via": [
+                    "src/batches/batches.controller.ts:15:12"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "create",
+              "entity": "Job",
+              "status": {
+                "default": true
+              },
+              "set": {
+                "batchId": "batchId"
+              },
+              "at": "src/batches/batches.service.ts:23:14",
+              "via": [
+                "src/batches/batches.controller.ts:15:12"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BatchesController.complete",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /jobs/:id/complete"
+      },
+      "at": "src/batches/batches.controller.ts:20:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Job",
+          "row": {
+            "id": "jobId"
+          },
+          "where": {
+            "in": [
+              "PENDING"
+            ]
+          },
+          "to": "DONE",
+          "on_no_match": "noop",
+          "bind": "finished",
+          "at": "src/batches/batches.service.ts:29:28",
+          "via": [
+            "src/batches/batches.controller.ts:21:12"
+          ]
+        },
+        {
+          "op": "if",
+          "cond": {
+            "not": {
+              "matched": "finished"
+            }
+          },
+          "at": "src/batches/batches.service.ts:33:5",
+          "via": [
+            "src/batches/batches.controller.ts:21:12"
+          ],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/batches/batches.service.ts:34:7",
+              "via": [
+                "src/batches/batches.controller.ts:21:12"
+              ]
+            }
+          ]
+        },
+        {
+          "op": "read",
+          "entity": "Job",
+          "row": {
+            "id": "jobId"
+          },
+          "where": "any",
+          "bind": "job",
+          "on_no_match": "throw",
+          "at": "src/batches/batches.service.ts:36:23",
+          "via": [
+            "src/batches/batches.controller.ts:21:12"
+          ]
+        },
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/batches/batches.service.ts:54:12",
+          "via": [
+            "src/batches/batches.controller.ts:21:12",
+            "src/batches/batches.service.ts:37:12"
+          ],
+          "body": [
+            {
+              "op": "aggregate",
+              "entity": "Job",
+              "where": {
+                "in": [
+                  "FAILED"
+                ]
+              },
+              "match": [
+                {
+                  "field": "batchId",
+                  "op": "=",
+                  "value": "job.batchId"
+                }
+              ],
+              "bind": "failed",
+              "at": "src/batches/batches.service.ts:58:28",
+              "via": [
+                "src/batches/batches.controller.ts:21:12",
+                "src/batches/batches.service.ts:37:12"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": {
+                "cmp": [
+                  "failed",
+                  ">",
+                  0
+                ]
+              },
+              "at": "src/batches/batches.service.ts:59:7",
+              "via": [
+                "src/batches/batches.controller.ts:21:12",
+                "src/batches/batches.service.ts:37:12"
+              ],
+              "then": [
+                {
+                  "op": "write",
+                  "entity": "Batch",
+                  "row": {
+                    "id": "job.batchId"
+                  },
+                  "where": {
+                    "in": [
+                      "OPEN"
+                    ]
+                  },
+                  "to": "FAILED",
+                  "on_no_match": "noop",
+                  "at": "src/batches/batches.service.ts:60:16",
+                  "via": [
+                    "src/batches/batches.controller.ts:21:12",
+                    "src/batches/batches.service.ts:37:12"
+                  ]
+                }
+              ],
+              "else": [
+                {
+                  "op": "aggregate",
+                  "entity": "Job",
+                  "where": {
+                    "not_in": [
+                      "DONE"
+                    ]
+                  },
+                  "match": [
+                    {
+                      "field": "batchId",
+                      "op": "=",
+                      "value": "job.batchId"
+                    }
+                  ],
+                  "bind": "notDone",
+                  "at": "src/batches/batches.service.ts:66:29",
+                  "via": [
+                    "src/batches/batches.controller.ts:21:12",
+                    "src/batches/batches.service.ts:37:12"
+                  ]
+                },
+                {
+                  "op": "if",
+                  "cond": {
+                    "not": {
+                      "cmp": [
+                        "notDone",
+                        ">",
+                        0
+                      ]
+                    }
+                  },
+                  "at": "src/batches/batches.service.ts:67:7",
+                  "via": [
+                    "src/batches/batches.controller.ts:21:12",
+                    "src/batches/batches.service.ts:37:12"
+                  ],
+                  "then": [
+                    {
+                      "op": "write",
+                      "entity": "Batch",
+                      "row": {
+                        "id": "job.batchId"
+                      },
+                      "where": {
+                        "in": [
+                          "OPEN"
+                        ]
+                      },
+                      "to": "COMPLETED",
+                      "on_no_match": "noop",
+                      "at": "src/batches/batches.service.ts:70:14",
+                      "via": [
+                        "src/batches/batches.controller.ts:21:12",
+                        "src/batches/batches.service.ts:37:12"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BatchesController.fail",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /jobs/:id/fail"
+      },
+      "at": "src/batches/batches.controller.ts:26:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Job",
+          "row": {
+            "id": "jobId"
+          },
+          "where": {
+            "in": [
+              "PENDING"
+            ]
+          },
+          "to": "FAILED",
+          "on_no_match": "noop",
+          "bind": "finished",
+          "at": "src/batches/batches.service.ts:42:28",
+          "via": [
+            "src/batches/batches.controller.ts:27:12"
+          ]
+        },
+        {
+          "op": "if",
+          "cond": {
+            "not": {
+              "matched": "finished"
+            }
+          },
+          "at": "src/batches/batches.service.ts:46:5",
+          "via": [
+            "src/batches/batches.controller.ts:27:12"
+          ],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/batches/batches.service.ts:47:7",
+              "via": [
+                "src/batches/batches.controller.ts:27:12"
+              ]
+            }
+          ]
+        },
+        {
+          "op": "read",
+          "entity": "Job",
+          "row": {
+            "id": "jobId"
+          },
+          "where": "any",
+          "bind": "job",
+          "on_no_match": "throw",
+          "at": "src/batches/batches.service.ts:49:23",
+          "via": [
+            "src/batches/batches.controller.ts:27:12"
+          ]
+        },
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/batches/batches.service.ts:54:12",
+          "via": [
+            "src/batches/batches.controller.ts:27:12",
+            "src/batches/batches.service.ts:50:12"
+          ],
+          "body": [
+            {
+              "op": "aggregate",
+              "entity": "Job",
+              "where": {
+                "in": [
+                  "FAILED"
+                ]
+              },
+              "match": [
+                {
+                  "field": "batchId",
+                  "op": "=",
+                  "value": "job.batchId"
+                }
+              ],
+              "bind": "failed",
+              "at": "src/batches/batches.service.ts:58:28",
+              "via": [
+                "src/batches/batches.controller.ts:27:12",
+                "src/batches/batches.service.ts:50:12"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": {
+                "cmp": [
+                  "failed",
+                  ">",
+                  0
+                ]
+              },
+              "at": "src/batches/batches.service.ts:59:7",
+              "via": [
+                "src/batches/batches.controller.ts:27:12",
+                "src/batches/batches.service.ts:50:12"
+              ],
+              "then": [
+                {
+                  "op": "write",
+                  "entity": "Batch",
+                  "row": {
+                    "id": "job.batchId"
+                  },
+                  "where": {
+                    "in": [
+                      "OPEN"
+                    ]
+                  },
+                  "to": "FAILED",
+                  "on_no_match": "noop",
+                  "at": "src/batches/batches.service.ts:60:16",
+                  "via": [
+                    "src/batches/batches.controller.ts:27:12",
+                    "src/batches/batches.service.ts:50:12"
+                  ]
+                }
+              ],
+              "else": [
+                {
+                  "op": "aggregate",
+                  "entity": "Job",
+                  "where": {
+                    "not_in": [
+                      "DONE"
+                    ]
+                  },
+                  "match": [
+                    {
+                      "field": "batchId",
+                      "op": "=",
+                      "value": "job.batchId"
+                    }
+                  ],
+                  "bind": "notDone",
+                  "at": "src/batches/batches.service.ts:66:29",
+                  "via": [
+                    "src/batches/batches.controller.ts:27:12",
+                    "src/batches/batches.service.ts:50:12"
+                  ]
+                },
+                {
+                  "op": "if",
+                  "cond": {
+                    "not": {
+                      "cmp": [
+                        "notDone",
+                        ">",
+                        0
+                      ]
+                    }
+                  },
+                  "at": "src/batches/batches.service.ts:67:7",
+                  "via": [
+                    "src/batches/batches.controller.ts:27:12",
+                    "src/batches/batches.service.ts:50:12"
+                  ],
+                  "then": [
+                    {
+                      "op": "write",
+                      "entity": "Batch",
+                      "row": {
+                        "id": "job.batchId"
+                      },
+                      "where": {
+                        "in": [
+                          "OPEN"
+                        ]
+                      },
+                      "to": "COMPLETED",
+                      "on_no_match": "noop",
+                      "at": "src/batches/batches.service.ts:70:14",
+                      "via": [
+                        "src/batches/batches.controller.ts:27:12",
+                        "src/batches/batches.service.ts:50:12"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "promises": [
+    {
+      "name": "completed-batch-has-only-done-jobs",
+      "entity": "Batch",
+      "at": "anabasis.promises.ts:5:1",
+      "holds": {
+        "or": [
+          {
+            "cmp": [
+              {
+                "field": "status"
+              },
+              "!=",
+              "COMPLETED"
+            ]
+          },
+          {
+            "cmp": [
+              {
+                "count": {
+                  "entity": "Job",
+                  "field": "batchId",
+                  "where": {
+                    "not": {
+                      "cmp": [
+                        {
+                          "field": "status"
+                        },
+                        "=",
+                        "DONE"
+                      ]
+                    }
+                  }
+                }
+              },
+              "=",
+              0
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "failed-batch-has-a-failed-job",
+      "entity": "Batch",
+      "at": "anabasis.promises.ts:8:1",
+      "holds": {
+        "or": [
+          {
+            "cmp": [
+              {
+                "field": "status"
+              },
+              "!=",
+              "FAILED"
+            ]
+          },
+          {
+            "cmp": [
+              {
+                "count": {
+                  "entity": "Job",
+                  "field": "batchId",
+                  "where": {
+                    "cmp": [
+                      {
+                        "field": "status"
+                      },
+                      "=",
+                      "FAILED"
+                    ]
+                  }
+                }
+              },
+              ">",
+              0
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "uncovered": []
+}
