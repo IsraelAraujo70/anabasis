@@ -49,11 +49,16 @@ enum Command {
         /// Check only the entities whose model may differ from the one at
         /// the merge base of REF and HEAD, uncommitted changes included
         /// (`HEAD` for those alone). Needs the project in a git repository.
-        #[arg(long, value_name = "REF")]
+        #[arg(long, value_name = "REF", conflicts_with = "entity")]
         changed: Option<String>,
+        /// Check only this entity (its built-in promises and the user
+        /// promises about it). Repeat it for several; the others are listed
+        /// as not selected.
+        #[arg(long, value_name = "NAME")]
+        entity: Vec<String>,
         /// Rewrite `anabasis.baseline.toml` so it accepts every finding of a
         /// full check, keeping each kept entry's `reason`. Exits 0 once written.
-        #[arg(long, conflicts_with = "changed")]
+        #[arg(long, conflicts_with_all = ["changed", "entity"])]
         update_baseline: bool,
     },
     /// Check that the runs a test recorded with `anabasis.trace.ts` are
@@ -170,18 +175,25 @@ fn main() -> ExitCode {
             out,
             format,
             changed,
+            entity,
             update_baseline,
         } => {
-            if changed.is_some() && matches!(format, CheckFormat::Sarif) {
+            if matches!(format, CheckFormat::Sarif) && (changed.is_some() || !entity.is_empty()) {
                 // Code scanning would read the entities left unchecked as
                 // fixed and close their alerts.
+                let flag = if changed.is_some() {
+                    "--changed"
+                } else {
+                    "--entity"
+                };
                 eprintln!(
-                    "--format sarif needs the full check: with --changed, the entities not checked would have no results, and code scanning would close their alerts as fixed"
+                    "--format sarif needs the full check: with {flag}, the entities not checked would have no results, and code scanning would close their alerts as fixed"
                 );
                 return ExitCode::from(2);
             }
             let report = checker.checker().and_then(|c| match &changed {
                 Some(rev) => anabasis::check_changed(&project, c, out, rev),
+                None if !entity.is_empty() => anabasis::check_entities(&project, c, out, &entity),
                 None if update_baseline => anabasis::update_baseline(&project, c, out),
                 None => anabasis::check_project(&project, c, out),
             });

@@ -363,13 +363,14 @@ fn names_with_pos(report: &Report) -> Vec<(Entry, Pos)> {
 
 /// Marks each finding of `report` known or new against `entries`, and adds
 /// the baseline's summary: counts and the entries no finding matched. With
-/// `--changed`, entries about what was not checked are not stale.
+/// `--changed` or `--entity`, entries about what was not checked are not
+/// stale.
 pub fn apply(report: &mut Report, entries: &[Entry]) {
     let mut left: BTreeMap<Entry, Vec<&Entry>> = BTreeMap::new();
     for e in entries.iter().rev() {
         left.entry(e.name()).or_default().push(e);
     }
-    let partial = report.since.is_some();
+    let partial = report.since.is_some() || !report.not_selected.is_empty();
     let checked_entities: Vec<String> = report.entities.iter().map(|e| e.entity.clone()).collect();
     let checked_promises: Vec<(String, String)> = report
         .promises
