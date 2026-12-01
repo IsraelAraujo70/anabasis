@@ -1,7 +1,7 @@
 # Changelog
 
-What changed in anabasis, newest first. Nothing is released yet: every
-entry below is on `main`, grouped by milestone, with its pull request. The
+What changed in anabasis, newest first, grouped by milestone, with its pull
+request. The
 output formats and their versions are in [`docs/formats.md`](docs/formats.md);
 a change to a format's version is always listed here, under **Formats**.
 
@@ -28,6 +28,13 @@ a change to a format's version is always listed here, under **Formats**.
   followed, and handing a value to a project function that keeps it
   unchanged no longer makes it opaque; promises may read an enum field as a
   discriminator. Corpus cases 20 to 24.
+
+## 0.7.0
+
+First published release: prebuilt binaries on GitHub Releases, `cargo install
+anabasis`, and `npm install anabasis`. Everything below this heading up to
+the first milestone is in it. 0.x: the formats are versioned, but the
+command line may still change before 1.0.
 
 ### v1.x, refinement (#24)
 
