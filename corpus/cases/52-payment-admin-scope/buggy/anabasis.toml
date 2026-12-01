@@ -1,0 +1,12 @@
+# What anabasis needs to know that the schema and the code do not say.
+
+[entities.Payment]
+terminal = ["FAILED", "REFUNDED"]
+
+# The promises are about the payment flow: the API and the provider's
+# webhook. Support staff may set any status from the back office, and each
+# override is reviewed from its note, so the back office is out of scope.
+# The report still names every back-office entry point that touches a
+# payment.
+[scope]
+exclude = [{ class = "Admin*Controller" }]

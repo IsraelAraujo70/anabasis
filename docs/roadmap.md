@@ -1273,6 +1273,34 @@ model, each as its own runs (930 MB of TLA+ for one model).
 - Measured on the #92 synthetic project with havoc-only routes added: see
   [`model.md`](model.md#performance).
 
+### Declared scope: check only some entry points, labelled in the report (#102)
+
+Status: done in the PR that closes #102.
+
+A hand-written spec checks a promise against the few entry points that
+matter, under stated assumptions; anabasis checked every one, so an admin
+endpoint that legitimately writes a status failed the promise forever.
+
+- `[scope]` in `anabasis.toml`: entry points by class, method, route or
+  trigger kind, `include` and `exclude`, applied before slicing
+  ([how](model.md#declared-scope)). The IR does not change.
+- Every verdict states the scope (in scope, out of scope), in the text,
+  JSON (check report v7) and SARIF reports, and every entry point out of
+  scope that the model would keep is listed with whether it writes the
+  rows; none is dropped in silence.
+- No scope, or an empty one, changes nothing: `tests/scope.rs` compares
+  the slices of every corpus project and the CLI's report.
+- `52-payment-admin-scope`: a back-office override sets any status. Without
+  the scope both twins break `terminal-is-final` there; with the back office
+  excluded the fixed twin passes, the buggy twin still fails on the
+  webhook's late failure, and the report names
+  `AdminPaymentsController.overrideStatus` as an excluded writer. Verdicts
+  agree on everystate and TLC.
+- Scopes that would make an in-scope entry point unable to run are errors
+  (nothing in scope, an outbox consumer whose producer is left out); an
+  entity an excluded entry point writes loses its `set_later` fields in the
+  scoped check (sound, less precise: #107).
+
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
 In the order of the goal above. Each adapter needs corpus cases (planted

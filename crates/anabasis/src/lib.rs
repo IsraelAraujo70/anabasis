@@ -168,10 +168,17 @@ pub fn check_changed(
         None => load(&base.project).and_then(|Loaded { ir, config, .. }| {
             let opts = options(opts.checker.clone(), &config, None)?;
             // The base's budget: a slice under another budget is checked.
-            let slices = check::slices(&ir, opts.instances, opts.values)
-                .into_iter()
-                .map(|s| s.budgeted(&opts.budget))
-                .collect();
+            let slices = check::slices_with(
+                &ir,
+                opts.instances,
+                opts.values,
+                check::DEFAULT_ROWS,
+                check::DEFAULT_SYMMETRY,
+                &opts.scope,
+            )
+            .into_iter()
+            .map(|s| s.budgeted(&opts.budget))
+            .collect();
             Ok(check::Baseline::unchecked(slices))
         }),
     };
@@ -185,7 +192,7 @@ pub fn check_changed(
     });
     let mut report = check::check_since(&ir, &opts, &baseline)?.report;
     report.since = Some(base.commit.clone());
-    report.notes = notes;
+    report.notes.extend(notes);
     functions.annotate(&mut report);
     if let Some(entries) = known {
         baseline::apply(&mut report, &entries);
@@ -268,6 +275,7 @@ fn options(
         },
         symmetry: config.check.symmetry.unwrap_or(check::DEFAULT_SYMMETRY),
         budget: budget(config)?,
+        scope: config.scope.clone(),
         out,
     })
 }
