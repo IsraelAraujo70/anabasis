@@ -1,0 +1,42 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+`void` tests AUTHORIZED under the row lock, then queues the VOIDED write on `runTransaction`'s after-commit queue, which runs once the transaction committed and released the lock. A capture and a refund can commit in between: the late write takes REFUNDED to VOIDED. `runTransaction` is a method of the service's own `PrismaClient` subclass, with the async-local store in another module; its transactions and its after-commit hooks are modeled, none is havoc."""
+[[promises.terminal-is-final.at]]
+file = "src/payments/payments.repo.ts"
+line = 23
+snippet = "return this.db.payment.update({ where: { id }, data: { status } });"
+transitions = ["REFUNDED -> VOIDED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = """
+The hook's write runs after the commit, outside the transaction whose lock guarded the read it depends on, and its `where` has no status."""
+[[promises.transition-is-guarded.at]]
+file = "src/payments/payments.repo.ts"
+line = 23
+snippet = "return this.db.payment.update({ where: { id }, data: { status } });"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = """
+`void` tested AUTHORIZED; by the time its hook writes, a capture may have taken the payment to CAPTURED (and a refund to REFUNDED): the money is taken and the payment says VOIDED."""
+[[promises.no-stale-transition.at]]
+file = "src/payments/payments.repo.ts"
+line = 23
+snippet = "return this.db.payment.update({ where: { id }, data: { status } });"
+transitions = ["CAPTURED -> VOIDED", "REFUNDED -> VOIDED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

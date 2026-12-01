@@ -36,6 +36,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 None => self.class_reaches_db(inst.class, inst.class, inst.container),
             },
             Value::Func(f) => self.func_reaches_db(f),
+            // Code that gets the queue may queue anything on it, which runs
+            // after the commit: the queue is lost (`ambient_wrapper_call`).
+            Value::AfterCommit(tx) => {
+                self.lost_queues.insert(*tx);
+                false
+            }
+            // The context hands out the transaction client and the queue.
+            Value::AmbientCtx(tx) => {
+                self.lost_queues.insert(*tx);
+                true
+            }
             Value::Unresolved(dep) => {
                 let dep = dep.clone();
                 self.unresolved_reaches_db(&dep)

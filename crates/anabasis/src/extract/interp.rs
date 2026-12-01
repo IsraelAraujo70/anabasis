@@ -65,7 +65,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Statement::VariableDeclaration(d) => self.exec_var_decl(d),
             Statement::BlockStatement(b) => self.exec_block(&b.body),
             Statement::IfStatement(s) => {
-                let test = self.eval(&s.test);
+                let test = match self.eval(&s.test) {
+                    Value::AmbientCtx(_) => Value::Bool(true),
+                    test => test,
+                };
                 // A test on constants runs one side only.
                 if let Value::Bool(b) = test {
                     if b {
@@ -483,6 +486,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn exec_for_of(&mut self, s: &'a ForOfStatement<'a>) {
+        self.loops += 1;
+        self.exec_for_of_body(s);
+        self.loops -= 1;
+    }
+
+    fn exec_for_of_body(&mut self, s: &'a ForOfStatement<'a>) {
         let labels = std::mem::take(&mut self.labels);
         let source = self.eval(&s.right);
         // A constant array: one body per element, in order. A `break` or
@@ -629,15 +638,54 @@ impl<'p, 'a> Extractor<'p, 'a> {
             && !block_db
             && !super::taint::leaves_early(&t.block.body)
             && !declares_var(&t.block.body)
+            && !declares_var(&handler.body.body)
             && finalizer_plain
         {
             self.exec_catch_path(t, handler);
             return;
         }
+        if let Some(handler) = &t.handler
+            && !declares_var(&t.block.body)
+            && !declares_var(&handler.body.body)
+            && finalizer_plain
+            && self.exec_catch_around_db(t, handler)
+        {
+            return;
+        }
         self.unsupported_stmt(
             stmt,
-            "try/catch around database work: the extractor does not model which statements ran before the catch, so anything may happen to tracked rows here",
+            "try/catch around database work, around a transaction that asks a provider or makes a counted call (both stay after its rollback), or with a `var` (in the `try` or the catch) or a `finally` the extractor does not follow: anything may happen to tracked rows here",
         );
+    }
+
+    /// A `try` around database work: the catch is taken from every place
+    /// an exception can leave the `try`, a transaction it leaves rolled back
+    /// (`ops::route_to_catch`). What the `try` assigns to outer locals is
+    /// already unknown afterwards (`binding_value`), so the catch sees no
+    /// value from it. `false` when the rule does not apply; nothing is
+    /// emitted then.
+    fn exec_catch_around_db(
+        &mut self,
+        t: &'a TryStatement<'a>,
+        handler: &'a CatchClause<'a>,
+    ) -> bool {
+        let body = self.capture(|x| x.exec_block(&t.block.body));
+        let caught = self.capture(|x| {
+            if let Some(param) = &handler.param {
+                x.bind_pattern(&param.pattern, Value::Unknown);
+            }
+            x.exec_block(&handler.body.body);
+        });
+        let site = self.site(handler.span);
+        let after = self.fresh_id();
+        let Some(mut routed) = ops::route_to_catch(body, &caught, &site, after) else {
+            return false;
+        };
+        self.block.append(&mut routed);
+        if let Some(f) = &t.finalizer {
+            self.exec_block(&f.body);
+        }
+        true
     }
 
     /// A `try` that reaches no database statement and does not leave early
@@ -763,6 +811,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 match u.operator {
                     UnaryOperator::LogicalNot => match v {
                         Value::Bool(b) => Value::Bool(!b),
+                        Value::AmbientCtx(_) => Value::Bool(false),
                         v => Value::Cond(self.to_cond(&v).not()),
                     },
                     UnaryOperator::Void => Value::Undefined,
@@ -1849,9 +1898,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Namespace => self.p.data.namespace_member(&self.p.schema, key),
             Value::Db(h) => match self.p.data.model_accessor(&self.p.schema, key) {
                 Some(model) => Value::Delegate(self.here(*h), model),
-                None => Value::Unknown,
+                None => self.client_subclass_member(*h, key),
             },
             Value::Instance(inst) => self.instance_member(inst, key),
+            Value::AmbientCtx(tx) => self.ambient_member(*tx, key),
             Value::Class(class) => self.static_member(*class, key),
             Value::Enum(name) => {
                 let known = self
@@ -2490,6 +2540,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
             if matches!(member.object(), Expression::Super(_)) {
                 return self.super_call(call, prop);
             }
+            if prop == "getStore"
+                && call.arguments.is_empty()
+                && let Expression::Identifier(id) = strip_parens(member.object())
+                && let Some(context) = self.ambient_context(id)
+            {
+                return context;
+            }
             if member.object().is_specific_id("Object") && prop == "freeze" {
                 return self
                     .eval_args(&call.arguments)
@@ -2575,10 +2632,37 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Name(_) if self.is_decimal_field(&object) => {
                 self.decimal_method(call, object, object_expr, prop)
             }
+            Value::Db(h) if !self.p.data.client_member(&self.p.schema, prop) => {
+                let member = self.client_subclass_member(*h, prop);
+                self.call_value(call, member)
+            }
             Value::Db(h) => {
                 let h = self.here(*h);
                 let data = self.p.data;
                 data.client_call(self, call, h, prop)
+            }
+            Value::AfterCommit(tx) => {
+                let tx = *tx;
+                let args = self.eval_args(&call.arguments);
+                // A hook queued in a loop the transaction runs closes over
+                // names that mean something only in that loop, and the loop
+                // is gone when the hooks run (review round 2): not modeled.
+                if self.loops > self.ambient_loops {
+                    for arg in &args {
+                        self.mark_value_sites(arg);
+                    }
+                    self.lost_queues.insert(tx);
+                } else if prop == "push" && args.iter().all(|a| matches!(a, Value::Func(_))) {
+                    for arg in args {
+                        if let Value::Func(hook) = arg {
+                            let ops = self.after_commit_run(&hook, call.span);
+                            self.after_commit.entry(tx).or_default().push(ops);
+                        }
+                    }
+                } else {
+                    self.lost_queues.insert(tx);
+                }
+                Value::Unknown
             }
             Value::DbDynamic(_, model) => {
                 let data = self.p.data;
@@ -2826,7 +2910,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     ) -> Value<'a> {
         let args = self.eval_args(&call.arguments);
         if let Some((at, work)) = self.ambient_callback(&args) {
-            if !self.ambient_shape_ok(&func, func.bound.len() + at) {
+            let Some(store) = self.ambient_shape_ok(&func, func.bound.len() + at) else {
                 for arg in &call.arguments {
                     if let Some(e) = arg.as_expression() {
                         self.mark_sites(e);
@@ -2842,11 +2926,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 self.havoc_all(
                     call.span,
-                    format!("the ambient wrapper `{wrapper}` is not `if (store.getStore()) return work(); return client.<open a transaction>((tx) => store.run(tx, work), options);`: anything may happen to tracked rows here"),
+                    format!("the ambient wrapper `{wrapper}` is not `if (store.getStore()) return work(); return client.<open a transaction>((tx) => store.run(tx, work), options);`, nor that with a context `{{ client: tx, queue }}` and the queue's hooks run after the commit: anything may happen to tracked rows here"),
                 );
                 return Value::Unknown;
-            }
-            return self.ambient_wrapper_call(call, &func, args, &work, wrapper);
+            };
+            return self.ambient_wrapper_call(call, &func, args, &work, wrapper, store);
         }
         let start = self.block.len();
         let value = self.call_func(&func, args, call.span);
@@ -2885,92 +2969,288 @@ impl<'p, 'a> Extractor<'p, 'a> {
         })
     }
 
-    /// Whether `func` is an ambient wrapper in the one shape modeled, with
-    /// its `work` parameter never reassigned and both `<store>` receivers one
-    /// constant `new AsyncLocalStorage()` (the store the ambient clients
-    /// read, which `anabasis.toml` vouches for).
-    fn ambient_shape_ok(&mut self, func: &Rc<Func<'a>>, work_at: usize) -> bool {
-        let Some(shape) = ambient_shape(func, work_at, self.p.data) else {
-            return false;
-        };
+    /// Whether `func` is an ambient wrapper in a shape modeled
+    /// (`ambient_shape`), with its `work` parameter never reassigned and every
+    /// `<store>` receiver one constant `new AsyncLocalStorage()` (the store
+    /// the ambient clients read, which `anabasis.toml` vouches for). The
+    /// store gives what `getStore()` returns inside the transaction.
+    fn ambient_shape_ok(&mut self, func: &Rc<Func<'a>>, work_at: usize) -> Option<AmbientStore> {
+        let shape = ambient_shape(func, work_at, self.p.data)?;
         let file = func.file;
         let semantic = &self.p.files[file].semantic;
         let scoping = semantic.scoping();
         // `work` appears only where the shape put it: the join's `work()`
         // and `run`'s argument, nowhere else (an option, the receiver, an
-        // assignment, a default parameter).
-        let Some(work) = shape.work else { return false };
-        if scoping.get_resolved_reference_ids(work).len() != shape.stores.len() {
-            return false;
+        // assignment, a default parameter). The queue appears only in the
+        // context and the loop, the result only where it is returned, and
+        // the hook only where the loop calls it.
+        let work = shape.work?;
+        let uses = |symbol: SymbolId| scoping.get_resolved_reference_ids(symbol).len();
+        if uses(work) != shape.stores.len()
+            || shape
+                .queue
+                .as_ref()
+                .is_some_and(|q| uses(q.symbol) != 2 || uses(q.hook) != 1)
+            || shape.result.is_some_and(|r| uses(r) != 1)
+        {
+            return None;
         }
-        // One store, declared here (an import is no declarator, below) and
-        // not exported, never reassigned, read
-        // only by `getStore()` and entered only by this shape's `run`: no
-        // other code (an interceptor, another wrapper) can put a transaction
-        // in it, or anything else.
-        let symbols: Vec<Option<SymbolId>> = shape
+        // One store, declared once (here or in a module this file imports)
+        // and never reassigned, read only by `getStore()` and entered only
+        // by this shape's `run`, wherever it is imported: no other code (an
+        // interceptor, another wrapper) can put a transaction in it, or
+        // anything else.
+        let decls: Vec<Option<(FileId, SymbolId)>> = shape
             .stores
             .iter()
-            .map(|id| self.symbol_of(file, id))
+            .map(|id| self.declaration(file, id))
             .collect();
-        let Some(Some(store)) = symbols.first().copied() else {
-            return false;
+        let Some(Some(store)) = decls.first().copied() else {
+            return None;
         };
-        if symbols.iter().any(|s| *s != Some(store))
-            || self.is_mutated(file, store)
-            || self.p.files[file]
-                .exports
-                .values()
-                .any(|e| matches!(e, Export::Local(s) if *s == store))
-        {
-            return false;
+        if decls.iter().any(|d| *d != Some(store)) || self.is_mutated(store.0, store.1) {
+            return None;
         }
-        let Some(run_at) = shape.stores.last().map(|id| id.span) else {
-            return false;
-        };
-        let nodes = semantic.nodes();
-        for r in scoping.get_resolved_reference_ids(store) {
-            let node = scoping.get_reference(*r).node_id();
+        let run_at = shape.stores.last()?.span;
+        let references = self.module_references(store.0, store.1)?;
+        for (at, node) in references {
+            let semantic = &self.p.files[at].semantic;
+            let nodes = semantic.nodes();
             let id_span = nodes.kind(node).span();
             let member = nodes.parent_id(node);
             let oxc_ast::AstKind::StaticMemberExpression(m) = nodes.kind(member) else {
-                return false;
+                return None;
             };
             let oxc_ast::AstKind::CallExpression(c) = nodes.parent_kind(member) else {
-                return false;
+                return None;
             };
             if c.callee.span() != m.span {
-                return false;
+                return None;
             }
             let allowed = match m.property.name.as_str() {
-                "getStore" => c.arguments.is_empty(),
-                "run" => id_span == run_at,
+                "getStore" => {
+                    c.arguments.is_empty()
+                        && match (&shape.client_key, &shape.queue) {
+                            (Some(client), Some(queue)) => context_use_ok(
+                                semantic,
+                                nodes.parent_id(member),
+                                client,
+                                &queue.key,
+                                0,
+                            ),
+                            _ => true,
+                        }
+                }
+                "run" => at == file && id_span == run_at,
                 _ => false,
             };
             if !allowed {
-                return false;
+                return None;
             }
         }
-        let oxc_ast::AstKind::VariableDeclarator(d) = semantic.symbol_declaration(store).kind()
+        let decl_semantic = &self.p.files[store.0].semantic;
+        let oxc_ast::AstKind::VariableDeclarator(d) =
+            decl_semantic.symbol_declaration(store.1).kind()
         else {
-            return false;
+            return None;
         };
         let Some(Expression::NewExpression(n)) = d.init.as_ref().map(strip_parens) else {
-            return false;
+            return None;
         };
         let Expression::Identifier(c) = strip_parens(&n.callee) else {
-            return false;
+            return None;
         };
-        let Some(import) = self
-            .symbol_of(file, c)
-            .and_then(|s| self.p.files[file].imports.get(&s))
-        else {
-            return false;
-        };
-        matches!(
+        let import = self
+            .symbol_of(store.0, c)
+            .and_then(|s| self.p.files[store.0].imports.get(&s))?;
+        (matches!(
             import.specifier.as_str(),
             "node:async_hooks" | "async_hooks"
-        ) && import.name == ImportName::Named("AsyncLocalStorage".into())
+        ) && import.name == ImportName::Named("AsyncLocalStorage".into()))
+        .then(|| AmbientStore {
+            store,
+            joins: shape.joins,
+            client_key: shape.client_key,
+            queue_key: shape.queue.map(|q| q.key),
+        })
+    }
+
+    /// Every reference to the module binding `symbol` of `file`, in it and
+    /// through every import of it; `None` when some may escape this list (a
+    /// namespace import, a re-export, a load by `import()`, a direct `eval`).
+    fn module_references(
+        &self,
+        file: FileId,
+        symbol: SymbolId,
+    ) -> Option<Vec<(FileId, oxc_semantic::NodeId)>> {
+        let scoping = self.p.files[file].semantic.scoping();
+        if scoping.symbol_scope_id(symbol) != scoping.root_scope_id()
+            || super::escape::loads_unseen(self.p, file)
+        {
+            return None;
+        }
+        let refs = |at: FileId, s: SymbolId| {
+            self.p.files[at]
+                .semantic
+                .scoping()
+                .get_resolved_references(s)
+                .map(move |r| (at, r.node_id()))
+                .collect::<Vec<_>>()
+        };
+        let mut out = refs(file, symbol);
+        let names: Vec<&String> = self.p.files[file]
+            .exports
+            .iter()
+            .filter(|(_, e)| matches!(e, Export::Local(s) if *s == symbol))
+            .map(|(n, _)| n)
+            .collect();
+        if names.is_empty() {
+            return Some(out);
+        }
+        for (other, source) in self.p.files.iter().enumerate() {
+            let reexported = source.exports.values().any(|e| {
+                matches!(e, Export::From { specifier, .. } if self.p.resolve(other, specifier) == Some(file))
+            }) || source
+                .star_exports
+                .iter()
+                .any(|s| self.p.resolve(other, s) == Some(file));
+            if reexported {
+                return None;
+            }
+            for (local, import) in &source.imports {
+                if self.p.resolve(other, &import.specifier) != Some(file) {
+                    continue;
+                }
+                let imported = match &import.name {
+                    ImportName::Named(n) => n.as_str(),
+                    ImportName::Default => "default",
+                    ImportName::Namespace => return None,
+                };
+                if names.iter().any(|n| n.as_str() == imported) {
+                    out.extend(refs(other, *local));
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// What `<store>.getStore()` returns here: inside the ambient
+    /// transaction whose wrapper keeps its context in `<store>`, that
+    /// context; `None` elsewhere (an unknown call, as before).
+    fn ambient_context(&self, id: &IdentifierReference<'a>) -> Option<Value<'a>> {
+        let (store, tx) = self.ambient_ctx.as_ref()?;
+        if self.declaration(self.file(), id) != Some(store.store) {
+            return None;
+        }
+        // With a queue, every use of the context in the project is one the
+        // shape check allowed (`context_uses_ok`): no alias, no write.
+        Some(match &store.client_key {
+            None => Value::Db(Handle::Tx(*tx)),
+            Some(_) => Value::AmbientCtx(*tx),
+        })
+    }
+
+    /// A property of the context `getStore()` returned inside the ambient
+    /// transaction `tx`.
+    fn ambient_member(&self, tx: u32, key: &str) -> Value<'a> {
+        match &self.ambient_ctx {
+            Some((store, id)) if *id == tx => {
+                if store.client_key.as_deref() == Some(key) {
+                    Value::Db(Handle::Tx(tx))
+                } else if store.queue_key.as_deref() == Some(key) {
+                    Value::AfterCommit(tx)
+                } else {
+                    Value::Unknown
+                }
+            }
+            _ => Value::Unknown,
+        }
+    }
+
+    /// `client.<key>` for a key that is not the library's own: the method
+    /// `key` of the project's subclass of the client, when exactly one
+    /// class that extends it, or might (a heritage that is no plain name),
+    /// declares a member of that name, it is a plain method with a body,
+    /// and no code assigns a property of that name (a prototype patch);
+    /// `this` is the client it is called on. Anything else (a field, an
+    /// injected dependency, a getter, an abstract or ambiguous method) is a
+    /// value the extractor does not follow that may reach the database.
+    fn client_subclass_member(&mut self, h: Handle, key: &str) -> Value<'a> {
+        let lost = || Value::Reaching(Rc::new(vec![Value::Db(h)]));
+        if self.p.data.client_member(&self.p.schema, key) {
+            return Value::Unknown;
+        }
+        if self.writes.writes_field(key) {
+            return lost();
+        }
+        let mut found = Vec::new();
+        for file in 0..self.p.files.len() {
+            let classes: Vec<&'a oxc_ast::ast::Class<'a>> = self.p.files[file]
+                .semantic
+                .nodes()
+                .iter()
+                .filter_map(|n| match n.kind() {
+                    oxc_ast::AstKind::Class(c) => Some(c),
+                    _ => None,
+                })
+                .collect();
+            for class in classes {
+                let class = ClassRef { file, class };
+                let maybe_client = match class
+                    .class
+                    .heritage
+                    .as_ref()
+                    .map(|h| strip_parens(&h.expression))
+                {
+                    None => false,
+                    Some(Expression::Identifier(_)) => self.extends_client(class),
+                    Some(_) => true,
+                };
+                if !maybe_client {
+                    continue;
+                }
+                for element in &class.class.body.body {
+                    let named = match element {
+                        ClassElement::MethodDefinition(m) => {
+                            m.key.is_specific_static_name(key)
+                                || (m.kind == MethodDefinitionKind::Constructor
+                                    && m.value.params.items.iter().any(|p| {
+                                        p.has_modifier()
+                                            && p.pattern
+                                                .get_binding_identifier()
+                                                .is_some_and(|id| id.name == key)
+                                    }))
+                        }
+                        ClassElement::PropertyDefinition(p) => p.key.is_specific_static_name(key),
+                        ClassElement::AccessorProperty(p) => p.key.is_specific_static_name(key),
+                        ClassElement::TSIndexSignature(_) => true,
+                        _ => false,
+                    };
+                    if named {
+                        found.push((class, element));
+                    }
+                }
+            }
+        }
+        let [(class, ClassElement::MethodDefinition(m))] = found.as_slice() else {
+            return if found.is_empty() {
+                Value::Unknown
+            } else {
+                lost()
+            };
+        };
+        if m.r#static || m.kind != MethodDefinitionKind::Method || m.value.body.is_none() {
+            return lost();
+        }
+        Value::Func(Rc::new(Func {
+            bound: Vec::new(),
+            file: class.file,
+            kind: FuncKind::Function(&m.value),
+            this: Value::Db(h),
+            lexical_via: None,
+            name: Some(format!("{}.{key}", class.name())),
+            home: Some(*class),
+        }))
     }
 
     /// An ambient wrapper: inside an open ambient transaction it joins it;
@@ -2986,15 +3266,37 @@ impl<'p, 'a> Extractor<'p, 'a> {
         args: Vec<Value<'a>>,
         work: &Rc<Func<'a>>,
         wrapper: String,
+        store: AmbientStore,
     ) -> Value<'a> {
         if self.ambient.is_some() {
-            return self.call_func(work, Vec::new(), call.span);
+            // Joining is only the store's own transaction: another store
+            // is empty here, and the wrapper would open a second
+            // transaction on its own connection.
+            if store.joins
+                && self
+                    .ambient_ctx
+                    .as_ref()
+                    .is_some_and(|(s, _)| s.store == store.store)
+            {
+                return self.call_func(work, Vec::new(), call.span);
+            }
+            self.mark_value_sites(&Value::Func(work.clone()));
+            self.havoc_all(
+                call.span,
+                format!("the ambient wrapper `{wrapper}` inside a transaction it does not join (another store, or no `getStore()` join): it opens a second one on its own connection, so anything may happen to tracked rows here"),
+            );
+            return Value::Unknown;
         }
+        let has_queue = store.queue_key.is_some();
         let saved = self.ambient_pending.replace((work.clone(), false));
+        let saved_store = self.ambient_store.replace(store);
+        let saved_opened = self.ambient_opened.take();
         let mut value = Value::Unknown;
         let mut body = self.capture(|x| value = x.call_func(func, args, call.span));
         let opened = self.ambient_pending.as_ref().is_some_and(|(_, o)| *o);
+        let tx = std::mem::replace(&mut self.ambient_opened, saved_opened);
         self.ambient_pending = saved;
+        self.ambient_store = saved_store;
         if !opened {
             self.block.append(&mut body);
             for arg in &call.arguments {
@@ -3009,19 +3311,96 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return Value::Unknown;
         }
         let site = self.site(call.span);
+        let mut havocs = false;
         match ops::only_transaction(body) {
             Ok(IOp::Tx {
                 isolation, body, ..
-            }) => self.emit(IOp::Tx {
-                isolation,
-                wrapper: Some(wrapper),
-                site,
-                body,
-            }),
+            }) => {
+                havocs = ops::has_havoc(&body);
+                self.emit(IOp::Tx {
+                    isolation,
+                    wrapper: Some(wrapper.clone()),
+                    site,
+                    body,
+                });
+            }
             Ok(other) => self.emit(other),
             Err(mut body) => self.block.append(&mut body),
         }
+        if has_queue && let Some(tx) = tx {
+            self.after_commit_hooks(call, tx, havocs, &wrapper);
+        }
         value
+    }
+
+    /// The hooks the transaction `tx` queued, run in order after it
+    /// commits, outside it. Code the extractor does not follow inside the
+    /// transaction (a havoc), or code it does not follow that got the queue,
+    /// may have queued anything: then whatever runs after the commit is a
+    /// havoc.
+    fn after_commit_hooks(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        tx: u32,
+        havocs: bool,
+        wrapper: &str,
+    ) {
+        let hooks = self.after_commit.remove(&tx).unwrap_or_default();
+        if self.lost_queues.remove(&tx) || havocs {
+            self.havoc_all(
+                call.span,
+                format!("the hooks queued to run after the commit of `{wrapper}`'s transaction: code the extractor does not follow may have queued some, so anything may happen to tracked rows here"),
+            );
+            return;
+        }
+        // A hook may be queued under a condition or in a loop, so each runs
+        // any number of times, in any order: one loop over the alternatives.
+        let mut hooks: Vec<Vec<IOp>> = hooks.into_iter().filter(|h| !h.is_empty()).collect();
+        let Some(mut body) = hooks.pop() else {
+            return;
+        };
+        let site = self.site(call.span);
+        while let Some(then) = hooks.pop() {
+            body = vec![IOp::If {
+                cond: ICond::Opaque,
+                site: site.clone(),
+                then,
+                otherwise: body,
+            }];
+        }
+        let bind = self.new_bind(BindKind::Element, None, Some("hook".to_owned()), None);
+        self.clock += 1;
+        self.emit(IOp::ForEach {
+            source: None,
+            bind,
+            site,
+            body,
+        });
+        self.clock += 1;
+    }
+
+    /// What a hook queued on an after-commit queue does, run where it is
+    /// queued (the code it closes over is still in scope) as it will run:
+    /// after the commit, outside every transaction.
+    fn after_commit_run(&mut self, hook: &Rc<Func<'a>>, span: Span) -> Vec<IOp> {
+        let saved = (
+            self.ambient.take(),
+            self.ambient_ctx.take(),
+            self.ambient_store.take(),
+            self.ambient_pending.take(),
+            std::mem::take(&mut self.txs),
+        );
+        let ops = self.capture(|x| {
+            x.call_func(hook, Vec::new(), span);
+        });
+        (
+            self.ambient,
+            self.ambient_ctx,
+            self.ambient_store,
+            self.ambient_pending,
+            self.txs,
+        ) = saved;
+        ops
     }
 
     /// The transaction an ambient wrapper's body opens: `work` runs in it,
@@ -3036,9 +3415,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let id = self.fresh_id();
         self.txs.push(id);
         let saved = self.ambient.replace(id);
+        let saved_loops = std::mem::replace(&mut self.ambient_loops, self.loops);
+        let saved_ctx = match self.ambient_store.clone() {
+            Some(store) => self.ambient_ctx.replace((store, id)),
+            None => self.ambient_ctx.take(),
+        };
         let mut value = Value::Unknown;
         let body = self.capture(|x| value = x.call_func(work, Vec::new(), span));
         self.ambient = saved;
+        self.ambient_ctx = saved_ctx;
+        self.ambient_loops = saved_loops;
+        self.ambient_opened = Some(id);
         self.txs.pop();
         self.emit(IOp::Tx {
             isolation,
@@ -3680,15 +4067,43 @@ pub(crate) fn lower_first(name: &str) -> String {
     }
 }
 
-/// An ambient wrapper in the one shape the extractor models: an optional
+/// An ambient wrapper in a shape the extractor models: an optional
 /// `if (<store>.getStore()) return work();` (joining a transaction already
-/// open), then `return <client>.<open a transaction>((tx) => <store>.run(tx, work),
-/// options?)`, with `work` the parameter at `work_at`. Gives the `work`
-/// parameter and the `<store>` receivers, which the caller checks are one
-/// `AsyncLocalStorage` and that `work` is never reassigned.
+/// open), then either `return <client>.<open a transaction>((tx) =>
+/// <store>.run(tx, work), options?)`, or, with an after-commit queue,
+/// `const <queue> = []; const <result> = await <client>.<open a
+/// transaction>((tx) => <store>.run({ <client key>: tx, <queue key>:
+/// <queue> }, work), options?); for (const <hook> of <queue>) await
+/// <hook>(); return <result>;`, with `work` the parameter at `work_at`.
+/// Gives the `work` parameter, the `<store>` receivers and the context's
+/// parts, which the caller checks: one `AsyncLocalStorage`, and `work`,
+/// `<queue>`, `<result>` and `<hook>` used nowhere else.
 struct Shape<'b, 'a> {
     work: Option<SymbolId>,
+    joins: bool,
     stores: Vec<&'b IdentifierReference<'a>>,
+    client_key: Option<String>,
+    queue: Option<Queue>,
+    result: Option<SymbolId>,
+}
+
+struct Queue {
+    symbol: SymbolId,
+    hook: SymbolId,
+    key: String,
+}
+
+/// The async-local store an ambient wrapper keeps its context in, and the
+/// context's shape: the transaction client itself (`client_key` none), or
+/// an object with it under `client_key` and the after-commit queue under
+/// `queue_key`.
+#[derive(Clone)]
+pub(crate) struct AmbientStore {
+    store: (FileId, SymbolId),
+    /// The body joins an open transaction (`if (<store>.getStore()) return work();`).
+    joins: bool,
+    client_key: Option<String>,
+    queue_key: Option<String>,
 }
 
 fn ambient_shape<'b, 'a>(
@@ -3707,28 +4122,122 @@ fn ambient_shape<'b, 'a>(
         .get_binding_identifier()?;
     let work = id.name.as_str();
     let mut stores = Vec::new();
-    let tx = match body {
-        Body::Expr(e) => e,
-        Body::Stmts(stmts) => {
-            let (join, last) = match stmts {
-                [last] => (None, last),
-                [join, last] => (Some(join), last),
-                _ => return None,
-            };
-            if let Some(join) = join {
-                stores.push(join_store(join, work)?);
-            }
-            match last {
-                Statement::ReturnStatement(r) => r.argument.as_ref()?,
-                _ => return None,
-            }
-        }
-    };
-    stores.push(store_transaction(tx, work, data)?);
-    Some(Shape {
+    let mut shape = Shape {
         work: id.symbol_id.get(),
-        stores,
-    })
+        joins: false,
+        stores: Vec::new(),
+        client_key: None,
+        queue: None,
+        result: None,
+    };
+    let stmts = match body {
+        Body::Expr(e) => {
+            let (store, _) = store_transaction(e, work, None, data)?;
+            stores.push(store);
+            shape.stores = stores;
+            return Some(shape);
+        }
+        Body::Stmts(stmts) => stmts,
+    };
+    let rest = match stmts.split_first() {
+        Some((join @ Statement::IfStatement(_), rest)) if !rest.is_empty() => {
+            stores.push(join_store(join, work)?);
+            shape.joins = true;
+            rest
+        }
+        _ => stmts,
+    };
+    match rest {
+        [Statement::ReturnStatement(r)] => {
+            let (store, _) = store_transaction(r.argument.as_ref()?, work, None, data)?;
+            stores.push(store);
+        }
+        [queue, result, hooks, Statement::ReturnStatement(r)] => {
+            let (queue_id, queue_init) = const_binding(queue)?;
+            if !matches!(strip_parens(queue_init?), Expression::ArrayExpression(a) if a.elements.is_empty())
+            {
+                return None;
+            }
+            let (result_id, result_init) = const_binding(result)?;
+            let queue_name = queue_id.name.as_str();
+            let (store, context) = store_transaction(result_init?, work, Some(queue_name), data)?;
+            stores.push(store);
+            let (client_key, queue_key) = context?;
+            let hook = hooks_loop(hooks, queue_name)?;
+            if !matches!(r.argument.as_ref().map(strip_parens), Some(Expression::Identifier(i)) if i.name == result_id.name)
+            {
+                return None;
+            }
+            shape.client_key = Some(client_key);
+            shape.queue = Some(Queue {
+                symbol: queue_id.symbol_id.get()?,
+                hook: hook.symbol_id.get()?,
+                key: queue_key,
+            });
+            shape.result = Some(result_id.symbol_id.get()?);
+        }
+        _ => return None,
+    }
+    shape.stores = stores;
+    Some(shape)
+}
+
+/// `const <name> = <init>;`, one plain binding.
+fn const_binding<'b, 'a>(
+    stmt: &'b Statement<'a>,
+) -> Option<(
+    &'b oxc_ast::ast::BindingIdentifier<'a>,
+    Option<&'b Expression<'a>>,
+)> {
+    let Statement::VariableDeclaration(d) = stmt else {
+        return None;
+    };
+    let [decl] = d.declarations.as_slice() else {
+        return None;
+    };
+    if d.kind != oxc_ast::ast::VariableDeclarationKind::Const {
+        return None;
+    }
+    let BindingPattern::BindingIdentifier(id) = &decl.id else {
+        return None;
+    };
+    Some((id, decl.init.as_ref()))
+}
+
+/// `for (const <hook> of <queue>) await <hook>();`: the hook.
+fn hooks_loop<'b, 'a>(
+    stmt: &'b Statement<'a>,
+    queue: &str,
+) -> Option<&'b oxc_ast::ast::BindingIdentifier<'a>> {
+    let Statement::ForOfStatement(f) = stmt else {
+        return None;
+    };
+    if f.r#await || !matches!(strip_parens(&f.right), Expression::Identifier(q) if q.name == queue)
+    {
+        return None;
+    }
+    let oxc_ast::ast::ForStatementLeft::VariableDeclaration(d) = &f.left else {
+        return None;
+    };
+    let [decl] = d.declarations.as_slice() else {
+        return None;
+    };
+    let BindingPattern::BindingIdentifier(hook) = &decl.id else {
+        return None;
+    };
+    let body = match &f.body {
+        Statement::BlockStatement(b) => match b.body.as_slice() {
+            [only] => only,
+            _ => return None,
+        },
+        other => other,
+    };
+    let Statement::ExpressionStatement(e) = body else {
+        return None;
+    };
+    (matches!(strip_parens(&e.expression), Expression::AwaitExpression(_))
+        && is_call_of(&e.expression, hook.name.as_str()))
+    .then_some(hook)
 }
 
 /// A function's body: statements, or the expression an arrow returns.
@@ -3826,6 +4335,81 @@ fn store_call<'b, 'a>(
     }
 }
 
+/// Whether the context `<store>.getStore()` gives at `node` (the call, or a
+/// reference to a `const` holding it) is only tested (`if (ctx)`, `!ctx`),
+/// read for its transaction client (never written), or used to queue a hook
+/// (`ctx.<queue>.push(...)`): then the extractor sees every hook queued and
+/// nothing replaces the client or the queue (#98).
+fn context_use_ok(
+    sem: &oxc_semantic::Semantic<'_>,
+    node: oxc_semantic::NodeId,
+    client: &str,
+    queue: &str,
+    depth: u32,
+) -> bool {
+    use oxc_ast::AstKind;
+    let nodes = sem.nodes();
+    // Parentheses, `!` assertions and `?.` chains wrap the value as is.
+    let mut node = node;
+    let mut parent = nodes.parent_id(node);
+    while matches!(
+        nodes.kind(parent),
+        AstKind::ParenthesizedExpression(_)
+            | AstKind::TSNonNullExpression(_)
+            | AstKind::ChainExpression(_)
+    ) {
+        node = parent;
+        parent = nodes.parent_id(node);
+    }
+    let span = nodes.kind(node).span();
+    match nodes.kind(parent) {
+        AstKind::IfStatement(i) => i.test.span() == span,
+        AstKind::UnaryExpression(u) => u.operator == UnaryOperator::LogicalNot,
+        AstKind::StaticMemberExpression(m) if m.object.span() == span => {
+            let key = m.property.name.as_str();
+            let written = matches!(
+                nodes.parent_kind(parent),
+                AstKind::AssignmentExpression(_)
+                    | AstKind::UpdateExpression(_)
+                    | AstKind::ArrayAssignmentTarget(_)
+                    | AstKind::ObjectAssignmentTarget(_)
+                    | AstKind::AssignmentTargetRest(_)
+                    | AstKind::AssignmentTargetWithDefault(_)
+                    | AstKind::AssignmentTargetPropertyProperty(_)
+                    | AstKind::ForInStatement(_)
+                    | AstKind::ForOfStatement(_)
+            ) || matches!(nodes.parent_kind(parent), AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Delete);
+            if key == client {
+                return !written;
+            }
+            if key != queue || written {
+                return false;
+            }
+            let push = nodes.parent_id(parent);
+            matches!(nodes.kind(push), AstKind::StaticMemberExpression(p)
+                if p.property.name == "push" && p.object.span() == m.span)
+                && matches!(nodes.parent_kind(push), AstKind::CallExpression(c)
+                    if c.callee.span() == nodes.kind(push).span())
+        }
+        AstKind::VariableDeclarator(d)
+            if depth == 0 && d.init.as_ref().is_some_and(|i| i.span() == span) =>
+        {
+            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                return false;
+            };
+            let Some(symbol) = id.symbol_id.get() else {
+                return false;
+            };
+            !sem.scoping().symbol_is_mutated(symbol)
+                && sem
+                    .scoping()
+                    .get_resolved_references(symbol)
+                    .all(|r| context_use_ok(sem, r.node_id(), client, queue, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 /// `if (<store>.getStore()) return work();`: the store.
 fn join_store<'b, 'a>(stmt: &'b Statement<'a>, work: &str) -> Option<&'b IdentifierReference<'a>> {
     let Statement::IfStatement(s) = stmt else {
@@ -3844,13 +4428,16 @@ fn join_store<'b, 'a>(stmt: &'b Statement<'a>, work: &str) -> Option<&'b Identif
     (call.arguments.is_empty() && s.alternate.is_none() && returns_work).then_some(store)
 }
 
-/// `<client>.<open a transaction>((tx) => <store>.run(tx, work), options?)`,
-/// the opening method being the data-access adapter's: the store.
+/// `<client>.<open a transaction>((tx) => <store>.run(<context>, work),
+/// options?)`, the opening method being the data-access adapter's: the
+/// store, and the context's keys. The context is `tx` itself when there is
+/// no `queue` (keys `None`), else `{ <client key>: tx, <queue key>: queue }`.
 fn store_transaction<'b, 'a>(
     e: &'b Expression<'a>,
     work: &str,
+    queue: Option<&str>,
     data: &dyn crate::adapter::DataAccess,
-) -> Option<&'b IdentifierReference<'a>> {
+) -> Option<(&'b IdentifierReference<'a>, Option<(String, String)>)> {
     let Expression::CallExpression(call) = unwrap_await(e) else {
         return None;
     };
@@ -3871,9 +4458,35 @@ fn store_transaction<'b, 'a>(
     };
     let tx = param.pattern.get_binding_identifier()?.name.as_str();
     let (run, store) = store_call(body.only_return()?, "run")?;
-    matches!(run.arguments.as_slice(), [Argument::Identifier(a), Argument::Identifier(b)]
-        if a.name == tx && b.name == work)
-    .then_some(store)
+    let [context, Argument::Identifier(w)] = run.arguments.as_slice() else {
+        return None;
+    };
+    if w.name != work {
+        return None;
+    }
+    let ident = |e: &Expression<'_>, name: &str| matches!(strip_parens(e), Expression::Identifier(i) if i.name == name);
+    let Some(queue) = queue else {
+        return matches!(context, Argument::Identifier(a) if a.name == tx).then_some((store, None));
+    };
+    let Argument::ObjectExpression(o) = context else {
+        return None;
+    };
+    let mut client_key = None;
+    let mut queue_key = None;
+    for prop in &o.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            return None;
+        };
+        let key = key_name(&p.key)?;
+        if ident(&p.value, tx) && client_key.is_none() {
+            client_key = Some(key);
+        } else if ident(&p.value, queue) && queue_key.is_none() {
+            queue_key = Some(key);
+        } else {
+            return None;
+        }
+    }
+    Some((store, Some((client_key?, queue_key?))))
 }
 
 /// Whether `stmts` declare a `var` (outside nested functions): it outlives

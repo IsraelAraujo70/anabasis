@@ -7,6 +7,18 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### v1.x, catch paths around database work and the client's own transaction wrapper (#99, #98)
+
+**Added**
+
+- A `try/catch` around database work is modeled: the catch is taken from
+  every place an exception can leave the `try`, a transaction it leaves
+  rolled back. Corpus case `99-order-consumer-catch`.
+- A transaction wrapper that is a method of the project's `PrismaClient`
+  subclass, with an after-commit queue and its async-local store in
+  another module, is followed, and its hooks run after the commit. Corpus
+  case `98-payment-client-subclass-tx`. No format changed.
+
 ### v1.x, a declared scope of entry points (#102)
 
 **Formats**

@@ -253,6 +253,11 @@ pub(crate) trait DataAccess: Sync + std::fmt::Debug {
     /// the safety nets use it for code the interpreter does not run.
     fn call_shape(&self, schema: &Schema, call: &CallExpression<'_>) -> Option<CallShape>;
 
+    /// Whether `client.<key>` is the library's own member (a model accessor,
+    /// a client method): a method of a project subclass of the client with
+    /// that name is never taken for it.
+    fn client_member(&self, schema: &Schema, key: &str) -> bool;
+
     /// Whether `client.<method>(callback, options?)` runs `callback` with a
     /// transaction client inside a new transaction (an ambient wrapper's
     /// body opens one this way).

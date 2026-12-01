@@ -110,6 +110,13 @@ pub enum Value<'a> {
     /// An instant or a span of time, in milliseconds (only when a lease
     /// names a time field).
     Time(Rc<TimeLin>),
+    /// What `getStore()` returns inside the ambient transaction with this
+    /// id when the wrapper keeps an object there: its transaction client and
+    /// its after-commit queue (`AmbientStore`). Never nullish.
+    AmbientCtx(u32),
+    /// The after-commit queue of the ambient transaction with this id:
+    /// `push` queues a hook.
+    AfterCommit(u32),
 }
 
 /// `now·clock + stamp·(a time field of a read) + k` milliseconds. `Date`

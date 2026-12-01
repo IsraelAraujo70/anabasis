@@ -458,6 +458,31 @@ neutral domain.
   row until repairs can be certain ([why](model.md#promises-about-what-happens-later));
   corpus case `41-payment-failed-refunded` kills a run between two
   autocommit writes on Postgres.
+- The two shapes that made every consumer and request path of a large
+  real monorepo havoc (#99, #98). Status: done, in review; no new IR
+  shape, so no IR bump:
+  - A `try/catch` around database work (#99, case
+    `99-order-consumer-catch`, a generic consumer base class whose
+    `consume` wraps the handler): the catch is taken from every place an
+    exception can leave the `try`, a transaction it leaves rolled back
+    (outside one, what ran stays); a catch that rethrows is a run that
+    stops. A `try` with a `var`, a catch parameter with a default, a
+    `finally` that reaches the database or leaves early, or a transaction
+    that asks a provider or makes a counted call stays havoc
+    (`tests/unrecognized.rs`, and unit tests in `extract/ops.rs`).
+  - `runTransaction` as a method of the project's `PrismaClient` subclass,
+    with an after-commit queue and the async-local store in another module
+    (#98, case `98-payment-client-subclass-tx`): the method is followed
+    through `DataAccess::client_member`, the store's every reference in the
+    project is checked, and the queued hooks run after the commit. A queue
+    the extractor loses track of, a store another module enters, a method
+    two subclasses declare, and hooks run before the commit stay havoc
+    (`tests/unrecognized.rs`).
+  - Case 99 gives `terminal-is-final`, `transition-is-guarded` and
+    `no-stale-transition` violated at the catch's ON_HOLD write in the
+    buggy twin; case 98 the same three at the after-commit hook's VOIDED
+    write; every promise holds in both fixed twins, on everystate and TLC.
+    Both scenarios reproduce the bug on Postgres and conform (M5).
 
 Done when: every issue of the milestone is closed, the corpus stays at zero
 false alarms, and everystate and TLC agree on every model.
