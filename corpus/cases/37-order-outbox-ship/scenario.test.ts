@@ -5,6 +5,7 @@ import {
   connectSql,
   databaseName,
   databaseUrl,
+  expectConformance,
   Interleaver,
   isQuery,
   outcome,
@@ -141,6 +142,6 @@ describe('a message the outbox did not write', () => {
   });
 });
 
-// Phase B of #45: `expectConformance(CASE, ...)` once the extractor reads
-// `delivers` and `count` (#22, #40); today `anabasis` rejects the promises file.
-it.todo('the traces conform to the models');
+// M5: both traces conform to their own twin's models (the promise that
+// counts is listed as not checked against traces); the buggy run's parcel create is at a line the fixed IR has no statement for: the fix moved it into the transaction.
+it('the traces conform to the models', () => expectConformance(CASE, 'outside'));

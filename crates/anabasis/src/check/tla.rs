@@ -16,8 +16,9 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use super::model::{
-    ABSENT, Action, DELIVERED, FOUND, FieldKind, Heard, KNOWN, Micro, Model, NExpr, NO_ROW, NO_SLOT, NOT_YET, PRESENT,
-    NOTHING, NUpdate, OTHER_OUTCOME, Outcome, PCond, Proc, Stamp, StmtKind, TOOK, UNKNOWN, Vals,
+    ABSENT, Action, DELIVERED, FOUND, FieldKind, Heard, KNOWN, Micro, Model, NExpr, NO_ROW,
+    NO_SLOT, NOT_YET, NOTHING, NUpdate, OTHER_OUTCOME, Outcome, PCond, PRESENT, Proc, Stamp,
+    StmtKind, TOOK, UNKNOWN, Vals,
 };
 use crate::ir::{CmpOp, Expr, LeaseKind, Term};
 
@@ -444,7 +445,10 @@ fn op_text(op: CmpOp) -> &'static str {
 fn expr(model: &Model, e: &Expr, env: &Env<'_>, d: &str, c: &str) -> String {
     match e {
         Expr::Cmp { left, op, right } => {
-            let (a, b) = (term(model, left, right, env, c), term(model, right, left, env, c));
+            let (a, b) = (
+                term(model, left, right, env, c),
+                term(model, right, left, env, c),
+            );
             let numeric = |t: &Term| match t {
                 Term::Field { field, .. } => {
                     model.nums.contains(field) && !model.enums.contains_key(field)
@@ -914,7 +918,9 @@ fn spec_with(model: &Model, observe: bool) -> String {
             init.push("mark \\in [MsgSlots -> {\"none\", \"done\"}]".into());
             // Only a message that was sent can have been handled.
             if model.msgs > 0 {
-                init.push("\\A mi \\in MsgSlots : msg[mi] = \"absent\" => mark[mi] = \"none\"".into());
+                init.push(
+                    "\\A mi \\in MsgSlots : msg[mi] = \"absent\" => mark[mi] = \"none\"".into(),
+                );
             }
         }
         init.push("markBy = [mi \\in MsgSlots |-> NONE]".into());
@@ -2707,7 +2713,11 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 s.guard(format!("({mark}[{k}] = \"done\" \\/ {by}[{k}] = me)"));
             }
             if let Some(f) = field {
-                let v = if outcome == Outcome::Hit { PRESENT } else { NO_ROW };
+                let v = if outcome == Outcome::Hit {
+                    PRESENT
+                } else {
+                    NO_ROW
+                };
                 s.set_local(&[(f.clone(), string(v))]);
             }
         }
@@ -2729,7 +2739,9 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             // (the broker may hold it), and a pending one is its run's.
             s.msg = s.bind(
                 "ms",
-                format!("[mi \\in MsgSlots |-> IF {msg}[mi] = \"absent\" THEN {any}[mi] ELSE {msg}[mi]]"),
+                format!(
+                    "[mi \\in MsgSlots |-> IF {msg}[mi] = \"absent\" THEN {any}[mi] ELSE {msg}[mi]]"
+                ),
             );
         }
         (kind, outcome) => unreachable!("{kind:?} has no outcome {outcome:?}"),

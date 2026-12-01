@@ -405,8 +405,17 @@ impl<'a> Reader<'_, 'a> {
         }
         out.calls = self.calls.take();
         for d in &out.deliveries {
-            if out.deliveries.iter().filter(|o| same_target(&o.target, &d.target)).count() > 1 {
-                return Err(miette!("{}: `delivers` links this consumer a second time", d.at));
+            if out
+                .deliveries
+                .iter()
+                .filter(|o| same_target(&o.target, &d.target))
+                .count()
+                > 1
+            {
+                return Err(miette!(
+                    "{}: `delivers` links this consumer a second time",
+                    d.at
+                ));
             }
         }
         Ok(out)
@@ -1301,10 +1310,16 @@ impl<'a> Reader<'_, 'a> {
         if counted(&left) || counted(&right) {
             // A count is compared with a literal or an `Int` field of the row.
             if counted(&left) && counted(&right) {
-                return Err(self.error(span, "compare a count with an integer or an `Int` field of the row"));
+                return Err(self.error(
+                    span,
+                    "compare a count with an integer or an `Int` field of the row",
+                ));
             }
             if row.params.len() == 2 {
-                return Err(self.error(span, "a promise over two rows cannot count rows or calls: write it over one row"));
+                return Err(self.error(
+                    span,
+                    "a promise over two rows cannot count rows or calls: write it over one row",
+                ));
             }
             return Ok(Expr::Cmp { left, op, right });
         }
@@ -1611,12 +1626,19 @@ impl<'a> Reader<'_, 'a> {
         arg: &'a oxc_ast::ast::Argument<'a>,
     ) -> Result<(&'a str, &'a Expression<'a>), Report> {
         let oxc_ast::ast::Argument::ArrowFunctionExpression(arrow) = arg else {
-            return Err(self.error(arg.span(), "write the filter as an arrow function: `(c) => ...`"));
+            return Err(self.error(
+                arg.span(),
+                "write the filter as an arrow function: `(c) => ...`",
+            ));
         };
         let [p] = arrow.params.items.as_slice() else {
             return Err(self.error(arrow.params.span, "the filter takes one parameter"));
         };
-        let Some(id) = p.pattern.get_binding_identifier().filter(|_| p.initializer.is_none()) else {
+        let Some(id) = p
+            .pattern
+            .get_binding_identifier()
+            .filter(|_| p.initializer.is_none())
+        else {
             return Err(self.error(p.span, "the parameter must be a plain name"));
         };
         let body = match &arrow.body {
@@ -1643,7 +1665,10 @@ impl<'a> Reader<'_, 'a> {
                 Ok(out)
             }
             Expression::BinaryExpression(b)
-                if matches!(b.operator, BinaryOperator::StrictEquality | BinaryOperator::Equality) =>
+                if matches!(
+                    b.operator,
+                    BinaryOperator::StrictEquality | BinaryOperator::Equality
+                ) =>
             {
                 let field_of = |e: &'a Expression<'a>| match strip_parens(e) {
                     Expression::StaticMemberExpression(m) => match &m.object {
@@ -1657,12 +1682,17 @@ impl<'a> Reader<'_, 'a> {
                 match (field_of(&b.left), field_of(&b.right)) {
                     (Some(f), None) => Ok(vec![(f, &b.right)]),
                     (None, Some(f)) => Ok(vec![(f, &b.left)]),
-                    _ => Err(self.error(b.span, format!("compare one field of `{param}` with something else"))),
+                    _ => Err(self.error(
+                        b.span,
+                        format!("compare one field of `{param}` with something else"),
+                    )),
                 }
             }
             other => Err(self.error(
                 other.span(),
-                format!("only `{param}.field === ...` comparisons joined by `&&` are supported here"),
+                format!(
+                    "only `{param}.field === ...` comparisons joined by `&&` are supported here"
+                ),
             )),
         }
     }
@@ -1670,21 +1700,38 @@ impl<'a> Reader<'_, 'a> {
     /// `delivers(Consumer.prototype.handle, outbox<Row>((m) => m.topic === 'x'))`.
     fn delivers(&self, call: &'a oxc_ast::ast::CallExpression<'a>) -> Result<DeliveryDecl, Report> {
         let [f, from] = call.arguments.as_slice() else {
-            return Err(self.error(call.span, "`delivers` takes a consumer and `outbox<Model>(...)`"));
+            return Err(self.error(
+                call.span,
+                "`delivers` takes a consumer and `outbox<Model>(...)`",
+            ));
         };
         let target = self.fn_target(f.as_expression(), f.span(), "delivers")?;
         let Some(Expression::CallExpression(ob)) = from.as_expression().map(strip_parens) else {
-            return Err(self.error(from.span(), "the second argument is `outbox<Model>((m) => ...)`"));
+            return Err(self.error(
+                from.span(),
+                "the second argument is `outbox<Model>((m) => ...)`",
+            ));
         };
         if !matches!(&ob.callee, Expression::Identifier(id) if id.name == "outbox") {
-            return Err(self.error(ob.span, "the second argument is `outbox<Model>((m) => ...)`"));
+            return Err(self.error(
+                ob.span,
+                "the second argument is `outbox<Model>((m) => ...)`",
+            ));
         }
         let entity = match ob.type_arguments.as_deref().map(|t| t.params.as_slice()) {
             Some([ty]) => self.model_of(ty, ob.span)?,
-            _ => return Err(self.error(ob.span, "write the model as the type argument: `outbox<OutboxMessage>(...)`")),
+            _ => {
+                return Err(self.error(
+                    ob.span,
+                    "write the model as the type argument: `outbox<OutboxMessage>(...)`",
+                ));
+            }
         };
         let def = self.schema.model(&entity).ok_or_else(|| {
-            self.error(ob.span, format!("`{entity}` is not a model in prisma/schema.prisma"))
+            self.error(
+                ob.span,
+                format!("`{entity}` is not a model in prisma/schema.prisma"),
+            )
         })?;
         let [filter] = ob.arguments.as_slice() else {
             return Err(self.error(ob.span, "`outbox` takes one arrow function"));
@@ -1695,11 +1742,19 @@ impl<'a> Reader<'_, 'a> {
         if !matches!(body, Expression::BooleanLiteral(b) if b.value) {
             for (field, value) in self.equalities(body, param)? {
                 let Expression::StringLiteral(lit) = strip_parens(value) else {
-                    return Err(self.error(value.span(), format!("compare `{param}.{field}` with a string literal")));
+                    return Err(self.error(
+                        value.span(),
+                        format!("compare `{param}.{field}` with a string literal"),
+                    ));
                 };
                 match def.field(&field) {
                     Some(fd) if fd.ty == "String" && !fd.list => {}
-                    _ => return Err(self.error(value.span(), format!("`{field}` is not a text field of {entity}"))),
+                    _ => {
+                        return Err(self.error(
+                            value.span(),
+                            format!("`{field}` is not a text field of {entity}"),
+                        ));
+                    }
                 }
                 out.insert(field, lit.value.as_str().unwrap_or_default().to_owned());
             }
@@ -1825,12 +1880,28 @@ pub fn target_label(target: &CutTarget) -> String {
 fn same_target(a: &CutTarget, b: &CutTarget) -> bool {
     match (a, b) {
         (
-            CutTarget::Function { specifier: s1, name: n1 },
-            CutTarget::Function { specifier: s2, name: n2 },
+            CutTarget::Function {
+                specifier: s1,
+                name: n1,
+            },
+            CutTarget::Function {
+                specifier: s2,
+                name: n2,
+            },
         ) => s1 == s2 && n1 == n2,
         (
-            CutTarget::Method { specifier: s1, class: c1, method: m1, is_static: i1 },
-            CutTarget::Method { specifier: s2, class: c2, method: m2, is_static: i2 },
+            CutTarget::Method {
+                specifier: s1,
+                class: c1,
+                method: m1,
+                is_static: i1,
+            },
+            CutTarget::Method {
+                specifier: s2,
+                class: c2,
+                method: m2,
+                is_static: i2,
+            },
         ) => s1 == s2 && c1 == c2 && m1 == m2 && i1 == i2,
         _ => false,
     }

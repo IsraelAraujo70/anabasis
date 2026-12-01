@@ -548,7 +548,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return None;
         }
         let def = &self.p.schema.models[model];
-        let unique = def.unique_fields().find(|f| !matches!(obj.get(&f.name), Value::Undefined))?;
+        let unique = def
+            .unique_fields()
+            .find(|f| !matches!(obj.get(&f.name), Value::Undefined))?;
         let key = vec![(unique.name.clone(), name_of(&obj.get(&unique.name)))];
         let name = def.name.clone();
         let base = self.pending_name.take().unwrap_or_else(|| "claimed".into());

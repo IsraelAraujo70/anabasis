@@ -6,6 +6,7 @@ import {
   connectSql,
   databaseName,
   databaseUrl,
+  expectConformance,
   Interleaver,
   isQuery,
   outcome,
@@ -143,6 +144,6 @@ describe('a failed call', () => {
   });
 });
 
-// Phase B of #45: `expectConformance(CASE, ...)` once the extractor reads
-// `calls`; today `anabasis` rejects the promises file.
-it.todo('the traces conform to the models');
+// M5: both traces conform to their own twin's models (the promise that
+// counts is listed as not checked against traces); the buggy run claims a RUNNING job, which the fixed model's claim cannot match.
+it('the traces conform to the models', () => expectConformance(CASE, 'leaves'));

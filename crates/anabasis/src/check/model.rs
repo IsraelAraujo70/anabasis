@@ -989,12 +989,24 @@ pub fn compile_in(
     // some statement writes or reads messages.
     let marks_or_msgs = (
         stmts().any(|s| matches!(s.kind, StmtKind::Claim { .. })),
-        stmts().any(|s| matches!(s.kind, StmtKind::Message | StmtKind::MsgHavoc | StmtKind::Claim { .. }))
-            || procs.iter().any(|p| {
-                p.actions
-                    .iter()
-                    .any(|a| a.micro.iter().any(|m| matches!(m, Micro::Hear { from: Heard::Delivered, .. })))
-            }),
+        stmts().any(|s| {
+            matches!(
+                s.kind,
+                StmtKind::Message | StmtKind::MsgHavoc | StmtKind::Claim { .. }
+            )
+        }) || procs.iter().any(|p| {
+            p.actions.iter().any(|a| {
+                a.micro.iter().any(|m| {
+                    matches!(
+                        m,
+                        Micro::Hear {
+                            from: Heard::Delivered,
+                            ..
+                        }
+                    )
+                })
+            })
+        }),
     );
     let has_tx = stmts().any(|s| s.in_tx);
     let has_atomic = stmts().any(|s| s.atomic);
@@ -1750,14 +1762,13 @@ impl<'m> ProcCompiler<'m> {
     /// The tracked row a create of a counted child or of an outbox row names
     /// through its foreign key.
     fn parent_named(&self, entity: &str, set: &BTreeMap<String, Val>) -> Option<Named> {
-        let (fk, references) = if let Some((_, _, fk, r)) =
-            self.mode.children.iter().find(|(_, e, ..)| e == entity)
-        {
-            (fk, r)
-        } else {
-            let ob = self.mode.outbox.filter(|o| o.entity == entity)?;
-            (&ob.fk, &ob.references)
-        };
+        let (fk, references) =
+            if let Some((_, _, fk, r)) = self.mode.children.iter().find(|(_, e, ..)| e == entity) {
+                (fk, r)
+            } else {
+                let ob = self.mode.outbox.filter(|o| o.entity == entity)?;
+                (&ob.fk, &ob.references)
+            };
         let value = match set.get(fk) {
             Some(Val::Name(n)) => n.clone(),
             _ => "?".into(),
@@ -2766,7 +2777,8 @@ impl<'m> ProcCompiler<'m> {
                     }
                 }
                 Op::Havoc { entity, at, via } => {
-                    for (counter, ..) in self.mode.children.iter().filter(|(_, e, ..)| e == entity) {
+                    for (counter, ..) in self.mode.children.iter().filter(|(_, e, ..)| e == entity)
+                    {
                         let kind = StmtKind::CountHavoc { counter: *counter };
                         out.push(Self::stmt(kind, at, via));
                     }
@@ -2775,11 +2787,17 @@ impl<'m> ProcCompiler<'m> {
                     }
                 }
                 Op::Write {
-                    entity, set, at, via, ..
+                    entity,
+                    set,
+                    at,
+                    via,
+                    ..
                 } if !self.mine(entity) => {
                     // A write that moves a counted row or a message to another
                     // row (its foreign key) changes the count: any.
-                    for (counter, _, fk, _) in self.mode.children.iter().filter(|(_, e, ..)| e == entity) {
+                    for (counter, _, fk, _) in
+                        self.mode.children.iter().filter(|(_, e, ..)| e == entity)
+                    {
                         if set.contains_key(fk) {
                             let kind = StmtKind::CountHavoc { counter: *counter };
                             out.push(Self::stmt(kind, at, via));

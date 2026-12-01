@@ -1288,10 +1288,14 @@ pub enum Term {
     State(String),
     /// `rows<Child>((c) => c.field === p.id).count()`: how many committed
     /// rows of `entity` have the promise row's id in `field`.
-    Count { count: Children },
+    Count {
+        count: Children,
+    },
     /// `calls(Client.prototype.fn, (c) => c.arg === p.id && ...)`: how many
     /// calls to a function named the promise's row in an argument field.
-    Calls { calls: CallCount },
+    Calls {
+        calls: CallCount,
+    },
 }
 
 /// The rows of another entity tied to the promise's row by a foreign key.

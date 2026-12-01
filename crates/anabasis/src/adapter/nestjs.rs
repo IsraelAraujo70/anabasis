@@ -109,15 +109,14 @@ impl Framework for NestJs {
         }
         // A queue named by something other than a literal (a constant) is
         // reported by its text, as a pattern is.
-        let processor =
-            find(class, &["@nestjs/bullmq", "@nestjs/bull"], "Processor").map(|d| {
-                first_string(d.args).unwrap_or_else(|| {
-                    d.args
-                        .first()
-                        .map(|a| span_text(d.source, a.span()).to_owned())
-                        .unwrap_or_default()
-                })
-            });
+        let processor = find(class, &["@nestjs/bullmq", "@nestjs/bull"], "Processor").map(|d| {
+            first_string(d.args).unwrap_or_else(|| {
+                d.args
+                    .first()
+                    .map(|a| span_text(d.source, a.span()).to_owned())
+                    .unwrap_or_default()
+            })
+        });
         match processor {
             Some(queue) if name == "process" => Some(Trigger::Message {
                 transport: Some("bullmq".to_owned()),

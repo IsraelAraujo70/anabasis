@@ -247,7 +247,11 @@ pub fn slices_with(
         }
         // Counts of related rows read the entities of those rows, and the
         // outbox whose messages the model holds.
-        if model.counters.iter().any(|c| matches!(c.term, crate::ir::Term::Count { .. })) {
+        if model
+            .counters
+            .iter()
+            .any(|c| matches!(c.term, crate::ir::Term::Count { .. }))
+        {
             let mut names: Vec<String> = model
                 .counters
                 .iter()
