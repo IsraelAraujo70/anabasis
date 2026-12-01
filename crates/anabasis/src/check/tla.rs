@@ -1061,6 +1061,31 @@ fn spec_with(model: &Model, observe: bool) -> String {
             ));
         }
     }
+    if has_cnt(model) {
+        init.push(cnt_init(model, !model.starts_absent || observe));
+    }
+    if model.msgs > 0 {
+        if model.starts_absent && !observe {
+            init.push("msg = [mi \\in MsgSlots |-> \"absent\"]".into());
+        } else {
+            init.push("msg \\in [MsgSlots -> {\"absent\", \"sent\"}]".into());
+        }
+        init.push("msgBy = [mi \\in MsgSlots |-> NONE]".into());
+    }
+    if model.marks {
+        if model.starts_absent && !observe {
+            init.push("mark = [mi \\in MsgSlots |-> \"none\"]".into());
+        } else {
+            init.push("mark \\in [MsgSlots -> {\"none\", \"done\"}]".into());
+            // Only a message that was sent can have been handled.
+            if model.msgs > 0 {
+                init.push(
+                    "\\A mi \\in MsgSlots : msg[mi] = \"absent\" => mark[mi] = \"none\"".into(),
+                );
+            }
+        }
+        init.push("markBy = [mi \\in MsgSlots |-> NONE]".into());
+    }
     // A row nothing creates starts as anything that keeps the promise.
     if model.promise.as_ref().is_some_and(|p| p.holds.is_some())
         && !is_step(model)
@@ -1953,6 +1978,17 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
     }
     if let Some(h) = hist_next {
         finals.push(format!("hist' = {h}"));
+    }
+    if has_cnt(model) {
+        finals.push(format!("cnt' = {}", s.cnt));
+    }
+    if model.msgs > 0 {
+        finals.push(format!("msg' = {}", s.msg));
+        finals.push(format!("msgBy' = {}", s.msg_by));
+    }
+    if model.marks {
+        finals.push(format!("mark' = {}", s.mark));
+        finals.push(format!("markBy' = {}", s.mark_by));
     }
     finals.push(format!("event' = {}", s.ev));
     if observe {
