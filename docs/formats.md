@@ -14,7 +14,7 @@ format; its value is the format's version.
 | IR | `anabasis extract` | `ir` | 5 |
 | check report | `anabasis check --format json` | `check` | 2 |
 | conform report | `anabasis conform --format json` | `conform` | 1 |
-| watch line | `anabasis watch --format json`, one per check | `watch` | 1 |
+| watch line | `anabasis watch --format json`, one per check | `watch` | 2 |
 
 The IR's fields and its history (v0 to v5) are in [`ir.md`](ir.md). A
 watch line holds a check report, which carries its own `check` field.

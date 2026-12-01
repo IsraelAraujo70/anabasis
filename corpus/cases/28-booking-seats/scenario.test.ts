@@ -5,6 +5,7 @@ import {
   connectSql,
   databaseName,
   databaseUrl,
+  expectConformance,
   Interleaver,
   isQuery,
   outcome,
@@ -121,3 +122,10 @@ describe('a released seat can be held again', () => {
     }
   });
 });
+
+// M5: both traces conform to their own twin's single-row models (the model
+// of the promise over two rows is listed as not checked: conform follows one
+// row at a time); the buggy run, read against the fixed twin's model, has a
+// create the fixed IR has no statement for: the fix moved it into a
+// transaction.
+it('the traces conform to the models', () => expectConformance(CASE, 'outside'));
