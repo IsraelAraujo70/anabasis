@@ -19,7 +19,7 @@ use super::ops::{self, ICond, IOp, IVal, Name};
 use super::value::{
     ClassRef, Func, FuncKind, Handle, Instance, Obj, RowVal, Sql, TPart, TimeLin, Unresolved, Value,
 };
-use super::{BindKind, Extractor, Frame};
+use super::{BindKind, BreakKind, Breakable, Extractor, Frame};
 use crate::ir::{CmpOp, Isolation};
 use crate::project::{Export, FileId, ImportName};
 
@@ -32,8 +32,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.bind_function_decl(f);
             }
         }
-        for stmt in stmts {
-            self.exec(stmt);
+        self.exec_seq(stmts);
+    }
+
+    /// Runs statements in order; at a statement that looks up a constant
+    /// table by an unknown key, the rest runs once per key (`lookup`).
+    pub(crate) fn exec_seq(&mut self, stmts: &'a [Statement<'a>]) {
+        for i in 0..stmts.len() {
+            if self.exec_split(&stmts[i..]) {
+                return;
+            }
+            self.exec(&stmts[i]);
         }
     }
 
@@ -55,6 +64,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Statement::BlockStatement(b) => self.exec_block(&b.body),
             Statement::IfStatement(s) => {
                 let test = self.eval(&s.test);
+                // A test on constants runs one side only.
+                if let Value::Bool(b) = test {
+                    if b {
+                        self.exec(&s.consequent);
+                    } else if let Some(alt) = &s.alternate {
+                        self.exec(alt);
+                    }
+                    return;
+                }
                 let cond = self.to_cond(&test);
                 let then = self.capture(|x| x.exec(&s.consequent));
                 let otherwise = self.capture(|x| {
@@ -93,20 +111,48 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Statement::SwitchStatement(s) => self.exec_switch(s),
             Statement::ForOfStatement(s) => self.exec_for_of(s),
-            Statement::BreakStatement(_) => {
-                if let Some(&(exit, _)) = self.frame().breakables.last() {
+            Statement::BreakStatement(b) => {
+                let label = b.label.as_ref().map(|l| l.name.as_str());
+                let target = self.frame().breakables.iter().rev().find(|t| t.takes_break(label));
+                if let Some(exit) = target.map(|t| t.exit) {
                     self.emit(IOp::Exit(exit));
                 }
             }
-            Statement::ContinueStatement(_) => {
-                let target = self.frame().breakables.iter().rev().find(|(_, is_loop)| *is_loop);
-                if let Some(&(exit, _)) = target {
+            Statement::ContinueStatement(c) => {
+                let label = c.label.as_ref().map(|l| l.name.as_str());
+                let target = self.frame().breakables.iter().rev().find(|t| t.takes_continue(label));
+                if let Some(exit) = target.map(|t| t.exit) {
                     self.emit(IOp::Exit(exit));
                 }
             }
-            // Labels only name break/continue targets, which are approximated
-            // by the innermost loop (a loop may stop after any iteration).
-            Statement::LabeledStatement(l) => self.exec(&l.body),
+            // A labeled loop or switch takes every label in front of it
+            // (`a: b: for`); any other labeled statement is a block that only
+            // `break label` leaves.
+            Statement::LabeledStatement(l) => {
+                let mut labels = vec![l.label.name.as_str().to_owned()];
+                let mut body = &l.body;
+                while let Statement::LabeledStatement(inner) = body {
+                    labels.push(inner.label.name.as_str().to_owned());
+                    body = &inner.body;
+                }
+                match body {
+                    Statement::ForOfStatement(_) | Statement::SwitchStatement(_) => {
+                        self.labels = labels;
+                        self.exec(body);
+                    }
+                    body => {
+                        let exit = self.fresh_id();
+                        self.frame_mut().breakables.push(Breakable {
+                            exit,
+                            kind: BreakKind::Block,
+                            labels,
+                        });
+                        let ops = self.capture(|x| x.exec(body));
+                        self.frame_mut().breakables.pop();
+                        self.block.extend(ops::eliminate_exits(ops, exit));
+                    }
+                }
+            }
             Statement::TryStatement(t) => self.exec_try(stmt, t),
             Statement::FunctionDeclaration(_)
             | Statement::EmptyStatement(_)
@@ -163,6 +209,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
             BindingPattern::ObjectPattern(p) => {
+                self.missing_may_throw(&value, p.span);
                 for prop in &p.properties {
                     let sub = match key_name(&prop.key) {
                         Some(key) => self.member(&value, &key),
@@ -189,12 +236,80 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
             BindingPattern::AssignmentPattern(p) => {
-                let value = match value {
-                    Value::Undefined => self.eval(&p.right),
-                    other => other,
-                };
+                let value = self.with_default(value, &p.right);
                 self.bind_pattern(&p.left, value);
             }
+        }
+    }
+
+    /// A parameter or binding with a default: `undefined` takes it; a key
+    /// missing from a table may be `undefined` or not, so it is either, and
+    /// whatever evaluating the default runs may not run.
+    pub(crate) fn with_default(
+        &mut self,
+        value: Value<'a>,
+        default: &'a Expression<'a>,
+    ) -> Value<'a> {
+        match value {
+            Value::Undefined => self.eval(default),
+            // Surely not `undefined`: the default does not run.
+            Value::Null
+            | Value::Bool(_)
+            | Value::Num(_)
+            | Value::Str(_)
+            | Value::Template(_)
+            | Value::Array(_)
+            | Value::Object(_)
+            | Value::Func(_)
+            | Value::Instance(_)
+            | Value::Class(_)
+            | Value::Enum(_)
+            | Value::Db(_)
+            | Value::Delegate(..)
+            | Value::Row(_)
+            | Value::Rows { .. }
+            | Value::Status(_)
+            | Value::Count(_)
+            | Value::WriteResult(_)
+            | Value::Cond(_)
+            | Value::Sql(_)
+            | Value::PrismaNs => value,
+            // Maybe `undefined`: the default may run, and what it runs may not.
+            maybe => {
+                let mut taken = Value::Unknown;
+                let ops = self.capture(|x| taken = x.eval(default));
+                if !ops.is_empty() {
+                    let site = self.site(default.span());
+                    self.emit(IOp::If {
+                        cond: ICond::Opaque,
+                        site,
+                        then: ops,
+                        otherwise: Vec::new(),
+                    });
+                }
+                // A missing key is either the default or not `undefined`, and
+                // so is a value that may be a database handle; an input or an
+                // unknown value already stands for any other value.
+                match maybe {
+                    Value::Missing => self.merge(taken, Value::Missing),
+                    other if self.value_reaches_db(&taken) => self.merge(taken, other),
+                    other => other,
+                }
+            }
+        }
+    }
+
+    /// Reading a property of a lookup by a missing key throws when it is
+    /// `undefined` (and not when it is an `Object.prototype` member).
+    fn missing_may_throw(&mut self, object: &Value<'a>, span: Span) {
+        if matches!(object, Value::Missing) {
+            let site = self.site(span);
+            self.emit(IOp::If {
+                cond: ICond::Opaque,
+                site: site.clone(),
+                then: vec![IOp::Throw { site }],
+                otherwise: Vec::new(),
+            });
         }
     }
 
@@ -214,7 +329,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return Value::Unknown;
         }
         match &value {
-            Value::Object(_) | Value::Array(_) if self.escapes(file, symbol, is_deep(&value)) => {
+            Value::Object(_) | Value::Array(_) if self.escapes(file, symbol, nesting(&value)) => {
                 if self.value_reaches_db(&value) {
                     Value::Reaching(Rc::new(vec![value]))
                 } else {
@@ -322,9 +437,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn exec_switch(&mut self, s: &'a SwitchStatement<'a>) {
+        let labels = std::mem::take(&mut self.labels);
         let disc = self.eval(&s.discriminant);
         let exit = self.fresh_id();
-        self.frame_mut().breakables.push((exit, false));
+        self.frame_mut().breakables.push(Breakable {
+            exit,
+            kind: BreakKind::Switch,
+            labels,
+        });
         let mut arms = Vec::new();
         for i in 0..s.cases.len() {
             let case = &s.cases[i];
@@ -360,7 +480,52 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn exec_for_of(&mut self, s: &'a ForOfStatement<'a>) {
+        let labels = std::mem::take(&mut self.labels);
         let source = self.eval(&s.right);
+        // A constant array: one body per element, in order. A `break` or
+        // `continue` ends its iteration, and the iterations after it may run
+        // or not: more runs than the code has, never fewer.
+        if let Value::Array(items) = &source
+            && items.len() <= super::lookup::MAX_UNROLL
+            && let ForStatementLeft::VariableDeclaration(d) = &s.left
+            && let Some(d) = d.declarations.first()
+        {
+            let mut iterations = Vec::new();
+            for item in items.iter() {
+                self.bind_pattern(&d.id, item.clone());
+                let exit = self.fresh_id();
+                self.frame_mut().breakables.push(Breakable {
+                    exit,
+                    kind: BreakKind::Loop,
+                    labels: labels.clone(),
+                });
+                // Every iteration is later than what came before it.
+                self.clock += 1;
+                let body = self.capture(|x| x.exec(&s.body));
+                self.frame_mut().breakables.pop();
+                iterations.push((body, exit));
+            }
+            // An iteration that may exit (`break`, or `continue` on the
+            // last element) may end the loop: what follows it is optional.
+            let site = self.site(s.span);
+            let mut rest: Vec<IOp> = Vec::new();
+            for (body, exit) in iterations.into_iter().rev() {
+                if ops::block_may_exit(&body, exit) && !rest.is_empty() {
+                    rest = vec![IOp::If {
+                        cond: ICond::Opaque,
+                        site: site.clone(),
+                        then: rest,
+                        otherwise: Vec::new(),
+                    }];
+                }
+                let mut seq = ops::eliminate_exits(body, exit);
+                seq.extend(rest);
+                rest = seq;
+            }
+            self.clock += 1;
+            self.block.extend(rest);
+            return;
+        }
         let (source_bind, entity, has_status, nums) = match &source {
             Value::Rows {
                 bind,
@@ -394,7 +559,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.bind_pattern(pattern, element);
         }
         let exit = self.fresh_id();
-        self.frame_mut().breakables.push((exit, true));
+        self.frame_mut().breakables.push(Breakable {
+            exit,
+            kind: BreakKind::Loop,
+            labels,
+        });
         // A clock read before the loop is older than every iteration but the
         // first, and one in the body older than what follows the loop.
         self.clock += 1;
@@ -589,7 +758,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Expression::UnaryExpression(u) => {
                 let v = self.eval(&u.argument);
                 match u.operator {
-                    UnaryOperator::LogicalNot => Value::Cond(self.to_cond(&v).not()),
+                    UnaryOperator::LogicalNot => match v {
+                        Value::Bool(b) => Value::Bool(!b),
+                        v => Value::Cond(self.to_cond(&v).not()),
+                    },
                     UnaryOperator::Void => Value::Undefined,
                     UnaryOperator::UnaryNegation => match v {
                         Value::Num(n) => Value::Num(-n),
@@ -765,6 +937,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     fn eval_conditional(&mut self, c: &'a ConditionalExpression<'a>, awaited: bool) -> Value<'a> {
         let test = self.eval(&c.test);
+        if let Value::Bool(b) = test {
+            let taken = if b { &c.consequent } else { &c.alternate };
+            return self.eval_forward(taken, awaited);
+        }
         let cond = self.to_cond(&test);
         let mut tv = Value::Unknown;
         let then = self.capture(|x| tv = x.eval_forward(&c.consequent, awaited));
@@ -892,6 +1068,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     fn binary(&self, op: BinaryOperator, left: &Value<'a>, right: &Value<'a>) -> Value<'a> {
         use BinaryOperator as B;
+        let equality = match op {
+            B::StrictEquality => Some((true, false)),
+            B::Equality => Some((false, false)),
+            B::StrictInequality => Some((true, true)),
+            B::Inequality => Some((false, true)),
+            _ => None,
+        };
+        if let Some((strict, negated)) = equality
+            && let Some(equal) = super::lookup::const_equal(left, right, strict)
+        {
+            return Value::Bool(equal != negated);
+        }
         match op {
             B::StrictEquality => Value::Cond(self.equality(left, right, true)),
             B::Equality => Value::Cond(self.equality(left, right, false)),
@@ -1371,11 +1559,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match m {
             MemberExpression::StaticMemberExpression(s) => {
                 let object = self.eval(&s.object);
+                if !s.optional {
+                    self.missing_may_throw(&object, s.span);
+                }
                 self.member(&object, s.property.name.as_str())
             }
             MemberExpression::ComputedMemberExpression(c) => {
                 let object = self.eval(&c.object);
-                match self.eval(&c.expression) {
+                if !c.optional {
+                    self.missing_may_throw(&object, c.span);
+                }
+                let key = self.eval(&c.expression);
+                if let Some(v) = self.chosen_lookup(&object, &key) {
+                    return v;
+                }
+                match key {
                     Value::Str(key) => self.member(&object, &key),
                     Value::Num(n) => match &object {
                         Value::Array(items) if n >= 0.0 && n.fract() == 0.0 => {
@@ -2592,10 +2790,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         for (i, param) in params.items.iter().enumerate() {
             let mut value = args.get(i).cloned().unwrap_or(Value::Undefined);
-            if matches!(value, Value::Undefined)
-                && let Some(init) = &param.initializer
-            {
-                value = self.eval(init);
+            if let Some(init) = &param.initializer {
+                value = self.with_default(value, init);
             }
             if let Some(id) = param.pattern.get_binding_identifier()
                 && let Some(symbol) = id.symbol_id.get()
@@ -3036,12 +3232,13 @@ fn is_sql_fragment(e: &Expression<'_>) -> bool {
 }
 
 /// An object or array that holds objects or arrays.
-fn is_deep(v: &Value<'_>) -> bool {
-    let inner = |v: &Value<'_>| matches!(v, Value::Object(_) | Value::Array(_));
+/// Levels of objects and arrays in a value: 0 for a primitive, 1 for an
+/// array of strings, 2 for an object of such arrays.
+fn nesting(v: &Value<'_>) -> u32 {
     match v {
-        Value::Object(o) => o.props.iter().any(|(_, v)| inner(v)),
-        Value::Array(items) => items.iter().any(inner),
-        _ => false,
+        Value::Object(o) => 1 + o.props.iter().map(|(_, v)| nesting(v)).max().unwrap_or(0),
+        Value::Array(items) => 1 + items.iter().map(nesting).max().unwrap_or(0),
+        _ => 0,
     }
 }
 

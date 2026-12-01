@@ -14,6 +14,7 @@
 mod escape;
 mod finalize;
 mod interp;
+mod lookup;
 mod ops;
 mod prisma;
 mod sql;
@@ -108,6 +109,8 @@ pub(crate) struct BindInfo {
     /// The name to start from; `None` for a loop element named after its source.
     pub base: Option<String>,
     pub source: Option<BindId>,
+    /// A read without `select` or `omit`: its rows carry every field.
+    pub whole_row: bool,
 }
 
 pub(crate) struct Frame<'a> {
@@ -120,8 +123,9 @@ pub(crate) struct Frame<'a> {
     pub returns: Vec<Value<'a>>,
     /// The function this frame runs, to stop at recursion.
     pub func: usize,
-    /// Enclosing switches and loops: (exit id, is a loop).
-    pub breakables: Vec<(ExitId, bool)>,
+    /// Where `break` and `continue` go: the enclosing loops, switches and
+    /// labeled blocks, innermost last.
+    pub breakables: Vec<Breakable>,
     /// The class that declares the running method, for `super`.
     pub home: Option<ClassRef<'a>>,
 }
@@ -188,6 +192,40 @@ pub(crate) struct Extractor<'p, 'a> {
     /// How much of `block` was emitted by expressions already awaited: an
     /// unawaited call does not detach statements its arguments awaited.
     pub settled: usize,
+    /// The keys the run is split on, and what each branch chose (`lookup`).
+    pub(crate) choices: lookup::Choices,
+    /// The labels of the loop or switch about to run (`a: b: for ...`).
+    pub labels: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BreakKind {
+    Loop,
+    Switch,
+    /// A labeled statement that is not a loop or switch: only `break label`
+    /// leaves it.
+    Block,
+}
+
+pub(crate) struct Breakable {
+    pub exit: ExitId,
+    pub kind: BreakKind,
+    pub labels: Vec<String>,
+}
+
+impl Breakable {
+    /// Whether `break label` (or a plain `break`) goes here.
+    pub fn takes_break(&self, label: Option<&str>) -> bool {
+        match label {
+            Some(l) => self.labels.iter().any(|x| x == l),
+            None => self.kind != BreakKind::Block,
+        }
+    }
+
+    /// Whether `continue label` (or a plain `continue`) goes here.
+    pub fn takes_continue(&self, label: Option<&str>) -> bool {
+        self.kind == BreakKind::Loop && label.is_none_or(|l| self.labels.iter().any(|x| x == l))
+    }
 }
 
 pub fn extract(project: &Project<'_>, promises: &Promises) -> Result<Ir, miette::Report> {
@@ -405,6 +443,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             clock: 0,
             pending_name: None,
             awaited: false,
+            choices: lookup::Choices::default(),
+            labels: Vec::new(),
             settled: 0,
         }
     }
@@ -846,6 +886,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             entity,
             base,
             source,
+            whole_row: true,
         });
         self.binds.len() - 1
     }
