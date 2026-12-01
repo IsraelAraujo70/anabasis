@@ -21,6 +21,9 @@ use super::model::{
 use crate::ir::{CmpOp, Expr, PromiseKind, StepRow, Term};
 
 pub const INVARIANT: &str = "NoEvent";
+/// The `from` of a `promise` event that only an uncommitted value outside the
+/// range raised: the model stopped there and assumed the run commits it.
+pub const UNCOMMITTED: &str = "uncommitted";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EventKind {
@@ -439,6 +442,16 @@ fn spec_with(model: &Model, observe: bool) -> String {
             int(model.values.1)
         );
     }
+    if has_vals(model) {
+        // Inputs and unknown values are chosen in `Values`; a computed value
+        // is followed as long as it stays in `Followed`.
+        let _ = writeln!(
+            out,
+            "Followed == {}..{}",
+            int(model.follow.0),
+            int(model.follow.1)
+        );
+    }
     for (i, table) in model.tables.iter().enumerate() {
         let arms: Vec<String> = model
             .states
@@ -573,7 +586,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
                 );
                 let _ = writeln!(
                     out,
-                    "\\* A step that leaves the committed row breaking the promise.\nPromEv({row0}, {row1}, at) == IF Holds({row0}) /\\ ~Holds({row1}) THEN New(Ev(\"promise\", at, \"-\", \"-\")) ELSE {{}}"
+                    "\\* A step that leaves the committed row breaking the promise.\nBreaks({row0}, {row1}) == Holds({row0}) /\\ ~Holds({row1})"
                 );
             }
             PromiseKind::Step => {
@@ -594,18 +607,30 @@ fn spec_with(model: &Model, observe: bool) -> String {
                 };
                 let _ = writeln!(
                     out,
-                    "\\* The step promise `{}`: a step that changes a row that exists into a row that exists (a create is not a step).\nPromEv({row0}, {row1}, at) ==\n    IF ps0 # {absent} /\\ ps1 # {absent} /\\ {changed} /\\ ~{}\n    THEN New(Ev(\"promise\", at, \"-\", \"-\")) ELSE {{}}",
+                    "\\* The step promise `{}`: a step that changes a row that exists into a row that exists (a create is not a step).\nBreaks({row0}, {row1}) ==\n    ps0 # {absent} /\\ ps1 # {absent} /\\ {changed} /\\ ~{}",
                     promise.name,
                     expr(model, &promise.holds, &c),
                     absent = string(ABSENT),
                 );
             }
         }
+        let _ = writeln!(
+            out,
+            "PromEv({row0}, {row1}, at) == IF Breaks({row0}, {row1}) THEN New(Ev(\"promise\", at, \"-\", \"-\")) ELSE {{}}"
+        );
         if has_vals(model) {
             let _ = writeln!(
                 out,
-                "\\* A value computed outside the range: reported, and not followed further.\nBoundEv(n, at) == IF n \\in Values THEN {{}} ELSE New(Ev(\"bound\", at, \"-\", \"-\"))\nInRange(v) == \\A f \\in DOMAIN v : v[f] \\in Values"
+                "\\* A value computed outside the range: reported, and not followed further.\nBoundEv(n, at) == IF n \\in Followed THEN {{}} ELSE New(Ev(\"bound\", at, \"-\", \"-\"))\nInRange(v) == \\A f \\in DOMAIN v : v[f] \\in Followed"
             );
+            if model.has_tx {
+                // Kept apart from `promise` events with `from` = `uncommitted`:
+                // a refinement may follow the run to what it does next.
+                let _ = writeln!(
+                    out,
+                    "\\* An uncommitted value outside the range that breaks the promise: the run may commit it as it is.\nUncommittedEv({row0}, {row1}, at) == IF Breaks({row0}, {row1}) THEN New(Ev(\"promise\", at, \"{UNCOMMITTED}\", \"-\")) ELSE {{}}"
+                );
+            }
         }
     }
     out.push('\n');
@@ -1192,7 +1217,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
             s.ev = s.bind(
                 "ev",
                 format!(
-                    "{ev} \\cup (IF InRange({vs}) THEN {{}} ELSE PromEv({before}, {uncommitted}, {at}))",
+                    "{ev} \\cup (IF InRange({vs}) THEN {{}} ELSE UncommittedEv({before}, {uncommitted}, {at}))",
                     ev = s.ev,
                     vs = s.vals,
                 ),

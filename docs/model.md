@@ -223,7 +223,9 @@ rules above with these changes.
   leaves it (the run cannot be followed to its commit, which may keep it). A pass is a
   pass within the range, as it is within the instance bound. When no row in
   the range keeps the promise, the model has no state: that is an error, not
-  a pass.
+  a pass. A violation that only such an uncommitted value raised is refined
+  (below); the refined verdict replaces it only when the refined model
+  stops nowhere.
 - **Code the extractor cannot follow** sets any status and any values.
 - **Filters that decide what the promise sees.** An `Int` field the promise
   does not name joins its model when the filter (`match`) of a write that
@@ -343,6 +345,71 @@ Corpus case 39 shows the difference: its fixed twin waits for the webhook
 when a charge gets no answer and keeps the promise under the honest
 gateway; without `assume(gateway, 'honest')` a forged FAILED for a charged
 card breaks it, at the same write (`tests/model.rs`).
+
+## Refinement
+
+A violation of a user promise can come from the model stopping too early.
+A step whose new value leaves the range is not followed further; when that
+value is uncommitted and breaks the promise, the model cannot see what the
+run does next (roll back, or fix the value before its commit), so it counts
+the step as a violation, as if the run committed the value as it is. Corpus
+case 42 is the shape: a top-up adds an input inside a transaction, reads
+the row back and throws, rolling back, when it is over the limit. From a
+balance of 1, a top-up of 6 makes 7, outside `-2..6`, and before refinement
+the model stopped there and reported a violation the rollback rules out.
+
+Such a violation is recorded apart (a `promise` event whose `from` is
+`uncommitted`). When every violation found at a statement is of that kind,
+anabasis *refines* the model and checks the promise again from scratch:
+
+- **What widens.** The range a computed value is followed in (`Followed` in
+  the module), by its width on each side: `-2..6` becomes `-10..14`.
+  Values the model *chooses* (inputs, values the extractor could not name,
+  what code it cannot follow sets, the first values of a row nothing
+  creates) are still chosen in the range of "The range" above. Widening
+  those too would never end: a top-up of the largest input on the largest
+  balance leaves every range that holds the input.
+- **When a refined verdict is kept.** Only when the refined model stopped
+  at no value at all (no `bound` event): then every run is followed to its
+  end. A refined round that still stops somewhere asks for another round,
+  for the statements where it stopped. After `MAX_REFINEMENTS` (3) rounds
+  without such a model, or when a round fails, the unrefined verdict is
+  reported, with a note naming the statements and the rounds tried.
+- **The report** lists each round of a kept refinement: the range before
+  and after, and the statements that asked for it (in the notes, and in
+  `refinements` in the JSON).
+
+**Why it keeps the contract.** Call the unrefined model M, with followed
+range V (the range of chosen values), and a refined one M', with followed
+range F, which contains V. Both have the same initial states, the same
+choices and the same steps. The followed range appears only in the rule
+that stops at a state where a computed value is outside it, and in the
+events that rule raises (`bound`, and the `uncommitted` violation). So
+every behaviour of M is a behaviour of M', or a prefix of one that M cut
+at a state with a value in F but not in V.
+
+M' is kept only when it stops nowhere. Then every behaviour of the model
+from the chosen values is followed to its end, by the rules every other
+step follows; the violations it finds (each checked on the committed row,
+at the commit) contain every violation the code can have from those
+choices, and it holds every behaviour of M. What M' drops is what M's stops stood for: an
+`uncommitted` violation said "the run may go on to commit this value", and
+M' computes what the run goes on to do. A refined round that stops
+somewhere is not kept, because a stop is a new place where it would not
+know what comes next: one that keeps the promise raises no violation, so
+the run that later commits a breaking value would pass (the cross-review
+found this: from 5, a top-up of 6 leaves 11, followed, then a write of
+-1000 stops at -989, keeping the promise; the run adds 1000 back and
+commits 11, which goes unseen). Then M's verdict
+stands, which is what anabasis reported before refinement. So refinement
+only replaces a verdict with one from a model that follows every run to
+its end, and never takes away a step the code can make. A pass stays what
+it was: within the instance bound and the range of chosen values.
+
+Refinement does not reintroduce filters the IR dropped (a write that may
+miss a row because of a filter on a field the model does not track): the IR
+does not keep those filters, so there is nothing to put back. That needs
+the IR to carry them first (see the decision table in `plan.md`).
 
 ## Running the checker
 
@@ -561,6 +628,9 @@ Where the model says more than the code does (false alarms):
 - The variants of a process are independent choices: two names that are the
   same row in the code can be different rows in the model.
 
+- A violation that still comes from an uncommitted value outside the range
+  after the last refinement is reported, though the run may roll it back
+  (the note says so).
 - A user promise is checked on one row at a time, and a write that leaves the
   status alone takes no lock in the models of the built-in promises.
 - A test on a tracked field of the row an `update` returns, or of an element

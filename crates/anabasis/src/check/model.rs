@@ -70,6 +70,10 @@ pub struct Model {
     /// The range values take: the declared one, widened to every literal of
     /// the model and its promise (and one past it), within a limit.
     pub values: (i64, i64),
+    /// The range a computed value is followed in before the model stops at
+    /// it: `values` until a refinement widens it (`docs/model.md`,
+    /// "Refinement"). Inputs and unknown values are still chosen in `values`.
+    pub follow: (i64, i64),
     /// Literals the range could not be widened to.
     pub beyond: Vec<i64>,
     /// In enum order.
@@ -568,6 +572,7 @@ fn compile_with(
         nums,
         sliced,
         values,
+        follow: values,
         beyond,
         has_inputs,
         terminal,
