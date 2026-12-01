@@ -704,7 +704,16 @@ fn row_text(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
             }
             _ => parts.push(format!(
                 "{f} {}",
-                v.map_or("?".to_owned(), |n| n.to_string())
+                v.map_or("?".to_owned(), |n| {
+                    // An enum field holds the index of its value.
+                    match model.enums.get(f) {
+                        Some(values) => usize::try_from(n)
+                            .ok()
+                            .and_then(|i| values.get(i).cloned())
+                            .unwrap_or_else(|| format!("(no value {n})")),
+                        None => n.to_string(),
+                    }
+                })
             )),
         }
     }

@@ -7,12 +7,35 @@
 //! reference makes the binding opaque.
 
 use oxc_ast::AstKind;
-use oxc_ast::ast::{CallExpression, Expression, UnaryOperator};
+use oxc_ast::ast::{
+    Argument, CallExpression, Expression, FormalParameters, ObjectMethodKind, ObjectPropertyKind,
+    PropertyKey, ThisExpression, UnaryOperator,
+};
+use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{NodeId, Semantic, SymbolId};
 use oxc_span::GetSpan;
 
 use super::Extractor;
 use crate::project::{Export, FileId, ImportName, Project};
+
+/// Methods that hand the value they are called on to a callback.
+const CALLBACK_METHODS: [&str; 15] = [
+    "forEach",
+    "map",
+    "filter",
+    "some",
+    "every",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "reduce",
+    "reduceRight",
+    "flatMap",
+    "toSorted",
+    "sort",
+    "then",
+];
 
 /// Methods that change the array, map or set they are called on.
 const MUTATING_METHODS: [&str; 14] = [
@@ -38,6 +61,10 @@ impl<'a> Extractor<'_, 'a> {
     /// copy or element that exposes what it holds. Importers of an exported
     /// binding count as references.
     pub(crate) fn escapes(&self, file: FileId, symbol: SymbolId, deep: bool) -> bool {
+        // A direct `eval` reaches every binding in scope without naming it.
+        if calls_eval(self.p, file) {
+            return true;
+        }
         let semantic = &self.p.files[file].semantic;
         let here = semantic
             .scoping()
@@ -149,7 +176,11 @@ fn value_escapes(
             m.object.span() == span && member_escapes(p, sem, parent, deep, depth + 1)
         }
         AstKind::PrivateFieldExpression(_) => member_escapes(p, sem, parent, deep, depth + 1),
-        AstKind::CallExpression(c) => c.callee.span() != span && !safe_call(p, c),
+        AstKind::CallExpression(c) => {
+            c.callee.span() != span
+                && !safe_call(p, c)
+                && !kept_by_callee(p, sem, c, span, deep, depth)
+        }
         AstKind::ObjectProperty(prop) => {
             prop.value.span() == span
                 && container_escapes(p, sem, nodes.parent_id(parent), depth + 1)
@@ -201,13 +232,24 @@ fn member_escapes(
     let parent = nodes.parent_id(node);
     match nodes.kind(parent) {
         // Calling a method that does not change the value; on a deep value,
-        // only one that hands nothing out.
+        // only one that hands nothing out. A method that calls back with
+        // the value (`forEach((x, i, all) => ...)`) hands it to the callback,
+        // and a method picked at run time may be any of them.
         AstKind::CallExpression(c) if c.callee.span() == span => {
-            deep && !matches!(
-                nodes.kind(node),
-                AstKind::StaticMemberExpression(m)
-                    if matches!(m.property.name.as_str(), "includes" | "indexOf" | "lastIndexOf" | "has" | "join")
-            )
+            let hands_to_callback = match nodes.kind(node) {
+                AstKind::StaticMemberExpression(m) => {
+                    CALLBACK_METHODS.contains(&m.property.name.as_str())
+                }
+                _ => true,
+            };
+            hands_to_callback
+                || deep
+                    && !matches!(
+                        nodes.kind(node),
+                        AstKind::StaticMemberExpression(m)
+                            if matches!(m.property.name.as_str(), "includes" | "indexOf" | "lastIndexOf" | "has" | "join")
+                    )
+                    && !callee_ignores_this(p, sem, c)
         }
         AstKind::StaticMemberExpression(m) if m.object.span() == span => {
             member_escapes(p, sem, parent, deep, depth + 1)
@@ -310,4 +352,363 @@ fn safe_call(p: &Project<'_>, call: &CallExpression<'_>) -> bool {
         }
         _ => false,
     }
+}
+
+/// A function of the project, found from a call without running anything:
+/// its parameters and body.
+struct Callee<'a> {
+    file: FileId,
+    params: &'a FormalParameters<'a>,
+    /// Whether its body reads `this` (an arrow's is the outer one).
+    uses_this: bool,
+    /// Whether its body reads `arguments`, which reaches every parameter
+    /// without naming it.
+    uses_arguments: bool,
+}
+
+fn file_of(p: &Project<'_>, sem: &Semantic<'_>) -> Option<FileId> {
+    p.files.iter().position(|f| std::ptr::eq(&f.semantic, sem))
+}
+
+/// The project function `callee` names: a function or a `const` bound to
+/// one, a method of an object literal bound to a `const`, or a static method
+/// of a class, through imports. `None` for anything else.
+fn callee_of<'a>(p: &Project<'a>, file: FileId, callee: &Expression<'_>) -> Option<Callee<'a>> {
+    match super::interp::strip_parens(callee) {
+        Expression::Identifier(id) => {
+            let symbol = symbol_of(p, file, id.reference_id.get()?)?;
+            let (file, symbol) = declared(p, file, symbol, 0)?;
+            function_at(p, file, symbol)
+        }
+        Expression::StaticMemberExpression(m) => {
+            let Expression::Identifier(id) = super::interp::strip_parens(&m.object) else {
+                return None;
+            };
+            let symbol = symbol_of(p, file, id.reference_id.get()?)?;
+            let (file, symbol) = declared(p, file, symbol, 0)?;
+            // `Lists.widen = ...` anywhere replaces what the declaration says.
+            if !only_member_reads(p, file, symbol) {
+                return None;
+            }
+            member_function(p, file, symbol, m.property.name.as_str())
+        }
+        _ => None,
+    }
+}
+
+fn symbol_of(
+    p: &Project<'_>,
+    file: FileId,
+    reference: oxc_semantic::ReferenceId,
+) -> Option<SymbolId> {
+    p.files[file]
+        .semantic
+        .scoping()
+        .get_reference(reference)
+        .symbol_id()
+}
+
+/// Follows imports to the file and symbol that declare a binding.
+fn declared(
+    p: &Project<'_>,
+    file: FileId,
+    symbol: SymbolId,
+    depth: u32,
+) -> Option<(FileId, SymbolId)> {
+    if depth > 16 {
+        return None;
+    }
+    let Some(import) = p.files[file].imports.get(&symbol) else {
+        return Some((file, symbol));
+    };
+    let target = p.resolve(file, &import.specifier)?;
+    let name = match &import.name {
+        ImportName::Named(n) => n.as_str(),
+        ImportName::Default => "default",
+        ImportName::Namespace => return None,
+    };
+    match p.files[target].exports.get(name)? {
+        Export::Local(s) => declared(p, target, *s, depth + 1),
+        Export::From { .. } => None,
+    }
+}
+
+fn function_at<'a>(p: &Project<'a>, file: FileId, symbol: SymbolId) -> Option<Callee<'a>> {
+    let sem = &p.files[file].semantic;
+    match sem.symbol_declaration(symbol).kind() {
+        // An overloaded function is declared first by a signature with no
+        // body (TypeScript puts the implementation last): nothing is known.
+        // A name declared twice (the last declaration wins) or reassigned
+        // is not what its first declaration says.
+        AstKind::Function(f)
+            if f.body.is_some()
+                && !sem.scoping().symbol_is_mutated(symbol)
+                && sem.scoping().symbol_redeclarations(symbol).len() <= 1 =>
+        {
+            Some(fn_callee(file, f))
+        }
+        AstKind::VariableDeclarator(d) if !sem.scoping().symbol_is_mutated(symbol) => {
+            function_expr(file, d.init.as_ref()?)
+        }
+        _ => None,
+    }
+}
+
+fn function_expr<'a>(file: FileId, e: &'a Expression<'a>) -> Option<Callee<'a>> {
+    match super::interp::strip_parens(e) {
+        Expression::FunctionExpression(f) if f.body.is_some() => Some(fn_callee(file, f)),
+        Expression::ArrowFunctionExpression(a) => Some(Callee {
+            file,
+            params: &a.params,
+            uses_this: false,
+            // An arrow's `arguments` is the enclosing function's.
+            uses_arguments: false,
+        }),
+        _ => None,
+    }
+}
+
+fn member_function<'a>(
+    p: &Project<'a>,
+    file: FileId,
+    symbol: SymbolId,
+    name: &str,
+) -> Option<Callee<'a>> {
+    let sem = &p.files[file].semantic;
+    match sem.symbol_declaration(symbol).kind() {
+        AstKind::VariableDeclarator(d) if !sem.scoping().symbol_is_mutated(symbol) => {
+            let Expression::ObjectExpression(o) = super::interp::strip_parens(d.init.as_ref()?)
+            else {
+                return None;
+            };
+            // A sibling method that reads `this` (the object) may replace
+            // any method, and so may a getter or setter.
+            // A property with a computed name may be any property.
+            let shared = o.properties.iter().any(|prop| match prop {
+                ObjectPropertyKind::MethodProperty(m) => {
+                    m.kind != ObjectMethodKind::Method
+                        || m.key.static_name().is_none()
+                        || reads_this_or_arguments(&m.value).0
+                }
+                ObjectPropertyKind::ObjectProperty(prop) if prop.key.static_name().is_none() => {
+                    true
+                }
+                ObjectPropertyKind::ObjectProperty(prop) => matches!(
+                    super::interp::strip_parens(&prop.value),
+                    Expression::FunctionExpression(f) if reads_this_or_arguments(f).0
+                ),
+                ObjectPropertyKind::SpreadProperty(_) => false,
+            });
+            if shared {
+                return None;
+            }
+            // The last property of that name wins, and a spread may override it.
+            let mut found = None;
+            for prop in &o.properties {
+                match prop {
+                    ObjectPropertyKind::ObjectProperty(prop) => {
+                        if key_is(&prop.key, name) {
+                            found = function_expr(file, &prop.value);
+                        }
+                    }
+                    ObjectPropertyKind::MethodProperty(m) => {
+                        if key_is(&m.key, name) {
+                            found = (m.kind == ObjectMethodKind::Method && m.value.body.is_some())
+                                .then(|| fn_callee(file, &m.value));
+                        }
+                    }
+                    ObjectPropertyKind::SpreadProperty(_) => found = None,
+                }
+            }
+            found
+        }
+        // A class is never trusted: its static methods can be replaced in
+        // more ways than this check follows (accessors, decorators,
+        // inheritance, a later member of the same name, a merged namespace).
+        _ => None,
+    }
+}
+
+/// Whether every reference to `symbol`, in the file that declares it and in
+/// the files that import it, reads one of its members (`Lists.m`,
+/// `Lists.m(...)`) without writing it. Anything else (an alias, an argument,
+/// `x.m = ...`, `x["m"]`, `delete x.m`, a cast) may replace a member.
+fn only_member_reads(p: &Project<'_>, file: FileId, symbol: SymbolId) -> bool {
+    let reads = |sem: &Semantic<'_>, s: SymbolId| {
+        sem.scoping().get_resolved_references(s).all(|r| {
+            let nodes = sem.nodes();
+            let span = nodes.kind(r.node_id()).span();
+            matches!(
+                nodes.kind(nodes.parent_id(r.node_id())),
+                AstKind::StaticMemberExpression(m) if m.object.span() == span
+            ) && !member_written(sem, r.node_id(), 0)
+        })
+    };
+    if !reads(&p.files[file].semantic, symbol) || imported_at_run_time(p, file) {
+        return false;
+    }
+    let names: Vec<&String> = p.files[file]
+        .exports
+        .iter()
+        .filter(|(_, e)| matches!(e, Export::Local(s) if *s == symbol))
+        .map(|(n, _)| n)
+        .collect();
+    for (other, source) in p.files.iter().enumerate() {
+        for (local, import) in &source.imports {
+            if p.resolve(other, &import.specifier) != Some(file) {
+                continue;
+            }
+            let imported = match &import.name {
+                ImportName::Named(n) => n.as_str(),
+                ImportName::Default => "default",
+                ImportName::Namespace => return false,
+            };
+            if names.iter().any(|n| n.as_str() == imported) && !reads(&source.semantic, *local) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether some file loads `file` with `import(...)` (whose module object
+/// hands out every export), or loads something it cannot name.
+fn imported_at_run_time(p: &Project<'_>, file: FileId) -> bool {
+    struct Dynamic<'p, 'a> {
+        p: &'p Project<'a>,
+        from: FileId,
+        target: FileId,
+        hit: bool,
+    }
+    impl<'a> Visit<'a> for Dynamic<'_, '_> {
+        fn visit_import_expression(&mut self, e: &oxc_ast::ast::ImportExpression<'a>) {
+            match &e.source {
+                Expression::StringLiteral(s) => {
+                    if s.value
+                        .as_str()
+                        .is_none_or(|v| self.p.resolve(self.from, v) == Some(self.target))
+                    {
+                        self.hit = true;
+                    }
+                }
+                _ => self.hit = true,
+            }
+            walk::walk_import_expression(self, e);
+        }
+    }
+    (0..p.files.len()).any(|from| {
+        let mut v = Dynamic {
+            p,
+            from,
+            target: file,
+            hit: false,
+        };
+        v.visit_program(p.files[from].program);
+        v.hit
+    })
+}
+
+/// Whether `file` calls `eval` (directly, so it sees the local scope).
+fn calls_eval(p: &Project<'_>, file: FileId) -> bool {
+    struct Eval(bool);
+    impl<'a> Visit<'a> for Eval {
+        fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+            if c.callee.is_specific_id("eval") {
+                self.0 = true;
+            }
+            walk::walk_call_expression(self, c);
+        }
+    }
+    let mut v = Eval(false);
+    v.visit_program(p.files[file].program);
+    v.0
+}
+
+fn key_is(key: &PropertyKey<'_>, name: &str) -> bool {
+    key.static_name().is_some_and(|k| k == name)
+}
+
+fn fn_callee<'a>(file: FileId, f: &'a oxc_ast::ast::Function<'a>) -> Callee<'a> {
+    let (uses_this, uses_arguments) = reads_this_or_arguments(f);
+    Callee {
+        file,
+        params: &f.params,
+        uses_this,
+        uses_arguments,
+    }
+}
+
+/// Whether a function's body (nested functions included, which only errs
+/// on the safe side) reads `this`, and whether it reads `arguments`.
+fn reads_this_or_arguments(f: &oxc_ast::ast::Function<'_>) -> (bool, bool) {
+    struct Reads(bool, bool);
+    impl<'a> Visit<'a> for Reads {
+        fn visit_this_expression(&mut self, _: &ThisExpression) {
+            self.0 = true;
+        }
+        fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
+            // `eval` reaches every parameter without naming it, too.
+            if id.name == "arguments" || id.name == "eval" {
+                self.1 = true;
+            }
+        }
+    }
+    let mut v = Reads(false, false);
+    // Default values of parameters run in the function too.
+    walk::walk_formal_parameters(&mut v, &f.params);
+    if let Some(body) = &f.body {
+        walk::walk_function_body(&mut v, body);
+    }
+    (v.0, v.1)
+}
+
+/// The value at `span` is an argument of `call`, and the project function
+/// the call runs neither changes nor hands on the parameter that receives it.
+fn kept_by_callee(
+    p: &Project<'_>,
+    sem: &Semantic<'_>,
+    call: &CallExpression<'_>,
+    span: oxc_span::Span,
+    deep: bool,
+    depth: u32,
+) -> bool {
+    let Some(file) = file_of(p, sem) else {
+        return false;
+    };
+    let Some(callee) = callee_of(p, file, &call.callee) else {
+        return false;
+    };
+    if callee.uses_arguments {
+        return false;
+    }
+    let Some(index) = call.arguments.iter().position(|a| a.span() == span) else {
+        return false;
+    };
+    if call.arguments[..=index]
+        .iter()
+        .any(|a| matches!(a, Argument::SpreadElement(_)))
+        || callee.params.items.len() <= index
+    {
+        return false;
+    }
+    let Some(param) = callee.params.items[index]
+        .pattern
+        .get_binding_identifier()
+        .and_then(|id| id.symbol_id.get())
+    else {
+        return false;
+    };
+    let callee_sem = &p.files[callee.file].semantic;
+    !callee_sem
+        .scoping()
+        .get_resolved_references(param)
+        .any(|r| r.is_write() || value_escapes(p, callee_sem, r.node_id(), deep, depth + 1))
+}
+
+/// A method call on the value runs a project function that never reads
+/// `this`, so the value is not handed to it.
+fn callee_ignores_this(p: &Project<'_>, sem: &Semantic<'_>, call: &CallExpression<'_>) -> bool {
+    file_of(p, sem)
+        .and_then(|file| callee_of(p, file, &call.callee))
+        .is_some_and(|c| !c.uses_this)
 }

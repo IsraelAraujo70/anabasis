@@ -1,0 +1,25 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum EntryType {
+  DEBIT
+  FEE
+  REVERSAL
+}
+
+/// One line of an account's ledger. Lines are never deleted.
+model LedgerEntry {
+  id          String    @id @default(uuid())
+  accountId   String
+  type        EntryType
+  amountCents Int
+  /// For a DEBIT: how many FEE lines were booked for it.
+  feesBooked  Int       @default(0)
+  createdAt   DateTime  @default(now())
+}

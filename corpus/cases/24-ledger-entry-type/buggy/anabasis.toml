@@ -1,0 +1,2 @@
+# What anabasis needs to know that the schema and the code do not say.
+# LedgerEntry has no status: only the promises in anabasis.promises.ts apply.

@@ -109,6 +109,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     } else {
                         "any value"
                     };
+                    // It may give any field a value.
+                    self.ents[entity].set_later.clear();
                     self.emit(IOp::Write {
                         entity,
                         row: IRow::All,
@@ -116,6 +118,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         matches: Vec::new(),
                         to,
                         set,
+                        sets: Vec::new(),
+                        same_as: None,
                         on_no_match: OnNoMatch::Noop,
                         bind,
                         site,
