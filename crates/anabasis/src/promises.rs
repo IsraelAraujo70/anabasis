@@ -1582,6 +1582,17 @@ impl<'a> Reader<'_, 'a> {
             ((a, f), (b2, g)) if a == parent && b2 == param => (g, f),
             _ => return Ok(None),
         };
+        let model = self.schema.model(child).expect("checked by the caller");
+        let is_key = model.relations().iter().any(|(f, ..)| f.name == fk);
+        let names_row = self
+            .schema
+            .model(row.model)
+            .and_then(|m| m.field(refd))
+            .is_some_and(|f| f.id || f.unique);
+        // Neither a foreign key nor the row's id: a test, not a tie.
+        if !is_key && !names_row {
+            return Ok(None);
+        }
         if !matches!(
             b.operator,
             BinaryOperator::StrictEquality | BinaryOperator::Equality
@@ -1591,7 +1602,6 @@ impl<'a> Reader<'_, 'a> {
                 "the rows are tied to the promise's row with ===",
             ));
         }
-        let model = self.schema.model(child).expect("checked by the caller");
         match model.relations().into_iter().find(|(f, ..)| f.name == fk) {
             Some((_, target, r)) if target == row.model && r == refd => Ok(Some(fk.to_owned())),
             Some((_, target, r)) => Err(self.error(

@@ -123,7 +123,9 @@ pub fn cfg(model: &Model) -> String {
         out,
         "SPECIFICATION Spec\nINVARIANT {INVARIANT}\nVIEW Fingerprint\nCHECK_DEADLOCK FALSE"
     );
-    if model.symmetry {
+    // With no process and one row there is nothing to permute: `Sym` is
+    // empty, which TLC rejects.
+    if model.symmetry && (!model.procs.is_empty() || model.multi()) {
         let _ = writeln!(out, "SYMMETRY Sym");
     }
     out
