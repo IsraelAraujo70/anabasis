@@ -108,6 +108,21 @@ export class AfterCommitController {
     });
   }
 
+  /**
+   * A hook queued per row in a loop of the transaction: the row it closes
+   * over is bound to that loop, which is gone when the hooks run.
+   */
+  @Post('cancel-all')
+  cancelAll(@Body() body: { ids: string[] }) {
+    return runQueued(async () => { // uncovered: any
+      for (const id of body.ids) {
+        const order = await this.db.order.findUniqueOrThrow({ where: { id } });
+        if (order.status !== OrderStatus.PAID) continue;
+        await afterCommit(() => this.db.order.update({ where: { id: order.id }, data: { status: OrderStatus.CANCELLED } }));
+      }
+    });
+  }
+
   @Post(':id/solo')
   solo(@Param('id') id: string) {
     return runSolo(async () => { // uncovered: any

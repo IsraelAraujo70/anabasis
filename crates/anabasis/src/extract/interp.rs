@@ -486,6 +486,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn exec_for_of(&mut self, s: &'a ForOfStatement<'a>) {
+        self.loops += 1;
+        self.exec_for_of_body(s);
+        self.loops -= 1;
+    }
+
+    fn exec_for_of_body(&mut self, s: &'a ForOfStatement<'a>) {
         let labels = std::mem::take(&mut self.labels);
         let source = self.eval(&s.right);
         // A constant array: one body per element, in order. A `break` or
@@ -2638,7 +2644,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::AfterCommit(tx) => {
                 let tx = *tx;
                 let args = self.eval_args(&call.arguments);
-                if prop == "push" && args.iter().all(|a| matches!(a, Value::Func(_))) {
+                // A hook queued in a loop the transaction runs closes over
+                // names that mean something only in that loop, and the loop
+                // is gone when the hooks run (review round 2): not modeled.
+                if self.loops > self.ambient_loops {
+                    for arg in &args {
+                        self.mark_value_sites(arg);
+                    }
+                    self.lost_queues.insert(tx);
+                } else if prop == "push" && args.iter().all(|a| matches!(a, Value::Func(_))) {
                     for arg in args {
                         if let Value::Func(hook) = arg {
                             let ops = self.after_commit_run(&hook, call.span);
@@ -3401,6 +3415,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let id = self.fresh_id();
         self.txs.push(id);
         let saved = self.ambient.replace(id);
+        let saved_loops = std::mem::replace(&mut self.ambient_loops, self.loops);
         let saved_ctx = match self.ambient_store.clone() {
             Some(store) => self.ambient_ctx.replace((store, id)),
             None => self.ambient_ctx.take(),
@@ -3409,6 +3424,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let body = self.capture(|x| value = x.call_func(work, Vec::new(), span));
         self.ambient = saved;
         self.ambient_ctx = saved_ctx;
+        self.ambient_loops = saved_loops;
         self.ambient_opened = Some(id);
         self.txs.pop();
         self.emit(IOp::Tx {

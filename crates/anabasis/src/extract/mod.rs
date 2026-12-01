@@ -223,6 +223,10 @@ pub(crate) struct Extractor<'p, 'a> {
     /// Ambient transactions whose after-commit queue some code the
     /// extractor does not follow may have received.
     pub lost_queues: HashSet<u32>,
+    /// How many `for ... of` loops the run is inside, and how many it was
+    /// inside when the open ambient transaction began.
+    pub loops: u32,
+    pub ambient_loops: u32,
     next_id: u32,
     /// Grows at every database statement and loop iteration: a clock read
     /// with an older value was taken before a statement that came after it.
@@ -629,6 +633,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             ambient_opened: None,
             after_commit: HashMap::new(),
             lost_queues: HashSet::new(),
+            loops: 0,
+            ambient_loops: 0,
             next_id: 0,
             clock: 0,
             pending_name: None,
@@ -882,6 +888,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.ambient_opened = None;
         self.after_commit.clear();
         self.lost_queues.clear();
+        self.loops = 0;
+        self.ambient_loops = 0;
         self.pending_name = None;
         self.callback_outcome = None;
         let exit = self.fresh_id();
