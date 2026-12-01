@@ -1,0 +1,46 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+#
+# The project is laid out as an Nx-style monorepo: the routes live in
+# `apps/api` and reach the service only through the `@shop/payments` alias,
+# which `tsconfig.base.json` declares and the package configs extend, under a
+# solution-style root `tsconfig.json`. Before #97 no alias resolved, every
+# write below was "not covered", and the race went unseen.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+`capture` reads the payment, tests AUTHORIZED and writes CAPTURED by `id` alone. Between the read and the write the customer voids the payment, or a second delivery of the same parcel event captures it and a refund follows: a voided or refunded payment is captured again."""
+[[promises.terminal-is-final.at]]
+file = "libs/payments/src/lib/payments.service.ts"
+line = 26
+snippet = "await this.prisma.payment.update({ where: { id }, data: { status: 'CAPTURED' } });"
+transitions = ["REFUNDED -> CAPTURED", "VOIDED -> CAPTURED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "The write's `where` names only the id, and no lock guards the read it depends on."
+[[promises.transition-is-guarded.at]]
+file = "libs/payments/src/lib/payments.service.ts"
+line = 26
+snippet = "await this.prisma.payment.update({ where: { id }, data: { status: 'CAPTURED' } });"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = "The AUTHORIZED the read passed on can be gone when the write lands."
+[[promises.no-stale-transition.at]]
+file = "libs/payments/src/lib/payments.service.ts"
+line = 26
+snippet = "await this.prisma.payment.update({ where: { id }, data: { status: 'CAPTURED' } });"
+transitions = ["REFUNDED -> CAPTURED", "VOIDED -> CAPTURED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

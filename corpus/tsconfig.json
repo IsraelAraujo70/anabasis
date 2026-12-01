@@ -18,5 +18,8 @@
     "cases/*/*/anabasis.promises.ts",
     "cases/*/*/anabasis.d.ts",
     "vitest.config.ts"
-  ]
+  ],
+  // A monorepo case's scenario imports code that uses `paths` aliases; its
+  // own tsconfig.json checks it.
+  "exclude": ["cases/97-payment-monorepo-capture/scenario.test.ts"]
 }

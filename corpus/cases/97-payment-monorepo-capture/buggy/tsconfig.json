@@ -1,0 +1,8 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./apps/api" },
+    { "path": "./libs/payments" },
+    { "path": "./libs/db" }
+  ]
+}
