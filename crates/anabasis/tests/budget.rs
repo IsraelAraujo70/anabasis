@@ -156,6 +156,7 @@ fn a_model_too_large_is_checked_again_next_time() {
         rows: check::DEFAULT_ROWS,
         symmetry: check::DEFAULT_SYMMETRY,
         budget,
+        scope: check::Scope::default(),
         out: None,
     };
     let ir = ir("fixed");
