@@ -1,4 +1,4 @@
-# IR, version 5
+# IR, version 6
 
 The version is the `ir` field; when it goes up is in
 [`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
@@ -86,7 +86,7 @@ part each adapter supplies.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
 
-## What changed from v4, and why
+## What changed from v5, and why
 
 Leases (#46): a worker that writes the time it took a row owns it for a
 while, and a later write must not take it over before then. The IR carries
@@ -114,6 +114,30 @@ promise names them.
    "ms", "kind"}`, `kind` `after_expiry` or `fenced`. `lease<Job>('job-lease',
    (j) => j.leasedAt, LEASE_MS)` gives two of them, `job-lease/after-expiry`
    and `job-lease/fenced` ([model.md](model.md#leases)).
+
+## What changed from v4, and why
+
+A provider, a queue or a webhook has no code to read. v5 carries what
+`anabasis.promises.ts` declares about one (#22): its outcomes, where the
+code hears from it, and whether it is trusted. Additions only: an IR with
+no declared provider is its v4 form with `"ir": 5`.
+
+1. **`providers`.** Each declared provider: its `name`, the `entity` whose
+   rows it acts on, its `outcomes` and `honest` (from `assume(p,
+   'honest')`), at its declaration. What it did with a row is its phantom
+   state; the database does not hold it.
+2. **`callback` on a process.** The provider calls this entry point to
+   report what it did: `row` names the row by the process inputs, and
+   `outcome` is the input that carries the outcome.
+3. **The `ask` operation.** A call of a function linked by `answers`: it
+   asks the provider about the row `row` and binds its answer (an outcome,
+   or nothing) to `bind`. It is not a database statement and is kept only
+   when a condition tests its answer.
+4. **`outcome` conditions.** `{"outcome": <name>, "in" | "not_in": [...]}`
+   tests an answer bind or a callback's outcome input against outcomes;
+   `null` in the list is no answer (`undefined`).
+5. **Provider terms in promises.** `{"provider": <name>, "in" | "not_in":
+   [...]}` tests what the provider did with the row; `null` is nothing yet.
 
 ## What changed from v3, and why
 
@@ -217,7 +241,7 @@ and the fourteen expected IRs forced these changes.
 ## Shape
 
 ```text
-{ ir, entities[], processes[], transition_tables[], promises[], uncovered[] }
+{ ir, entities[], processes[], transition_tables[], promises[], providers[], uncovered[] }
 ```
 
 **Entity**: a kind of record (a table, a model) whose rows have a state field
@@ -233,11 +257,21 @@ fields some promise names (and every required one of an entity a lease
 names), in schema order (left out when empty); `times` lists the time fields
 a lease names, in schema order (left out when empty).
 
-**Promise**: `{ "name", "entity", "at", "holds" }` or `{ "name", "entity",
-"at", "lease" }`, from `anabasis.promises.ts`. `holds` is `{"cmp": [a, op,
-b]}`, `{"not": e}`, `{"and": [...]}` or `{"or": [...]}`, where a term is
-`{"field": "<name>"}` (the status or a tracked field), an integer, or a
-status name, and `op` is one of `=`, `!=`, `<`, `<=`, `>`, `>=`. `lease` is
+**Promise**: `{ "name", "entity", "at", "holds" }`, from
+`anabasis.promises.ts`. `holds` is `{"cmp": [a, op, b]}`, `{"not": e}`,
+`{"and": [...]}` or `{"or": [...]}`, where a term is `{"field": "<name>"}`
+(the status or a tracked field), an integer, or a status name, and `op` is
+one of `=`, `!=`, `<`, `<=`, `>`, `>=`; or `{"provider": <name>, "in" |
+"not_in": [...]}`, what that provider did with the row against its
+outcomes (`null`: nothing yet).
+
+**Provider**: `{ "name", "entity", "outcomes", "honest", "at" }`, from
+`anabasis.promises.ts`: an outside system that does one thing per row of
+`entity`, at any moment, ending in one of `outcomes`, decided once. With
+`honest`, its answers and callbacks say only what it already did; without
+it, they may say anything. Left out when there is none.
+
+A promise may also be `{ "name", "entity", "at", "lease" }`: `lease` is
 `{"field": <time field>, "ms": <length>, "kind": "after_expiry" | "fenced"}`.
 
 **Process**: an entry point that can run at any time, any number of times, with
@@ -253,6 +287,11 @@ covers duplicate and out-of-order delivery. The framework adapter finds them
 | `cron` | a schedule | `schedule`: the expression, or the name of a constant for it |
 
 `body` is the code that runs, with services, helpers and wrappers inlined.
+`callback` (left out when absent) is `{ "provider", "row", "outcome" }`: the
+provider calls this process to report what it did with the row `row`, and
+the input `outcome` carries it. The extractor writes it only when both are
+plain parameters of the method (or properties of one); otherwise the link
+is listed in `uncovered` and the process stays adversarial.
 
 **Transition table**: a module-level `const` whose name ends in `_PREDECESSORS`,
 mapping each status to the statuses it may come from (a TypeScript
@@ -287,6 +326,7 @@ tables below give the details.
 | `for_each` | optional `source`, `bind`, `body` | a loop | TypeScript `for ... of` |
 | `throw` | | ends the run, rolling back the transactions it leaves | TypeScript `throw` |
 | `havoc` | `entity` | anything may happen to rows of the entity | what the extractor cannot follow |
+| `ask` | `provider`, `row`, `bind` | asks a provider about one row; `bind` is its answer, or nothing. Not a statement | a call of a function `answers` links |
 
 Every operation also has `at`, and `via` when it was inlined.
 
@@ -352,8 +392,12 @@ is named after its source (`due[]`).
 branches are possible), `{ "status": <bind>, "in" | "not_in": [...] }`,
 `{ "matched": <bind> }` (the read found its row, or the write matched one),
 `{ "cmp": [a, op, b] }` (two values, never two literals, compare so),
-`{ "elapsed": <read>.<time field>, "ms": n }` (see "What changed from v4"), or
-`and` / `or` / `not` of those. A `cmp` appears only when the project tracks a
+`{ "elapsed": <read>.<time field>, "ms": n }` (see "What changed from v5"),
+`{ "outcome": <name>, "in" | "not_in": [...] }` (an `ask` answer or a
+callback's outcome input is one of those outcomes; `null` is no answer), or
+`and` / `or` / `not` of those. A test of what a provider said is a condition
+only through a declared link (`answers`, `callback`); anything else about a
+string stays opaque. A `cmp` appears only when the project tracks a
 numeric field; an equality needs a literal or a tracked field on one side
 (two inputs compared for equality are as often strings as numbers). A field of
 a read that found no row makes a `cmp` false and its negation true
@@ -525,7 +569,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 5,
+  "ir": 6,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -632,7 +676,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 5,
+  "ir": 6,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],

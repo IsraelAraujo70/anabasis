@@ -230,6 +230,64 @@ rules above with these changes.
 transitions) are not in these models; their events are `promise` and
 `bound`.
 
+## Providers and declared assumptions
+
+A payment gateway, a carrier or a queue has no code to read. With nothing
+declared, the model treats what it says as it treats any input: a webhook
+may carry any payload, any number of times, at any moment, and an answer
+to a call is opaque. `anabasis.promises.ts` can declare more (#22):
+
+```ts
+const gateway = provider<Payment, 'PAID' | 'FAILED'>('gateway', ['PAID', 'FAILED']);
+answers(gateway, GatewayClient.prototype.charge, (paymentId) => ({ id: paymentId }));
+callback(gateway, GatewayWebhookController.prototype.handle, (e) => ({ row: { id: e.paymentId }, outcome: e.status }));
+assume(gateway, 'honest');
+promise<Payment>('no-credit-back-for-a-charged-card', (p) => gateway(p) !== 'PAID' || p.creditReturned === 0);
+```
+
+- **What the provider did** (its phantom state) is a variable of the model,
+  `did`, one field per provider: nothing yet, then one of its outcomes. The
+  provider is an action of its own: once, at any moment, it takes the field
+  from nothing to any outcome, and never changes it again. A promise may
+  read it, and a user promise is checked after that step too: a provider
+  that charges a card whose credit already went back breaks the promise at
+  its declaration. A provider is in a model only when the promise reads it
+  or a step of the model hears from it honestly about the tracked row;
+  otherwise what it says is any value, which needs no state.
+- **A callback** (`callback`) is a process whose outcome input is what the
+  provider says when the run starts. For the tracked row of an honest
+  provider, the run starts only once the provider acted, and the input is
+  what it did. It may still run any number of times, late and in any order:
+  "may arrive twice" and "out of order" need no declaration.
+- **An answer** (`answers`, the `ask` operation) is what the provider says
+  when the call returns. For the tracked row of an honest provider it is
+  what the provider did, or nothing, or a value that is no outcome (`null`
+  on a timeout), at any time: honesty forbids a false outcome, not a value
+  that says nothing; a timeout may follow a
+  charge, so nothing says nothing about what the provider did, and the
+  provider may act between the answer and the next statement. The answer
+  is chosen in the step it is folded into; the provider's action touches
+  only `did`, which no statement reads, so moving it before that step adds
+  no behaviour and loses none.
+- **Everything else is any value**: a provider without `assume(p,
+  'honest')`, a word about a row that may not be the tracked one (the
+  callback names another row, or a row the extractor could not name), and
+  a value no link declares. Any value is one of the outcomes, nothing, or
+  something else. A test against a string the provider does not declare
+  (`=== 'DECLINED'` when it declares PAID and FAILED) is opaque: the model
+  cannot tell one undeclared value from another. Each declaration can only take behaviours away, so each
+  is an assumption the user states; leaving it out keeps the contract.
+- **What the extractor cannot read** of a link (a callback whose row or
+  outcome is not a plain parameter, a callback on a method that is no
+  entry point) is listed as not covered and stays adversarial. A test of
+  what a provider said is a condition only through a link; any other test
+  on a string stays opaque.
+
+Corpus case 39 shows the difference: its fixed twin waits for the webhook
+when a charge gets no answer and keeps the promise under the honest
+gateway; without `assume(gateway, 'honest')` a forged FAILED for a charged
+card breaks it, at the same write (`tests/model.rs`).
+
 ## Leases
 
 `lease<Job>('job-lease', (j) => j.leasedAt, LEASE_MS)` declares that a run
@@ -379,6 +437,14 @@ plumbing, such as a configured wrapper). A run's entry point is the one
 process every statement of the run fits; when two fit as well, conform stops
 with an error naming them.
 
+**What a provider did.** A trace does not see a provider act. In the
+model conform runs, what each provider did is chosen at the start (nothing
+yet, or one of its outcomes) and the provider's own action is left out:
+it acts once, and an honest answer of nothing is always allowed, so some
+start explains every run an honest provider could make. A fake provider in
+a test that breaks its declared honesty (a FAILED callback after a PAID
+answer) does not conform.
+
 **Which steps a row sees.** Every row of an entity some query returned or
 named by id in its `where` (an `updateMany` returns only a count) is checked
 on its own as the tracked row, against the model of every slice `check`
@@ -509,8 +575,16 @@ Where the model says more than the code does (false alarms):
   (`leasedAt: { lt: cutoff }`), so a takeover fenced only by it looks
   unfenced. A token the code reads back from the row an `update` returned is
   not a value the IR names, so a finish fenced on it looks unfenced.
+- A provider's answers and callbacks are any value unless it is declared
+  honest, and an honest answer may be nothing at any time.
 
 Where the model may say less (a pass that is not a proof):
+
+- A pass under `assume(p, 'honest')` holds for an honest provider whose
+  outcome is decided once, and whose callbacks carry one of its declared
+  outcomes: a provider that fails an attempt and charges on the next, or
+  that sends an intermediate webhook (`PROCESSING`), is not that, and needs
+  its own declaration.
 
 - `no-dead-state`, as above.
 - Everything holds within the instance bound and for one row at a time; a

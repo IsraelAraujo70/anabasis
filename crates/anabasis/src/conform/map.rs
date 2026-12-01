@@ -165,7 +165,7 @@ impl Index {
                     self.walk(proc, body);
                     continue;
                 }
-                Op::Throw { .. } => continue,
+                Op::Throw { .. } | Op::Ask { .. } => continue,
             };
             self.sites.push(Site {
                 proc,

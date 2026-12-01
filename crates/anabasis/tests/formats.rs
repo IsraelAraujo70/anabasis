@@ -141,7 +141,16 @@ fn the_ir_carries_its_version() {
         0,
     );
     let lease = opens_with_version(&lease, "ir");
-    same_shape("ir", &[ir, wallet, keys, lease]);
+    // 39: a provider, a callback, a call that asks it, tests of what it said.
+    let provider = run(
+        &[
+            "extract".as_ref(),
+            corpus("39-payment-honest-provider", "buggy").as_os_str(),
+        ],
+        0,
+    );
+    let provider = opens_with_version(&provider, "ir");
+    same_shape("ir", &[ir, wallet, keys, lease, provider]);
 }
 
 #[test]

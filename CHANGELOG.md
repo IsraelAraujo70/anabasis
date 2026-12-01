@@ -11,14 +11,14 @@ a change to a format's version is always listed here, under **Formats**.
 
 **Formats**
 
-- IR **v5**: an entity lists the time fields a lease names (`times`); a
+- IR **v6** (on top of #22's v5): an entity lists the time fields a lease names (`times`); a
   `create` or `write` sets one to the clock (`{"now": true}`) or to no
   instant (`null`); a condition `{"elapsed": "<read>.<field>", "ms": n}`
   tests whether `n` milliseconds passed since the instant a read saw; a
   user promise holds either `holds` or `lease` (`field`, `ms`, `kind`:
   `after_expiry` or `fenced`). `fields` also lists every required integer
   of an entity a lease names. See
-  [`ir.md`](docs/ir.md#what-changed-from-v4-and-why).
+  [`ir.md`](docs/ir.md#what-changed-from-v5-and-why).
 
 **Added**
 
@@ -27,6 +27,26 @@ a change to a format's version is always listed here, under **Formats**.
   once its lease ran out) and `<name>/fenced` (a run whose lease another
   run took writes the row no more), checked on an abstract clock that only
   moves forward. Corpus case `40-job-lease`.
+
+### v1.x, declared assumptions about providers (#22)
+
+**Formats**
+
+- IR **v5**: `providers` (each declared provider, its outcomes and whether
+  it is honest), `callback` on a process, the `ask` operation, `outcome`
+  conditions and provider terms in promises. Additions only: an IR with no
+  provider is its v4 form. See
+  [`ir.md`](docs/ir.md#what-changed-from-v4-and-why).
+
+**Added**
+
+- `anabasis.promises.ts` declares a provider (`provider`), the calls that
+  ask it about a row (`answers`), the entry points it calls (`callback`)
+  and `assume(p, 'honest')`; a promise may read what the provider did. The
+  model holds that as phantom state, decided once; nothing declared stays
+  adversarial ([model.md](docs/model.md#providers-and-declared-assumptions)).
+- Corpus case `39-payment-honest-provider`: a charge with no answer taken
+  for a decline gives store credit back for a charged card.
 
 ### v1.0, stack-neutral IR (#56)
 

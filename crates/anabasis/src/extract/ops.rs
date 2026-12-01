@@ -122,6 +122,13 @@ pub enum ICond {
         op: CmpOp,
         right: IVal,
     },
+    /// What a provider said (an answer bind, or a callback's outcome input)
+    /// is in / not in `outcomes`; `None` is no answer.
+    Outcome {
+        value: Name,
+        negated: bool,
+        outcomes: Vec<Option<String>>,
+    },
     Not(Box<ICond>),
     And(Vec<ICond>),
     Or(Vec<ICond>),
@@ -136,8 +143,8 @@ impl ICond {
         match self {
             ICond::Opaque => {}
             ICond::Status { bind, .. } | ICond::Matched(bind) => out.push(*bind),
-            ICond::Elapsed { stamp, .. } => {
-                if let Root::Bind(b) = stamp.root {
+            ICond::Elapsed { stamp: name, .. } | ICond::Outcome { value: name, .. } => {
+                if let Root::Bind(b) = name.root {
                     out.push(b);
                 }
             }
@@ -240,6 +247,13 @@ pub enum IOp {
     },
     Havoc {
         entity: usize,
+        site: Site,
+    },
+    /// A call that asks a provider about a row; `bind` is its answer.
+    Ask {
+        provider: String,
+        row: IRow,
+        bind: BindId,
         site: Site,
     },
     /// `return`, `break` or `continue`: leaves the frame, switch or loop
