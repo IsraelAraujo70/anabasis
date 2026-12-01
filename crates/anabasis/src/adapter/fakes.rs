@@ -1634,3 +1634,149 @@ export class SweepModule {{}}
     let body = sweeper_run("reflect-exports", &app);
     assert!(only_havoc(&body), "{body:#}");
 }
+
+/// Round fifteen: `Sweeper` is written by `sweeper` (in place of the usual
+/// one), in a module binding `Repo` to `CancellingRepo` and `'ARCHIVE'` to
+/// `ArchivingRepo`; the real container injects `ArchivingRepo`.
+fn sweeper_variant(name: &str, head: &str, sweeper: &str) {
+    let app = format!(
+        "import {{ Global, Inject, Injectable, Module, SetMetadata }} from '@nestjs/common';
+import {{ Cron }} from '@nestjs/schedule';
+import {{ ArchivingRepo, CancellingRepo, Repo }} from './repos.js';
+{head}
+{sweeper}
+
+@Module({{ providers: [Sweeper, ArchivingRepo, {{ provide: Repo, useClass: CancellingRepo }}, {{ provide: 'ARCHIVE', useClass: ArchivingRepo }}] }})
+export class AppModule {{}}
+"
+    );
+    let body = sweeper_run(name, &app);
+    assert!(only_havoc(&body), "{name}: {body:#}");
+}
+
+const RUN: &str =
+    "  @Cron('* * * * *')\n  async run(id: string) {\n    await this.repo.close(id);\n  }\n";
+
+#[test]
+fn an_injected_field_the_code_reassigns_keeps_its_declared_type() {
+    sweeper_variant(
+        "reassigned",
+        "",
+        &format!(
+            "export class Sweeper {{
+  constructor(private repo: Repo, private readonly archiving: ArchivingRepo) {{}}
+
+  onModuleInit() {{
+    if (process.env.ARCHIVE) this.repo = this.archiving;
+  }}
+
+{RUN}}}"
+        ),
+    );
+}
+
+#[test]
+fn a_metadata_writer_through_an_alias_leaves_the_graph_incomplete() {
+    sweeper_variant(
+        "set-metadata-alias",
+        "const Meta = SetMetadata;",
+        &format!(
+            "@Injectable()
+@Meta('self:paramtypes', [{{ index: 0, param: 'ARCHIVE' }}])
+export class Sweeper {{
+  constructor(private readonly repo: Repo) {{}}
+
+{RUN}}}"
+        ),
+    );
+}
+
+#[test]
+fn reflection_through_an_alias_leaves_the_graph_incomplete() {
+    sweeper_variant(
+        "reflect-alias",
+        "const R = Reflect;",
+        &format!(
+            "export class Sweeper {{
+  static {{
+    R.defineMetadata('self:paramtypes', [{{ index: 0, param: 'ARCHIVE' }}], this);
+  }}
+
+  constructor(private readonly repo: Repo) {{}}
+
+{RUN}}}"
+        ),
+    );
+}
+
+#[test]
+fn reflection_through_a_computed_member_leaves_the_graph_incomplete() {
+    sweeper_variant(
+        "reflect-computed",
+        "",
+        &format!(
+            "export class Sweeper {{
+  static {{
+    Reflect['defineMetadata']('self:paramtypes', [{{ index: 0, param: 'ARCHIVE' }}], this);
+  }}
+
+  constructor(private readonly repo: Repo) {{}}
+
+{RUN}}}"
+        ),
+    );
+}
+
+#[test]
+fn a_compiler_metadata_helper_leaves_the_graph_incomplete() {
+    sweeper_variant(
+        "tslib-metadata",
+        "import { __metadata } from 'tslib';\nconst Archive: ClassDecorator = (t) => {\n  __metadata('design:paramtypes', [ArchivingRepo])(t);\n};",
+        &format!(
+            "@Injectable()
+@Archive
+export class Sweeper {{
+  constructor(private readonly repo: Repo) {{}}
+
+{RUN}}}"
+        ),
+    );
+}
+
+#[test]
+fn a_class_decorator_of_the_project_makes_the_class_built() {
+    sweeper_variant(
+        "replacing-decorator",
+        "function Archived<T extends new (...a: never[]) => object>(target: T): T {\n  return target;\n}",
+        &format!(
+            "@Archived
+@Injectable()
+export class Sweeper {{
+  constructor(private readonly repo: Repo) {{}}
+
+{RUN}}}"
+        ),
+    );
+}
+
+#[test]
+fn a_global_decorator_through_an_alias_leaves_the_graph_incomplete() {
+    let app = format!(
+        "{APP_HEAD}
+const Everywhere = Global;
+
+@Everywhere()
+@Module({{ providers: [{{ provide: Repo, useClass: ArchivingRepo }}], exports: [Repo] }})
+export class ArchiveModule {{}}
+
+@Global()
+@Module({{ providers: [{{ provide: Repo, useClass: CancellingRepo }}], exports: [Repo] }})
+export class CancelModule {{}}
+
+@Module({{ providers: [Sweeper] }})
+export class SweepModule {{}}
+"
+    );
+    let body = sweeper_run("global-alias", &app);
+    assert!(only_havoc(&body), "{body:#}");
+}

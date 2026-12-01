@@ -419,9 +419,32 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         if !reference.is_value() {
                             continue;
                         }
+                        // Reflection and the decorator helpers a compiler
+                        // emits write metadata the graph does not read; only
+                        // reading it is harmless.
+                        if self.writes_by_reflection(file, node.id(), id) {
+                            graph.incomplete.push((
+                                file,
+                                id.span,
+                                "metadata written by reflection".into(),
+                            ));
+                            continue;
+                        }
                         let Some(symbol) = reference.symbol_id() else {
                             continue;
                         };
+                        // A metadata writer (`SetMetadata`) handed on instead
+                        // of called: its key cannot be read.
+                        if self.is_metadata_writer(file, symbol)
+                            && !self.called_directly(file, node.id())
+                        {
+                            graph.incomplete.push((
+                                file,
+                                id.span,
+                                "a metadata writer used other than by a call".into(),
+                            ));
+                            continue;
+                        }
                         // A container decorator (`Module`, `Inject`) used
                         // other than directly as one writes metadata the
                         // graph does not read.
@@ -491,19 +514,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         ));
                     }
                     // Reflection writing what the container reads.
-                    AstKind::StaticMemberExpression(m)
-                        if m.object.is_specific_id("Reflect")
-                            && self.symbol_free(file, &m.object)
-                            && matches!(
-                                m.property.name.as_str(),
-                                "defineMetadata" | "metadata" | "decorate"
-                            ) =>
-                    {
+                    // `globalThis.Reflect`, `window.Reflect`.
+                    AstKind::StaticMemberExpression(m) if m.property.name == "Reflect" => {
                         graph.incomplete.push((
                             file,
                             m.span,
                             "metadata written by reflection".into(),
                         ));
+                    }
+                    // A class decorator the project defines may rewrite the
+                    // class's metadata or replace the class: it is built.
+                    AstKind::Class(class) => {
+                        let unread = class.decorators.iter().any(|dec| {
+                            let read = self.decorators(file, std::slice::from_ref(dec));
+                            match read.first() {
+                                None => true,
+                                Some(d) => self.p.resolve(file, &d.package).is_some(),
+                            }
+                        });
+                        if unread
+                            && let Some(id) = class.id.as_ref().and_then(|i| i.symbol_id.get())
+                        {
+                            graph.built.push(Token::Class { file, symbol: id });
+                        }
                     }
                     AstKind::CallExpression(call) if self.writes_metadata(file, call) => {
                         graph.incomplete.push((
@@ -600,6 +633,51 @@ impl<'p, 'a> Extractor<'p, 'a> {
             ),
             _ => false,
         }
+    }
+
+    /// Whether `Reflect`, `__metadata` or `__decorate` is used at `node` other
+    /// than to read metadata (`Reflect.getMetadata(...)`).
+    fn writes_by_reflection(
+        &self,
+        file: FileId,
+        node: oxc_semantic::NodeId,
+        id: &oxc_ast::ast::IdentifierReference<'a>,
+    ) -> bool {
+        match id.name.as_str() {
+            "__metadata" | "__decorate" | "__param" => true,
+            "Reflect" => {
+                let nodes = self.p.files[file].semantic.nodes();
+                !matches!(nodes.kind(nodes.parent_id(node)),
+                AstKind::StaticMemberExpression(m) if matches!(
+                    m.property.name.as_str(),
+                    "getMetadata" | "getOwnMetadata" | "hasMetadata" | "hasOwnMetadata"
+                        | "getMetadataKeys" | "getOwnMetadataKeys"
+                ))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the symbol is a function the framework writes container
+    /// metadata with (`SetMetadata`), imported.
+    fn is_metadata_writer(&self, file: FileId, symbol: oxc_semantic::SymbolId) -> bool {
+        self.p.files[file]
+            .imports
+            .get(&symbol)
+            .is_some_and(|import| {
+                self.p.resolve(file, &import.specifier).is_none()
+                    && matches!(&import.name, crate::project::ImportName::Named(n)
+                    if self.framework.writes_container_metadata(&import.specifier, n, None))
+            })
+    }
+
+    /// Whether the reference at `node` is the callee of a call.
+    fn called_directly(&self, file: FileId, node: oxc_semantic::NodeId) -> bool {
+        use oxc_span::GetSpan;
+        let nodes = self.p.files[file].semantic.nodes();
+        let span = nodes.kind(node).span();
+        matches!(nodes.kind(nodes.parent_id(node)),
+            AstKind::CallExpression(c) if c.callee.span() == span)
     }
 
     /// Whether a call writes metadata the container reads, per the framework

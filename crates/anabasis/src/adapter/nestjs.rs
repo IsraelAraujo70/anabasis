@@ -251,7 +251,7 @@ impl Framework for NestJs {
     }
 
     fn is_metadata_decorator(&self, package: &str, name: &str) -> bool {
-        package == "@nestjs/common" && matches!(name, "Module" | "Inject")
+        package == "@nestjs/common" && matches!(name, "Module" | "Inject" | "Global")
     }
 
     fn writes_container_metadata(&self, package: &str, name: &str, key: Option<&str>) -> bool {

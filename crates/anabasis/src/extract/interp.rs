@@ -1903,6 +1903,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     ClassElement::PropertyDefinition(prop)
                         if !prop.r#static && prop.key.is_specific_static_name(key) =>
                     {
+                        // A field the code assigns anywhere is not only what
+                        // the container gave it: the declared type decides.
+                        if inst.fields.is_none()
+                            && let Some(ty) = &prop.type_annotation
+                            && self.writes.writes_field(key)
+                        {
+                            return self.value_of_type(c.file, ty);
+                        }
                         if inst.fields.is_none()
                             && let Some(ty) = &prop.type_annotation
                         {
@@ -1949,6 +1957,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         .pattern
                         .get_binding_identifier()
                         .is_some_and(|id| id.name == key);
+                    if is_property && named && self.writes.writes_field(key) {
+                        return match &param.type_annotation {
+                            Some(ty) => self.value_of_type(c.file, ty),
+                            None => Value::Unknown,
+                        };
+                    }
                     if is_property && named {
                         return self.injected(
                             c.file,
