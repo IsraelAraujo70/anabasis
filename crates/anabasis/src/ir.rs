@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -295,6 +295,25 @@ pub enum Op {
     Ask {
         provider: String,
         row: Row,
+        bind: String,
+        at: Loc,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        via: Vec<Loc>,
+    },
+    /// `count` or `sum` over the rows of `entity` the filter matches: the
+    /// number of rows, or the total of `sum` over them (0 when none match).
+    /// `bind` names the number. Only reads: no lock, no row named.
+    Aggregate {
+        entity: String,
+        #[serde(rename = "where")]
+        filter: Where,
+        /// What the filter says about tracked fields and relations: every
+        /// one must hold for a row to count.
+        #[serde(default, rename = "match", skip_serializing_if = "Vec::is_empty")]
+        matches: Vec<FieldCmp>,
+        /// The field it totals; absent for a count.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sum: Option<String>,
         bind: String,
         at: Loc,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -929,6 +948,29 @@ pub enum Rule {
 }
 
 impl UserPromise {
+    /// The fields of `entity` the promise reads: its own row's, when it is
+    /// a promise on `entity`, and those of the related rows of `entity` it
+    /// counts or sums.
+    pub fn fields_of(&self, entity: &str, out: &mut std::collections::BTreeSet<String>) {
+        if self.entity == entity {
+            self.fields(out);
+        }
+        for r in self.related() {
+            if r.entity == entity {
+                r.fields(out);
+            }
+        }
+    }
+
+    /// The related-rows terms of the promise.
+    pub fn related(&self) -> Vec<&Related> {
+        let mut out = Vec::new();
+        if let Rule::Holds(e) = &self.rule {
+            e.related(&mut out);
+        }
+        out
+    }
+
     /// Every field the promise is about: those `holds` names, or the
     /// lease's time field.
     pub fn fields(&self, out: &mut std::collections::BTreeSet<String>) {
@@ -1061,6 +1103,36 @@ pub enum Term {
     },
     Int(i64),
     State(String),
+    /// How many related rows there are.
+    Count { count: Related },
+    /// The total of one field over the related rows (`field` is set).
+    Sum { sum: Related },
+}
+
+/// The rows of another entity tied to the promise's row: those whose
+/// `link` (a relation to the promise's entity) holds the row's id, and that
+/// pass `filter`, a test of their status and enum fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Related {
+    pub entity: String,
+    pub link: String,
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Box<Expr>>,
+    /// For a sum: the integer field it totals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
+impl Related {
+    /// The fields of the related entity it reads.
+    pub fn fields(&self, out: &mut std::collections::BTreeSet<String>) {
+        out.insert(self.link.clone());
+        out.extend(self.field.iter().cloned());
+        if let Some(f) = &self.filter {
+            f.fields(out);
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1167,6 +1239,22 @@ impl Expr {
             Expr::Outcome { .. } => {}
             Expr::Not(e) => e.fields(out),
             Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| e.fields(out)),
+        }
+    }
+
+    /// Every related-rows term of the expression, in order.
+    pub fn related<'e>(&'e self, out: &mut Vec<&'e Related>) {
+        match self {
+            Expr::Cmp { left, right, .. } => {
+                for t in [left, right] {
+                    if let Term::Count { count: r } | Term::Sum { sum: r } = t {
+                        out.push(r);
+                    }
+                }
+            }
+            Expr::Outcome { .. } => {}
+            Expr::Not(e) => e.related(out),
+            Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| e.related(out)),
         }
     }
 

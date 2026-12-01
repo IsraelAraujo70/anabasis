@@ -192,6 +192,15 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
             ));
             continue;
         }
+        // A promise over related rows is checked on numbers that stand for
+        // them; a trace shows the rows, which conform does not count up yet.
+        if slice.promise().is_some_and(|p| !p.related().is_empty()) {
+            report.unchecked.push(format!(
+                "{}: a promise over related rows is not checked against traces (its model counts the rows, and conform follows each row)",
+                slice.key()
+            ));
+            continue;
+        }
         let rows = observe::rows(events, &entity);
         // Statements on one named row that found or changed a row, and the
         // ones some row's projection placed (as a step, or untold).

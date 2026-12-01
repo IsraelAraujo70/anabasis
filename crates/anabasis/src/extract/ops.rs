@@ -210,6 +210,16 @@ pub enum IOp {
         bind: BindId,
         site: Site,
     },
+    /// `count` or `aggregate({ _sum })` whose whole filter is in `filter`
+    /// and `matches`; `bind` is the number.
+    Aggregate {
+        entity: usize,
+        filter: Where,
+        matches: Vec<(String, CmpOp, IVal)>,
+        sum: Option<String>,
+        bind: BindId,
+        site: Site,
+    },
     Write {
         entity: usize,
         row: IRow,

@@ -78,7 +78,7 @@ describe('a job joins a batch while the batch is being completed', () => {
       const job = await traceRun(() => batches.addJob(batch.id));
 
       const settleHasCounted = interleaver.pauseAfter(isNotDoneCount);
-      const finish = outcome(traceRun(() => batches.finish(job.id, true)));
+      const finish = outcome(traceRun(() => batches.complete(job.id)));
       await untilHeld(settleHasCounted, finish);
 
       const add = outcome(traceRun(() => batches.addJob(batch.id)));
@@ -113,8 +113,8 @@ describe('a failed job fails its batch', () => {
       const batch = await traceRun(() => batches.open());
       const first = await traceRun(() => batches.addJob(batch.id));
       const second = await traceRun(() => batches.addJob(batch.id));
-      await traceRun(() => batches.finish(first.id, false));
-      const late = await outcome(traceRun(() => batches.finish(second.id, true)));
+      await traceRun(() => batches.fail(first.id));
+      const late = await outcome(traceRun(() => batches.complete(second.id)));
       expect({
         late: late.ok ? 'ok' : late.error,
         history: await history(sql, 'Batch', batch.id),

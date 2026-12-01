@@ -5,30 +5,35 @@
 /**
  * Something that must hold for every row of `Row` at every moment, as the
  * database stores it: `promise<Product>('stock-never-negative', p => p.stock >= 0)`.
- * `holds` may compare the row's status and `Int` fields with each other or
- * with literals, and use `rows(...)` of another model, joined by `&&`, `||`
- * and `!`.
+ * `holds` may compare the row's status, enum and `Int` fields with each other
+ * or with literals (an enum field with one of its values), and what a
+ * provider did with the row (`gateway(p) === 'PAID'`) with its outcomes,
+ * joined by `&&`, `||` and `!`. With a second parameter it must hold for
+ * every two different rows, and may also compare their ids and foreign keys:
+ * `promise<SeatHold>('one-active-hold-per-seat', (a, b) =>
+ * a.seatId !== b.seatId || a.status !== 'ACTIVE' || b.status !== 'ACTIVE')`.
  */
-export declare function promise<Row>(name: string, holds: (row: Row) => boolean): void;
+export declare function promise<Row>(name: string, holds: (row: Row, other: Row) => boolean): void;
 
 /**
- * Inside a promise, the rows of another model tied to the promise's row:
+ * Inside a promise over one row, the rows of another model tied to it:
  * `rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind === EntryKind.REVERSAL)`.
- * `where` must compare one field of `Row` with the promise row's `id` with
- * `===`; it may also test enum fields of `Row` against enum members with
- * `===` and `!==`, joined by `&&`, `||` and `!`.
+ * `where` compares one foreign key of `Row` to the promise's model with the
+ * promise row's id, with `===`; it may also test the status and enum fields
+ * of `Row` against their values, with `===` and `!==`, joined by `&&`, `||`
+ * and `!`.
  */
 export declare function rows<Row>(where: (row: Row) => boolean): Rows<Row>;
 
 /** The rows `rows(...)` selected, as the database has them committed. */
 export interface Rows<Row> {
-  /** How many there are. Compare it with an integer literal or an `Int` field of the promise's row. */
+  /** How many there are. Compare it with an integer or an `Int` field of the promise's row. */
   count(): number;
-  /** The total of one `Int` field over them, 0 when there are none: `.sum((e) => e.amount)`. */
+  /** The total of one required `Int` field over them, 0 when there are none: `.sum((e) => e.amount)`. */
   sum(field: (row: Row) => number): number;
-  /** Each of them passes `test`, a test of their enum fields; true when there are none. */
+  /** Each of them passes `test`, a test of their status and enum fields; true when there are none. */
   every(test: (row: Row) => boolean): boolean;
-  /** One of them at least passes `test`, a test of their enum fields; false when there are none. */
+  /** One of them at least passes `test`, a test of their status and enum fields; false when there are none. */
   some(test: (row: Row) => boolean): boolean;
 }
 
@@ -38,3 +43,74 @@ export interface Rows<Row> {
  * the model, which gets smaller and less precise.
  */
 export declare function cut(fn: (...args: never[]) => unknown): void;
+
+/**
+ * What an outside system (a payment gateway, a carrier, a queue) has done
+ * with a row: `undefined` while it has done nothing, then one of its outcomes,
+ * decided once and never changed. The database does not hold it; only
+ * promises read it, as `gateway(row)`.
+ */
+export interface Provider<Row, Outcome extends string> {
+  (row: Row): Outcome | undefined;
+}
+
+/**
+ * Declares an outside system that does one thing per row of `Row`, at any
+ * moment, ending in one of `outcomes`:
+ * `const gateway = provider<Payment, 'PAID' | 'FAILED'>('gateway', ['PAID', 'FAILED'])`.
+ * `answers` and `callback` say where the code hears from it; `assume` says
+ * what it can be trusted to say.
+ */
+export declare function provider<Row, Outcome extends string>(
+  name: string,
+  outcomes: readonly Outcome[],
+): Provider<Row, Outcome>;
+
+/**
+ * `fn` asks the provider about one row and returns what it did, or nothing
+ * (`undefined`, or a throw: a timeout, after which the provider may or may
+ * not have acted). `row` names the row from `fn`'s arguments:
+ * `answers(gateway, GatewayClient.prototype.charge, (paymentId) => ({ id: paymentId }))`.
+ */
+export declare function answers<Row, Outcome extends string, Args extends unknown[]>(
+  provider: Provider<Row, Outcome>,
+  fn: (...args: Args) => Promise<NoInfer<Outcome> | undefined> | NoInfer<Outcome> | undefined,
+  row: (...args: Args) => Partial<Row>,
+): void;
+
+/**
+ * `fn` is an entry point the provider calls to report what it did with a
+ * row; `report` reads the row and the outcome from its arguments:
+ * `callback(gateway, GatewayWebhookController.prototype.handle, (e) => ({ row: { id: e.paymentId }, outcome: e.status }))`.
+ * A callback may arrive any number of times, late, and in any order.
+ */
+export declare function callback<Row, Outcome extends string, Args extends unknown[]>(
+  provider: Provider<Row, Outcome>,
+  fn: (...args: Args) => unknown,
+  report: (...args: Args) => { row: Partial<Row>; outcome: NoInfer<Outcome> },
+): void;
+
+/**
+ * What the provider can be trusted to do. Nothing assumed, it is
+ * adversarial: an answer or a callback may say anything, whatever the
+ * provider did. `'honest'`: it acts once per row, a callback comes after
+ * that and carries what it did, and an answer says what it did or nothing
+ * (a gateway sends FAILED only for a payment it never charges, and never
+ * retries one it declined).
+ */
+export type Assumption = 'honest';
+
+export declare function assume<Row, Outcome extends string>(
+  provider: Provider<Row, Outcome>,
+  ...assumptions: Assumption[]
+): void;
+
+/**
+ * A lease on `Row`: a run that writes the time it took the row into `takenAt`
+ * owns it for `ms` milliseconds, or until another run takes it:
+ * `lease<Job>('job-lease', (j) => j.leasedAt, LEASE_MS)`. Two promises follow,
+ * `<name>/after-expiry` (a run takes a row another run holds only once that
+ * lease ran out) and `<name>/fenced` (a run whose lease another run took
+ * writes the row no more). `ms` is a literal or an imported constant.
+ */
+export declare function lease<Row>(name: string, takenAt: (row: Row) => Date | null, ms: number): void;

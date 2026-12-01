@@ -7,6 +7,7 @@
 mod guarded;
 pub mod model;
 pub mod report;
+mod related;
 pub(crate) mod run;
 pub mod sarif;
 pub(crate) mod tla;
@@ -227,6 +228,15 @@ pub fn slices_with(
         // reach (a lock on a parent row, a relation read through), and
         // whether anything writes those relations.
         let mut entities = vec![entity.clone()];
+        // A promise over related rows reads their entities (their status,
+        // enum fields and foreign keys) to rewrite the IR.
+        for r in promise.related() {
+            if let Some(e) = ir.entities.iter().find(|e| e.name == r.entity)
+                && !entities.iter().any(|x| x.name == e.name)
+            {
+                entities.push(e.clone());
+            }
+        }
         let mut writers = BTreeSet::new();
         if model.multi() {
             let mut todo: Vec<&str> = entity.relations.iter().map(|r| r.entity.as_str()).collect();
@@ -299,6 +309,7 @@ fn names(ops: &[Op], entity: &str) -> bool {
         | Op::Read { entity: e, .. }
         | Op::ReadMany { entity: e, .. }
         | Op::Write { entity: e, .. }
+        | Op::Aggregate { entity: e, .. }
         | Op::Havoc { entity: e, .. }
         | Op::Lock {
             lock: Lock::Row { entity: e, .. },

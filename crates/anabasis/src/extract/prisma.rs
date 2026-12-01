@@ -350,7 +350,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     nums,
                 }
             }
-            "count" | "aggregate" | "groupBy" => Value::Unknown,
+            "count" | "aggregate" => self.aggregate(entity, method, &arg, site),
+            "groupBy" => Value::Unknown,
             "create" => {
                 let data = get("data");
                 self.created_with(entity, &data);
@@ -490,6 +491,82 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 );
                 Value::Unknown
             }
+        }
+    }
+
+    /// `count({ where })` or `aggregate({ where, _sum: { field: true } })`
+    /// of the rows of `entity`: a number the IR names when the whole filter
+    /// is in it (the status, and tracked fields and relations compared with
+    /// values it can name) and the sum is of one tracked integer field.
+    /// Anything else is a number nobody knows, which only makes the tests on
+    /// it opaque.
+    fn aggregate(&mut self, entity: usize, method: &str, arg: &Value<'a>, site: super::ops::Site) -> Value<'a> {
+        let opts = match arg {
+            Value::Object(o) if !o.opaque => o.clone(),
+            Value::Undefined => Rc::new(Obj {
+                props: Vec::new(),
+                opaque: false,
+            }),
+            _ => return Value::Unknown,
+        };
+        let mut sum = None;
+        for (key, value) in &opts.props {
+            match (method, key.as_str()) {
+                (_, "where") => {}
+                ("aggregate", "_sum") => {
+                    let Value::Object(fields) = value else {
+                        return Value::Unknown;
+                    };
+                    match fields.props.as_slice() {
+                        [(field, Value::Bool(true))]
+                            if !fields.opaque && self.ents[entity].nums.contains(field)
+                                && !self.ents[entity].enums.contains_key(field) =>
+                        {
+                            sum = Some(field.clone());
+                        }
+                        _ => return Value::Unknown,
+                    }
+                }
+                _ => return Value::Unknown,
+            }
+        }
+        if method == "aggregate" && sum.is_none() {
+            return Value::Unknown;
+        }
+        let w = opts.get("where");
+        let (_, filter) = self.analyze_where(entity, &w);
+        let mut matches = self.num_filter(entity, &w);
+        matches.extend(self.rel_filter(entity, &w));
+        if !self.where_exact(entity, &w, &matches) {
+            return Value::Unknown;
+        }
+        let base = self
+            .pending_name
+            .take()
+            .unwrap_or_else(|| method.to_owned());
+        let bind = self.new_bind(BindKind::Aggregate, Some(entity), Some(base), None);
+        self.emit(IOp::Aggregate {
+            entity,
+            filter,
+            matches,
+            sum: sum.clone(),
+            bind,
+            site,
+        });
+        let number = Value::Name(Name::bind(bind));
+        match sum {
+            None => number,
+            // `paid._sum.amount`.
+            Some(field) => Value::Object(Rc::new(Obj {
+                props: vec![(
+                    "_sum".into(),
+                    Value::Object(Rc::new(Obj {
+                        props: vec![(field, number)],
+                        opaque: false,
+                    })),
+                )],
+                opaque: false,
+            })),
         }
     }
 

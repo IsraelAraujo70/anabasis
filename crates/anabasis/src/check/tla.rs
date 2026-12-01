@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use super::model::{
+use super::model::{delta_field, 
     ABSENT, Action, FOUND, FieldKind, Heard, KNOWN, Micro, Model, NExpr, NO_ROW, NO_SLOT, NOT_YET,
     NOTHING, NUpdate, OTHER_OUTCOME, Outcome, PCond, Proc, Stamp, StmtKind, TOOK, UNKNOWN, Vals,
 };
@@ -294,6 +294,7 @@ fn default_of(kind: FieldKind) -> String {
         FieldKind::Slot => string(NO_SLOT),
         FieldKind::Took => "FALSE".into(),
         FieldKind::Outcome => string(NOTHING),
+        FieldKind::Delta => "0".into(),
     }
 }
 
@@ -343,6 +344,9 @@ fn term(model: &Model, t: &Term, other: &Term, env: &Env<'_>) -> String {
             }
         }
         Term::Int(n) => int(*n),
+        Term::Count { .. } | Term::Sum { .. } => {
+            unreachable!("related rows are tracked fields of the lowered model")
+        }
         // A value of the enum field on the other side is its index.
         Term::State(s) => match other {
             Term::Field { field, .. } if model.enums.contains_key(field) => model.enums[field]
@@ -1432,6 +1436,42 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                     "rl",
                     each(format!("IF {} = me THEN NONE ELSE {}", x(&rl), x(&rl))),
                 );
+                // The run's pending changes to related rows' numbers: added
+                // to the row at a commit, forgotten either way.
+                let deltas: Vec<(String, String)> = proc
+                    .fields
+                    .iter()
+                    .filter(|f| f.kind == FieldKind::Delta)
+                    .filter_map(|f| {
+                        let n = model.nums.iter().find(|n| delta_field(n) == f.name)?;
+                        Some((f.name.clone(), n.clone()))
+                    })
+                    .collect();
+                if !deltas.is_empty() {
+                    if *commit {
+                        let at = string(&stmt.at.to_string());
+                        let (vs, cvs) = (s.vals.clone(), s.cvals.clone());
+                        let add = |base: &str| -> String {
+                            let ex: Vec<String> = deltas
+                                .iter()
+                                .map(|(d, n)| format!("!.{n} = {base}.{n} + {}.{d}", s.l))
+                                .collect();
+                            format!("[{base} EXCEPT {}]", ex.join(", "))
+                        };
+                        let (new_vs, new_cvs) = (add(&vs), add(&cvs));
+                        s.vals = s.bind("vs", new_vs);
+                        s.cvals = s.bind("cv", new_cvs);
+                        for (_, n) in &deltas {
+                            s.ev = s.bind(
+                                "ev",
+                                format!("{} \\cup BoundEv({}.{n}, {at})", s.ev, s.cvals),
+                            );
+                        }
+                    }
+                    let reset: Vec<(String, String)> =
+                        deltas.iter().map(|(d, _)| (d.clone(), "0".into())).collect();
+                    s.set_local(&reset);
+                }
                 if !model.keys.is_empty() {
                     let adv = s.adv.clone();
                     s.adv = s.bind("adv", format!("Release({adv}, me)"));
@@ -1991,7 +2031,15 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             let seen_vals = if !nums.is_empty() || (s.observe && has_vals(model)) {
                 let vv = s.bind("vv", s.view_vals_at(model, r));
                 for (i, f) in nums {
-                    updates.push((f.clone(), format!("{vv}.{}", fields[*i])));
+                    // Related rows' numbers: with what the run's own
+                    // transaction added and has not committed.
+                    let d = delta_field(fields[*i]);
+                    let pending = if stmt.in_tx && has_field(proc, &d) {
+                        format!(" + {}.{d}", s.l)
+                    } else {
+                        String::new()
+                    };
+                    updates.push((f.clone(), format!("{vv}.{}{pending}", fields[*i])));
                     s.fresh.insert(f.clone());
                 }
                 vv
@@ -2035,6 +2083,25 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
         (
             StmtKind::Read {
                 field,
+                related: true,
+                ..
+            },
+            Outcome::Miss,
+        ) => {
+            // It names the row by id and keeps every filter: it finds
+            // nothing only when the row is not there, and then the number
+            // says nothing (a run that names a row that is not the tracked
+            // one has no such statement).
+            let v = s.view_at(model, None);
+            s.guard(format!("{v} = {}", string(ABSENT)));
+            s.seen = Some((string(NO_ROW), s.vals.clone()));
+            if let Some(f) = field {
+                s.set_local(&[(f.clone(), string(UNKNOWN))]);
+            }
+        }
+        (
+            StmtKind::Read {
+                field,
                 filter,
                 matches,
                 exact,
@@ -2057,6 +2124,69 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             if let Some(f) = field {
                 s.set_local(&[(f.clone(), string(NO_ROW))]);
             }
+        }
+        (
+            StmtKind::Write {
+                related: true,
+                field,
+                matches,
+                set: changes,
+                ..
+            },
+            Outcome::Hit,
+        ) => {
+            // A statement on related rows of an existing row: no lock on
+            // the row; in a transaction, the run's own until it commits.
+            let from = s.bind("v", s.view_at(model, None));
+            s.guard(format!("{from} \\in States"));
+            let vv = s.bind("vv", s.view_vals_at(model, None));
+            for (i, op, e) in matches {
+                let rhs = s.num_in(e, field_dom(model, *i));
+                s.guard(format!("{vv}.{} {} {rhs}", fields[*i], op_text(*op)));
+            }
+            let mut local = Vec::new();
+            if stmt.in_tx {
+                for (i, u) in changes {
+                    let e = s.num_in(u.expr(), field_dom(model, *i));
+                    let d = delta_field(fields[*i]);
+                    let v = match u {
+                        NUpdate::Add(_) => format!("{}.{d} + {e}", s.l),
+                        NUpdate::Sub(_) => format!("{}.{d} - {e}", s.l),
+                        NUpdate::Set(_) => unreachable!("a pending change is an addition"),
+                    };
+                    local.push((d, v));
+                }
+                s.seen = Some((from.clone(), vv));
+            } else {
+                let mut updates = Vec::new();
+                for (i, u) in changes {
+                    let e = s.num_in(u.expr(), field_dom(model, *i));
+                    let old = format!("{vv}.{}", fields[*i]);
+                    let v = match u {
+                        NUpdate::Set(_) => e,
+                        NUpdate::Add(_) => format!("{old} + {e}"),
+                        NUpdate::Sub(_) => format!("{old} - {e}"),
+                    };
+                    updates.push((*i, v));
+                }
+                // The same numbers on the row as every run sees it and as
+                // committed: no transaction holds a change of them.
+                let vals = s.vals.clone();
+                let new = updated(model, s, &vals, &updates, &at);
+                s.vals = new.clone();
+                if model.has_tx {
+                    let ex: Vec<String> = changes
+                        .iter()
+                        .map(|(i, _)| format!("!.{f} = {new}.{f}", f = fields[*i]))
+                        .collect();
+                    s.cvals = s.bind("cv", format!("[{} EXCEPT {}]", s.cvals, ex.join(", ")));
+                }
+                s.seen = Some((from.clone(), new));
+            }
+            if let Some(f) = field {
+                local.push((f.clone(), from));
+            }
+            s.set_local(&local);
         }
         (
             StmtKind::Write {
@@ -2183,10 +2313,20 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             }
             s.set_local(&updates);
         }
-        (StmtKind::Write { field, bulk, .. }, Outcome::Miss) => {
+        (
+            StmtKind::Write {
+                field,
+                bulk,
+                related,
+                ..
+            },
+            Outcome::Miss,
+        ) => {
             s.seen = Some((string(NO_ROW), s.vals.clone()));
             if let Some(f) = field {
-                let v = if *bulk { UNKNOWN } else { NO_ROW };
+                // The related row may be another row's, which the code's
+                // statement matched.
+                let v = if *bulk || *related { UNKNOWN } else { NO_ROW };
                 s.set_local(&[(f.clone(), string(v))]);
             }
         }

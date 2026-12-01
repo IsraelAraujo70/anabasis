@@ -1,9 +1,5 @@
-import { Body, Controller, Param, Post } from '@nestjs/common';
+import { Controller, Param, Post } from '@nestjs/common';
 import { BatchesService } from './batches.service.js';
-
-interface FinishBody {
-  ok: boolean;
-}
 
 @Controller()
 export class BatchesController {
@@ -19,9 +15,15 @@ export class BatchesController {
     return this.batches.addJob(batchId);
   }
 
-  /** A worker reports the outcome of a job. */
-  @Post('jobs/:id/finish')
-  finish(@Param('id') jobId: string, @Body() body: FinishBody) {
-    return this.batches.finish(jobId, body.ok);
+  /** A worker reports that it finished a job. */
+  @Post('jobs/:id/complete')
+  complete(@Param('id') jobId: string) {
+    return this.batches.complete(jobId);
+  }
+
+  /** A worker reports that it gave up on a job. */
+  @Post('jobs/:id/fail')
+  fail(@Param('id') jobId: string) {
+    return this.batches.fail(jobId);
   }
 }

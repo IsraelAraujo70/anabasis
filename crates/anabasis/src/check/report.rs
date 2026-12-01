@@ -227,9 +227,9 @@ pub fn growth(model: &Model) -> Growth {
                     super::model::FieldKind::Bind => states + 3,
                     super::model::FieldKind::Listed => states + 1,
                     super::model::FieldKind::Known => 1u64 << states.min(20),
-                    super::model::FieldKind::Num | super::model::FieldKind::Input => {
-                        width(model.values)
-                    }
+                    super::model::FieldKind::Num
+                    | super::model::FieldKind::Input
+                    | super::model::FieldKind::Delta => width(model.values),
                     super::model::FieldKind::Id => u64::from(model.rows),
                     super::model::FieldKind::Slot => u64::from(model.rows) + 1,
                     super::model::FieldKind::Took => 2,

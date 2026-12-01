@@ -1033,6 +1033,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 match left {
                     Value::Null | Value::Undefined => right,
+                    // A sum over no rows is null, which the IR counts as 0.
+                    Value::Name(ref n)
+                        if matches!(n.root, ops::Root::Bind(b) if self.binds[b].kind == BindKind::Aggregate)
+                            && n.path.is_empty()
+                            && matches!(right, Value::Num(z) if z == 0.0) =>
+                    {
+                        left
+                    }
                     // A time field that holds no instant reads as 0, the
                     // epoch: long ago, as the IR takes it.
                     Value::Time(t)
@@ -1359,6 +1367,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => Some(IVal::Int(*n as i64)),
             Value::Name(name) => match &name.root {
                 ops::Root::Param(_) => Some(IVal::Name(name.clone())),
+                // The number a `count` or `aggregate` returned.
+                ops::Root::Bind(b)
+                    if self.binds[*b].kind == BindKind::Aggregate && name.path.is_empty() =>
+                {
+                    Some(IVal::Name(name.clone()))
+                }
                 ops::Root::Bind(b) => match self.binds[*b].entity {
                     Some(e) => match name.path.as_slice() {
                         [field] if self.ents[e].nums.contains(field) => {

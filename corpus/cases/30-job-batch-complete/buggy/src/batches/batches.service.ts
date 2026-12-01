@@ -21,11 +21,24 @@ export class BatchesService {
     });
   }
 
-  /** Records a job's outcome, then settles its batch if that decides it. */
-  async finish(jobId: string, ok: boolean) {
+  /** A worker finished the job: it is DONE, and its batch may be settled. */
+  async complete(jobId: string) {
     const finished = await this.prisma.job.updateMany({
       where: { id: jobId, status: JobStatus.PENDING },
-      data: { status: ok ? JobStatus.DONE : JobStatus.FAILED },
+      data: { status: JobStatus.DONE },
+    });
+    if (finished.count === 0) {
+      throw new ConflictException(`job ${jobId} is already finished`);
+    }
+    const job = await this.prisma.job.findUniqueOrThrow({ where: { id: jobId } });
+    return this.settle(job.batchId);
+  }
+
+  /** A worker gave up on the job: it is FAILED, and so is its batch. */
+  async fail(jobId: string) {
+    const finished = await this.prisma.job.updateMany({
+      where: { id: jobId, status: JobStatus.PENDING },
+      data: { status: JobStatus.FAILED },
     });
     if (finished.count === 0) {
       throw new ConflictException(`job ${jobId} is already finished`);

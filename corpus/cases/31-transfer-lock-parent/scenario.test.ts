@@ -36,14 +36,15 @@ async function boot(variant: 'buggy' | 'fixed', interleaver: Interleaver) {
   return { app, transfers: app.get(FixedTransfersService) };
 }
 
-// Interleaving: a payout of 60 out of a transfer of 100 sums what was paid
-// out so far (nothing) and is held right there; another payout of 60 runs;
-// then the first resumes.
+// Interleaving: a payout of 60 out of a transfer of 100 credits itself, sums
+// the payouts (its own 60) and is held right there, before it commits;
+// another payout of 60 runs; then the first resumes.
 describe('two payouts of the same transfer race for what is left', () => {
   it.each([
     {
       variant: 'buggy' as const,
-      // Nothing in the first payout locks anything the second one needs.
+      // Nothing in the first payout locks anything the second one needs, and
+      // each sums its own payout only: the other's is not committed yet.
       secondWhileFirstHeld: 'settled',
       first: 'ok',
       second: 'ok',
@@ -55,7 +56,7 @@ describe('two payouts of the same transfer race for what is left', () => {
       // The first payout holds the transfer's lock, which the second asks for.
       secondWhileFirstHeld: 'blocked',
       first: 'ok',
-      // It sums again once it has the lock, and finds only 40 left.
+      // Once it has the lock, its sum holds the first payout too: 120.
       second: 'ConflictException',
       paidOut: 60,
     },

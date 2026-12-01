@@ -151,10 +151,13 @@ fn the_ir_carries_its_version() {
     );
     let provider = opens_with_version(&provider, "ir");
     // 20, 21, 24: a compare-and-set, a field only a write sets, an enum field.
+    // 29, 31: counts and sums of related rows, in promises and in the code.
     let precise: Vec<Value> = [
         "20-order-cas-webhook",
         "21-payment-provider-ref",
         "24-ledger-entry-type",
+        "29-ledger-double-post",
+        "31-transfer-lock-parent",
     ]
     .iter()
     .map(|c| {

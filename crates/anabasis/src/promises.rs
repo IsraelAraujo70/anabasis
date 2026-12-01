@@ -7,7 +7,9 @@
 //! and `cut(function)` calls. An expression is comparisons of the row's
 //! status, enum or `Int` fields with each other or with literals (an enum
 //! field with one of its values), joined by `&&`,
-//! `||` and `!`. Anything else is an error at its file:line.
+//! `||` and `!`, and counts and sums over the rows of another model tied to
+//! the row (`rows<Entry>((e) => e.paymentId === p.id).count() <= 1`).
+//! Anything else is an error at its file:line.
 
 use std::collections::BTreeSet;
 
@@ -19,7 +21,9 @@ use oxc_ast::ast::{
 use oxc_span::{GetSpan, Span};
 
 use crate::adapter::prisma::schema::Schema;
-use crate::ir::{CmpOp, Expr, Lease, LeaseKind, Loc, Provider, Rule, Term, UserPromise};
+use crate::ir::{
+    CmpOp, Expr, Lease, LeaseKind, Loc, Provider, Related, Rule, Term, UserPromise,
+};
 use crate::project::{ImportName, Project, SourceFile};
 
 /// The promises file, at the project root.
@@ -44,6 +48,28 @@ pub const DECLARATIONS: &str = r#"// Written by `anabasis init`; anabasis owns t
  * a.seatId !== b.seatId || a.status !== 'ACTIVE' || b.status !== 'ACTIVE')`.
  */
 export declare function promise<Row>(name: string, holds: (row: Row, other: Row) => boolean): void;
+
+/**
+ * Inside a promise over one row, the rows of another model tied to it:
+ * `rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind === EntryKind.REVERSAL)`.
+ * `where` compares one foreign key of `Row` to the promise's model with the
+ * promise row's id, with `===`; it may also test the status and enum fields
+ * of `Row` against their values, with `===` and `!==`, joined by `&&`, `||`
+ * and `!`.
+ */
+export declare function rows<Row>(where: (row: Row) => boolean): Rows<Row>;
+
+/** The rows `rows(...)` selected, as the database has them committed. */
+export interface Rows<Row> {
+  /** How many there are. Compare it with an integer or an `Int` field of the promise's row. */
+  count(): number;
+  /** The total of one required `Int` field over them, 0 when there are none: `.sum((e) => e.amount)`. */
+  sum(field: (row: Row) => number): number;
+  /** Each of them passes `test`, a test of their status and enum fields; true when there are none. */
+  every(test: (row: Row) => boolean): boolean;
+  /** One of them at least passes `test`, a test of their status and enum fields; false when there are none. */
+  some(test: (row: Row) => boolean): boolean;
+}
 
 /**
  * Treat what `fn` returns as any value: `cut(PricingService.prototype.quote)`.
@@ -235,6 +261,9 @@ struct Row<'s> {
     params: Vec<&'s str>,
     model: &'s str,
     providers: &'s [Provider],
+    /// The promise's own row: `rows(...)` of another model may appear. Not
+    /// inside the filter or test of a `rows(...)`, which speak of its rows.
+    top: bool,
 }
 
 impl<'a> Reader<'_, 'a> {
@@ -733,6 +762,7 @@ impl<'a> Reader<'_, 'a> {
             params,
             model: &model_def.name,
             providers,
+            top: true,
         };
         let holds = self.expr(&row, body)?;
         Ok(UserPromise {
@@ -980,6 +1010,7 @@ impl<'a> Reader<'_, 'a> {
             Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
                 Ok(Expr::Not(Box::new(self.expr(row, &u.argument)?)))
             }
+            Expression::CallExpression(c) if is_rows_method(e) => self.every_some(row, c),
             Expression::BinaryExpression(b) => {
                 let op = match b.operator {
                     BinaryOperator::StrictEquality | BinaryOperator::Equality => CmpOp::Eq,
@@ -1000,6 +1031,9 @@ impl<'a> Reader<'_, 'a> {
                 };
                 if let Some(e) = self.provider_cmp(row, b.span, &b.left, op, &b.right)? {
                     return Ok(e);
+                }
+                if is_rows_method(strip_parens(&b.left)) || is_rows_method(strip_parens(&b.right)) {
+                    return self.aggregate_cmp(row, &b.left, op, &b.right);
                 }
                 let left = self.term(row, &b.left)?;
                 let right = self.term(row, &b.right)?;
@@ -1122,7 +1156,7 @@ impl<'a> Reader<'_, 'a> {
                 _ if model.relations().iter().any(|(fk, ..)| fk.name == *field) => Kind::Ref,
                 _ => Kind::Status,
             },
-            Term::Int(_) => Kind::Int,
+            Term::Int(_) | Term::Count { .. } | Term::Sum { .. } => Kind::Int,
             Term::State(_) => Kind::Status,
         };
         let (lk, rk) = (kind(&left), kind(&right));
@@ -1265,6 +1299,383 @@ impl<'a> Reader<'_, 'a> {
         }
     }
 
+    /// `rows<Model>((c) => ...)` and the method called on it: the related
+    /// rows, the method's name, its arguments and the call's span.
+    #[allow(clippy::type_complexity)]
+    fn rows_call(
+        &self,
+        row: &Row<'_>,
+        c: &'a oxc_ast::ast::CallExpression<'a>,
+    ) -> Result<(Related, &'a str, &'a [oxc_ast::ast::Argument<'a>]), Report> {
+        let Expression::StaticMemberExpression(m) = &c.callee else {
+            unreachable!("checked by is_rows_method")
+        };
+        let Expression::CallExpression(rows) = strip_parens(&m.object) else {
+            unreachable!("checked by is_rows_method")
+        };
+        if !row.top {
+            return Err(self.error(
+                rows.span,
+                "`rows(...)` speaks of the promise's row: it cannot be inside another `rows(...)`",
+            ));
+        }
+        if row.params.len() == 2 {
+            return Err(self.error(
+                rows.span,
+                "a promise over two rows cannot use `rows(...)`: write it over one row",
+            ));
+        }
+        let child = match rows.type_arguments.as_deref().map(|t| t.params.as_slice()) {
+            Some([ty]) => self.model_of(ty, rows.span)?,
+            _ => {
+                return Err(self.error(
+                    rows.span,
+                    "write the model as the type argument: `rows<LedgerEntry>((e) => ...)`",
+                ));
+            }
+        };
+        let Some(child_def) = self.schema.model(&child) else {
+            return Err(self.error(
+                rows.span,
+                format!("`{child}` is not a model in prisma/schema.prisma"),
+            ));
+        };
+        if child_def.name == row.model {
+            return Err(self.error(
+                rows.span,
+                format!("`rows<{child}>` in a promise on {child}: rows of the promise's own model are not supported"),
+            ));
+        }
+        let (param, body) = self.one_param_arrow(rows.arguments.as_slice(), rows.span, "rows")?;
+        // The conjuncts of the filter: one ties the rows to the promise's
+        // row, the rest test their enum fields.
+        let mut conjuncts = Vec::new();
+        flatten_and(body, &mut conjuncts);
+        let mut link = None;
+        let mut tests = Vec::new();
+        for e in conjuncts {
+            match self.link_of(row, &child, param, e)? {
+                Some(f) => {
+                    if link.is_some() {
+                        return Err(self.error(
+                            e.span(),
+                            "the filter ties the rows to the promise's row twice: keep one `child.field === row.id`",
+                        ));
+                    }
+                    link = Some(f);
+                }
+                None => tests.push(e),
+            }
+        }
+        let Some(link) = link else {
+            return Err(self.error(
+                body.span(),
+                format!(
+                    "the filter must tie the rows to the promise's row: `{param}.<foreign key> === {}.id`",
+                    row.params[0]
+                ),
+            ));
+        };
+        let crow = Row {
+            params: vec![param],
+            model: &child_def.name,
+            providers: &[],
+            top: false,
+        };
+        let mut filter: Option<Expr> = None;
+        for t in tests {
+            let e = self.child_test(&crow, t)?;
+            filter = Some(match filter {
+                None => e,
+                Some(f) => join(f, e, true),
+            });
+        }
+        Ok((
+            Related {
+                entity: child_def.name.clone(),
+                link,
+                filter: filter.map(Box::new),
+                field: None,
+            },
+            m.property.name.as_str(),
+            c.arguments.as_slice(),
+        ))
+    }
+
+    /// `(c) => expression`, the only argument of `what`.
+    fn one_param_arrow(
+        &self,
+        args: &'a [oxc_ast::ast::Argument<'a>],
+        span: Span,
+        what: &str,
+    ) -> Result<(&'a str, &'a Expression<'a>), Report> {
+        let [oxc_ast::ast::Argument::ArrowFunctionExpression(arrow)] = args else {
+            return Err(self.error(
+                span,
+                format!("`{what}` takes one arrow function of one row: `(e) => ...`"),
+            ));
+        };
+        let param = match arrow.params.items.as_slice() {
+            [p] if arrow.params.rest.is_none() && p.initializer.is_none() => {
+                match p.pattern.get_binding_identifier() {
+                    Some(id) => id.name.as_str(),
+                    None => return Err(self.error(p.span, "the row parameter must be a plain name")),
+                }
+            }
+            _ => {
+                return Err(self.error(
+                    arrow.params.span,
+                    format!("the function `{what}` takes has one parameter, a row"),
+                ));
+            }
+        };
+        let body = match &arrow.body {
+            ArrowFunctionBody::FunctionBody(_) => None,
+            other => other.as_expression(),
+        };
+        let Some(body) = body.filter(|_| !arrow.r#async) else {
+            return Err(self.error(
+                arrow.span,
+                "the function's body must be one expression",
+            ));
+        };
+        Ok((param, body))
+    }
+
+    /// The foreign key of `child` that `e` ties to the promise's row's id
+    /// (`e.paymentId === p.id`, either way round), if `e` is that.
+    fn link_of(
+        &self,
+        row: &Row<'_>,
+        child: &str,
+        param: &str,
+        e: &'a Expression<'a>,
+    ) -> Result<Option<String>, Report> {
+        let Expression::BinaryExpression(b) = strip_parens(e) else {
+            return Ok(None);
+        };
+        let member = |x: &'a Expression<'a>| match strip_parens(x) {
+            Expression::StaticMemberExpression(m) => match &m.object {
+                Expression::Identifier(o) => Some((o.name.as_str(), m.property.name.as_str())),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (Some(l), Some(r)) = (member(&b.left), member(&b.right)) else {
+            return Ok(None);
+        };
+        let parent = row.params[0];
+        let (fk, refd) = match (l, r) {
+            ((a, f), (b2, g)) if a == param && b2 == parent => (f, g),
+            ((a, f), (b2, g)) if a == parent && b2 == param => (g, f),
+            _ => return Ok(None),
+        };
+        if !matches!(
+            b.operator,
+            BinaryOperator::StrictEquality | BinaryOperator::Equality
+        ) {
+            return Err(self.error(
+                b.span,
+                "the rows are tied to the promise's row with ===",
+            ));
+        }
+        let model = self.schema.model(child).expect("checked by the caller");
+        match model.relations().into_iter().find(|(f, ..)| f.name == fk) {
+            Some((_, target, r)) if target == row.model && r == refd => Ok(Some(fk.to_owned())),
+            Some((_, target, r)) => Err(self.error(
+                b.span,
+                format!("`{child}.{fk}` names a {target} by its `{r}`, not a {} by its `{refd}`", row.model),
+            )),
+            None => Err(self.error(
+                b.span,
+                format!("`{child}.{fk}` is not a foreign key: tie the rows by a relation of {child} to {}", row.model),
+            )),
+        }
+    }
+
+    /// A test of a related row's status and enum fields, with ===, !==, &&,
+    /// || and !.
+    fn child_test(&self, crow: &Row<'_>, e: &'a Expression<'a>) -> Result<Expr, Report> {
+        let parsed = self.expr(crow, e)?;
+        let model = self.schema.model(crow.model).expect("checked by the caller");
+        fn check(
+            r: &Reader<'_, '_>,
+            model: &crate::adapter::prisma::schema::ModelDef,
+            e: &Expr,
+            span: Span,
+        ) -> Result<(), Report> {
+            match e {
+                Expr::Cmp { left, right, .. } => {
+                    for t in [left, right] {
+                        if let Term::Field { field, .. } = t
+                            && model
+                                .field(field)
+                                .is_none_or(|f| r.schema.enum_def(&f.ty).is_none())
+                        {
+                            return Err(r.error(
+                                span,
+                                format!("`{field}` is not an enum field: the rows may be filtered and tested by their status and enum fields only"),
+                            ));
+                        }
+                    }
+                    Ok(())
+                }
+                Expr::Outcome { .. } => Err(r.error(span, "a test of the rows cannot read a provider")),
+                Expr::Not(x) => check(r, model, x, span),
+                Expr::And(xs) | Expr::Or(xs) => xs.iter().try_for_each(|x| check(r, model, x, span)),
+            }
+        }
+        check(self, model, &parsed, e.span())?;
+        Ok(parsed)
+    }
+
+    /// `rows(...).count() <= 1`, `rows(...).sum((o) => o.amount) <= t.amount`.
+    fn aggregate_cmp(
+        &self,
+        row: &Row<'_>,
+        left: &'a Expression<'a>,
+        op: CmpOp,
+        right: &'a Expression<'a>,
+    ) -> Result<Expr, Report> {
+        let side = |e: &'a Expression<'a>| -> Result<Term, Report> {
+            match strip_parens(e) {
+                Expression::CallExpression(c) if is_rows_method(strip_parens(e)) => {
+                    self.aggregate(row, c)
+                }
+                other => {
+                    let t = self.term(row, other)?;
+                    let model = self.schema.model(row.model).expect("checked by the caller");
+                    match &t {
+                        Term::Int(_) => Ok(t),
+                        Term::Field { field, .. }
+                            if model.field(field).is_some_and(|f| f.ty == "Int") =>
+                        {
+                            Ok(t)
+                        }
+                        _ => Err(self.error(
+                            other.span(),
+                            "compare a count or a sum with an integer or an `Int` field of the row",
+                        )),
+                    }
+                }
+            }
+        };
+        let (l, r) = (side(left)?, side(right)?);
+        Ok(Expr::Cmp {
+            left: l,
+            op,
+            right: r,
+        })
+    }
+
+    /// `rows(...).count()` or `rows(...).sum((o) => o.amount)`.
+    fn aggregate(
+        &self,
+        row: &Row<'_>,
+        c: &'a oxc_ast::ast::CallExpression<'a>,
+    ) -> Result<Term, Report> {
+        let (mut related, method, args) = self.rows_call(row, c)?;
+        match method {
+            "count" => {
+                if !args.is_empty() {
+                    return Err(self.error(c.span, "`count()` takes no argument"));
+                }
+                Ok(Term::Count { count: related })
+            }
+            "sum" => {
+                let (param, body) = self.one_param_arrow(args, c.span, "sum")?;
+                let field = match strip_parens(body) {
+                    Expression::StaticMemberExpression(m)
+                        if matches!(&m.object, Expression::Identifier(o) if o.name == param) =>
+                    {
+                        m.property.name.as_str()
+                    }
+                    other => {
+                        return Err(self.error(
+                            other.span(),
+                            format!("`sum` totals one field of the rows: `({param}) => {param}.amount`"),
+                        ));
+                    }
+                };
+                let model = self.schema.model(&related.entity).expect("checked above");
+                match model.field(field) {
+                    Some(f) if f.ty == "Int" && !f.optional && !f.list => {}
+                    Some(f) => {
+                        return Err(self.error(
+                            body.span(),
+                            format!("`{field}` is a {}{}: `sum` totals a required `Int` field", f.ty, if f.optional { "?" } else { "" }),
+                        ));
+                    }
+                    None => {
+                        return Err(self.error(
+                            body.span(),
+                            format!("{} has no field `{field}`", related.entity),
+                        ));
+                    }
+                }
+                related.field = Some(field.to_owned());
+                Ok(Term::Sum { sum: related })
+            }
+            "every" | "some" => Err(self.error(
+                c.span,
+                format!("`{method}(...)` is true or false: use it on its own, not in a comparison"),
+            )),
+            other => Err(self.error(
+                c.span,
+                format!("`{other}` is not supported on `rows(...)`: use count, sum, every or some"),
+            )),
+        }
+    }
+
+    /// `rows(...).every(test)` is a count of the rows failing `test` that
+    /// is 0; `rows(...).some(test)`, one of the rows passing it above 0.
+    fn every_some(
+        &self,
+        row: &Row<'_>,
+        c: &'a oxc_ast::ast::CallExpression<'a>,
+    ) -> Result<Expr, Report> {
+        let (mut related, method, args) = self.rows_call(row, c)?;
+        let every = match method {
+            "every" => true,
+            "some" => false,
+            "count" | "sum" => {
+                return Err(self.error(
+                    c.span,
+                    format!("`{method}(...)` is a number: compare it, as in `rows(...).{method}(...) <= 1`"),
+                ));
+            }
+            other => {
+                return Err(self.error(
+                    c.span,
+                    format!("`{other}` is not supported on `rows(...)`: use count, sum, every or some"),
+                ));
+            }
+        };
+        let (param, body) = self.one_param_arrow(args, c.span, method)?;
+        let model = self.schema.model(&related.entity).expect("checked above");
+        let crow = Row {
+            params: vec![param],
+            model: &model.name,
+            providers: &[],
+            top: false,
+        };
+        let test = self.child_test(&crow, body)?;
+        let test = if every {
+            Expr::Not(Box::new(test))
+        } else {
+            test
+        };
+        related.filter = Some(Box::new(match related.filter.take() {
+            None => test,
+            Some(f) => join(*f, test, true),
+        }));
+        Ok(Expr::Cmp {
+            left: Term::Count { count: related },
+            op: if every { CmpOp::Eq } else { CmpOp::Gt },
+            right: Term::Int(0),
+        })
+    }
+
     fn cut(&self, call: &'a oxc_ast::ast::CallExpression<'a>) -> Result<Cut, Report> {
         let [arg] = call.arguments.as_slice() else {
             return Err(self.error(call.span, "`cut` takes one function"));
@@ -1347,6 +1758,29 @@ impl<'a> Reader<'_, 'a> {
             }
         };
         Ok(target)
+    }
+}
+
+/// `rows<...>(...).method(...)`.
+fn is_rows_method(e: &Expression<'_>) -> bool {
+    let Expression::CallExpression(c) = e else {
+        return false;
+    };
+    let Expression::StaticMemberExpression(m) = &c.callee else {
+        return false;
+    };
+    matches!(strip_parens(&m.object), Expression::CallExpression(r)
+        if matches!(&r.callee, Expression::Identifier(id) if id.name == "rows"))
+}
+
+/// The operands of a chain of `&&`.
+fn flatten_and<'x, 'a>(e: &'x Expression<'a>, out: &mut Vec<&'x Expression<'a>>) {
+    match strip_parens(e) {
+        Expression::LogicalExpression(l) if l.operator == LogicalOperator::And => {
+            flatten_and(&l.left, out);
+            flatten_and(&l.right, out);
+        }
+        other => out.push(other),
     }
 }
 

@@ -165,7 +165,9 @@ impl Index {
                     self.walk(proc, body);
                     continue;
                 }
-                Op::Throw { .. } | Op::Ask { .. } => continue,
+                // A count or a sum reads and names no row: its query is a
+                // read that changes nothing, counted as such.
+                Op::Throw { .. } | Op::Ask { .. } | Op::Aggregate { .. } => continue,
             };
             self.sites.push(Site {
                 proc,
