@@ -54,7 +54,13 @@ impl Name {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IVal {
     Int(i64),
+    /// A literal that is not an integer, exact.
+    Dec(crate::ir::Dec),
     Name(Name),
+    /// `a + b`, exact (never with `Unknown` inside).
+    Plus(Box<[IVal; 2]>),
+    /// `a - b`, exact (never with `Unknown` inside).
+    Minus(Box<[IVal; 2]>),
     /// A value of a tracked enum field.
     Label(String),
     Unknown,
@@ -66,12 +72,13 @@ pub enum IVal {
 
 impl IVal {
     fn binds(&self, out: &mut Vec<BindId>) {
-        if let IVal::Name(Name {
-            root: Root::Bind(b),
-            ..
-        }) = self
-        {
-            out.push(*b);
+        match self {
+            IVal::Name(Name {
+                root: Root::Bind(b),
+                ..
+            }) => out.push(*b),
+            IVal::Plus(ab) | IVal::Minus(ab) => ab.iter().for_each(|v| v.binds(out)),
+            _ => {}
         }
     }
 }

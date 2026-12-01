@@ -53,6 +53,8 @@ impl DataAccess for Prisma {
 
     fn namespace_member<'a>(&self, schema: &Schema, key: &str) -> Value<'a> {
         match key {
+            // The Decimal.js class Prisma re-exports.
+            "Decimal" => Value::DecimalCtor,
             "TransactionIsolationLevel" => Value::Object(Rc::new(Obj {
                 props: super::ISOLATION_LEVELS
                     .iter()
@@ -76,6 +78,9 @@ impl DataAccess for Prisma {
         call: &'a CallExpression<'a>,
         method: &str,
     ) -> Option<Value<'a>> {
+        if method == "Decimal" {
+            return Some(ex.decimal_of(&call.arguments));
+        }
         if !matches!(method, "raw" | "join" | "sql") {
             return None;
         }

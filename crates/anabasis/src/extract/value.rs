@@ -82,6 +82,13 @@ pub enum Value<'a> {
     /// maps over the alternatives, and a call on it runs each one as an
     /// alternative of the IR: an `if` with an opaque condition per value.
     OneOf(Rc<Vec<Value<'a>>>),
+    /// The Decimal.js class the data-access library re-exports.
+    DecimalCtor,
+    /// A Decimal.js value made from this value (`new Decimal(x)`):
+    /// the same number, with Decimal.js methods.
+    Decimal(Rc<Value<'a>>),
+    /// A number already in the IR's terms (a sum or a difference).
+    Number(super::ops::IVal),
     /// A function of a known package that makes a random id (`uuid`'s `v7`).
     IdGenerator,
     /// What such a function returned: a value no other run can know.
@@ -338,6 +345,9 @@ impl<'a> Value<'a> {
                 a.fields.is_none() && b.fields.is_none() && a.class.key() == b.class.key()
             }
             (Value::Namespace, Value::Namespace) => true,
+            (Value::DecimalCtor, Value::DecimalCtor) => true,
+            (Value::Decimal(a), Value::Decimal(b)) => a.same(b),
+            (Value::Number(a), Value::Number(b)) => a == b,
             _ => false,
         }
     }

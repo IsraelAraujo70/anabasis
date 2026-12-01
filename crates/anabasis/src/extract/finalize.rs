@@ -386,6 +386,13 @@ impl Render<'_> {
     fn val(&mut self, v: &IVal) -> Val {
         match v {
             IVal::Int(n) => Val::Int(*n),
+            IVal::Dec(d) => Val::Dec { dec: d.clone() },
+            IVal::Plus(ab) => Val::Plus {
+                plus: Box::new([self.val(&ab[0]), self.val(&ab[1])]),
+            },
+            IVal::Minus(ab) => Val::Minus {
+                minus: Box::new([self.val(&ab[0]), self.val(&ab[1])]),
+            },
             IVal::Name(name) => Val::Name(self.render_name(name)),
             IVal::Label(label) => Val::Label {
                 label: label.clone(),

@@ -1082,6 +1082,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return Value::Bool(equal != negated);
         }
         match op {
+            // `<` and `===` on a Decimal.js object compare its text or its
+            // reference, not its number: nothing the model can say.
+            B::StrictEquality
+            | B::Equality
+            | B::StrictInequality
+            | B::Inequality
+            | B::GreaterThan
+            | B::GreaterEqualThan
+            | B::LessThan
+            | B::LessEqualThan
+                if self.is_decimal(left) || self.is_decimal(right) =>
+            {
+                Value::Cond(ICond::Opaque)
+            }
             B::StrictEquality => Value::Cond(self.equality(left, right, true)),
             B::Equality => Value::Cond(self.equality(left, right, false)),
             B::StrictInequality => Value::Cond(self.equality(left, right, true).not()),
@@ -1229,6 +1243,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// `a === b` as a condition.
     /// A read returns `null` for a missing row, so `=== undefined` never holds.
     pub(crate) fn equality(&self, left: &Value<'a>, right: &Value<'a>, strict: bool) -> ICond {
+        // Two Decimal.js objects are equal only when they are the same object.
+        if self.is_decimal(left) || self.is_decimal(right) {
+            return ICond::Opaque;
+        }
         if let Some(cond) = self.outcome_test(left, right, strict) {
             return cond;
         }
@@ -1311,7 +1329,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // Equality is kept only against a literal or a tracked field: two
         // inputs compared for equality are as often strings as numbers.
         let anchored = |v: &IVal| match v {
-            IVal::Int(_) | IVal::Label(_) => true,
+            // A sum is a number, never a string.
+            IVal::Int(_) | IVal::Dec(_) | IVal::Plus(_) | IVal::Minus(_) | IVal::Label(_) => true,
             IVal::Name(n) => matches!(n.root, ops::Root::Bind(b) if self.binds[b].entity.is_some()),
             IVal::Unknown | IVal::Now | IVal::Null => false,
         };
@@ -1323,8 +1342,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 ICond::Opaque
             }
             (Some(l), Some(r))
-                if !matches!((&l, &r), (IVal::Int(_), IVal::Int(_)))
-                    && (!matches!(op, CmpOp::Eq | CmpOp::Ne) || anchored(&l) || anchored(&r)) =>
+                if !matches!(
+                    (&l, &r),
+                    (IVal::Int(_) | IVal::Dec(_), IVal::Int(_) | IVal::Dec(_))
+                ) && (!matches!(op, CmpOp::Eq | CmpOp::Ne) || anchored(&l) || anchored(&r)) =>
             {
                 ICond::Cmp {
                     left: l,
@@ -1358,6 +1379,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         match v {
             Value::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => Some(IVal::Int(*n as i64)),
+            // `10.5`, as JavaScript prints it: what Decimal.js makes of it.
+            Value::Num(n) => match crate::ir::parse_decimal(&format!("{n}")) {
+                Some(crate::ir::Val::Dec { dec }) => Some(IVal::Dec(dec)),
+                _ => None,
+            },
+            Value::Number(v) => Some(v.clone()),
+            // A Decimal made from a decimal string or a number is that number.
+            Value::Decimal(inner) => match &**inner {
+                Value::Str(s) => match crate::ir::parse_decimal(s) {
+                    Some(crate::ir::Val::Int(n)) => Some(IVal::Int(n)),
+                    Some(crate::ir::Val::Dec { dec }) => Some(IVal::Dec(dec)),
+                    _ => None,
+                },
+                other => self.num_val(other),
+            },
             Value::Name(name) => match &name.root {
                 ops::Root::Param(_) => Some(IVal::Name(name.clone())),
                 ops::Root::Bind(b) => match self.binds[*b].entity {
@@ -1374,6 +1410,145 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 },
             },
             _ => None,
+        }
+    }
+
+    /// A Decimal.js value made from `x` (the data-access library's Decimal
+    /// class): the value `x`, with Decimal.js methods.
+    pub(crate) fn decimal_of(&mut self, args: &'a [Argument<'a>]) -> Value<'a> {
+        let args = self.eval_args(args);
+        match args.into_iter().next() {
+            Some(v @ (Value::Num(_) | Value::Str(_) | Value::Name(_) | Value::Number(_))) => {
+                Value::Decimal(Rc::new(v))
+            }
+            Some(Value::Decimal(inner)) => Value::Decimal(inner),
+            _ => Value::Unknown,
+        }
+    }
+
+    /// A Decimal.js object: one made in the code, or a tracked `Decimal`
+    /// field of a read.
+    fn is_decimal(&self, v: &Value<'a>) -> bool {
+        matches!(v, Value::Decimal(_)) || self.is_decimal_field(v)
+    }
+
+    /// A tracked `Decimal` field of a read (`wallet.balance`): a Decimal.js
+    /// value.
+    fn is_decimal_field(&self, v: &Value<'a>) -> bool {
+        let Value::Name(name) = v else { return false };
+        let ops::Root::Bind(b) = name.root else {
+            return false;
+        };
+        match (self.binds[b].entity, name.path.as_slice()) {
+            (Some(e), [field]) => self.ents[e].decimals.contains(field),
+            _ => false,
+        }
+    }
+
+    /// A method of a Decimal.js value: the comparisons are tests on the
+    /// number; anything else (`.plus`, `.mul`, `.toFixed`) is a value the
+    /// extractor does not follow.
+    fn decimal_method(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        number: Value<'a>,
+        object_expr: &'a Expression<'a>,
+        prop: &'a str,
+    ) -> Value<'a> {
+        // With no decimal field tracked, the models have no NaN, which a
+        // Decimal.js test may meet (`isFinite`, or `gt` and `lte` both
+        // false): such a test says nothing they can hold.
+        let is_test = matches!(
+            prop,
+            "gt" | "greaterThan"
+                | "gte"
+                | "greaterThanOrEqualTo"
+                | "lt"
+                | "lessThan"
+                | "lte"
+                | "lessThanOrEqualTo"
+                | "eq"
+                | "equals"
+                | "isZero"
+                | "isFinite"
+                | "isNaN"
+        );
+        if is_test && self.ents.iter().all(|e| e.decimals.is_empty()) {
+            self.eval_args(&call.arguments);
+            return Value::Cond(ICond::Opaque);
+        }
+        let op = match prop {
+            "gt" | "greaterThan" => Some(CmpOp::Gt),
+            "gte" | "greaterThanOrEqualTo" => Some(CmpOp::Ge),
+            "lt" | "lessThan" => Some(CmpOp::Lt),
+            "lte" | "lessThanOrEqualTo" => Some(CmpOp::Le),
+            "eq" | "equals" => Some(CmpOp::Eq),
+            // `isNegative` and `isPositive` stay opaque: Decimal.js says
+            // `-0` is negative, and the model has one zero.
+            "plus" | "add" | "minus" | "sub" | "negated" | "neg" => {
+                let args = self.eval_args(&call.arguments);
+                let decimal = |v: &Value<'a>| match v {
+                    Value::Str(_) | Value::Num(_) | Value::Name(_) => {
+                        Value::Decimal(Rc::new(v.clone()))
+                    }
+                    other => other.clone(),
+                };
+                let a = self.num_val(&Value::Decimal(Rc::new(number.clone())));
+                let b = match (prop, args.as_slice()) {
+                    ("negated" | "neg", []) => Some(IVal::Int(0)),
+                    (_, [arg]) => self.num_val(&decimal(arg)),
+                    _ => None,
+                };
+                return match (a, b) {
+                    (Some(a), Some(b)) if a != IVal::Unknown && b != IVal::Unknown => {
+                        let sum = match prop {
+                            "plus" | "add" => IVal::Plus(Box::new([a, b])),
+                            "minus" | "sub" => IVal::Minus(Box::new([a, b])),
+                            _ => IVal::Minus(Box::new([b, a])),
+                        };
+                        Value::Decimal(Rc::new(Value::Number(sum)))
+                    }
+                    _ => Value::Unknown,
+                };
+            }
+            // Only NaN is not equal to itself (`isFinite` also rules out
+            // the infinities, which a column cannot hold).
+            "isFinite" | "isNaN" => {
+                self.eval_args(&call.arguments);
+                let Some(v) = self.num_val(&Value::Decimal(Rc::new(number))) else {
+                    return Value::Cond(ICond::Opaque);
+                };
+                let finite = ICond::Cmp {
+                    left: v.clone(),
+                    op: CmpOp::Eq,
+                    right: v,
+                };
+                return Value::Cond(if prop == "isNaN" {
+                    finite.not()
+                } else {
+                    finite
+                });
+            }
+            "isZero" => {
+                self.eval_args(&call.arguments);
+                return Value::Cond(self.num_cmp(&number, CmpOp::Eq, &Value::Num(0.0)));
+            }
+            _ => None,
+        };
+        let Some(op) = op else {
+            return self.unknown_call(call, Some((object_expr, prop)));
+        };
+        let args = self.eval_args(&call.arguments);
+        match args.as_slice() {
+            [arg] => {
+                // An argument is a Decimal, a decimal string or a number.
+                let arg = match arg {
+                    Value::Str(_) => Value::Decimal(Rc::new(arg.clone())),
+                    other => other.clone(),
+                };
+                Value::Cond(self.num_cmp(&number, op, &arg))
+            }
+            _ => Value::Cond(ICond::Opaque),
         }
     }
 
@@ -1458,6 +1633,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let callee = self.eval(&n.callee);
         if self.pure > 0 && !matches!(callee, Value::Class(_)) {
             return Value::Unknown;
+        }
+        if matches!(callee, Value::DecimalCtor) {
+            return self.decimal_of(&n.arguments);
         }
         // At module level only a project class is built (its arguments are
         // evaluated without running calls).
@@ -2337,6 +2515,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Some(v) => v,
                     None => self.unknown_call(call, Some((object_expr, prop))),
                 }
+            }
+            Value::Decimal(inner) => {
+                let inner = (**inner).clone();
+                self.decimal_method(call, inner, object_expr, prop)
+            }
+            Value::Name(_) if self.is_decimal_field(&object) => {
+                self.decimal_method(call, object, object_expr, prop)
             }
             Value::Db(h) => {
                 let h = self.here(*h);
