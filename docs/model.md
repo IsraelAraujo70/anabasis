@@ -299,6 +299,65 @@ rules above with these changes.
   (below); the refined verdict replaces it only when the refined model
   stops nowhere.
 - **Code the extractor cannot follow** sets any status and any values.
+- **Filters that decide what the promise sees.** An `Int` field the promise
+  does not name joins its model when the filter (`match`) of a write that
+  changes something the promise sees tests it (the status, when the promise
+  names it, or a field the model tracks), with the writes of that field,
+  until the set closes. Left out, the filter would only match more rows,
+  and the model would show changes the code cannot make: in case 35 the
+  fixed retry asks `cancellations: 0`, and without the field a cancelled job
+  could be retried. A test in an `if` on such a field still stays opaque.
+  Such a field is often a counter (an optimistic-lock `version`) and may
+  leave the range, where the model stops following a run: then the
+  promise is checked again without the fields only filters brought in, as
+  if those filters were not there, and the report says so. Only `Int`
+  fields join this way: an enum field no promise names that a write's
+  filter tests (`where: { kind: DEBIT }`) stays out, and its filter only
+  matches more rows (a possible false alarm, never a missed violation).
+
+### Steps and history
+
+A `step` promise (`step<Job>(name, (before, after) => ...)`) is checked
+on every step that changes what its model holds of the committed row:
+`before` is the committed row before the step, `after` the committed row
+after it, so a transaction is one step, at its commit. Creating the row is
+not a step, nor is a step after which the row does not exist. A step that
+breaks it is a violation at the step's statement.
+
+A step that changes only fields the model does not hold (another field, or
+one nothing tracks) is not in the model: its writes are left out of the
+slice, or out of the IR. So a step promise must hold whenever `before` and
+`after` are the same row, and the promises file refuses one that may not
+(`after.version > before.version`, `before.status !== DONE`), at its line.
+The test reads each comparison and each `ever` as an independent truth
+value, so it may refuse a promise that does hold (`x > 0 || x <= 0`), never
+accept one that does not.
+
+`ever(row, (r) => e)` holds when `e` held on the committed row at some moment since
+the row was created, up to the moment the enclosing expression is about: now
+in a `promise`, `before` in a `step`. An `ever` inside another is about the
+moments up to the one the outer looks at. The model adds one boolean per
+`ever` of the promise, per row, in `hist`, and only in that promise's model:
+
+- after every step, `hist` is updated with the committed row the step leaves,
+  inner `ever`s first, so an outer one reads them at the same moment;
+- a row the code creates starts with every `ever` false; a row nothing
+  creates (or, in `conform`, one the test made) starts with any history that
+  agrees with it, since its past is unknown;
+- code the extractor cannot follow names no row, so it can run again from
+  any state: whatever rows it could pass through in one step, it passes
+  through in several, each one a moment of the history. No rule of its own
+  is needed (one was tried, and no model told it apart);
+- a row that stops existing keeps its history if it is made again. Today
+  only code the extractor cannot follow removes a row, and that code can
+  run from any state, the first one included, where the history is empty:
+  whatever it would do to a fresh row it does there, so the verdicts are
+  the same (the place a finding is reported may differ). When a `delete`
+  operation enters the IR, the history must start again at the create
+  that follows it;
+- a write and its rollback, or two writes in one transaction, are not
+  moments: only committed rows are, as for every user promise. A status a
+  transaction writes and overwrites before it commits was never stored.
 
 `known` and the built-in events (`reach`, `exit`, stale and terminal
 transitions) are not in these models; their events are `promise` and

@@ -1,0 +1,40 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user.starts-only-from-the-queue]
+verdict = "violated"
+why = """
+A cancelled job's worker reports the stopped attempt (CANCELLED -> FAILED), the operator retries it (FAILED -> RETRY: `retry` asks only for FAILED, not whether the job was ever cancelled), and a worker claims it: RETRY -> RUNNING on a job that was cancelled before."""
+[[user.starts-only-from-the-queue.at]]
+file = "src/jobs/jobs.service.ts"
+line = 15
+snippet = "const claimed = await this.prisma.job.updateMany({"
+
+[user.cancelled-never-done]
+verdict = "violated"
+why = """
+The same path goes on: the claimed job runs to the end, RUNNING -> DONE, so a job that was cancelled is done."""
+[[user.cancelled-never-done.at]]
+file = "src/jobs/jobs.service.ts"
+line = 26
+snippet = "const done = await this.prisma.job.updateMany({"
