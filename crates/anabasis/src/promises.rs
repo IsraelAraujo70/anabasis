@@ -1414,7 +1414,7 @@ impl<'a> Reader<'_, 'a> {
             if row.params.len() == 2 {
                 return Err(self.error(
                     span,
-                    "a promise over two rows cannot count rows or calls: write it over one row",
+                    "a promise over two rows, or about a step, cannot count rows or calls: write it with `promise` over one row",
                 ));
             }
             return Ok(Expr::Cmp { left, op, right });

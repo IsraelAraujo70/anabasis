@@ -328,3 +328,28 @@ fn more_messages_than_the_bound_is_a_note() {
         p.notes
     );
 }
+
+/// In a project with a `Decimal` field a promise compares in units of the
+/// field, but a count is a number of things: `<= 1` stays one call, and
+/// case 38's buggy twin still breaks it.
+#[test]
+fn a_count_is_not_scaled_in_a_decimal_project() {
+    common::require_everystate();
+    let dir = edited(
+        "decimal",
+        "38-job-paid-call",
+        "buggy",
+        &[(
+            "prisma/schema.prisma",
+            "  attempts  Int       @default(0)\n",
+            "  attempts  Int       @default(0)\n  cost      Decimal   @default(0) @db.Decimal(10, 2)\n",
+        )],
+    );
+    fs::write(
+        dir.0.join("anabasis.promises.ts"),
+        "import type { Job } from './src/generated/prisma/client.js';\nimport { GeocoderClient } from './src/jobs/geocoder.client.js';\nimport { calls, promise } from './anabasis.js';\n\npromise<Job>('p', (j) => j.cost.gte(0) && calls(GeocoderClient.prototype.geocode, (c) => c.jobId === j.id) <= 1);\n",
+    )
+    .expect("write the promises");
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(verdict(&run(&ir), "p").0, Verdict::Violated);
+}

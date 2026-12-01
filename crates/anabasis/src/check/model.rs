@@ -3054,7 +3054,10 @@ impl<'m> ProcCompiler<'m> {
                         atomic: *atomic,
                         next,
                     });
-                    if creates(body) {
+                    // A call is seen at once, before the commit: the state
+                    // between a transaction's last call and its commit is
+                    // one others can see, so the commit is a step of its own.
+                    if creates(body) || calls(body) {
                         self.stmts.push(Stmt {
                             kind: StmtKind::Commit {
                                 serializable: *atomic,
@@ -3969,7 +3972,11 @@ fn in_units(e: &Expr, unit: Unit) -> Expr {
         ),
         other => other.clone(),
     };
+    // A count (of rows, of calls) is a number of things, never an amount in
+    // units: neither it nor what it is compared with is scaled.
+    let counted = |t: &Term| matches!(t, Term::Count { .. } | Term::Calls { .. });
     match e {
+        Expr::Cmp { left, right, .. } if counted(left) || counted(right) => e.clone(),
         Expr::Cmp { left, op, right } => Expr::Cmp {
             left: term(left),
             op: *op,
@@ -3988,6 +3995,13 @@ fn in_units(e: &Expr, unit: Unit) -> Expr {
 pub fn promise_fits(e: &Expr, unit: Unit) -> bool {
     use crate::ir::Term;
     match e {
+        Expr::Cmp { left, right, .. }
+            if [left, right]
+                .iter()
+                .any(|t| matches!(t, Term::Count { .. } | Term::Calls { .. })) =>
+        {
+            true
+        }
         Expr::Cmp { left, right, .. } => [left, right].into_iter().all(|t| match t {
             Term::Int(n) => unit.int(*n).is_some(),
             Term::Dec { dec } => unit.dec(dec).is_some(),
@@ -4178,6 +4192,24 @@ fn creates(block: &[SNode]) -> bool {
             .chain(tracked.iter().flat_map(|(_, _, b)| b))
             .any(|b| creates(&b.nodes)),
         SNode::Tx { body, .. } => creates(body),
+        SNode::Throw | SNode::Hear { .. } => false,
+    })
+}
+
+/// Whether a block makes a call a promise counts.
+fn calls(block: &[SNode]) -> bool {
+    block.iter().any(|n| match n {
+        SNode::Stmt(s) => matches!(s.kind, StmtKind::Event { .. }),
+        SNode::If {
+            then, otherwise, ..
+        } => calls(then) || calls(otherwise),
+        SNode::Loop {
+            untracked, tracked, ..
+        } => untracked
+            .iter()
+            .chain(tracked.iter().flat_map(|(_, _, b)| b))
+            .any(|b| calls(&b.nodes)),
+        SNode::Tx { body, .. } => calls(body),
         SNode::Throw | SNode::Hear { .. } => false,
     })
 }

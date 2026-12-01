@@ -540,7 +540,12 @@ additions.
   commits (the run's own `pend` field), and forgotten when it rolls back.
   A count of calls is a function from the value of the argument the
   promise compares to a count: a call names the tracked row through its
-  argument, counts at once, and no rollback undoes it. Two counts of one
+  argument, counts at once, and no rollback undoes it: a transaction
+  with a call stops once more before its commit, so others see the call
+  with the row as it was committed before. A count is a number of things:
+  in a project with `Decimal` fields it and what it is compared with are
+  never scaled to the field's units, and `ever` reads the counts of the
+  same moment as the row. Two counts of one
   child model by two foreign keys each count a create through their own
   key. Code the extractor cannot follow that touches the counted rows or
   the tracked row, a write that moves a counted row's foreign key, and a

@@ -4938,3 +4938,60 @@ fn each_count_of_one_child_model_counts_through_its_own_key() {
         check::report::render(&report)
     );
 }
+
+/// A call is seen at once, before the commit of its transaction: a
+/// promise over the status and a count sees the call with the row still
+/// as committed before the transaction.
+#[test]
+fn a_call_is_seen_before_its_transaction_commits() {
+    // Not PENDING, or no call yet.
+    let holds = json!({"or": [
+        {"cmp": [{"field": "status"}, "!=", "PENDING"]},
+        {"cmp": [{"calls": {"target": "Api.send", "row": "ordId"}}, "=", 0]},
+    ]});
+    let pay_then_send = process(
+        "Ord.pay",
+        10,
+        vec![tx(
+            "read_committed",
+            10,
+            vec![
+                json!({"op": "write", "entity": "Ord", "row": {"id": "id"}, "where": {"in": ["PENDING"]},
+               "to": "PAID", "on_no_match": "noop", "bind": "paid", "at": at(11)}),
+                json!({"op": "if", "cond": {"matched": "paid"}, "at": at(12),
+               "then": [{"op": "call", "target": "Api.send", "args": {"ordId": "id"}, "at": at(13)}]}),
+            ],
+        )],
+    );
+    let (report, s) = user_check(&ord_ir(holds, vec![ord_create_proc(), pay_then_send]));
+    assert_eq!(
+        verdict_of(&s, "p"),
+        (Verdict::Violated, vec![13]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// `ever` reads the count of the same moment as the row: a promise that
+/// no call was ever made breaks at the call itself.
+#[test]
+fn ever_reads_the_count_of_the_same_moment() {
+    let holds = json!({"not": {"ever": {"cmp": [{"calls": {"target": "Api.send", "row": "ordId"}}, ">=", 1]}}});
+    let send_once = process(
+        "Ord.pay",
+        10,
+        vec![
+            json!({"op": "write", "entity": "Ord", "row": {"id": "id"}, "where": {"in": ["PENDING"]},
+               "to": "PAID", "on_no_match": "noop", "bind": "paid", "at": at(11)}),
+            json!({"op": "if", "cond": {"matched": "paid"}, "at": at(12),
+               "then": [{"op": "call", "target": "Api.send", "args": {"ordId": "id"}, "at": at(13)}]}),
+        ],
+    );
+    let (report, s) = user_check(&ord_ir(holds, vec![ord_create_proc(), send_once]));
+    assert_eq!(
+        verdict_of(&s, "p"),
+        (Verdict::Violated, vec![13]),
+        "{}",
+        check::report::render(&report)
+    );
+}

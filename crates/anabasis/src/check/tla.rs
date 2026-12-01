@@ -412,12 +412,15 @@ fn holds(model: &Model, st: &str, vals: &str, did: &str, hist: &str, cnt: &str) 
 }
 
 /// `Hist(...)`: the history once the committed row is `st`, `vals`.
-fn hist_after(model: &Model, hist: &str, st: &str, vals: &str) -> String {
+fn hist_after(model: &Model, hist: &str, st: &str, vals: &str, cnt: &str) -> String {
+    let mut args = vec![hist, st];
     if has_vals(model) {
-        format!("Hist({hist}, {st}, {vals})")
-    } else {
-        format!("Hist({hist}, {st})")
+        args.push(vals);
     }
+    if has_cnt(model) {
+        args.push(cnt);
+    }
+    format!("Hist({})", args.join(", "))
 }
 
 /// The rows a promise's expression speaks of: per row name (`None` for the
@@ -821,7 +824,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
                         env: &[(None, "hst", "hv")],
                         d: "did",
                         ever: &ever,
-                        cnt: "cnt",
+                        cnt: "hc",
                     };
                     format!(
                         "n{i} == hh.{f} \\/ (hst # {} /\\ {})",
@@ -834,11 +837,15 @@ fn spec_with(model: &Model, observe: bool) -> String {
             let fields: Vec<String> = (0..evers(model).len())
                 .map(|i| format!("{} |-> n{i}", ever_field(i)))
                 .collect();
-            let params = if has_vals(model) {
-                "hh, hst, hv"
-            } else {
-                "hh, hst"
-            };
+            let mut params = vec!["hh", "hst"];
+            if has_vals(model) {
+                params.push("hv");
+            }
+            // The counts of the same moment as the row.
+            if has_cnt(model) {
+                params.push("hc");
+            }
+            let params = params.join(", ");
             let _ = writeln!(
                 out,
                 "\\* The history once the committed row is `hst`: what each `ever` of the promise asks held on it, or before.\nHist({params}) ==\n    LET {}\n    IN  [{}]",
@@ -1057,7 +1064,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
             init.push(format!("hist \\in {}", hist_type(model)));
             init.push(format!(
                 "hist = {}",
-                hist_after(model, "hist", "status", "vals")
+                hist_after(model, "hist", "status", "vals", "cnt")
             ));
         }
     }
@@ -1872,7 +1879,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         };
         // The history after the step: the committed row it leaves joins it.
         let h1 = if has_hist(model) {
-            let h = s.bind("h", hist_after(model, "hist", &cs1, &cv1));
+            let h = s.bind("h", hist_after(model, "hist", &cs1, &cv1, &s.cnt.clone()));
             hist_next = Some(h.clone());
             h
         } else {
@@ -1891,7 +1898,13 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
             let hu = if has_hist(model) {
                 s.bind(
                     "h",
-                    hist_after(model, "hist", &s.st.clone(), &s.vals.clone()),
+                    hist_after(
+                        model,
+                        "hist",
+                        &s.st.clone(),
+                        &s.vals.clone(),
+                        &s.cnt.clone(),
+                    ),
                 )
             } else {
                 String::new()
