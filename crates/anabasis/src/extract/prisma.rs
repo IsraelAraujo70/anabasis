@@ -9,7 +9,7 @@ use std::rc::Rc;
 use oxc_ast::ast::{Argument, CallExpression};
 use oxc_span::Span;
 
-use super::ops::{IOp, IRow, IUpdate, IVal, Name};
+use super::ops::{BindId, IOp, IRow, IUpdate, IVal, Name};
 use super::value::{Handle, Obj, RowVal, Value};
 use super::{BindKind, Extractor};
 use crate::adapter;
@@ -269,6 +269,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let site = self.site(span);
         let name = self.entity_name(entity).to_owned();
+        self.lookups_by_set_later(entity, method, &get("where"));
         match method {
             "findUnique" | "findUniqueOrThrow" | "findFirst" | "findFirstOrThrow" => {
                 let (row, filter) = self.analyze_where(entity, &get("where"));
@@ -343,15 +344,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             "update" | "updateMany" | "updateManyAndReturn" => {
                 let (row, filter) = self.analyze_where(entity, &get("where"));
+                let same_as = self.compare_and_set(entity, &filter, &get("where"));
                 let matches = self.num_filter(entity, &get("where"));
                 let data = get("data");
                 self.nested_writes(span, model, &data);
                 let to = self.data_status(entity, &data, span);
                 let set = self.data_nums(entity, &data, span);
+                let sets = self.sets_later(entity, &data);
                 // A lease asks every write of its row whose run lost it.
-                if to.is_none() && set.is_empty() && self.ents[entity].times.is_empty() {
+                if to.is_none()
+                    && set.is_empty()
+                    && sets.is_empty()
+                    && self.ents[entity].times.is_empty()
+                {
                     return Value::Unknown;
                 }
+                let filter = if same_as.is_some() {
+                    Where::Any
+                } else {
+                    filter
+                };
                 let base = self.pending_name.take().unwrap_or_else(|| "result".into());
                 let bind = self.new_bind(BindKind::Write, Some(entity), Some(base), None);
                 let on_no_match = if method == "update" {
@@ -366,6 +378,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     matches,
                     to,
                     set,
+                    sets,
+                    same_as,
                     on_no_match,
                     bind,
                     site,
@@ -394,9 +408,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 };
                 let to = self.data_status(entity, &update, span);
                 let set = self.data_nums(entity, &update, span);
+                let sets = self.sets_later(entity, &update);
                 let leased = !self.ents[entity].times.is_empty();
                 match (to, set) {
-                    (None, set) if set.is_empty() && !leased => self.emit(create_op),
+                    (None, set) if set.is_empty() && sets.is_empty() && !leased => {
+                        self.emit(create_op)
+                    }
                     (to, set) => {
                         let bind = self.new_bind(
                             BindKind::Write,
@@ -415,6 +432,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 matches,
                                 to,
                                 set,
+                                sets,
+                                same_as: None,
                                 on_no_match: OnNoMatch::Noop,
                                 bind,
                                 site,
@@ -507,13 +526,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             "gte" => CmpOp::Ge,
                             _ => continue,
                         };
-                        if let Some(v) = self.num_val(value) {
+                        if let Some(v) = self.field_val(entity, field, value) {
                             out.push((field.clone(), op, v));
                         }
                     }
                 }
                 other => {
-                    if let Some(v) = self.num_val(&other) {
+                    if let Some(v) = self.field_val(entity, field, &other) {
                         out.push((field.clone(), CmpOp::Eq, v));
                     }
                 }
@@ -716,11 +735,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     // A missing required value makes Prisma refuse the create:
                     // any value covers it.
                     match model.field(&field).and_then(|f| f.default.as_deref()) {
-                        Some(d) => d.trim().parse::<i64>().map_or(IVal::Unknown, IVal::Int),
+                        Some(d) => match self.ents[entity].enums.get(&field) {
+                            Some(values) if values.iter().any(|v| v == d.trim()) => {
+                                IVal::Label(d.trim().to_owned())
+                            }
+                            Some(_) => IVal::Unknown,
+                            None => d.trim().parse::<i64>().map_or(IVal::Unknown, IVal::Int),
+                        },
                         None => IVal::Unknown,
                     }
                 }
-                other => self.num_val(&other).unwrap_or(IVal::Unknown),
+                other => self
+                    .field_val(entity, &field, &other)
+                    .unwrap_or(IVal::Unknown),
             };
             if val == IVal::Unknown {
                 self.uncover_value(entity, &field, span);
@@ -789,7 +816,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Undefined => continue,
                     Value::Object(inner) if !inner.opaque && inner.props.len() == 1 => {
                         let (key, v) = &inner.props[0];
-                        let val = self.num_val(v).unwrap_or(IVal::Unknown);
+                        let val = match key.as_str() {
+                            "set" => self.field_val(entity, &field, v),
+                            _ if self.ents[entity].enums.contains_key(&field) => None,
+                            _ => self.num_val(v),
+                        }
+                        .unwrap_or(IVal::Unknown);
                         match (key.as_str(), val) {
                             (_, IVal::Unknown) => IUpdate::Set(IVal::Unknown),
                             ("set", val) => IUpdate::Set(val),
@@ -798,7 +830,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             _ => IUpdate::Set(IVal::Unknown),
                         }
                     }
-                    other => IUpdate::Set(self.num_val(&other).unwrap_or(IVal::Unknown)),
+                    other => IUpdate::Set(
+                        self.field_val(entity, &field, &other)
+                            .unwrap_or(IVal::Unknown),
+                    ),
                 },
                 _ => IUpdate::Set(IVal::Unknown),
             };
@@ -828,6 +863,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
             out.push((field, IUpdate::Set(val)));
         }
         out
+    }
+
+    /// A value of a tracked field of `entity`: for an enum field, one of its
+    /// values or a tracked enum field of a read; otherwise an integer.
+    pub(crate) fn field_val(&self, entity: usize, field: &str, v: &Value<'a>) -> Option<IVal> {
+        match self.ents[entity].enums.get(field) {
+            Some(values) => match v {
+                Value::Str(s) if values.contains(s) => Some(IVal::Label(s.clone())),
+                Value::Name(_) => match self.num_val(v)? {
+                    IVal::Name(n) if self.enum_field_of(&n).is_some() => Some(IVal::Name(n)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            None => self.num_val(v),
+        }
     }
 
     fn uncover_value(&mut self, entity: usize, field: &str, span: Span) {
@@ -890,11 +941,137 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// the extractor cannot see into it) is no longer one nobody can know
     /// before the row exists.
     fn created_with(&mut self, entity: usize, data: &Value<'a>) {
-        let generated = &mut self.ents[entity].generated;
+        let ent = &mut self.ents[entity];
         match data {
-            Value::Object(o) => generated.retain(|f| matches!(o.get(f), Value::Undefined)),
+            Value::Object(o) => {
+                // A random id the create makes itself (`id: uuidv7()`) is
+                // still one no run can know before the row exists.
+                let made: Vec<String> = ent
+                    .generated
+                    .iter()
+                    .filter(|f| matches!(o.get(f), Value::RandomId))
+                    .cloned()
+                    .collect();
+                ent.generated
+                    .retain(|f| matches!(o.get(f), Value::Undefined | Value::RandomId));
+                ent.made.extend(made);
+                ent.set_later
+                    .retain(|f| matches!(o.get(f), Value::Undefined | Value::Null));
+            }
             Value::Undefined => {}
-            _ => generated.clear(),
+            _ => {
+                ent.generated.clear();
+                ent.set_later.clear();
+            }
+        }
+    }
+
+    /// The `set_later` candidates a write's `data` gives a value. `data` the
+    /// extractor cannot see into may give any of them one: none is a
+    /// candidate any more.
+    fn sets_later(&mut self, entity: usize, data: &Value<'a>) -> Vec<String> {
+        let ent = &mut self.ents[entity];
+        match data {
+            Value::Object(o) if !o.opaque => ent
+                .set_later
+                .iter()
+                .filter(|f| !matches!(o.get(f), Value::Undefined | Value::Null))
+                .cloned()
+                .collect(),
+            Value::Undefined => Vec::new(),
+            _ => {
+                ent.set_later.clear();
+                Vec::new()
+            }
+        }
+    }
+
+    /// A filter on a `set_later` field that may match a row with no value
+    /// in it takes the field off the list. Prisma refuses `null` and
+    /// `undefined` for a unique field in the methods that take a unique
+    /// `where` (`findUnique`, `update`, `upsert`, ...); elsewhere `null` is
+    /// `IS NULL` (it finds exactly the rows nothing gave a value yet) and
+    /// `undefined` drops the filter, and an input may be either.
+    fn lookups_by_set_later(&mut self, entity: usize, method: &str, w: &Value<'a>) {
+        if self.ents[entity].set_later.is_empty() {
+            return;
+        }
+        if matches!(
+            method,
+            "findUnique" | "findUniqueOrThrow" | "update" | "upsert" | "delete"
+        ) {
+            // Refused only when it is the one unique field the `where`
+            // gives: with another, an `undefined` one is dropped and the
+            // other finds the row.
+            if let Value::Object(obj) = w {
+                let model = &self.p.schema.models[self.ents[entity].model];
+                let given: Vec<String> = model
+                    .unique_fields()
+                    .filter(|f| !matches!(obj.get(&f.name), Value::Undefined))
+                    .map(|f| f.name.clone())
+                    .collect();
+                // A key that is no field and no operator is a compound
+                // unique (`a_b` of `@@unique([a, b])` or `@@id`), and so
+                // is a spread that may hold one.
+                let compound = obj.opaque
+                    || obj.props.iter().any(|(k, v)| {
+                        model.field(k).is_none()
+                            && !matches!(k.as_str(), "AND" | "OR" | "NOT")
+                            && !matches!(v, Value::Undefined)
+                    });
+                if given.len() > 1 || (compound && !given.is_empty()) {
+                    for f in &given {
+                        self.ents[entity].set_later.remove(f);
+                    }
+                }
+            }
+            return;
+        }
+        let Value::Object(obj) = w else {
+            // A `where` the extractor cannot see into may name any field.
+            if !matches!(w, Value::Undefined) {
+                self.ents[entity].set_later.clear();
+            }
+            return;
+        };
+        if obj.opaque {
+            self.ents[entity].set_later.clear();
+            return;
+        }
+        // Only the top level is read; a field under `AND`, `OR` or `NOT`
+        // counts too, conservatively.
+        let nested = ["AND", "OR", "NOT"]
+            .iter()
+            .any(|k| !matches!(obj.get(k), Value::Undefined));
+        let named: Vec<String> = self.ents[entity]
+            .set_later
+            .iter()
+            .filter(|f| nested || !matches!(obj.get(f), Value::Undefined))
+            .cloned()
+            .collect();
+        for f in named {
+            self.ents[entity].set_later.remove(&f);
+        }
+    }
+
+    /// The read whose status a write's `where` asks for (`status:
+    /// current.status`, or `{ equals: current.status }`), when nothing else
+    /// in the filter says anything about the status.
+    fn compare_and_set(&self, entity: usize, filter: &Where, w: &Value<'a>) -> Option<BindId> {
+        let field = self.ents[entity].status_field.as_deref()?;
+        let Value::Object(obj) = w else {
+            return None;
+        };
+        if obj.opaque || *filter != Where::Any {
+            return None;
+        }
+        let value = match obj.get(field) {
+            Value::Object(inner) if !inner.opaque && inner.props.len() == 1 => inner.get("equals"),
+            other => other,
+        };
+        match value {
+            Value::Status(bind) if self.binds[bind].entity == Some(entity) => Some(bind),
+            _ => None,
         }
     }
 

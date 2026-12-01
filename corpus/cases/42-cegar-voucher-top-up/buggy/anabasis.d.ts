@@ -5,9 +5,10 @@
 /**
  * Something that must hold for every row of `Row` at every moment, as the
  * database stores it: `promise<Product>('stock-never-negative', p => p.stock >= 0)`.
- * `holds` may compare the row's status and `Int` fields with each other or
- * with literals, and what a provider did with the row (`gateway(p) === 'PAID'`)
- * with its outcomes, joined by `&&`, `||` and `!`.
+ * `holds` may compare the row's status, enum and `Int` fields with each other
+ * or with literals (an enum field with one of its values), and what a
+ * provider did with the row (`gateway(p) === 'PAID'`) with its outcomes,
+ * joined by `&&`, `||` and `!`.
  */
 export declare function promise<Row>(name: string, holds: (row: Row) => boolean): void;
 

@@ -1,0 +1,44 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+#
+# The promises read `type`, an enum that is not a status, as a discriminator
+# of the row they are about. Fees booked twice also means two FEE lines for
+# one debit; that count across rows is #40's (a promise over related rows),
+# not this case's.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "n/a"
+why = "LedgerEntry has no status enum."
+
+[promises.transition-is-guarded]
+verdict = "n/a"
+why = "LedgerEntry has no status enum."
+
+[promises.no-stale-transition]
+verdict = "n/a"
+why = "LedgerEntry has no status enum."
+
+[promises.no-dead-state]
+verdict = "n/a"
+why = "LedgerEntry has no status enum."
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "LedgerEntry has no status enum."
+
+[user.fee-booked-at-most-once]
+verdict = "violated"
+why = """
+Two runs of `bookFee` for one debit (the worker retried while the first was still running) both read `feesBooked` 0 and both pass the test before either one writes: the debit ends with two fees booked. The read, the test and the increment are three statements, and nothing keeps the other run out between them."""
+[[user.fee-booked-at-most-once.at]]
+file = "src/ledger/ledger.service.ts"
+line = 39
+snippet = "await this.prisma.ledgerEntry.update({ where: { id }, data: { feesBooked: { increment: 1 } } });"
+
+[user.only-debits-carry-fees]
+verdict = "holds"
+why = "`bookFee` writes only after its read tested `type` DEBIT, and the type of a line never changes."

@@ -31,6 +31,28 @@ No format changes: the IR stays at its version, the split uses opaque `if`s.
 - An array a callback receives (`forEach`, `map`) may be changed by it:
   objects passed that way are no longer trusted.
 
+### v1.x, the precision pack (#36)
+
+**Formats**
+
+- IR **v7**: an entity may list `set_later` (unique fields no row has a
+  value in until a write gives one) and, in `fields`, enum fields (`enum`,
+  `values`) a promise names; a write may say which of those it `sets`, and
+  its `where` may be `{"same_as": bind}` (a compare-and-set against the
+  status a read saw); a value may be a `{"label": ...}` of an enum field.
+  Additions only: no earlier field changed meaning. See
+  [`ir.md`](docs/ir.md#what-changed-from-v6-and-why).
+
+**Added**
+
+- A write filtered by the status a read saw is a compare-and-set; a row
+  found by a field only a later write sets is found only after that write;
+  `uuidv7()` and other random ids of known packages in a create's `data`
+  count as generated; mapper functions and object-literal methods are
+  followed, and handing a value to a project function that keeps it
+  unchanged no longer makes it opaque; promises may read an enum field as a
+  discriminator. Corpus cases 20 to 24.
+
 ### v0.6, first contact with real code (#12, #13, #14)
 
 **Formats**
@@ -72,6 +94,15 @@ No format changes: the IR stays at its version, the split uses opaque `if`s.
   once its lease ran out) and `<name>/fenced` (a run whose lease another
   run took writes the row no more), checked on an abstract clock that only
   moves forward. Corpus case `40-job-lease`.
+
+## 0.7.1
+
+The first release that reaches crates.io and npm. 0.7.0 built and was
+attached to a GitHub Release, but its npm step read the tarball path as a
+GitHub repository and its crates.io token was not valid, so neither
+registry has it. The release workflow now runs `npm publish --dry-run` on
+every tarball before any release, and checks both tokens before it
+publishes.
 
 ## 0.7.0
 

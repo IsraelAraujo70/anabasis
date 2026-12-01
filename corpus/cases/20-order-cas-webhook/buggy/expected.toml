@@ -1,0 +1,72 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+`advance` reads the order, tests it against the table and writes by `id` alone. Between the read and the write a cancel (or another webhook) commits: a cancelled order ships, a delivered one goes back."""
+[[promises.terminal-is-final.at]]
+file = "src/orders/orders.service.ts"
+line = 23
+snippet = "const moved = await this.prisma.order.updateMany({"
+transitions = [
+  "CANCELLED -> DELIVERED",
+  "CANCELLED -> PAID",
+  "CANCELLED -> SHIPPED",
+  "DELIVERED -> CANCELLED",
+  "DELIVERED -> PAID",
+  "DELIVERED -> SHIPPED",
+]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "The write's `where` names only the id, and no lock guards the read it depends on."
+[[promises.transition-is-guarded.at]]
+file = "src/orders/orders.service.ts"
+line = 23
+snippet = "const moved = await this.prisma.order.updateMany({"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = "The status the table check passed on can change before the write lands."
+[[promises.no-stale-transition.at]]
+file = "src/orders/orders.service.ts"
+line = 23
+snippet = "const moved = await this.prisma.order.updateMany({"
+transitions = [
+  "CANCELLED -> DELIVERED",
+  "CANCELLED -> PAID",
+  "CANCELLED -> SHIPPED",
+  "DELIVERED -> CANCELLED",
+  "DELIVERED -> PAID",
+  "DELIVERED -> SHIPPED",
+  "PAID -> DELIVERED",
+  "SHIPPED -> CANCELLED",
+  "SHIPPED -> PAID",
+]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "violated"
+why = "A stale write makes transitions the table forbids."
+[[promises.follows-transition-table.at]]
+file = "src/orders/orders.service.ts"
+line = 23
+snippet = "const moved = await this.prisma.order.updateMany({"
+transitions = [
+  "CANCELLED -> DELIVERED",
+  "CANCELLED -> PAID",
+  "CANCELLED -> SHIPPED",
+  "DELIVERED -> CANCELLED",
+  "DELIVERED -> PAID",
+  "DELIVERED -> SHIPPED",
+  "PAID -> DELIVERED",
+  "SHIPPED -> CANCELLED",
+  "SHIPPED -> PAID",
+]
