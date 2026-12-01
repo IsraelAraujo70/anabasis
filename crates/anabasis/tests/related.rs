@@ -29,7 +29,7 @@ fn run(ir: &Ir, checker: Checker) -> Report {
             values: check::DEFAULT_VALUES,
             rows: check::DEFAULT_ROWS,
             symmetry: check::DEFAULT_SYMMETRY,
-            budget: check::Budget::default(),
+            budget: check::Budget::HOUR,
             out: None,
         },
     )

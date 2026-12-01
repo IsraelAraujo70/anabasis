@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use anabasis::check::{self, Budget, Checker, Options, Report, Verdict};
+use anabasis::check::{self, Budget, Checker, Options, Promise, Report, Verdict};
 use anabasis::ir::Ir;
 use common::{BIN, TempDir, copy_project, require_everystate};
 use serde_json::Value;
@@ -97,6 +97,13 @@ fn assert_too_large(report: &Report, checker: &str, limit: &str) {
                 .iter()
                 .any(|n| n.starts_with("too large, not covered") && n.contains(limit)),
             "{checker}: a note says the model is too large ({limit}): {notes:?}"
+        );
+    }
+    for promise in Promise::ALL {
+        assert_eq!(
+            report.verdict(promise),
+            Verdict::TooLarge,
+            "{checker}: {promise}"
         );
     }
     assert!(report.too_large());

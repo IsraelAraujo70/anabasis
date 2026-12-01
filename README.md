@@ -261,7 +261,7 @@ anabasis extract path/to/project --format mermaid   # a state diagram per entity
 
 The project directory holds `prisma/schema.prisma` and `anabasis.toml`
 (terminal statuses, transaction wrappers and ambient clients, `[check] instances`, `[check]
-values`; see any corpus project), and optionally `anabasis.promises.ts`:
+values`, the budget of each model in `[check.budget]`; see any corpus project), and optionally `anabasis.promises.ts`:
 
 ```ts
 import type { Wallet } from './src/generated/prisma/client.js';
@@ -307,7 +307,10 @@ assume(gateway, 'honest'); // it says only what it did: FAILED only for a card i
 promise<Payment>('no-credit-back-for-a-charged-card', (p) => gateway(p) !== 'PAID' || p.creditReturned === 0);
 ```
 Include the file and `anabasis.d.ts` (from `anabasis init`) in your
-`tsconfig`, so a renamed field fails `tsc`. `check` exits 0 when every promise holds and 1 when one is violated;
+`tsconfig`, so a renamed field fails `tsc`. `check` exits 0 when every promise holds and 1 when one is violated,
+and 3 (`[check.budget] exit`) when a model went over its budget of time or
+states: it is reported as too large, not covered, never as a pass
+([model.md](docs/model.md#the-budget));
 with `--changed` that is about the entities it checked (the branch's changes
 against where it left `origin/main`, uncommitted ones included), so CI needs
 that commit in its clone (`fetch-depth: 0`). On `main` itself, after a merge,

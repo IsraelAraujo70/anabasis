@@ -195,7 +195,7 @@ impl Report {
     }
 
     /// The verdict of `promise` over the whole project: violated on any
-    /// entity, else holds on any, else n/a.
+    /// entity, else too large on any, else holds on any, else n/a.
     pub fn verdict(&self, promise: Promise) -> Verdict {
         let verdicts: Vec<Verdict> = self
             .entities
@@ -206,6 +206,8 @@ impl Report {
             .collect();
         if verdicts.contains(&Verdict::Violated) {
             Verdict::Violated
+        } else if verdicts.contains(&Verdict::TooLarge) {
+            Verdict::TooLarge
         } else if verdicts.contains(&Verdict::Holds) {
             Verdict::Holds
         } else {

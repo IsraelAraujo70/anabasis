@@ -58,6 +58,17 @@ pub struct Budget {
     pub exit: u8,
 }
 
+impl Budget {
+    /// An hour for each model and for the check: for tests of verdicts,
+    /// which run many models at once and are not about speed.
+    pub const HOUR: Budget = Budget {
+        seconds: 3600,
+        total: 3600,
+        states: 5_000_000,
+        exit: 3,
+    };
+}
+
 impl Default for Budget {
     fn default() -> Budget {
         Budget {
