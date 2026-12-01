@@ -1387,6 +1387,10 @@ Done when:
   changed but the version).
 - Timing numbers pass the benchmark checklist
   ([model.md](model.md#performance)).
+
+Left open: the plain catch form (case 99) takes no catch before a test the
+`try` starts with (#117, on main before this too); `check` on larger such
+projects stays `too-large` (#113).
 ### Declared scope: check only some entry points, labelled in the report (#102)
 
 Status: done in the PR that closes #102.

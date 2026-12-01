@@ -25,7 +25,7 @@ a change to a format's version is always listed here, under **Formats**.
   On a generated project of 6 queue consumers with that shape
   (`.github/scripts/consumer-project.py`), 2007970 aborted at the 3 GB
   limit; now it extracts in tens of milliseconds. The `performance` job
-  runs it next to #111's project, which went from 1.5 s to under a second.
+  runs it next to #111's project, whose IR is 11 times smaller (peak 461 MB to 89 MB).
 
 ### `extract` on catch-heavy code (#111)
 

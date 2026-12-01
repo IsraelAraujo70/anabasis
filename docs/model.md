@@ -1297,16 +1297,16 @@ ones inline a scorer of 3 more, catches that defer, retry and dead-letter
 through more `try` blocks), under 20 s and 500 MB, with one process per
 consumer and nothing not covered. Release builds, 6 rounds interleaved on
 one core (`taskset`), 3 GB address-space cap, 8 vCPU sandbox shared with
-other work (load 2.5 to 12; every side saw it), peak resident size:
+other work (load 4 to 8; every side saw it), at the PR's head, peak resident size:
 
 | Project | Build | Time | Peak | IR |
 |---|---|---|---|---|
-| consumer, 6 (the gate) | 2007970 | aborts at the cap, 6 of 6 (12–21 s) | 2.87 GB when it aborts | none |
-| consumer, 6 (the gate) | #115 | 0.06 s (0.04–0.14) | 19 MB (19–20) | 3.96 MB |
-| consumer, 1 | 2007970 | 4.07 s (3.88–4.20) | 1371 MB | 857 MB |
-| consumer, 1 | #115 | 0.01 s (0.00–0.01) | 11 MB | 0.66 MB |
-| catch (#111's gate) | 2007970 | 2.02 s (1.69–2.35) | 461 MB | 239 MB |
-| catch (#111's gate) | #115 | 0.50 s (0.33–0.78) | 89 MB | 21.5 MB |
+| consumer, 6 (the gate) | 2007970 | aborts at the cap, 6 of 6 (16–19 s) | 2.87 GB when it aborts | none |
+| consumer, 6 (the gate) | #115 | 0.05 s (0.05–0.13) | 19 MB (19–19) | 3.96 MB |
+| consumer, 1 | 2007970 | 6.21 s (5.03–6.86) | 1371 MB | 857 MB |
+| consumer, 1 | #115 | 0.01 s (0.01–0.03) | 11 MB | 0.66 MB |
+| catch (#111's gate) | 2007970 | 3.64 s (3.23–4.11) | 460 MB (460–461) | 239 MB |
+| catch (#111's gate) | #115 | 1.37 s (0.57–1.77) | 89 MB | 21.5 MB |
 
 Bound by one core, and the time and memory follow the IR's size (the
 whole-IR passes and its serialization): what moved them is the IR, 1,300
