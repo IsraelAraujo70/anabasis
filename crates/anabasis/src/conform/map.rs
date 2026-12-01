@@ -413,11 +413,20 @@ pub fn changes(q: &Query, ir: &Ir, database: &dyn Database) -> bool {
     };
     match q.op.as_str() {
         op if prisma::is_update(op) => {
+            // Any write of a row a lease is on: a lease's model asks every
+            // write whether its run lost the lease.
+            if !entity.times.is_empty() {
+                return true;
+            }
             let data = q.args.get("data").and_then(Value::as_object);
             data.is_none_or(|d| {
                 d.keys().any(|k| {
                     entity.status.as_ref().is_some_and(|s| s.field == *k)
-                        || entity.fields.iter().any(|f| f.name == *k)
+                        || entity
+                            .fields
+                            .iter()
+                            .chain(&entity.times)
+                            .any(|f| f.name == *k)
                 })
             })
         }

@@ -31,6 +31,27 @@ No format changes: the IR stays at its version, the split uses opaque `if`s.
 - An array a callback receives (`forEach`, `map`) may be changed by it:
   objects passed that way are no longer trusted.
 
+### v1.x, time and leases (#46)
+
+**Formats**
+
+- IR **v6** (on top of #22's v5): an entity lists the time fields a lease names (`times`); a
+  `create` or `write` sets one to the clock (`{"now": true}`) or to no
+  instant (`null`); a condition `{"elapsed": "<read>.<field>", "ms": n}`
+  tests whether `n` milliseconds passed since the instant a read saw; a
+  user promise holds either `holds` or `lease` (`field`, `ms`, `kind`:
+  `after_expiry` or `fenced`). `fields` also lists every required integer
+  of an entity a lease names. See
+  [`ir.md`](docs/ir.md#what-changed-from-v5-and-why).
+
+**Added**
+
+- `lease<Row>(name, (r) => r.takenAt, ms)` in `anabasis.promises.ts`: the
+  promises `<name>/after-expiry` (a run takes a row another run holds only
+  once its lease ran out) and `<name>/fenced` (a run whose lease another
+  run took writes the row no more), checked on an abstract clock that only
+  moves forward. Corpus case `40-job-lease`.
+
 ## 0.7.0
 
 First published release: prebuilt binaries on GitHub Releases, `cargo install

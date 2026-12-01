@@ -87,15 +87,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // Each branch starts from the same locals; a binding that outlives
         // the block (`var`) ends as any of the values the branches left.
         let before = self.frame().locals.clone();
+        let clock = self.clock;
+        let mut latest = clock;
         let mut after: Vec<HashMap<oxc_semantic::SymbolId, Value<'a>>> = Vec::new();
         let branches: Vec<Vec<IOp>> = alternatives
             .into_iter()
             .map(|choice| {
+                // The branches are alternatives: each starts from the same
+                // locals and the same clock.
                 self.frame_mut().locals = before.clone();
+                self.clock = clock;
                 self.choices.chosen.insert(split.key.clone(), choice);
                 let ops = self.capture(|x| x.exec_seq(stmts));
                 self.choices.chosen.remove(&split.key);
                 after.push(self.frame().locals.clone());
+                latest = latest.max(self.clock);
                 ops
             })
             .collect();
@@ -110,6 +116,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         self.frame_mut().locals = merged;
+        self.clock = latest;
         self.choices.depth -= 1;
         if branches.iter().all(Vec::is_empty) {
             return true;
