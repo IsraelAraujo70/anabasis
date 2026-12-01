@@ -262,7 +262,7 @@ neutral domain.
 - Promises about a step and about history (#43); constant lookup tables
   beyond transition tables (#44).
 - Outbox causality and external calls as events (#45, with #22); time and
-  leases (#46).
+  leases (#46, done).
 - A baseline of known findings, so CI fails only on new ones (#47).
 
 Done when: every issue of the milestone is closed, the corpus stays at zero
@@ -270,66 +270,66 @@ false alarms, and everystate and TLC agree on every model.
 
 #### Time and leases (#46)
 
-Status: corpus case and scenarios done (phase A); extractor and model wait
-for the stack-neutral IR (#28).
+Status: done (IR v5; how it works in
+[`model.md`](model.md#leases)).
 
 A worker takes a job by writing the time into `leasedAt`; it owns the job for
-`leaseMs`, and a redelivery may take the job over only after that. The
+`LEASE_MS`, and a redelivery may take the job over only after that. The
 worker that lost the job must not write it any more, which the code enforces
-with a fencing token (`leaseToken`, one more on every take, in the `where`
-of every later write). Case `40-job-lease`: the buggy twin takes a running
-job over without looking at the clock and finishes without the token; the
-fixed twin takes over only when `now >= leasedAt + leaseMs`, with the token
+with a fencing token (`leaseToken`: the delivery attempt of the take that
+holds the lease, in the `where` of every later write). Case `40-job-lease`:
+the buggy twin takes a running job over without looking at the clock and
+finishes without the token; the fixed twin takes over only when `now >=
+leasedAt + LEASE_MS` and the delivery is newer than the lease, with the token
 it read in the take's `where`, and finishes with `where: { leaseToken }`.
 
-Acceptance:
+Acceptance, all met:
 
 - `anabasis.promises.ts` declares a lease with
-  `lease<Job>('job-lease', (j) => j.leasedAt, LEASE_MS)` (`ms` a literal or an
-  imported constant; `anabasis init` writes its declaration, so `tsc` checks
-  the field). It gives two promises, reported and sliced like any user
-  promise:
-  - `job-lease/after-expiry`: a write that sets `leasedAt` on a row whose
-    lease another run holds lands only when `now >= leasedAt + ms`. Taking
-    a row nobody holds, and the holder renewing its own lease, are fine;
+  `lease<Job>('job-lease', (j) => j.leasedAt, LEASE_MS)` (`ms` a literal or a
+  constant declared in the project; `anabasis init` writes its declaration,
+  so `tsc` checks the field). It gives two promises, reported and sliced like
+  any user promise:
+  - `job-lease/after-expiry`: a write of the clock into `leasedAt` on a row
+    whose lease another run holds lands only when `now >= leasedAt + ms`.
+    Taking a row nobody holds, and the holder renewing its own lease, are
+    fine;
   - `job-lease/fenced`: a run whose lease another run took writes the row
     no more (the lease is lost when it is taken over, not when it expires:
     a worker past its lease that nobody replaced may still finish).
 - The clock is abstract and only moves forward. `new Date()` and
-  `Date.now()` are reads of it; a write of `new Date()` into a time field
-  stamps the row. A test of a stamp read from the row against the clock
-  plus a constant the extractor can read (`Date.now() < j.leasedAt.getTime()
-  + LEASE_MS`, in any of its spellings) is modeled; the model only keeps,
-  per stamp, which of the constants the code and the promise compare with
-  have elapsed since it, and time passing may raise those flags in order,
-  never lower them.
-- Any other comparison of times (two stamps, a time from the request, a
-  constant the extractor cannot read, arithmetic it does not follow) is
-  `"opaque"` in a test and a write of any time in data, with a not-covered
-  entry at its file and line. Nothing about time is dropped silently; a
-  line in `tests/unrecognized.rs` per pattern.
-- The token is a tracked `Int` of the lease's slice whenever a write's
-  `match` compares it, even though the promise does not name it: the slice
-  of a lease holds the time field, every field a slice write filters on, and
-  the processes writing any of them.
-- On case 40 the buggy twin breaks `job-lease/after-expiry` at the reclaim
+  `Date.now()` are reads of it; a write of the clock into a time field stamps
+  the row. A test of a stamp read from the row against the clock plus a
+  constant the extractor can read (`Date.now() < j.leasedAt.getTime() +
+  LEASE_MS`, in any of its spellings) is modeled; the model only keeps, per
+  stamp, how many of the waits the code and the promise compare with have
+  passed since it, a level that time may raise and never lower.
+- Any other comparison of times (two stamps, a time from the request,
+  equality, scaling, a clock read before a statement that runs before the
+  comparison) is `"opaque"`, and a written instant other than the clock or
+  `null` is any instant, each with a not-covered entry at its file and line:
+  `tests/fixtures/unrecognized-times` holds one line per pattern, seen
+  failing with the rules broken.
+- Every required integer of the lease's entity is tracked, so the token a
+  takeover is fenced on is in the model although the promise does not name it.
+- On case 40 the buggy twin breaks `job-lease/after-expiry` at the takeover
   and `job-lease/fenced` at the finish, the fixed twin breaks nothing, with
   the same verdicts and state counts on everystate and TLC; the built-in
-  promises hold on both (every status write is guarded).
+  promises hold on both.
 - Every new rule has a hand-written-IR test in `tests/model.rs`, seen
-  failing with the rule mutated: a reclaim that never reads the clock, an
-  expiry tested on the read but not fenced (two redeliveries), a lease seen
-  expired stays expired (the clock cannot go back), a finish without the
-  token, and an opaque time test that guards nothing.
+  failing with the rule mutated: a takeover that never reads the clock, a
+  fenced takeover after the wait (with the row's level tied to the stamp the
+  same step read), a wait tested on the read but not fenced (two
+  redeliveries), a finish without the token, and an opaque time test that
+  guards nothing.
 - Both scenarios of case 40 run on Postgres with the clock the code reads
   moved by hand (`vi.useFakeTimers({ toFake: ['Date'] })`): a redelivery
   inside the lease (buggy takes over, fixed refuses) and a worker coming
   back after its lease was taken over (buggy overwrites the result, fixed
   refuses); their traces conform to their own twin's models, and the buggy
-  trace is outside the fixed model.
-- `conform` maps a write of `new Date()` to the stamp, and a test against the
-  clock is not observed (tests are not), so a trace says nothing about when
-  time passed; the report says so.
+  trace is outside the fixed IR.
+- `conform` does not observe the time field's level (a trace has instants,
+  not when time passed); the rest of a step's values are observed as before.
 
 ## v2, adapters beyond NestJS, Prisma and Postgres
 

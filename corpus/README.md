@@ -3,7 +3,7 @@
 Small NestJS + Prisma + Postgres backends, written from scratch, each with one
 planted bug (`buggy/`) and the same code with the bug fixed (`fixed/`). It is
 the acceptance test for the whole project: every milestone is judged by what
-anabasis reports on these eighteen projects.
+anabasis reports on these projects.
 
 Each project holds:
 
@@ -57,7 +57,7 @@ committed row breaking them ([how they are checked](../docs/model.md#user-promis
 | `07-subscription-pause` | subscription billing | `pause()` stamps `pausedAt` but never sets PAUSED | no-dead-state | a paused customer is invoiced |
 | `08-stock-oversell` | inventory, on a model with no status | `reserve` reads the stock, tests it and decrements in three statements | `stock-never-negative` (user) | two reservations of the last unit leave the stock at -1 |
 | `09-wallet-close-deposit` | wallet | `close` tests a zero balance on a read and writes CLOSED in another statement | `closed-wallet-is-empty` (user), transition-is-guarded | a deposit lands in between: a closed wallet keeps the money |
-| `40-job-lease` | job queue with redelivery | `take` takes a running job over without reading the clock, `finish` writes without the fencing token | `job-lease/after-expiry`, `job-lease/fenced` (user, a `lease`) | a redelivery inside the lease takes the job over; a worker that lost its lease overwrites the result |
+| `40-job-lease` | job queue with redelivery | `take` takes a running job over without reading the clock, `finish` writes without the delivery's fencing token | `job-lease/after-expiry`, `job-lease/fenced` (user, a `lease`) | a redelivery inside the lease takes the job over; a worker that lost its lease overwrites the result |
 
 Between them the cases use every pattern of the v1 table: `update`,
 `updateMany` and `upsert` with `status` literals, `in`, `notIn` and `not`;
@@ -67,7 +67,9 @@ webhooks, a Kafka consumer, a BullMQ processor and crons; and one raw SQL write
 that v1 does not model exactly. Cases 08 and 09 add counters: `increment` and
 `decrement`, a numeric filter in a write's `where`, tests of a read's field
 and of inputs, a model with no status, and a promise over the status and a
-number together.
+number together. Case 40 adds time: a lease (`lease<Job>(...)`), `new Date()`
+and `Date.now()` as reads of a clock, a wait tested against a stamp a read
+saw, and a scenario that moves the clock the code reads by hand.
 
 ## How the scenarios work
 

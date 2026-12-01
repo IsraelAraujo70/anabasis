@@ -261,6 +261,11 @@ promise<Wallet>('closed-wallet-is-empty', (w) => w.status !== WalletStatus.CLOSE
 
 A promise compares the row's status and `Int` fields with each other or with
 literals, joined by `&&`, `||` and `!`; anything else is an error at its line.
+`lease<Job>('job-lease', (j) => j.leasedAt, LEASE_MS)` declares a lease on a
+`DateTime` field: a run that writes the clock there takes the row over only
+once the lease another run holds ran out (`job-lease/after-expiry`), and a
+run whose lease was taken over writes the row no more (`job-lease/fenced`),
+checked on an abstract clock ([how](docs/model.md#leases)).
 Include the file and `anabasis.d.ts` (from `anabasis init`) in your
 `tsconfig`, so a renamed field fails `tsc`. `check` exits 0 when every promise holds and 1 when one is violated;
 with `--changed` that is about the entities it checked (the branch's changes
