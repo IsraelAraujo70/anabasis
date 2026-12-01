@@ -7,6 +7,18 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### `extract` on catch-heavy code (#111)
+
+**Fixed**
+
+- `extract` no longer blows up on `try` blocks with early returns or nested
+  in one another: the catch is written once there, with the same runs, so
+  the IR grows linearly with the throw points of a `try`. On a generated
+  project of 320 methods (`.github/scripts/catch-project.py`), 1.5 s and
+  461 MB, where #108 was killed at 60 s past 3.3 GB. The `performance` job
+  runs it with a time and memory limit. No format changed, no corpus IR
+  changed.
+
 ### v1.x, catch paths around database work and the client's own transaction wrapper (#99, #98)
 
 **Added**
