@@ -1330,6 +1330,34 @@ slice, the final one included.
   its copy in each slice; a collapsed process stands for each place in the
   module, so a checker step costs more with more places (#110).
 
+### `extract` on catch-heavy code (#111)
+
+Status: done in the PR that closes #111.
+
+After #108, `extract` on a real backend (hundreds of service methods, `try`
+blocks around database work, nested, with early returns) was killed past
+9 GB at 290 s; before it, 4.1 s. Each place a catch may be taken went on to
+what follows the `try`, and an early return (or a `try` around it) copied
+that code into each place: the product of the throw points of every such
+`try` in a row or nested.
+
+- Such a `try` is written with the catch once, the runs with no exception in
+  one branch and the body cut short in the other
+  ([ir.md](ir.md#typescript-patterns)); a plain `try` keeps the #99
+  form, so every corpus IR and verdict is unchanged on everystate and TLC.
+  Unit tests compare the runs of both forms over every body of up to three
+  statements, with and without a `try` inside (seen failing with each rule
+  mutated).
+- `.github/scripts/catch-project.py` generates the shape (320 methods,
+  `try` nested 3 deep, 2 in a row, early returns, a transaction wrapper with
+  after-commit hooks in a loop); the `performance` job runs `extract` on it
+  under 20 s and 1.5 GB and checks one process per method and nothing
+  collapsed but the #109 hooks. 9728cb3 fails it ([numbers](model.md#performance)).
+- What remains: about twice what follows per such `try` in a row, about
+  three times per level of nesting. `check` on that shape is `too-large`
+  from four methods with a `try` on one entity, on 9728cb3 as after this
+  fix: the precise catch paths of #108 multiply the model's states (#113).
+
 ### Declared scope: check only some entry points, labelled in the report (#102)
 
 Status: done in the PR that closes #102.

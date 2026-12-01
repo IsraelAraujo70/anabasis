@@ -777,7 +777,7 @@ impl Render<'_> {
 
     fn cond_ir(&mut self, cond: &ICond) -> Cond {
         match cond {
-            ICond::Opaque => Cond::Opaque,
+            ICond::Opaque | ICond::Caught => Cond::Opaque,
             ICond::Status {
                 bind,
                 negated,
@@ -823,7 +823,7 @@ impl Render<'_> {
 /// Pushes negations down to the atoms.
 fn nnf(cond: ICond, negated: bool) -> ICond {
     match cond {
-        ICond::Opaque => ICond::Opaque,
+        ICond::Opaque | ICond::Caught => ICond::Opaque,
         ICond::Status {
             bind,
             negated: n,

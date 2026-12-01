@@ -1261,6 +1261,30 @@ real project, `check --entity` gave verdicts on its four checked entities
 in 5 to 12 s with peaks of 306 to 575 MB (one run each, on a shared
 machine: not vetted).
 
+After #108, `extract` itself blew up on catch-heavy code (#111): a `try`
+with an early return, or nested in another, copied what follows it into
+each place its catch may be taken. The `performance` job also runs
+`.github/scripts/catch-stress.py`: `extract` on the project of
+`catch-project.py` (8 services, 320 methods, `try` blocks around database
+work nested 3 deep, 2 in a row, early returns, a transaction wrapper with
+after-commit hooks queued in a loop), under 20 s and a 1.5 GB peak, with one
+process per method and nothing collapsed but those hooks (#109). Release
+builds, 6 rounds interleaved on one core (`taskset`), 8 vCPU sandbox (load
+not recorded; every side saw it), peak resident size of `extract`:
+
+| Build | Time | Peak | IR |
+|---|---|---|---|
+| 0080811, before #108 (each such `try` is havoc) | 0.07 s (0.07–0.12) | 33 MB | 560 operations, 560 not covered |
+| 9728cb3, #108 | killed at 60 s, 6 of 6 | 3.3–3.6 GB when killed | none |
+| #111 | 1.5 s (1.3–1.6) | 461 MB (461–461) | 221,520 operations, 80 not covered |
+
+Bound by one core (wall equals user plus system time), spread over the
+passes that walk the whole IR and its serialization, so the time follows the
+IR's size. What still grows past linear: about twice what follows per such
+`try` in a row and three times per level of nesting. On projects small
+enough for `check` to finish, 9728cb3 and #111 give the same verdicts; from
+four such methods on one entity both are `too-large` (#113).
+
 ## Declared scope
 
 A real backend has hundreds of entry points. A promise is often meant for a
