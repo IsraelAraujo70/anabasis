@@ -287,7 +287,11 @@ impl<'a> Reader<'_, 'a> {
         holds.fields(&mut named);
         let scales: BTreeSet<u32> = named
             .iter()
-            .filter(|f| model_def.field(f).is_some_and(|f| f.ty == "Int" || f.scale.is_some()))
+            .filter(|f| {
+                model_def
+                    .field(f)
+                    .is_some_and(|f| f.ty == "Int" || f.scale.is_some())
+            })
             .map(|f| self.scale(&row, f).unwrap_or(0))
             .collect();
         if scales.len() > 1 {

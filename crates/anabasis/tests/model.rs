@@ -2006,17 +2006,33 @@ fn a_decimal_debit_tested_on_a_read_races_unless_locked() {
             throw_if(cmp(json!("amt"), "<=", json!(0)), 10),
             purse_read("w", 12),
             throw_if(cmp(json!("w.bal"), "<", json!("amt")), 13),
-            tx("read_committed", 14, vec![purse_write(json!({"sub": "amt"}), 15)]),
+            tx(
+                "read_committed",
+                14,
+                vec![purse_write(json!({"sub": "amt"}), 15)],
+            ),
         ],
     );
     let locked = purse_withdraw_locked(json!("amt"), json!({"sub": "amt"}));
-    for (debit, expected) in [(racy, (Verdict::Violated, vec![15])), (locked, (Verdict::Holds, vec![]))] {
+    for (debit, expected) in [
+        (racy, (Verdict::Violated, vec![15])),
+        (locked, (Verdict::Holds, vec![])),
+    ] {
         let ir = purse(
             vec![purse_floor()],
-            vec![process("Purse.open", 1, vec![purse_open(2)]), purse_deposit(), debit],
+            vec![
+                process("Purse.open", 1, vec![purse_open(2)]),
+                purse_deposit(),
+                debit,
+            ],
         );
         let (report, s) = user_check(&ir);
-        assert_eq!(verdict_of(&s, "bal-floor"), expected, "{}", check::report::render(&report));
+        assert_eq!(
+            verdict_of(&s, "bal-floor"),
+            expected,
+            "{}",
+            check::report::render(&report)
+        );
     }
 }
 
@@ -2026,8 +2042,16 @@ fn a_decimal_debit_tested_on_a_read_races_unless_locked() {
 #[test]
 fn integer_and_decimal_literals_count_the_same_units() {
     for (test, take, expected) in [
-        (json!(1), json!({"sub": {"dec": "0.1"}}), (Verdict::Holds, vec![])),
-        (json!({"dec": "0.1"}), json!({"sub": 1}), (Verdict::Violated, vec![15])),
+        (
+            json!(1),
+            json!({"sub": {"dec": "0.1"}}),
+            (Verdict::Holds, vec![]),
+        ),
+        (
+            json!({"dec": "0.1"}),
+            json!({"sub": 1}),
+            (Verdict::Violated, vec![15]),
+        ),
     ] {
         let ir = purse_at(
             1,
@@ -2063,7 +2087,11 @@ fn a_literal_finer_than_the_unit_is_any_value_and_said() {
     );
     let (report, s) = user_check(&ir);
     let text = check::report::render(&report);
-    assert_eq!(verdict_of(&s, "bal-floor"), (Verdict::Violated, vec![15]), "{text}");
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Violated, vec![15]),
+        "{text}"
+    );
     assert!(text.contains("the code uses 0.05"), "{text}");
 }
 
@@ -2075,13 +2103,21 @@ fn a_literal_finer_than_the_unit_is_any_value_and_said() {
 fn plus_and_minus_are_followed_exactly() {
     let total = json!({"plus": ["amt", "fee"]});
     for (test, take, expected) in [
-        (total.clone(), json!({"sub": total.clone()}), (Verdict::Holds, vec![])),
+        (
+            total.clone(),
+            json!({"sub": total.clone()}),
+            (Verdict::Holds, vec![]),
+        ),
         (
             total.clone(),
             json!({"add": {"minus": [0, total.clone()]}}),
             (Verdict::Holds, vec![]),
         ),
-        (json!("amt"), json!({"sub": total.clone()}), (Verdict::Violated, vec![15])),
+        (
+            json!("amt"),
+            json!({"sub": total.clone()}),
+            (Verdict::Violated, vec![15]),
+        ),
     ] {
         let mut withdraw = purse_withdraw_locked(test.clone(), take.clone());
         withdraw["body"]
@@ -2090,7 +2126,11 @@ fn plus_and_minus_are_followed_exactly() {
             .insert(0, throw_if(cmp(json!("fee"), "<", json!(0)), 10));
         let ir = purse(
             vec![purse_floor()],
-            vec![process("Purse.open", 1, vec![purse_open(2)]), purse_deposit(), withdraw],
+            vec![
+                process("Purse.open", 1, vec![purse_open(2)]),
+                purse_deposit(),
+                withdraw,
+            ],
         );
         let (report, s) = user_check(&ir);
         assert_eq!(
@@ -2120,7 +2160,12 @@ fn a_decimal_value_the_extractor_cannot_follow_is_any_value() {
             ],
         );
         let (report, s) = user_check(&ir);
-        assert_eq!(verdict_of(&s, "bal-floor"), expected, "take {take}\n{}", check::report::render(&report));
+        assert_eq!(
+            verdict_of(&s, "bal-floor"),
+            expected,
+            "take {take}\n{}",
+            check::report::render(&report)
+        );
     }
 }
 
@@ -2130,7 +2175,10 @@ fn a_decimal_value_the_extractor_cannot_follow_is_any_value() {
 fn a_decimal_model_states_its_unit() {
     let ir = purse(
         vec![purse_floor()],
-        vec![process("Purse.open", 1, vec![purse_open(2)]), purse_deposit()],
+        vec![
+            process("Purse.open", 1, vec![purse_open(2)]),
+            purse_deposit(),
+        ],
     );
     let (report, _) = user_check(&ir);
     let text = check::report::render(&report);
@@ -2164,11 +2212,30 @@ fn purse_trace(left: &str) -> Vec<String> {
     let row = |bal: &str| json!({"id": "p1", "bal": bal});
     vec![
         traced(1, 2, "Purse", "create", json!({"data": {}}), row("0")),
-        traced(2, 8, "Purse", "update",
-               json!({"where": {"id": "p1"}, "data": {"bal": {"increment": "10.5"}}}), row("10.5")),
-        traced(3, 12, "Purse", "findUniqueOrThrow", json!({"where": {"id": "p1"}}), row("10.5")),
-        traced(3, 15, "Purse", "update",
-               json!({"where": {"id": "p1"}, "data": {"bal": {"decrement": "10.5"}}}), row(left)),
+        traced(
+            2,
+            8,
+            "Purse",
+            "update",
+            json!({"where": {"id": "p1"}, "data": {"bal": {"increment": "10.5"}}}),
+            row("10.5"),
+        ),
+        traced(
+            3,
+            12,
+            "Purse",
+            "findUniqueOrThrow",
+            json!({"where": {"id": "p1"}}),
+            row("10.5"),
+        ),
+        traced(
+            3,
+            15,
+            "Purse",
+            "update",
+            json!({"where": {"id": "p1"}, "data": {"bal": {"decrement": "10.5"}}}),
+            row(left),
+        ),
     ]
 }
 
@@ -2184,7 +2251,11 @@ fn conform_reads_decimals_exactly() {
     assert!(text.contains("values count units of"), "{text}");
     let bad = conform_lines(&purse_racy(), &purse_trace("-0.5"));
     assert!(!bad.conforms(), "{}", anabasis::conform::render(&bad));
-    assert!(bad.rows.iter().all(|r| r.untold.is_empty()), "{}", anabasis::conform::render(&bad));
+    assert!(
+        bad.rows.iter().all(|r| r.untold.is_empty()),
+        "{}",
+        anabasis::conform::render(&bad)
+    );
 }
 
 /// A value finer than the column (`0.00005` at four places) is never
@@ -2193,5 +2264,10 @@ fn conform_reads_decimals_exactly() {
 fn conform_never_rounds_a_decimal() {
     let report = conform_lines(&purse_racy(), &purse_trace("0.00005"));
     assert!(!report.conforms(), "{}", anabasis::conform::render(&report));
-    assert_eq!(report.rows[0].untold.len(), 1, "{}", anabasis::conform::render(&report));
+    assert_eq!(
+        report.rows[0].untold.len(),
+        1,
+        "{}",
+        anabasis::conform::render(&report)
+    );
 }

@@ -359,13 +359,17 @@ fn check_row(
             .filter_map(|o| o.n.as_ref())
             .flat_map(|n| n.values().copied())
             .fold(0i64, |g, v| gcd(g, v.unsigned_abs() as i64));
-        let unit = model::Unit { scale: first.scale, step: g };
+        let unit = model::Unit {
+            scale: first.scale,
+            step: g,
+        };
         let fits = match target {
             Target::Promise(p) => model::promise_fits(&p.holds, unit),
             Target::Status => true,
         };
         if g > 1 && fits {
-            let model = model::compile_in(slice.ir(), entity, slice.instances(), declared, target, g);
+            let model =
+                model::compile_in(slice.ir(), entity, slice.instances(), declared, target, g);
             if model.off_grid.len() == first.off_grid.len() {
                 widened.push(format!(
                     "values count units of {} (check uses {})",

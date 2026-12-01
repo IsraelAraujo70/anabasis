@@ -501,14 +501,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             "gte" => CmpOp::Ge,
                             _ => continue,
                         };
-                        let v = self.field_val(entity, &field, value);
+                        let v = self.field_val(entity, field, value);
                         if v != IVal::Unknown {
                             out.push((field.clone(), op, v));
                         }
                     }
                 }
                 other => {
-                    let v = self.field_val(entity, &field, &other);
+                    let v = self.field_val(entity, field, &other);
                     if v != IVal::Unknown {
                         out.push((field.clone(), CmpOp::Eq, v));
                     }

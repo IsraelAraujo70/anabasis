@@ -860,8 +860,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if !matches!(
                     (&l, &r),
                     (IVal::Int(_) | IVal::Dec(_), IVal::Int(_) | IVal::Dec(_))
-                )
-                    && (!matches!(op, CmpOp::Eq | CmpOp::Ne) || anchored(&l) || anchored(&r)) =>
+                ) && (!matches!(op, CmpOp::Eq | CmpOp::Ne) || anchored(&l) || anchored(&r)) =>
             {
                 ICond::Cmp {
                     left: l,
@@ -932,7 +931,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// value.
     fn is_decimal_field(&self, v: &Value<'a>) -> bool {
         let Value::Name(name) = v else { return false };
-        let ops::Root::Bind(b) = name.root else { return false };
+        let ops::Root::Bind(b) = name.root else {
+            return false;
+        };
         match (self.binds[b].entity, name.path.as_slice()) {
             (Some(e), [field]) => self.ents[e].decimals.contains(field),
             _ => false,
@@ -960,7 +961,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             "plus" | "add" | "minus" | "sub" | "negated" | "neg" => {
                 let args = self.eval_args(&call.arguments);
                 let decimal = |v: &Value<'a>| match v {
-                    Value::Str(_) | Value::Num(_) | Value::Name(_) => Value::Decimal(Rc::new(v.clone())),
+                    Value::Str(_) | Value::Num(_) | Value::Name(_) => {
+                        Value::Decimal(Rc::new(v.clone()))
+                    }
                     other => other.clone(),
                 };
                 let a = self.num_val(&Value::Decimal(Rc::new(number.clone())));

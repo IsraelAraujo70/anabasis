@@ -2305,8 +2305,14 @@ fn widen(declared: (i64, i64), lits: &[i64]) -> ((i64, i64), Vec<i64>) {
 fn in_units(e: &Expr, unit: Unit) -> Expr {
     use crate::ir::Term;
     let term = |t: &Term| match t {
-        Term::Int(n) => Term::Int(unit.int(*n).expect("checked by the promises file or conform")),
-        Term::Dec { dec } => Term::Int(unit.dec(dec).expect("checked by the promises file or conform")),
+        Term::Int(n) => Term::Int(
+            unit.int(*n)
+                .expect("checked by the promises file or conform"),
+        ),
+        Term::Dec { dec } => Term::Int(
+            unit.dec(dec)
+                .expect("checked by the promises file or conform"),
+        ),
         other => other.clone(),
     };
     match e {
@@ -2344,7 +2350,8 @@ fn off_grid(ir: &Ir, unit: Unit) -> Vec<String> {
             serde_json::Value::Object(o) => {
                 if let (1, Some(Ok(d))) = (
                     o.len(),
-                    o.get("dec").map(|d| serde_json::from_value::<crate::ir::Dec>(d.clone())),
+                    o.get("dec")
+                        .map(|d| serde_json::from_value::<crate::ir::Dec>(d.clone())),
                 ) {
                     if unit.dec(&d).is_none() {
                         out.insert(d.as_str().to_owned());

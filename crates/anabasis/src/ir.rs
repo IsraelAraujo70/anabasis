@@ -108,7 +108,10 @@ impl TryFrom<NumFieldRepr> for NumField {
                 at: r.at,
                 scale: r.scale,
             }),
-            _ => Err(format!("field `{}`: a decimal has a `scale`, and only a decimal", r.name)),
+            _ => Err(format!(
+                "field `{}`: a decimal has a `scale`, and only a decimal",
+                r.name
+            )),
         }
     }
 }
@@ -655,11 +658,17 @@ impl TryFrom<KeyRepr> for Key {
 pub enum Val {
     Int(i64),
     Name(String),
-    Dec { dec: Dec },
+    Dec {
+        dec: Dec,
+    },
     /// `a + b` (Decimal.js `.plus`), exact.
-    Plus { plus: Box<[Val; 2]> },
+    Plus {
+        plus: Box<[Val; 2]>,
+    },
     /// `a - b` (Decimal.js `.minus`; `.negated()` is `0 - a`), exact.
-    Minus { minus: Box<[Val; 2]> },
+    Minus {
+        minus: Box<[Val; 2]>,
+    },
 }
 
 /// An exact decimal literal that is not an integer: digits with one `.`,
@@ -687,13 +696,21 @@ pub fn parse_decimal(text: &str) -> Option<Val> {
     }
     let int = int.trim_start_matches('0');
     let frac = frac.trim_end_matches('0');
-    let sign = if neg && !(int.is_empty() && frac.is_empty()) { "-" } else { "" };
+    let sign = if neg && !(int.is_empty() && frac.is_empty()) {
+        "-"
+    } else {
+        ""
+    };
     if frac.is_empty() {
-        let n: i64 = format!("{sign}{}", if int.is_empty() { "0" } else { int }).parse().ok()?;
+        let n: i64 = format!("{sign}{}", if int.is_empty() { "0" } else { int })
+            .parse()
+            .ok()?;
         return Some(Val::Int(n));
     }
     let int = if int.is_empty() { "0" } else { int };
-    Some(Val::Dec { dec: Dec(format!("{sign}{int}.{frac}")) })
+    Some(Val::Dec {
+        dec: Dec(format!("{sign}{int}.{frac}")),
+    })
 }
 
 impl Dec {
@@ -723,7 +740,9 @@ impl TryFrom<String> for Dec {
     fn try_from(value: String) -> Result<Self, String> {
         match parse_decimal(&value) {
             Some(Val::Dec { dec }) if dec.0 == value => Ok(dec),
-            _ => Err(format!("{value:?} is not a canonical decimal that is not an integer")),
+            _ => Err(format!(
+                "{value:?} is not a canonical decimal that is not an integer"
+            )),
         }
     }
 }
