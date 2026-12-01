@@ -26,6 +26,10 @@ pub enum Handle {
 pub enum Value<'a> {
     /// Anything that is not a database handle, as far as the extractor knows.
     Unknown,
+    /// A lookup by a key the table lacks: `undefined`, or a member of
+    /// `Object.prototype` (`constructor`, `toString`), never one of the
+    /// table's values (`lookup`).
+    Missing,
     Undefined,
     Null,
     Bool(bool),
@@ -306,7 +310,9 @@ impl<'a> Value<'a> {
     /// values of different paths.
     pub fn same(&self, other: &Value<'a>) -> bool {
         match (self, other) {
-            (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
+            (Value::Undefined, Value::Undefined)
+            | (Value::Null, Value::Null)
+            | (Value::Missing, Value::Missing) => true,
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Num(a), Value::Num(b)) => a == b,
             (Value::Str(a), Value::Str(b)) => a == b,

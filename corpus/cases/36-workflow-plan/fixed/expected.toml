@@ -1,0 +1,31 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+#
+# Not checkable yet: the whole promise, "every step with a prerequisite has a
+# DONE prerequisite", speaks of two rows of Step at once and needs #39 (several
+# rows per entity, foreign keys) and #40 (promises over related rows). The
+# scenario checks it on Postgres; `no-dependents-before-done` is its one-row
+# part, which follows only when OUTCOME_STATUS and NEXT_STEPS are read (#44).
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user.no-dependents-before-done]
+verdict = "holds"
