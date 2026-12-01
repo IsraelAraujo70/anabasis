@@ -47,6 +47,14 @@ transition) fails conformance in a test.
 
 ## Next: v0.6, first contact with real code
 
+Status: in review ([`field-report.md`](field-report.md)). Four projects,
+every finding triaged. On modeled code, 27.8% of the flagged writes (19.4%
+of findings) are false alarms, one made by the abstraction; the target set
+from it (at most 20% of writes, none from the abstraction) is not met yet.
+The full check gives no verdict on any of the 57 entities within 120 s, so
+the next field run waits on the patterns the report ranks first (#57, #61,
+#64, #65), with a target of its own: a verdict on half the entities.
+
 The corpus is written by us. The biggest open question is how many false
 alarms and how much "not covered" anabasis gives on a backend it has never
 seen.
@@ -62,6 +70,26 @@ seen.
 Done when: a public report (`docs/field-report.md`) with those numbers
 exists, and the false-alarm rate on those projects is known and below a
 target we set from the first run.
+
+Acceptance, in detail:
+
+- 3 to 5 projects, each with a permissive licence, status enums in Prisma,
+  concurrent writes to those statuses and an active upstream; the report
+  gives each one's URL, exact commit, licence and why it was picked. No
+  project code enters this repository.
+- `docs/field-test/` reproduces the run from scratch (`run.sh` clones each
+  project at its commit, adds the `anabasis.toml` written for it, extracts
+  and checks every entity within a time budget); the report says on what
+  machine and with what budget.
+- Per project: entities, processes, not-covered entries (and the distinct
+  locations, by pattern), each entity's verdicts, time and states, or that
+  the budget ran out.
+- Every finding is triaged as a real bug, a false alarm or an unsupported
+  pattern, in `docs/field-test/triage.tsv`, and the report gives the
+  false-alarm rate and a target derived from it.
+- Each unsupported pattern worth covering has an issue that starts with a
+  corpus case. A bug found in a project is a draft in the report, never an
+  issue or pull request upstream: a person confirms it first.
 
 ## v1.0, easy to adopt
 
@@ -304,6 +332,41 @@ Acceptance:
   with the rule mutated. The outbox and external calls as events (#45)
   build on these declarations.
 
+#### Refinement (#24): acceptance
+
+Status: done for the range (#24). The check report went to v3 for the
+`refinements` it lists. How it works, and why it keeps the
+contract, in [`model.md`](model.md#refinement).
+
+- A user-promise violation that only an uncommitted value outside the
+  followed range raised is refined: the range computed values are followed
+  in widens (inputs and other chosen values keep theirs) and the promise is
+  checked again, at most `MAX_REFINEMENTS` (3) times. A refined verdict is
+  kept only from a model that stopped at no value; otherwise the unrefined
+  verdict is reported, with a note.
+- The report lists every refinement (range before and after, the
+  statements that asked for it), in text and JSON.
+- `docs/model.md` states the soundness argument: refinement removes only
+  the assumption that a run commits a value it holds, never a step of the
+  code.
+- Corpus case `42-cegar-voucher-top-up`: the fixed twin (a top-up checked
+  after its write and rolled back) was a false alarm on main, from the
+  range; it passes with one refinement, and the buggy twin (the excess
+  committed, then undone by a second write) stays violated at the same
+  line. Both reproduce on Postgres, and their traces conform.
+- `tests/model.rs`, hand-written IR: a value followed to its rollback (and
+  the non-transactional twin untouched),
+  a refined round that still stops (the unrefined verdict stands), the
+  cross-review's case (a stop on a value that keeps the promise must not
+  hide a later commit), and the limit. Each was seen failing with the rule
+  mutated: no refinement, refining every violation, the followed range
+  ignored, inputs widened with it, the limit off by one, keeping a round
+  that stopped.
+- Same verdicts and state counts on everystate and TLC.
+- Not in #24: reintroducing a filter the IR dropped. The IR does not keep
+  those filters; once it does (#28, #42), that refinement needs its own
+  corpus case (decision in `plan.md`).
+
 ### v1.x, richer promises and real-backend patterns
 
 Real NestJS + Prisma backends state their invariants over more than one row
@@ -365,11 +428,74 @@ neutral domain.
 - Promises about a step and about history (#43); constant lookup tables
   beyond transition tables (#44).
 - Outbox causality and external calls as events (#45, with #22); time and
-  leases (#46).
+  leases (#46, done).
 - A baseline of known findings, so CI fails only on new ones (#47).
 
 Done when: every issue of the milestone is closed, the corpus stays at zero
 false alarms, and everystate and TLC agree on every model.
+
+#### Time and leases (#46)
+
+Status: done (IR v6; how it works in
+[`model.md`](model.md#leases)).
+
+A worker takes a job by writing the time into `leasedAt`; it owns the job for
+`LEASE_MS`, and a redelivery may take the job over only after that. The
+worker that lost the job must not write it any more, which the code enforces
+with a fencing token (`leaseToken`: the delivery attempt of the take that
+holds the lease, in the `where` of every later write). Case `40-job-lease`:
+the buggy twin takes a running job over without looking at the clock and
+finishes without the token; the fixed twin takes over only when `now >=
+leasedAt + LEASE_MS` and the delivery is newer than the lease, with the token
+it read in the take's `where`, and finishes with `where: { leaseToken }`.
+
+Acceptance, all met:
+
+- `anabasis.promises.ts` declares a lease with
+  `lease<Job>('job-lease', (j) => j.leasedAt, LEASE_MS)` (`ms` a literal or a
+  constant declared in the project; `anabasis init` writes its declaration,
+  so `tsc` checks the field). It gives two promises, reported and sliced like
+  any user promise:
+  - `job-lease/after-expiry`: a write of the clock into `leasedAt` on a row
+    whose lease another run holds lands only when `now >= leasedAt + ms`.
+    Taking a row nobody holds, and the holder renewing its own lease, are
+    fine;
+  - `job-lease/fenced`: a run whose lease another run took writes the row
+    no more (the lease is lost when it is taken over, not when it expires:
+    a worker past its lease that nobody replaced may still finish).
+- The clock is abstract and only moves forward. `new Date()` and
+  `Date.now()` are reads of it; a write of the clock into a time field stamps
+  the row. A test of a stamp read from the row against the clock plus a
+  constant the extractor can read (`Date.now() < j.leasedAt.getTime() +
+  LEASE_MS`, in any of its spellings) is modeled; the model only keeps, per
+  stamp, how many of the waits the code and the promise compare with have
+  passed since it, a level that time may raise and never lower.
+- Any other comparison of times (two stamps, a time from the request,
+  equality, scaling, a clock read before a statement that runs before the
+  comparison) is `"opaque"`, and a written instant other than the clock or
+  `null` is any instant, each with a not-covered entry at its file and line:
+  `tests/fixtures/unrecognized-times` holds one line per pattern, seen
+  failing with the rules broken.
+- Every required integer of the lease's entity is tracked, so the token a
+  takeover is fenced on is in the model although the promise does not name it.
+- On case 40 the buggy twin breaks `job-lease/after-expiry` at the takeover
+  and `job-lease/fenced` at the finish, the fixed twin breaks nothing, with
+  the same verdicts and state counts on everystate and TLC; the built-in
+  promises hold on both.
+- Every new rule has a hand-written-IR test in `tests/model.rs`, seen
+  failing with the rule mutated: a takeover that never reads the clock, a
+  fenced takeover after the wait (with the row's level tied to the stamp the
+  same step read), a wait tested on the read but not fenced (two
+  redeliveries), a finish without the token, and an opaque time test that
+  guards nothing.
+- Both scenarios of case 40 run on Postgres with the clock the code reads
+  moved by hand (`vi.useFakeTimers({ toFake: ['Date'] })`): a redelivery
+  inside the lease (buggy takes over, fixed refuses) and a worker coming
+  back after its lease was taken over (buggy overwrites the result, fixed
+  refuses); their traces conform to their own twin's models, and the buggy
+  trace is outside the fixed IR.
+- `conform` does not observe the time field's level (a trace has instants,
+  not when time passed); the rest of a step's values are observed as before.
 
 ### Baseline of known findings (#47)
 

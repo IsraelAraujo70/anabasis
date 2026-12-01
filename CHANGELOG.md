@@ -1,11 +1,82 @@
 # Changelog
 
-What changed in anabasis, newest first. Nothing is released yet: every
-entry below is on `main`, grouped by milestone, with its pull request. The
+What changed in anabasis, newest first, grouped by milestone, with its pull
+request. The
 output formats and their versions are in [`docs/formats.md`](docs/formats.md);
 a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
+
+### v0.6, first contact with real code (#12, #13, #14)
+
+**Formats**
+
+- Check report **v4** (3 in 0.7.0): a new field, `not_selected`, lists
+  the slices `check --entity` left out (absent when empty). A watch line
+  keeps `watch`: **1**; its report says `check`: **4**.
+
+**Added**
+
+- `check --entity NAME` (repeatable) checks only the named entities; the
+  others are listed as not selected, and the exit code speaks of the
+  checked ones; with a baseline, entries about the entities left out are
+  not stale. With `--changed`, `--update-baseline` or `--format sarif` it
+  is refused.
+- [`docs/field-report.md`](docs/field-report.md): anabasis on four public
+  NestJS + Prisma backends, every finding triaged, the false-alarm rate and
+  its target; [`docs/field-test/`](docs/field-test/) reruns it from
+  scratch, and `examples/check_ir` checks an IR from a file for its
+  diagnostic.
+
+### v1.x, time and leases (#46)
+
+**Formats**
+
+- IR **v6** (on top of #22's v5): an entity lists the time fields a lease names (`times`); a
+  `create` or `write` sets one to the clock (`{"now": true}`) or to no
+  instant (`null`); a condition `{"elapsed": "<read>.<field>", "ms": n}`
+  tests whether `n` milliseconds passed since the instant a read saw; a
+  user promise holds either `holds` or `lease` (`field`, `ms`, `kind`:
+  `after_expiry` or `fenced`). `fields` also lists every required integer
+  of an entity a lease names. See
+  [`ir.md`](docs/ir.md#what-changed-from-v5-and-why).
+
+**Added**
+
+- `lease<Row>(name, (r) => r.takenAt, ms)` in `anabasis.promises.ts`: the
+  promises `<name>/after-expiry` (a run takes a row another run holds only
+  once its lease ran out) and `<name>/fenced` (a run whose lease another
+  run took writes the row no more), checked on an abstract clock that only
+  moves forward. Corpus case `40-job-lease`.
+
+## 0.7.0
+
+First published release: prebuilt binaries on GitHub Releases, `cargo install
+anabasis`, and `npm install anabasis`. Everything below this heading up to
+the first milestone is in it. 0.x: the formats are versioned, but the
+command line may still change before 1.0.
+
+### v1.x, refinement (#24)
+
+**Formats**
+
+- check report **v3** (was 2, from #47): a user promise's report may carry
+  `refinements`, each round of a refinement its verdict came from (`from` and
+  `to`, the range computed values were followed in before and after, and
+  `at`, the statements that asked for it: a violation only an uncommitted
+  value outside the range raised, in the first round; where the previous
+  round stopped at a value, in the next ones). Each round is also a
+  note. A watch line, which holds a check report, keeps `watch`: **1**: its
+  report says `check`: **3**.
+
+**Added**
+
+- Refinement of a user promise's model: a violation that only an
+  uncommitted value outside the range raised is checked again with
+  computed values followed further, at most three times, and the refined
+  verdict is kept only from a model that follows every run to its end
+  ([`model.md`](docs/model.md#refinement)). Corpus case
+  `42-cegar-voucher-top-up` was a false alarm and now passes.
 
 ### v1.x, baseline of known findings (#47)
 

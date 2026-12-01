@@ -132,6 +132,15 @@ fn the_ir_carries_its_version() {
         0,
     );
     let keys = opens_with_version(&keys, "ir");
+    // 40: a time field, the clock, a wait and a lease.
+    let lease = run(
+        &[
+            "extract".as_ref(),
+            corpus("40-job-lease", "fixed").as_os_str(),
+        ],
+        0,
+    );
+    let lease = opens_with_version(&lease, "ir");
     // 39: a provider, a callback, a call that asks it, tests of what it said.
     let provider = run(
         &[
@@ -141,7 +150,7 @@ fn the_ir_carries_its_version() {
         0,
     );
     let provider = opens_with_version(&provider, "ir");
-    same_shape("ir", &[ir, wallet, keys, provider]);
+    same_shape("ir", &[ir, wallet, keys, lease, provider]);
 }
 
 #[test]
@@ -168,8 +177,23 @@ fn the_check_report_carries_its_version() {
         1,
     );
     let wallet = opens_with_version(&wallet, "check");
+    // 42: a promise whose model was refined (`refinements`).
+    let refined = run(
+        &[
+            "check".as_ref(),
+            corpus("42-cegar-voucher-top-up", "fixed").as_os_str(),
+            "--format".as_ref(),
+            "json".as_ref(),
+        ],
+        0,
+    );
+    let refined = opens_with_version(&refined, "check");
+    assert!(
+        refined["promises"][0]["refinements"].is_array(),
+        "{refined}"
+    );
     // 04: a dead status (a `state` finding); 06: not-covered entries.
-    let mut docs = vec![report, wallet];
+    let mut docs = vec![report, wallet, refined];
     for case in ["04-booking-awaiting-payment", "06-ticket-raw-autoclose"] {
         let text = run(
             &[
@@ -245,6 +269,22 @@ reason = "no longer found either"
         1,
     );
     docs.push(opens_with_version(&text, "check"));
+    // `--entity` lists the entities it left out.
+    let fixture = repo().join("crates/anabasis/tests/fixtures/two-entities");
+    let text = run(
+        &[
+            "check".as_ref(),
+            fixture.as_os_str(),
+            "--entity".as_ref(),
+            "Order".as_ref(),
+            "--format".as_ref(),
+            "json".as_ref(),
+        ],
+        0,
+    );
+    let selected = opens_with_version(&text, "check");
+    assert_eq!(selected["not_selected"][0], "Invoice");
+    docs.push(selected);
     same_shape("check", &docs);
 }
 

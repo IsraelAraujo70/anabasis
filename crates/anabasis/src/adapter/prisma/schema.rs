@@ -57,6 +57,9 @@ pub struct FieldDef {
     pub default: Option<String>,
     /// The column name: `@map("...")`, or the field name.
     pub column: String,
+    /// `@updatedAt`: the client sets it to the clock on every create and
+    /// update that does not set it.
+    pub updated_at: bool,
 }
 
 impl Schema {
@@ -239,12 +242,14 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
         unique: false,
         default: None,
         column: name.into(),
+        updated_at: false,
     };
     for (attr, args) in attributes(rest) {
         match attr {
             "id" => field.id = true,
             "unique" => field.unique = true,
             "default" => field.default = args.map(|a| a.trim().to_owned()),
+            "updatedAt" => field.updated_at = true,
             "map" => {
                 if let Some(column) = args.and_then(|a| unquote(a.trim())) {
                     field.column = column;

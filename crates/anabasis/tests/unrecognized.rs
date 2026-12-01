@@ -8,6 +8,9 @@
 //! `tests/fixtures/unrecognized-values` does the same for values of a
 //! numeric field a promise names: every line marked `// uncovered: value`
 //! must be listed and carry an operation that sets the field to any value.
+//! `tests/fixtures/unrecognized-times` does the same for times: a comparison
+//! of times the model does not follow (`only`) and an instant written into a
+//! lease's field that is not the clock or null (`value`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -29,6 +32,21 @@ fn fixture() -> PathBuf {
 /// Numeric values the extractor cannot evaluate.
 fn values_fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unrecognized-values")
+}
+
+/// Times a lease's model does not follow: same markers, another project.
+fn times_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unrecognized-times")
+}
+
+/// A `Date` changed in place: every time is any time.
+fn date_setters_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/date-setters")
+}
+
+/// A lease on an `@updatedAt` field: every write stamps it.
+fn updated_at_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/updated-at")
 }
 
 /// Statuses and ids overwritten in memory: same markers, another project.
@@ -130,6 +148,8 @@ fn every_pattern_the_extractor_does_not_understand_is_reported() {
     check_uncovered(&fixture(), 40);
     check_uncovered(&memory_fixture(), 5);
     check_uncovered(&values_fixture(), 6);
+    check_uncovered(&times_fixture(), 13);
+    check_uncovered(&date_setters_fixture(), 2);
 }
 
 fn check_uncovered(root: &Path, at_least: usize) {
@@ -242,6 +262,8 @@ fn guards_filters_and_rows_are_never_stronger_than_the_code() {
     check_expectations(&fixture(), 14);
     check_expectations(&memory_fixture(), 4);
     check_expectations(&values_fixture(), 2);
+    check_expectations(&times_fixture(), 5);
+    check_expectations(&updated_at_fixture(), 4);
 }
 
 fn check_expectations(root: &Path, at_least: usize) {

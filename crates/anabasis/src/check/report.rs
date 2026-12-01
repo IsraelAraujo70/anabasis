@@ -71,7 +71,7 @@ impl fmt::Display for Verdict {
 
 /// The version of the JSON report (`check --format json`), in its `check`
 /// field. `docs/formats.md` says when it goes up.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -86,6 +86,9 @@ pub struct Report {
     /// depend on changed since `since` (`check --changed`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unchanged: Vec<String>,
+    /// Slices not checked because `check --entity` left their entity out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_selected: Vec<String>,
     /// The commit `unchanged` is relative to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
@@ -261,10 +264,55 @@ pub struct UserReport {
     pub instances: u32,
     /// The range numeric values take.
     pub values: (i64, i64),
+    /// How the model was refined before this verdict, in order; empty when
+    /// the verdict is the unrefined one (a note says when refinement was
+    /// tried and not kept).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refinements: Vec<Refinement>,
     pub states: u64,
     pub runs: usize,
     pub seconds: f64,
     pub notes: Vec<String>,
+}
+
+/// One round of refinement: the range computed values are followed in went
+/// from `from` to `to`, because of `at`: the statements whose violation
+/// came only from an uncommitted value outside `from` (the first round), or
+/// where the previous round still stopped at a value outside it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Refinement {
+    pub from: (i64, i64),
+    pub to: (i64, i64),
+    pub at: Vec<Loc>,
+}
+
+/// The places where every violation found was raised only by an uncommitted
+/// value outside the followed range, which a refinement may follow further.
+pub fn uncommitted_only(exploration: &Exploration) -> Vec<Loc> {
+    let mut places: BTreeMap<&str, bool> = BTreeMap::new();
+    for found in &exploration.found {
+        if found.event.kind == EventKind::Promise {
+            let only = places.entry(&found.event.at).or_insert(true);
+            *only &= found.event.from == super::tla::UNCOMMITTED;
+        }
+    }
+    places
+        .into_iter()
+        .filter(|(_, only)| *only)
+        .map(|(at, _)| parse_loc(at))
+        .collect()
+}
+
+/// The places where the model stopped at a computed value outside the
+/// followed range (a `bound` event): what the run did next there is unknown.
+pub fn stopped_at(exploration: &Exploration) -> Vec<Loc> {
+    let places: BTreeSet<&str> = exploration
+        .found
+        .iter()
+        .filter(|f| f.event.kind == EventKind::Bound)
+        .map(|f| f.event.at.as_str())
+        .collect();
+    places.into_iter().map(parse_loc).collect()
 }
 
 /// A step that can leave the row breaking a user promise, and how.
@@ -480,6 +528,7 @@ pub fn promise_report(
     promise: &UserPromise,
     model: &Model,
     exploration: &Exploration,
+    refinements: Vec<Refinement>,
     elapsed: Duration,
 ) -> UserReport {
     let mut notes = Vec::new();
@@ -524,9 +573,28 @@ pub fn promise_report(
     if !bounds.is_empty() {
         notes.push(format!(
             "a value left the range {}..{} at {}: not followed past there",
-            model.values.0,
-            model.values.1,
+            model.follow.0,
+            model.follow.1,
             bounds.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    // Each round as a note too, so every output that shows notes (text,
+    // SARIF) says the verdict came after a refinement.
+    for (round, r) in refinements.iter().enumerate() {
+        let at =
+            r.at.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+        let (lo, hi) = r.from;
+        let why = if round == 0 {
+            format!("the violation at {at} came only from an uncommitted value outside {lo}..{hi}")
+        } else {
+            format!("the previous round still stopped at a value outside {lo}..{hi} at {at}")
+        };
+        notes.push(format!(
+            "refined: values followed in {}..{} instead of {lo}..{hi}: {why}",
+            r.to.0, r.to.1
         ));
     }
     let mut by_process: Vec<(String, usize)> = model
@@ -554,6 +622,7 @@ pub fn promise_report(
         },
         instances: model.instances,
         values: model.values,
+        refinements,
         states: exploration.distinct,
         runs: exploration.runs,
         seconds: elapsed.as_secs_f64(),
@@ -627,14 +696,66 @@ fn row_text(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
     } else {
         "cvals"
     });
-    for f in &model.nums {
-        let v = vals
-            .and_then(|r| r.field(f))
-            .and_then(Value::as_int)
-            .map_or("?".to_owned(), |n| n.to_string());
-        parts.push(format!("{f} {v}"));
+    for (i, f) in model.nums.iter().enumerate() {
+        let v = vals.and_then(|r| r.field(f)).and_then(Value::as_int);
+        match &model.lease {
+            Some(lease) if lease.field == i => {
+                parts.push(format!("{f} {}", stamp_text(model, lease, v, state, mine)));
+            }
+            _ => parts.push(format!(
+                "{f} {}",
+                v.map_or("?".to_owned(), |n| n.to_string())
+            )),
+        }
     }
     parts.join(", ")
+}
+
+/// A lease's time field in a counterexample: how long ago it was stamped,
+/// between the waits the model compares with, and which run holds it.
+fn stamp_text(
+    model: &Model,
+    lease: &super::model::LeaseModel,
+    level: Option<i64>,
+    state: &TraceState,
+    mine: bool,
+) -> String {
+    let t = &lease.thresholds;
+    let ago = match level {
+        None => "?".to_owned(),
+        Some(l) if l <= 0 => format!("under {} ms ago", t[0]),
+        Some(l) if l >= lease.max => format!("{} ms ago or more (or none)", t[t.len() - 1]),
+        Some(l) => format!("{} to {} ms ago", t[l as usize - 1], t[l as usize]),
+    };
+    let holder = state
+        .vars
+        .get(if mine || !model.has_tx {
+            "holder"
+        } else {
+            "cholder"
+        })
+        .map(|v| v.items().to_vec());
+    let by = match holder.as_deref() {
+        Some([p, k]) => match (p.as_int(), k.as_int()) {
+            (Some(0), Some(0)) => "held by nobody".to_owned(),
+            (Some(0), _) => "held by a run that ended".to_owned(),
+            (Some(p), Some(k)) => {
+                let id = model
+                    .procs
+                    .iter()
+                    .find(|q| q.pid as i64 == p)
+                    .map_or("?", |q| q.id.as_str());
+                format!("held by {id} #{k}")
+            }
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    if by.is_empty() {
+        format!("stamped {ago}")
+    } else {
+        format!("stamped {ago}, {by}")
+    }
 }
 
 /// A counterexample, step by step, in the code's words. `last_to` is the
@@ -957,6 +1078,13 @@ pub fn render(report: &Report) -> String {
             out,
             "Unchanged{since}, not checked: {}\n",
             report.unchanged.join(", ")
+        );
+    }
+    if !report.not_selected.is_empty() {
+        let _ = writeln!(
+            out,
+            "Not selected with --entity, not checked: {}\n",
+            report.not_selected.join(", ")
         );
     }
     if !report.uncovered.is_empty() {

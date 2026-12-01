@@ -11,12 +11,12 @@ format; its value is the format's version.
 
 | Format | Printed by | Field | Version |
 |---|---|---|---|
-| IR | `anabasis extract` | `ir` | 5 |
-| check report | `anabasis check --format json` | `check` | 2 |
+| IR | `anabasis extract` | `ir` | 6 |
+| check report | `anabasis check --format json` | `check` | 4 |
 | conform report | `anabasis conform --format json` | `conform` | 1 |
 | watch line | `anabasis watch --format json`, one per check | `watch` | 1 |
 
-The IR's fields and its history (v0 to v5) are in [`ir.md`](ir.md). A
+The IR's fields and its history (v0 to v6) are in [`ir.md`](ir.md). A
 watch line holds a check report, which carries its own `check` field.
 `tests/formats.rs` runs the binary and checks each field against this
 table, so a bump that skips the table fails the tests. It also pins each
@@ -132,7 +132,8 @@ counts.
 log with one run, for GitHub code scanning
 (`github/codeql-action/upload-sarif`) or any other SARIF reader. It exits as
 `check` does: 0 when every promise holds (with a baseline, when no finding
-is new), 1 otherwise, 2 on an error. `--changed` with `--format sarif` is an error (exit 2): the
+is new), 1 otherwise, 2 on an error. `--changed` or `--entity` with
+`--format sarif` is an error (exit 2): the
 entities left unchecked would have no results, and code scanning would
 close their alerts as fixed. Its shape is SARIF's; what anabasis puts in it (rule ids, result
 `properties`, the report in the run's `properties`) follows the rule above

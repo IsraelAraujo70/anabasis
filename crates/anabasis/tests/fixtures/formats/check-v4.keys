@@ -44,6 +44,7 @@
 .entities[].runs
 .entities[].seconds
 .entities[].states
+.not_selected
 .promises
 .promises[].at
 .promises[].entity
@@ -60,6 +61,10 @@
 .promises[].instances
 .promises[].notes
 .promises[].promise
+.promises[].refinements
+.promises[].refinements[].at
+.promises[].refinements[].from
+.promises[].refinements[].to
 .promises[].runs
 .promises[].seconds
 .promises[].slice

@@ -30,6 +30,9 @@ use model::Target;
 pub const DEFAULT_INSTANCES: u32 = 2;
 /// The range of values when `anabasis.toml` does not say.
 pub const DEFAULT_VALUES: (i64, i64) = (-2, 2);
+/// How many times a user promise's model is refined before a violation that
+/// depends on the range is reported as it is.
+pub const MAX_REFINEMENTS: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -320,6 +323,7 @@ pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremen
             entities,
             promises,
             unchanged,
+            not_selected: Vec::new(),
             since: None,
             notes: Vec::new(),
             uncovered: ir.uncovered.clone(),
@@ -334,15 +338,88 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
     let start = Instant::now();
     let entity = slice.entity();
     if let (Some(promise), Some(values)) = (slice.promise(), slice.values) {
-        let model = model::compile(
+        let mut model = model::compile(
             &slice.ir,
             entity,
             slice.instances,
             values,
             Target::Promise(promise),
         );
-        let exploration = run::explore(&model, dir, checker)
+        // Refinement (`docs/model.md`): a violation only an uncommitted value
+        // outside the followed range raised may be a run the model stopped
+        // too early. Follow computed values further and check again. A
+        // refined verdict is kept only when the refined model stopped at no
+        // value at all: a stop there could hide what the run does next, which
+        // the unrefined model covered by its violation. Otherwise, after at
+        // most `MAX_REFINEMENTS` rounds, the unrefined verdict stands.
+        let mut first = run::explore(&model, dir, checker)
             .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
+        let mut runs = first.runs;
+        let mut suspects = report::uncommitted_only(&first);
+        let mut tried: Vec<report::Refinement> = Vec::new();
+        let mut kept = None;
+        let mut failed = None;
+        while !suspects.is_empty() && tried.len() < MAX_REFINEMENTS {
+            let (lo, hi) = model.follow;
+            let width = hi.saturating_sub(lo).max(1);
+            let to = (lo.saturating_sub(width), hi.saturating_add(width));
+            tried.push(report::Refinement {
+                from: model.follow,
+                to,
+                at: suspects.clone(),
+            });
+            model.follow = to;
+            match run::explore(&model, dir, checker) {
+                Err(e) => {
+                    // The first line only: the rest is the checker's output.
+                    failed = Some(e.to_string().lines().next().unwrap_or("").to_owned());
+                    break;
+                }
+                Ok(refined) => {
+                    runs += refined.runs;
+                    suspects = report::stopped_at(&refined);
+                    if suspects.is_empty() {
+                        kept = Some(refined);
+                        break;
+                    }
+                }
+            }
+        }
+        let (mut exploration, refinements, given_up) = match kept {
+            Some(refined) => (refined, tried, None),
+            None => {
+                model.follow = model.values;
+                let given_up = tried.last().map(|last| {
+                    let why = match &failed {
+                        Some(e) => format!("its last round failed ({e})"),
+                        None => format!(
+                            "each round still stopped at a value it could not follow (last at {})",
+                            suspects
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    };
+                    format!(
+                        "the violation at {} comes from an uncommitted value outside {}..{}, which the run may still roll back; refinement tried {} round(s), up to {}..{}, and {why}, so this is the unrefined verdict",
+                        tried[0]
+                            .at
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        tried[0].from.0,
+                        tried[0].from.1,
+                        tried.len(),
+                        last.to.0,
+                        last.to.1
+                    )
+                });
+                (std::mem::take(&mut first), Vec::new(), given_up)
+            }
+        };
+        exploration.runs = runs;
         // No state at all: no row in the range keeps the promise, so nothing
         // was checked. Never a pass.
         if exploration.distinct == 0 {
@@ -355,12 +432,10 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
                 promise.name
             ));
         }
-        return Ok(SliceReport::Promise(report::promise_report(
-            promise,
-            &model,
-            &exploration,
-            start.elapsed(),
-        )));
+        let mut report =
+            report::promise_report(promise, &model, &exploration, refinements, start.elapsed());
+        report.notes.extend(given_up);
+        return Ok(SliceReport::Promise(report));
     }
     let model = model::compile(
         &slice.ir,

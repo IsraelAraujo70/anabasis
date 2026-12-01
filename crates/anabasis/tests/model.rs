@@ -18,7 +18,7 @@ fn ir(generated: &[&str], processes: Vec<Value>) -> Ir {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 5,
+        "ir": 6,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -713,7 +713,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 5,
+        "ir": 6,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -763,7 +763,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
 /// `Acct` with the promises and processes given.
 fn acct(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 5,
+        "ir": 6,
         "entities": [{
             "name": "Acct",
             "status": {"field": "status", "enum": "AcctStatus", "at": "prisma/schema.prisma:20:3"},
@@ -1204,11 +1204,36 @@ fn a_promise_no_row_in_the_range_keeps_is_an_error() {
     assert!(err.contains("nothing could be checked"), "{err}");
 }
 
-/// An uncommitted value that leaves the range cannot be followed to its
-/// commit, so the promise is checked on it there (line 12). From a balance
-/// of 3, the debit stays in the range and the commit breaks it (line 13).
+/// `name`: `bal <= ceiling`.
+fn ceiling(name: &str, ceiling: i64) -> Value {
+    json!({"name": name, "entity": "Acct", "at": "anabasis.promises.ts:1:1",
+           "holds": {"cmp": [{"field": "bal"}, "<=", ceiling]}})
+}
+
+/// One refinement as the tests compare it: range before, range after, the
+/// lines that asked for it.
+type Round = ((i64, i64), (i64, i64), Vec<u32>);
+
+/// The refinements of the report of `name`.
+fn refinements(report: &Report, name: &str) -> Vec<Round> {
+    report
+        .promises
+        .iter()
+        .find(|p| p.promise == name)
+        .unwrap_or_else(|| panic!("no report for {name}"))
+        .refinements
+        .iter()
+        .map(|r| (r.from, r.to, r.at.iter().map(|l| l.line).collect()))
+        .collect()
+}
+
+/// A debit of 5 from 0 leaves -5 uncommitted, outside the range -2..6: a
+/// violation at line 12 that only that value raised. Every refined round
+/// still stops somewhere (a debit that misses and a credit that lands grow
+/// the balance without end), and a stop could hide what the run does next,
+/// so no refined verdict is kept: the unrefined one stands, with a note.
 #[test]
-fn an_uncommitted_value_past_the_range_is_checked_where_it_leaves() {
+fn a_refined_model_that_still_stops_keeps_the_unrefined_verdict() {
     let ir = acct(
         vec![floor("bal-floor", 0)],
         vec![
@@ -1233,6 +1258,179 @@ fn an_uncommitted_value_past_the_range_is_checked_where_it_leaves() {
         (Verdict::Violated, vec![12, 13]),
         "{}",
         check::report::render(&report)
+    );
+    assert_eq!(refinements(&report, "bal-floor"), vec![]);
+    let notes = &report.promises[0].notes;
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(&at(12)) && n.contains("unrefined verdict")),
+        "{notes:?}"
+    );
+}
+
+/// From the cross-review: from 5, a top-up of 6 leaves 11 uncommitted,
+/// outside -2..6, a violation only that value raised. A refined round
+/// follows the 11, then stops at -989, which keeps the promise, so it
+/// raises no violation; but the run goes on to commit 11. Keeping that
+/// round's verdict would be a false pass. A round that stops anywhere is
+/// not kept.
+#[test]
+fn a_refined_round_that_stops_on_a_value_keeping_the_promise_is_not_kept() {
+    let ir = acct(
+        vec![ceiling("bal-limit", 5)],
+        vec![
+            process(
+                "Acct.open",
+                1,
+                vec![
+                    throw_if(
+                        json!({"or": [cmp(json!("body.bal"), "<=", json!(0)),
+                                      cmp(json!("body.bal"), ">", json!(5))]}),
+                        2,
+                    ),
+                    acct_create(json!("body.bal"), 4),
+                ],
+            ),
+            process(
+                "Acct.reserve",
+                10,
+                vec![
+                    throw_if(cmp(json!("body.amt"), "<=", json!(0)), 11),
+                    tx(
+                        "read_committed",
+                        12,
+                        vec![
+                            acct_write(json!("any"), json!([]), json!({"add": "body.amt"}), 13),
+                            acct_write(json!("any"), json!([]), json!({"sub": 1000}), 14),
+                            acct_write(json!("any"), json!([]), json!({"add": 1000}), 15),
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    let (verdict, lines) = verdict_of(&s, "bal-limit");
+    assert_eq!(
+        verdict,
+        Verdict::Violated,
+        "{}",
+        check::report::render(&report)
+    );
+    assert!(lines.contains(&13), "{lines:?}");
+    assert_eq!(refinements(&report, "bal-limit"), vec![]);
+}
+
+/// Corpus case 42: a top-up adds an input inside a transaction, reads the
+/// row back and throws (rolling back) when it is over the limit. From 1, a
+/// top-up of 6 makes 7, outside -2..6: before refinement the model stopped
+/// there and reported a violation the rollback rules out. The same top-up
+/// without a transaction, undone by a second write, commits 7 for everyone
+/// to see: refinement never touches that violation, which a committed value
+/// raised.
+#[test]
+fn a_value_past_the_range_is_followed_to_its_rollback() {
+    let top_up = |in_tx: bool| {
+        let mut body = vec![
+            acct_write(json!("any"), json!([]), json!({"add": "body.amt"}), 13),
+            acct_read("again", 14),
+        ];
+        let over = cmp(json!("again.bal"), ">", json!(5));
+        if in_tx {
+            body.push(throw_if(over, 15));
+            vec![
+                throw_if(cmp(json!("body.amt"), "<=", json!(0)), 11),
+                tx("read_committed", 12, body),
+            ]
+        } else {
+            body.push(json!({"op": "if", "cond": over, "at": at(15), "then": [
+                acct_write(json!("any"), json!([]), json!({"sub": "body.amt"}), 16),
+            ]}));
+            let mut ops = vec![throw_if(cmp(json!("body.amt"), "<=", json!(0)), 11)];
+            ops.extend(body);
+            ops
+        }
+    };
+    let project = |in_tx: bool| {
+        acct(
+            vec![ceiling("bal-limit", 5)],
+            vec![
+                process(
+                    "Acct.open",
+                    1,
+                    vec![
+                        throw_if(
+                            json!({"or": [cmp(json!("body.bal"), "<=", json!(0)),
+                                          cmp(json!("body.bal"), ">", json!(5))]}),
+                            2,
+                        ),
+                        acct_create(json!("body.bal"), 4),
+                    ],
+                ),
+                process("Acct.topUp", 10, top_up(in_tx)),
+            ],
+        )
+    };
+
+    let (report, s) = user_check(&project(true));
+    assert_eq!(
+        verdict_of(&s, "bal-limit"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+    assert_eq!(
+        refinements(&report, "bal-limit"),
+        vec![((-2, 6), (-10, 14), vec![13])]
+    );
+
+    let (report, s) = user_check(&project(false));
+    assert_eq!(
+        verdict_of(&s, "bal-limit"),
+        (Verdict::Violated, vec![13]),
+        "{}",
+        check::report::render(&report)
+    );
+    assert_eq!(refinements(&report, "bal-limit"), vec![]);
+}
+
+/// Refinement stops after `MAX_REFINEMENTS` rounds: a debit of 1000 leaves
+/// every range the refinements reach, and the unrefined verdict is
+/// reported, with a note that says why.
+#[test]
+fn refinement_stops_at_its_limit() {
+    let ir = acct(
+        vec![floor("bal-floor", 0)],
+        vec![
+            process("Acct.open", 1, vec![acct_create(json!(0), 2)]),
+            process(
+                "Acct.batch",
+                10,
+                vec![tx(
+                    "read_committed",
+                    11,
+                    vec![
+                        acct_write(json!("any"), json!([]), json!({"sub": 1000}), 12),
+                        acct_write(json!("any"), json!([]), json!({"add": 1000}), 13),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Violated, vec![12]),
+        "{}",
+        check::report::render(&report)
+    );
+    assert_eq!(refinements(&report, "bal-floor"), vec![]);
+    let notes = &report.promises[0].notes;
+    assert!(
+        notes.iter().any(|n| n.contains(&at(12))
+            && n.contains(&format!("tried {} round(s)", check::MAX_REFINEMENTS))),
+        "{notes:?}"
     );
 }
 
@@ -1917,7 +2115,7 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
 /// processes given.
 fn pay_with(honest: bool, holds: Value, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 5,
+        "ir": 6,
         "entities": [{
             "name": "Pay",
             "status": {"field": "status", "enum": "PayStatus", "at": "prisma/schema.prisma:20:3"},
@@ -2226,6 +2424,258 @@ fn an_honest_answer_may_be_no_outcome() {
     assert_eq!(
         verdict_of(&s, "p"),
         (Verdict::Violated, vec![5, 14]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+// Time and leases (#46): a lease on `Job.leasedAt` for 30 000 ms gives the
+// promises `job-lease/after-expiry` and `job-lease/fenced`, checked on an
+// abstract clock (`docs/model.md`, "Leases").
+
+/// `Job`: QUEUED, RUNNING, DONE (terminal); the tracked `Int` `token`, the
+/// time field `leasedAt`, and the lease `job-lease` on it.
+fn job(processes: Vec<Value>) -> Ir {
+    let promise = |kind: &str| {
+        json!({"name": format!("job-lease/{}", kind.replace('_', "-")), "entity": "Job",
+               "at": "anabasis.promises.ts:5:1",
+               "lease": {"field": "leasedAt", "ms": 30000, "kind": kind}})
+    };
+    let value = json!({
+        "ir": 6,
+        "entities": [{
+            "name": "Job",
+            "status": {"field": "status", "enum": "JobStatus", "at": "prisma/schema.prisma:20:3"},
+            "default": "QUEUED",
+            "terminal": ["DONE"],
+            "generated": ["id"],
+            "states": [
+                {"name": "QUEUED", "at": "prisma/schema.prisma:2:3"},
+                {"name": "RUNNING", "at": "prisma/schema.prisma:3:3"},
+                {"name": "DONE", "at": "prisma/schema.prisma:4:3"},
+            ],
+            "fields": [{"name": "token", "at": "prisma/schema.prisma:22:3"}],
+            "times": [{"name": "leasedAt", "at": "prisma/schema.prisma:21:3"}],
+        }],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": [promise("after_expiry"), promise("fenced")],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// Creates a queued job that nobody holds (`leasedAt` null).
+fn enqueue() -> Value {
+    process(
+        "Job.enqueue",
+        1,
+        vec![
+            json!({"op": "create", "entity": "Job", "status": {"default": true},
+                     "set": {"token": 0, "leasedAt": null}, "at": at(2)}),
+        ],
+    )
+}
+
+/// A write by id from `from`, taking the lease with the delivery's `attempt`
+/// as token; `fence` adds a filter on the token.
+fn take_write(from: &str, to: Option<&str>, fence: Option<&str>, line: u32) -> Value {
+    let mut w = json!({"op": "write", "entity": "Job", "row": {"id": "id"}, "where": {"in": [from]},
+                       "set": {"token": "attempt", "leasedAt": {"now": true}},
+                       "on_no_match": "throw", "at": at(line)});
+    if let Some(to) = to {
+        w["to"] = json!(to);
+    }
+    if let Some(v) = fence {
+        w["match"] = json!([{"field": "token", "op": "=", "value": v}]);
+    }
+    w
+}
+
+/// Takes a queued job, and ends: its run holds the lease no more, but the
+/// lease is still the job's.
+fn take() -> Value {
+    process(
+        "Job.take",
+        10,
+        vec![take_write("QUEUED", Some("RUNNING"), None, 11)],
+    )
+}
+
+/// A redelivery of a running job: reads it, refuses one that is not
+/// running; with `clock`, refuses while the lease runs; with `fence`, refuses an older delivery and writes only if
+/// the token is still the one it read.
+fn reclaim(clock: bool, fence: bool) -> Value {
+    let mut body = vec![
+        json!({"op": "read", "entity": "Job", "row": {"id": "id"}, "where": "any",
+               "bind": "j", "on_no_match": "throw", "at": at(21)}),
+        // Only a running job is taken over: a queued one is the first take's.
+        throw_if(json!({"status": "j", "not_in": ["RUNNING"]}), 23),
+    ];
+    if clock {
+        body.push(throw_if(
+            json!({"not": {"elapsed": "j.leasedAt", "ms": 30000}}),
+            22,
+        ));
+    }
+    if fence {
+        body.push(throw_if(cmp(json!("attempt"), "<=", json!("j.token")), 24));
+    }
+    body.push(take_write("RUNNING", None, fence.then_some("j.token"), 26));
+    process("Job.reclaim", 20, body)
+}
+
+/// Takes a queued job and finishes it in the same run; `fence` finishes only
+/// while the token is still the run's own.
+fn work(fence: bool) -> Value {
+    let mut finish = json!({"op": "write", "entity": "Job", "row": {"id": "id"},
+                            "where": {"in": ["RUNNING"]}, "to": "DONE", "on_no_match": "noop",
+                            "at": at(33)});
+    if fence {
+        finish["match"] = json!([{"field": "token", "op": "=", "value": "attempt"}]);
+    }
+    process(
+        "Job.work",
+        30,
+        vec![take_write("QUEUED", Some("RUNNING"), None, 31), finish],
+    )
+}
+
+/// Case 40's buggy takeover never reads the clock: it takes a lease that has
+/// not run out, held by a run that already ended (the lease outlives its
+/// run). Seen failing with the after-expiry event removed, and with the
+/// holder of a run that ends set to nobody.
+#[test]
+fn a_takeover_that_never_reads_the_clock_takes_a_live_lease() {
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), reclaim(false, false)]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![26]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Case 40's fixed takeover: the clock read right after the read says the
+/// lease ran out, and the write is fenced on the token read with it, so the
+/// stamp it overwrites is the one that ran out. Time passes between the read
+/// and the test for the stamp and the row alike. Seen failing (a false
+/// alarm) with the row left behind when the stamp read in the same step
+/// grows, and with a wait that holds whatever the stamp's level.
+#[test]
+fn a_fenced_takeover_after_the_wait_keeps_the_lease() {
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), reclaim(true, true)]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Testing the wait on the read is not enough: two redeliveries both read
+/// the expired lease, the first takes it, and the second overwrites a lease
+/// that just started. Seen failing with the holder not taken by a write of
+/// the clock.
+#[test]
+fn a_wait_tested_on_the_read_needs_a_fence() {
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), reclaim(true, false)]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![26]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Case 40's buggy finish asks only for a RUNNING job: a run whose lease a
+/// takeover took still writes DONE. The run's token in the finish's filter
+/// stops it. Seen failing with the fenced event removed, and with the run's
+/// record of its take reset after the step that took.
+#[test]
+fn a_finish_without_the_token_writes_after_losing_the_lease() {
+    let (report, buggy) = user_check(&job(vec![enqueue(), work(false), reclaim(true, true)]));
+    assert_eq!(
+        verdict_of(&buggy, "job-lease/fenced"),
+        (Verdict::Violated, vec![33]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, fixed) = user_check(&job(vec![enqueue(), work(true), reclaim(true, true)]));
+    assert_eq!(
+        verdict_of(&fixed, "job-lease/fenced"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A test of time the model does not follow is opaque: both branches. A
+/// takeover guarded only by one is a violation, never a silent pass.
+#[test]
+fn a_time_test_the_model_does_not_follow_guards_nothing() {
+    let mut opaque = reclaim(false, true);
+    opaque["body"]
+        .as_array_mut()
+        .expect("a body")
+        .insert(1, throw_if(json!("opaque"), 22));
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), opaque]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![26]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// An instant the extractor cannot read may be the clock: a takeover that
+/// writes one over a live lease, without reading the clock, takes it. Seen
+/// failing with the holder of an unreadable instant never this run.
+#[test]
+fn an_unreadable_instant_may_take_the_lease() {
+    let mut any = reclaim(false, false);
+    let body = any["body"].as_array_mut().expect("a body");
+    let last = body.len() - 1;
+    body[last]["set"]["leasedAt"] = json!("?");
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), any]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![26]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Code the extractor cannot follow may write the clock over a live lease,
+/// for the run it is in. Seen failing with havoc's holder never this run.
+#[test]
+fn code_the_extractor_cannot_follow_may_take_the_lease() {
+    let havoc = process(
+        "Job.sync",
+        40,
+        vec![json!({"op": "havoc", "entity": "Job", "at": at(41)})],
+    );
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), havoc]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![11, 41]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A write that touches nothing the model tracks still writes the row: a
+/// run that lost the lease and then writes it breaks `fenced`. Seen failing
+/// with such writes left out of the fenced model.
+#[test]
+fn a_write_of_nothing_tracked_after_losing_the_lease_is_not_fenced() {
+    let mut w = work(true);
+    w["body"][1] = json!({"op": "write", "entity": "Job", "row": {"id": "id"},
+                          "where": {"in": ["RUNNING"]}, "on_no_match": "noop", "at": at(33)});
+    let (report, summary) = user_check(&job(vec![enqueue(), w, reclaim(true, true)]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/fenced"),
+        (Verdict::Violated, vec![33]),
         "{}",
         check::report::render(&report)
     );
