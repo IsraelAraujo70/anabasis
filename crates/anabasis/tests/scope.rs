@@ -378,3 +378,24 @@ fn the_cli_reads_the_scope_from_anabasis_toml() {
         "{err}"
     );
 }
+
+/// A consumer an outbox feeds, kept while every entry point that writes
+/// its outbox is left out, would never run: an error, not a pass on no run.
+#[test]
+fn a_scope_that_starves_an_outbox_consumer_is_an_error() {
+    let ir = ir_of(&case("37-order-outbox-ship", "fixed"));
+    let starved = Scope {
+        include: vec![Pattern::Class("OrderPaidConsumer".into())],
+        exclude: vec![],
+    };
+    let err = starved.validate(&ir).expect_err("an error");
+    assert!(err.contains("OrderPaidConsumer.onOrderPaid"), "{err}");
+    let fed = Scope {
+        include: vec![
+            Pattern::Class("OrderPaidConsumer".into()),
+            Pattern::Method("OrdersController.markPaid".into()),
+        ],
+        exclude: vec![],
+    };
+    assert_eq!(fed.validate(&ir), Ok(()));
+}

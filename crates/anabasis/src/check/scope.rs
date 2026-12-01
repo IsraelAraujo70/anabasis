@@ -13,7 +13,7 @@ use std::fmt;
 
 use serde::Deserialize;
 
-use crate::ir::{Ir, Process, Trigger};
+use crate::ir::{Ir, Op, Process, Trigger};
 
 /// `include` and `exclude`, each a list of patterns. An entry point is in
 /// scope when some `include` pattern matches it (or `include` is empty)
@@ -125,6 +125,22 @@ impl Scope {
                 }
             }
         }
+        // A consumer an outbox feeds runs only for messages a create in
+        // scope wrote: with every writer of its outbox out of scope it never
+        // runs, and its promises would hold on no run of it.
+        for p in ir.processes.iter().filter(|p| self.admits(p)) {
+            let Some(d) = &p.delivery else { continue };
+            let fed = ir
+                .processes
+                .iter()
+                .any(|q| self.admits(q) && creates(&q.body, &d.entity));
+            if !fed {
+                return Err(format!(
+                    "anabasis.toml: [scope] keeps {}, which runs only for {} rows another entry point creates, and leaves out every entry point that creates one: it would never run; keep one in scope, or leave {} out too",
+                    p.id, d.entity, p.id
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -140,6 +156,18 @@ impl Scope {
             ..ir.clone()
         }
     }
+}
+
+/// Whether some statement in `ops` creates a row of `entity`.
+fn creates(ops: &[Op], entity: &str) -> bool {
+    ops.iter().any(|op| match op {
+        Op::Create { entity: e, .. } => e == entity,
+        Op::Transaction { body, .. } | Op::ForEach { body, .. } => creates(body, entity),
+        Op::If {
+            then, otherwise, ..
+        } => creates(then, entity) || creates(otherwise, entity),
+        _ => false,
+    })
 }
 
 /// Whether `text` matches `pat`, where `*` is any run of characters.

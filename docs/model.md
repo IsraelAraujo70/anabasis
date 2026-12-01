@@ -1216,7 +1216,9 @@ A pattern names entry points by `class`, by `method` (`Class.method`), by
 characters. An entry point is in scope when an `include` pattern matches it
 (or there is no `include`) and no `exclude` pattern does. A pattern that
 matches no entry point is an error: a typo in `include` would leave nothing
-in scope, and every promise would hold on nothing.
+in scope, and every promise would hold on nothing. So is a scope that keeps a
+consumer an outbox feeds and leaves out every entry point that creates its
+outbox rows: the consumer would never run.
 
 The scope is an assumption of the check, not a fact about the code: the IR
 keeps every process, and `extract` and `conform` ignore the scope. `check`
