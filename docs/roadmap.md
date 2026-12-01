@@ -458,6 +458,67 @@ neutral domain.
 Done when: every issue of the milestone is closed, the corpus stays at zero
 false alarms, and everystate and TLC agree on every model.
 
+#### Promises about a step and about history (#43)
+
+Status: done (IR v10; [how](model.md#steps-and-history)). Case 35 gives its
+verdicts on everystate and TLC, and its scenario's traces conform to their
+own twin's models.
+
+Two forms join `promise` in `anabasis.promises.ts`, typed by the
+`anabasis.d.ts` that `anabasis init` writes:
+
+```ts
+step<Job>('starts-only-from-the-queue', (before, after) =>
+  before.status === after.status || after.status !== JobStatus.RUNNING ||
+  ((before.status === JobStatus.QUEUED || before.status === JobStatus.RETRY) &&
+    !ever(before, (j) => j.status === JobStatus.CANCELLED)));
+promise<Job>('cancelled-never-done', (j) =>
+  j.status !== JobStatus.DONE || !ever(j, (past) => past.status === JobStatus.CANCELLED));
+```
+
+Acceptance:
+
+- `step<Row>(name, (before, after) => ...)` is checked on every step
+  that changes the committed row: `before` is the committed row before it,
+  `after` the committed row after it (a transaction is one step, at its
+  commit). Creating the row is not a step, and neither is a write that
+  changes nothing the promise's model holds, so a step promise must hold
+  when the row is the same before and after: the promises file refuses one
+  that may not, at its line (found by the cross-review: `after.version >
+  before.version` passed while a write of the status alone broke it). A
+  violation is at the step's statement.
+- `ever(row, (r) => e)` holds when `e` held on the committed row at some moment
+  since it was created, the present included; in a step, up to `before`. An
+  `ever` inside another is about the moments up to the one the outer looks
+  at, so "never came back to Y" is
+  `!(r.status === Y && ever(r, (p) => p.status !== Y && ever(p, (q) => q.status === Y)))`.
+  `e` is the same subset as a promise (status, `Int` fields, literals, `&&`,
+  `||`, `!`).
+- The model gets one boolean per distinct `ever`, per row, committed like
+  the status, and only in the model of a promise that uses it. A row nothing
+  creates starts with any history that agrees with its row (its past is
+  unknown), so a history promise cannot pass on a past the model made up.
+- A field a kept write's filter tests (`where: { cancellations: 0 }`) joins
+  the promise's model even when the promise does not name it, with the
+  writes of that field, until the set closes (backward slicing, step 2 of
+  [`plan.md`](plan.md#how-it-decides-what-matters)). Without it the fixed
+  twin of case 35 is a false alarm.
+- Anything else in a `step` or an `ever` (a call, a row from outside the
+  `ever` callback inside it) is an error at its file:line.
+- Corpus case `35-job-step-history`: the buggy twin breaks both promises
+  (at `start` and at `finish`, after cancel, the worker's stop report and a
+  retry that asks only for FAILED); the fixed twin, whose retry also asks
+  for no cancel, passes both; the same verdicts and state counts on
+  everystate and TLC; the scenario shows the path on Postgres, each twin's
+  trace conforms to its own models, and the buggy trace leaves the fixed
+  twin's model.
+- Every rule above has a hand-written-IR test in `tests/model.rs`, seen
+  failing with the rule mutated: `ever` remembers a status the row left, a
+  filter that decides a kept write joins the slice, `ever` in a step stops
+  before it, a create is not a step, the history is the committed rows, a
+  row nothing creates may have any past, `ever` nests, code the extractor
+  cannot follow may pass through any row.
+
 #### `Decimal` fields (#38)
 
 Status: in review (IR v9).
