@@ -8,8 +8,8 @@
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, CallExpression, Expression, FormalParameters, ObjectMethodKind, ObjectPropertyKind,
-    PropertyKey, ThisExpression, UnaryOperator,
+    Argument, BindingPattern, CallExpression, Expression, FormalParameters, ObjectMethodKind,
+    ObjectPropertyKind, PropertyKey, ThisExpression, UnaryOperator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{NodeId, Semantic, SymbolId};
@@ -56,11 +56,14 @@ const MUTATING_METHODS: [&str; 14] = [
 ];
 
 impl<'a> Extractor<'_, 'a> {
-    /// The object or array bound to `symbol` may be changed or aliased. A
-    /// `deep` value (one holding objects or arrays) also escapes through any
-    /// copy or element that exposes what it holds. Importers of an exported
-    /// binding count as references.
-    pub(crate) fn escapes(&self, file: FileId, symbol: SymbolId, deep: bool) -> bool {
+    /// The object or array bound to `symbol` may be changed or aliased.
+    /// `nest` is how many levels of objects or arrays the value has (1 for
+    /// an array of strings, 2 for an object of such arrays): each property
+    /// read goes one level down, a primitive cannot be changed, and a value
+    /// holding containers also escapes through any copy or element that
+    /// exposes what it holds. Importers of an exported binding count as
+    /// references.
+    pub(crate) fn escapes(&self, file: FileId, symbol: SymbolId, nest: u32) -> bool {
         // A direct `eval` reaches every binding in scope without naming it.
         if calls_eval(self.p, file) {
             return true;
@@ -69,7 +72,7 @@ impl<'a> Extractor<'_, 'a> {
         let here = semantic
             .scoping()
             .get_resolved_references(symbol)
-            .any(|r| r.is_write() || value_escapes(self.p, semantic, r.node_id(), deep, 0));
+            .any(|r| r.is_write() || value_escapes(self.p, semantic, r.node_id(), nest, 0));
         if here {
             return true;
         }
@@ -100,11 +103,15 @@ impl<'a> Extractor<'_, 'a> {
                 if !names.iter().any(|n| n.as_str() == imported) {
                     continue;
                 }
+                // A direct `eval` in the importer reaches the import too.
+                if calls_eval(self.p, other) {
+                    return true;
+                }
                 let sem = &source.semantic;
                 if sem
                     .scoping()
                     .get_resolved_references(*local)
-                    .any(|r| r.is_write() || value_escapes(self.p, sem, r.node_id(), deep, 0))
+                    .any(|r| r.is_write() || value_escapes(self.p, sem, r.node_id(), nest, 0))
                 {
                     return true;
                 }
@@ -137,16 +144,15 @@ impl<'a> Extractor<'_, 'a> {
 
 /// Whether the value produced at `node` can be changed or aliased by what
 /// uses it.
-fn value_escapes(
-    p: &Project<'_>,
-    sem: &Semantic<'_>,
-    node: NodeId,
-    deep: bool,
-    depth: u32,
-) -> bool {
+fn value_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, nest: u32, depth: u32) -> bool {
     if depth > 32 {
         return true;
     }
+    // A primitive handed on cannot be changed through the copy.
+    if nest == 0 {
+        return false;
+    }
+    let deep = nest >= 2;
     let nodes = sem.nodes();
     let span = nodes.kind(node).span();
     let parent = nodes.parent_id(node);
@@ -161,25 +167,25 @@ fn value_escapes(
         | AstKind::TSTypeAssertion(_)
         | AstKind::AwaitExpression(_)
         | AstKind::ChainExpression(_)
-        | AstKind::LogicalExpression(_) => value_escapes(p, sem, parent, deep, depth + 1),
+        | AstKind::LogicalExpression(_) => value_escapes(p, sem, parent, nest, depth + 1),
         AstKind::ConditionalExpression(c) => {
-            c.test.span() != span && value_escapes(p, sem, parent, deep, depth + 1)
+            c.test.span() != span && value_escapes(p, sem, parent, nest, depth + 1)
         }
         AstKind::SequenceExpression(s) => {
             s.expressions.last().is_some_and(|e| e.span() == span)
-                && value_escapes(p, sem, parent, deep, depth + 1)
+                && value_escapes(p, sem, parent, nest, depth + 1)
         }
         AstKind::StaticMemberExpression(m) => {
-            m.object.span() == span && member_escapes(p, sem, parent, deep, depth + 1)
+            m.object.span() == span && member_escapes(p, sem, parent, nest, depth + 1)
         }
         AstKind::ComputedMemberExpression(m) => {
-            m.object.span() == span && member_escapes(p, sem, parent, deep, depth + 1)
+            m.object.span() == span && member_escapes(p, sem, parent, nest, depth + 1)
         }
-        AstKind::PrivateFieldExpression(_) => member_escapes(p, sem, parent, deep, depth + 1),
+        AstKind::PrivateFieldExpression(_) => member_escapes(p, sem, parent, nest, depth + 1),
         AstKind::CallExpression(c) => {
             c.callee.span() != span
                 && !safe_call(p, c)
-                && !kept_by_callee(p, sem, c, span, deep, depth)
+                && !kept_by_callee(p, sem, c, span, nest, depth)
         }
         AstKind::ObjectProperty(prop) => {
             prop.value.span() == span
@@ -196,6 +202,39 @@ fn value_escapes(
         }
         // Iterating hands out the elements.
         AstKind::ForOfStatement(_) | AstKind::ForInStatement(_) => deep,
+        // `const next = TABLE[key]`: an alias, as safe as what its own
+        // references do with it.
+        AstKind::VariableDeclarator(d) if d.init.as_ref().is_some_and(|i| i.span() == span) => {
+            // `const next = T[k]` is an alias of the value; `const { a } =
+            // T[k]` and `const [a] = T[k]` copy its properties, one level
+            // down. Each is as safe as what its own references do with it.
+            let (symbols, nest) = match &d.id {
+                BindingPattern::BindingIdentifier(id) => (vec![id.symbol_id.get()], nest),
+                BindingPattern::ObjectPattern(o) if o.rest.is_none() => (
+                    o.properties
+                        .iter()
+                        .map(|prop| pattern_symbol(&prop.value))
+                        .collect(),
+                    nest.saturating_sub(1),
+                ),
+                BindingPattern::ArrayPattern(a) if a.rest.is_none() => (
+                    // A hole binds nothing.
+                    a.elements.iter().flatten().map(pattern_symbol).collect(),
+                    nest.saturating_sub(1),
+                ),
+                _ => return true,
+            };
+            let scoping = sem.scoping();
+            symbols.into_iter().any(|symbol| match symbol {
+                // A nested pattern, or a module-level alias, which may be
+                // exported: importers are not followed from here.
+                None => true,
+                Some(alias) if scoping.symbol_scope_id(alias) == scoping.root_scope_id() => true,
+                Some(alias) => scoping
+                    .get_resolved_references(alias)
+                    .any(|r| r.is_write() || value_escapes(p, sem, r.node_id(), nest, depth + 1)),
+            })
+        }
         AstKind::TemplateLiteral(_) => matches!(
             nodes.kind(nodes.parent_id(parent)),
             AstKind::TaggedTemplateExpression(_)
@@ -221,44 +260,49 @@ fn member_escapes(
     p: &Project<'_>,
     sem: &Semantic<'_>,
     node: NodeId,
-    deep: bool,
+    nest: u32,
     depth: u32,
 ) -> bool {
     if member_written(sem, node, depth) {
         return true;
     }
+    let deep = nest >= 2;
     let nodes = sem.nodes();
     let span = nodes.kind(node).span();
     let parent = nodes.parent_id(node);
     match nodes.kind(parent) {
-        // Calling a method that does not change the value; on a deep value,
-        // only one that hands nothing out. A method that calls back with
-        // the value (`forEach((x, i, all) => ...)`) hands it to the callback,
-        // and a method picked at run time may be any of them.
+        // A method that calls back with the value (`forEach((x, i, all) =>
+        // ...)`) hands it to the callback, and a method picked at run time
+        // may be any of them. Any other method may change the value or hand
+        // it out (`valueOf()` returns it, `__defineGetter__` changes a
+        // property) unless it is one that only reads it (on a deep value,
+        // and hands out no copy of what it holds), or a project function
+        // that never reads `this`.
         AstKind::CallExpression(c) if c.callee.span() == span => {
-            let hands_to_callback = match nodes.kind(node) {
+            let (hands_to_callback, reads_only) = match nodes.kind(node) {
                 AstKind::StaticMemberExpression(m) => {
-                    CALLBACK_METHODS.contains(&m.property.name.as_str())
-                }
-                _ => true,
-            };
-            hands_to_callback
-                || deep
-                    && !matches!(
-                        nodes.kind(node),
-                        AstKind::StaticMemberExpression(m)
-                            if matches!(m.property.name.as_str(), "includes" | "indexOf" | "lastIndexOf" | "has" | "join")
+                    let name = m.property.name.as_str();
+                    (
+                        CALLBACK_METHODS.contains(&name),
+                        matches!(
+                            name,
+                            "includes" | "indexOf" | "lastIndexOf" | "has" | "join"
+                        ) || (!deep && matches!(name, "at" | "slice" | "toString")),
                     )
-                    && !callee_ignores_this(p, sem, c)
+                }
+                _ => (true, false),
+            };
+            hands_to_callback || !reads_only && !callee_ignores_this(p, sem, c)
         }
         AstKind::StaticMemberExpression(m) if m.object.span() == span => {
-            member_escapes(p, sem, parent, deep, depth + 1)
+            member_escapes(p, sem, parent, nest.saturating_sub(1), depth + 1)
         }
         AstKind::ComputedMemberExpression(m) if m.object.span() == span => {
-            member_escapes(p, sem, parent, deep, depth + 1)
+            member_escapes(p, sem, parent, nest.saturating_sub(1), depth + 1)
         }
-        // A nested object handed on can be changed through the alias.
-        _ => value_escapes(p, sem, node, deep, depth + 1),
+        // A nested object handed on can be changed through the alias; the
+        // property read is one level down.
+        _ => value_escapes(p, sem, node, nest.saturating_sub(1), depth + 1),
     }
 }
 
@@ -351,6 +395,16 @@ fn safe_call(p: &Project<'_>, call: &CallExpression<'_>) -> bool {
                 || (m.object.is_specific_id("JSON") && name == "stringify")
         }
         _ => false,
+    }
+}
+
+/// The symbol a pattern binds, when it is a plain name (with or without a
+/// default); `None` for a nested pattern.
+fn pattern_symbol(pattern: &BindingPattern<'_>) -> Option<SymbolId> {
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => id.symbol_id.get(),
+        BindingPattern::AssignmentPattern(a) => pattern_symbol(&a.left),
+        _ => None,
     }
 }
 
@@ -669,7 +723,7 @@ fn kept_by_callee(
     sem: &Semantic<'_>,
     call: &CallExpression<'_>,
     span: oxc_span::Span,
-    deep: bool,
+    nest: u32,
     depth: u32,
 ) -> bool {
     let Some(file) = file_of(p, sem) else {
@@ -702,7 +756,7 @@ fn kept_by_callee(
     !callee_sem
         .scoping()
         .get_resolved_references(param)
-        .any(|r| r.is_write() || value_escapes(p, callee_sem, r.node_id(), deep, depth + 1))
+        .any(|r| r.is_write() || value_escapes(p, callee_sem, r.node_id(), nest, depth + 1))
 }
 
 /// A method call on the value runs a project function that never reads

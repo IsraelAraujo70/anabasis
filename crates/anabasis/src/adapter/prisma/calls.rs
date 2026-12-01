@@ -198,7 +198,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     ) -> Value<'a> {
         self.visited.insert((self.file(), call.span.start));
         let args = self.eval_args(&call.arguments);
-        let arg = args.first().cloned().unwrap_or(Value::Undefined);
+        let arg = args.first().map_or(Value::Undefined, omit_missing);
         let opts = match &arg {
             Value::Object(o) => Some(o.clone()),
             _ => None,
@@ -236,6 +236,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .take()
                     .unwrap_or_else(|| lower_first(&name));
                 let bind = self.new_bind(BindKind::Read, Some(entity), Some(base), None);
+                self.binds[bind].whole_row = whole_row(&arg);
                 let on_no_match = if method.ends_with("OrThrow") {
                     OnNoMatch::Throw
                 } else {
@@ -265,6 +266,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .take()
                     .unwrap_or_else(|| lower_first(&name));
                 let bind = self.new_bind(BindKind::ReadMany, Some(entity), Some(base), None);
+                self.binds[bind].whole_row = whole_row(&arg);
                 self.emit(IOp::ReadMany {
                     entity,
                     filter,
@@ -1330,5 +1332,46 @@ impl<'p, 'a> Extractor<'p, 'a> {
             })));
         }
         None
+    }
+}
+
+/// A read with no `select` or `omit`: its rows carry every field.
+fn whole_row(arg: &Value<'_>) -> bool {
+    match arg {
+        Value::Undefined => true,
+        Value::Object(o) if !o.opaque => {
+            matches!(o.get("select"), Value::Undefined) && matches!(o.get("omit"), Value::Undefined)
+        }
+        _ => false,
+    }
+}
+
+/// A Prisma argument with every `Missing` value as `undefined`: Prisma omits
+/// a field set to `undefined`, and rejects one set to a function or object,
+/// which fails the statement (a failure the model already has).
+fn omit_missing<'a>(v: &Value<'a>) -> Value<'a> {
+    fn has_missing(v: &Value<'_>) -> bool {
+        match v {
+            Value::Missing => true,
+            Value::Object(o) => o.props.iter().any(|(_, v)| has_missing(v)),
+            Value::Array(items) => items.iter().any(has_missing),
+            _ => false,
+        }
+    }
+    if !has_missing(v) {
+        return v.clone();
+    }
+    match v {
+        Value::Missing => Value::Undefined,
+        Value::Object(o) => Value::Object(Rc::new(crate::extract::value::Obj {
+            props: o
+                .props
+                .iter()
+                .map(|(k, v)| (k.clone(), omit_missing(v)))
+                .collect(),
+            opaque: o.opaque,
+        })),
+        Value::Array(items) => Value::Array(Rc::new(items.iter().map(omit_missing).collect())),
+        other => other.clone(),
     }
 }
