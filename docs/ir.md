@@ -94,8 +94,9 @@ active. The IR carries what relates rows, and only that.
 1. **`relations` on an entity**: its foreign keys to other entities, `{
    "field", "entity", "references", "optional", "at" }` (from Prisma's
    `@relation(fields: [...], references: [...])`, single-field ones;
-   `optional`, left out when false, for a key that may be null). Left out
-   when empty.
+   `optional`, left out when false, for a key that may be null). Only the
+   entities a promise names a foreign key of, and the related ones below,
+   list them; left out when empty.
 2. **Which models are entities.** Besides models with a status enum and
    models a promise names, the models a relation a promise names points at,
    and, from those, the models their own relations point at (a seat's show):
@@ -469,7 +470,9 @@ Every operation also has `at`, and `via` when it was inlined.
 - `for_each` runs its body any number of times, zero included; with a `source`,
   an element that is the tracked row matched the `read_many`'s `where` when it
   ran. `break` and `continue` end an iteration, which "any number of times"
-  already covers.
+  already covers; with a label (`break outer`, also through `a: b:`), they end
+  an iteration of the loop the label names, or leave the labeled block; a
+  plain `break` passes labeled blocks by.
 - `key` is `"unknown"` or `{ "fn": <function or null>, "parts": [...] }`: the
   parts concatenated, inside the function the database adapter found around
   them (`hashtext` in Postgres; compared, never evaluated), a
@@ -511,6 +514,45 @@ merged, and one `"opaque"` stands for all of them in an `and` or `or`. A
 status test on a read that found no row sees no status: `in` is false and
 `not_in` true (in the code, `order?.status !== X` is true; without `?.` the
 access throws, which ends the same way for the guard).
+
+### Constant tables
+
+A module-level object whose values are plain data (strings, numbers,
+booleans, and arrays and objects of them) and that nothing changes, directly,
+through a local alias or a destructured copy of one of its parts, through
+a callback that receives one (`forEach`, `map`), through any method that
+does more than read it (`valueOf()` hands it out, `__defineGetter__` changes
+it), or through a direct `eval` in a file that imports it, is a table (a module-level alias may be
+exported, so it counts as a change): `OUTCOME_STATUS`,
+`NEXT_STEPS`. An index by a literal or an enum member folds to that key's
+value. An index by a name the IR does not hold (an input, a field of a read)
+splits the rest of the enclosing block on the key: one opaque `if` per key of
+the table, at the index, each branch running the rest of the block with
+every lookup by that same name folded to the key's value. Two tables indexed
+by the same name stay tied, and so does a later test of what they returned.
+A TypeScript type is no promise at run time, so one more branch takes a key
+the table lacks. There the lookup is `undefined`, or a member of
+`Object.prototype` when the key is `constructor` or `toString`: never one of
+the table's values, but not surely `undefined` either, so a test against
+`undefined` is opaque, and reading a property of it may throw (unless
+through `?.`). Prisma leaves a field set to `undefined` alone (that
+write has no `to`) and rejects a function, which fails the statement, a
+failure the model already has. Only a key the database guarantees goes
+without that branch: a required status, or a required enum field, of a read
+with no `select` or `omit`, whose every value the table has. A default
+(`status = X` in a parameter or a destructuring) takes such a lookup as
+either the default or not; on any value that may be `undefined` (an input
+too), what evaluating the default runs is under an opaque `if`. A binding that outlives the split block (a
+`var`) is afterwards any of the values the branches left it.
+
+On the way, an equality of two constants (`"DONE" === "DONE"`, `undefined
+=== "DONE"`) is decided, and an `if` or `?:` on it runs one side only; a
+`for ... of` over a constant array runs its body once per element; after
+an iteration that may `break` or `continue`, the rest of the loop is under an
+opaque `if` (it may run or not: more runs than the code has, never fewer). Splits nest at most three deep, on tables of at most sixteen keys,
+and an unrolled array has at most sixteen elements; past that, or on a
+table the extractor does not trust, the lookup is an unknown value, with the
+`uncovered` entry that brings.
 
 ## What is in the IR
 

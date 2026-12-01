@@ -32,6 +32,30 @@ a change to a format's version is always listed here, under **Formats**.
 - The report says where the states grew.
 - Corpus case `28-booking-seats`.
 
+### v1.x, constant lookup tables (#75; issue #44)
+
+No format changes: the IR stays at its version, the split uses opaque `if`s.
+
+**Added**
+
+- A module-level table of plain data (`OUTCOME_STATUS[outcome]`,
+  `NEXT_STEPS[step.type]`) indexed by a value the IR does not hold splits
+  the rest of the block on the key, so two lookups by the same key, and a
+  later test of what they returned, stay tied. A key the table may lack gets
+  its own branch (`undefined`, or an `Object.prototype` member). See
+  [`ir.md`](docs/ir.md#constant-tables). Corpus case `36-workflow-plan`.
+- Equality of two constants is decided, and `for ... of` over a constant
+  array is unrolled.
+
+**Fixed**
+
+- `break` and `continue` with a label reach the loop or block the label
+  names; a plain `break` passes labeled blocks by.
+- A default (`x = f()` in a parameter or a destructuring) runs, under an
+  opaque `if`, on any value that may be `undefined`, an input included.
+- An array a callback receives (`forEach`, `map`) may be changed by it:
+  objects passed that way are no longer trusted.
+
 ### v1.x, the precision pack (#36)
 
 **Formats**

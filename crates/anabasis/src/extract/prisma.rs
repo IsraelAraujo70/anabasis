@@ -245,7 +245,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     ) -> Value<'a> {
         self.visited.insert((self.file(), call.span.start));
         let args = self.eval_args(&call.arguments);
-        let arg = args.first().cloned().unwrap_or(Value::Undefined);
+        let arg = args
+            .first()
+            .map_or(Value::Undefined, super::lookup::omit_missing);
         let opts = match &arg {
             Value::Object(o) => Some(o.clone()),
             _ => None,
@@ -302,6 +304,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .take()
                     .unwrap_or_else(|| super::interp::lower_first(&name));
                 let bind = self.new_bind(BindKind::Read, Some(entity), Some(base), None);
+                self.binds[bind].whole_row = whole_row(&arg);
                 let on_no_match = if method.ends_with("OrThrow") {
                     OnNoMatch::Throw
                 } else {
@@ -333,6 +336,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .take()
                     .unwrap_or_else(|| super::interp::lower_first(&name));
                 let bind = self.new_bind(BindKind::ReadMany, Some(entity), Some(base), None);
+                self.binds[bind].whole_row = whole_row(&arg);
                 self.emit(IOp::ReadMany {
                     entity,
                     filter,
@@ -1425,5 +1429,16 @@ pub(crate) fn name_of(v: &Value<'_>) -> Option<Name> {
     match v {
         Value::Name(n) => Some(n.clone()),
         _ => None,
+    }
+}
+
+/// A read with no `select` or `omit`: its rows carry every field.
+fn whole_row(arg: &Value<'_>) -> bool {
+    match arg {
+        Value::Undefined => true,
+        Value::Object(o) if !o.opaque => {
+            matches!(o.get("select"), Value::Undefined) && matches!(o.get("omit"), Value::Undefined)
+        }
+        _ => false,
     }
 }
