@@ -1,4 +1,4 @@
-# IR, version 5
+# IR, version 6
 
 The version is the `ir` field; when it goes up is in
 [`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
@@ -85,6 +85,42 @@ part each adapter supplies.
    recognized.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
+
+## What changed from v5, and why
+
+Leases (#46): a worker that writes the time it took a row owns it for a
+while, and a later write must not take it over before then. The IR carries
+time only where a lease names it, as it carries numbers only where a
+promise names them.
+
+1. **`times` on every entity**: the `DateTime` fields a lease names, in
+   schema order (left out when empty). An entity a lease names also lists
+   every required integer field in `fields`: the filters that fence a
+   takeover compare them, and the promise does not name them.
+2. **Every write of an entity a lease names** is in the IR, a `write` with
+   no `to` and no `set` when it touches no tracked field: a run that lost
+   the lease must not write the row at all. An `@updatedAt` field a lease
+   names is set to `{"now": true}` by every create and write that does not
+   set it.
+3. **The clock in `set`.** A `create` or `write` sets a time field to
+   `{"now": true}` (the instant the clock gives when the statement runs, from
+   `new Date()` or `Date.now()`), to `null` (no instant), or to `"?"` (any
+   instant, with an `uncovered` entry).
+4. **`elapsed` conditions.** `{"elapsed": "<read>.<field>", "ms": n}`: at
+   least `n` milliseconds have passed since the instant a time field of a
+   read holds, by a clock read after the last statement before the test. It
+   is how `Date.now() < job.leasedAt.getTime() + LEASE_MS` reads (negated),
+   in any arrangement of `+`, `-`, `<`, `<=`, `>`, `>=`, `getTime()`,
+   `valueOf()`, unary `+`, `new Date(...)` and `?? 0` (a `Date` plus a number
+   is a string, and `stamp?.getTime()` with no `?? 0` may be NaN: both
+   opaque). A field that holds no
+   instant counts as long ago, as JavaScript's `null` (and `?? 0`) does in a
+   comparison. Any other comparison of times is `"opaque"`, with an
+   `uncovered` entry.
+5. **Lease promises.** A promise holds either `holds` or `lease`: `{"field",
+   "ms", "kind"}`, `kind` `after_expiry` or `fenced`. `lease<Job>('job-lease',
+   (j) => j.leasedAt, LEASE_MS)` gives two of them, `job-lease/after-expiry`
+   and `job-lease/fenced` ([model.md](model.md#leases)).
 
 ## What changed from v4, and why
 
@@ -224,7 +260,9 @@ values in order with their locations; `default` is the state a create gets
 when it names none (or `null`); `terminal` comes from `anabasis.toml`;
 `generated` lists the unique fields no run can know before a create made the
 row (see "What changed from v1"), in schema order; `fields` lists the integer
-fields some promise names, in schema order (left out when empty).
+fields some promise names (and every required one of an entity a lease
+names), in schema order (left out when empty); `times` lists the time fields
+a lease names, in schema order (left out when empty).
 
 **Promise**: `{ "name", "entity", "at", "holds" }`, from
 `anabasis.promises.ts`. `holds` is `{"cmp": [a, op, b]}`, `{"not": e}`,
@@ -239,6 +277,9 @@ outcomes (`null`: nothing yet).
 `entity`, at any moment, ending in one of `outcomes`, decided once. With
 `honest`, its answers and callbacks say only what it already did; without
 it, they may say anything. Left out when there is none.
+
+A promise may also be `{ "name", "entity", "at", "lease" }`: `lease` is
+`{"field": <time field>, "ms": <length>, "kind": "after_expiry" | "fenced"}`.
 
 **Process**: an entry point that can run at any time, any number of times, with
 any input, with up to N instances at once. `id` is `Class.method`. `trigger`
@@ -312,7 +353,10 @@ Every operation also has `at`, and `via` when it was inlined.
   what the statement says, else the schema's integer default, else `"?"`. On
   a `write` it gives each tracked field the write touches a value,
   `{"add": v}` or `{"sub": v}`; anything else, and anything the extractor
-  cannot evaluate, is `"?"`, with an `uncovered` entry.
+  cannot evaluate, is `"?"`, with an `uncovered` entry. A time field is set to
+  `{"now": true}`, `null` or `"?"` (on a `create`: what the statement says,
+  else `{"now": true}` for `@default(now())`, `null` for an optional field
+  with no default, else `"?"`).
 - `match` is what the write's filter says about tracked fields:
   `[{"field", "op", "value"}]`, all of which the row must satisfy; a
   comparison left out only matches more rows.
@@ -355,6 +399,7 @@ is named after its source (`due[]`).
 branches are possible), `{ "status": <bind>, "in" | "not_in": [...] }`,
 `{ "matched": <bind> }` (the read found its row, or the write matched one),
 `{ "cmp": [a, op, b] }` (two values, never two literals, compare so),
+`{ "elapsed": <read>.<time field>, "ms": n }` (see "What changed from v5"),
 `{ "outcome": <name>, "in" | "not_in": [...] }` (an `ask` answer or a
 callback's outcome input is one of those outcomes; `null` is no answer), or
 `and` / `or` / `not` of those. A test of what a provider said is a condition
@@ -400,6 +445,9 @@ cannot map, and another adapter lists its own.
 |---|---|
 | `data` the extractor cannot see into, a status it cannot evaluate | `write`/`create` of `"unknown"` |
 | a value of a tracked field it cannot evaluate (arithmetic, a call, `multiply`, a spread) | that field set to `"?"` |
+| a `Date` changed in place anywhere in the project (`setTime`, `setHours`, ...): no instant the code holds is trusted | every comparison of times `"opaque"`, every written instant `"?"` |
+| an instant written into a lease's time field that is not the clock or `null` (a value from the request, `new Date(Date.now() + n)`) | that field set to `"?"` |
+| a comparison of times other than the clock against one time field of a read plus a constant (two fields, a time from the request, equality, scaling), or with a clock read before a statement that runs before the comparison (in a loop, before the iteration) | `"opaque"` |
 | raw SQL `UPDATE` on a tracked table | `write` of `"unknown"` to `"*"`, every tracked field `"?"` |
 | other raw SQL writes, SQL built at run time or from fragments (`Prisma.raw`, `Prisma.join`), `CALL`/`DO` | `havoc` |
 | a model or method picked at run time (`prisma[model]`, `prisma.order[method]`) | `havoc` |
@@ -473,6 +521,8 @@ the database work they reach is `uncovered`.
 | a `model` with a field `status` typed by an `enum` | an entity; `status` names the field and the enum, `states` its values, `default` its `@default` |
 | a `model` a user promise names | an entity (with `status: null` when it has no status enum) |
 | `Int` fields a user promise names | `fields` |
+| a `DateTime` field a lease names | `times`; every required `Int` field of its model in `fields` |
+| `new Date()`, `Date.now()`, `getTime()` of a field in `times` | the clock and a stamp, in `set` (`{"now": true}`) and `elapsed` |
 | `@id` / `@unique` fields with `@default(uuid())`, `cuid()`, `nanoid()` or `ulid()` that no create sets | `generated` (not `autoincrement()` or `sequence()`, whose next value anyone can guess) |
 | `create`, the `create` part of `upsert` | `create`; `set` from `data`, else an integer `@default`, else `"?"` |
 | `findUnique(OrThrow)`, `findFirst(OrThrow)` | `read` (`on_no_match`: `throw` for the `OrThrow` forms, else `noop`) |
@@ -526,7 +576,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 5,
+  "ir": 6,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -633,7 +683,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 5,
+  "ir": 6,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],
@@ -799,3 +849,8 @@ Most of these are limits of the v1 adapters, not of the IR.
 - Raw SQL is read for locks and written tables only; a stored function that
   writes a tracked table behind a `SELECT` is not seen.
 - The batch form `$transaction([...])` becomes `havoc`.
+- Time enters only through a lease's field. A write's filter on it
+  (`leasedAt: { lt: cutoff }`) is dropped, which only matches more rows, so
+  a takeover fenced only by such a filter is not seen as waiting. A read's
+  time field is tracked only from a `read`, not from an element of a
+  `findMany` (a test on that is opaque in the model).
