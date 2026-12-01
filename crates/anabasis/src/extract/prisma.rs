@@ -278,7 +278,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 // return nothing although a row matches.
                 let plain = match &arg {
                     Value::Object(o) if !o.opaque => o.props.iter().all(|(k, _)| {
-                        matches!(k.as_str(), "where" | "select" | "include" | "omit" | "orderBy")
+                        matches!(
+                            k.as_str(),
+                            "where" | "select" | "include" | "omit" | "orderBy"
+                        )
                     }),
                     _ => false,
                 };
@@ -638,7 +641,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Object(r) if !r.opaque && r.props.len() == 1 => {
                     // `connect` by the id the foreign key references.
                     let id = match r.get("connect") {
-                        Value::Object(c) if !c.opaque && c.props.len() == 1 && c.props[0].0 == "id" => {
+                        Value::Object(c)
+                            if !c.opaque && c.props.len() == 1 && c.props[0].0 == "id" =>
+                        {
                             Some(c.props[0].1.clone())
                         }
                         _ => None,

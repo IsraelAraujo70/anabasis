@@ -336,7 +336,8 @@ fn check_row(
     };
     let entity = slice.entity();
     let declared = slice.values().unwrap_or(opts.values);
-    let compile = |instances, values| model::compile(slice.ir(), entity, instances, values, target, 1);
+    let compile =
+        |instances, values| model::compile(slice.ir(), entity, instances, values, target, 1);
     let first = compile(slice.instances(), declared);
     let cx = Context {
         events,

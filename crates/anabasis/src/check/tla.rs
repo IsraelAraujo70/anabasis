@@ -16,9 +16,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use super::model::{
-    ABSENT, Action, FOUND, FieldKind, Heard, KNOWN, Micro, Model, NExpr, NO_ROW, NO_SLOT,
-    NOT_YET, NOTHING, NUpdate, OTHER_OUTCOME, Outcome, PCond, Proc, Stamp, StmtKind, TOOK, UNKNOWN,
-    Vals,
+    ABSENT, Action, FOUND, FieldKind, Heard, KNOWN, Micro, Model, NExpr, NO_ROW, NO_SLOT, NOT_YET,
+    NOTHING, NUpdate, OTHER_OUTCOME, Outcome, PCond, Proc, Stamp, StmtKind, TOOK, UNKNOWN, Vals,
 };
 use crate::ir::{CmpOp, Expr, LeaseKind, Term};
 
@@ -738,9 +737,17 @@ fn spec_with(model: &Model, observe: bool) -> String {
                 .nums
                 .iter()
                 .map(|f| format!("{f} |-> 0"))
-                .chain(model.refs.iter().map(|f| format!("{f} |-> {}", string(NO_SLOT))))
+                .chain(
+                    model
+                        .refs
+                        .iter()
+                        .map(|f| format!("{f} |-> {}", string(NO_SLOT))),
+                )
                 .collect();
-            init.push(format!("vals = {}", per_row(&format!("[{}]", zero.join(", ")))));
+            init.push(format!(
+                "vals = {}",
+                per_row(&format!("[{}]", zero.join(", ")))
+            ));
         } else {
             let any: Vec<String> = model
                 .nums
@@ -748,7 +755,10 @@ fn spec_with(model: &Model, observe: bool) -> String {
                 .map(|f| format!("{f} : Values"))
                 .chain(model.refs.iter().map(|f| format!("{f} : Ids")))
                 .collect();
-            init.push(format!("vals \\in {}", row_set(&format!("[{}]", any.join(", ")))));
+            init.push(format!(
+                "vals \\in {}",
+                row_set(&format!("[{}]", any.join(", ")))
+            ));
         }
     }
     if has_did(model) {
@@ -1124,7 +1134,11 @@ impl Ssa {
 
 /// The domain a tracked field (index into `Model::tracked`) takes values in.
 fn field_dom(model: &Model, i: usize) -> &'static str {
-    if i >= model.nums.len() { "Ids" } else { "Values" }
+    if i >= model.nums.len() {
+        "Ids"
+    } else {
+        "Values"
+    }
 }
 
 /// A comparison of the model as a TLA+ expression, on the local record `l`.
@@ -1334,27 +1348,53 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                         e
                     }
                 };
-                let x = |v: &str| if model.multi() { format!("{v}[x]") } else { v.to_owned() };
+                let x = |v: &str| {
+                    if model.multi() {
+                        format!("{v}[x]")
+                    } else {
+                        v.to_owned()
+                    }
+                };
                 if *commit {
                     s.cm = s.bind(
                         "cm",
-                        each(format!("IF {} = me THEN {} ELSE {}", x(&rl), x(&st), x(&cm))),
+                        each(format!(
+                            "IF {} = me THEN {} ELSE {}",
+                            x(&rl),
+                            x(&st),
+                            x(&cm)
+                        )),
                     );
                     if has_vals(model) {
                         s.cvals = s.bind(
                             "cv",
-                            each(format!("IF {} = me THEN {} ELSE {}", x(&rl), x(&vs), x(&cvs))),
+                            each(format!(
+                                "IF {} = me THEN {} ELSE {}",
+                                x(&rl),
+                                x(&vs),
+                                x(&cvs)
+                            )),
                         );
                     }
                 } else {
                     s.st = s.bind(
                         "st",
-                        each(format!("IF {} = me THEN {} ELSE {}", x(&rl), x(&cm), x(&st))),
+                        each(format!(
+                            "IF {} = me THEN {} ELSE {}",
+                            x(&rl),
+                            x(&cm),
+                            x(&st)
+                        )),
                     );
                     if has_vals(model) {
                         s.vals = s.bind(
                             "vs",
-                            each(format!("IF {} = me THEN {} ELSE {}", x(&rl), x(&cvs), x(&vs))),
+                            each(format!(
+                                "IF {} = me THEN {} ELSE {}",
+                                x(&rl),
+                                x(&cvs),
+                                x(&vs)
+                            )),
                         );
                     }
                 }
@@ -1744,8 +1784,6 @@ fn lease_events(model: &Model, proc: &Proc, takes: Option<&str>, old: &str, at: 
     }
 }
 
-/// The record of numeric fields after `updates` on `base`; each new value
-
 /// The record of tracked fields after `updates` on `base`; each new number
 /// outside the range records a `bound` event at `at`.
 fn updated(
@@ -1834,7 +1872,11 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
     match (&stmt.kind, outcome) {
         (StmtKind::Create { status, set, stamp }, Outcome::Hit) => {
             // Several rows: any of them that is absent.
-            let r = if multi { Some(s.choose("r", "Slots")) } else { None };
+            let r = if multi {
+                Some(s.choose("r", "Slots"))
+            } else {
+                None
+            };
             let r = r.as_deref();
             let v = s.view_at(model, r);
             s.guard(format!("{v} = {}", string(ABSENT)));
@@ -1937,7 +1979,11 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             }
         }
         (StmtKind::ReadMany { field, filter }, Outcome::Hit) => {
-            let r = if multi { Some(s.choose("r", "Slots")) } else { None };
+            let r = if multi {
+                Some(s.choose("r", "Slots"))
+            } else {
+                None
+            };
             let v = s.bind("v", s.view_at(model, r.as_deref()));
             s.guard(format!("{v} \\in {}", set(filter)));
             let vv = if s.observe && has_vals(model) {
@@ -2117,9 +2163,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             // A key naming a row of a model of several rows is one per row.
             let path = match slot {
                 Some(sf) if multi => {
-                    let r = named_row
-                        .clone()
-                        .unwrap_or_else(|| format!("{}.{sf}", s.l));
+                    let r = named_row.clone().unwrap_or_else(|| format!("{}.{sf}", s.l));
                     format!("{f}[{r}]")
                 }
                 _ => f,
@@ -2138,14 +2182,22 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
         }
         (StmtKind::LockVal { .. }, Outcome::Miss) => {}
         (StmtKind::Havoc, Outcome::Changed) => {
-            let r = if multi { Some(s.choose("r", "Slots")) } else { None };
+            let r = if multi {
+                Some(s.choose("r", "Slots"))
+            } else {
+                None
+            };
             let r = r.as_deref();
             // Code the extractor cannot follow may write any instant, the
             // clock included, and so take the lease for this run.
             let havoc_holder = match &model.lease {
                 Some(lease) => {
                     let h = s.choose("h", "{me, NONE, GONE}");
-                    let old = format!("{}.{}", s.view_vals_at(model, None), model.nums[lease.field]);
+                    let old = format!(
+                        "{}.{}",
+                        s.view_vals_at(model, None),
+                        model.nums[lease.field]
+                    );
                     lease_events(model, proc, Some(&format!("{h} = me")), &old, &at, s);
                     if has_field(proc, TOOK) {
                         let took = format!("{}.{TOOK} \\/ {h} = me", s.l);
@@ -2180,7 +2232,10 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 // through another connection that commits at once.
                 let inner = s.choose("inner", "BOOLEAN");
                 let (cmr, rlr) = (s.at(&cm, r), s.at(&rl, r));
-                from = s.bind("v", format!("IF {inner} THEN {} ELSE {cmr}", s.view_at(model, r)));
+                from = s.bind(
+                    "v",
+                    format!("IF {inner} THEN {} ELSE {cmr}", s.view_at(model, r)),
+                );
                 s.guard(format!("IF {inner} THEN Free({rlr}, me) ELSE {rlr} = NONE"));
                 s.st = s.put("st", &st, r, &v);
                 let c = s.bind("c", format!("IF {inner} THEN {cmr} ELSE {v}"));
@@ -2218,7 +2273,10 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             }
             if model.has_born {
                 let born = s.born.clone();
-                let b = s.bind("b", format!("{} \\/ {v} # {}", s.at(&born, r), string(ABSENT)));
+                let b = s.bind(
+                    "b",
+                    format!("{} \\/ {v} # {}", s.at(&born, r), string(ABSENT)),
+                );
                 s.born = s.put("born", &born, r, &b);
             }
             if model.promise.is_none() {
@@ -2294,10 +2352,7 @@ fn bulk_write(
                 // A number leaving the range is followed no further.
                 s.ev = s.bind(
                     "ev",
-                    format!(
-                        "{} \\cup UNION {{BoundEv({v}, {at}) : x \\in {hit}}}",
-                        s.ev
-                    ),
+                    format!("{} \\cup UNION {{BoundEv({v}, {at}) : x \\in {hit}}}", s.ev),
                 );
             }
             ex.push(format!("!.{} = {v}", fields[*i]));
@@ -2314,7 +2369,10 @@ fn bulk_write(
     if in_tx {
         s.rl = s.bind(
             "rl",
-            format!("[x \\in Slots |-> IF x \\in {hit} THEN me ELSE {}[x]]", s.rl),
+            format!(
+                "[x \\in Slots |-> IF x \\in {hit} THEN me ELSE {}[x]]",
+                s.rl
+            ),
         );
     } else if model.has_tx {
         s.cm = s.bind("cm", s.st.clone());

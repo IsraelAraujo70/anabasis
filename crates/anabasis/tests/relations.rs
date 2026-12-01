@@ -64,7 +64,9 @@ fn entry_point(dir: &Path, body: &str) {
     edit(
         &dir.join(SERVICE),
         "  /** The buyer gave up, or the hold timed out: the seat is free again. */",
-        &format!("  async extra(id: string, value: string) {{\n    {body}\n  }}\n\n  /** The buyer gave up, or the hold timed out: the seat is free again. */"),
+        &format!(
+            "  async extra(id: string, value: string) {{\n    {body}\n  }}\n\n  /** The buyer gave up, or the hold timed out: the seat is free again. */"
+        ),
     );
 }
 
@@ -198,13 +200,18 @@ fn a_foreign_key_that_may_be_null_names_no_row() {
 /// run (it once used `born` without declaring it).
 #[test]
 fn a_model_of_two_rows_with_no_named_row_runs() {
-    let v = verdict_of("rel-norel", &case("28-booking-seats", "buggy"), PROMISE, |dir| {
-        edit(
-            &dir.join(CONTROLLER),
-            "  @Post('holds/:id/release')\n  release(@Param('id') id: string) {\n    return this.holds.release(id);\n  }\n",
-            "",
-        )
-    });
+    let v = verdict_of(
+        "rel-norel",
+        &case("28-booking-seats", "buggy"),
+        PROMISE,
+        |dir| {
+            edit(
+                &dir.join(CONTROLLER),
+                "  @Post('holds/:id/release')\n  release(@Param('id') id: string) {\n    return this.holds.release(id);\n  }\n",
+                "",
+            )
+        },
+    );
     assert_eq!(v, "violated");
 }
 

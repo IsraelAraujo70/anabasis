@@ -214,7 +214,14 @@ pub fn slices_with(
         // The backward slice: the model keeps a process for what it does to
         // the fields the promise names (or for a lock that may block those
         // who do), and nothing else reads the IR.
-        let model = model::compile(ir, entity, instances, values, Target::Promise(promise), rows);
+        let model = model::compile(
+            ir,
+            entity,
+            instances,
+            values,
+            Target::Promise(promise),
+            rows,
+        );
         let kept: BTreeSet<usize> = model.procs.iter().map(|p| p.pid - 1).collect();
         // A promise over two rows also reads the entities its relations
         // reach (a lock on a parent row, a relation read through), and

@@ -1043,7 +1043,10 @@ impl<'a> Reader<'_, 'a> {
                 _ => {
                     return Err(self.error(
                         c.span,
-                        format!("a provider reads the row: `{}({})`", callee.name, row.params[0]),
+                        format!(
+                            "a provider reads the row: `{}({})`",
+                            callee.name, row.params[0]
+                        ),
                     ));
                 }
             }

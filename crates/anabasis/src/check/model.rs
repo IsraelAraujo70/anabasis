@@ -265,7 +265,10 @@ pub enum NExpr {
     /// Any id.
     AnyId,
     /// A relation of another entity's row, through `ref_fns[func]`.
-    Ref { func: usize, of: Box<NExpr> },
+    Ref {
+        func: usize,
+        of: Box<NExpr>,
+    },
 }
 
 impl NExpr {
@@ -905,10 +908,7 @@ struct Mode<'m> {
 impl Mode<'_> {
     /// Index of a tracked field in a row's record.
     fn tracked(&self, field: &str) -> Option<usize> {
-        self.nums
-            .iter()
-            .chain(self.refs)
-            .position(|f| f == field)
+        self.nums.iter().chain(self.refs).position(|f| f == field)
     }
 
     fn is_ref(&self, i: usize) -> bool {
@@ -1772,7 +1772,9 @@ impl<'m> ProcCompiler<'m> {
             {
                 // Several rows: the row a read picked is known only when it
                 // found one.
-                Some(field) if self.mode.multi && matches!(named.class, Some(Class::Picked { .. })) => {
+                Some(field)
+                    if self.mode.multi && matches!(named.class, Some(Class::Picked { .. })) =>
+                {
                     maybe(PCond::Matched(field))
                 }
                 Some(field) => maybe(PCond::Or(vec![PCond::Matched(field), PCond::Opaque])),
@@ -1905,10 +1907,8 @@ impl<'m> ProcCompiler<'m> {
                                 | Isolation::Serializable
                         )
                     });
-                    let mut whole = *exact
-                        && fresh
-                        && mode.multi
-                        && (mode.status || *filter == Where::Any);
+                    let mut whole =
+                        *exact && fresh && mode.multi && (mode.status || *filter == Where::Any);
                     if mode.multi {
                         for m in matches {
                             let Some(i) = mode.tracked(&m.field) else {

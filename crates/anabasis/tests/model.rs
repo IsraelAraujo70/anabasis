@@ -2158,13 +2158,17 @@ fn seats(processes: Vec<Value>) -> Ir {
 
 /// A show and seats of it.
 fn make_show() -> Value {
-    process("Shows.create", 1, vec![
-        json!({"op": "create", "entity": "Show", "status": {"default": true}, "at": at(2)}),
-        json!({"op": "for_each", "bind": "labels[]", "at": at(3), "body": [
-            {"op": "create", "entity": "Seat", "status": {"default": true},
-             "set": {"showId": "?"}, "at": at(4)},
-        ]}),
-    ])
+    process(
+        "Shows.create",
+        1,
+        vec![
+            json!({"op": "create", "entity": "Show", "status": {"default": true}, "at": at(2)}),
+            json!({"op": "for_each", "bind": "labels[]", "at": at(3), "body": [
+                {"op": "create", "entity": "Seat", "status": {"default": true},
+                 "set": {"showId": "?"}, "at": at(4)},
+            ]}),
+        ],
+    )
 }
 
 /// `hold(seatId)`: reads the seat, looks for an ACTIVE hold of it (`exact`:
@@ -2184,7 +2188,10 @@ fn hold_with(lock: Option<Value>, exact: bool) -> Value {
                       "bind": "seat", "on_no_match": "throw", "at": at(11)});
     let body = match lock {
         None => [vec![seat], look_and_create].concat(),
-        Some(lock) => vec![seat, tx("read_committed", 12, [vec![lock], look_and_create].concat())],
+        Some(lock) => vec![
+            seat,
+            tx("read_committed", 12, [vec![lock], look_and_create].concat()),
+        ],
     };
     process("Holds.hold", 10, body)
 }
@@ -2194,10 +2201,14 @@ fn hold(lock: Option<Value>) -> Value {
 }
 
 fn release() -> Value {
-    process("Holds.release", 20, vec![
-        json!({"op": "write", "entity": "Hold", "row": {"id": "id"}, "where": {"in": ["ACTIVE"]},
+    process(
+        "Holds.release",
+        20,
+        vec![
+            json!({"op": "write", "entity": "Hold", "row": {"id": "id"}, "where": {"in": ["ACTIVE"]},
                "to": "GONE", "on_no_match": "noop", "at": at(21)}),
-    ])
+        ],
+    )
 }
 
 fn lock_show(value: &str) -> Value {
@@ -2234,7 +2245,11 @@ fn rows_check(ir: &Ir, rows: u32, symmetry: bool) -> (Report, Vec<(String, Verdi
     match Checker::tlc() {
         Ok(tlc) => {
             let reference = go(tlc);
-            assert_eq!(summary(&reference), summary(&report), "TLC (left) and everystate (right) disagree");
+            assert_eq!(
+                summary(&reference),
+                summary(&report),
+                "TLC (left) and everystate (right) disagree"
+            );
             let states = |r: &Report| r.promises.iter().map(|p| p.states).collect::<Vec<_>>();
             assert_eq!(states(&reference), states(&report), "state counts differ");
         }
@@ -2274,8 +2289,11 @@ fn two_rows_can_break_a_promise_over_pairs() {
 /// nothing writes it), and the exact read.
 #[test]
 fn a_lock_on_the_parent_row_serializes_the_holds_of_its_children() {
-    let (report, summary) =
-        user_check(&seats(vec![make_show(), hold(Some(lock_show("seat.showId"))), release()]));
+    let (report, summary) = user_check(&seats(vec![
+        make_show(),
+        hold(Some(lock_show("seat.showId"))),
+        release(),
+    ]));
     assert_eq!(
         verdict_of(&summary, "one-active-hold-per-seat"),
         (Verdict::Holds, vec![]),
@@ -2288,8 +2306,11 @@ fn a_lock_on_the_parent_row_serializes_the_holds_of_its_children() {
 /// seat's own show: two holds of one seat can lock two shows, and race.
 #[test]
 fn a_lock_keyed_by_an_unrelated_input_protects_nothing() {
-    let (report, summary) =
-        user_check(&seats(vec![make_show(), hold(Some(lock_show("showId"))), release()]));
+    let (report, summary) = user_check(&seats(vec![
+        make_show(),
+        hold(Some(lock_show("showId"))),
+        release(),
+    ]));
     assert_eq!(
         verdict_of(&summary, "one-active-hold-per-seat"),
         (Verdict::Violated, vec![17]),
@@ -2303,10 +2324,14 @@ fn a_lock_keyed_by_an_unrelated_input_protects_nothing() {
 /// nothing.
 #[test]
 fn a_relation_something_writes_is_no_fixed_value() {
-    let move_seat = process("Seats.move", 30, vec![
-        json!({"op": "write", "entity": "Seat", "row": {"id": "id"}, "where": "any",
+    let move_seat = process(
+        "Seats.move",
+        30,
+        vec![
+            json!({"op": "write", "entity": "Seat", "row": {"id": "id"}, "where": "any",
                "set": {"showId": "showId"}, "on_no_match": "throw", "at": at(31)}),
-    ]);
+        ],
+    );
     let (report, summary) = user_check(&seats(vec![
         make_show(),
         hold(Some(lock_show("seat.showId"))),
@@ -2327,9 +2352,20 @@ fn a_relation_something_writes_is_no_fixed_value() {
 #[test]
 fn a_read_whose_whole_filter_is_kept_is_exact() {
     let lock = || Some(lock_show("seat.showId"));
-    let (_, exact) = user_check(&seats(vec![make_show(), hold_with(lock(), true), release()]));
-    assert_eq!(verdict_of(&exact, "one-active-hold-per-seat").0, Verdict::Holds);
-    let (report, loose) = user_check(&seats(vec![make_show(), hold_with(lock(), false), release()]));
+    let (_, exact) = user_check(&seats(vec![
+        make_show(),
+        hold_with(lock(), true),
+        release(),
+    ]));
+    assert_eq!(
+        verdict_of(&exact, "one-active-hold-per-seat").0,
+        Verdict::Holds
+    );
+    let (report, loose) = user_check(&seats(vec![
+        make_show(),
+        hold_with(lock(), false),
+        release(),
+    ]));
     assert_eq!(
         verdict_of(&loose, "one-active-hold-per-seat"),
         (Verdict::Violated, vec![17]),

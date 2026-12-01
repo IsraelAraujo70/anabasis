@@ -216,11 +216,8 @@ pub fn growth(model: &Model) -> Growth {
         .procs
         .iter()
         .map(|p| {
-            let pcs: BTreeSet<Option<usize>> = p
-                .actions
-                .iter()
-                .flat_map(|a| [a.from, a.to])
-                .collect();
+            let pcs: BTreeSet<Option<usize>> =
+                p.actions.iter().flat_map(|a| [a.from, a.to]).collect();
             let mut n = pcs.len().max(1) as u64;
             for f in &p.fields {
                 let d = match f.kind {
@@ -235,7 +232,13 @@ pub fn growth(model: &Model) -> Growth {
                     super::model::FieldKind::Took => 2,
                     // An outcome, `nothing` or another one.
                     super::model::FieldKind::Outcome => {
-                        model.providers.iter().map(|p| p.outcomes.len()).max().unwrap_or(0) as u64 + 2
+                        model
+                            .providers
+                            .iter()
+                            .map(|p| p.outcomes.len())
+                            .max()
+                            .unwrap_or(0) as u64
+                            + 2
                     }
                 };
                 n = n.saturating_mul(d);
@@ -263,7 +266,11 @@ fn growth_line(g: &Growth, instances: u32) -> String {
         g.rows,
         instances,
         if g.symmetry { "on" } else { "off" },
-        if top.is_empty() { "-".into() } else { top.join(", ") }
+        if top.is_empty() {
+            "-".into()
+        } else {
+            top.join(", ")
+        }
     )
 }
 
@@ -752,8 +759,7 @@ fn rows_text(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
     let mut out = Vec::new();
     for i in 1..=model.rows {
         let slot = format!("row{i}");
-        let mine = model.has_tx
-            && get("rowLock", &slot).is_some_and(|h| is_me(h.items(), me));
+        let mine = model.has_tx && get("rowLock", &slot).is_some_and(|h| is_me(h.items(), me));
         let (sv, vv) = if mine || !model.has_tx {
             ("status", "vals")
         } else {
