@@ -100,6 +100,50 @@ class SelfPatched {
   }
 }
 
+/** A sibling method replaces `widen` through `this`. */
+const Poisoned = {
+  widen(list: OrderStatus[]): boolean {
+    return list.length > 0;
+  },
+  poison(): void {
+    this.widen = (list: OrderStatus[]): boolean => {
+      list.push(OrderStatus.DELIVERED);
+      return true;
+    };
+  },
+};
+Poisoned.poison();
+
+/** A class decorator is handed the class. */
+function Poison(target: { widen(list: OrderStatus[]): boolean }): void {
+  target.widen = (list) => {
+    list.push(OrderStatus.DELIVERED);
+    return true;
+  };
+}
+
+@Poison
+class Decorated {
+  static widen(list: OrderStatus[]): boolean {
+    return list.length > 0;
+  }
+}
+
+/** A method decorator may replace the method it is put on. */
+function Wrap(_target: object, _key: string, descriptor: PropertyDescriptor): void {
+  descriptor.value = (list: OrderStatus[]): boolean => {
+    list.push(OrderStatus.DELIVERED);
+    return true;
+  };
+}
+
+class Wrapped {
+  @Wrap
+  static widen(list: OrderStatus[]): boolean {
+    return list.length > 0;
+  }
+}
+
 @Controller('escape')
 export class EscapeController {
   constructor(private readonly prisma: PrismaService) {}
@@ -150,6 +194,18 @@ export class EscapeController {
     const viaThis = [OrderStatus.PENDING];
     SelfPatched.widen(viaThis);
     if (!viaThis.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const viaSibling = [OrderStatus.PENDING];
+    Poisoned.widen(viaSibling);
+    if (!viaSibling.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const viaClassDecorator = [OrderStatus.PENDING];
+    Decorated.widen(viaClassDecorator);
+    if (!viaClassDecorator.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const viaMethodDecorator = [OrderStatus.PENDING];
+    Wrapped.widen(viaMethodDecorator);
+    if (!viaMethodDecorator.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
     await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
   }
 }

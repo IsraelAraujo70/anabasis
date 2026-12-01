@@ -439,6 +439,21 @@ fn member_function<'a>(
             else {
                 return None;
             };
+            // A sibling method that reads `this` (the object) may replace
+            // any method, and so may a getter or setter.
+            let shared = o.properties.iter().any(|prop| match prop {
+                ObjectPropertyKind::MethodProperty(m) => {
+                    m.kind != ObjectMethodKind::Method || reads_this_or_arguments(&m.value).0
+                }
+                ObjectPropertyKind::ObjectProperty(prop) => matches!(
+                    super::interp::strip_parens(&prop.value),
+                    Expression::FunctionExpression(f) if reads_this_or_arguments(f).0
+                ),
+                ObjectPropertyKind::SpreadProperty(_) => false,
+            });
+            if shared {
+                return None;
+            }
             // The last property of that name wins, and a spread may override it.
             let mut found = None;
             for prop in &o.properties {
@@ -463,6 +478,19 @@ fn member_function<'a>(
         // signature with no body, and then nothing is known.
         // A static block, or a static member that reads `this` (which is
         // the class there), may replace any static method.
+        // A decorator, on the class or on any member, is handed the class
+        // (or the method's descriptor) and may replace a method.
+        AstKind::Class(class)
+            if !class.decorators.is_empty()
+                || class.body.body.iter().any(|el| match el {
+                    ClassElement::MethodDefinition(m) => !m.decorators.is_empty(),
+                    ClassElement::PropertyDefinition(d) => !d.decorators.is_empty(),
+                    ClassElement::AccessorProperty(a) => !a.decorators.is_empty(),
+                    _ => false,
+                }) =>
+        {
+            None
+        }
         AstKind::Class(class)
             if class.body.body.iter().any(|el| match el {
                 ClassElement::StaticBlock(_) => true,
