@@ -102,6 +102,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         .nums
                         .iter()
                         .chain(ent.rels.iter().map(|(f, _)| f))
+                        .chain(&ent.times)
                         .map(|f| (f.clone(), IUpdate::Set(IVal::Unknown)))
                         .collect();
                     let what = if set.is_empty() {

@@ -48,8 +48,11 @@ pub(crate) struct EntityInfo {
     /// `None` when the model has no status enum.
     pub status_field: Option<String>,
     pub states: Vec<String>,
-    /// The `Int` fields user promises name, in schema order.
+    /// The `Int` fields user promises name, in schema order (every required
+    /// one, for an entity with a lease).
     pub nums: Vec<String>,
+    /// The `DateTime` fields leases name, in schema order.
+    pub times: Vec<String>,
     /// Unique fields whose value is made when the row is created and that no
     /// create seen so far sets (see `ir::Entity::generated`).
     pub generated: BTreeSet<String>,
@@ -139,6 +142,8 @@ pub(crate) struct Extractor<'p, 'a> {
     /// Some entity has tracked numeric fields: comparisons of integers are
     /// conditions.
     pub track_nums: bool,
+    /// Some lease names a time field: the clock is read.
+    pub track_times: bool,
     /// Functions whose return value is any value (`cut` in the promises file).
     cuts: HashSet<usize>,
     /// Functions that ask a provider about a row (`answers`), by key.
@@ -155,6 +160,9 @@ pub(crate) struct Extractor<'p, 'a> {
     pub block: Vec<IOp>,
     pub txs: Vec<u32>,
     next_id: u32,
+    /// Grows at every database statement and loop iteration: a clock read
+    /// with an older value was taken before a statement that came after it.
+    pub clock: u64,
     pub pending_name: Option<String>,
     /// Whether the expression being evaluated is awaited (see `eval`).
     pub awaited: bool,
@@ -217,7 +225,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let named_of = |model: &str| {
             let mut named = BTreeSet::new();
             for promise in promises.promises.iter().filter(|u| u.entity == model) {
-                promise.holds.fields(&mut named);
+                promise.fields(&mut named);
             }
             named
         };
@@ -247,8 +255,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let status = model
                 .field("status")
                 .and_then(|f| Some((f, p.schema.enum_def(&f.ty)?)));
-            let named = named_of(&model.name);
-            if status.is_none() && named.is_empty() && !related.contains(&model.name) {
+            let mut named = BTreeSet::new();
+            let mut times = BTreeSet::new();
+            let mut leased = false;
+            for promise in promises.promises.iter().filter(|u| u.entity == model.name) {
+                match &promise.rule {
+                    ir::Rule::Holds(e) => e.fields(&mut named),
+                    ir::Rule::Lease(l) => {
+                        times.insert(l.field.clone());
+                        leased = true;
+                    }
+                }
+            }
+            if status.is_none() && named.is_empty() && !leased && !related.contains(&model.name) {
                 continue;
             }
             model_entity[index] = Some(ents.len());
@@ -264,10 +283,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 states: status
                     .map(|(_, e)| e.values.iter().map(|(n, _)| n.clone()).collect())
                     .unwrap_or_default(),
+                // A lease's model compares the fields that fence a takeover:
+                // every required integer of the row.
                 nums: model
                     .fields
                     .iter()
-                    .filter(|f| f.ty == "Int" && named.contains(&f.name))
+                    .filter(|f| {
+                        f.ty == "Int"
+                            && (named.contains(&f.name) || (leased && !f.optional && !f.list))
+                    })
+                    .map(|f| f.name.clone())
+                    .collect(),
+                times: model
+                    .fields
+                    .iter()
+                    .filter(|f| times.contains(&f.name))
                     .map(|f| f.name.clone())
                     .collect(),
                 generated,
@@ -296,6 +326,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             e.rels = r;
         }
         let track_nums = ents.iter().any(|e| !e.nums.is_empty());
+        let track_times = ents.iter().any(|e| !e.times.is_empty());
         Extractor {
             p,
             ents,
@@ -312,6 +343,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             dirty: HashSet::new(),
             pure: 0,
             track_nums,
+            track_times,
             cuts: HashSet::new(),
             answers: HashMap::new(),
             callbacks: HashMap::new(),
@@ -321,6 +353,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             block: Vec::new(),
             txs: Vec::new(),
             next_id: 0,
+            clock: 0,
             pending_name: None,
             awaited: false,
         }
@@ -339,6 +372,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let model = &schema.models[ent.model];
             let fields = ent
                 .nums
+                .iter()
+                .map(|f| ir::NumField {
+                    name: f.clone(),
+                    at: loc(model.field(f).expect("a field of the model").at),
+                })
+                .collect();
+            let times = ent
+                .times
                 .iter()
                 .map(|f| ir::NumField {
                     name: f.clone(),
@@ -372,6 +413,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     generated,
                     fields,
                     relations,
+                    times,
                 });
                 continue;
             };
@@ -411,6 +453,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 generated,
                 fields,
                 relations,
+                times,
             });
             if field.optional {
                 self.uncovered.insert(Uncovered {
@@ -688,6 +731,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     pub(crate) fn emit(&mut self, op: IOp) {
+        if !matches!(
+            op,
+            IOp::If { .. }
+                | IOp::Tx { .. }
+                | IOp::ForEach { .. }
+                | IOp::Throw { .. }
+                | IOp::Exit(_)
+        ) {
+            self.clock += 1;
+        }
         self.block.push(op);
     }
 

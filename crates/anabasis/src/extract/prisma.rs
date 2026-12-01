@@ -364,7 +364,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let to = self.data_status(entity, &data, span);
                 let mut set = self.data_nums(entity, &data, span);
                 set.extend(self.data_rels(entity, &data, span));
-                if to.is_none() && set.is_empty() {
+                // A lease asks every write of its row whose run lost it.
+                if to.is_none() && set.is_empty() && self.ents[entity].times.is_empty() {
                     return Value::Unknown;
                 }
                 let base = self.pending_name.take().unwrap_or_else(|| "result".into());
@@ -411,8 +412,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let to = self.data_status(entity, &update, span);
                 let mut set = self.data_nums(entity, &update, span);
                 set.extend(self.data_rels(entity, &update, span));
+                let leased = !self.ents[entity].times.is_empty();
                 match (to, set) {
-                    (None, set) if set.is_empty() => self.emit(create_op),
+                    (None, set) if set.is_empty() && !leased => self.emit(create_op),
                     (to, set) => {
                         let bind = self.new_bind(
                             BindKind::Write,
@@ -823,6 +825,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let nums = ent
             .nums
             .iter()
+            .chain(&ent.times)
             .filter(|f| self.selects(arg, f))
             .cloned()
             .collect();
@@ -877,7 +880,56 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             out.push((field, val));
         }
+        for field in self.ents[entity].times.clone() {
+            let value = match data {
+                Value::Object(o) => o.get(&field),
+                Value::Undefined => Value::Undefined,
+                _ => Value::Unknown,
+            };
+            let val = match value {
+                Value::Undefined => {
+                    let model = &self.p.schema.models[self.ents[entity].model];
+                    let def = model.field(&field).expect("a field of the model");
+                    match def.default.as_deref().map(str::trim) {
+                        _ if def.updated_at => IVal::Now,
+                        Some("now()") => IVal::Now,
+                        None if def.optional => IVal::Null,
+                        _ => IVal::Unknown,
+                    }
+                }
+                other => self.time_val(&other),
+            };
+            if val == IVal::Unknown {
+                self.uncover_time(entity, &field, span);
+            }
+            out.push((field, val));
+        }
         out
+    }
+
+    /// What a value written into a time field is: the clock, no instant, or
+    /// anything else.
+    fn time_val(&self, v: &Value<'a>) -> IVal {
+        match v {
+            Value::Null => IVal::Null,
+            // A clock read: whenever it was taken, the stamp is at most as
+            // old as the write, and the model lets time pass from there.
+            Value::Time(t) if t.now == 1 && t.stamp.is_none() && t.k == 0 && !t.lost => IVal::Now,
+            Value::Object(o) if !o.opaque && o.props.len() == 1 && o.props[0].0 == "set" => {
+                self.time_val(&o.props[0].1)
+            }
+            _ => IVal::Unknown,
+        }
+    }
+
+    fn uncover_time(&mut self, entity: usize, field: &str, span: Span) {
+        let name = self.entity_name(entity).to_owned();
+        self.uncover(
+            span,
+            format!(
+                "a value of {name}.{field} other than the clock or null: modeled as any instant, which may be the clock: any run, this one included, or none may hold the lease"
+            ),
+        );
     }
 
     /// What a write's `data` does to each tracked numeric field it touches.
@@ -907,6 +959,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.uncover_value(entity, &field, span);
             }
             out.push((field, update));
+        }
+        for field in self.ents[entity].times.clone() {
+            // `@updatedAt`: the client writes the clock when `data` does not.
+            let updated_at = self.p.schema.models[self.ents[entity].model]
+                .field(&field)
+                .is_some_and(|f| f.updated_at);
+            let val = match data {
+                Value::Undefined if updated_at => IVal::Now,
+                Value::Undefined => continue,
+                Value::Object(o) => match o.get(&field) {
+                    Value::Undefined if updated_at => IVal::Now,
+                    Value::Undefined => continue,
+                    other => self.time_val(&other),
+                },
+                _ => IVal::Unknown,
+            };
+            if val == IVal::Unknown {
+                self.uncover_time(entity, &field, span);
+            }
+            out.push((field, IUpdate::Set(val)));
         }
         out
     }

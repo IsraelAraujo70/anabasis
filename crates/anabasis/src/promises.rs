@@ -18,7 +18,7 @@ use oxc_ast::ast::{
 use oxc_span::{GetSpan, Span};
 
 use crate::adapter::prisma::schema::Schema;
-use crate::ir::{CmpOp, Expr, Loc, Provider, Term, UserPromise};
+use crate::ir::{CmpOp, Expr, Lease, LeaseKind, Loc, Provider, Rule, Term, UserPromise};
 use crate::project::{ImportName, Project, SourceFile};
 
 /// The promises file, at the project root.
@@ -110,6 +110,16 @@ export declare function assume<Row, Outcome extends string>(
   provider: Provider<Row, Outcome>,
   ...assumptions: Assumption[]
 ): void;
+
+/**
+ * A lease on `Row`: a run that writes the time it took the row into `takenAt`
+ * owns it for `ms` milliseconds, or until another run takes it:
+ * `lease<Job>('job-lease', (j) => j.leasedAt, LEASE_MS)`. Two promises follow,
+ * `<name>/after-expiry` (a run takes a row another run holds only once that
+ * lease ran out) and `<name>/fenced` (a run whose lease another run took
+ * writes the row no more). `ms` is a literal or an imported constant.
+ */
+export declare function lease<Row>(name: string, takenAt: (row: Row) => Date | null, ms: number): void;
 "#;
 
 /// What `anabasis init` writes to `anabasis.promises.ts` when there is none.
@@ -275,27 +285,33 @@ impl<'a> Reader<'_, 'a> {
                             }
                         }
                         "assume" => self.assume(call, &mut out.providers)?,
-                        "promise" => {
-                            let p = self.promise(call, &out.providers)?;
-                            if BUILT_IN.contains(&p.name.as_str()) {
-                                return Err(self.error(
-                                    call.span,
-                                    format!("`{}` is a promise anabasis checks on its own: pick another name", p.name),
-                                ));
+                        "promise" | "lease" => {
+                            let declared = if callee == "promise" {
+                                vec![self.promise(call, &out.providers)?]
+                            } else {
+                                self.lease(call)?
+                            };
+                            for p in declared {
+                                if BUILT_IN.contains(&p.name.as_str()) {
+                                    return Err(self.error(
+                                        call.span,
+                                        format!("`{}` is a promise anabasis checks on its own: pick another name", p.name),
+                                    ));
+                                }
+                                if !names.insert(p.name.clone()) {
+                                    return Err(self.error(
+                                        call.span,
+                                        format!("a promise named `{}` is declared above", p.name),
+                                    ));
+                                }
+                                out.promises.push(p);
                             }
-                            if !names.insert(p.name.clone()) {
-                                return Err(self.error(
-                                    call.span,
-                                    format!("a promise named `{}` is declared above", p.name),
-                                ));
-                            }
-                            out.promises.push(p);
                         }
                         "cut" => out.cuts.push(self.cut(call)?),
                         other => {
                             return Err(self.error(
                                 call.callee.span(),
-                                format!("`{other}` is not `promise`, `cut`, `answers`, `callback` or `assume`"),
+                                format!("`{other}` is not `promise`, `lease`, `cut`, `answers`, `callback` or `assume`"),
                             ));
                         }
                     }
@@ -303,7 +319,7 @@ impl<'a> Reader<'_, 'a> {
                 other => {
                     return Err(self.error(
                         other.span(),
-                        "only imports, `const x = provider(...)`, and `promise`, `cut`, `answers`, `callback` and `assume` calls may be in this file",
+                        "only imports, `const x = provider(...)`, and `promise`, `lease`, `cut`, `answers`, `callback` and `assume` calls may be in this file",
                     ));
                 }
             }
@@ -722,8 +738,186 @@ impl<'a> Reader<'_, 'a> {
             entity: model,
             at: self.loc(call.span),
             rows,
-            holds,
+            rule: Rule::Holds(holds),
         })
+    }
+
+    /// `lease<Job>('job-lease', (j) => j.leasedAt, LEASE_MS)`: the two
+    /// promises of a lease on a `DateTime` field, for `ms` milliseconds.
+    fn lease(
+        &self,
+        call: &'a oxc_ast::ast::CallExpression<'a>,
+    ) -> Result<Vec<UserPromise>, Report> {
+        let model = match call.type_arguments.as_deref().map(|t| t.params.as_slice()) {
+            Some([ty]) => self.model_of(ty, call.span)?,
+            _ => {
+                return Err(self.error(
+                    call.span,
+                    "write the model as the type argument: `lease<Job>(...)`",
+                ));
+            }
+        };
+        let Some(model_def) = self.schema.model(&model) else {
+            return Err(self.error(
+                call.span,
+                format!("`{model}` is not a model in prisma/schema.prisma"),
+            ));
+        };
+        let [name, taken, ms] = call.arguments.as_slice() else {
+            return Err(self.error(
+                call.span,
+                "`lease` takes a name, the field that holds when the row was taken, and the lease's length in milliseconds: `lease<Job>('job-lease', (j) => j.leasedAt, 30_000)`",
+            ));
+        };
+        let name = match name {
+            oxc_ast::ast::Argument::StringLiteral(s)
+                if !s.value.as_str().unwrap_or_default().is_empty() =>
+            {
+                s.value.as_str().unwrap_or_default().to_owned()
+            }
+            other => {
+                return Err(self.error(
+                    other.span(),
+                    "the lease's name must be a non-empty string literal",
+                ));
+            }
+        };
+        let oxc_ast::ast::Argument::ArrowFunctionExpression(arrow) = taken else {
+            return Err(self.error(
+                taken.span(),
+                "name the field with an arrow function: `(j) => j.leasedAt`",
+            ));
+        };
+        let param = match arrow.params.items.as_slice() {
+            [p] if arrow.params.rest.is_none() => match p.pattern.get_binding_identifier() {
+                Some(id) if p.initializer.is_none() => id.name.as_str(),
+                _ => return Err(self.error(p.span, "the row parameter must be a plain name")),
+            },
+            _ => {
+                return Err(self.error(
+                    arrow.params.span,
+                    "the function takes exactly one parameter, the row",
+                ));
+            }
+        };
+        let body = match &arrow.body {
+            ArrowFunctionBody::FunctionBody(_) => None,
+            other => other.as_expression(),
+        };
+        let Some(body) = body.filter(|_| !arrow.r#async) else {
+            return Err(self.error(
+                arrow.span,
+                "the function's body must be one expression: `(j) => j.leasedAt`",
+            ));
+        };
+        let field = match body {
+            Expression::StaticMemberExpression(m) if matches!(&m.object, Expression::Identifier(id) if id.name == param) => {
+                m.property.name.as_str()
+            }
+            other => {
+                return Err(self.error(
+                    other.span(),
+                    "name one field of the row: `(j) => j.leasedAt`",
+                ));
+            }
+        };
+        let Some(def) = model_def.field(field) else {
+            return Err(self.error(body.span(), format!("{model} has no field `{field}`")));
+        };
+        if def.ty != "DateTime" || def.list {
+            return Err(self.error(
+                body.span(),
+                format!(
+                    "`{field}` is a {}: a lease's field holds a `DateTime`",
+                    def.ty
+                ),
+            ));
+        }
+        let ms_value = ms
+            .as_expression()
+            .and_then(|e| self.constant(self.file, e, 0))
+            .ok_or_else(|| {
+                self.error(
+                    ms.span(),
+                    "the lease's length must be an integer literal, or a constant declared in the project's code",
+                )
+            })?;
+        if ms_value <= 0 {
+            return Err(self.error(ms.span(), "a lease lasts a positive number of milliseconds"));
+        }
+        Ok(LeaseKind::ALL
+            .iter()
+            .map(|kind| UserPromise {
+                rows: Vec::new(),
+                name: format!("{name}/{}", kind.suffix()),
+                entity: model.clone(),
+                at: self.loc(call.span),
+                rule: Rule::Lease(Lease {
+                    field: field.to_owned(),
+                    ms: ms_value,
+                    kind: *kind,
+                }),
+            })
+            .collect())
+    }
+
+    /// The integer an expression always is: a literal, or `+`, `-` and `*`
+    /// of such, or a `const` declared so in the project (imported into
+    /// `file`, or in it).
+    fn constant(&self, file: &SourceFile<'a>, e: &'a Expression<'a>, depth: u32) -> Option<i64> {
+        if depth > 16 {
+            return None;
+        }
+        match e {
+            Expression::NumericLiteral(n) => int(n.value),
+            Expression::ParenthesizedExpression(p) => self.constant(file, &p.expression, depth + 1),
+            Expression::TSAsExpression(t) => self.constant(file, &t.expression, depth + 1),
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
+                self.constant(file, &u.argument, depth + 1).map(|n| -n)
+            }
+            Expression::BinaryExpression(b) => {
+                let l = self.constant(file, &b.left, depth + 1)?;
+                let r = self.constant(file, &b.right, depth + 1)?;
+                match b.operator {
+                    BinaryOperator::Addition => l.checked_add(r),
+                    BinaryOperator::Subtraction => l.checked_sub(r),
+                    BinaryOperator::Multiplication => l.checked_mul(r),
+                    _ => None,
+                }
+            }
+            Expression::Identifier(id) => {
+                let symbol = file
+                    .semantic
+                    .scoping()
+                    .get_reference(id.reference_id.get()?)
+                    .symbol_id()?;
+                match file.imports.get(&symbol) {
+                    Some(import) => {
+                        let ImportName::Named(name) = &import.name else {
+                            return None;
+                        };
+                        let target = if std::ptr::eq(file, self.file) {
+                            self.project.resolve_from_root(&import.specifier)?
+                        } else {
+                            let from = self
+                                .project
+                                .files
+                                .iter()
+                                .position(|f| std::ptr::eq(f, file))?;
+                            self.project.resolve(from, &import.specifier)?
+                        };
+                        let target = &self.project.files[target];
+                        let init = const_init(target, name)?;
+                        self.constant(target, init, depth + 1)
+                    }
+                    None => {
+                        let init = const_init(file, id.name.as_str())?;
+                        self.constant(file, init, depth + 1)
+                    }
+                }
+            }
+            _ => None,
+        }
     }
 
     /// The name a type imported as `name` from `specifier` has where it is
@@ -1164,6 +1358,29 @@ enum Kind {
     Status,
     /// A foreign key: compared with foreign keys, for equality.
     Ref,
+}
+
+/// The initializer of a `const name = ...` at the top level of `file`.
+fn const_init<'a>(file: &SourceFile<'a>, name: &str) -> Option<&'a Expression<'a>> {
+    use oxc_ast::ast::{Declaration, VariableDeclarationKind};
+    file.program.body.iter().find_map(|stmt| {
+        let decl = match stmt {
+            Statement::VariableDeclaration(d) => d,
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                Declaration::VariableDeclaration(d) => d,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if decl.kind != VariableDeclarationKind::Const {
+            return None;
+        }
+        decl.declarations.iter().find_map(|d| {
+            (d.id.get_binding_identifier()?.name == name)
+                .then_some(d.init.as_ref())
+                .flatten()
+        })
+    })
 }
 
 fn int(v: f64) -> Option<i64> {

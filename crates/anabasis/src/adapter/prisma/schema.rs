@@ -60,6 +60,9 @@ pub struct FieldDef {
     /// `@relation(fields: [...], references: [...])`: the foreign-key fields
     /// of this model and the fields of `ty` they reference.
     pub relation: Option<(Vec<String>, Vec<String>)>,
+    /// `@updatedAt`: the client sets it to the clock on every create and
+    /// update that does not set it.
+    pub updated_at: bool,
 }
 
 impl Schema {
@@ -269,6 +272,7 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
         default: None,
         column: name.into(),
         relation: None,
+        updated_at: false,
     };
     for (attr, args) in attributes(rest) {
         match attr {
@@ -276,6 +280,7 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
             "unique" => field.unique = true,
             "default" => field.default = args.map(|a| a.trim().to_owned()),
             "relation" => field.relation = args.and_then(relation_args),
+            "updatedAt" => field.updated_at = true,
             "map" => {
                 if let Some(column) = args.and_then(|a| unquote(a.trim())) {
                     field.column = column;

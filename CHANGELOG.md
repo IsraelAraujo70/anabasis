@@ -1,7 +1,7 @@
 # Changelog
 
-What changed in anabasis, newest first. Nothing is released yet: every
-entry below is on `main`, grouped by milestone, with its pull request. The
+What changed in anabasis, newest first, grouped by milestone, with its pull
+request. The
 output formats and their versions are in [`docs/formats.md`](docs/formats.md);
 a change to a format's version is always listed here, under **Formats**.
 
@@ -11,11 +11,11 @@ a change to a format's version is always listed here, under **Formats**.
 
 **Formats**
 
-- IR **v6**: entities carry `relations` (foreign keys to other entities);
+- IR **v7** (on top of #46's v6): entities carry `relations` (foreign keys to other entities);
   the models a promise's relation points at, and theirs, are entities; a
   `create` and a write set relations in `set`; a `read` carries `match`
   and `exact`; a promise over two rows carries `rows`, and its field terms
-  `row`. See [`ir.md`](docs/ir.md#what-changed-from-v5-and-why).
+  `row`. See [`ir.md`](docs/ir.md#what-changed-from-v6-and-why).
 - Check report **v4** (was 3, from #24): every entity and user promise
   report gains `growth` (row bound, symmetry, local states per run of each
   process). A watch line keeps `watch`: **1**; its report says `check`: **4**.
@@ -31,6 +31,34 @@ a change to a format's version is always listed here, under **Formats**.
   `28-booking-seats` goes from 1,060,410 to 20,592 states with 3 rows.
 - The report says where the states grew.
 - Corpus case `28-booking-seats`.
+
+### v1.x, time and leases (#46)
+
+**Formats**
+
+- IR **v6** (on top of #22's v5): an entity lists the time fields a lease names (`times`); a
+  `create` or `write` sets one to the clock (`{"now": true}`) or to no
+  instant (`null`); a condition `{"elapsed": "<read>.<field>", "ms": n}`
+  tests whether `n` milliseconds passed since the instant a read saw; a
+  user promise holds either `holds` or `lease` (`field`, `ms`, `kind`:
+  `after_expiry` or `fenced`). `fields` also lists every required integer
+  of an entity a lease names. See
+  [`ir.md`](docs/ir.md#what-changed-from-v5-and-why).
+
+**Added**
+
+- `lease<Row>(name, (r) => r.takenAt, ms)` in `anabasis.promises.ts`: the
+  promises `<name>/after-expiry` (a run takes a row another run holds only
+  once its lease ran out) and `<name>/fenced` (a run whose lease another
+  run took writes the row no more), checked on an abstract clock that only
+  moves forward. Corpus case `40-job-lease`.
+
+## 0.7.0
+
+First published release: prebuilt binaries on GitHub Releases, `cargo install
+anabasis`, and `npm install anabasis`. Everything below this heading up to
+the first milestone is in it. 0.x: the formats are versioned, but the
+command line may still change before 1.0.
 
 ### v1.x, refinement (#24)
 

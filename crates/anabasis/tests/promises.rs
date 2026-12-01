@@ -242,7 +242,7 @@ fn the_subset_is_accepted() {
     let names: Vec<&str> = ir.promises.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["a", "b"]);
     assert_eq!(
-        serde_json::to_value(&ir.promises[0].holds).expect("JSON"),
+        serde_json::to_value(&ir.promises[0]).expect("JSON")["holds"],
         serde_json::json!({"and": [
             {"not": {"cmp": [{"field": "units"}, "<", -1]}},
             {"or": [

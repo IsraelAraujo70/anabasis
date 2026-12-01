@@ -1,0 +1,3 @@
+# A `Date` changed in place somewhere in the project: no instant the code
+# holds is trusted, so every comparison of times is opaque (`only`) and
+# every instant written into the lease's field is any instant (`value`).
