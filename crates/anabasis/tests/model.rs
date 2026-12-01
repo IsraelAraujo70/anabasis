@@ -3588,7 +3588,7 @@ fn a_key_outside_the_table_writes_no_status() {
 /// `Purse`: a decimal balance `bal` with `scale` places, no status.
 fn purse_at(scale: u32, promises: Vec<Value>, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 10,
+        "ir": 12,
         "entities": [{
             "name": "Purse",
             "status": null,
@@ -4176,7 +4176,7 @@ fn step_job(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 10,
+        "ir": 12,
         "entities": [{
             "name": "Job",
             "status": {"field": "status", "enum": "JobStatus", "at": "prisma/schema.prisma:20:3"},
@@ -4588,7 +4588,7 @@ fn an_ir_whose_fields_name_rows_the_promise_lacks_is_refused() {
             promise["kind"] = json!(k);
         }
         let value = json!({
-            "ir": 10,
+            "ir": 12,
             "entities": [{
                 "name": "Job",
                 "status": {"field": "status", "enum": "JobStatus", "at": "prisma/schema.prisma:20:3"},

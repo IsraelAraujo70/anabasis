@@ -76,6 +76,8 @@ committed row breaking them ([how they are checked](../docs/model.md#user-promis
 | `29-ledger-double-post` | payment ledger, provider webhook | `payment.failed` matches a payment already FAILED and writes a reversal on every delivery that matched | `at-most-one-reversal`, `reversals-within-amount` (user, over related rows) | a redelivered failure gives the money back twice |
 | `30-job-batch-complete` | job batches | the settle counts the jobs and completes the batch in another statement, while adding a job reads the batch with a plain read | `completed-batch-has-only-done-jobs` (user, over related rows) | a job joins a batch that is being completed: a COMPLETED batch with a PENDING job |
 | `31-transfer-lock-parent` | transfer split into payouts | a payout credits itself, sums the transfer's payouts and rolls back when over, with no lock on the transfer | `payouts-within-amount` (user, over related rows) | two payouts both sum before either commits: more paid out than received |
+| `33-job-queue-paused` | job queue with a pause | the claim's `where` does not ask the job's queue to be ACTIVE | `paused-queue-runs-nothing` (user) | a job enqueued into a paused queue is claimed and runs |
+| `34-job-claim-parent-filter` | job queue with a pause | the same claim; the pause counts the running jobs from a `findMany` in memory | `no-job-runs-in-a-paused-queue` (user, `promise<Job & { queue: Queue }>`) | a job runs in a paused queue |
 
 Between them the cases use every pattern of the v1 table: `update`,
 `updateMany` and `upsert` with `status` literals, `in`, `notIn` and `not`;

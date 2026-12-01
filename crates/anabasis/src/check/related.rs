@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     CmpOp, Cond, CreateStatus, Entity, Expr, FieldCmp, Ir, Isolation, Loc, NumField, OnNoMatch,
-    Op, Related, Row, Rule, Term, To, Update, UserPromise, Val, Where,
+    Op, RelatedRows, Row, Rule, Term, To, Update, UserPromise, Val, Where,
 };
 
 /// The IR, entity and promise a related-rows promise's model is built from.
@@ -42,7 +42,7 @@ pub struct Lowered {
 struct Number<'r> {
     /// The tracked field that holds it.
     field: String,
-    term: &'r Related,
+    term: &'r RelatedRows,
     child: &'r Entity,
 }
 
@@ -52,7 +52,7 @@ type Valuation = BTreeMap<String, Vec<String>>;
 
 /// Rewrites `ir` for `promise`, a promise on `entity` with related-rows terms.
 pub fn lower(ir: &Ir, entity: &Entity, promise: &UserPromise) -> Lowered {
-    let mut terms: Vec<&Related> = Vec::new();
+    let mut terms: Vec<&RelatedRows> = Vec::new();
     for r in promise.related() {
         if !terms.contains(&r) {
             terms.push(r);
@@ -151,6 +151,7 @@ fn replace_terms(e: &Expr, numbers: &[Number<'_>]) -> Expr {
             Term::Field {
                 field: n.field.clone(),
                 row: None,
+                via: None,
             }
         }
         other => other.clone(),
@@ -363,6 +364,7 @@ impl Lowerer<'_, '_> {
                 to,
                 set,
                 sets,
+                related,
                 on_no_match,
                 bind,
                 at,
@@ -378,6 +380,7 @@ impl Lowerer<'_, '_> {
                     .map(|(f, u)| (f.clone(), self.update(u)))
                     .collect(),
                 sets: sets.clone(),
+                related: related.clone(),
                 on_no_match: *on_no_match,
                 bind: bind.clone(),
                 at: at.clone(),
@@ -532,6 +535,7 @@ impl Lowerer<'_, '_> {
                 to: None,
                 set,
                 sets: Vec::new(),
+                related: Vec::new(),
                 on_no_match: OnNoMatch::Noop,
                 bind,
                 at: at.clone(),
@@ -882,7 +886,7 @@ fn holds(e: &Expr, row: &BTreeMap<String, String>) -> bool {
     }
 }
 
-fn term_passes(term: &Related, row: &BTreeMap<String, String>) -> bool {
+fn term_passes(term: &RelatedRows, row: &BTreeMap<String, String>) -> bool {
     term.filter.as_ref().is_none_or(|f| holds(f, row))
 }
 
@@ -911,7 +915,7 @@ fn completed(entity: &Entity, vals: &Valuation) -> Valuation {
 
 /// Whether every row these values allow passes the term (`Some(true)`), none
 /// does (`Some(false)`), or some do.
-fn passes(term: &Related, entity: &Entity, vals: &Valuation) -> Option<bool> {
+fn passes(term: &RelatedRows, entity: &Entity, vals: &Valuation) -> Option<bool> {
     let results: BTreeSet<bool> = combos(&completed(entity, vals))
         .iter()
         .map(|c| term_passes(term, c))
@@ -923,18 +927,18 @@ fn passes(term: &Related, entity: &Entity, vals: &Valuation) -> Option<bool> {
     }
 }
 
-fn passes_all(term: &Related, entity: &Entity, vals: &Valuation) -> bool {
+fn passes_all(term: &RelatedRows, entity: &Entity, vals: &Valuation) -> bool {
     passes(term, entity, vals) == Some(true)
 }
 
-fn passes_none(term: &Related, entity: &Entity, vals: &Valuation) -> bool {
+fn passes_none(term: &RelatedRows, entity: &Entity, vals: &Valuation) -> bool {
     passes(term, entity, vals) == Some(false)
 }
 
 /// What a write does to how many rows pass the term: for each row it may
 /// find, -1 (it leaves), 0, or 1 (it enters). Sorted, without repeats.
 fn moves(
-    term: &Related,
+    term: &RelatedRows,
     entity: &Entity,
     before: &Valuation,
     to: &Option<To>,
@@ -981,7 +985,7 @@ fn moves(
 
 /// Whether an aggregate's filter (a status filter and enum comparisons)
 /// counts exactly the rows the term's filter does.
-fn same_rows(term: &Related, entity: &Entity, filter: &Where, enums: &[&FieldCmp]) -> bool {
+fn same_rows(term: &RelatedRows, entity: &Entity, filter: &Where, enums: &[&FieldCmp]) -> bool {
     combos(&full(entity)).iter().all(|row| {
         let status_ok = entity.status.as_ref().is_none_or(|sf| {
             let s = &row[&sf.field];

@@ -178,6 +178,10 @@ fn the_ir_carries_its_version() {
         "24-ledger-entry-type",
         "29-ledger-double-post",
         "31-transfer-lock-parent",
+        // 33, 34: a relation filter, a list's `some`, a promise through a
+        // relation, a lock that throws.
+        "33-job-queue-paused",
+        "34-job-claim-parent-filter",
     ]
     .iter()
     .map(|c| {

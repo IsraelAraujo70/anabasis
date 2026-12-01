@@ -138,6 +138,12 @@ pub enum ICond {
         negated: bool,
         outcomes: Vec<Option<String>>,
     },
+    /// Some row of the list a `findMany` returned has its status in
+    /// `states`.
+    Some {
+        list: BindId,
+        states: Vec<String>,
+    },
     Not(Box<ICond>),
     And(Vec<ICond>),
     Or(Vec<ICond>),
@@ -151,7 +157,9 @@ impl ICond {
     pub fn binds(&self, out: &mut Vec<BindId>) {
         match self {
             ICond::Opaque => {}
-            ICond::Status { bind, .. } | ICond::Matched(bind) => out.push(*bind),
+            ICond::Status { bind, .. } | ICond::Matched(bind) | ICond::Some { list: bind, .. } => {
+                out.push(*bind)
+            }
             ICond::Elapsed { stamp: name, .. } | ICond::Outcome { value: name, .. } => {
                 if let Root::Bind(b) = name.root {
                     out.push(b);
@@ -190,6 +198,18 @@ pub struct Site {
     pub via: Vec<Loc>,
 }
 
+/// A write's filter on a row of another entity it relates to by a foreign
+/// key: see `ir::Related`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct IRelated {
+    pub entity: usize,
+    /// The foreign key of the written row the filter goes through.
+    pub fk: String,
+    pub row: IRow,
+    pub filter: Where,
+    pub matches: Vec<(String, CmpOp, IVal)>,
+}
+
 #[derive(Debug, Clone)]
 pub enum IOp {
     Create {
@@ -216,6 +236,9 @@ pub enum IOp {
     ReadMany {
         entity: usize,
         filter: Where,
+        matches: Vec<(String, CmpOp, IVal)>,
+        /// The whole filter is in `filter` and `matches`.
+        exact: bool,
         bind: BindId,
         site: Site,
     },
@@ -240,6 +263,8 @@ pub enum IOp {
         sets: Vec<String>,
         /// A compare-and-set against the status this read saw.
         same_as: Option<BindId>,
+        /// Filters on related rows (`queue: { status: ACTIVE }`).
+        related: Vec<IRelated>,
         on_no_match: OnNoMatch,
         bind: BindId,
         site: Site,
@@ -247,6 +272,8 @@ pub enum IOp {
     LockRow {
         entity: usize,
         row: IRow,
+        /// It throws when it finds no row (`update`).
+        throws: bool,
         site: Site,
     },
     LockKey {

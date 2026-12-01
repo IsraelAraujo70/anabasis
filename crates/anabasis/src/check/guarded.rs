@@ -276,7 +276,9 @@ fn mentioned(cond: &Cond, out: &mut BTreeSet<String>) {
         }
         // A test on a number, on time or on what a provider said says nothing
         // about the status.
-        Cond::Cmp { .. } | Cond::Elapsed { .. } | Cond::Outcome { .. } => {}
+        // Nor does a test of what a list of rows holds: no row's status in
+        // particular.
+        Cond::Cmp { .. } | Cond::Elapsed { .. } | Cond::Outcome { .. } | Cond::Some { .. } => {}
         Cond::Not(c) => mentioned(c, out),
         Cond::And(cs) | Cond::Or(cs) => cs.iter().for_each(|c| mentioned(c, out)),
     }
@@ -297,7 +299,8 @@ fn kleene(cond: &Cond, bind: &str, seen: Option<&str>) -> Option<bool> {
         | Cond::Matched(_)
         | Cond::Cmp { .. }
         | Cond::Elapsed { .. }
-        | Cond::Outcome { .. } => None,
+        | Cond::Outcome { .. }
+        | Cond::Some { .. } => None,
         Cond::Not(c) => kleene(c, bind, seen).map(|v| !v),
         Cond::And(cs) => {
             let vals: Vec<_> = cs.iter().map(|c| kleene(c, bind, seen)).collect();

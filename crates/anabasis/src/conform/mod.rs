@@ -192,6 +192,18 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
             ));
             continue;
         }
+        // A promise that reads the row's related row needs that row too.
+        let reads_related = slice.promise().is_some_and(|p| match &p.rule {
+            crate::ir::Rule::Holds(e) => !e.vias().is_empty(),
+            crate::ir::Rule::Lease(_) => false,
+        });
+        if reads_related {
+            report.unchecked.push(format!(
+                "{}: a promise that reads a related row is not checked against traces (conform follows one row at a time)",
+                slice.key()
+            ));
+            continue;
+        }
         // A count of related rows or of calls spans other rows and events no
         // trace shows (a call is not a query): not paired up yet either.
         let counts = slice.promise().is_some_and(|p| match &p.rule {

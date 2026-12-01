@@ -131,6 +131,7 @@ impl Index {
                     lock: Lock::Row { entity, row },
                     at,
                     via,
+                    ..
                 } => (
                     SiteKind::LockRow { row: row.clone() },
                     Some(entity),
@@ -141,6 +142,7 @@ impl Index {
                     lock: Lock::Key { key },
                     at,
                     via,
+                    ..
                 } => (SiteKind::LockKey { key: key.clone() }, None, at, via),
                 Op::Havoc { entity, at, via } => (SiteKind::Havoc, Some(entity), at, via),
                 Op::Transaction { at, body, .. } => {

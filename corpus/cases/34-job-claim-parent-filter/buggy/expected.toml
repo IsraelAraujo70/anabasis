@@ -1,0 +1,31 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user.no-job-runs-in-a-paused-queue]
+verdict = "violated"
+why = """
+`pause` reads every job of the queue and counts the running ones in memory, so it never pauses over a running job; but the claim asks the job only to be PENDING: a job enqueued into a paused queue is claimed and runs in it."""
+[[user.no-job-runs-in-a-paused-queue.at]]
+file = "src/jobs/jobs.service.ts"
+line = 55
+snippet = "const claimed = await tx.job.updateMany({"
