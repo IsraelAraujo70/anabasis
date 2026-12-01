@@ -196,6 +196,10 @@ pub enum IOp {
         entity: usize,
         row: IRow,
         filter: Where,
+        /// Comparisons on tracked numeric fields and relations.
+        matches: Vec<(String, CmpOp, IVal)>,
+        /// The whole filter is in `filter` and `matches`.
+        exact: bool,
         bind: BindId,
         on_no_match: OnNoMatch,
         site: Site,

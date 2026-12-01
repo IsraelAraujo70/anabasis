@@ -1,0 +1,68 @@
+{
+  "ir": 9,
+  "entities": [
+    { "name": "Show", "status": null, "states": [], "default": null, "terminal": [], "generated": ["id"] },
+    { "name": "Seat", "status": null, "states": [], "default": null, "terminal": [], "generated": ["id"],
+      "relations": [{"field": "showId", "entity": "Show", "references": "id", "at": "prisma/schema.prisma:20:3"}] },
+    { "name": "SeatHold", "status": {"field": "status", "enum": "HoldStatus", "at": "prisma/schema.prisma:38:3"},
+      "states": [
+        {"name": "ACTIVE", "at": "prisma/schema.prisma:27:3"},
+        {"name": "RELEASED", "at": "prisma/schema.prisma:28:3"}
+      ],
+      "default": "ACTIVE", "terminal": ["RELEASED"], "generated": ["id"],
+      "relations": [
+        {"field": "showId", "entity": "Show", "references": "id", "at": "prisma/schema.prisma:33:3"},
+        {"field": "seatId", "entity": "Seat", "references": "id", "at": "prisma/schema.prisma:35:3"}
+      ] }
+  ],
+  "processes": [
+    { "id": "HoldsController.hold", "trigger": {"kind": "http", "route": "POST /seats/:seatId/holds"},
+      "at": "src/holds/holds.controller.ts:13:3",
+      "body": [
+        { "op": "read", "entity": "Seat", "row": {"id": "seatId"}, "where": "any", "bind": "seat",
+          "on_no_match": "throw", "at": "src/holds/holds.service.ts:11:24", "via": ["src/holds/holds.controller.ts:14:12"] },
+        { "op": "read", "entity": "SeatHold", "row": "*", "where": {"in": ["ACTIVE"]},
+          "match": [{"field": "seatId", "op": "=", "value": "seatId"}], "exact": true, "bind": "taken",
+          "on_no_match": "noop", "at": "src/holds/holds.service.ts:12:25", "via": ["src/holds/holds.controller.ts:14:12"] },
+        { "op": "if", "cond": {"matched": "taken"}, "at": "src/holds/holds.service.ts:13:5", "via": ["src/holds/holds.controller.ts:14:12"],
+          "then": [
+            { "op": "throw", "at": "src/holds/holds.service.ts:14:7", "via": ["src/holds/holds.controller.ts:14:12"] }
+          ] },
+        { "op": "create", "entity": "SeatHold", "status": {"default": true},
+          "set": {"seatId": "seatId", "showId": "seat.showId"}, "at": "src/holds/holds.service.ts:16:12", "via": ["src/holds/holds.controller.ts:14:12"] }
+      ] },
+    { "id": "HoldsController.release", "trigger": {"kind": "http", "route": "POST /holds/:id/release"},
+      "at": "src/holds/holds.controller.ts:18:3",
+      "body": [
+        { "op": "write", "entity": "SeatHold", "row": {"id": "id"}, "where": {"in": ["ACTIVE"]}, "to": "RELEASED",
+          "on_no_match": "noop", "at": "src/holds/holds.service.ts:21:28", "via": ["src/holds/holds.controller.ts:19:12"] }
+      ] },
+    { "id": "ShowsController.create", "trigger": {"kind": "http", "route": "POST /shows"},
+      "at": "src/shows/shows.controller.ts:15:3",
+      "body": [
+        { "op": "if", "cond": "opaque", "at": "src/shows/shows.service.ts:10:5", "via": ["src/shows/shows.controller.ts:16:12"],
+          "then": [
+            { "op": "throw", "at": "src/shows/shows.service.ts:11:7", "via": ["src/shows/shows.controller.ts:16:12"] }
+          ] },
+        { "op": "create", "entity": "Show", "status": {"default": true},
+          "at": "src/shows/shows.service.ts:13:24", "via": ["src/shows/shows.controller.ts:16:12"] },
+        { "op": "for_each", "bind": "label", "at": "src/shows/shows.service.ts:14:5", "via": ["src/shows/shows.controller.ts:16:12"],
+          "body": [
+            { "op": "create", "entity": "Seat", "status": {"default": true}, "set": {"showId": "?"},
+              "at": "src/shows/shows.service.ts:15:13", "via": ["src/shows/shows.controller.ts:16:12"] }
+          ] }
+      ] }
+  ],
+  "transition_tables": [],
+  "promises": [
+    { "name": "one-active-hold-per-seat", "entity": "SeatHold", "at": "anabasis.promises.ts:5:1", "rows": ["a", "b"],
+      "holds": {"or": [
+        {"cmp": [{"field": "seatId", "row": "a"}, "!=", {"field": "seatId", "row": "b"}]},
+        {"cmp": [{"field": "status", "row": "a"}, "!=", "ACTIVE"]},
+        {"cmp": [{"field": "status", "row": "b"}, "!=", "ACTIVE"]}
+      ]} }
+  ],
+  "uncovered": [
+    { "at": "src/shows/shows.service.ts:15:13", "why": "a value of Seat.showId the extractor cannot evaluate: modeled as any value" }
+  ]
+}

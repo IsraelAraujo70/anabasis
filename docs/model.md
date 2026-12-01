@@ -279,7 +279,7 @@ rules above with these changes.
 
 ### Steps and history
 
-A `step` promise (`step<Job>(name, (before, after, ever) => ...)`) is checked
+A `step` promise (`step<Job>(name, (before, after) => ...)`) is checked
 on every step that changes what its model holds of the committed row:
 `before` is the committed row before the step, `after` the committed row
 after it, so a transaction is one step, at its commit. Creating the row is
@@ -295,7 +295,7 @@ The test reads each comparison and each `ever` as an independent truth
 value, so it may refuse a promise that does hold (`x > 0 || x <= 0`), never
 accept one that does not.
 
-`ever(r => e)` holds when `e` held on the committed row at some moment since
+`ever(row, (r) => e)` holds when `e` held on the committed row at some moment since
 the row was created, up to the moment the enclosing expression is about: now
 in a `promise`, `before` in a `step`. An `ever` inside another is about the
 moments up to the one the outer looks at. The model adds one boolean per
@@ -324,6 +324,106 @@ moments up to the one the outer looks at. The model adds one boolean per
 `known` and the built-in events (`reach`, `exit`, stale and terminal
 transitions) are not in these models; their events are `promise` and
 `bound`.
+
+## Several rows
+
+A promise with two parameters (`(a, b) => a.seatId !== b.seatId || ...`)
+must hold for every two different rows of its entity, so one tracked row
+cannot show it broken. Its model holds `[check] rows` rows of the entity
+(2 by default, at most 4), built by the rules above with these changes.
+Every other model keeps one row.
+
+- **Rows are slots.** The row variables (`status`, `committed`, `rowLock`,
+  the record of tracked fields, `born`) are functions over the slots
+  `row1..rowN`, model values. A run still decides, for each row it names,
+  whether that row is one of the model's (the variants of a process); when
+  it is, which slot it is is a field of the run's local record, chosen when
+  the run starts (an iteration, for a name new in each one). A name chosen
+  afresh at a statement picks its slot there. Two names of one run may pick
+  the same slot: then they are the same row. A create makes any absent slot,
+  or another row; a row that is none of the slots is any row of the
+  unbounded rest.
+- **Relations are ids.** The relations a promise compares and the ones an
+  exact read filters on are tracked fields of each row, valued in `Ids`, N
+  model values (`id1..idN`): N rows of each other entity. An input used as
+  an id takes any of them when its run starts.
+- **A relation read through another entity's row.** `seat.showId`, where
+  `seat` is a read of a Seat by id, is the same id every time the same seat
+  is read, as long as nothing writes `Seat.showId` (no write sets it, no
+  code the extractor cannot follow touches Seat): a function from seat ids
+  to show ids, any function, fixed for the behaviour (`rf`). When something
+  may write it, each read gives any id.
+- **Exact reads.** A read of no unique field whose whole filter is in the
+  IR (`exact`: the status and the relations or numbers it compares, every
+  one of them kept) finds nothing only when no row of the model matches it
+  as the reader sees them (committed, or its own transaction's). When its
+  row is not one of the model's, it found a row of the unbounded rest
+  (`found`: matched, with a status and values nobody knows) or nothing. A
+  read that is not exact may still miss, as before. A read with `skip`,
+  `cursor` or `take` is not exact (it may skip the one row that matches),
+  and neither is one inside a transaction at `repeatable_read`, `snapshot`
+  or an unknown level: its snapshot, taken at the transaction's first
+  statement, misses a row another transaction committed later, even
+  behind a lock.
+- **Locks on another entity's row.** A row lock on another entity's row by
+  its id (`FOR UPDATE` on the show, by `seat.showId`) is a lock on that id
+  (`vlk`), held until the transaction ends. When the id comes from a
+  required relation, the row exists (the foreign key says so) and the lock
+  is always taken; otherwise (an optional relation may be null, an input
+  may name no row) it may find no row and lock nothing. With one row, such
+  a lock is still left out.
+- **What changes a relation.** A write that sets the foreign key, or the
+  relation field (`seat: { connect: { id } }`, whose id it sets;
+  `disconnect` or anything else there sets an unknown id), the `update`
+  part of an `upsert`, a raw `UPDATE` of the table (any id), and, from the
+  side without the key, `connect` or `disconnect` (`seats: { connect }`,
+  which changes the other rows: code the extractor cannot follow there).
+- **Providers.** A provider acts once per row; the model of several rows
+  keeps no provider state, so what a declared provider says there is any
+  value, as if nothing were declared, and a promise over two rows may not
+  read one.
+- **Keys.** An advisory key naming one row of the entity is a key per slot;
+  one naming more rows is left out (only removes exclusion).
+- **Writes of no one row** (`updateMany`, raw `UPDATE`) change every slot of
+  some non-empty set, each of which matches, in one step.
+- **The promise** is `\A x, y \in Slots : x # y => Holds2(...)` on the
+  committed rows, checked after every step as before.
+
+A pass holds within the row bound, as it does within the instance bound and
+the range of values: N rows of the promise's entity related among
+themselves, and N rows of each other entity.
+
+### Symmetry
+
+The runs of a process are interchangeable: a model starts every run idle,
+and no action names one. So are the slots and the ids of a model of several
+rows. `[check] symmetry` (on by default) declares them so (`SYMMETRY`, the
+permutations of each process's runs, of the slots and of the ids, all at
+once), and the checker keeps one state per permutation. No event and no
+constant names a run, a slot or an id, so every event a permuted state has,
+the original has too. everystate and TLC give the same verdicts and the same
+state counts with it (`tests/model.rs`, and the corpus suite runs with it).
+`conform` turns it off: a trace names its runs.
+
+Case `28-booking-seats` (the fixed twin, where the whole state space is
+explored), 2 concurrent runs of each process, everystate:
+
+| Rows | Without symmetry | With symmetry | Factor |
+|---|---|---|---|
+| 2 | 4,548 states | 737 states | 6.2 |
+| 3 | 1,060,410 states (114 s) | 20,592 states (11.6 s) | 51.5 |
+
+Case `30-job-batch-complete` (#40) is measured the same way when its
+promises over related rows land on this model.
+
+### Where the states grew
+
+Every model's report gives its row bound, the concurrent runs of each
+process, whether symmetry was on, and for each process the local states one
+of its runs can be in (its statement nodes times the values of each field of
+its local record), largest first: the factor each run of that process
+multiplies the states by. It is read from the model, not from the run, so it
+costs nothing and is the same on both checkers.
 
 ## Providers and declared assumptions
 
@@ -716,16 +816,17 @@ Where the model says more than the code does (false alarms):
   is still checked.
 - `known` keeps every test of the run: a run that tests one status, sees the
   row change, reads it again and tests another, can look stale.
-- Locks on another entity's row are left out, so writes they serialize are
-  interleaved anyway.
+- Locks on another entity's row are left out (except in a model of several
+  rows, by id), so writes they serialize are interleaved anyway.
 - The variants of a process are independent choices: two names that are the
   same row in the code can be different rows in the model.
 
 - A violation that still comes from an uncommitted value outside the range
   after the last refinement is reported, though the run may roll it back
   (the note says so).
-- A user promise is checked on one row at a time, and a write that leaves the
-  status alone takes no lock in the models of the built-in promises.
+- A user promise is checked on one row at a time (two, for a promise over
+  two rows), and a write that leaves the status alone takes no lock in the
+  models of the built-in promises.
 - A test on a tracked field of the row an `update` returns, or of an element
   of a `findMany`, is opaque, so a transaction that writes, reads the result
   and rolls back may look like it commits a broken row.
@@ -768,6 +869,15 @@ Where the model may say less (a pass that is not a proof):
 - `no-dead-state`, as above.
 - Everything holds within the instance bound and for one row at a time; a
   user promise also within the range of values, and a step that leaves the
-  range is not followed further (the report notes where).
+  range is not followed further (the report notes where). A promise over two
+  rows holds within the row bound: N rows of its entity, N ids of every
+  other.
+- `conform` does not check the model of a promise over two rows (it follows
+  one row at a time); its report lists it as not checked.
+- A write of a relation that no recognized entry point reaches (an
+  `@OnEvent` handler, a lifecycle hook) is only listed in `uncovered`, as
+  any unreached write: the relation it changes is still read as fixed.
+- A Prisma client extension (soft deletes, a read replica) is modeled as
+  plain queries: an exact read through one may in truth find nothing.
 - A test the IR made opaque, or a condition on a read that found nothing,
   narrows nothing, so `no-stale-transition` does not see it.

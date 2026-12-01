@@ -3,12 +3,13 @@
 // runs them: anabasis reads the promises file, it never executes it.
 
 /**
- * Whether `held` was true of the row at some moment of its past, as the
- * database stored it, the present moment included:
- * `ever(j => j.status === JobStatus.CANCELLED)`. An `ever` inside `held` is
- * about the moments up to the one `held` looks at.
+ * Whether `held` was true of `row` at some moment of its past, as the
+ * database stored it, up to the moment `row` is about (now, in a `promise`;
+ * the row before the step, in a `step`):
+ * `ever(j, (past) => past.status === JobStatus.CANCELLED)`. An `ever` inside
+ * `held` names the row of `held`. Only in a promise over one row.
  */
-export type Ever<Row> = (held: (row: Row) => boolean) => boolean;
+export declare function ever<Row>(row: Row, held: (row: Row) => boolean): boolean;
 
 /**
  * Something that must hold for every row of `Row` at every moment, as the
@@ -16,23 +17,24 @@ export type Ever<Row> = (held: (row: Row) => boolean) => boolean;
  * `holds` may compare the row's status, enum and `Int` fields with each other
  * or with literals (an enum field with one of its values), and what a
  * provider did with the row (`gateway(p) === 'PAID'`) with its outcomes,
- * joined by `&&`, `||` and `!`, and ask `ever` about the row's past.
+ * joined by `&&`, `||` and `!`, and ask `ever` about the row's past. With a
+ * second parameter it must hold for every two different rows, and may also
+ * compare their ids and foreign keys:
+ * `promise<SeatHold>('one-active-hold-per-seat', (a, b) =>
+ * a.seatId !== b.seatId || a.status !== 'ACTIVE' || b.status !== 'ACTIVE')`.
  */
-export declare function promise<Row>(name: string, holds: (row: Row, ever: Ever<Row>) => boolean): void;
+export declare function promise<Row>(name: string, holds: (row: Row, other: Row) => boolean): void;
 
 /**
  * Something that must hold for every step that changes what it names of a
  * row of `Row`, as the database stores it: `before` is the row before the
- * step, `after` the row after it, and `ever` asks about the moments up to
- * `before`. Creating the row is not a step. It must hold when `before` and
- * `after` are the same row, since a step that changes nothing it names is
- * not checked. The same expressions as `promise`, on both rows:
+ * step, `after` the row after it. Creating the row is not a step. It must
+ * hold when `before` and `after` are the same row, since a step that changes
+ * nothing it names is not checked. The same expressions as `promise`, on
+ * both rows, and `ever(before, ...)`:
  * `step<Job>('runs-from-the-queue', (b, a) => b.status === a.status || a.status !== JobStatus.RUNNING || b.status === JobStatus.QUEUED)`.
  */
-export declare function step<Row>(
-  name: string,
-  holds: (before: Row, after: Row, ever: Ever<Row>) => boolean,
-): void;
+export declare function step<Row>(name: string, holds: (before: Row, after: Row) => boolean): void;
 
 /**
  * Treat what `fn` returns as any value: `cut(PricingService.prototype.quote)`.

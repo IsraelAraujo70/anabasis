@@ -95,6 +95,7 @@ anabasis check examples/quickstart
 <!-- quickstart: output -->
 ```text
 Invoice (4 processes, 2 concurrent runs each; 5 states, 6 everystate runs, 0.2 s)
+  states: 1 row(s), 2 runs each, symmetry on; local states per run, largest first: InvoicesController.issue (16), InvoicesController.pay (16), InvoicesController.void (16)
   terminal-is-final         violated
     src/invoices/invoices.service.ts:27:24  VOID -> PAID
       how VOID -> PAID happens:
@@ -135,6 +136,7 @@ anabasis check examples/quickstart
 <!-- quickstart: output -->
 ```text
 Invoice (4 processes, 2 concurrent runs each; 5 states, 5 everystate runs, 0.1 s)
+  states: 1 row(s), 2 runs each, symmetry on; local states per run, largest first: InvoicesController.issue (16), InvoicesController.pay (16), InvoicesController.void (16)
   terminal-is-final         holds
   transition-is-guarded     holds
   no-stale-transition       holds
@@ -277,12 +279,12 @@ hold for every step that changes a row, on the row before and after it
 ([how](docs/model.md#steps-and-history)):
 
 ```ts
-step<Job>('starts-only-from-the-queue', (before, after, ever) =>
+step<Job>('starts-only-from-the-queue', (before, after) =>
   before.status === after.status || after.status !== JobStatus.RUNNING ||
   ((before.status === JobStatus.QUEUED || before.status === JobStatus.RETRY) &&
-    !ever((j) => j.status === JobStatus.CANCELLED)));
-promise<Job>('cancelled-never-done', (j, ever) =>
-  j.status !== JobStatus.DONE || !ever((past) => past.status === JobStatus.CANCELLED));
+    !ever(before, (j) => j.status === JobStatus.CANCELLED)));
+promise<Job>('cancelled-never-done', (j) =>
+  j.status !== JobStatus.DONE || !ever(j, (past) => past.status === JobStatus.CANCELLED));
 ```
 
 `lease<Job>('job-lease', (j) => j.leasedAt, LEASE_MS)` declares a lease on a

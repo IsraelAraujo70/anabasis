@@ -20,13 +20,14 @@ use oxc_span::{GetSpan, Span};
 
 use crate::adapter::prisma::schema::Schema;
 use crate::ir::{
-    CmpOp, Expr, Lease, LeaseKind, Loc, PromiseKind, Provider, Rule, StepRow, Term, UserPromise,
+    AFTER, BEFORE, CmpOp, Expr, Lease, LeaseKind, Loc, PromiseKind, Provider, Rule, Term,
+    UserPromise,
 };
 use crate::project::{ImportName, Project, SourceFile};
 
 /// The promises file, at the project root.
 pub const FILE: &str = "anabasis.promises.ts";
-/// The declarations of `promise`, `step` and `cut`, written by `anabasis init`.
+/// The declarations of `promise`, `step`, `ever` and `cut`, written by `anabasis init`.
 pub const DECLARATIONS_FILE: &str = "anabasis.d.ts";
 
 /// What `anabasis init` writes to `anabasis.d.ts`.
@@ -35,12 +36,13 @@ pub const DECLARATIONS: &str = r#"// Written by `anabasis init`; anabasis owns t
 // runs them: anabasis reads the promises file, it never executes it.
 
 /**
- * Whether `held` was true of the row at some moment of its past, as the
- * database stored it, the present moment included:
- * `ever(j => j.status === JobStatus.CANCELLED)`. An `ever` inside `held` is
- * about the moments up to the one `held` looks at.
+ * Whether `held` was true of `row` at some moment of its past, as the
+ * database stored it, up to the moment `row` is about (now, in a `promise`;
+ * the row before the step, in a `step`):
+ * `ever(j, (past) => past.status === JobStatus.CANCELLED)`. An `ever` inside
+ * `held` names the row of `held`. Only in a promise over one row.
  */
-export type Ever<Row> = (held: (row: Row) => boolean) => boolean;
+export declare function ever<Row>(row: Row, held: (row: Row) => boolean): boolean;
 
 /**
  * Something that must hold for every row of `Row` at every moment, as the
@@ -48,23 +50,24 @@ export type Ever<Row> = (held: (row: Row) => boolean) => boolean;
  * `holds` may compare the row's status, enum and `Int` fields with each other
  * or with literals (an enum field with one of its values), and what a
  * provider did with the row (`gateway(p) === 'PAID'`) with its outcomes,
- * joined by `&&`, `||` and `!`, and ask `ever` about the row's past.
+ * joined by `&&`, `||` and `!`, and ask `ever` about the row's past. With a
+ * second parameter it must hold for every two different rows, and may also
+ * compare their ids and foreign keys:
+ * `promise<SeatHold>('one-active-hold-per-seat', (a, b) =>
+ * a.seatId !== b.seatId || a.status !== 'ACTIVE' || b.status !== 'ACTIVE')`.
  */
-export declare function promise<Row>(name: string, holds: (row: Row, ever: Ever<Row>) => boolean): void;
+export declare function promise<Row>(name: string, holds: (row: Row, other: Row) => boolean): void;
 
 /**
  * Something that must hold for every step that changes what it names of a
  * row of `Row`, as the database stores it: `before` is the row before the
- * step, `after` the row after it, and `ever` asks about the moments up to
- * `before`. Creating the row is not a step. It must hold when `before` and
- * `after` are the same row, since a step that changes nothing it names is
- * not checked. The same expressions as `promise`, on both rows:
+ * step, `after` the row after it. Creating the row is not a step. It must
+ * hold when `before` and `after` are the same row, since a step that changes
+ * nothing it names is not checked. The same expressions as `promise`, on
+ * both rows, and `ever(before, ...)`:
  * `step<Job>('runs-from-the-queue', (b, a) => b.status === a.status || a.status !== JobStatus.RUNNING || b.status === JobStatus.QUEUED)`.
  */
-export declare function step<Row>(
-  name: string,
-  holds: (before: Row, after: Row, ever: Ever<Row>) => boolean,
-): void;
+export declare function step<Row>(name: string, holds: (before: Row, after: Row) => boolean): void;
 
 /**
  * Treat what `fn` returns as any value: `cut(PricingService.prototype.quote)`.
@@ -250,16 +253,37 @@ struct Reader<'p, 'a> {
     consts: Vec<(String, usize)>,
 }
 
-/// What the names in a promise's expression mean: its row parameters (one,
-/// or `before` and `after` in a step, or the one of the `ever` callback the
-/// expression is in), the `ever` parameter, and the model.
+/// What the names in a promise's expression mean: its row parameters and
+/// the shape that says which row each one is, and the model.
 struct Row<'s> {
-    params: Vec<(&'s str, Option<StepRow>)>,
-    ever: Option<&'s str>,
+    params: Vec<&'s str>,
+    shape: Shape,
     model: &'s str,
     providers: &'s [Provider],
     /// Inside the function of an `ever`.
     in_ever: bool,
+}
+
+/// Which rows a promise's parameters are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// One row (or the row of an `ever`'s function).
+    One,
+    /// Two different rows, named by their parameters.
+    Two,
+    /// The row before and the row after a step.
+    Step,
+}
+
+impl Row<'_> {
+    /// The `row` a field of parameter `i` carries in the IR.
+    fn tag(&self, i: usize) -> Option<String> {
+        match self.shape {
+            Shape::One => None,
+            Shape::Two => Some(self.params[i].to_owned()),
+            Shape::Step => Some(if i == 0 { BEFORE } else { AFTER }.to_owned()),
+        }
+    }
 }
 
 impl<'a> Reader<'_, 'a> {
@@ -737,32 +761,31 @@ impl<'a> Reader<'_, 'a> {
                 "write the promise as an arrow function: `(p) => ...`",
             ));
         };
-        let mut names = Vec::new();
-        for p in &arrow.params.items {
-            match p.pattern.get_binding_identifier() {
-                Some(id) if p.initializer.is_none() => names.push(id.name.as_str()),
-                _ => return Err(self.error(p.span, "a parameter must be a plain name")),
-            }
-        }
-        let rows = match kind {
-            PromiseKind::Always => 1,
-            PromiseKind::Step => 2,
+        let items = arrow.params.items.as_slice();
+        let (min, expected) = match kind {
+            PromiseKind::Always => (1, "one parameter, the row, or two, two different rows"),
+            PromiseKind::Step => (
+                2,
+                "the row before and the row after: `(before, after) => ...`",
+            ),
         };
-        if arrow.params.rest.is_some() || names.len() < rows || names.len() > rows + 1 {
-            let expected = match kind {
-                PromiseKind::Always => "the row, and optionally `ever`: `(p, ever) => ...`",
-                PromiseKind::Step => {
-                    "the row before and the row after, and optionally `ever`: `(before, after, ever) => ...`"
-                }
-            };
+        if items.len() < min || items.len() > 2 || arrow.params.rest.is_some() {
             return Err(self.error(arrow.params.span, format!("the function takes {expected}")));
         }
-        let params = match kind {
-            PromiseKind::Always => vec![(names[0], None)],
-            PromiseKind::Step => vec![
-                (names[0], Some(StepRow::Before)),
-                (names[1], Some(StepRow::After)),
-            ],
+        let mut params = Vec::new();
+        for p in items {
+            match p.pattern.get_binding_identifier() {
+                Some(id) if p.initializer.is_none() => params.push(id.name.as_str()),
+                _ => return Err(self.error(p.span, "a row parameter must be a plain name")),
+            }
+        }
+        if params.len() == 2 && params[0] == params[1] {
+            return Err(self.error(arrow.params.span, "the two rows need two names"));
+        }
+        let shape = match (kind, params.len()) {
+            (PromiseKind::Step, _) => Shape::Step,
+            (PromiseKind::Always, 2) => Shape::Two,
+            (PromiseKind::Always, _) => Shape::One,
         };
         let body = match &arrow.body {
             ArrowFunctionBody::FunctionBody(_) => None,
@@ -774,9 +797,14 @@ impl<'a> Reader<'_, 'a> {
                 "the function's body must be one expression: `(p) => p.stock >= 0`",
             ));
         };
+        let rows: Vec<String> = if shape == Shape::Two {
+            params.iter().map(|p| (*p).to_owned()).collect()
+        } else {
+            Vec::new()
+        };
         let row = Row {
             params,
-            ever: names.get(rows).copied(),
+            shape,
             model: &model_def.name,
             providers,
             in_ever: false,
@@ -797,6 +825,7 @@ impl<'a> Reader<'_, 'a> {
             entity: model,
             kind,
             at: self.loc(call.span),
+            rows,
             rule: Rule::Holds(holds),
         })
     }
@@ -907,6 +936,7 @@ impl<'a> Reader<'_, 'a> {
         Ok(LeaseKind::ALL
             .iter()
             .map(|kind| UserPromise {
+                rows: Vec::new(),
                 name: format!("{name}/{}", kind.suffix()),
                 entity: model.clone(),
                 kind: PromiseKind::Always,
@@ -1038,7 +1068,7 @@ impl<'a> Reader<'_, 'a> {
                 Ok(Expr::Not(Box::new(self.expr(row, &u.argument)?)))
             }
             Expression::CallExpression(call)
-                if matches!(&call.callee, Expression::Identifier(id) if Some(id.name.as_str()) == row.ever) =>
+                if matches!(&call.callee, Expression::Identifier(id) if id.name == "ever") =>
             {
                 self.ever(row, call)
             }
@@ -1095,22 +1125,29 @@ impl<'a> Reader<'_, 'a> {
                 return Ok(None);
             };
             // What a provider did is the present only: the model keeps no
-            // history of it, so a step or an `ever` cannot read it.
-            let param = match row.params.as_slice() {
-                [(p, None)] if !row.in_ever => *p,
-                _ => {
-                    return Err(self.error(
-                        c.span,
-                        "what a provider did can be read in a `promise` only, outside `ever`",
-                    ));
-                }
-            };
+            // history of it, and the model of two rows holds no provider (one
+            // that acts once per row would need one per row).
+            if row.shape == Shape::Two {
+                return Err(self.error(
+                    c.span,
+                    "a promise over two rows cannot read a provider: write it over one row",
+                ));
+            }
+            if row.shape == Shape::Step || row.in_ever {
+                return Err(self.error(
+                    c.span,
+                    "what a provider did can be read in a `promise` only, outside `ever`",
+                ));
+            }
             match c.arguments.as_slice() {
-                [oxc_ast::ast::Argument::Identifier(a)] if a.name.as_str() == param => {}
+                [oxc_ast::ast::Argument::Identifier(a)] if a.name.as_str() == row.params[0] => {}
                 _ => {
                     return Err(self.error(
                         c.span,
-                        format!("a provider reads the row: `{}({param})`", callee.name),
+                        format!(
+                            "a provider reads the row: `{}({})`",
+                            callee.name, row.params[0]
+                        ),
                     ));
                 }
             }
@@ -1181,6 +1218,7 @@ impl<'a> Reader<'_, 'a> {
         let kind = |t: &Term| match t {
             Term::Field { field, .. } => match model.field(field) {
                 Some(f) if f.ty == "Int" => Kind::Int,
+                _ if model.relations().iter().any(|(fk, ..)| fk.name == *field) => Kind::Ref,
                 _ => Kind::Status,
             },
             Term::Int(_) => Kind::Int,
@@ -1188,7 +1226,17 @@ impl<'a> Reader<'_, 'a> {
         };
         let (lk, rk) = (kind(&left), kind(&right));
         if lk != rk {
-            return Err(self.error(span, "compares a status with a number"));
+            return Err(self.error(
+                span,
+                if lk == Kind::Ref || rk == Kind::Ref {
+                    "a foreign key is compared with a foreign key only"
+                } else {
+                    "compares a status with a number"
+                },
+            ));
+        }
+        if lk == Kind::Ref && !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+            return Err(self.error(span, "foreign keys are compared with === or !== only"));
         }
         if !matches!(left, Term::Field { .. }) && !matches!(right, Term::Field { .. }) {
             return Err(self.error(span, "compares two literals: name a field of the row"));
@@ -1277,8 +1325,8 @@ impl<'a> Reader<'_, 'a> {
                     return Err(self.error(m.span, "name a field of the row: `p.field`"));
                 };
                 let key = m.property.name.as_str();
-                let param = row.params.iter().find(|(p, _)| *p == object.name.as_str());
-                if let Some(&(_, step_row)) = param {
+                let param = row.params.iter().position(|p| *p == object.name.as_str());
+                if let Some(i) = param {
                     let Some(field) = model.field(key) else {
                         return Err(self.error(
                             m.span,
@@ -1286,11 +1334,12 @@ impl<'a> Reader<'_, 'a> {
                         ));
                     };
                     let is_enum = self.schema.enum_def(&field.ty).is_some();
-                    if !is_enum && field.ty != "Int" {
+                    let is_ref = model.relations().iter().any(|(fk, ..)| fk.name == key);
+                    if !is_enum && !is_ref && field.ty != "Int" {
                         return Err(self.error(
                             m.span,
                             format!(
-                                "`{key}` is a {}: a promise may name the status, enum and `Int` fields only",
+                                "`{key}` is a {}: a promise may name the status, enum and `Int` fields and foreign keys only",
                                 field.ty
                             ),
                         ));
@@ -1303,7 +1352,7 @@ impl<'a> Reader<'_, 'a> {
                     }
                     return Ok(Term::Field {
                         field: key.into(),
-                        row: step_row,
+                        row: row.tag(i),
                     });
                 }
                 // `WalletStatus.CLOSED`: a member of a Prisma enum.
@@ -1335,15 +1384,48 @@ impl<'a> Reader<'_, 'a> {
     /// `ever((r) => e)`: `e` held at some moment of the row's past. Inside,
     /// only the callback's row may be named; a nested `ever` is about the
     /// moments up to the one `e` looks at.
+    /// `ever(r, (p) => e)`: `e` held at some moment of `r`'s past, up to
+    /// the moment `r` is about. Inside, only `p` may be named; a nested
+    /// `ever` names `p` and is about the moments up to the one `e` looks at.
     fn ever(
         &self,
         row: &Row<'_>,
         call: &'a oxc_ast::ast::CallExpression<'a>,
     ) -> Result<Expr, Report> {
-        let shape = "`ever` takes one function of the row: `ever((r) => r.status === ...)`";
-        let [arg] = call.arguments.as_slice() else {
+        let shape =
+            "`ever` takes the row and one function of it: `ever(j, (past) => past.status === ...)`";
+        let [of, arg] = call.arguments.as_slice() else {
             return Err(self.error(call.span, shape));
         };
+        // The model keeps the history of one row, up to the row a step
+        // starts from.
+        if row.shape == Shape::Two {
+            return Err(self.error(
+                call.span,
+                "a promise over two rows cannot ask `ever`: write it over one row",
+            ));
+        }
+        let named = match of {
+            oxc_ast::ast::Argument::Identifier(id) => {
+                row.params.iter().position(|p| *p == id.name.as_str())
+            }
+            _ => None,
+        };
+        match named {
+            Some(0) => {}
+            Some(_) => {
+                return Err(self.error(
+                    of.span(),
+                    "in a step, `ever` asks about the row before: `ever(before, ...)`",
+                ));
+            }
+            None => {
+                return Err(self.error(
+                    of.span(),
+                    format!("`ever` asks about the row: `ever({}, ...)`", row.params[0]),
+                ));
+            }
+        }
         let oxc_ast::ast::Argument::ArrowFunctionExpression(arrow) = arg else {
             return Err(self.error(arg.span(), shape));
         };
@@ -1364,8 +1446,8 @@ impl<'a> Reader<'_, 'a> {
             return Err(self.error(arrow.span, "the function's body must be one expression"));
         };
         let inner = Row {
-            params: vec![(param, None)],
-            ever: row.ever,
+            params: vec![param],
+            shape: Shape::One,
             model: row.model,
             providers: row.providers,
             in_ever: true,
@@ -1486,6 +1568,8 @@ fn object_props<'x, 'a>(e: &'x Expression<'a>) -> Option<Vec<(String, &'x Expres
 enum Kind {
     Int,
     Status,
+    /// A foreign key: compared with foreign keys, for equality.
+    Ref,
 }
 
 /// The initializer of a `const name = ...` at the top level of `file`.

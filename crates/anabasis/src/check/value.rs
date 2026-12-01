@@ -125,9 +125,44 @@ impl Parser<'_> {
                 self.record()
             }
             Some(b'-' | b'0'..=b'9') => self.int(),
+            Some(b'(') => {
+                self.expect("(")?;
+                self.function()
+            }
             _ if self.eat("TRUE") => Ok(Value::Bool(true)),
             _ if self.eat("FALSE") => Ok(Value::Bool(false)),
+            // A model value (`s1`, `k1_2`).
+            Some(c) if c.is_ascii_alphabetic() => Ok(Value::Str(self.ident())),
             _ => Err(self.err("expected a value")),
+        }
+    }
+
+    fn ident(&mut self) -> String {
+        let start = self.i;
+        while self.i < self.s.len()
+            && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_')
+        {
+            self.i += 1;
+        }
+        String::from_utf8_lossy(&self.s[start..self.i]).into_owned()
+    }
+
+    /// `(k1 :> v1 @@ k2 :> v2)`, a function on model values or numbers: a
+    /// record with the keys as field names.
+    fn function(&mut self) -> Result<Value, ParseError> {
+        let mut fields = Vec::new();
+        loop {
+            let key = match self.value()? {
+                Value::Str(k) => k,
+                Value::Int(n) => n.to_string(),
+                _ => return Err(self.err("expected a key")),
+            };
+            self.expect(":>")?;
+            fields.push((key, self.value()?));
+            if self.eat(")") {
+                return Ok(Value::Rec(fields));
+            }
+            self.expect("@@")?;
         }
     }
 

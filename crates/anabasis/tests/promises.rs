@@ -20,7 +20,7 @@ fn project(name: &str, promises: &str) -> TempDir {
 }
 
 const HEADER: &str = "import type { Order, Stock } from './src/generated/prisma/client.js';\n\
-                      import { cut, promise, step } from './anabasis.js';\n\
+                      import { cut, ever, promise, step } from './anabasis.js';\n\
                       import { StockService } from './src/stock.service.js';\n";
 
 /// Every way out of the subset, the message it gives and where: line 4 is
@@ -105,24 +105,41 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
             "the function takes the row before and the row after",
         ),
         (
-            "step<Order>('a', (b, a, ever, x) => b.status === 'OPEN');",
+            "step<Order>('a', (b, a, x) => b.status === 'OPEN');",
             "4:18",
             "the function takes the row before and the row after",
         ),
         (
             "promise<Order>('a', (o) => ever((p) => p.status === 'PAID'));",
             "4:28",
-            "not supported in a promise",
+            "`ever` takes the row and one function of it",
         ),
         (
-            "promise<Order>('a', (o, ever) => ever((p) => o.status === 'PAID'));",
-            "4:46",
+            "promise<Order>('a', (o) => ever(o, (p) => o.status === 'PAID'));",
+            "4:43",
             "`o` is not a row parameter here",
         ),
         (
-            "promise<Order>('a', (o, ever) => ever(o.status === 'PAID'));",
-            "4:39",
-            "`ever` takes one function of the row",
+            "promise<Order>('a', (o) => ever(o, o.status === 'PAID'));",
+            "4:36",
+            "`ever` takes the row and one function of it",
+        ),
+        (
+            "promise<Order>('a', (o) => ever(q, (p) => p.status === 'PAID'));",
+            "4:33",
+            "`ever` asks about the row: `ever(o, ...)`",
+        ),
+        // In a step, the history is the one up to the row before.
+        (
+            "step<Order>('a', (b, a) => b.status === a.status || ever(a, (p) => p.status === 'PAID'));",
+            "4:58",
+            "in a step, `ever` asks about the row before",
+        ),
+        // The model of two rows keeps no history.
+        (
+            "promise<Order>('a', (x, y) => x.status !== 'PAID' || !ever(x, (p) => p.status === 'PAID'));",
+            "4:55",
+            "a promise over two rows cannot ask `ever`",
         ),
         (
             "step<Order>('a', (b, a) => b.status === b.status);",
@@ -278,8 +295,8 @@ fn the_subset_is_accepted() {
         &format!(
             "{HEADER}promise<Stock>('a', (s) => !(s.units < -1) && (s.units <= 100 || 3 > s.units));\n\
              promise<Order>('b', (o) => o.status !== 'PAID' || o.status === 'OPEN');\n\
-             step<Order>('c', (b, a, ever) => b.status === a.status || !ever((p) => p.status === 'PAID'));\n\
-             promise<Order>('d', (o, ever) => !ever((p) => p.status !== 'OPEN' && ever((q) => q.status === 'OPEN')));\n\
+             step<Order>('c', (b, a) => b.status === a.status || !ever(b, (p) => p.status === 'PAID'));\n\
+             promise<Order>('d', (o) => !ever(o, (p) => p.status !== 'OPEN' && ever(p, (q) => q.status === 'OPEN')));\n\
              step<Order>('e', (b, a) => b.status === 'PAID' || a.status !== 'PAID');\n"
         ),
     );

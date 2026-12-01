@@ -436,7 +436,7 @@ false alarms, and everystate and TLC agree on every model.
 
 #### Promises about a step and about history (#43)
 
-Status: done (IR v8; [how](model.md#steps-and-history)). Case 35 gives its
+Status: done (IR v9; [how](model.md#steps-and-history)). Case 35 gives its
 verdicts on everystate and TLC, and its scenario's traces conform to their
 own twin's models.
 
@@ -444,17 +444,17 @@ Two forms join `promise` in `anabasis.promises.ts`, typed by the
 `anabasis.d.ts` that `anabasis init` writes:
 
 ```ts
-step<Job>('starts-only-from-the-queue', (before, after, ever) =>
+step<Job>('starts-only-from-the-queue', (before, after) =>
   before.status === after.status || after.status !== JobStatus.RUNNING ||
   ((before.status === JobStatus.QUEUED || before.status === JobStatus.RETRY) &&
-    !ever((j) => j.status === JobStatus.CANCELLED)));
-promise<Job>('cancelled-never-done', (j, ever) =>
-  j.status !== JobStatus.DONE || !ever((past) => past.status === JobStatus.CANCELLED));
+    !ever(before, (j) => j.status === JobStatus.CANCELLED)));
+promise<Job>('cancelled-never-done', (j) =>
+  j.status !== JobStatus.DONE || !ever(j, (past) => past.status === JobStatus.CANCELLED));
 ```
 
 Acceptance:
 
-- `step<Row>(name, (before, after, ever) => ...)` is checked on every step
+- `step<Row>(name, (before, after) => ...)` is checked on every step
   that changes the committed row: `before` is the committed row before it,
   `after` the committed row after it (a transaction is one step, at its
   commit). Creating the row is not a step, and neither is a write that
@@ -463,11 +463,11 @@ Acceptance:
   that may not, at its line (found by the cross-review: `after.version >
   before.version` passed while a write of the status alone broke it). A
   violation is at the step's statement.
-- `ever(row => e)` holds when `e` held on the committed row at some moment
+- `ever(row, (r) => e)` holds when `e` held on the committed row at some moment
   since it was created, the present included; in a step, up to `before`. An
   `ever` inside another is about the moments up to the one the outer looks
   at, so "never came back to Y" is
-  `!(r.status === Y && ever(p => p.status !== Y && ever(q => q.status === Y)))`.
+  `!(r.status === Y && ever(r, (p) => p.status !== Y && ever(p, (q) => q.status === Y)))`.
   `e` is the same subset as a promise (status, `Int` fields, literals, `&&`,
   `||`, `!`).
 - The model gets one boolean per distinct `ever`, per row, committed like
@@ -494,6 +494,64 @@ Acceptance:
   before it, a create is not a step, the history is the committed rows, a
   row nothing creates may have any past, `ever` nests, code the extractor
   cannot follow may pass through any row.
+
+#### Several rows, foreign keys and symmetry (#39, #23)
+
+Status: done, in review (IR v8; how it works in
+[`model.md`](model.md#several-rows)). Case 28 gives its verdicts on both
+checkers, symmetry takes it from 1,060,410 to 20,592 states with 3 rows, and
+every new rule has its test. What changed from the list below while doing
+it: the row bound is one number for the model (`[check] rows`), not per
+entity; a create needs no name for its row (a relation read through another
+row is a function fixed for the behaviour); conform lists the model of a
+promise over two rows as not checked; case 30's numbers wait for #40, whose
+promises it needs.
+
+Today a model holds one row per entity, which is enough for promises about
+one row at a time. A promise that relates rows (two holds of one seat, the
+jobs of a batch, a row and the row its foreign key names) needs several rows
+in one model, and the rows cost states, so symmetry comes with it.
+
+Done when:
+
+- `[check] rows` in `anabasis.toml` (2 by default, `[entities.X] rows` per
+  entity) bounds the rows of each entity in a model that needs more than one;
+  a pass holds within it, as within the instance bound, and the report gives
+  the row bound of every model.
+- A promise with two parameters, `(a, b) => ...`, must hold for every two
+  different rows of its entity, and may compare their ids and foreign keys
+  (`a.seatId !== b.seatId`).
+- The IR carries the foreign keys a promise or a statement relates rows by
+  (a field, the entity it references), a model a tracked key references or a
+  row lock names is an entity (with no status and no fields, a row is present
+  or absent), a `create` names its new row, and a read whose whole filter the
+  IR keeps (keys, status, tracked fields) is exact: it finds a matching row
+  when one is committed (or its transaction wrote one) and nothing otherwise.
+- Locks on a row of another entity are modeled (the fixed twin of case 28
+  locks the show).
+- Symmetry: the concurrent runs of a process and the rows of an entity are
+  interchangeable, and the generator says so (`SYMMETRY`), with no event or
+  constant naming one of them. everystate and TLC give the same verdicts and
+  the same state counts with it.
+- The report says where a model's state space grew: per model, the distinct
+  states, the bounds (instances, rows, value range), whether symmetry was
+  used, and the process whose runs account for most states.
+- Case `28-booking-seats` gives the verdicts of its `expected.toml` (buggy:
+  `one-active-hold-per-seat` violated at the create; fixed: holds), with a
+  hand-written `expected-ir.json` per twin and its traces conforming (M5).
+- `docs/model.md` records the states of case 28 and of case 30
+  (`job-batch-complete`, #40) with 3 rows, with and without symmetry, on both
+  checkers.
+- Every new rule of the model (several rows, exact reads, keys, locks on
+  another entity's row, symmetry) has a hand-written-IR test in
+  `tests/model.rs`, seen failing with the rule mutated.
+
+Designed for, not built here: promises over related rows (count, sum, for
+all, exists, #40) are terms of the same `holds` grammar over the rows a key
+relates, which the model already holds; unique constraints (#41) are a
+statement that fails when it would duplicate a key tuple among the rows;
+filters on a related row (#42) are filter terms that go through a key
+(`seat.showId`).
 
 #### #44, constant lookup tables
 

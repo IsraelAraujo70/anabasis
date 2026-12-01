@@ -27,6 +27,10 @@ pub const NO_ROW: &str = "none";
 pub const UNKNOWN: &str = "other";
 /// The one status of a row in a model that leaves the status out.
 pub const PRESENT: &str = "present";
+/// A read that found a row none of the model's rows is (several rows only).
+pub const FOUND: &str = "found";
+/// A slot field no statement has set.
+pub const NO_SLOT: &str = "unset";
 /// How wide the range may get to cover the literals of a model.
 pub const MAX_SPAN: i64 = 32;
 /// What a provider did with the row before it does anything.
@@ -50,6 +54,8 @@ pub enum Target<'p> {
 pub struct PromiseModel {
     pub name: String,
     pub kind: PromiseKind,
+    /// The names of its two rows, for a promise over two rows.
+    pub rows: Vec<String>,
     /// `None` for a lease, which is checked on steps (see [`LeaseModel`]).
     pub holds: Option<Expr>,
     /// Each `ever` of `holds` (what it asks about), inner ones first: the
@@ -145,6 +151,22 @@ pub struct Model {
     pub keys: Vec<String>,
     pub instances: u32,
     pub procs: Vec<Proc>,
+    /// The rows of the entity the model holds: 1 is the tracked row; more,
+    /// for a promise over two rows, are interchangeable slots.
+    pub rows: u32,
+    /// Relations of the entity the model tracks, after `nums` in each row's
+    /// record; their values are ids, `1..rows`.
+    pub refs: Vec<String>,
+    /// Relations of other entities a statement reads through and nothing
+    /// writes: one function from id to id each, fixed for the behaviour.
+    pub ref_fns: Vec<(String, String)>,
+    /// Entities whose rows a statement locks by id.
+    pub vlocks: Vec<String>,
+    /// Key locks whose key names this entity's row: one per row.
+    pub slot_keys: BTreeSet<usize>,
+    /// The checker may treat the runs of a process, and the rows, as
+    /// interchangeable (set by the caller; never for `conform`).
+    pub symmetry: bool,
     /// The providers whose phantom state the model holds: the ones the
     /// promise reads, and the honest ones some process hears from about the
     /// tracked row. Each acts once, at any moment, with one of its outcomes.
@@ -157,6 +179,18 @@ pub struct ModelProvider {
     pub outcomes: Vec<String>,
     /// The declaration, where a step of the provider is reported.
     pub at: Loc,
+}
+
+impl Model {
+    /// The model holds several rows.
+    pub fn multi(&self) -> bool {
+        self.rows > 1
+    }
+
+    /// The tracked fields of a row: numbers, then relations.
+    pub fn tracked(&self) -> Vec<&String> {
+        self.nums.iter().chain(&self.refs).collect()
+    }
 }
 
 pub struct Proc {
@@ -188,6 +222,10 @@ pub enum FieldKind {
     Num,
     /// An input: a value the run is given, any integer in the range.
     Input,
+    /// An input that names a row of some entity: an id.
+    Id,
+    /// Which of the model's rows a name is (several rows only).
+    Slot,
     /// Whether the run took the lease (a fenced lease only).
     Took,
     /// What a provider said: an answer to a call, or the outcome a callback
@@ -241,6 +279,13 @@ pub enum NExpr {
     },
     /// Any value in the range.
     Any,
+    /// Any id.
+    AnyId,
+    /// A relation of another entity's row, through `ref_fns[func]`.
+    Ref {
+        func: usize,
+        of: Box<NExpr>,
+    },
 }
 
 impl NExpr {
@@ -253,7 +298,8 @@ impl NExpr {
                 out.insert(hit.clone());
                 out.insert(value.clone());
             }
-            NExpr::Lit(_) | NExpr::Any => {}
+            NExpr::Ref { of, .. } => of.fields(out),
+            NExpr::Lit(_) | NExpr::Any | NExpr::AnyId => {}
         }
     }
 }
@@ -277,17 +323,28 @@ impl NUpdate {
 pub enum StmtKind {
     Create {
         status: Vals,
-        /// Per tracked numeric field (index in `Model::nums`), its value.
+        /// Per tracked field (index in `Model::tracked`), its value.
         set: Vec<(usize, NExpr)>,
         /// What it puts in the lease's time field.
         stamp: Option<Stamp>,
     },
     Read {
         field: Option<String>,
-        /// Per tracked numeric field, the local field holding what it saw.
+        /// Per tracked field, the local field holding what it saw.
         nums: Vec<(usize, String)>,
         filter: Vec<String>,
         throws: bool,
+        /// Several rows: the slot field of the row it reads; with `pick`,
+        /// the read sets it to the row it finds.
+        slot: Option<String>,
+        pick: bool,
+        /// Comparisons on tracked fields a row must satisfy.
+        matches: Vec<(usize, CmpOp, NExpr)>,
+        /// Several rows: it finds nothing only when no row of the model
+        /// matches.
+        exact: bool,
+        /// Several rows: the row it finds is none of the model's.
+        other: bool,
     },
     ReadMany {
         field: Option<String>,
@@ -309,10 +366,21 @@ pub enum StmtKind {
         stamp: Option<Stamp>,
         throws: bool,
         bulk: bool,
+        slot: Option<String>,
     },
-    LockRow,
+    LockRow {
+        slot: Option<String>,
+    },
     LockKey {
         key: usize,
+        slot: Option<String>,
+    },
+    /// A lock on the row of `vlocks[family]` whose id is `value`; `sure`:
+    /// the row exists (a foreign key names it).
+    LockVal {
+        family: usize,
+        value: NExpr,
+        sure: bool,
     },
     Havoc,
     /// The end of a transaction that created the row: the transaction may
@@ -345,6 +413,8 @@ pub enum Outcome {
     Locked,
     /// Code the extractor cannot follow changed the row.
     Changed,
+    /// A read found a row that is none of the model's (several rows).
+    Other,
 }
 
 #[derive(Debug, Clone)]
@@ -474,15 +544,17 @@ impl PCond {
 }
 
 /// Builds the model of `entity` for `target`, with `instances` concurrent
-/// runs per process and values in `values`.
+/// runs per process and values in `values`. A promise over two rows gets
+/// `rows` rows (at least 2); every other model, one.
 pub fn compile(
     ir: &Ir,
     entity: &Entity,
     instances: u32,
     values: (i64, i64),
     target: Target<'_>,
+    rows: u32,
 ) -> Model {
-    compile_with(ir, entity, instances, values, target, false)
+    compile_with(ir, entity, instances, values, target, rows, false)
 }
 
 /// The same model, for a user promise, with only the fields it names: the
@@ -494,8 +566,9 @@ pub fn compile_named_only(
     instances: u32,
     values: (i64, i64),
     target: Target<'_>,
+    rows: u32,
 ) -> Model {
-    compile_with(ir, entity, instances, values, target, true)
+    compile_with(ir, entity, instances, values, target, rows, true)
 }
 
 fn compile_with(
@@ -504,6 +577,7 @@ fn compile_with(
     instances: u32,
     values: (i64, i64),
     target: Target<'_>,
+    rows: u32,
     named_only: bool,
 ) -> Model {
     let status_field = entity.status.as_ref().map(|s| s.field.clone());
@@ -513,6 +587,7 @@ fn compile_with(
         Target::Promise(UserPromise {
             name,
             kind,
+            rows,
             rule: Rule::Holds(holds),
             ..
         }) => {
@@ -541,6 +616,7 @@ fn compile_with(
             let promise = PromiseModel {
                 name: name.clone(),
                 kind: *kind,
+                rows: rows.clone(),
                 holds: Some(holds.clone()),
                 evers,
                 status_field,
@@ -576,6 +652,7 @@ fn compile_with(
             let promise = PromiseModel {
                 name: name.clone(),
                 kind: PromiseKind::Always,
+                rows: Vec::new(),
                 holds: None,
                 evers: Vec::new(),
                 status_field,
@@ -603,7 +680,35 @@ fn compile_with(
                 .collect()
         })
         .collect();
+    let rows = match target {
+        Target::Promise(p) if p.rows.len() == 2 => rows.max(2),
+        _ => 1,
+    };
+    // The relations a model of several rows tracks: those the promise names,
+    // and those an exact read of the entity filters on.
+    let refs: Vec<String> = if rows > 1 {
+        let mut named = BTreeSet::new();
+        if let Target::Promise(p) = target {
+            p.fields(&mut named);
+        }
+        for process in &ir.processes {
+            exact_read_fields(&process.body, &entity.name, &mut named);
+        }
+        entity
+            .relations
+            .iter()
+            .filter(|r| named.contains(&r.field))
+            .map(|r| r.field.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut mutable = BTreeSet::new();
+    for process in &ir.processes {
+        mutated(&process.body, &mut mutable);
+    }
     let mut keys = Vec::new();
+    let mut shared = Shared::default();
     let mut procs = Vec::new();
     let enums: BTreeMap<String, Vec<String>> = entity
         .fields
@@ -623,10 +728,13 @@ fn compile_with(
     } else {
         entity.set_later.clone()
     };
+    // A provider acts once per row; the model of several rows holds no
+    // phantom state per row, so there what it says is any value, as if
+    // nothing were declared.
     let providers: Vec<&Provider> = ir
         .providers
         .iter()
-        .filter(|p| p.entity == entity.name)
+        .filter(|p| p.entity == entity.name && rows == 1)
         .collect();
     let read = match target {
         Target::Promise(p) => {
@@ -642,13 +750,15 @@ fn compile_with(
         promise: promise.is_some(),
         status: status_tracked,
         nums: &nums,
+        refs: &refs,
+        multi: rows > 1,
         enums: &enums,
         set_later: &set_later,
         lease: lease.as_ref(),
         providers: &providers,
     };
     for (i, process) in ir.processes.iter().enumerate() {
-        let mut c = ProcCompiler::new(entity, &states, &mut keys, mode);
+        let mut c = ProcCompiler::new(ir, entity, &states, &mut keys, &mut shared, &mutable, mode);
         c.index(&process.body, None);
         if let Some(proc) = c.finish(i + 1, process) {
             procs.push(proc);
@@ -755,7 +865,68 @@ fn compile_with(
         instances,
         procs,
         states,
+        rows,
+        refs,
+        ref_fns: shared.ref_fns,
+        vlocks: shared.vlocks,
+        slot_keys: shared.slot_keys,
+        symmetry: false,
         providers,
+    }
+}
+
+/// What the processes of one model share besides advisory keys.
+#[derive(Default)]
+struct Shared {
+    ref_fns: Vec<(String, String)>,
+    vlocks: Vec<String>,
+    slot_keys: BTreeSet<usize>,
+}
+
+/// The relations an exact read of `entity` filters on.
+fn exact_read_fields(ops: &[Op], entity: &str, out: &mut BTreeSet<String>) {
+    for op in ops {
+        match op {
+            Op::Read {
+                entity: e,
+                matches,
+                exact: true,
+                ..
+            } if e == entity => out.extend(matches.iter().map(|m| m.field.clone())),
+            Op::If {
+                then, otherwise, ..
+            } => {
+                exact_read_fields(then, entity, out);
+                exact_read_fields(otherwise, entity, out);
+            }
+            Op::Transaction { body, .. } | Op::ForEach { body, .. } => {
+                exact_read_fields(body, entity, out)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every (entity, field) some write may change, and `(entity, "*")` for an
+/// entity code the extractor cannot follow may change.
+fn mutated(ops: &[Op], out: &mut BTreeSet<(String, String)>) {
+    for op in ops {
+        match op {
+            Op::Write { entity, set, .. } => {
+                out.extend(set.keys().map(|f| (entity.clone(), f.clone())));
+            }
+            Op::Havoc { entity, .. } => {
+                out.insert((entity.clone(), "*".into()));
+            }
+            Op::If {
+                then, otherwise, ..
+            } => {
+                mutated(then, out);
+                mutated(otherwise, out);
+            }
+            Op::Transaction { body, .. } | Op::ForEach { body, .. } => mutated(body, out),
+            _ => {}
+        }
     }
 }
 
@@ -833,6 +1004,10 @@ struct Mode<'m> {
     status: bool,
     /// The numeric fields tracked.
     nums: &'m [String],
+    /// The relations tracked (several rows only).
+    refs: &'m [String],
+    /// Several rows.
+    multi: bool,
     /// The tracked enum fields, with their values.
     enums: &'m BTreeMap<String, Vec<String>>,
     /// The entity's `set_later` fields, when the model honours them.
@@ -841,6 +1016,17 @@ struct Mode<'m> {
     lease: Option<&'m LeaseModel>,
     /// The providers declared for the entity.
     providers: &'m [&'m Provider],
+}
+
+impl Mode<'_> {
+    /// Index of a tracked field in a row's record.
+    fn tracked(&self, field: &str) -> Option<usize> {
+        self.nums.iter().chain(self.refs).position(|f| f == field)
+    }
+
+    fn is_ref(&self, i: usize) -> bool {
+        i >= self.nums.len()
+    }
 }
 
 /// What makes two advisory keys equal: the function, then each part's text,
@@ -852,6 +1038,18 @@ type KeyId = (
 
 struct ProcCompiler<'m> {
     mode: Mode<'m>,
+    ir: &'m Ir,
+    shared: &'m mut Shared,
+    mutable: &'m BTreeSet<(String, String)>,
+    /// Several rows: the slot field of each row class, and the loop it is
+    /// chosen in (`None`: when the run starts; picked classes are set by
+    /// their read).
+    slots: BTreeMap<Class, (String, Option<usize>)>,
+    /// Inputs that name rows (ids).
+    id_inputs: BTreeSet<String>,
+    /// The isolation of each transaction around the statement being
+    /// specialized, outermost first.
+    tx_iso: Vec<Isolation>,
     /// Input names the process uses: their field, and the loop they are new
     /// in (`None`: fixed for the run).
     inputs: BTreeMap<String, (String, Option<usize>)>,
@@ -959,13 +1157,22 @@ type RawStep = (Option<usize>, usize, Vec<Micro>, Option<usize>);
 
 impl<'m> ProcCompiler<'m> {
     fn new(
+        ir: &'m Ir,
         entity: &'m Entity,
         states: &'m [String],
         keys: &'m mut Vec<(KeyId, String)>,
+        shared: &'m mut Shared,
+        mutable: &'m BTreeSet<(String, String)>,
         mode: Mode<'m>,
     ) -> Self {
         ProcCompiler {
             mode,
+            ir,
+            shared,
+            mutable,
+            slots: BTreeMap::new(),
+            id_inputs: BTreeSet::new(),
+            tx_iso: Vec::new(),
             inputs: BTreeMap::new(),
             num_fields: BTreeSet::new(),
             entity,
@@ -1385,6 +1592,9 @@ impl<'m> ProcCompiler<'m> {
             BindKind::Read { row } if self.mine(&info.entity) => {
                 let tracked = match self.named_row(row) {
                     Some(named) => Self::tracked(assign, &named) != Some(false),
+                    // Several rows: the read stays when its row is none of
+                    // the model's, and says whether it found one.
+                    None if self.mode.multi => true,
                     None => {
                         let picked = Class::Picked {
                             bind: bind.into(),
@@ -1472,6 +1682,114 @@ impl<'m> ProcCompiler<'m> {
         let field = input_field(name);
         self.inputs.insert(name.into(), (field.clone(), lp));
         field
+    }
+
+    /// Several rows: the local field saying which row `class` is.
+    fn slot_field(&mut self, class: &Class) -> String {
+        if let Some((f, _)) = self.slots.get(class) {
+            return f.clone();
+        }
+        let field = format!("r_{}", self.slots.len() + 1);
+        let lp = match class {
+            Class::Picked { .. } => Some(usize::MAX),
+            other => other.loop_id(),
+        };
+        self.slots.insert(class.clone(), (field.clone(), lp));
+        field
+    }
+
+    /// Slot fields chosen when the run starts (`None`) or an iteration of
+    /// loop `lp` starts.
+    fn slots_chosen_in(&self, lp: Option<usize>) -> Vec<String> {
+        self.slots
+            .values()
+            .filter(|(_, l)| *l == lp)
+            .map(|(f, _)| f.clone())
+            .collect()
+    }
+
+    /// A value of a tracked field of the row (`fields` index `i`).
+    fn field_expr(&mut self, i: usize, field: &str, val: &Val, assign: &Assign) -> NExpr {
+        if self.mode.is_ref(i) {
+            self.id_expr(val, assign)
+        } else {
+            self.nexpr_of(val, Some(field), assign)
+        }
+    }
+
+    /// The id a value of the IR names (several rows): an input, a relation
+    /// of a read of this entity, the id or an unchanging relation of a read
+    /// of another entity, or any id.
+    fn id_expr(&mut self, val: &Val, assign: &Assign) -> NExpr {
+        let name = match val {
+            Val::Name(n) if n != "?" => n,
+            _ => return NExpr::AnyId,
+        };
+        let root = self
+            .binds
+            .keys()
+            .filter(|b| name == b.as_str() || name.starts_with(&format!("{b}.")))
+            .max_by_key(|b| b.len())
+            .cloned();
+        let Some(root) = root else {
+            let f = self.input(name, None);
+            self.id_inputs.insert(f.clone());
+            return NExpr::Input(f);
+        };
+        let info = self.binds[&root].clone();
+        let rest = name.get(root.len() + 1..).unwrap_or("").to_owned();
+        match &info.kind {
+            BindKind::Read { .. } if self.mine(&info.entity) => {
+                if !self.mode.refs.contains(&rest) {
+                    return NExpr::AnyId;
+                }
+                match self.field_of(&root, assign) {
+                    Some(hit) => NExpr::BindNum {
+                        hit,
+                        value: num_field(&root, &rest),
+                    },
+                    None => NExpr::AnyId,
+                }
+            }
+            BindKind::Read {
+                row: Row::Unique { field, value },
+            } => {
+                let Some(other) = self.ir.entities.iter().find(|e| e.name == info.entity) else {
+                    return NExpr::AnyId;
+                };
+                if rest == *field {
+                    return self.id_expr(&Val::Name(value.clone()), assign);
+                }
+                let fixed = other.relations.iter().any(|r| r.field == rest)
+                    && !self.mutable.contains(&(other.name.clone(), rest.clone()))
+                    && !self.mutable.contains(&(other.name.clone(), "*".into()));
+                if !fixed || !other.generated.contains(field) && field != "id" {
+                    return NExpr::AnyId;
+                }
+                let of = self.id_expr(&Val::Name(value.clone()), assign);
+                if of == NExpr::AnyId {
+                    return NExpr::AnyId;
+                }
+                let key = (other.name.clone(), rest.clone());
+                let func = match self.shared.ref_fns.iter().position(|k| *k == key) {
+                    Some(i) => i,
+                    None => {
+                        self.shared.ref_fns.push(key);
+                        self.shared.ref_fns.len() - 1
+                    }
+                };
+                NExpr::Ref {
+                    func,
+                    of: Box::new(of),
+                }
+            }
+            BindKind::Element { .. } if self.listed_source(&root).is_none() => {
+                let f = self.input(name, info.lp);
+                self.id_inputs.insert(f.clone());
+                NExpr::Input(f)
+            }
+            _ => NExpr::AnyId,
+        }
     }
 
     fn cond(&mut self, cond: &Cond, assign: &Assign) -> PCond {
@@ -1578,9 +1896,19 @@ impl<'m> ProcCompiler<'m> {
     /// A statement on a named row: kept when the row is tracked, dropped when
     /// it is not, and optional when it may be (a row chosen afresh, or a field
     /// of a read that may have found nothing).
-    fn on_row(&self, named: &Named, assign: &Assign, mut node: SNode, at: &Loc) -> Vec<SNode> {
+    fn on_row(&mut self, named: &Named, assign: &Assign, mut node: SNode, at: &Loc) -> Vec<SNode> {
         if let (SNode::Stmt(stmt), Some(class)) = (&mut node, &named.class) {
             stmt.needs_born = self.made_at_create(class);
+            if self.mode.multi && assign.get(class).copied().unwrap_or(false) {
+                let f = self.slot_field(class);
+                match &mut stmt.kind {
+                    StmtKind::Read { slot, .. }
+                    | StmtKind::Write { slot, .. }
+                    | StmtKind::LockRow { slot }
+                    | StmtKind::LockKey { slot, .. } => *slot = Some(f),
+                    _ => {}
+                }
+            }
             stmt.needs_set = self.set_later_of(class);
         }
         let maybe = |cond: PCond| {
@@ -1599,6 +1927,13 @@ impl<'m> ProcCompiler<'m> {
                 .as_ref()
                 .and_then(|b| self.field_of(b, assign))
             {
+                // Several rows: the row a read picked is known only when it
+                // found one.
+                Some(field)
+                    if self.mode.multi && matches!(named.class, Some(Class::Picked { .. })) =>
+                {
+                    maybe(PCond::Matched(field))
+                }
                 Some(field) => maybe(PCond::Or(vec![PCond::Matched(field), PCond::Opaque])),
                 None => vec![node.clone()],
             },
@@ -1662,11 +1997,13 @@ impl<'m> ProcCompiler<'m> {
                         },
                         CreateStatus::Unknown => Vals::Any,
                     };
-                    let nums = self.mode.nums;
+                    let mode = self.mode;
                     let time = self.mode.lease.map(|l| l.field);
                     let mut stamp = None;
-                    let set = nums
+                    let set = mode
+                        .nums
                         .iter()
+                        .chain(mode.refs)
                         .enumerate()
                         .map(|(i, f)| {
                             let e = if Some(i) == time {
@@ -1675,7 +2012,8 @@ impl<'m> ProcCompiler<'m> {
                                 e
                             } else {
                                 match set.get(f) {
-                                    Some(v) => self.nexpr_of(v, Some(f), assign),
+                                    Some(v) => self.field_expr(i, f, v, assign),
+                                    None if mode.is_ref(i) => NExpr::AnyId,
                                     None => NExpr::Any,
                                 }
                             };
@@ -1688,6 +2026,8 @@ impl<'m> ProcCompiler<'m> {
                     entity,
                     row,
                     filter,
+                    matches,
+                    exact,
                     bind,
                     on_no_match,
                     at,
@@ -1698,34 +2038,77 @@ impl<'m> ProcCompiler<'m> {
                     let mut domain = statuses.clone();
                     domain.push(NO_ROW.into());
                     self.domains.insert(field.clone(), domain);
-                    let nums = self
-                        .mode
+                    let mode = self.mode;
+                    let nums = mode
                         .nums
                         .iter()
+                        .chain(mode.refs)
                         .enumerate()
                         .map(|(i, f)| (i, num_field(bind, f)))
                         .collect::<Vec<_>>();
                     self.num_fields
                         .extend(nums.iter().map(|(_, f): &(usize, String)| f.clone()));
-                    let node = Self::stmt(
-                        StmtKind::Read {
-                            field: Some(field),
-                            nums,
-                            filter: statuses,
-                            throws: *on_no_match == OnNoMatch::Throw,
-                        },
-                        at,
-                        via,
-                    );
+                    // Several rows: the filter the read keeps, and whether it
+                    // is all of it (a filter on the status a model without
+                    // the status drops, or a comparison it cannot evaluate,
+                    // makes the read inexact).
+                    let mut atoms = Vec::new();
+                    // A snapshot older than the statement (`repeatable_read`,
+                    // `snapshot`, or a level nobody knows) may miss a row
+                    // committed since the transaction began, even behind a
+                    // lock.
+                    let fresh = self.tx_iso.first().is_none_or(|i| {
+                        matches!(
+                            i,
+                            Isolation::ReadCommitted
+                                | Isolation::ReadUncommitted
+                                | Isolation::Serializable
+                        )
+                    });
+                    let mut whole =
+                        *exact && fresh && mode.multi && (mode.status || *filter == Where::Any);
+                    if mode.multi {
+                        for m in matches {
+                            let Some(i) = mode.tracked(&m.field) else {
+                                whole = false;
+                                continue;
+                            };
+                            let e = self.field_expr(i, &m.field, &m.value, assign);
+                            if matches!(e, NExpr::Any | NExpr::AnyId) {
+                                whole = false;
+                            } else {
+                                atoms.push((i, m.op, e));
+                            }
+                        }
+                    }
+                    let read = |slot, pick, other| StmtKind::Read {
+                        field: Some(field.clone()),
+                        nums: nums.clone(),
+                        filter: statuses.clone(),
+                        throws: *on_no_match == OnNoMatch::Throw,
+                        slot,
+                        pick,
+                        matches: atoms.clone(),
+                        exact: whole,
+                        other,
+                    };
                     match self.named_row(row) {
-                        Some(named) => out.extend(self.on_row(&named, assign, node, at)),
+                        Some(named) => {
+                            let node = Self::stmt(read(None, false, false), at, via);
+                            out.extend(self.on_row(&named, assign, node, at))
+                        }
                         None => {
                             let picked = Class::Picked {
                                 bind: bind.clone(),
                                 lp: self.binds[bind].lp,
                             };
                             if assign.get(&picked).copied().unwrap_or(false) {
-                                out.push(node);
+                                let slot = mode.multi.then(|| self.slot_field(&picked));
+                                out.push(Self::stmt(read(slot, mode.multi, false), at, via));
+                            } else if mode.multi {
+                                // It may find a row that is none of the
+                                // model's, or nothing.
+                                out.push(Self::stmt(read(None, false, true), at, via));
                             }
                         }
                     }
@@ -1764,11 +2147,11 @@ impl<'m> ProcCompiler<'m> {
                         Some(To::Unknown) if self.mode.status => Some(Vals::Any),
                         _ => None,
                     };
-                    let nums = self.mode.nums;
+                    let mode = self.mode;
                     let time = self.mode.lease.map(|l| l.field);
                     let mut stamp = None;
                     let mut updates = Vec::new();
-                    for (i, f) in nums.iter().enumerate() {
+                    for (i, f) in mode.nums.iter().chain(mode.refs).enumerate() {
                         if let Some(u) = set.get(f) {
                             if Some(i) == time {
                                 let v = match u {
@@ -1781,7 +2164,10 @@ impl<'m> ProcCompiler<'m> {
                                 continue;
                             }
                             let u = match u {
-                                Update::Set(v) => NUpdate::Set(self.nexpr_of(v, Some(f), assign)),
+                                Update::Set(v) => NUpdate::Set(self.field_expr(i, f, v, assign)),
+                                // Ids are only set: an `increment` of one
+                                // is any id.
+                                _ if mode.is_ref(i) => NUpdate::Set(NExpr::AnyId),
                                 Update::Add(v) => NUpdate::Add(self.nexpr(v, assign)),
                                 Update::Sub(v) => NUpdate::Sub(self.nexpr(v, assign)),
                             };
@@ -1805,13 +2191,13 @@ impl<'m> ProcCompiler<'m> {
                     let to = to.unwrap_or(Vals::Keep);
                     let mut atoms = Vec::new();
                     for m in matches {
-                        if let Some(i) = nums.iter().position(|f| *f == m.field)
+                        if let Some(i) = mode.tracked(&m.field)
                             && Some(i) != time
                         {
-                            let e = self.nexpr_of(&m.value, Some(&m.field), assign);
+                            let e = self.field_expr(i, &m.field, &m.value, assign);
                             // A filter the model cannot evaluate is dropped:
                             // it only matches more rows.
-                            if e != NExpr::Any {
+                            if !matches!(e, NExpr::Any | NExpr::AnyId) {
                                 atoms.push((i, m.op, e));
                             }
                         }
@@ -1838,6 +2224,7 @@ impl<'m> ProcCompiler<'m> {
                         stamp,
                         throws: *on_no_match == OnNoMatch::Throw && !bulk,
                         bulk,
+                        slot: None,
                     };
                     let node = Self::stmt(kind, at, via);
                     match self.named_row(row) {
@@ -1854,9 +2241,61 @@ impl<'m> ProcCompiler<'m> {
                     if let Some(named) = self.named_row(row)
                         && named.class.is_some()
                     {
-                        let node = Self::stmt(StmtKind::LockRow, at, via);
+                        let node = Self::stmt(StmtKind::LockRow { slot: None }, at, via);
                         out.extend(self.on_row(&named, assign, node, at));
                     }
+                }
+                // Several rows: a lock on another entity's row by its id
+                // (a parent row, `seat.showId`). With one row it is left out,
+                // as any lock on a row the model does not hold.
+                Op::Lock {
+                    lock:
+                        Lock::Row {
+                            entity,
+                            row: Row::Unique { field, value },
+                        },
+                    at,
+                    via,
+                } if self.mode.multi && !self.mine(entity) => {
+                    let Some(target) = self.ir.entities.iter().find(|e| e.name == *entity) else {
+                        continue;
+                    };
+                    if field != "id" && !target.generated.contains(field) {
+                        continue;
+                    }
+                    let value = self.id_expr(&Val::Name(value.clone()), assign);
+                    if value == NExpr::AnyId {
+                        continue;
+                    }
+                    // A foreign key names a row that exists, unless code the
+                    // extractor cannot follow may delete it.
+                    // A foreign key that may be null names no row.
+                    let sure = match &value {
+                        NExpr::Ref { func, .. } => {
+                            let (owner, field) = &self.shared.ref_fns[*func];
+                            self.ir.entities.iter().any(|e| {
+                                e.name == *owner
+                                    && e.relations.iter().any(|r| r.field == *field && !r.optional)
+                            })
+                        }
+                        _ => false,
+                    } && !self.mutable.contains(&(entity.clone(), "*".into()));
+                    let family = match self.shared.vlocks.iter().position(|e| e == entity) {
+                        Some(i) => i,
+                        None => {
+                            self.shared.vlocks.push(entity.clone());
+                            self.shared.vlocks.len() - 1
+                        }
+                    };
+                    out.push(Self::stmt(
+                        StmtKind::LockVal {
+                            family,
+                            value,
+                            sure,
+                        },
+                        at,
+                        via,
+                    ));
                 }
                 Op::Lock {
                     lock: Lock::Key { key },
@@ -1885,8 +2324,25 @@ impl<'m> ProcCompiler<'m> {
                     let born = rows
                         .iter()
                         .any(|n| n.class.as_ref().is_some_and(|c| self.made_at_create(c)));
+                    // Several rows: a key naming one row of the entity is a
+                    // key per row; one naming more is left out.
+                    let slot = if self.mode.multi {
+                        match rows.as_slice() {
+                            [] => None,
+                            [n] => match &n.class {
+                                Some(c) => Some(self.slot_field(c)),
+                                None => continue,
+                            },
+                            _ => continue,
+                        }
+                    } else {
+                        None
+                    };
                     let key = self.key_index(key);
-                    let mut node = Self::stmt(StmtKind::LockKey { key }, at, via);
+                    if slot.is_some() {
+                        self.shared.slot_keys.insert(key);
+                    }
+                    let mut node = Self::stmt(StmtKind::LockKey { key, slot }, at, via);
                     if let SNode::Stmt(stmt) = &mut node {
                         stmt.needs_born = born;
                     }
@@ -1907,7 +2363,9 @@ impl<'m> ProcCompiler<'m> {
                 Op::Transaction {
                     isolation, body, ..
                 } => {
+                    self.tx_iso.push(*isolation);
                     let body = self.specialize(body, assign);
+                    self.tx_iso.pop();
                     if has_stmt(&body) {
                         out.push(SNode::Tx {
                             atomic: *isolation == Isolation::Serializable,
@@ -2027,12 +2485,13 @@ impl<'m> ProcCompiler<'m> {
         if untracked.is_empty() && tracked.is_empty() {
             return None;
         }
-        let choose: Vec<String> = self
+        let mut choose: Vec<String> = self
             .inputs
             .values()
             .filter(|(_, l)| *l == Some(lp))
             .map(|(f, _)| f.clone())
             .collect();
+        choose.extend(self.slots_chosen_in(Some(lp)));
         let tracked = listed.filter(|_| !tracked.is_empty()).map(|field| {
             let filter = self.domains.get(&field).cloned().unwrap_or_default();
             (field, filter, tracked)
@@ -2355,11 +2814,18 @@ impl<'m> ProcCompiler<'m> {
             StmtKind::Create { .. } | StmtKind::ReadMany { .. } => {
                 vec![(Outcome::Hit, false), (Outcome::Miss, false)]
             }
+            StmtKind::Read {
+                throws,
+                other: true,
+                ..
+            } => vec![(Outcome::Other, false), (Outcome::Miss, *throws)],
             StmtKind::Read { throws, .. } | StmtKind::Write { throws, .. } => {
                 vec![(Outcome::Hit, false), (Outcome::Miss, *throws)]
             }
-            StmtKind::LockRow => vec![(Outcome::Locked, false), (Outcome::Miss, false)],
-            StmtKind::LockKey { .. } => vec![(Outcome::Locked, false)],
+            StmtKind::LockRow { .. } | StmtKind::LockVal { sure: false, .. } => {
+                vec![(Outcome::Locked, false), (Outcome::Miss, false)]
+            }
+            StmtKind::LockKey { .. } | StmtKind::LockVal { .. } => vec![(Outcome::Locked, false)],
             StmtKind::Commit { .. } => vec![(Outcome::Hit, false)],
             StmtKind::Havoc => vec![(Outcome::Changed, false)],
         }
@@ -2375,22 +2841,40 @@ impl<'m> ProcCompiler<'m> {
                     nums,
                     filter,
                     throws,
+                    slot,
+                    pick,
+                    matches,
+                    ..
                 } => {
                     defs.extend(field.clone());
                     defs.extend(nums.iter().map(|(_, f)| f.clone()));
                     if *throws && filter.len() < self.states.len() && !self.mode.promise {
                         uses.insert(KNOWN.into());
                     }
+                    if *pick {
+                        defs.extend(slot.clone());
+                    } else {
+                        uses.extend(slot.clone());
+                    }
+                    for (_, _, e) in matches {
+                        e.fields(&mut uses);
+                    }
                 }
+                StmtKind::LockRow { slot } | StmtKind::LockKey { slot, .. } => {
+                    uses.extend(slot.clone());
+                }
+                StmtKind::LockVal { value, .. } => value.fields(&mut uses),
                 StmtKind::ReadMany { field, .. } => defs.extend(field.clone()),
                 StmtKind::Write {
                     field,
                     matches,
                     set,
+                    slot,
                     same_as,
                     stamp,
                     ..
                 } => {
+                    uses.extend(slot.clone());
                     if !self.mode.promise {
                         uses.insert(KNOWN.into());
                     }
@@ -2573,12 +3057,13 @@ impl<'m> ProcCompiler<'m> {
             return None;
         }
         // Inputs fixed for the run take their values when it starts.
-        let start: Vec<String> = self
+        let mut start: Vec<String> = self
             .inputs
             .values()
             .filter(|(_, lp)| lp.is_none())
             .map(|(f, _)| f.clone())
             .collect();
+        start.extend(self.slots_chosen_in(None));
         let mut steps: Vec<RawStep> = Vec::new();
         for &entry in &entries {
             for (mut pre, target) in self.paths(entry) {
@@ -2660,12 +3145,34 @@ impl<'m> ProcCompiler<'m> {
                         }
                     }
                     Micro::Run { stmt, .. } => match &self.stmts[*stmt].kind {
+                        StmtKind::Read {
+                            slot,
+                            pick: false,
+                            matches,
+                            ..
+                        } => {
+                            used.extend(slot.clone());
+                            for (_, _, e) in matches {
+                                e.fields(&mut used);
+                            }
+                        }
+                        StmtKind::Read { matches, .. } => {
+                            for (_, _, e) in matches {
+                                e.fields(&mut used);
+                            }
+                        }
+                        StmtKind::LockRow { slot } | StmtKind::LockKey { slot, .. } => {
+                            used.extend(slot.clone());
+                        }
+                        StmtKind::LockVal { value, .. } => value.fields(&mut used),
                         StmtKind::Write {
                             matches,
                             set,
+                            slot,
                             same_as,
                             ..
                         } => {
+                            used.extend(slot.clone());
                             used.extend(same_as.iter().cloned());
                             for (_, _, e) in matches {
                                 e.fields(&mut used);
@@ -2699,8 +3206,16 @@ impl<'m> ProcCompiler<'m> {
             {
                 *field = None;
             }
-            if let StmtKind::Read { nums, .. } = &mut stmt.kind {
+            if let StmtKind::Read {
+                nums, slot, pick, ..
+            } = &mut stmt.kind
+            {
                 nums.retain(|(_, f)| used.contains(f));
+                // A row nothing names again: the read finds any of them.
+                if *pick && slot.as_ref().is_some_and(|f| !used.contains(f)) {
+                    *slot = None;
+                    *pick = false;
+                }
             }
         }
         let live = self.liveness();
@@ -2750,6 +3265,10 @@ impl<'m> ProcCompiler<'m> {
                     FieldKind::Took
                 } else if name.starts_with("m_") {
                     FieldKind::Listed
+                } else if self.id_inputs.contains(&name) {
+                    FieldKind::Id
+                } else if self.slots.values().any(|(f, _)| *f == name) {
+                    FieldKind::Slot
                 } else if self.heard.values().any(|f| *f == name) || name.starts_with("o_") {
                     FieldKind::Outcome
                 } else if self.inputs.values().any(|(f, _)| *f == name) {

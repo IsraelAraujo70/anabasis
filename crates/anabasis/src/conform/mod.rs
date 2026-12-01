@@ -183,6 +183,15 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
     let dir = WorkDir::new(opts.out.as_deref())?;
     for slice in slices(ir, opts.instances, opts.values) {
         let entity = slice.entity().name.clone();
+        // conform follows one row at a time; a promise over two rows needs
+        // two, which it does not pair up yet.
+        if slice.rows() > 1 {
+            report.unchecked.push(format!(
+                "{}: a promise over two rows is not checked against traces (conform follows one row at a time)",
+                slice.key()
+            ));
+            continue;
+        }
         let rows = observe::rows(events, &entity);
         // Statements on one named row that found or changed a row, and the
         // ones some row's projection placed (as a step, or untold).
@@ -273,7 +282,7 @@ fn slice_model(slice: &Slice, instances: u32, values: (i64, i64)) -> Model {
         Some(p) => Target::Promise(p),
         None => Target::Status,
     };
-    model::compile(slice.ir(), slice.entity(), instances, values, target)
+    model::compile(slice.ir(), slice.entity(), instances, values, target, 1)
 }
 
 /// The statements that changed what the model of `slice` tracks on row
@@ -327,7 +336,8 @@ fn check_row(
     };
     let entity = slice.entity();
     let declared = slice.values().unwrap_or(opts.values);
-    let compile = |instances, values| model::compile(slice.ir(), entity, instances, values, target);
+    let compile =
+        |instances, values| model::compile(slice.ir(), entity, instances, values, target, 1);
     let first = compile(slice.instances(), declared);
     let cx = Context {
         events,

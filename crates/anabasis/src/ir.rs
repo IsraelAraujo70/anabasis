@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,6 +96,24 @@ pub struct Entity {
     /// instant the clock gave, or none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub times: Vec<NumField>,
+    /// Foreign keys to other entities: a field whose value is the id of a
+    /// row of `entity`. In schema order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<Relation>,
+}
+
+/// A field of an entity whose value names a row of another entity: the row
+/// whose `references` field (its id) equals it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Relation {
+    pub field: String,
+    pub entity: String,
+    pub references: String,
+    /// The foreign key may be null: then it names no row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    pub at: Loc,
 }
 
 /// A field a user promise names: an integer, or, with `values`, an enum
@@ -182,6 +200,14 @@ pub enum Op {
         row: Row,
         #[serde(rename = "where")]
         filter: Where,
+        /// What the filter says about tracked fields (numbers and
+        /// relations): every one must hold for a row to match.
+        #[serde(default, rename = "match", skip_serializing_if = "Vec::is_empty")]
+        matches: Vec<FieldCmp>,
+        /// Every part of the filter is in `where` and `match`: the read
+        /// finds a row whenever one matches.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact: bool,
         bind: String,
         on_no_match: OnNoMatch,
         at: Loc,
@@ -890,6 +916,9 @@ pub struct UserPromise {
     #[serde(default, skip_serializing_if = "PromiseKind::is_always")]
     pub kind: PromiseKind,
     pub at: Loc,
+    /// The names of the rows the promise speaks of, when it speaks of two
+    /// different rows at once (`(a, b) => ...`); empty for one row.
+    pub rows: Vec<String>,
     pub rule: Rule,
 }
 
@@ -955,6 +984,8 @@ struct UserPromiseRepr {
     #[serde(default, skip_serializing_if = "PromiseKind::is_always")]
     kind: PromiseKind,
     at: Loc,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rows: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     holds: Option<Expr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -972,6 +1003,7 @@ impl From<UserPromise> for UserPromiseRepr {
             entity: p.entity,
             kind: p.kind,
             at: p.at,
+            rows: p.rows,
             holds,
             lease,
         }
@@ -982,6 +1014,9 @@ impl TryFrom<UserPromiseRepr> for UserPromise {
     type Error = String;
     fn try_from(r: UserPromiseRepr) -> Result<Self, String> {
         let rule = match (r.holds, r.lease) {
+            (Some(_), None) if r.kind == PromiseKind::Step && !r.rows.is_empty() => {
+                return Err(format!("promise {}: a step is about one row", r.name));
+            }
             (Some(e), None) => Rule::Holds(e),
             (None, Some(l)) if r.kind == PromiseKind::Always => Rule::Lease(l),
             _ => {
@@ -996,6 +1031,7 @@ impl TryFrom<UserPromiseRepr> for UserPromise {
             entity: r.entity,
             kind: r.kind,
             at: r.at,
+            rows: r.rows,
             rule,
         })
     }
@@ -1051,24 +1087,21 @@ pub enum Expr {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Term {
+    /// `row` names which row: in a promise over two rows, one of their
+    /// names; in a step promise, outside `ever`, [`BEFORE`] or [`AFTER`].
     Field {
         field: String,
-        /// In a step promise, outside `ever`: the row before or after the
-        /// step.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        row: Option<StepRow>,
+        row: Option<String>,
     },
     Int(i64),
     State(String),
 }
 
-/// Which row of a step a field names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StepRow {
-    Before,
-    After,
-}
+/// The `row` of a field of the row before a step.
+pub const BEFORE: &str = "before";
+/// The `row` of a field of the row after a step.
+pub const AFTER: &str = "after";
 
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
