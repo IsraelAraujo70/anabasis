@@ -71,7 +71,7 @@ impl fmt::Display for Verdict {
 
 /// The version of the JSON report (`check --format json`), in its `check`
 /// field. `docs/formats.md` says when it goes up.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -86,6 +86,9 @@ pub struct Report {
     /// depend on changed since `since` (`check --changed`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unchanged: Vec<String>,
+    /// Slices not checked because `check --entity` left their entity out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_selected: Vec<String>,
     /// The commit `unchanged` is relative to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
@@ -1107,6 +1110,13 @@ pub fn render(report: &Report) -> String {
             out,
             "Unchanged{since}, not checked: {}\n",
             report.unchanged.join(", ")
+        );
+    }
+    if !report.not_selected.is_empty() {
+        let _ = writeln!(
+            out,
+            "Not selected with --entity, not checked: {}\n",
+            report.not_selected.join(", ")
         );
     }
     if !report.uncovered.is_empty() {
