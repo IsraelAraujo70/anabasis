@@ -143,8 +143,7 @@ describe('a webhook with no providerRef', () => {
   });
 });
 
-// M5: both traces conform to their own twin's models. The buggy run, read
-// against the fixed twin's model, cannot be placed: its early webhook finds
-// the payment by id, and the fixed statement at that line finds it by a
-// providerRef the trace never showed for the row. Inconclusive, never a pass.
-it('the traces conform to the models', () => expectConformance(CASE, 'inconclusive'));
+// M5: both traces conform to their own twin's models; the buggy run, read
+// against the fixed twin's model, leaves it where the webhook settles a
+// payment whose providerRef is not stored yet.
+it('the traces conform to the models', () => expectConformance(CASE, 'leaves'));

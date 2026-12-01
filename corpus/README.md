@@ -62,6 +62,7 @@ committed row breaking them ([how they are checked](../docs/model.md#user-promis
 | `22-order-uuidv7` | order fulfilment, ids made with `uuidv7()` | read-then-write with no lock, as case 02 | terminal-is-final, transition-is-guarded, no-stale-transition | a cancelled order ships; the fixed twin's lock needs the app-made id to count as generated |
 | `23-order-mapper` | order fulfilment through a domain mapper | the same race, with every guard on `OrderMapper.toDomain(row)` | terminal-is-final, transition-is-guarded, no-stale-transition | a cancelled order ships; the fixed twin needs the mapper followed |
 | `24-ledger-entry-type` | ledger lines with a `type` enum, on a model with no status | `bookFee` reads, tests and increments in three statements | `fee-booked-at-most-once` (user, over `type`) | a call and its retry book the fee of one debit twice |
+| `39-payment-honest-provider` | card gateway with store credit, declared provider | `checkout` takes a charge with no answer (a timeout) for a decline and gives the store credit back | `no-credit-back-for-a-charged-card` (user, under `assume(gateway, 'honest')`) | the gateway charged the card and lost its answer: the customer paid and keeps the credit |
 
 Between them the cases use every pattern of the v1 table: `update`,
 `updateMany` and `upsert` with `status` literals, `in`, `notIn` and `not`;
@@ -94,8 +95,7 @@ number together.
   with `anabasis conform` (M5): both traces conform to their own twin's
   models, and the buggy trace, moved to the fixed twin's paths, reads against
   the fixed model as the scenario says (it leaves the model, it has writes
-  the fixed IR does not, a step cannot be placed on its row, or it also
-  conforms).
+  the fixed IR does not, or it also conforms).
 
 ## Running
 
