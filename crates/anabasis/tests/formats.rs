@@ -182,8 +182,23 @@ fn the_check_report_carries_its_version() {
         1,
     );
     let wallet = opens_with_version(&wallet, "check");
+    // 42: a promise whose model was refined (`refinements`).
+    let refined = run(
+        &[
+            "check".as_ref(),
+            corpus("42-cegar-voucher-top-up", "fixed").as_os_str(),
+            "--format".as_ref(),
+            "json".as_ref(),
+        ],
+        0,
+    );
+    let refined = opens_with_version(&refined, "check");
+    assert!(
+        refined["promises"][0]["refinements"].is_array(),
+        "{refined}"
+    );
     // 04: a dead status (a `state` finding); 06: not-covered entries.
-    let mut docs = vec![report, wallet];
+    let mut docs = vec![report, wallet, refined];
     for case in ["04-booking-awaiting-payment", "06-ticket-raw-autoclose"] {
         let text = run(
             &[
