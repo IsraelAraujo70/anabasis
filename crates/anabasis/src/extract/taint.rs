@@ -403,7 +403,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 home: Some(cref),
                                 bound: Vec::new(),
                             });
-                            if self.scan_func(&f, false) {
+                            if self.counted_calls(f.key()).is_some() || self.scan_func(&f, false) {
                                 let text = self.p.span_text(file, dec.span);
                                 let label =
                                     text.split('(').next().unwrap_or(text).trim().to_owned();
@@ -453,7 +453,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     });
                     // Not through the cache: it holds the method with an
                     // instance of its own class only.
-                    if self.scan_func(&f, false) {
+                    if self.counted_calls(f.key()).is_some() || self.scan_func(&f, false) {
                         let at = self.p.loc(file, super::method_start(self.p, file, m));
                         self.uncovered.insert(Uncovered {
                             at,

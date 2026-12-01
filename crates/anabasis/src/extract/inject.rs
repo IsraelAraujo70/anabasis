@@ -247,7 +247,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             oxc_span::GetSpan::span(e),
                             "a module the project builds at run time".into(),
                         )),
-                        None => {}
+                        // A package's module may build a project class it is
+                        // handed (`registerAsync({ useClass: X })`) in its
+                        // own scope.
+                        None => {
+                            let classes = self.classes_referenced(file, e);
+                            graph.built.extend(classes);
+                        }
                     }
                 }
                 for e in decl.exports {
@@ -311,6 +317,52 @@ impl<'p, 'a> Extractor<'p, 'a> {
             })
             .collect();
         graph.incomplete.extend(unknown);
+        // Classes the framework builds outside `providers` and controllers,
+        // with the dependencies of where they are used: a decorator's
+        // argument (`@UseGuards(AuditGuard)`, `@UseInterceptors(...)`) other
+        // than the module's or an injection token, and what a module's own
+        // methods hand on (`consumer.apply(AuditMiddleware)`).
+        for file in 0..self.p.files.len() {
+            for class in super::top_level_classes(self.p, file) {
+                let mut decorators: Vec<&'a oxc_ast::ast::Decorator<'a>> =
+                    class.decorators.iter().collect();
+                let is_module = self
+                    .framework
+                    .module(&self.decorators(file, &class.decorators))
+                    .is_some();
+                for element in &class.body.body {
+                    match element {
+                        oxc_ast::ast::ClassElement::MethodDefinition(m) => {
+                            decorators.extend(m.decorators.iter());
+                            for p in &m.value.params.items {
+                                decorators.extend(p.decorators.iter());
+                            }
+                            if is_module && let Some(body) = &m.value.body {
+                                let classes = self.classes_in_body(file, body);
+                                graph.built.extend(classes);
+                            }
+                        }
+                        oxc_ast::ast::ClassElement::PropertyDefinition(p) => {
+                            decorators.extend(p.decorators.iter());
+                        }
+                        _ => {}
+                    }
+                }
+                for dec in decorators {
+                    let one = std::slice::from_ref(dec);
+                    let read = self.decorators(file, one);
+                    let skip = self.framework.module(&read).is_some()
+                        || self
+                            .framework
+                            .injection_token(&read)
+                            .is_some_and(|i| !matches!(i, Injection::Unknown));
+                    if !skip {
+                        let classes = self.classes_referenced(file, &dec.expression);
+                        graph.built.extend(classes);
+                    }
+                }
+            }
+        }
         let graph = Rc::new(graph);
         self.modules = Some(graph.clone());
         graph
@@ -327,6 +379,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     self.0.push(r);
                 }
             }
+        }
+        // A call may build anything (`Factory.make(db)`, `f.make()`, a
+        // constant's method): only `new` of a class and plain values are read.
+        struct Calls(bool);
+        impl<'b> oxc_ast_visit::Visit<'b> for Calls {
+            fn visit_call_expression(&mut self, _: &oxc_ast::ast::CallExpression<'b>) {
+                self.0 = true;
+            }
+        }
+        let mut calls = Calls(false);
+        oxc_ast_visit::Visit::visit_expression(&mut calls, code);
+        if calls.0 {
+            return None;
         }
         let mut refs = Refs(Vec::new());
         oxc_ast_visit::Visit::visit_expression(&mut refs, code);
@@ -357,6 +422,43 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         Some(out)
+    }
+
+    /// The project classes an expression names anywhere inside it.
+    fn classes_referenced(&self, file: FileId, e: &'a Expression<'a>) -> Vec<Token> {
+        let mut ids = Ids(Vec::new());
+        oxc_ast_visit::Visit::visit_expression(&mut ids, e);
+        self.classes_of(file, ids.0)
+    }
+
+    /// The project classes a function body names anywhere inside it.
+    fn classes_in_body(
+        &self,
+        file: FileId,
+        body: &'a oxc_ast::ast::FunctionBody<'a>,
+    ) -> Vec<Token> {
+        let mut ids = Ids(Vec::new());
+        oxc_ast_visit::Visit::visit_function_body(&mut ids, body);
+        self.classes_of(file, ids.0)
+    }
+
+    fn classes_of(&self, file: FileId, refs: Vec<oxc_semantic::ReferenceId>) -> Vec<Token> {
+        let mut out = Vec::new();
+        for r in refs {
+            let scoping = self.p.files[file].semantic.scoping();
+            let Some(symbol) = scoping.get_reference(r).symbol_id() else {
+                continue;
+            };
+            if let Some((f, s)) = self.declaration_of(file, symbol, 0)
+                && matches!(
+                    self.p.files[f].semantic.symbol_declaration(s).kind(),
+                    AstKind::Class(_)
+                )
+            {
+                out.push(Token::Class { file: f, symbol: s });
+            }
+        }
+        out
     }
 
     fn provide(&mut self, file: FileId, how: ProvideDecl<'a>) -> Provide<'a> {
@@ -398,6 +500,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     AstKind::Class(_) => Some(Token::Class { file: f, symbol }),
                     _ => match self.module_value(f, symbol) {
                         super::value::Value::Str(s) => Some(Token::Name(s)),
+                        // `const REPO = Repo`: the class itself is the token.
+                        super::value::Value::Class(c) => Some(class_token(c)),
                         _ => Some(Token::Constant { file: f, symbol }),
                     },
                 }

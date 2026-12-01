@@ -783,7 +783,11 @@ yet), for a field without `@Inject` (the code fills it; `@Inject()` with no
 token injects it by its type), for a class the code of a
 `useValue` or `useFactory` provider names, directly or in the instances a
 constant it names holds (it may hand out its own instance, which the
-framework runs too), for a parameter with a decorator other than `@Inject`, `@Optional`,
+framework runs too), for a class a decorator other than `@Module` or
+`@Inject` names (`@UseGuards(...)`, `@UseInterceptors(...)`), a module's
+own methods name (`consumer.apply(...)`) or a package's dynamic module is
+handed (`registerAsync({ useClass })`): the framework builds those where
+they are used, for a parameter with a decorator other than `@Inject`, `@Optional`,
 `@Self`, `@SkipSelf` or `@Host` (the project's own `@InjectRepo()` or a
 package's `@InjectRepository()` may name another token), for a constructor
 parameter of a parent class when a subclass has a constructor of its own
@@ -791,7 +795,7 @@ parameter of a parent class when a subclass has a constructor of its own
 spread of providers, an import, export, `useClass` or controller it
 cannot resolve (an export
 written as `{ provide }` exports its token), a value or factory provider
-whose code calls a function of the project, a class decorator that may declare a
+whose code calls anything, a class decorator that may declare a
 module the adapter cannot read (an alias or re-export of `@Module`), a
 package call handed a module of the project (`ConditionalModule.registerWhen(OrdersModule, ...)`), an
 import that is not a module it reads (one through a

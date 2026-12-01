@@ -1141,3 +1141,148 @@ export class ToolsModule {}
     let body = sweeper_run("controller-expr", app);
     assert!(only_havoc(&body), "{body:#}");
 }
+
+/// A copy of a corpus twin with `edit` applied to one of its files.
+fn corpus_copy(name: &str, case: &str, file: &str, edit: impl Fn(&str) -> String) -> Dir {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../corpus/cases")
+        .join(case);
+    let root =
+        std::env::temp_dir().join(format!("anabasis-adapters-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("mkdir");
+    copy_project(&from, &root);
+    let path = root.join(file);
+    let text = fs::read_to_string(&path).expect("file");
+    let edited = edit(&text);
+    assert_ne!(text, edited, "{case}/{file} changed: update this test");
+    fs::write(&path, edited).expect("write");
+    Dir(root)
+}
+
+#[test]
+fn an_inherited_handler_that_is_a_counted_call_is_reported() {
+    let dir = corpus_copy(
+        "counted-handler",
+        "38-job-paid-call/fixed",
+        "src/jobs/geocoder.client.ts",
+        |t| {
+            t.replacen("import { Injectable } from '@nestjs/common';", "import { Injectable } from '@nestjs/common';\nimport { OnEvent } from '@nestjs/event-emitter';", 1)
+                .replacen("  async geocode(", "  @OnEvent('geocode.requested')\n  async geocode(", 1)
+        },
+    );
+    let allocator = Allocator::default();
+    let project = Project::load(&allocator, dir.path()).expect("load");
+    let promises = crate::promises::read(&project).expect("promises");
+    let ir = extract_with(&project, &promises, nest(&project)).expect("extract");
+    assert!(
+        ir.uncovered
+            .iter()
+            .any(|u| u.why.contains("GeocoderClient.geocode")),
+        "{:#?}",
+        ir.uncovered
+    );
+}
+
+/// `Sweeper` in `SweepModule` with `Repo` cancelling, and `extra` in another module.
+fn sweep_and(extra: &str) -> String {
+    format!(
+        "{APP_HEAD}
+@Module({{ providers: [Sweeper, {{ provide: Repo, useClass: CancellingRepo }}] }})
+export class SweepModule {{}}
+{extra}"
+    )
+}
+
+#[test]
+fn a_factory_that_calls_anything_leaves_the_graph_incomplete() {
+    let app = sweep_and(
+        "
+export class SweeperFactory {
+  static archiving(db: PrismaClient) {
+    return new Sweeper(new ArchivingRepo(db));
+  }
+}
+
+@Module({ providers: [{ provide: 'ARCHIVE_SWEEPER', useFactory: (db: PrismaClient) => SweeperFactory.archiving(db), inject: [PrismaClient] }] })
+export class ArchiveModule {}
+",
+    )
+    .replace("import { Cron }", "import { PrismaClient } from '@prisma/client';\nimport { Cron }");
+    let body = sweeper_run("factory-calls", &app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn a_constant_alias_of_a_class_is_that_class_as_a_token() {
+    let app = format!(
+        "{APP_HEAD}
+export const REPO = Repo;
+
+@Module({{ providers: [{{ provide: Repo, useClass: CancellingRepo }}], exports: [Repo] }})
+export class InfraModule {{}}
+
+@Module({{ imports: [InfraModule], providers: [Sweeper, {{ provide: REPO, useClass: ArchivingRepo }}] }})
+export class AppModule {{}}
+"
+    );
+    let body = sweeper_run("class-alias", &app);
+    assert_eq!(write_to(&body), Some("ARCHIVED"), "{body:#}");
+}
+
+#[test]
+fn a_class_handed_to_a_package_module_may_be_built_there() {
+    let app = sweep_and(
+        "
+import { CacheModule } from '@nestjs/cache-manager';
+
+@Global()
+@Module({ providers: [{ provide: Repo, useClass: ArchivingRepo }], exports: [Repo] })
+export class SharedModule {}
+
+@Module({ imports: [CacheModule.registerAsync({ useClass: Sweeper })] })
+export class CacheSetupModule {}
+",
+    );
+    let body = sweeper_run("package-builds", &app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn a_class_a_decorator_names_is_built_by_the_framework() {
+    let app = sweep_and(
+        "
+import { Controller, Get, UseGuards } from '@nestjs/common';
+
+@Controller('x')
+@UseGuards(Sweeper)
+export class XController {
+  @Get()
+  get() {
+    return 1;
+  }
+}
+
+@Module({ controllers: [XController], providers: [{ provide: Repo, useClass: ArchivingRepo }] })
+export class XModule {}
+",
+    );
+    let body = sweeper_run("guard", &app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn a_class_a_module_method_hands_on_is_built_by_the_framework() {
+    let app = sweep_and(
+        "
+@Module({ providers: [{ provide: Repo, useClass: ArchivingRepo }] })
+export class XModule {
+  configure(consumer: { apply(x: unknown): { forRoutes(r: string): void } }) {
+    consumer.apply(Sweeper).forRoutes('*');
+  }
+}
+",
+    );
+    let body = sweeper_run("middleware", &app);
+    assert!(only_havoc(&body), "{body:#}");
+}
