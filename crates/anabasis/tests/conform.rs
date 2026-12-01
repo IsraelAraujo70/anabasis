@@ -49,7 +49,7 @@ fn run(project: &Path, text: &str) -> Report {
     anabasis::conform_project(project, &file, None).unwrap_or_else(|e| panic!("{e:?}"))
 }
 
-const CASES: [&str; 9] = [
+const CASES: [&str; 10] = [
     "01-payment-late-failure",
     "02-order-ship-cancel",
     "03-account-lock-keys",
@@ -59,6 +59,7 @@ const CASES: [&str; 9] = [
     "07-subscription-pause",
     "08-stock-oversell",
     "09-wallet-close-deposit",
+    "40-job-lease",
 ];
 
 #[test]
@@ -172,6 +173,7 @@ fn a_buggy_run_whose_statements_the_fixed_twin_moved_is_outside_its_ir() {
         "06-ticket-raw-autoclose",
         "08-stock-oversell",
         "09-wallet-close-deposit",
+        "40-job-lease",
     ] {
         let report = buggy_against_fixed(case);
         assert!(

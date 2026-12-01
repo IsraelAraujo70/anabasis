@@ -60,6 +60,9 @@ pub struct FieldDef {
     /// For a relation field, the scalar fields of this model it stores in
     /// (`@relation(fields: [...])`): a write through the relation sets them.
     pub relation_fields: Vec<String>,
+    /// `@updatedAt`: the client sets it to the clock on every create and
+    /// update that does not set it.
+    pub updated_at: bool,
 }
 
 impl Schema {
@@ -243,6 +246,7 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
         default: None,
         column: name.into(),
         relation_fields: Vec::new(),
+        updated_at: false,
     };
     for (attr, args) in attributes(rest) {
         match attr {
@@ -250,6 +254,7 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
             "unique" => field.unique = true,
             "default" => field.default = args.map(|a| a.trim().to_owned()),
             "relation" => field.relation_fields = args.map(relation_fields).unwrap_or_default(),
+            "updatedAt" => field.updated_at = true,
             "map" => {
                 if let Some(column) = args.and_then(|a| unquote(a.trim())) {
                     field.column = column;

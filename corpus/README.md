@@ -3,7 +3,7 @@
 Small NestJS + Prisma + Postgres backends, written from scratch, each with one
 planted bug (`buggy/`) and the same code with the bug fixed (`fixed/`). It is
 the acceptance test for the whole project: every milestone is judged by what
-anabasis reports on these eighteen projects.
+anabasis reports on these projects.
 
 Each project holds:
 
@@ -63,6 +63,7 @@ committed row breaking them ([how they are checked](../docs/model.md#user-promis
 | `23-order-mapper` | order fulfilment through a domain mapper | the same race, with every guard on `OrderMapper.toDomain(row)` | terminal-is-final, transition-is-guarded, no-stale-transition | a cancelled order ships; the fixed twin needs the mapper followed |
 | `24-ledger-entry-type` | ledger lines with a `type` enum, on a model with no status | `bookFee` reads, tests and increments in three statements | `fee-booked-at-most-once` (user, over `type`) | a call and its retry book the fee of one debit twice |
 | `39-payment-honest-provider` | card gateway with store credit, declared provider | `checkout` takes a charge with no answer (a timeout) for a decline and gives the store credit back | `no-credit-back-for-a-charged-card` (user, under `assume(gateway, 'honest')`) | the gateway charged the card and lost its answer: the customer paid and keeps the credit |
+| `40-job-lease` | job queue with redelivery | `take` takes a running job over without reading the clock, `finish` writes without the delivery's fencing token | `job-lease/after-expiry`, `job-lease/fenced` (user, a `lease`) | a redelivery inside the lease takes the job over; a worker that lost its lease overwrites the result |
 | `42-cegar-voucher-top-up` | gift voucher with a balance limit | `topUp` commits the increment, then tests the limit and undoes the excess with a second write | `balance-within-limit` (user) | another session reads 7 on a voucher limited to 5; the fixed twin, which tests inside the transaction and rolls back, was a false alarm before refinement (#24) |
 
 Between them the cases use every pattern of the v1 table: `update`,
@@ -73,7 +74,9 @@ webhooks, a Kafka consumer, a BullMQ processor and crons; and one raw SQL write
 that v1 does not model exactly. Cases 08 and 09 add counters: `increment` and
 `decrement`, a numeric filter in a write's `where`, tests of a read's field
 and of inputs, a model with no status, and a promise over the status and a
-number together.
+number together. Case 40 adds time: a lease (`lease<Job>(...)`), `new Date()`
+and `Date.now()` as reads of a clock, a wait tested against a stamp a read
+saw, and a scenario that moves the clock the code reads by hand.
 
 ## How the scenarios work
 
