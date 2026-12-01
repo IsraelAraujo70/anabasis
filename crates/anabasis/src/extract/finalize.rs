@@ -75,6 +75,22 @@ fn referenced(ops: &[IOp]) -> HashSet<BindId> {
                     val_binds(matches.iter().map(|(_, _, v)| v), out);
                     out.extend(same_as.iter().copied());
                 }
+                IOp::Read { matches, .. } => {
+                    val_binds(matches.iter().map(|(_, _, v)| v), out);
+                }
+                // A lock on a row named through a read (its parent row,
+                // `seat.showId`) keeps that read.
+                IOp::LockRow {
+                    row:
+                        IRow::Unique {
+                            value: Some(name), ..
+                        },
+                    ..
+                } => {
+                    if let Root::Bind(b) = &name.root {
+                        out.push(*b);
+                    }
+                }
                 IOp::If {
                     cond,
                     then,
@@ -438,6 +454,8 @@ impl Render<'_> {
                 entity,
                 row,
                 filter,
+                matches,
+                exact,
                 bind,
                 on_no_match,
                 site,
@@ -445,6 +463,15 @@ impl Render<'_> {
                 entity: ent(entity),
                 row: self.row(row),
                 filter: self.filter(*entity, filter),
+                matches: matches
+                    .iter()
+                    .map(|(field, op, v)| ir::FieldCmp {
+                        field: field.clone(),
+                        op: *op,
+                        value: self.val(v),
+                    })
+                    .collect(),
+                exact: *exact,
                 bind: self.name(*bind),
                 on_no_match: *on_no_match,
                 at: site.at.clone(),

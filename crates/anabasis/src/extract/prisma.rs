@@ -279,6 +279,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match method {
             "findUnique" | "findUniqueOrThrow" | "findFirst" | "findFirstOrThrow" => {
                 let (row, filter) = self.analyze_where(entity, &get("where"));
+                let mut matches = self.num_filter(entity, &get("where"));
+                matches.extend(self.rel_filter(entity, &get("where")));
+                // Only a read of no unique field can find one row among
+                // several: then whether it finds one matters.
+                // `skip`, `cursor`, `take` and anything unknown may make it
+                // return nothing although a row matches.
+                let plain = match &arg {
+                    Value::Object(o) if !o.opaque => o.props.iter().all(|(k, _)| {
+                        matches!(
+                            k.as_str(),
+                            "where" | "select" | "include" | "omit" | "orderBy"
+                        )
+                    }),
+                    _ => false,
+                };
+                let exact = row == IRow::All
+                    && plain
+                    && !self.ents[entity].rels.is_empty()
+                    && self.where_exact(entity, &get("where"), &matches);
                 let (has_status, nums) = self.selected(entity, &arg);
                 let base = self
                     .pending_name
@@ -295,6 +314,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     entity,
                     row: row.clone(),
                     filter,
+                    matches,
+                    exact,
                     bind,
                     on_no_match,
                     site,
@@ -339,7 +360,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Some(To::State(s)) => CreateStatus::State(s),
                     Some(To::Unknown) => CreateStatus::Unknown,
                 };
-                let set = self.create_nums(entity, &data, span);
+                let mut set = self.create_nums(entity, &data, span);
+                set.extend(self.create_rels(entity, &data, span));
                 self.emit(IOp::Create {
                     entity,
                     status,
@@ -355,7 +377,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let data = get("data");
                 self.nested_writes(span, model, &data);
                 let to = self.data_status(entity, &data, span);
-                let set = self.data_nums(entity, &data, span);
+                let mut set = self.data_nums(entity, &data, span);
+                set.extend(self.data_rels(entity, &data, span));
                 let sets = self.sets_later(entity, &data);
                 // A lease asks every write of its row whose run lost it.
                 if to.is_none()
@@ -405,7 +428,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Some(To::State(s)) => CreateStatus::State(s),
                     Some(To::Unknown) => CreateStatus::Unknown,
                 };
-                let set = self.create_nums(entity, &create, span);
+                let mut set = self.create_nums(entity, &create, span);
+                set.extend(self.create_rels(entity, &create, span));
                 let create_op = IOp::Create {
                     entity,
                     status,
@@ -413,7 +437,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     site: site.clone(),
                 };
                 let to = self.data_status(entity, &update, span);
-                let set = self.data_nums(entity, &update, span);
+                let mut set = self.data_nums(entity, &update, span);
+                set.extend(self.data_rels(entity, &update, span));
                 let sets = self.sets_later(entity, &update);
                 let leased = !self.ents[entity].times.is_empty();
                 match (to, set) {
@@ -555,6 +580,143 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             _ => {}
         }
+    }
+
+    /// What a `where` says about relations: a plain value or `equals`, at
+    /// the top level. A filter left out only matches more rows.
+    pub(crate) fn rel_filter(&self, entity: usize, w: &Value<'a>) -> Vec<(String, CmpOp, IVal)> {
+        let mut out = Vec::new();
+        let Value::Object(obj) = w else {
+            return out;
+        };
+        for (field, _) in &self.ents[entity].rels {
+            let value = match obj.get(field) {
+                Value::Object(inner) if !inner.opaque && inner.props.len() == 1 => {
+                    inner.get("equals")
+                }
+                other => other,
+            };
+            if let Some(v) = self.rel_val(&value) {
+                out.push((field.clone(), CmpOp::Eq, v));
+            }
+        }
+        out
+    }
+
+    /// Whether `where` says nothing but what `filter` and `matches` keep: its
+    /// keys are the status (read exactly), and fields every one of whose
+    /// conditions is in `matches`.
+    fn where_exact(&self, entity: usize, w: &Value<'a>, matches: &[(String, CmpOp, IVal)]) -> bool {
+        let Value::Object(obj) = w else {
+            return matches!(w, Value::Undefined);
+        };
+        if obj.opaque {
+            return false;
+        }
+        let ent = &self.ents[entity];
+        obj.props.iter().all(|(key, value)| {
+            if ent.status_field.as_deref() == Some(key.as_str()) {
+                return self.status_atom(entity, value).1;
+            }
+            let kept = matches.iter().filter(|(f, ..)| f == key).count();
+            match value {
+                Value::Object(inner) => !inner.opaque && kept == inner.props.len() && kept > 0,
+                _ => kept == 1,
+            }
+        })
+    }
+
+    /// A value naming a row of another entity, as the IR can name it: an
+    /// input, a relation or unique field of a read, or a field of an
+    /// element of a list the IR does not track.
+    pub(crate) fn rel_val(&self, v: &Value<'a>) -> Option<IVal> {
+        let Value::Name(name) = v else {
+            return None;
+        };
+        match &name.root {
+            super::ops::Root::Param(_) => Some(IVal::Name(name.clone())),
+            super::ops::Root::Bind(b) => match self.binds[*b].entity {
+                Some(e) => match name.path.as_slice() {
+                    [field]
+                        if self.ents[e].rels.iter().any(|(f, _)| f == field)
+                            || self.p.schema.models[self.ents[e].model]
+                                .unique_fields()
+                                .any(|u| u.name == *field) =>
+                    {
+                        Some(IVal::Name(name.clone()))
+                    }
+                    _ => None,
+                },
+                None if self.binds[*b].kind == BindKind::Element => Some(IVal::Name(name.clone())),
+                None => None,
+            },
+        }
+    }
+
+    /// What `data` sets relation `field` to: the foreign key itself, or the
+    /// relation field (`seat: { connect: { id } }`, the id it connects;
+    /// anything else there, `disconnect` or a nested create, is unknown).
+    /// `None` when `data` leaves it alone.
+    fn rel_data(&self, entity: usize, field: &str, data: &Value<'a>) -> Option<IVal> {
+        let o = match data {
+            Value::Undefined => return None,
+            Value::Object(o) if !o.opaque => o,
+            _ => return Some(IVal::Unknown),
+        };
+        let model = &self.p.schema.models[self.ents[entity].model];
+        if let Some(rel) = model.relation_field(field) {
+            match o.get(rel) {
+                Value::Undefined => {}
+                Value::Object(r) if !r.opaque && r.props.len() == 1 => {
+                    // `connect` by the id the foreign key references.
+                    let id = match r.get("connect") {
+                        Value::Object(c)
+                            if !c.opaque && c.props.len() == 1 && c.props[0].0 == "id" =>
+                        {
+                            Some(c.props[0].1.clone())
+                        }
+                        _ => None,
+                    };
+                    return Some(id.and_then(|v| self.rel_val(&v)).unwrap_or(IVal::Unknown));
+                }
+                _ => return Some(IVal::Unknown),
+            }
+        }
+        match o.get(field) {
+            Value::Undefined => None,
+            Value::Object(inner) if !inner.opaque && inner.props.len() == 1 => {
+                Some(self.rel_val(&inner.get("set")).unwrap_or(IVal::Unknown))
+            }
+            other => Some(self.rel_val(&other).unwrap_or(IVal::Unknown)),
+        }
+    }
+
+    /// The value a create gives each relation: what `data` says.
+    fn create_rels(&mut self, entity: usize, data: &Value<'a>, span: Span) -> Vec<(String, IVal)> {
+        let mut out = Vec::new();
+        for (field, _) in self.ents[entity].rels.clone() {
+            let val = self.rel_data(entity, &field, data).unwrap_or(IVal::Unknown);
+            if val == IVal::Unknown {
+                self.uncover_value(entity, &field, span);
+            }
+            out.push((field, val));
+        }
+        out
+    }
+
+    /// What a write's `data` sets each relation it touches to.
+    fn data_rels(&mut self, entity: usize, data: &Value<'a>, span: Span) -> Vec<(String, IUpdate)> {
+        let mut out = Vec::new();
+        for (field, _) in self.ents[entity].rels.clone() {
+            let Some(val) = self.rel_data(entity, &field, data) else {
+                continue;
+            };
+            if val == IVal::Unknown {
+                self.uncover_value(entity, &field, span);
+            }
+            out.push((field, IUpdate::Set(val)));
+        }
+        out
     }
 
     /// The status filter of a `where`, and whether it is exact: an inexact
@@ -1099,7 +1261,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return;
         }
         let schema = &self.p.schema;
-        let relations: Vec<(String, usize)> = schema.models[model]
+        // Each relation field, its model, and whether the foreign key is on
+        // this side (`connect` there changes this row, not the other).
+        let relations: Vec<(String, usize, bool)> = schema.models[model]
             .fields
             .iter()
             .filter_map(|f| {
@@ -1107,7 +1271,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .models
                     .iter()
                     .position(|m| m.name == f.ty)
-                    .map(|i| (f.name.clone(), i))
+                    .map(|i| (f.name.clone(), i, f.relation.is_some()))
             })
             .collect();
         if relations.is_empty() {
@@ -1122,7 +1286,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 return;
             }
         };
-        for (field, target) in relations {
+        for (field, target, owns_key) in relations {
             let nested = match obj.get(&field) {
                 Value::Undefined | Value::Null => continue,
                 Value::Object(nested) if !nested.opaque => nested,
@@ -1149,7 +1313,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 "deleteMany",
                 "set",
             ];
-            if writes.iter().any(|w| nested.has(w)) {
+            // From the side without the foreign key, `connect` and
+            // `disconnect` change the other rows' foreign keys.
+            let moves = !owns_key && (nested.has("connect") || nested.has("disconnect"));
+            if moves || writes.iter().any(|w| nested.has(w)) {
                 self.havoc_target(span, target, &field, seen);
             }
             for payload in nested_payloads(&nested) {

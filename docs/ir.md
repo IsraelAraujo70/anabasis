@@ -1,4 +1,4 @@
-# IR, version 7
+# IR, version 8
 
 The version is the `ir` field; when it goes up is in
 [`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
@@ -85,6 +85,46 @@ part each adapter supplies.
    recognized.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
+
+## What changed from v7, and why
+
+A promise may now relate two rows (#39): no two holds of one seat are both
+active. The IR carries what relates rows, and only that.
+
+1. **`relations` on an entity**: its foreign keys to other entities, `{
+   "field", "entity", "references", "optional", "at" }` (from Prisma's
+   `@relation(fields: [...], references: [...])`, single-field ones;
+   `optional`, left out when false, for a key that may be null). Only the
+   entities a promise names a foreign key of, and the related ones below,
+   list them; left out when empty.
+2. **Which models are entities.** Besides models with a status enum and
+   models a promise names, the models a relation a promise names points at,
+   and, from those, the models their own relations point at (a seat's show):
+   a lock on the parent row or a relation read through it needs their rows.
+   They usually have no status and no fields: only relations.
+3. **Relations are tracked fields.** A `create` gives each relation of the
+   new row its value in `set`, and a write that changes one has it in `set`
+   (a name, or `"?"` with an `uncovered` entry when the extractor cannot
+   name it: a create's own result is not followed). The relation field
+   counts too (`seat: { connect: { id } }` sets `seatId`), as does the
+   `update` part of an `upsert`; a raw `UPDATE` sets every relation of the
+   table to `"?"`; `connect` or `disconnect` from the side without the key
+   is a nested write into the other model (`havoc`).
+4. **`match` and `exact` on `read`.** A read's comparisons on relations (a
+   plain value or `equals`) and on tracked numbers are kept in `match`, as a
+   write's are. `exact` (left out when false) says the whole `where` is in
+   `where` and `match`, for a read of no unique field of an entity with
+   relations: then whether it finds a row is decided by the rows the model
+   holds. A read with `skip`, `cursor` or `take` is never `exact`.
+5. **`rows` and `row` in a promise.** A promise with two parameters lists
+   their names in `rows`, and each field term says which row it is on
+   (`{"field": "seatId", "row": "a"}`); foreign keys may be compared, for
+   equality only, with foreign keys.
+6. **A read a lock names its row through stays.** `FOR UPDATE` on the show
+   by `seat.showId` keeps the read of the seat in the IR.
+
+The model of a promise over two rows is described in
+[`model.md`](model.md#several-rows).
 
 ## What changed from v6, and why
 
@@ -304,16 +344,20 @@ fields besides the status some promise names (and every required integer of
 an entity a lease names), in schema order (left out when empty): `{ "name",
 "at" }` for an integer, plus `"enum"` (the type's name) and `"values"` (in
 order) for an enum; `times` lists the time fields a lease names, in schema
-order (left out when empty).
+order (left out when empty); `relations` lists its foreign keys to other
+entities (see "What changed from v7").
 
-**Promise**: `{ "name", "entity", "at", "holds" }`, from
-`anabasis.promises.ts`. `holds` is `{"cmp": [a, op, b]}`, `{"not": e}`,
-`{"and": [...]}` or `{"or": [...]}`, where a term is `{"field": "<name>"}`
-(the status or a tracked field), an integer, or a status or enum value name,
-and `op` is one of `=`, `!=`, `<`, `<=`, `>`, `>=` (the status and an enum
-field are compared with one of their values, by `=` and `!=` only); or
-`{"provider": <name>, "in" | "not_in": [...]}`, what that provider did with
-the row against its outcomes (`null`: nothing yet).
+**Promise**: `{ "name", "entity", "at", "rows", "holds" }`, from
+`anabasis.promises.ts`. `rows` (left out for a promise on one row) names
+the two rows of a promise over two different rows. `holds` is `{"cmp": [a,
+op, b]}`, `{"not": e}`, `{"and": [...]}` or `{"or": [...]}`, where a term is
+`{"field": "<name>"}` (the status, a tracked field or a relation; with
+`"row"`, on that row), an integer, or a status or enum value name, and `op`
+is one of `=`, `!=`, `<`, `<=`, `>`, `>=` (the status and an enum field are
+compared with one of their values, by `=` and `!=` only, and a relation
+with a relation, by `=` and `!=`); or `{"provider": <name>, "in" |
+"not_in": [...]}`, what that provider did with the row against its outcomes
+(`null`: nothing yet; not in a promise over two rows).
 
 **Provider**: `{ "name", "entity", "outcomes", "honest", "at" }`, from
 `anabasis.promises.ts`: an outside system that does one thing per row of
@@ -367,7 +411,7 @@ tables below give the details.
 | `op` | Fields | Meaning | v1 source |
 |---|---|---|---|
 | `create` | `entity`, `status`: `{ "default": true }`, a status, or `"unknown"`; `set` | inserts one row | Prisma `create`, `upsert` |
-| `read` | `entity`, `row`, `where`, `bind`, `on_no_match` | reads one row | Prisma `findUnique`, `findFirst` |
+| `read` | `entity`, `row`, `where`, optional `match`, optional `exact`, `bind`, `on_no_match` | reads one row | Prisma `findUnique`, `findFirst` |
 | `read_many` | `entity`, `where`, `bind` | reads the rows a loop walks | Prisma `findMany` |
 | `write` | `entity`, `row`, `where`, optional `match`, optional `to`, optional `set`, optional `sets`, `on_no_match`, optional `bind` | updates the rows it matches | Prisma `update`, `updateMany`, `upsert`; a raw `UPDATE` (Postgres) |
 | `lock` | `kind`: `row` (with `entity`, `row`) or `key` (with `key`) | an exclusive lock held until the transaction ends | Postgres `FOR UPDATE`, `pg_advisory_xact_lock` |
@@ -408,9 +452,10 @@ Every operation also has `at`, and `via` when it was inlined.
   `{"now": true}`, `null` or `"?"` (on a `create`: what the statement says,
   else `{"now": true}` for `@default(now())`, `null` for an optional field
   with no default, else `"?"`).
-- `match` is what the write's filter says about tracked fields:
-  `[{"field", "op", "value"}]`, all of which the row must satisfy; a
-  comparison left out only matches more rows.
+- `match` is what a write's or read's filter says about tracked fields and
+  relations: `[{"field", "op", "value"}]`, all of which the row must
+  satisfy; a comparison left out only matches more rows. `exact` on a read
+  says nothing was left out (see "What changed from v7").
 - `on_no_match` is `"throw"` (the statement fails when no row matches) or
   `"noop"` (it does nothing).
 - `isolation` is the level the transaction runs at, in the SQL standard's
@@ -686,7 +731,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 7,
+  "ir": 8,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -793,7 +838,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 7,
+  "ir": 8,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],

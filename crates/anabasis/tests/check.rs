@@ -50,6 +50,8 @@ fn run(ir: &Ir, checker: Checker) -> Report {
             checker,
             instances: check::DEFAULT_INSTANCES,
             values: check::DEFAULT_VALUES,
+            rows: check::DEFAULT_ROWS,
+            symmetry: check::DEFAULT_SYMMETRY,
             out: None,
         },
     )

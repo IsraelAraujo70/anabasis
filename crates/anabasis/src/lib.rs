@@ -244,6 +244,15 @@ fn options(
         checker,
         instances: instances(config)?,
         values: values(config)?,
+        rows: match config.check.rows.unwrap_or(check::DEFAULT_ROWS) {
+            n @ 2..=4 => n,
+            n => {
+                return Err(miette!(
+                    "anabasis.toml: [check] rows = {n}: the rows of a promise over two rows are 2 to 4"
+                ));
+            }
+        },
+        symmetry: config.check.symmetry.unwrap_or(check::DEFAULT_SYMMETRY),
         out,
     })
 }

@@ -71,7 +71,7 @@ impl fmt::Display for Verdict {
 
 /// The version of the JSON report (`check --format json`), in its `check`
 /// field. `docs/formats.md` says when it goes up.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -198,6 +198,83 @@ pub struct EntityReport {
     pub seconds: f64,
     pub notes: Vec<String>,
     pub promises: Vec<PromiseReport>,
+    pub growth: Growth,
+}
+
+/// Where a model's state space comes from: its bounds, whether the checker
+/// used symmetry, and the local states one run of each process can be in
+/// (largest first), the factor each process's runs multiply the states by.
+#[derive(Debug, Clone, Serialize)]
+pub struct Growth {
+    pub rows: u32,
+    pub symmetry: bool,
+    pub by_process: Vec<(String, u64)>,
+}
+
+/// The [`Growth`] of a model, from its shape alone.
+pub fn growth(model: &Model) -> Growth {
+    let width = |(lo, hi): (i64, i64)| u64::try_from(hi - lo + 1).unwrap_or(1).max(1);
+    let states = model.states.len() as u64;
+    let mut by_process: Vec<(String, u64)> = model
+        .procs
+        .iter()
+        .map(|p| {
+            let pcs: BTreeSet<Option<usize>> =
+                p.actions.iter().flat_map(|a| [a.from, a.to]).collect();
+            let mut n = pcs.len().max(1) as u64;
+            for f in &p.fields {
+                let d = match f.kind {
+                    super::model::FieldKind::Bind => states + 3,
+                    super::model::FieldKind::Listed => states + 1,
+                    super::model::FieldKind::Known => 1u64 << states.min(20),
+                    super::model::FieldKind::Num | super::model::FieldKind::Input => {
+                        width(model.values)
+                    }
+                    super::model::FieldKind::Id => u64::from(model.rows),
+                    super::model::FieldKind::Slot => u64::from(model.rows) + 1,
+                    super::model::FieldKind::Took => 2,
+                    // An outcome, `nothing` or another one.
+                    super::model::FieldKind::Outcome => {
+                        model
+                            .providers
+                            .iter()
+                            .map(|p| p.outcomes.len())
+                            .max()
+                            .unwrap_or(0) as u64
+                            + 2
+                    }
+                };
+                n = n.saturating_mul(d);
+            }
+            (p.id.clone(), n)
+        })
+        .collect();
+    by_process.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Growth {
+        rows: model.rows,
+        symmetry: model.symmetry,
+        by_process,
+    }
+}
+
+fn growth_line(g: &Growth, instances: u32) -> String {
+    let top: Vec<String> = g
+        .by_process
+        .iter()
+        .take(3)
+        .map(|(id, n)| format!("{id} ({n})"))
+        .collect();
+    format!(
+        "  states: {} row(s), {} runs each, symmetry {}; local states per run, largest first: {}",
+        g.rows,
+        instances,
+        if g.symmetry { "on" } else { "off" },
+        if top.is_empty() {
+            "-".into()
+        } else {
+            top.join(", ")
+        }
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -273,6 +350,7 @@ pub struct UserReport {
     pub runs: usize,
     pub seconds: f64,
     pub notes: Vec<String>,
+    pub growth: Growth,
 }
 
 /// One round of refinement: the range computed values are followed in went
@@ -521,6 +599,7 @@ pub fn entity_report(
         seconds: elapsed.as_secs_f64(),
         notes,
         promises,
+        growth: growth(model),
     }
 }
 
@@ -627,6 +706,7 @@ pub fn promise_report(
         runs: exploration.runs,
         seconds: elapsed.as_secs_f64(),
         notes,
+        growth: growth(model),
     }
 }
 
@@ -664,9 +744,58 @@ fn holds_lock(model: &Model, state: &TraceState, me: (usize, usize)) -> bool {
         return true;
     }
     let holder = state.vars.get("rowLock").map(|v| v.items().to_vec());
-    holder.is_some_and(|h| {
-        h.len() == 2 && h[0].as_int() == Some(me.0 as i64) && h[1].as_int() == Some(me.1 as i64)
-    })
+    holder.is_some_and(|h| is_me(&h, me))
+}
+
+/// Whether a lock holder `<<pid, k>>` is instance `me`.
+fn is_me(h: &[Value], me: (usize, usize)) -> bool {
+    let run = |v: &Value| match v {
+        Value::Str(s) => super::tla::run_number(s),
+        other => other.as_int().map(|n| n as usize),
+    };
+    h.len() == 2 && h[0].as_int() == Some(me.0 as i64) && run(&h[1]) == Some(me.1)
+}
+
+/// Every row of a model of several rows as instance `me` sees it.
+fn rows_text(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
+    let get = |var: &str, slot: &str| state.vars.get(var).and_then(|v| v.field(slot)).cloned();
+    let mut out = Vec::new();
+    for i in 1..=model.rows {
+        let slot = format!("row{i}");
+        let mine = model.has_tx && get("rowLock", &slot).is_some_and(|h| is_me(h.items(), me));
+        let (sv, vv) = if mine || !model.has_tx {
+            ("status", "vals")
+        } else {
+            ("committed", "cvals")
+        };
+        let st = get(sv, &slot)
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "?".into());
+        if st == super::model::ABSENT {
+            out.push(format!("row {i}: none"));
+            continue;
+        }
+        let mut parts = Vec::new();
+        if model
+            .promise
+            .as_ref()
+            .is_some_and(|p| p.status_field.is_some())
+        {
+            parts.push(st);
+        }
+        let vals = get(vv, &slot);
+        for f in model.tracked() {
+            let v = match vals.as_ref().and_then(|r| r.field(f)) {
+                Some(Value::Int(n)) => n.to_string(),
+                // An id: a model value.
+                Some(Value::Str(id)) => id.clone(),
+                _ => "?".to_owned(),
+            };
+            parts.push(format!("{f} {v}"));
+        }
+        out.push(format!("row {i}: {}", parts.join(", ")));
+    }
+    out.join("; ")
 }
 
 /// What instance `me` saw of the row in `state`.
@@ -859,6 +988,22 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
         let before_row = row_text(model, before, (pid, k));
         let after_row = row_text(model, after, (pid, k));
         let mut what = match (&stmt.kind, outcome) {
+            _ if model.multi() => {
+                let kind = super::tla::describe_kind(&stmt.kind);
+                let did = match outcome {
+                    Some(Outcome::Miss) => " (finds no row)",
+                    Some(Outcome::Other) => " (finds a row of none of these)",
+                    _ => "",
+                };
+                format!(
+                    "{kind}{did}: {} rows {}",
+                    entity,
+                    rows_text(model, after, (pid, k))
+                )
+            }
+            (StmtKind::LockVal { family, .. }, _) => {
+                format!("locks a {} row (FOR UPDATE)", model.vlocks[*family])
+            }
             (StmtKind::Create { .. }, Some(Outcome::Hit)) if promise_model => {
                 format!("creates the {entity} row: {after_row}")
             }
@@ -897,11 +1042,11 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
                 format!("writes {from} -> {to}{landed}")
             }
             (StmtKind::Write { .. }, _) => "updates no row".into(),
-            (StmtKind::LockRow, Some(Outcome::Locked)) => {
+            (StmtKind::LockRow { .. }, Some(Outcome::Locked)) => {
                 format!("locks the {entity} row (FOR UPDATE)")
             }
-            (StmtKind::LockRow, _) => format!("finds no {entity} row to lock"),
-            (StmtKind::LockKey { key }, _) => {
+            (StmtKind::LockRow { .. }, _) => format!("finds no {entity} row to lock"),
+            (StmtKind::LockKey { key, .. }, _) => {
                 format!("takes the advisory lock {}", model.keys[*key])
             }
             (StmtKind::Havoc, _) => {
@@ -990,6 +1135,7 @@ pub fn render(report: &Report) -> String {
             slice.join(", "),
             p.slice.left_out
         );
+        let _ = writeln!(out, "{}", growth_line(&p.growth, p.instances));
         for note in &p.notes {
             let _ = writeln!(out, "  note: {note}");
         }
@@ -1017,6 +1163,7 @@ pub fn render(report: &Report) -> String {
             "{} ({} processes, {} concurrent runs each; {} states, {} {} runs, {:.1} s)",
             e.entity, e.processes, e.instances, e.states, e.runs, report.checker, e.seconds
         );
+        let _ = writeln!(out, "{}", growth_line(&e.growth, e.instances));
         for note in &e.notes {
             let _ = writeln!(out, "  note: {note}");
         }

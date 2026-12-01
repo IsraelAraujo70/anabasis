@@ -81,6 +81,8 @@ fn run(ir: &Ir, checker: Checker) -> Report {
             checker,
             instances: check::DEFAULT_INSTANCES,
             values: check::DEFAULT_VALUES,
+            rows: check::DEFAULT_ROWS,
+            symmetry: check::DEFAULT_SYMMETRY,
             out: None,
         },
     )
@@ -1194,6 +1196,8 @@ fn a_promise_no_row_in_the_range_keeps_is_an_error() {
             checker: Checker::everystate(),
             instances: check::DEFAULT_INSTANCES,
             values: check::DEFAULT_VALUES,
+            rows: check::DEFAULT_ROWS,
+            symmetry: check::DEFAULT_SYMMETRY,
             out: None,
         },
     );
@@ -1458,6 +1462,8 @@ fn a_literal_at_the_edge_of_a_wide_declared_range_is_covered() {
             checker: Checker::everystate(),
             instances: check::DEFAULT_INSTANCES,
             values: (0, 50),
+            rows: check::DEFAULT_ROWS,
+            symmetry: check::DEFAULT_SYMMETRY,
             out: None,
         },
     )
@@ -2104,6 +2110,304 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
         anabasis::conform::render(&report)
     );
     assert!(report.conforms(), "{}", anabasis::conform::render(&report));
+}
+
+// Several rows per entity, foreign keys and symmetry (#39, #23). Entities:
+// `Show` and `Seat` (rows only; a seat names its show), `Hold` (ACTIVE or
+// GONE, naming its seat), and the promise that no two holds of one seat are
+// both ACTIVE.
+
+fn rel(field: &str, entity: &str, line: u32) -> Value {
+    json!({"field": field, "entity": entity, "references": "id",
+           "at": format!("prisma/schema.prisma:{line}:3")})
+}
+
+/// `processes` over Show, Seat and Hold, with the promise over two holds.
+fn seats(processes: Vec<Value>) -> Ir {
+    let value = json!({
+        "ir": 6,
+        "entities": [
+            {"name": "Hold",
+             "status": {"field": "status", "enum": "HoldStatus", "at": "prisma/schema.prisma:30:3"},
+             "default": "ACTIVE", "terminal": ["GONE"], "generated": ["id"],
+             "states": [
+                 {"name": "ACTIVE", "at": "prisma/schema.prisma:24:3"},
+                 {"name": "GONE", "at": "prisma/schema.prisma:25:3"},
+             ],
+             "relations": [rel("seatId", "Seat", 31)]},
+            {"name": "Seat", "status": null, "default": null, "terminal": [], "generated": ["id"],
+             "states": [], "relations": [rel("showId", "Show", 15)]},
+            {"name": "Show", "status": null, "default": null, "terminal": [], "generated": ["id"],
+             "states": []},
+        ],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": [{
+            "name": "one-active-hold-per-seat", "entity": "Hold", "at": "anabasis.promises.ts:1:1",
+            "rows": ["a", "b"],
+            "holds": {"or": [
+                {"cmp": [{"field": "seatId", "row": "a"}, "!=", {"field": "seatId", "row": "b"}]},
+                {"cmp": [{"field": "status", "row": "a"}, "!=", "ACTIVE"]},
+                {"cmp": [{"field": "status", "row": "b"}, "!=", "ACTIVE"]},
+            ]},
+        }],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// A show and seats of it.
+fn make_show() -> Value {
+    process(
+        "Shows.create",
+        1,
+        vec![
+            json!({"op": "create", "entity": "Show", "status": {"default": true}, "at": at(2)}),
+            json!({"op": "for_each", "bind": "labels[]", "at": at(3), "body": [
+                {"op": "create", "entity": "Seat", "status": {"default": true},
+                 "set": {"showId": "?"}, "at": at(4)},
+            ]}),
+        ],
+    )
+}
+
+/// `hold(seatId)`: reads the seat, looks for an ACTIVE hold of it (`exact`:
+/// the IR keeps the whole filter), throws when it finds one, creates one.
+/// `lock` goes first in a transaction around the test and the create.
+fn hold_with(lock: Option<Value>, exact: bool) -> Value {
+    let look_and_create = vec![
+        json!({"op": "read", "entity": "Hold", "row": "*", "where": {"in": ["ACTIVE"]},
+               "match": [{"field": "seatId", "op": "=", "value": "seatId"}], "exact": exact,
+               "bind": "taken", "on_no_match": "noop", "at": at(13)}),
+        json!({"op": "if", "cond": {"matched": "taken"}, "at": at(14),
+               "then": [{"op": "throw", "at": at(15)}]}),
+        json!({"op": "create", "entity": "Hold", "status": {"default": true},
+               "set": {"seatId": "seatId"}, "at": at(17)}),
+    ];
+    let seat = json!({"op": "read", "entity": "Seat", "row": {"id": "seatId"}, "where": "any",
+                      "bind": "seat", "on_no_match": "throw", "at": at(11)});
+    let body = match lock {
+        None => [vec![seat], look_and_create].concat(),
+        Some(lock) => vec![
+            seat,
+            tx("read_committed", 12, [vec![lock], look_and_create].concat()),
+        ],
+    };
+    process("Holds.hold", 10, body)
+}
+
+fn hold(lock: Option<Value>) -> Value {
+    hold_with(lock, true)
+}
+
+fn release() -> Value {
+    process(
+        "Holds.release",
+        20,
+        vec![
+            json!({"op": "write", "entity": "Hold", "row": {"id": "id"}, "where": {"in": ["ACTIVE"]},
+               "to": "GONE", "on_no_match": "noop", "at": at(21)}),
+        ],
+    )
+}
+
+fn lock_show(value: &str) -> Value {
+    json!({"op": "lock", "kind": "row", "entity": "Show", "row": {"id": value}, "at": at(12)})
+}
+
+/// The report of a check with `rows` rows and symmetry on or off; TLC must
+/// agree with everystate on verdicts, locations and states.
+fn rows_check(ir: &Ir, rows: u32, symmetry: bool) -> (Report, Vec<(String, Verdict, Vec<u32>)>) {
+    let go = |checker| {
+        check::check(
+            ir,
+            &Options {
+                checker,
+                instances: check::DEFAULT_INSTANCES,
+                values: check::DEFAULT_VALUES,
+                rows,
+                symmetry,
+                out: std::env::var_os("ANABASIS_OUT").map(Into::into),
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"))
+    };
+    let summary = |r: &Report| {
+        r.promises
+            .iter()
+            .map(|p| {
+                let lines = p.findings.iter().map(|f| f.at.line).collect();
+                (p.promise.clone(), p.verdict, lines)
+            })
+            .collect::<Vec<_>>()
+    };
+    let report = go(Checker::everystate());
+    match Checker::tlc() {
+        Ok(tlc) => {
+            let reference = go(tlc);
+            assert_eq!(
+                summary(&reference),
+                summary(&report),
+                "TLC (left) and everystate (right) disagree"
+            );
+            let states = |r: &Report| r.promises.iter().map(|p| p.states).collect::<Vec<_>>();
+            assert_eq!(states(&reference), states(&report), "state counts differ");
+        }
+        Err(e) if std::env::var_os("ANABASIS_REQUIRE_TLC").is_some() => panic!("{e:?}"),
+        Err(_) => {}
+    }
+    let s = summary(&report);
+    (report, s)
+}
+
+/// Two holds of one seat both find no ACTIVE hold and both create one: the
+/// promise over two rows breaks at the create. A model of one row cannot
+/// show it.
+#[test]
+fn two_rows_can_break_a_promise_over_pairs() {
+    let (report, summary) = user_check(&seats(vec![make_show(), hold(None), release()]));
+    assert_eq!(
+        verdict_of(&summary, "one-active-hold-per-seat"),
+        (Verdict::Violated, vec![17]),
+        "{}",
+        check::report::render(&report)
+    );
+    // Two rows, both created by a hold: one active hold alone keeps it.
+    let p = &report.promises[0];
+    assert_eq!(p.growth.rows, 2);
+    let creates = p.findings[0]
+        .trace
+        .iter()
+        .filter(|s| s.at.line == 17)
+        .count();
+    assert_eq!(creates, 2, "{}", check::report::render(&report));
+}
+
+/// The show's row lock, taken by the seat's own `showId`, makes the test and
+/// the create one hold at a time per show: the promise holds. This needs the
+/// lock on another entity's row, the relation read from the seat (fixed:
+/// nothing writes it), and the exact read.
+#[test]
+fn a_lock_on_the_parent_row_serializes_the_holds_of_its_children() {
+    let (report, summary) = user_check(&seats(vec![
+        make_show(),
+        hold(Some(lock_show("seat.showId"))),
+        release(),
+    ]));
+    assert_eq!(
+        verdict_of(&summary, "one-active-hold-per-seat"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// The same lock keyed by an input the client chooses (`showId`), not by the
+/// seat's own show: two holds of one seat can lock two shows, and race.
+#[test]
+fn a_lock_keyed_by_an_unrelated_input_protects_nothing() {
+    let (report, summary) = user_check(&seats(vec![
+        make_show(),
+        hold(Some(lock_show("showId"))),
+        release(),
+    ]));
+    assert_eq!(
+        verdict_of(&summary, "one-active-hold-per-seat"),
+        (Verdict::Violated, vec![17]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// When something may change the seat's show, `seat.showId` is no fixed
+/// value: two reads of one seat may see two shows, and the lock protects
+/// nothing.
+#[test]
+fn a_relation_something_writes_is_no_fixed_value() {
+    let move_seat = process(
+        "Seats.move",
+        30,
+        vec![
+            json!({"op": "write", "entity": "Seat", "row": {"id": "id"}, "where": "any",
+               "set": {"showId": "showId"}, "on_no_match": "throw", "at": at(31)}),
+        ],
+    );
+    let (report, summary) = user_check(&seats(vec![
+        make_show(),
+        hold(Some(lock_show("seat.showId"))),
+        release(),
+        move_seat,
+    ]));
+    assert_eq!(
+        verdict_of(&summary, "one-active-hold-per-seat"),
+        (Verdict::Violated, vec![17]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A read whose whole filter the IR keeps (`exact`) finds a committed match
+/// when there is one. Without `exact` the read may miss (a filter the IR
+/// dropped), and the promise breaks even behind the lock.
+#[test]
+fn a_read_whose_whole_filter_is_kept_is_exact() {
+    let lock = || Some(lock_show("seat.showId"));
+    let (_, exact) = user_check(&seats(vec![
+        make_show(),
+        hold_with(lock(), true),
+        release(),
+    ]));
+    assert_eq!(
+        verdict_of(&exact, "one-active-hold-per-seat").0,
+        Verdict::Holds
+    );
+    let (report, loose) = user_check(&seats(vec![
+        make_show(),
+        hold_with(lock(), false),
+        release(),
+    ]));
+    assert_eq!(
+        verdict_of(&loose, "one-active-hold-per-seat"),
+        (Verdict::Violated, vec![17]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Symmetry (#23): the runs of a process, the rows and the ids are
+/// interchangeable, so the checker keeps one state per permutation. Verdicts
+/// and locations stay, the state count goes down, and TLC and everystate
+/// agree on both counts. (`docs/model.md` records 3 rows, which take
+/// minutes without symmetry.)
+#[test]
+fn symmetry_keeps_the_verdict_and_shrinks_the_states() {
+    for lock in [None, Some(lock_show("seat.showId"))] {
+        let ir = seats(vec![make_show(), hold(lock.clone()), release()]);
+        let (with, a) = rows_check(&ir, 2, true);
+        let (without, b) = rows_check(&ir, 2, false);
+        assert_eq!(a, b, "symmetry changed a verdict");
+        let states = |r: &Report| r.promises[0].states;
+        assert!(
+            states(&with) < states(&without),
+            "{} states with symmetry, {} without",
+            states(&with),
+            states(&without)
+        );
+        assert_eq!(with.promises[0].growth.rows, 2);
+        assert!(with.promises[0].growth.symmetry && !without.promises[0].growth.symmetry);
+    }
+}
+
+/// The report gives the row bound of the model of a promise over two rows,
+/// and one row for every other model.
+#[test]
+fn the_report_gives_the_row_bound() {
+    let (report, _) = rows_check(&seats(vec![make_show(), hold(None), release()]), 2, true);
+    assert_eq!(report.promises[0].growth.rows, 2);
+    assert!(report.entities.iter().all(|e| e.growth.rows == 1));
+    assert_eq!(report.promises[0].growth.by_process[0].0, "Holds.hold");
+    let text = check::report::render(&report);
+    assert!(text.contains("states: 2 row(s)"), "{text}");
 }
 
 // Declared assumptions about a provider (#22): one entity `Pay`, PENDING,
