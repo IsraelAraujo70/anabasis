@@ -11,11 +11,11 @@ a change to a format's version is always listed here, under **Formats**.
 
 **Formats**
 
-- IR **v10** (on top of #38's v9): a `write` carries `related` (filters on
+- IR **v11** (on top of #43's v10): a `write` carries `related` (filters on
   a row it relates to by a foreign key); a `read_many` carries `match` and
   `exact`; a condition may be `{"some": list, "in": [...]}`; a promise's
   field term may carry `via` (a foreign key it reads through); a row `lock`
-  may carry `throws`. See [`ir.md`](docs/ir.md#what-changed-from-v9-and-why).
+  may carry `throws`. See [`ir.md`](docs/ir.md#what-changed-from-v10-and-why).
 
 **Added**
 
@@ -37,6 +37,22 @@ a change to a format's version is always listed here, under **Formats**.
 - A write of no one row outside a transaction, in a model of several rows,
   committed every row, another transaction's uncommitted write included; it
   now commits the rows it wrote.
+### v1.x, promises about a step and about history (#43)
+
+**Formats**
+
+- IR **v10** (on top of #38's v9): a promise may have `"kind": "step"` (every step that changes
+  the committed row), a field term in a step names `"row": "before"` or
+  `"after"`, and `holds` gains `{"ever": e}` (the row's past). `fields` also
+  holds the `Int` fields a write's filter tests when the write changes what
+  a promise names. See [`ir.md`](docs/ir.md#what-changed-from-v9-and-why).
+
+**Added**
+
+- `step<Row>(name, (before, after) => ...)` and `ever(row, (r) => ...)` in
+  `anabasis.promises.ts`, checked with one history boolean per `ever`, only
+  in the models that use it ([how](docs/model.md#steps-and-history)).
+- Corpus case `35-job-step-history`.
 
 ### v1.x, `Decimal` fields in promises (#38)
 

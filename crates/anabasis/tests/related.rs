@@ -70,7 +70,7 @@ fn queues(counted: bool, promise: Value, processes: Vec<Value>) -> Ir {
         queue["fields"] = json!([{"name": "running", "at": "prisma/schema.prisma:21:3"}]);
     }
     let value = json!({
-        "ir": 10,
+        "ir": 11,
         "entities": [queue, {
             "name": "Job",
             "status": {"field": "status", "enum": "JobStatus", "at": "prisma/schema.prisma:30:3"},
@@ -300,7 +300,7 @@ fn a_row_is_made_only_once_its_related_row_exists() {
 #[test]
 fn a_bulk_write_commits_only_its_own_rows() {
     let value = json!({
-        "ir": 10,
+        "ir": 11,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},

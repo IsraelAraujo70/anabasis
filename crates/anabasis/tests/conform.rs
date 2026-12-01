@@ -49,7 +49,7 @@ fn run(project: &Path, text: &str) -> Report {
     anabasis::conform_project(project, &file, None).unwrap_or_else(|e| panic!("{e:?}"))
 }
 
-const CASES: [&str; 10] = [
+const CASES: [&str; 11] = [
     "01-payment-late-failure",
     "02-order-ship-cancel",
     "03-account-lock-keys",
@@ -59,6 +59,7 @@ const CASES: [&str; 10] = [
     "07-subscription-pause",
     "08-stock-oversell",
     "09-wallet-close-deposit",
+    "35-job-step-history",
     "40-job-lease",
 ];
 
