@@ -12,6 +12,7 @@
 //! rules and why each keeps the contract.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use crate::ir::{
     Callback, CmpOp, Cond, CreateStatus, Delivery, Entity, Expr, Ir, Isolation, Key, KeyPart,
@@ -291,8 +292,8 @@ impl Model {
 
 /// The shape of a havoc-only process, without its places; `None` for any
 /// other process. A havoc-only process has only havocs outside a
-/// transaction, its steps only run them (no test, transaction end, loop,
-/// input or provider), and every step it can take from anywhere it can also
+/// transaction, its steps only run them and may end the run by throwing
+/// (no test, transaction end, loop, input or provider), and every step it can take from anywhere it can also
 /// take from idle and end idle: then a run of it never needs a state of its
 /// own to do what another run does. Two processes of the same shape have the
 /// same steps, with the same effects.
@@ -306,7 +307,12 @@ fn havoc_only(proc: &Proc) -> Option<String> {
             && !s.needs_born
             && s.needs_set.is_none()
     });
-    let only_runs = |a: &Action| a.micro.iter().all(|m| matches!(m, Micro::Run { .. }));
+    // A throw outside a transaction only ends the run.
+    let only_runs = |a: &Action| {
+        a.micro
+            .iter()
+            .all(|m| matches!(m, Micro::Run { .. } | Micro::Throw))
+    };
     let micro = |a: &Action| format!("{:?}", a.micro);
     let from_idle = |a: &Action| {
         proc.actions
@@ -646,7 +652,7 @@ pub enum Outcome {
     Other,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Micro {
     Branch {
         cond: PCond,
@@ -1679,6 +1685,9 @@ enum G {
 const END: usize = 0;
 
 type Path = (Vec<Micro>, Option<usize>);
+
+/// The paths from a node, by the node and the loop heads around it.
+type Memo = BTreeMap<(usize, Vec<usize>), Rc<Vec<Path>>>;
 
 /// A step before ids and resets: (from, statement, micro, to).
 type RawStep = (Option<usize>, usize, Vec<Micro>, Option<usize>);
@@ -3885,24 +3894,44 @@ impl<'m> ProcCompiler<'m> {
     }
 
     /// Every local path from `node` to the next statement or the end of the
-    /// run.
+    /// run, each once. An opaque test that narrows nothing leaves no mark on
+    /// a path (its guard is `TRUE` and it sets nothing), so the two ways
+    /// past it are one when they meet again: the paths from each node are
+    /// computed once (`docs/model.md`, "Paths"), not once per way to it,
+    /// which on code full of such tests would be exponential.
     fn paths(&self, node: usize) -> Vec<Path> {
-        let mut out = Vec::new();
-        self.walk(node, Vec::new(), &mut BTreeSet::new(), &mut out);
-        out
+        let mut memo = BTreeMap::new();
+        let paths = self.walk(node, &mut BTreeSet::new(), &mut memo);
+        drop(memo);
+        Rc::try_unwrap(paths).unwrap_or_else(|p| (*p).clone())
     }
 
-    fn walk(
-        &self,
-        node: usize,
-        micro: Vec<Micro>,
-        heads: &mut BTreeSet<usize>,
-        out: &mut Vec<Path>,
-    ) {
+    /// The paths from `node`, with `heads` the loop heads the path is in an
+    /// iteration of, memoized by both.
+    fn walk(&self, node: usize, heads: &mut BTreeSet<usize>, memo: &mut Memo) -> Rc<Vec<Path>> {
+        let key = (node, heads.iter().copied().collect::<Vec<_>>());
+        if let Some(paths) = memo.get(&key) {
+            return paths.clone();
+        }
+        let mut out = Vec::new();
+        // The paths from `next`, after `pre`. Two ways that leave the same
+        // mark (none) may reach the same path: it is kept once.
+        let then = |out: &mut Vec<Path>,
+                    pre: Vec<Micro>,
+                    next: usize,
+                    heads: &mut BTreeSet<usize>,
+                    memo: &mut Memo| {
+            for (m, to) in self.walk(next, heads, memo).iter() {
+                let path = (pre.iter().chain(m).cloned().collect::<Vec<_>>(), *to);
+                if !pre.is_empty() || !out.contains(&path) {
+                    out.push(path);
+                }
+            }
+        };
         match &self.graph[node] {
-            G::End => out.push((micro, None)),
+            G::End => out.push((Vec::new(), None)),
             G::Stmt { stmt, next } => {
-                let mut stop = micro.clone();
+                let mut stop = Vec::new();
                 if matches!(
                     self.stmts[*stmt].kind,
                     StmtKind::Commit { serializable: true }
@@ -3912,36 +3941,39 @@ impl<'m> ProcCompiler<'m> {
                 out.push((stop, Some(node)));
                 if matches!(self.stmts[*stmt].kind, StmtKind::Havoc) {
                     // Code the extractor cannot follow may also do nothing.
-                    self.walk(*next, micro, heads, out);
+                    then(&mut out, Vec::new(), *next, heads, memo);
                 }
             }
             G::Branch {
                 cond,
                 at,
-                then,
+                then: yes,
                 otherwise,
             } => {
-                for (value, next) in [(true, *then), (false, *otherwise)] {
-                    let mut m = micro.clone();
-                    m.push(Micro::Branch {
-                        cond: cond.clone(),
-                        value,
-                        narrows: self.narrows(cond, value),
-                        at: at.clone(),
-                    });
-                    self.walk(next, m, heads, out);
+                for (value, next) in [(true, *yes), (false, *otherwise)] {
+                    let narrows = self.narrows(cond, value);
+                    let pre = if *cond == PCond::Opaque && narrows.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Micro::Branch {
+                            cond: cond.clone(),
+                            value,
+                            narrows,
+                            at: at.clone(),
+                        }]
+                    };
+                    then(&mut out, pre, next, heads, memo);
                 }
             }
             G::TxEnd { atomic, next } => {
-                let mut m = micro;
-                m.push(Micro::TxEnd {
+                let pre = vec![Micro::TxEnd {
                     atomic: *atomic,
                     commit: true,
-                });
-                self.walk(*next, m, heads, out);
+                }];
+                then(&mut out, pre, *next, heads, memo);
             }
             G::Throw { tx } => {
-                let mut m = micro;
+                let mut m = Vec::new();
                 if let Some(atomic) = tx {
                     m.push(Micro::TxEnd {
                         atomic: *atomic,
@@ -3954,18 +3986,17 @@ impl<'m> ProcCompiler<'m> {
             G::LoopHead { iterate, exit } => {
                 // An iteration that comes back to the head without running a
                 // statement did nothing: skipping it is the same behaviour.
-                if !heads.insert(node) {
-                    return;
+                if heads.insert(node) {
+                    for next in iterate {
+                        then(&mut out, Vec::new(), *next, heads, memo);
+                    }
+                    // Leaving the loop is not coming back to it: after an
+                    // exit, an enclosing loop may start a new iteration (past
+                    // a commit) and enter this one again. Cycles that run no
+                    // statement still end, at the enclosing head.
+                    heads.remove(&node);
+                    then(&mut out, Vec::new(), *exit, heads, memo);
                 }
-                for next in iterate {
-                    self.walk(*next, micro.clone(), heads, out);
-                }
-                // Leaving the loop is not coming back to it: after an exit,
-                // an enclosing loop may start a new iteration (past a commit)
-                // and enter this one again. Cycles that run no statement still
-                // end, at the enclosing head.
-                heads.remove(&node);
-                self.walk(*exit, micro, heads, out);
             }
             G::IterStart {
                 resets,
@@ -3973,28 +4004,29 @@ impl<'m> ProcCompiler<'m> {
                 element,
                 next,
             } => {
-                let mut m = micro;
-                m.push(Micro::IterStart {
+                let pre = vec![Micro::IterStart {
                     resets: resets.clone(),
                     choose: choose.clone(),
                     element: element.clone(),
-                });
-                self.walk(*next, m, heads, out);
+                }];
+                then(&mut out, pre, *next, heads, memo);
             }
             G::Choice { options } => {
                 for next in options {
-                    self.walk(*next, micro.clone(), heads, out);
+                    then(&mut out, Vec::new(), *next, heads, memo);
                 }
             }
             G::Hear { field, from, next } => {
-                let mut m = micro;
-                m.push(Micro::Hear {
+                let pre = vec![Micro::Hear {
                     field: field.clone(),
                     from: from.clone(),
-                });
-                self.walk(*next, m, heads, out);
+                }];
+                then(&mut out, pre, *next, heads, memo);
             }
         }
+        let out = Rc::new(out);
+        memo.insert(key, out.clone());
+        out
     }
 
     /// For each field a condition tests: the statuses the tracked row may
