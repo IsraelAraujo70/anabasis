@@ -227,6 +227,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let at = self.loc(span);
                 let name = self.p.schema.models[model].name.clone();
                 self.untracked_writes.push((name, at));
+                // `ON UPDATE CASCADE` carries a new value of a referenced
+                // column into every child's foreign key.
+                let data = match method {
+                    "update" | "updateMany" | "updateManyAndReturn" => Some(get("data")),
+                    "upsert" => Some(get("update")),
+                    _ => None,
+                };
+                if let Some(data) = data {
+                    self.parent_rekeyed(model, Some(&data));
+                }
             }
             for key in ["data", "create", "update"] {
                 self.nested_writes(span, model, &get(key));
@@ -276,6 +286,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     .unwrap_or_else(|| lower_first(&name));
                 let bind = self.new_bind(BindKind::Read, Some(entity), Some(base), None);
                 self.binds[bind].whole_row = whole_row(&arg);
+                // Only a read that throws when it finds nothing: a missing
+                // row's foreign key is null, and a lock by it locks nothing.
+                self.binds[bind].row = method.ends_with("OrThrow").then(|| row.clone());
                 let on_no_match = if method.ends_with("OrThrow") {
                     OnNoMatch::Throw
                 } else {
@@ -370,6 +383,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let related = self.related_filters(entity, &get("where"));
                 let data = get("data");
                 self.nested_writes(span, model, &data);
+                self.note_moved_keys(entity, &data);
                 let to = self.data_status(entity, &data, span);
                 let mut set = self.data_nums(entity, &data, span);
                 set.extend(self.data_rels(entity, &data, span));
@@ -441,6 +455,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.created_with(entity, &create);
                 self.nested_writes(span, model, &create);
                 self.nested_writes(span, model, &update);
+                self.note_moved_keys(entity, &update);
                 let status = match self.data_status(entity, &create, span) {
                     None => CreateStatus::Default,
                     Some(To::State(s)) => CreateStatus::State(s),
@@ -1428,6 +1443,62 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
+    /// A write of `model` whose `data` may change a column some entity's
+    /// foreign key references (`None`: any column) moves that key too: the
+    /// database cascades the new value into the children.
+    pub(crate) fn parent_rekeyed(&mut self, model: usize, data: Option<&Value<'a>>) {
+        let parent = self.p.schema.models[model].name.clone();
+        let mut moved = Vec::new();
+        for (entity, ent) in self.ents.iter().enumerate() {
+            for (fk, target, refd) in self.p.schema.models[ent.model].relations() {
+                if target != parent {
+                    continue;
+                }
+                let touched = match data {
+                    Some(Value::Object(o)) if !o.opaque => !matches!(o.get(refd), Value::Undefined),
+                    Some(Value::Undefined) => false,
+                    _ => true,
+                };
+                if touched {
+                    moved.push((entity, Some(fk.name.clone())));
+                }
+            }
+        }
+        self.moved_keys.extend(moved);
+    }
+
+    /// The foreign keys of an existing row a write's `data` may change: set
+    /// directly, or through the relation (`connect`, `disconnect`, ...).
+    /// `data` the extractor cannot see into may change any.
+    fn note_moved_keys(&mut self, entity: usize, data: &Value<'a>) {
+        let model = &self.p.schema.models[self.ents[entity].model];
+        match data {
+            Value::Object(o) if !o.opaque => {
+                let moved: Vec<String> = model
+                    .relations()
+                    .into_iter()
+                    .filter(|(fk, ..)| {
+                        !matches!(o.get(&fk.name), Value::Undefined)
+                            || model.fields.iter().any(|f| {
+                                f.relation
+                                    .as_ref()
+                                    .is_some_and(|(fks, _)| fks.contains(&fk.name))
+                                    && !matches!(o.get(&f.name), Value::Undefined)
+                            })
+                    })
+                    .map(|(fk, ..)| fk.name.clone())
+                    .collect();
+                for fk in moved {
+                    self.moved_keys.insert((entity, Some(fk)));
+                }
+            }
+            Value::Undefined => {}
+            _ => {
+                self.moved_keys.insert((entity, None));
+            }
+        }
+    }
+
     /// A filter on a `set_later` field that may match a row with no value
     /// in it takes the field off the list. Prisma refuses `null` and
     /// `undefined` for a unique field in the methods that take a unique
@@ -1592,6 +1663,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let moves = !owns_key && (nested.has("connect") || nested.has("disconnect"));
             if moves || writes.iter().any(|w| nested.has(w)) {
                 self.havoc_target(span, target, &field, seen);
+            }
+            // A nested update of a parent may change a column children's
+            // foreign keys reference, which cascades into them.
+            if ["update", "updateMany", "upsert"]
+                .iter()
+                .any(|w| nested.has(w))
+            {
+                self.parent_rekeyed(target, None);
             }
             for payload in nested_payloads(&nested) {
                 self.nested_writes_in(span, target, &payload, seen, depth + 1);

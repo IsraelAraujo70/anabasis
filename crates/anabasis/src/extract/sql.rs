@@ -40,6 +40,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     if let Some((_, m)) = others.iter().find(|(x, _)| x.eq_ignore_ascii_case(&t)) {
                         let at = self.loc(span);
                         self.untracked_writes.push((m.clone(), at));
+                        if let Some(model) = self.p.schema.models.iter().position(|x| x.name == *m)
+                        {
+                            self.parent_rekeyed(model, None);
+                        }
                     }
                 }
             }
@@ -75,7 +79,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 column,
                 param,
             } => {
+                // A row lock on a table that is no entity may still be on
+                // the parent of an entity's row (`FOR UPDATE` of the
+                // transfer, by `payout.transferId`).
                 let Some(entity) = entity_of_table(&table) else {
+                    self.parent_lock(span, h, &table, &column, params.get(param.wrapping_sub(1)));
                     return;
                 };
                 let model = &self.p.schema.models[self.ents[entity].model];
@@ -139,6 +147,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     };
                     // It may give any field a value.
                     self.ents[entity].set_later.clear();
+                    self.moved_keys.insert((entity, None));
                     self.emit(IOp::Write {
                         entity,
                         row: IRow::All,
@@ -178,6 +187,77 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 "raw SQL that can run arbitrary code: anything may happen to tracked rows here",
             ),
         }
+    }
+
+    /// `FOR UPDATE` of a row of a model that is no entity, by a foreign key
+    /// read from an entity's row (`payout.transferId`): a lock on a key, the
+    /// parent of that row, so every run that locks the parent of the same
+    /// row the same way waits for the others. Anything else protects nothing
+    /// the model tracks, and is left out. The key stops being one parent
+    /// when code may change the foreign key (see `drop_moved_parent_locks`).
+    fn parent_lock(
+        &mut self,
+        span: Span,
+        h: Handle,
+        table: &str,
+        column: &str,
+        param: Option<&Value<'a>>,
+    ) {
+        // Without foreign keys in the database, a required relation does not
+        // prove the parent row exists: the lock may find none.
+        if self.txs.is_empty() || !self.handle_ok(h) || self.p.schema.emulated_relations {
+            return;
+        }
+        let Some(parent) = self
+            .p
+            .schema
+            .models
+            .iter()
+            .find(|m| m.table.eq_ignore_ascii_case(table))
+        else {
+            return;
+        };
+        let Some(locked) = parent
+            .fields
+            .iter()
+            .find(|f| f.column == column && (f.id || f.unique))
+        else {
+            return;
+        };
+        let Some(Value::Name(name)) = param else {
+            return;
+        };
+        let (super::ops::Root::Bind(b), [fk]) = (&name.root, name.path.as_slice()) else {
+            return;
+        };
+        let info = &self.binds[*b];
+        let (
+            BindKind::Read,
+            Some(entity),
+            Some(super::ops::IRow::Unique {
+                value: Some(row), ..
+            }),
+        ) = (info.kind, info.entity, info.row.clone())
+        else {
+            return;
+        };
+        let child = &self.p.schema.models[self.ents[entity].model];
+        // A required foreign key to that field: the parent row exists. A
+        // null one would lock no row at all.
+        let related = child.relations().into_iter().any(|(f, target, refd)| {
+            f.name == *fk && !f.optional && target == parent.name && refd == locked.name
+        });
+        if !related {
+            return;
+        }
+        let text = crate::ir::parent_lock_text(&child.name, fk, &parent.name, &locked.name);
+        self.parent_locks.insert(text.clone(), (entity, fk.clone()));
+        let key = IKey::Known {
+            func: None,
+            parts: vec![IKeyPart::Text(text), IKeyPart::Value(Some(row))],
+        };
+        let site = self.site(span);
+        self.emit(IOp::LockKey { key, site });
     }
 
     fn key_of(&self, key: &KeyExpr, params: &[Value<'a>]) -> IKey {

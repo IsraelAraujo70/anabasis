@@ -738,6 +738,18 @@ fn step_of(
             if !parts.iter().any(|p| matches!(p, KeyPart::Row { .. })) {
                 return Some(Some(bare(Some("locked"))));
             }
+            // A lock on this row's parent names it when a parameter is the
+            // foreign key the trace last showed for this row.
+            if let [KeyPart::Text(t), KeyPart::Row { .. }] = parts.as_slice()
+                && let Some((_, fk)) = crate::ir::parse_parent_lock(t)
+            {
+                let Some(value) = tracked.field(fk, e).flatten() else {
+                    return Some(None);
+                };
+                return values(&q.args)
+                    .contains(&value)
+                    .then(|| Some(bare(Some("locked"))));
+            }
             // The key names this row when a parameter is the key the parts
             // spell for it (concatenated in the code), or when each row part
             // is a parameter of its own (concatenated in SQL).

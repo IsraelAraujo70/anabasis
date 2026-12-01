@@ -701,9 +701,9 @@ when all of these hold:
 
 #### Precision pack (#36)
 
-Status: done for compare-and-set, rows found only after a write,
-app-generated ids, mappers and enum discriminators (IR v7). Locks on a
-parent row wait for case `31-transfer-lock-parent` (#40).
+Status: done (IR v7 for compare-and-set, rows found only after a write,
+app-generated ids, mappers and enum discriminators; locks on a parent row
+need no IR change, with case `48-payout-parent-lock`).
 
 Each rule below turns correct code that anabasis reported as a false alarm
 (or havoc, or an error) into a precise model, and none may drop a behaviour
