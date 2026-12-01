@@ -260,7 +260,7 @@ jobs:
           npm init -y >/dev/null
           npm install --no-audit --no-fund \
             "$RUNNER_TEMP/tarballs/anabasis-$VERSION.tgz" \
-            "$RUNNER_TEMP/tarballs/anabasis-$PLATFORM-$VERSION.tgz"
+            "$RUNNER_TEMP/tarballs/israelaraujo70-anabasis-$PLATFORM-$VERSION.tgz"
           [ "$(npx anabasis --version)" = "anabasis $VERSION" ]
       - name: npx anabasis check finds the planted bug
         run: |
@@ -294,7 +294,7 @@ jobs:
           set -e
           cat err.txt
           [ "$code" = 2 ] || { echo "expected exit 2, got $code" >&2; exit 1; }
-          grep -F "anabasis-$PLATFORM" err.txt
+          grep -F "@israelaraujo70/anabasis-$PLATFORM" err.txt
 
   # Everything below runs only on a pushed `v*` tag, after every test above
   # passed. The `release` environment holds the publishing secrets; require a
@@ -359,15 +359,6 @@ jobs:
       # A version already on crates.io is accepted only if it is this
       # package: same checksum as the .crate packed here (packing is
       # reproducible), so a crate someone else published is never taken.
-      # A token that is not a crates.io token (a paste gone wrong) fails here,
-      # with a message that says so, never printing it.
-      - name: The crates.io token is valid
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          code=$(curl -s -o /dev/null -w '%{http_code}' -A 'anabasis-release (github actions)' \
-            -H "Authorization: $CARGO_REGISTRY_TOKEN" https://crates.io/api/v1/me || true)
-          [ "$code" = 200 ] || { echo "CARGO_REGISTRY_TOKEN is not accepted by crates.io (HTTP $code)" >&2; exit 1; }
       - name: cargo publish (only checked when this version is already on crates.io)
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -415,10 +406,12 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          for name in anabasis-linux-x64 anabasis-linux-arm64 anabasis-darwin-x64 anabasis-darwin-arm64 anabasis-win32-x64 anabasis; do
+          for name in @israelaraujo70/anabasis-linux-x64 @israelaraujo70/anabasis-linux-arm64 @israelaraujo70/anabasis-darwin-x64 @israelaraujo70/anabasis-darwin-arm64 @israelaraujo70/anabasis-win32-x64 anabasis; do
             # `./` matters: without it npm reads `npm-dist/x.tgz` as a GitHub
             # `owner/repo` and tries to clone it.
-            tgz="./npm-dist/$name-$VERSION.tgz"
+            # npm pack names a scoped package's tarball <scope>-<name>-<version>.tgz.
+            file=$(echo "$name" | sed 's|^@||; s|/|-|')
+            tgz="./npm-dist/$file-$VERSION.tgz"
             local="sha512-$(openssl dgst -sha512 -binary "$tgz" | base64 -w0)"
             published=$(npm view "$name@$VERSION" dist.integrity 2>/dev/null || true)
             if [ -z "$published" ]; then

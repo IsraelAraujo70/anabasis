@@ -186,7 +186,7 @@ release; until then each piece is proven by a dry run in CI.
   `cargo publish --dry-run` passes in it, so `cargo install anabasis
   --locked` works once published.
 - **npm (#16).** `npm/` is the `anabasis` package: a launcher, an
-  `optionalDependencies` entry per platform (`anabasis-linux-x64`, ...,
+  `optionalDependencies` entry per platform (`@israelaraujo70/anabasis-linux-x64`, ...,
   each holding one binary), and everystate as a dependency pinned to the
   exact version CI uses, which the launcher hands the binary through
   `ANABASIS_EVERYSTATE`. `npm/scripts/pack.mjs` makes every package from
