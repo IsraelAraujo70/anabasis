@@ -12,8 +12,13 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::report::{Finding, Promise, Report, Step};
+use super::report::{Finding, Mark, Promise, Report, Step};
+use crate::baseline::TOP_LEVEL;
 use crate::ir::Loc;
+
+/// The `partialFingerprints` key of a finding's line-free name, so code
+/// scanning keeps tracking an alert when its line moves.
+const FINGERPRINT: &str = "anabasisFinding/v1";
 
 const SCHEMA: &str =
     "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json";
@@ -164,6 +169,19 @@ pub fn render(report: &Report, root: &Root) -> Value {
                 "codeFlows": [code_flow(root, "how it happens", &f.trace, &p.at)],
                 "properties": { "entity": p.entity, "promise": p.promise },
             }));
+            let name = [
+                rule.as_str(),
+                p.entity.as_str(),
+                f.at.file.as_str(),
+                function(f.function.as_ref()),
+            ];
+            mark(
+                results.last_mut().expect("just pushed"),
+                &name,
+                Some(&f.at),
+                report,
+                &[f.baseline],
+            );
         }
     }
     for e in &report.entities {
@@ -172,7 +190,9 @@ pub fn render(report: &Report, root: &Root) -> Value {
             for f in &p.findings {
                 let mut text = format!("{rule} is violated on {}: ", e.entity);
                 let (at, flows, extra) = match f {
-                    Finding::Write { at, transitions } => {
+                    Finding::Write {
+                        at, transitions, ..
+                    } => {
                         let list: Vec<String> = transitions
                             .iter()
                             .map(|t| format!("{} -> {}", t.from, t.to))
@@ -197,7 +217,7 @@ pub fn render(report: &Report, root: &Root) -> Value {
                         let extra = json!({ "transitions": list });
                         (at, flows, extra)
                     }
-                    Finding::Unguarded { at } => {
+                    Finding::Unguarded { at, .. } => {
                         text.push_str("this write constrains no status, and no lock taken before a tested read guards it.");
                         push_notes(&mut text, &e.notes);
                         (at, vec![], json!({}))
@@ -206,6 +226,7 @@ pub fn render(report: &Report, root: &Root) -> Value {
                         state,
                         at,
                         unreachable,
+                        ..
                     } => {
                         let why = if *unreachable {
                             "no run reaches it"
@@ -232,9 +253,91 @@ pub fn render(report: &Report, root: &Root) -> Value {
                 if !flows.is_empty() {
                     result["codeFlows"] = Value::Array(flows);
                 }
+                let (name, marks): (Vec<&str>, Vec<Option<Mark>>) = match f {
+                    Finding::Write {
+                        at,
+                        function: fun,
+                        transitions,
+                    } => (
+                        vec![
+                            rule,
+                            e.entity.as_str(),
+                            at.file.as_str(),
+                            function(fun.as_ref()),
+                        ],
+                        transitions.iter().map(|t| t.baseline).collect(),
+                    ),
+                    Finding::Unguarded {
+                        at,
+                        function: fun,
+                        baseline,
+                    } => (
+                        vec![
+                            rule,
+                            e.entity.as_str(),
+                            at.file.as_str(),
+                            function(fun.as_ref()),
+                        ],
+                        vec![*baseline],
+                    ),
+                    Finding::State {
+                        state,
+                        unreachable,
+                        baseline,
+                        ..
+                    } => (
+                        vec![
+                            rule,
+                            e.entity.as_str(),
+                            state.as_str(),
+                            if *unreachable {
+                                "unreachable"
+                            } else {
+                                "dead-end"
+                            },
+                        ],
+                        vec![*baseline],
+                    ),
+                };
+                let place = match f {
+                    Finding::Write { at, .. } | Finding::Unguarded { at, .. } => Some(at),
+                    Finding::State { .. } => None,
+                };
+                mark(&mut result, &name, place, report, &marks);
                 results.push(result);
             }
         }
+    }
+    // Two violations of one name (two writes in one function) get the
+    // fingerprint of their name and their rank in source order, so code
+    // scanning never folds a new alert into a known one.
+    // The order is by line and column as numbers, as the baseline's: the
+    // report orders writes by their `file:line:column` text, where 100
+    // comes before 99.
+    let mut order: Vec<(String, String, u64, u64, usize)> = results
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| {
+            let name = r["partialFingerprints"][FINGERPRINT].as_str()?.to_owned();
+            let place = &r["locations"][0]["physicalLocation"];
+            Some((
+                name,
+                place["artifactLocation"]["uri"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+                place["region"]["startLine"].as_u64().unwrap_or(0),
+                place["region"]["startColumn"].as_u64().unwrap_or(0),
+                i,
+            ))
+        })
+        .collect();
+    order.sort();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (name, .., i) in order {
+        let n = seen.entry(name.clone()).or_default();
+        *n += 1;
+        results[i]["partialFingerprints"][FINGERPRINT] = json!(format!("{name}:{n}"));
     }
     for u in &report.uncovered {
         results.push(json!({
@@ -285,6 +388,11 @@ pub fn render(report: &Report, root: &Root) -> Value {
     for e in &report.entities {
         notes.extend(e.notes.iter().map(|n| format!("{}: {n}", e.entity)));
     }
+    if let Some(b) = &report.baseline {
+        for e in &b.stale {
+            notes.push(format!("{}: no longer found: {e}", b.file));
+        }
+    }
     if !report.unchanged.is_empty() {
         let since = report
             .since
@@ -321,6 +429,40 @@ pub fn render(report: &Report, root: &Root) -> Value {
             "properties": { "report": report },
         }],
     })
+}
+
+fn function(f: Option<&String>) -> &str {
+    f.map_or(TOP_LEVEL, String::as_str)
+}
+
+/// Gives a violation result its fingerprint (the finding's name, without
+/// the transition) and, with a baseline, its `baselineState`: `unchanged`
+/// when every finding it holds is known, else `new`; a known result is
+/// suppressed, as accepted outside the code.
+fn mark(
+    result: &mut Value,
+    name: &[&str],
+    at: Option<&Loc>,
+    report: &Report,
+    marks: &[Option<Mark>],
+) {
+    let mut name = name.join(" ");
+    // As in the baseline: a finding at code the extractor cannot follow.
+    if at.is_some_and(|at| report.uncovered.iter().any(|u| &u.at == at)) {
+        name.push_str(" opaque");
+    }
+    result["partialFingerprints"] = json!({ FINGERPRINT: name });
+    let Some(b) = &report.baseline else {
+        return;
+    };
+    let known = marks.iter().all(|m| *m == Some(Mark::Known));
+    result["baselineState"] = json!(if known { "unchanged" } else { "new" });
+    if known {
+        result["suppressions"] = json!([{
+            "kind": "external",
+            "justification": format!("accepted in {}", b.file),
+        }]);
+    }
 }
 
 fn push_notes(text: &mut String, notes: &[String]) {

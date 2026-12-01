@@ -30,7 +30,8 @@ enum Command {
         format: Format,
     },
     /// Generate a TLA+ model per entity, run the model checker on it, and
-    /// report each promise. Exits 0 when every promise holds, 1 when one is
+    /// report each promise. Exits 0 when every promise holds (with a baseline,
+    /// `anabasis.baseline.toml`: when no finding is new), 1 when one is
     /// violated, 2 on an error.
     Check {
         /// Project root: the directory with `prisma/schema.prisma` and `anabasis.toml`.
@@ -55,6 +56,10 @@ enum Command {
         /// as not selected.
         #[arg(long, value_name = "NAME")]
         entity: Vec<String>,
+        /// Rewrite `anabasis.baseline.toml` so it accepts every finding of a
+        /// full check, keeping each kept entry's `reason`. Exits 0 once written.
+        #[arg(long, conflicts_with_all = ["changed", "entity"])]
+        update_baseline: bool,
     },
     /// Check that the runs a test recorded with `anabasis.trace.ts` are
     /// behaviours of the project's models, with `everystate conform`. Exits 0
@@ -171,6 +176,7 @@ fn main() -> ExitCode {
             format,
             changed,
             entity,
+            update_baseline,
         } => {
             if matches!(format, CheckFormat::Sarif) && (changed.is_some() || !entity.is_empty()) {
                 // Code scanning would read the entities left unchecked as
@@ -188,6 +194,7 @@ fn main() -> ExitCode {
             let report = checker.checker().and_then(|c| match &changed {
                 Some(rev) => anabasis::check_changed(&project, c, out, rev),
                 None if !entity.is_empty() => anabasis::check_entities(&project, c, out, &entity),
+                None if update_baseline => anabasis::update_baseline(&project, c, out),
                 None => anabasis::check_project(&project, c, out),
             });
             match report {
@@ -216,7 +223,7 @@ fn main() -> ExitCode {
                             return ExitCode::from(2);
                         }
                     }
-                    if report.violated() {
+                    if report.failed() {
                         ExitCode::FAILURE
                     } else {
                         ExitCode::SUCCESS

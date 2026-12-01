@@ -108,3 +108,30 @@ fn entity_and_changed_do_not_combine() {
     let out = check(&dir.0, &["--entity", "Order", "--changed", "HEAD"]);
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn baseline_entries_about_entities_left_out_are_not_stale() {
+    common::require_everystate();
+    let dir = buggy("baseline");
+    std::fs::write(
+        dir.0.join("anabasis.baseline.toml"),
+        "baseline = 1\n\n[[finding]]\npromise = \"terminal-is-final\"\nentity = \"Invoice\"\nfile = \"src/invoices.controller.ts\"\nreason = \"accepted\"\n",
+    )
+    .expect("the baseline is written");
+    let out = check(&dir.0, &["--entity", "Order", "--format", "json"]);
+    let report = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{report}");
+    assert_eq!(names(&report["not_selected"]), ["Invoice"]);
+    assert_eq!(
+        report["baseline"]["stale"],
+        serde_json::json!([]),
+        "{report}"
+    );
+}
+
+#[test]
+fn entity_and_update_baseline_do_not_combine() {
+    let dir = buggy("update");
+    let out = check(&dir.0, &["--entity", "Order", "--update-baseline"]);
+    assert_eq!(out.status.code(), Some(2));
+}
