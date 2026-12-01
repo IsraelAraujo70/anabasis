@@ -97,5 +97,6 @@ describe('the fee of one debit is booked by a call and its retry at once', () =>
 });
 
 // M5: both traces conform to their own twin's models; the buggy run, read
-// against the fixed twin's model, has writes the fixed IR has no statement for: the fix moved them.
-it('the traces conform to the models', () => expectConformance(CASE, 'outside'));
+// against the fixed twin's model, leaves it where the retry books a second
+// fee (feesBooked 2), which the fix's compare-and-set cannot.
+it('the traces conform to the models', () => expectConformance(CASE, 'leaves'));

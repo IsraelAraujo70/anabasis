@@ -15,7 +15,7 @@ function binary(): string {
 
 interface Report {
   outside: unknown[];
-  rows: { model: string; leaves: unknown }[];
+  rows: { model: string; leaves: unknown; untold?: unknown[] }[];
   unchecked: string[];
 }
 
@@ -33,9 +33,11 @@ function conform(caseName: string, project: string, file: string): { status: num
 /**
  * How the buggy twin's run reads against the fixed twin's model: it leaves
  * the model at some step, it has writes the fixed IR has no statement for
- * (the fix moved them), or it is also a run of the fixed model.
+ * (the fix moved them), a step cannot be placed on its row (the fix finds
+ * the row by a field the trace never showed for it: inconclusive, never a
+ * pass), or it is also a run of the fixed model.
  */
-export type Negative = 'leaves' | 'outside' | 'conforms';
+export type Negative = 'leaves' | 'outside' | 'inconclusive' | 'conforms';
 
 /**
  * The gate of M5: both twins' traces conform to the models of their own
@@ -58,6 +60,8 @@ export function expectConformance(caseName: string, negative: Negative): void {
     ? 'leaves'
     : against.report.outside.length > 0
       ? 'outside'
-      : 'conforms';
+      : against.report.rows.some((r) => (r.untold ?? []).length > 0)
+        ? 'inconclusive'
+        : 'conforms';
   expect({ seen, status: against.status }, against.text).toEqual({ seen: negative, status: negative === 'conforms' ? 0 : 1 });
 }

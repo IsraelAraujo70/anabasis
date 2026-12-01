@@ -111,9 +111,8 @@ describe('the success webhook beats the answer to charge', () => {
   });
 });
 
-// M5: both traces conform to their own twin's models; the buggy run, read
-// against the fixed twin's model, leaves it where the webhook finds the
-// payment before its providerRef is stored. Before #36 that read is
-// inconclusive (the trace never showed the row's providerRef there): phase B
-// decides between `leaves` and a negative that names it.
-it('the traces conform to the models', () => expectConformance(CASE, 'leaves'));
+// M5: both traces conform to their own twin's models. The buggy run, read
+// against the fixed twin's model, cannot be placed: its early webhook finds
+// the payment by id, and the fixed statement at that line finds it by a
+// providerRef the trace never showed for the row. Inconclusive, never a pass.
+it('the traces conform to the models', () => expectConformance(CASE, 'inconclusive'));

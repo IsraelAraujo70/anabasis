@@ -94,7 +94,8 @@ number together.
   with `anabasis conform` (M5): both traces conform to their own twin's
   models, and the buggy trace, moved to the fixed twin's paths, reads against
   the fixed model as the scenario says (it leaves the model, it has writes
-  the fixed IR does not, or it also conforms).
+  the fixed IR does not, a step cannot be placed on its row, or it also
+  conforms).
 
 ## Running
 
