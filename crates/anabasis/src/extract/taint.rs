@@ -148,7 +148,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn func_reaches_db(&mut self, f: &Rc<Func<'a>>) -> bool {
-        let key = f.key();
+        // What `this.x` is depends on the instance's class (its module gives
+        // its dependencies): the class is part of the key, and a function
+        // whose `this` is several instances is never cached.
+        let this = match &f.this {
+            Value::Instance(i) => i.class.key(),
+            Value::OneOf(_) => return self.scan_func(f, false),
+            _ => 0,
+        };
+        let key = (f.key(), this);
         match self.fn_taint.get(&key) {
             Some(Some(done)) if f.lexical_via.is_none() => return *done,
             Some(None) => return false,
@@ -225,6 +233,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let key = f.key();
         if self.marked.insert(key) {
             self.scan_func(f, true);
+        }
+    }
+
+    /// Whether the parent class `parent`, reached through `super` from code
+    /// whose `this` is `this`, reaches the database: its dependencies are
+    /// those the container gives the class of `this`.
+    pub(crate) fn parent_reaches_db(&mut self, parent: ClassRef<'a>, this: &Value<'a>) -> bool {
+        match this {
+            Value::Instance(i) => self.class_reaches_db(parent, i.class),
+            Value::OneOf(alts) => {
+                let alts = alts.clone();
+                alts.iter().any(|a| self.parent_reaches_db(parent, a))
+            }
+            _ => self.class_reaches_db(parent, parent),
         }
     }
 
@@ -594,11 +616,17 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
         }
         let home = self.ex.frame().home;
         if let Some(parent) = home.and_then(|home| self.ex.super_class(home)) {
-            let inst = Value::Instance(Rc::new(Instance {
-                class: parent,
-                fields: None,
-            }));
-            self.hit(&inst);
+            let this = self.ex.frame().this.clone();
+            if self.ex.parent_reaches_db(parent, &this) {
+                self.found = true;
+                if self.mark {
+                    let inst = Value::Instance(Rc::new(Instance {
+                        class: parent,
+                        fields: None,
+                    }));
+                    self.mark_value(&inst);
+                }
+            }
         }
     }
 

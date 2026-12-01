@@ -2874,11 +2874,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let reaches = match parent {
             Some(p) => {
-                let inst = Value::Instance(Rc::new(Instance {
-                    class: p,
-                    fields: None,
-                }));
-                self.value_reaches_db(&inst)
+                let this = self.frame().this.clone();
+                self.parent_reaches_db(p, &this)
             }
             None => false,
         };

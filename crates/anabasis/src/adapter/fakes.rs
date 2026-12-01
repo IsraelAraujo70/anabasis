@@ -862,3 +862,83 @@ export class AppModule {}
         ir.uncovered
     );
 }
+
+/// The `uncovered` reasons of a project with the repositories and `src/app.ts`.
+fn uncovered_of(name: &str, app: &str) -> Vec<String> {
+    let repos = repos_only();
+    let dir = Dir::new(
+        name,
+        &[("src/repos.ts", repos.as_str()), ("src/app.ts", app)],
+    );
+    let allocator = Allocator::default();
+    let project = Project::load(&allocator, dir.path()).expect("load");
+    let promises = crate::promises::read(&project).expect("promises");
+    let ir = extract_with(&project, &promises, nest(&project)).expect("extract");
+    ir.uncovered.into_iter().map(|u| u.why).collect()
+}
+
+/// `Base` holds a `Repo`: quiet in its own module, writing in `Sub`'s.
+const TWO_HOMES: &str = r#"
+@Module({ providers: [Base, { provide: Repo, useClass: Quiet }] })
+export class QuietModule {}
+
+@Module({ providers: [Sub, { provide: Repo, useClass: CancellingRepo }] })
+export class AppModule {}
+"#;
+
+const QUIET_HEAD: &str = r#"import { Module } from '@nestjs/common';
+import { OnEvent } from '@nestjs/event-emitter';
+import { CancellingRepo, Repo } from './repos.js';
+
+export class Quiet extends Repo {
+  async close(id: string) {}
+}
+"#;
+
+#[test]
+fn super_reaches_the_parent_with_the_subclass_dependencies() {
+    let app = format!(
+        "{QUIET_HEAD}
+export class Base {{
+  constructor(protected readonly repo: Repo) {{}}
+
+  async cancel(id: string) {{
+    await this.repo.close(id);
+  }}
+}}
+
+export class Sub extends Base {{
+  @OnEvent('order.expired')
+  async expire(id: string) {{
+    await super.cancel(id);
+  }}
+}}
+{TWO_HOMES}"
+    );
+    let why = uncovered_of("super-subclass", &app);
+    assert!(why.iter().any(|w| w.contains("Sub.expire")), "{why:#?}");
+}
+
+#[test]
+fn what_a_method_reaches_is_not_shared_between_classes_of_this() {
+    let app = format!(
+        "{QUIET_HEAD}
+export class Base {{
+  constructor(protected readonly repo: Repo) {{}}
+
+  @OnEvent('order.expired')
+  async expire(id: string) {{
+    await this.helper(id);
+  }}
+
+  async helper(id: string) {{
+    await this.repo.close(id);
+  }}
+}}
+
+export class Sub extends Base {{}}
+{TWO_HOMES}"
+    );
+    let why = uncovered_of("cache-this", &app);
+    assert!(why.iter().any(|w| w.contains("Base.expire")), "{why:#?}");
+}

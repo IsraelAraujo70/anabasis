@@ -133,7 +133,7 @@ pub(crate) struct Extractor<'p, 'a> {
     pub visited: HashSet<(FileId, u32)>,
     module_values: HashMap<(FileId, SymbolId), Value<'a>>,
     module_pending: HashSet<(FileId, SymbolId)>,
-    fn_taint: HashMap<usize, Option<bool>>,
+    fn_taint: HashMap<(usize, usize), Option<bool>>,
     class_taint: HashMap<(usize, usize), Option<bool>>,
     /// Functions whose database calls were already counted as reached.
     marked: HashSet<usize>,
