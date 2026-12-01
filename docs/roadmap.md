@@ -1298,6 +1298,38 @@ model, each as its own runs (930 MB of TLA+ for one model).
 - Measured on the #92 synthetic project with havoc-only routes added: see
   [`model.md`](model.md#performance).
 
+### `check --entity` fits in memory on a large IR (#106)
+
+Status: done in the PR that closes #106.
+
+After #101, `check --entity X` on a real project (826 processes, about 77,000
+havoc statements) still passed 6 GB in about 7 s and wrote no model. The
+memory was not the whole IR's model but the steps of each process: a havoc
+under a test the extractor cannot read, then a throw under another, repeated,
+gave every way past every test a step of its own, about 2^M steps for M such
+tests (258,917 for one handler of 20 statements), in every compile of the
+slice, the final one included.
+
+- An opaque test that narrows nothing leaves no mark on a step, so the ways
+  past it are one: the paths from each point of the code are computed once
+  ([`model.md`](model.md#paths)). Same transitions, so the same states,
+  verdicts and traces: every corpus report is identical before and after,
+  on everystate and TLC.
+- A havoc-only process may also end its run with a throw outside a
+  transaction ([soundness](model.md#havoc-only-processes)), and havoc-only
+  processes are merged as the model is built, so neither the slice's choice
+  of processes nor the final model holds one process per such route.
+- A decimal check walked the whole IR as one JSON value in every promise
+  model: now one process at a time.
+- The `performance` job also runs `check --entity Payment` on the synthetic
+  project with 430 routes of 8 calls the extractor cannot follow, and fails
+  over a fixed 512 MB peak ([numbers](model.md#performance)); it fails on
+  main. `tests/model.rs` covers the steps and the throws (seen failing with
+  each rule mutated).
+- What still grows with the number of such processes is the IR itself and
+  its copy in each slice; a collapsed process stands for each place in the
+  module, so a checker step costs more with more places (#110).
+
 ### Declared scope: check only some entry points, labelled in the report (#102)
 
 Status: done in the PR that closes #102.

@@ -9,6 +9,13 @@ runs `check --format json` on it, and fails when the check takes more than
 when the verdicts are not the ones the generator plants: a slowdown, or a
 change of what the check finds, fails the build. The time goes to stdout
 and, in GitHub Actions, to the job summary.
+
+Then the large-IR shape (#106): the same project with 430 routes the
+extractor cannot follow (8 stored procedure calls each, under tests it
+cannot read), the number of such processes per entity of a real project.
+`check --entity Payment` on it must report every slice of the entity with a
+peak memory under LARGE_LIMIT_MB, a fixed bound; verdicts may be too-large
+(a short budget keeps the job fast).
 """
 
 import argparse
@@ -30,6 +37,22 @@ EXPECTED = {
     "entities": {"holds": 104, "n/a": 32, "violated": 24},
     "promises": {"holds": 64, "violated": 4},
 }
+
+# The large-IR project and the bound on the peak memory of `check --entity`
+# on it, which does not depend on the number of routes (docs/model.md,
+# "Performance"). Before #106 the check took more than 6 GB and wrote no model.
+LARGE = {"opaque": 430, "steps": 8}
+LARGE_LIMIT_MB = 512
+LARGE_BUDGET = "\n[check.budget]\nseconds = 20\ntotal = 40\nexit = 3\n"
+
+# Runs the command and prints the peak resident memory, in KiB, of the
+# largest process it ran (itself or a descendant it waited for).
+PEAK = (
+    "import resource, subprocess, sys\n"
+    "r = subprocess.run(sys.argv[1:], stdout=sys.stdout)\n"
+    "print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, file=sys.stderr)\n"
+    "sys.exit(r.returncode if r.returncode >= 0 else 128 - r.returncode)\n"
+)
 
 
 def main():
@@ -92,6 +115,63 @@ def main():
             fail(f"{kind}: verdicts {dict(got[kind])}, expected {want}")
     if report["uncovered"]:
         fail(f"{len(report['uncovered'])} not covered: {report['uncovered'][0]}")
+    large(anabasis, summary)
+
+
+def large(anabasis, summary):
+    """`check --entity Payment` on the large-IR project, under LARGE_LIMIT_MB."""
+    with tempfile.TemporaryDirectory() as tmp:
+        project = os.path.join(tmp, "app")
+        subprocess.run(
+            [
+                sys.executable,
+                os.path.join(HERE, "synthetic-project.py"),
+                project,
+                "--opaque",
+                str(LARGE["opaque"]),
+                "--steps",
+                str(LARGE["steps"]),
+            ],
+            check=True,
+        )
+        subprocess.run([anabasis, "init", project], check=True, stdout=subprocess.DEVNULL)
+        with open(os.path.join(project, "anabasis.toml"), "a", encoding="utf-8") as f:
+            f.write(LARGE_BUDGET)
+        start = time.monotonic()
+        try:
+            out = subprocess.run(
+                [sys.executable, "-c", PEAK, anabasis, "check", project, "--entity", "Payment",
+                 "--format", "json"],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except subprocess.TimeoutExpired:
+            fail("check --entity on the large-IR project took more than 300 s")
+        seconds = time.monotonic() - start
+    *errors, peak = out.stderr.strip().splitlines() or ["0"]
+    peak_mb = int(peak) / 1024
+    if out.returncode not in (0, 1, 3):
+        fail(
+            f"check --entity on the large-IR project exited {out.returncode} "
+            f"(137: killed, out of memory), peak {peak_mb:.0f} MB\n" + "\n".join(errors)
+        )
+    report = json.loads(out.stdout)
+    slices = [p["verdict"] for e in report["entities"] for p in e["promises"]]
+    slices += [p["verdict"] for p in report["promises"]]
+    line = (
+        f"check --entity Payment on the large-IR project ({LARGE['opaque']} routes of "
+        f"{LARGE['steps']} calls the extractor cannot follow): peak {peak_mb:.0f} MB "
+        f"(limit {LARGE_LIMIT_MB} MB), {seconds:.1f} s, verdicts {dict(collections.Counter(slices))}"
+    )
+    print(line)
+    if summary:
+        with open(summary, "a", encoding="utf-8") as f:
+            f.write(f"- {line}\n")
+    if len(report["entities"]) != 1 or len(slices) != 7:
+        fail(f"large-IR project: {len(slices)} verdicts of Payment, expected 7")
+    if peak_mb > LARGE_LIMIT_MB:
+        fail(f"large-IR project: peak {peak_mb:.0f} MB, over the {LARGE_LIMIT_MB} MB limit")
 
 
 def fail(why):

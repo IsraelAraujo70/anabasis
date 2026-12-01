@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes a large synthetic NestJS + Prisma project for the performance job (#92).
 
-    python3 .github/scripts/synthetic-project.py OUT [--entities N]
+    python3 .github/scripts/synthetic-project.py OUT [--entities N] [--opaque K] [--steps M]
 
 Every entity is a generic record with a lifecycle (draft, open, active, done,
 cancelled) and an amount, a service with the usual writes on it (guarded
@@ -10,7 +10,11 @@ bounded by the amount), a controller that exposes them, two user promises
 and its terminal statuses in `anabasis.toml`. One entity in four cancels with
 a plain read and an unguarded write, a planted stale transition, so the
 report also carries violations and counterexamples, as a real project's
-would. The output depends on N alone.
+would. With --opaque K it also writes K routes that only call stored
+procedures, M calls each: the extractor cannot follow them, so each is a
+process of M havocs on every entity, the shape a large real project has
+(hundreds of processes of havocs in every entity's model, #106). The output
+depends on the arguments alone.
 """
 
 import argparse
@@ -309,13 +313,17 @@ await app.listen(process.env.PORT ?? 3000);
 """
 
 
-def app_module(entities):
+def app_module(entities, legacy):
     imports = [f"import {{ {e}Module }} from './{kebab(e)}/{kebab(e)}.module.js';" for e in entities]
+    modules = [f"{e}Module" for e in entities]
+    if legacy:
+        imports.append("import { LegacyModule } from './legacy/legacy.module.js';")
+        modules.append("LegacyModule")
     return (
         "import { Module } from '@nestjs/common';\n"
         + "\n".join(imports)
         + "\n\n@Module({\n  imports: [\n"
-        + "".join(f"    {e}Module,\n" for e in entities)
+        + "".join(f"    {m},\n" for m in modules)
         + "  ],\n})\nexport class AppModule {}\n"
     )
 
@@ -349,6 +357,45 @@ def config(entities):
     return "\n".join(out)
 
 
+def opaque(k, m):
+    """A controller of K routes, each calling M stored procedures by raw SQL."""
+    routes = []
+    for i in range(k):
+        calls = "".join(
+            f"    if (process.env.LEGACY_{i}_{j}) {{\n"
+            f"      await this.prisma.$executeRaw`CALL legacy_batch_{i}_{j}()`;\n"
+            f"    }}\n"
+            f"    if (process.env.LEGACY_STRICT_{i}_{j}) {{\n"
+            f"      throw new ConflictException('batch {i} stopped at step {j}');\n"
+            f"    }}\n"
+            for j in range(m)
+        )
+        routes.append(
+            f"  @Post('batch-{i}')\n  async batch{i}() {{\n{calls}  }}\n"
+        )
+    return f"""import {{ ConflictException, Controller, Post }} from '@nestjs/common';
+import {{ PrismaService }} from '../prisma/prisma.service.js';
+
+@Controller('legacy')
+export class LegacyController {{
+  constructor(private readonly prisma: PrismaService) {{}}
+
+{chr(10).join(routes)}}}
+"""
+
+
+LEGACY_MODULE = """import { Module } from '@nestjs/common';
+import { PrismaModule } from '../prisma/prisma.module.js';
+import { LegacyController } from './legacy.controller.js';
+
+@Module({
+  imports: [PrismaModule],
+  controllers: [LegacyController],
+})
+export class LegacyModule {}
+"""
+
+
 PACKAGE = """{
   "name": "synthetic-project",
   "private": true,
@@ -377,9 +424,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("out")
     parser.add_argument("--entities", type=int, default=32)
+    parser.add_argument("--opaque", type=int, default=0)
+    parser.add_argument("--steps", type=int, default=1)
     args = parser.parse_args()
     if args.entities < 1:
         sys.exit("--entities must be at least 1")
+    if args.opaque < 0 or args.steps < 1:
+        sys.exit("--opaque must be at least 0 and --steps at least 1")
     if os.path.exists(args.out) and os.listdir(args.out):
         sys.exit(f"{args.out} is not empty")
     entities = names(args.entities)
@@ -389,7 +440,7 @@ def main():
     write(f"{out}/anabasis.toml", config(entities))
     write(f"{out}/anabasis.promises.ts", promises(entities))
     write(f"{out}/src/main.ts", MAIN)
-    write(f"{out}/src/app.module.ts", app_module(entities))
+    write(f"{out}/src/app.module.ts", app_module(entities, args.opaque > 0))
     write(f"{out}/src/prisma/prisma.service.ts", PRISMA_SERVICE)
     write(f"{out}/src/prisma/prisma.module.ts", PRISMA_MODULE)
     for i, e in enumerate(entities):
@@ -397,7 +448,11 @@ def main():
         write(f"{out}/src/{k}/{k}.service.ts", service(e, buggy=i % 4 == 3))
         write(f"{out}/src/{k}/{k}.controller.ts", controller(e))
         write(f"{out}/src/{k}/{k}.module.ts", module(e))
-    print(f"wrote {len(entities)} entities, {7 * len(entities)} processes to {out}")
+    if args.opaque > 0:
+        write(f"{out}/src/legacy/legacy.controller.ts", opaque(args.opaque, args.steps))
+        write(f"{out}/src/legacy/legacy.module.ts", LEGACY_MODULE)
+    processes = 7 * len(entities) + args.opaque
+    print(f"wrote {len(entities)} entities, {processes} processes to {out}")
 
 
 if __name__ == "__main__":

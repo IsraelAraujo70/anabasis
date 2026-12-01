@@ -102,6 +102,32 @@ when it is `serializable`.
 A run that reaches its end without running a statement on the entity did
 nothing to it and is not a step.
 
+### Paths
+
+A step is a path through the code between two statements: the tests it
+passes (each with the value it takes), a throw, a transaction end, a loop
+iteration. A havoc may also do nothing, so a path may go past it to a later
+statement. On code the extractor cannot follow, the tests are opaque
+(`if` on a call result, a flag, an environment variable) and come one after
+the other between havocs: with every way past each test a path of its own,
+a process with M such tests had about 2^M steps, and one handler of a real
+project took 258,917 steps for 20 statements (#106: `check --entity` passed
+6 GB before writing a model).
+
+An opaque test that narrows nothing (`PCond::Opaque`, no `known` to narrow)
+leaves no mark on a step: its guard is `TRUE`, it sets no variable, waits for
+no lease level and is not shown in a trace. Two paths that differ only in
+the way they went past such tests are the same step, with the same guard
+and the same effect. So those tests are left out of the paths, and the paths
+from each point of the code are computed once, for every way to reach that
+point (`ProcCompiler::walk`), keeping each path once in the order the full
+enumeration would have met it first. The model's transitions are the same
+set as before, and the first step that reaches a state is the same one, so
+the states, verdicts, places and traces are the same: on the corpus every
+report is identical on everystate and TLC, before and after. A process
+with M such tests now has a number of steps of the order of the square of
+its statements.
+
 ## The database
 
 These are the generic semantics the IR's statements, isolation levels and
@@ -177,8 +203,9 @@ that are havoc-only and of the same shape run as one of them.
 - every statement is a havoc (of the row, of a count, of the outbox),
   outside a transaction, with no generated id or `set_later` field to wait
   for;
-- every step only runs statements: no test, transaction end, loop, input or
-  provider word in it;
+- every step only runs statements, and may end the run with a throw: no
+  test, transaction end, loop, input or provider word in it (an opaque test
+  that narrows nothing is not in a step: see "Paths");
 - every step it can take from any point, it can also take from idle,
   ending idle (the same statement and the same outcomes).
 
@@ -213,8 +240,11 @@ the processes P1..Pn of one shape, M' for the model where only P1 runs.
   has Pi's steps), it is enabled whenever Pi's was (an idle run of P1 is
   always there: those steps leave P1's runs idle, and the guard is on shared
   variables only), and it makes the same change to shared variables with
-  the same event, raised at Pi's place too. The other processes see the same
-  states, so the rest of the behaviour follows unchanged. How many runs of
+  the same event, raised at Pi's place too. A throw outside a transaction
+  only sends the run back to idle, so a step that ends with one is still a
+  step from idle to idle with the same change to shared variables. The other
+  processes see the same states, so the rest of the behaviour follows
+  unchanged. How many runs of
   havoc-only processes are in progress at once makes no difference: such a
   run holds no lock, no lease and no uncommitted write.
 - *M has every behaviour of M'* (no new false alarm). A behaviour of M' is
@@ -223,9 +253,12 @@ the processes P1..Pn of one shape, M' for the model where only P1 runs.
   from idle to idle (Pi has not run, so all its runs are idle), which by the
   same argument changes the same shared variables.
 
-The state counts change (fewer runs), and so does the line of the report
-that says where the states grew; the verdicts, places and transitions do
-not. `tests/model.rs` checks that the model does not grow with the number
+The processes are merged as the model is built (`compile_collapsed`), so
+a model never holds a process per havoc-only one; the slice (`check::slices`)
+asks the same model which processes it keeps, those it runs as another one
+included. The state counts change (fewer runs), and so does the line of the
+report that says where the states grew; the verdicts, places and
+transitions do not. `tests/model.rs` checks that the model does not grow with the number
 of havoc-only processes and that each is reported at its place, with a
 trace ending in it, on everystate and TLC (seen failing without the
 collapse: 54 states with 2 such processes, 4,374 with 6).
@@ -1196,6 +1229,37 @@ the same for any K from 1 up; the time is the model of
 havoc process already makes that slow. With a budget large enough for main
 to finish (K = 2 and 3), both sides report the same verdicts, places and
 transitions; main explores 3^K times the states.
+
+After #101, the processes the extractor cannot follow still blew up
+`check --entity` on a real project (826 processes, about 77,000 havocs):
+past 6 GB in about 7 s, no model written. The steps of each process, not the
+number of processes, took the memory: tests the model cannot read between
+havocs multiplied the paths ("Paths"). The `performance` job now also
+generates the synthetic project with 430 routes (the number of such
+processes per entity on that project) of 8 stored-procedure calls each, each
+under an opaque test and followed by an opaque throw: 654 processes, 113,520
+havocs. `check --entity Payment` runs there with a 20 s / 40 s budget, and
+the job fails if the largest process peaks over 512 MB, a fixed bound, or
+if a verdict of Payment is missing. Release builds, 5 rounds interleaved,
+8 vCPU sandbox (load 3.5 to 4.2), peak memory the sum of the resident
+sizes of `anabasis` and its checkers sampled every 50 ms:
+
+| Routes | Before (main) | After |
+|---|---|---|
+| 215 | | 20.4 s (20.3–20.4), 423 MB (423–425), every verdict |
+| 430 | killed at the 6 GB cap in 21.7 s (20.9–22.5), no report, 5 of 5 | 20.7 s (20.6–20.7), 610 MB (610–610), every verdict |
+| 860 | | 21.2 s (21.2–21.3), 979 MB (977–981), every verdict |
+
+The time is the budget: the status model and `payment-done-is-empty` stop
+at 20 s (`too-large`), `payment-amount-never-negative` is violated. The
+largest process alone is 250 MB at 430 routes (what the job measures).
+What still grows with the routes, about 0.85 MB each: the IR itself, the
+copy of its processes in each of the three slices (`anabasis`, 0.39 MB
+per route, measured stage by stage), and the places of the collapsed
+process in each module, which every checker step expands (#110). On the
+real project, `check --entity` gave verdicts on its four checked entities
+in 5 to 12 s with peaks of 306 to 575 MB (one run each, on a shared
+machine: not vetted).
 
 ## Declared scope
 

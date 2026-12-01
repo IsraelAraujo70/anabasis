@@ -316,12 +316,15 @@ fn unscoped_slices(
             // advisory key); `transition-is-guarded` reads every process with
             // a statement on the entity. A process neither keeps can change
             // nothing in this entity's report.
-            let kept: BTreeSet<usize> =
-                model::compile(ir, entity, instances, values, Target::Status, 1)
-                    .procs
-                    .iter()
-                    .map(|p| p.pid - 1)
-                    .collect();
+            let kept = kept(&model::compile_collapsed(
+                ir,
+                entity,
+                instances,
+                values,
+                Target::Status,
+                1,
+                false,
+            ));
             let processes = ir
                 .processes
                 .iter()
@@ -360,15 +363,16 @@ fn unscoped_slices(
         // The backward slice: the model keeps a process for what it does to
         // the fields the promise names (or for a lock that may block those
         // who do), and nothing else reads the IR.
-        let model = model::compile(
+        let model = model::compile_collapsed(
             ir,
             entity,
             instances,
             values,
             Target::Promise(promise),
             rows,
+            false,
         );
-        let kept: BTreeSet<usize> = model.procs.iter().map(|p| p.pid - 1).collect();
+        let kept = kept(&model);
         // A promise over two rows also reads the entities its relations
         // reach (a lock on a parent row, a relation read through), and
         // whether anything writes those relations.
@@ -456,6 +460,19 @@ fn unscoped_slices(
         });
     }
     out
+}
+
+/// The indices in the IR of the processes `model` keeps, those it runs as
+/// another one included.
+fn kept(model: &model::Model) -> BTreeSet<usize> {
+    let collapsed = model.collapsed.iter().map(|(pid, _)| *pid);
+    model
+        .procs
+        .iter()
+        .map(|p| p.pid)
+        .chain(collapsed)
+        .map(|pid| pid - 1)
+        .collect()
 }
 
 /// Whether some statement in `ops` writes or may change rows of `entity`.
@@ -796,16 +813,16 @@ fn check_slice(
     let start = Instant::now();
     let entity = slice.entity();
     if let (Some(promise), Some(values)) = (slice.promise(), slice.values) {
-        let mut model = model::compile(
+        let mut model = model::compile_collapsed(
             &slice.ir,
             entity,
             slice.instances,
             values,
             Target::Promise(promise),
             slice.rows,
+            false,
         );
         model.symmetry = slice.symmetry;
-        model.collapse_havoc();
         // With a field only a filter brought in, this model may be dropped
         // for a wider one (below): which one, and its refinement, read only
         // the events, so its traces wait until it is kept.
@@ -824,16 +841,16 @@ fn check_slice(
             .any(|f| f.event.kind == tla::EventKind::Bound);
         if left_range && !model.sliced.is_empty() && exploration.over.is_none() {
             wider = Some(model.sliced.clone());
-            model = model::compile_named_only(
+            model = model::compile_collapsed(
                 &slice.ir,
                 entity,
                 slice.instances,
                 values,
                 Target::Promise(promise),
                 slice.rows,
+                true,
             );
             model.symmetry = slice.symmetry;
-            model.collapse_havoc();
             (exploration, refinements, given_up) =
                 explore_refined(&mut model, dir, checker, promise, budget, true)?;
         } else if sliced && exploration.over.is_none() && !exploration.found.is_empty() {
@@ -875,16 +892,16 @@ fn check_slice(
         }
         return Ok(SliceReport::Promise(report));
     }
-    let mut model = model::compile(
+    let mut model = model::compile_collapsed(
         &slice.ir,
         entity,
         slice.instances,
         DEFAULT_VALUES,
         Target::Status,
         1,
+        false,
     );
     model.symmetry = slice.symmetry;
-    model.collapse_havoc();
     let exploration = run::explore(&model, dir, checker, budget, true)
         .map_err(|e| miette!("checking {}: {e}", entity.name))?;
     let unguarded = guarded::unguarded(&slice.ir.processes, entity);
