@@ -1134,6 +1134,14 @@ mod tests {
         going
     }
 
+    /// A statement a transaction may hold whose rollback leaves nothing.
+    fn lock_key() -> IOp {
+        IOp::LockKey {
+            key: IKey::Unknown,
+            site: site(),
+        }
+    }
+
     fn call(target: &str) -> IOp {
         IOp::Call {
             target: target.into(),
@@ -1172,16 +1180,20 @@ mod tests {
         Ok(())
     }
 
-    /// Statements `s0`, `s1`, a `return` (`exit7`), a `throw`, a
-    /// transaction (its rollback a havoc) and an `if` with a `return` in a
-    /// branch.
+    /// Statements `s0`, `s1`, a `return` (`exit7`) under an `if` and
+    /// alone, a `throw` under an `if` and alone, a transaction with a
+    /// havoc (its rollback keeps it) and one without, and an `if` with a
+    /// `return` in a branch.
     fn atoms() -> Vec<IOp> {
         vec![
             call("s0"),
             call("s1"),
             opaque(vec![IOp::Exit(7)]),
+            IOp::Exit(7),
             IOp::Throw { site: site() },
+            opaque(vec![IOp::Throw { site: site() }]),
             tx(vec![havoc(3)]),
+            tx(vec![lock_key()]),
             IOp::If {
                 cond: ICond::Opaque,
                 site: site(),
