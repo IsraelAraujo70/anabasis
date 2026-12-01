@@ -82,7 +82,7 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
         (
             "promise<Order>('a', (o) => o.status < 'PAID');",
             "4:28",
-            "a status is compared with === or !== only",
+            "a status or enum is compared with === or !== only",
         ),
         (
             "promise<Stock>('a', (s) => { return s.units >= 0; });",
@@ -127,7 +127,7 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
         (
             "step<Order>('a', (b, a) => b.status === b.status);",
             "4:28",
-            "compare the status with a status name",
+            "compare the status or enum field with one of its values",
         ),
         // A step that changes nothing these name (a write of another field)
         // is not in the model, and either one could be broken by it.

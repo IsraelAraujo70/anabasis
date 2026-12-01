@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,8 +82,14 @@ pub struct Entity {
     /// and that no create in the code sets: no run can name the row by them
     /// before a create made it. In schema order.
     pub generated: Vec<String>,
-    /// The integer fields some user promise names, in schema order. Only
-    /// these numeric fields are in the IR.
+    /// Unique fields with no default that no create sets and nothing the
+    /// extractor cannot follow may set: the row has no value in them until a
+    /// write sets one (`Op::Write::sets`), so no run can find the row by them
+    /// before that. In schema order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_later: Vec<String>,
+    /// The fields some user promise names besides the status, in schema
+    /// order: integers, and enums (`values`). Only these fields are in the IR.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<NumField>,
     /// The time fields some lease names, in schema order: each holds an
@@ -92,10 +98,18 @@ pub struct Entity {
     pub times: Vec<NumField>,
 }
 
+/// A field a user promise names: an integer, or, with `values`, an enum
+/// that is not the status (a discriminator such as a ledger line's type).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NumField {
     pub name: String,
+    /// The enum's type name, for an enum field.
+    #[serde(default, rename = "enum", skip_serializing_if = "Option::is_none")]
+    pub enum_name: Option<String>,
+    /// The enum's values, in order, for an enum field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
     pub at: Loc,
 }
 
@@ -198,6 +212,9 @@ pub enum Op {
         /// What it does to tracked numeric fields.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         set: BTreeMap<String, Update>,
+        /// The `set_later` fields of the entity it gives a value.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sets: Vec<String>,
         on_no_match: OnNoMatch,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bind: Option<String>,
@@ -422,6 +439,8 @@ pub enum Where {
     Any,
     In(Vec<String>),
     NotIn(Vec<String>),
+    /// The status an earlier read (the bind) saw: a compare-and-set.
+    SameAs(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -435,6 +454,9 @@ enum WhereRepr {
     NotIn {
         not_in: Vec<String>,
     },
+    SameAs {
+        same_as: String,
+    },
 }
 
 impl From<Where> for WhereRepr {
@@ -443,6 +465,7 @@ impl From<Where> for WhereRepr {
             Where::Any => WhereRepr::Any("any".into()),
             Where::In(states) => WhereRepr::In { states },
             Where::NotIn(not_in) => WhereRepr::NotIn { not_in },
+            Where::SameAs(same_as) => WhereRepr::SameAs { same_as },
         }
     }
 }
@@ -455,6 +478,7 @@ impl TryFrom<WhereRepr> for Where {
             WhereRepr::Any(s) => Err(format!("where must be \"any\" or an object, not {s:?}")),
             WhereRepr::In { states } => Ok(Where::In(states)),
             WhereRepr::NotIn { not_in } => Ok(Where::NotIn(not_in)),
+            WhereRepr::SameAs { same_as } => Ok(Where::SameAs(same_as)),
         }
     }
 }
@@ -703,12 +727,16 @@ impl TryFrom<KeyRepr> for Key {
 
 /// An integer the IR can name: a literal, or a name rooted at the process
 /// inputs and binds (`"qty"`, `"product.stock"`). `"?"` is a value the
-/// extractor could not name: any integer.
+/// extractor could not name: any integer. A value of an enum field is a
+/// label (`{"label": "DEBIT"}`), or the name of such a field of a read.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Val {
     Int(i64),
     Name(String),
+    Label {
+        label: String,
+    },
     /// For a time field: the instant the clock gives when the statement
     /// runs (`{"now": true}`).
     Now(Now),
@@ -1018,8 +1046,8 @@ pub enum Expr {
     Ever(Box<Expr>),
 }
 
-/// A field of the row (the status, or a tracked `Int`), an integer, or a
-/// status name.
+/// A field of the row (the status, or a tracked `Int` or enum), an integer,
+/// or a status or enum value name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Term {

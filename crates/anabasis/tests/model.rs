@@ -18,7 +18,7 @@ fn ir(generated: &[&str], processes: Vec<Value>) -> Ir {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 7,
+        "ir": 6,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -713,7 +713,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 7,
+        "ir": 6,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -763,7 +763,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
 /// `Acct` with the promises and processes given.
 fn acct(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 7,
+        "ir": 6,
         "entities": [{
             "name": "Acct",
             "status": {"field": "status", "enum": "AcctStatus", "at": "prisma/schema.prisma:20:3"},
@@ -2115,7 +2115,7 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
 /// processes given.
 fn pay_with(honest: bool, holds: Value, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 7,
+        "ir": 6,
         "entities": [{
             "name": "Pay",
             "status": {"field": "status", "enum": "PayStatus", "at": "prisma/schema.prisma:20:3"},
@@ -2442,7 +2442,7 @@ fn job(processes: Vec<Value>) -> Ir {
                "lease": {"field": "leasedAt", "ms": 30000, "kind": kind}})
     };
     let value = json!({
-        "ir": 7,
+        "ir": 6,
         "entities": [{
             "name": "Job",
             "status": {"field": "status", "enum": "JobStatus", "at": "prisma/schema.prisma:20:3"},
@@ -2681,6 +2681,304 @@ fn a_write_of_nothing_tracked_after_losing_the_lease_is_not_fenced() {
     );
 }
 
+// #36, the precision pack. Each test pairs the new form with the form the
+// IR had before it, so it fails when the rule is mutated back.
+
+/// A write whose filter asks for the status an earlier read saw lands only
+/// while the row is still in it: no stale transition, and it is guarded.
+#[test]
+fn a_compare_and_set_on_a_status_read_earlier_is_a_guard() {
+    let advance = |filter: Value| {
+        let step = |name: &str, line: u32, allowed: &[&str], to: &str| {
+            process(
+                name,
+                line,
+                vec![
+                    read("doc", "id", line + 1),
+                    guard_throw("doc", allowed, line + 2),
+                    write(by_id("id"), filter.clone(), to, line + 4),
+                ],
+            )
+        };
+        ir(
+            &["id"],
+            vec![
+                process("Doc.create", 1, vec![create(2)]),
+                step("Doc.finish", 10, &["OPEN"], "DONE"),
+                step("Doc.void", 20, &["NEW", "OPEN"], "VOID"),
+                process(
+                    "Doc.open",
+                    30,
+                    vec![write(by_id("id"), json!({"in": ["NEW"]}), "OPEN", 31)],
+                ),
+            ],
+        )
+    };
+    let cas = check(&advance(json!({"same_as": "doc"})));
+    for promise in [
+        Promise::TerminalIsFinal,
+        Promise::TransitionIsGuarded,
+        Promise::NoStaleTransition,
+    ] {
+        assert_eq!(
+            cas.verdict(promise),
+            Verdict::Holds,
+            "{promise}\n{}",
+            check::report::render(&cas)
+        );
+    }
+    // The filter dropped, as before #36: the same code races.
+    let dropped = check(&advance(json!("any")));
+    assert_eq!(
+        offending(&dropped, Promise::TerminalIsFinal),
+        vec![(14, "VOID -> DONE".into()), (24, "DONE -> VOID".into())]
+    );
+    assert_eq!(
+        dropped.verdict(Promise::TransitionIsGuarded),
+        Verdict::Violated
+    );
+}
+
+/// A compare-and-set against a read of another row (a name the IR cannot
+/// show equal) says nothing about the tracked row's status: when the read
+/// is not the tracked row, the write may land on any status.
+#[test]
+fn a_compare_and_set_against_another_row_guards_nothing() {
+    let ir = ir(
+        &[],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Doc.finish",
+                10,
+                vec![
+                    read("other", "otherId", 11),
+                    guard_throw("other", &["OPEN"], 12),
+                    write(by_id("id"), json!({"same_as": "other"}), "DONE", 14),
+                ],
+            ),
+            process(
+                "Doc.void",
+                20,
+                vec![write(by_id("id"), json!({"in": ["NEW"]}), "VOID", 21)],
+            ),
+        ],
+    );
+    let report = check(&ir);
+    assert_eq!(
+        offending(&report, Promise::TerminalIsFinal),
+        vec![(14, "VOID -> DONE".into())],
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A compare-and-set against a read no test looks at: the model still holds
+/// what that read saw, for the write to compare with (it once read a field
+/// the run's record did not have, and the checker stopped).
+#[test]
+fn a_compare_and_set_keeps_the_read_it_compares_with() {
+    let ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Doc.zap",
+                10,
+                vec![
+                    read("other", "otherId", 11),
+                    write(by_id("id"), json!({"same_as": "other"}), "VOID", 12),
+                ],
+            ),
+            process(
+                "Doc.finish",
+                20,
+                vec![write(by_id("id"), json!({"in": ["NEW"]}), "DONE", 21)],
+            ),
+        ],
+    );
+    let report = check(&ir);
+    assert_eq!(
+        offending(&report, Promise::TerminalIsFinal),
+        vec![(12, "DONE -> VOID".into())],
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// The IR of a row only a write gives a lookup field: `submit` sets `ref`
+/// together with OPEN, after claiming the row; `settle` finds it by `ref`.
+fn set_later_ir(set_later: &[&str], havoc: bool) -> Ir {
+    let mut settle = vec![write(
+        json!({"ref": "event.ref"}),
+        json!({"in": ["NEW", "OPEN"]}),
+        "DONE",
+        21,
+    )];
+    if havoc {
+        settle.push(json!({"op": "havoc", "entity": "Doc", "at": at(22)}));
+    }
+    let mut value = serde_json::to_value(ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Doc.submit",
+                10,
+                vec![
+                    // Claims the row once: a second submit throws here.
+                    json!({"op": "write", "entity": "Doc", "row": {"id": "id"},
+                           "where": {"in": ["NEW"]}, "to": "OPEN", "on_no_match": "throw", "at": at(11)}),
+                    json!({"op": "write", "entity": "Doc", "row": {"id": "id"},
+                           "where": {"not_in": ["VOID"]}, "to": "OPEN", "sets": ["ref"],
+                           "on_no_match": "noop", "at": at(12)}),
+                ],
+            ),
+            process("Doc.settle", 20, settle),
+        ],
+    ))
+    .expect("json");
+    value["entities"][0]["set_later"] = json!(set_later);
+    serde_json::from_value::<Ir>(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// A row named by a field nothing gives a value until a write does (no
+/// default, no create sets it) cannot be found by it before that write.
+#[test]
+fn a_row_named_by_a_field_only_a_write_sets_is_found_after_that_write() {
+    let after = check(&set_later_ir(&["ref"], false));
+    assert_eq!(
+        after.verdict(Promise::TerminalIsFinal),
+        Verdict::Holds,
+        "{}",
+        check::report::render(&after)
+    );
+    // A lookup that may hit at any time, as before #36: `settle` takes the
+    // NEW row to DONE and the late write lands on it.
+    let any_time = check(&set_later_ir(&[], false));
+    assert_eq!(
+        offending(&any_time, Promise::TerminalIsFinal),
+        vec![(12, "DONE -> OPEN".into())]
+    );
+}
+
+/// Code the extractor cannot follow may give the field a value at any time,
+/// so the model does not wait for a write, even when the IR lists the field.
+/// Here no write gives `ref` a value: only that havoc lets `settle` find the
+/// row, and `settle`'s own transition shows it did.
+#[test]
+fn havoc_lets_a_set_later_field_be_found_at_any_time() {
+    let mut value = serde_json::to_value(ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Doc.settle",
+                20,
+                vec![write(
+                    json!({"ref": "event.ref"}),
+                    json!({"in": ["DONE"]}),
+                    "OPEN",
+                    21,
+                )],
+            ),
+            process(
+                "Doc.sync",
+                30,
+                vec![json!({"op": "havoc", "entity": "Doc", "at": at(31)})],
+            ),
+        ],
+    ))
+    .expect("json");
+    value["entities"][0]["set_later"] = json!(["ref"]);
+    let ir: Ir = serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"));
+    let report = check(&ir);
+    assert!(
+        offending(&report, Promise::TerminalIsFinal).contains(&(21, "DONE -> OPEN".into())),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// `Acct` with an enum `kind` (DEBIT, FEE) besides its status, and the
+/// promise `kind != DEBIT || bal <= 1`. `book` reads the row, refuses one
+/// that is not a DEBIT, and adds one to `bal`: as a compare-and-set on
+/// `kind` and `bal` (`guarded`), or after the read alone.
+fn ledger(guarded: bool, test_kind: bool) -> Ir {
+    let label = |v: &str| json!({"label": v});
+    let read_kind = json!({"op": "read", "entity": "Acct", "row": {"id": "id"}, "where": "any",
+                           "bind": "e", "on_no_match": "throw", "at": at(11)});
+    let not_debit = if test_kind {
+        json!({"not": {"cmp": ["e.kind", "=", label("DEBIT")]}})
+    } else {
+        json!("opaque")
+    };
+    let book = if guarded {
+        acct_write(
+            json!("any"),
+            json!([{"field": "kind", "op": "=", "value": label("DEBIT")},
+                   {"field": "bal", "op": "=", "value": 0}]),
+            json!({"add": 1}),
+            13,
+        )
+    } else {
+        acct_write(json!("any"), json!([]), json!({"add": 1}), 13)
+    };
+    let create = |kind: &str, line: u32| {
+        json!({"op": "create", "entity": "Acct", "status": {"default": true},
+               "set": {"bal": 0, "kind": label(kind)}, "at": at(line)})
+    };
+    let mut value = serde_json::to_value(acct(
+        vec![
+            json!({"name": "debit-booked-once", "entity": "Acct", "at": "anabasis.promises.ts:1:1",
+                   "holds": {"or": [{"cmp": [{"field": "kind"}, "!=", "DEBIT"]},
+                                    {"cmp": [{"field": "bal"}, "<=", 1]}]}}),
+            json!({"name": "only-debits-book", "entity": "Acct", "at": "anabasis.promises.ts:2:1",
+                   "holds": {"or": [{"cmp": [{"field": "kind"}, "=", "DEBIT"]},
+                                    {"cmp": [{"field": "bal"}, "=", 0]}]}}),
+        ],
+        vec![
+            process("Acct.debit", 1, vec![create("DEBIT", 2)]),
+            process("Acct.fee", 3, vec![create("FEE", 4)]),
+            process(
+                "Acct.book",
+                10,
+                vec![read_kind, throw_if(not_debit, 12), book],
+            ),
+        ],
+    ))
+    .expect("json");
+    value["entities"][0]["fields"] = json!([
+        {"name": "kind", "enum": "Kind", "values": ["DEBIT", "FEE"], "at": "prisma/schema.prisma:22:3"},
+        {"name": "bal", "at": "prisma/schema.prisma:21:3"},
+    ]);
+    serde_json::from_value::<Ir>(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// A non-status enum a promise names is tracked: creates set it, a test on
+/// a read and a filter of a write see it, and the promise reads it as a
+/// discriminator of its own row.
+#[test]
+fn an_enum_field_discriminates_the_rows_a_promise_constrains() {
+    let (_, guarded) = user_check(&ledger(true, true));
+    assert_eq!(verdict_of(&guarded, "debit-booked-once").0, Verdict::Holds);
+    assert_eq!(verdict_of(&guarded, "only-debits-book").0, Verdict::Holds);
+    // A race between the read and the increment books twice.
+    let (_, racy) = user_check(&ledger(false, true));
+    assert_eq!(
+        verdict_of(&racy, "debit-booked-once"),
+        (Verdict::Violated, vec![13])
+    );
+    assert_eq!(verdict_of(&racy, "only-debits-book").0, Verdict::Holds);
+    // Without the test on `kind` (an opaque condition, as before #36), a
+    // FEE row may be booked too.
+    let (_, blind) = user_check(&ledger(false, false));
+    assert_eq!(
+        verdict_of(&blind, "only-debits-book"),
+        (Verdict::Violated, vec![13])
+    );
+}
+
 // Promises about a step and about history (#43): one entity `Job`, QUEUED,
 // RUNNING, RETRY, CANCELLED, FAILED, DONE (terminal), with an `Int` field
 // `cancellations`. A promise with `"kind": "step"` names `{"field", "row":
@@ -2695,7 +2993,7 @@ fn step_job(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 7,
+        "ir": 8,
         "entities": [{
             "name": "Job",
             "status": {"field": "status", "enum": "JobStatus", "at": "prisma/schema.prisma:20:3"},

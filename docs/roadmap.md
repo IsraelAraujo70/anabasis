@@ -272,7 +272,7 @@ alarms with the same verdicts on everystate and TLC.
 
 Status: done. Corpus case 39 (`39-payment-honest-provider`) gives its
 verdicts on everystate and TLC and its traces conform on Postgres; the
-reader, the extractor (IR v5) and the model follow the declarations; each
+reader, the extractor (IR v6) and the model follow the declarations; each
 new rule has a hand-written-IR test in `tests/model.rs` seen failing with
 the rule mutated; how it is modeled is in
 [`model.md`](model.md#providers-and-declared-assumptions).
@@ -397,7 +397,7 @@ false alarms, and everystate and TLC agree on every model.
 
 #### Promises about a step and about history (#43)
 
-Status: done (IR v7; [how](model.md#steps-and-history)). Case 35 gives its
+Status: done (IR v8; [how](model.md#steps-and-history)). Case 35 gives its
 verdicts on everystate and TLC, and its scenario's traces conform to their
 own twin's models.
 
@@ -455,6 +455,69 @@ Acceptance:
   before it, a create is not a step, the history is the committed rows, a
   row nothing creates may have any past, `ever` nests, code the extractor
   cannot follow may pass through any row.
+
+#### Precision pack (#36)
+
+Status: done for compare-and-set, rows found only after a write,
+app-generated ids, mappers and enum discriminators (IR v7). Locks on a
+parent row wait for case `31-transfer-lock-parent` (#40).
+
+Each rule below turns correct code that anabasis reported as a false alarm
+(or havoc, or an error) into a precise model, and none may drop a behaviour
+the code has.
+
+| Case | Pattern | Before #36, on the fixed twin |
+|---|---|---|
+| `20-order-cas-webhook` | a write filtered by `status: current.status`, the status a read saw | filter dropped: every promise but `no-dead-state` violated |
+| `21-payment-provider-ref` | a webhook finds the row by `providerRef`, which only the request's last write sets | the lookup may hit before the write: PAID -> PROCESSING |
+| `22-order-uuidv7` | `id: uuidv7()` in the create's `data`, then `FOR UPDATE` by id | the id stops being generated: the lock may run before the row exists |
+| `23-order-mapper` | guards on `OrderMapper.toDomain(row)`, with the read in a variable or awaited inside the call | the read leaves the IR and the test is opaque; awaited inside the call, it becomes havoc |
+| `24-ledger-entry-type` | a promise that reads `type` (an enum that is not the status) as a discriminator | the promises file is an error |
+
+The parent-lock rule enters on `31-transfer-lock-parent`, which #40 writes;
+its count across rows stays #40's, as does the count of FEE rows in case 24.
+
+Done when:
+
+- **Compare-and-set.** A write whose `where` sets the status to a read's
+  status (`status: x.status`, also through `equals`) matches only while the
+  row still has the status that read saw; it is guarded for
+  `transition-is-guarded`, and for `no-stale-transition` it lands only on a
+  status the run's tests allowed. A read that may have found no row, or a
+  value that is not a read's status, keeps today's meaning (filter dropped).
+- **Set before found.** A unique field with no `@default` that no create
+  sets, and that no raw SQL or havoc may set, can name the tracked row only
+  after a committed write set it; until then a statement naming the row by
+  it misses. Any create, raw write or havoc that may set it removes the rule
+  for that field.
+- **App-generated ids.** A create whose `data` sets a unique field to a call
+  of a random id generator imported from a known package (`uuid`'s `v4` and
+  `v7`, `randomUUID` from `node:crypto` or `crypto`, `nanoid`, `ulid`,
+  `@paralleldrive/cuid2`'s `createId`), written in the `data` itself, keeps
+  the field in `generated`. Any other value (a variable, a time-based or
+  name-based UUID, a local helper) takes it off, as today.
+- **Mappers.** A plain function or static method with no database work
+  (`toDomain(row)`) is followed, so a field it copies keeps the read's
+  status and a guard on the mapped object is a guard on the read. A read
+  awaited inside the call's arguments is a read, not unawaited work. A
+  mapper that changes the field, or that the extractor cannot read, keeps
+  the value unknown.
+- **Parent locks.** `FOR UPDATE` on another model's row named through a
+  field of a read of the tracked row (`doc.folderId`) is the same lock for
+  every process that names it that way, and excludes them while held; a
+  parent named any other way protects nothing, as today.
+- **Enum discriminators.** A non-status enum field a promise names is
+  tracked: creates set it, reads and conditions test it (`===`, `!==`,
+  `includes`), a write's `where` may filter on it, and a write that sets it
+  is a step. A promise may compare it with a value of its enum.
+- Cases 20 to 24 give the verdicts of their `expected.toml` on everystate
+  and TLC with the same state counts, each with a hand-written
+  `expected-ir.json`; the extractor produces them; every fixed twin passes.
+- Each rule has a hand-written-IR test in `tests/model.rs` (sketched in phase
+  A, ignored until phase B) seen failing with the rule mutated, and an entry
+  in `tests/unrecognized.rs` for its fallback (a mapper that writes the
+  field, a generator the extractor does not know, a field a raw write sets).
+- Every scenario's traces conform to their own twin's models.
 
 #### Time and leases (#46)
 

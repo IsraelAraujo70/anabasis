@@ -1,0 +1,27 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum PaymentStatus {
+  CREATED
+  SUBMITTING
+  PROCESSING
+  PAID
+  FAILED
+}
+
+model Payment {
+  id          String        @id @default(uuid())
+  orderRef    String
+  amountCents Int
+  /// The provider's id for the charge: unknown until the provider answers.
+  providerRef String?       @unique
+  status      PaymentStatus @default(CREATED)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+}
