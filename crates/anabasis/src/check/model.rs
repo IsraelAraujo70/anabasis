@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     Callback, CmpOp, Cond, CreateStatus, Delivery, Entity, Expr, Ir, Isolation, Key, KeyPart,
-    LeaseKind, Loc, Lock, OnNoMatch, Op, PromiseKind, Provider, Related, Row, Rule, Term, To,
-    Update, UserPromise, Val, Where,
+    LeaseKind, Loc, Lock, OnConflict, OnNoMatch, Op, PromiseKind, Provider, Related, Row, Rule,
+    Term, To, Update, UserPromise, Val, Where,
 };
 
 /// The status of a row that does not exist (yet, or any more).
@@ -3398,12 +3398,15 @@ impl<'m> ProcCompiler<'m> {
                     entity,
                     set,
                     tags,
+                    on_conflict,
                     at,
                     via,
                     ..
                 } => {
                     // One step per counter of its rows (each through its own
-                    // foreign key), and one as a message.
+                    // foreign key), and one as a message. A create that may
+                    // skip a taken key (#41) counts in all of them or in none.
+                    let mut counted = Vec::new();
                     for (counter, named) in self.parent_named(entity, set) {
                         let kind = match counter {
                             Some(counter) => StmtKind::Child { counter },
@@ -3420,7 +3423,17 @@ impl<'m> ProcCompiler<'m> {
                             None => continue,
                         };
                         let node = Self::stmt(kind, at, via);
-                        out.extend(self.on_row(&named, assign, node, at));
+                        counted.extend(self.on_row(&named, assign, node, at));
+                    }
+                    if *on_conflict == OnConflict::Skip && !counted.is_empty() {
+                        out.push(SNode::If {
+                            cond: PCond::Opaque,
+                            at: at.clone(),
+                            then: counted,
+                            otherwise: vec![],
+                        });
+                    } else {
+                        out.extend(counted);
                     }
                 }
                 Op::Call {

@@ -551,6 +551,40 @@ A pass holds within the instance bound and the range of values, as for any
 promise. No row bound applies: the model counts related rows, it does not
 hold them, and a count is only bounded by the range.
 
+### Unique keys
+
+A unique key of the related rows (#41) is in the model when it is their
+foreign key alone (`@@unique([refundId])` or `refundId String @unique` on
+Credit): then a promise row has at most one of them. The model counts all
+of them on the promise row, a number like the terms' (every create adds 1,
+moves and havocs follow the rules above), and a create of one:
+
+- **finds its key taken** when that count is not 0: a `create` (or a
+  `createMany` without `skipDuplicates`) fails there, its run stops and its
+  transaction rolls back; a `createMany` with `skipDuplicates` inserts
+  nothing and goes on. Either way it adds to no number.
+- **sees the committed rows only**: not another run's uncommitted row
+  (Postgres makes the create wait, then fail or skip once the other
+  commits), and not its own pending ones (Postgres fails a second create of
+  the key in the same transaction). Leaving both out only adds behaviours
+  (both may land), so keyed creates in one transaction, or in concurrent
+  ones, may be a false alarm, never a false pass.
+
+Any other key, a composite one with the foreign key and more fields
+included, does not tell the model when it is taken: a create of a row with
+such a key may land whenever it runs. A failing create needs nothing more,
+since a run that stops at a statement is a run the model already has. A
+skip needs nothing more today either: the write standing for a related
+create may find no row and add nothing, as every write may, which is the
+skipped run (`tests/unique.rs` fails if that stops being so).
+
+Outside related rows, `skipDuplicates` needs nothing in a model of one
+row: a create there may already insert nothing and go on (its miss has no
+condition), which is the skipped run. An `upsert` is a create that skips
+on its own key: the row its `where` finds is updated instead. #45's plain
+counts of related rows do not read keys: a create that may skip counts in
+all of its counters or in none, and one that fails is a run that stops.
+
 ## A related row
 
 A write may filter on a row it relates to by a foreign key (`queue: {

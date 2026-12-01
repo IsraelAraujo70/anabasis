@@ -1,0 +1,27 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// A refund of a payment, as the provider accepted it.
+model Refund {
+  id               String   @id @default(uuid())
+  providerRefundId String   @unique
+  paymentId        String
+  amount           Int
+  credits          Credit[]
+  createdAt        DateTime @default(now())
+}
+
+/// Money given back to the customer's balance for a refund that succeeded.
+model Credit {
+  id               String   @id @default(uuid())
+  refundId         String
+  refund           Refund   @relation(fields: [refundId], references: [id])
+  amount           Int
+  createdAt        DateTime @default(now())
+}

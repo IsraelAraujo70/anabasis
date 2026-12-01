@@ -182,6 +182,8 @@ fn the_ir_carries_its_version() {
         // relation, a lock that throws.
         "33-job-queue-paused",
         "34-job-claim-parent-filter",
+        // 32: a related model's unique keys, a create that skips a taken key.
+        "32-refund-unique",
     ]
     .iter()
     .map(|c| {

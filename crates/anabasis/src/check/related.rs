@@ -25,8 +25,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    CmpOp, Cond, CreateStatus, Entity, Expr, FieldCmp, Ir, Isolation, Loc, NumField, OnNoMatch, Op,
-    RelatedRows, Row, Rule, Term, To, Update, UserPromise, Val, Where,
+    CmpOp, Cond, CreateStatus, Entity, Expr, FieldCmp, Ir, Isolation, Loc, NumField, OnConflict,
+    OnNoMatch, Op, RelatedRows, Row, Rule, Term, To, Update, UserPromise, Val, Where,
 };
 
 /// The IR, entity and promise a related-rows promise's model is built from.
@@ -56,6 +56,23 @@ pub fn lower(ir: &Ir, entity: &Entity, promise: &UserPromise) -> Lowered {
     for r in promise.related() {
         if !terms.contains(&r) {
             terms.push(r);
+        }
+    }
+    // A related model whose unique key is its foreign key alone holds at
+    // most one row per promise row: the model counts them all, so that a
+    // create can tell when the key is taken (#41).
+    let keyed: Vec<RelatedRows> = terms
+        .iter()
+        .filter(|t| {
+            ir.entities
+                .iter()
+                .any(|e| e.name == t.entity && e.keys.iter().any(|k| *k == [t.field.clone()]))
+        })
+        .map(|t| key_count(t))
+        .collect();
+    for k in &keyed {
+        if !terms.contains(&k) {
+            terms.push(k);
         }
     }
     let taken: BTreeSet<&str> = entity.fields.iter().map(|f| f.name.as_str()).collect();
@@ -141,6 +158,17 @@ pub fn lower(ir: &Ir, entity: &Entity, promise: &UserPromise) -> Lowered {
     }
 }
 
+/// All the rows of `term`'s model tied by its foreign key: what a unique key
+/// on that foreign key alone allows one of.
+fn key_count(term: &RelatedRows) -> RelatedRows {
+    RelatedRows {
+        entity: term.entity.clone(),
+        field: term.field.clone(),
+        filter: None,
+        of: None,
+    }
+}
+
 fn replace_terms(e: &Expr, numbers: &[Number<'_>]) -> Expr {
     let term = |t: &Term| match t {
         Term::Count { count: r } | Term::Sum { sum: r } => {
@@ -223,15 +251,17 @@ impl Lowerer<'_, '_> {
                 entity,
                 status,
                 set,
+                on_conflict,
                 at,
                 via,
                 ..
-            } if mine(entity) => self.create(entity, status, set, at, via, tx, out),
+            } if mine(entity) => self.create(entity, status, set, *on_conflict, at, via, tx, out),
             Op::Create {
                 entity,
                 status,
                 set,
                 tags,
+                on_conflict,
                 at,
                 via,
             } if *entity == self.parent.name => {
@@ -246,6 +276,7 @@ impl Lowerer<'_, '_> {
                     status: status.clone(),
                     set: rename_vals(set, &self.renamed),
                     tags: tags.clone(),
+                    on_conflict: *on_conflict,
                     at: at.clone(),
                     via: via.clone(),
                 });
@@ -455,6 +486,7 @@ impl Lowerer<'_, '_> {
         child: &str,
         status: &CreateStatus,
         set: &BTreeMap<String, Val>,
+        on_conflict: OnConflict,
         at: &Loc,
         via: &[Loc],
         _tx: &[Isolation],
@@ -501,7 +533,66 @@ impl Lowerer<'_, '_> {
             }
         }
         let row = self.parent_row(child, set.get(link).map(|v| self.val(v)).as_ref());
-        self.push_writes(row, sure, maybe, Vec::new(), None, at, via, out);
+        let key = key_count(numbers[0].term);
+        let keyed_on_link = entity.keys.iter().any(|k| *k == [link.clone()]);
+        let mut ops = Vec::new();
+        self.push_writes(row, sure, maybe, Vec::new(), None, at, via, &mut ops);
+        // A unique key of the new row (#41). On its foreign key alone, the
+        // promise row's count of them says whether it is taken: the create
+        // fails or skips when it is not 0, and adds nothing then. It sees
+        // the committed count only: another run's uncommitted row (Postgres
+        // waits, then fails or skips) and its own pending one (Postgres
+        // fails a second create in the transaction) would only remove
+        // behaviours, so leaving them out keeps the contract.
+        let count = self
+            .numbers
+            .iter()
+            .find(|n| keyed_on_link && *n.term == key)
+            .map(|n| n.field.clone());
+        if let Some(count) = count {
+            let bind = format!("unique_{}_{}", at.line, at.column);
+            let mut ops = ops.into_iter();
+            let mut first = ops.next().expect("a create adds 1 to the count of its key");
+            let Op::Write {
+                matches,
+                on_no_match,
+                bind: b,
+                ..
+            } = &mut first
+            else {
+                unreachable!("the first statement of a create is its write")
+            };
+            matches.push(FieldCmp {
+                field: count,
+                op: CmpOp::Eq,
+                value: Val::Int(0),
+            });
+            *on_no_match = match on_conflict {
+                OnConflict::Throw => OnNoMatch::Throw,
+                OnConflict::Skip => OnNoMatch::Noop,
+            };
+            *b = Some(bind.clone());
+            out.push(first);
+            let rest: Vec<Op> = ops.collect();
+            if !rest.is_empty() {
+                out.push(Op::If {
+                    cond: Cond::Matched(bind),
+                    at: at.clone(),
+                    via: via.to_vec(),
+                    then: rest,
+                    otherwise: Vec::new(),
+                });
+            }
+        } else {
+            // No key the count stands for. A create that fails on another
+            // key stops its run, a run the model already has. One that skips
+            // on another key inserts nothing and goes on: the write standing
+            // for it may already find no row and add nothing (as every
+            // write may), which is that run. Should that write stop missing
+            // where its row is known, a skip needs its own branch here
+            // (`tests/unique.rs` fails then).
+            out.extend(ops);
+        }
     }
 
     /// A write of the parent row standing for a statement on related rows,
