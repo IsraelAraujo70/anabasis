@@ -1285,6 +1285,39 @@ IR's size. What still grows past linear: about twice what follows per such
 enough for `check` to finish, 9728cb3 and #111 give the same verdicts; from
 four such methods on one entity both are `too-large` (#113).
 
+#111's form still copied what follows a `try` with a `return` into the runs
+that take its catch and the ones that do not: twice per such `try` in a
+row, multiplied through every callee inlined in a `try` (#115). IR v15
+writes those joins once (`block`/`leave`). The `performance` job also runs
+`catch-stress.py --project consumer`: `extract` on the project of
+`consumer-project.py` (6 queue consumers on an abstract base whose
+`consume` has an outer and an inner `try` and a transaction callback that
+returns early, each running a check runner of 4 `try` blocks whose middle
+ones inline a scorer of 3 more, catches that defer, retry and dead-letter
+through more `try` blocks), under 20 s and 500 MB, with one process per
+consumer and nothing not covered. Release builds, 6 rounds interleaved on
+one core (`taskset`), 3 GB address-space cap, 8 vCPU sandbox shared with
+other work (load 2.5 to 12; every side saw it), peak resident size:
+
+| Project | Build | Time | Peak | IR |
+|---|---|---|---|---|
+| consumer, 6 (the gate) | 2007970 | aborts at the cap, 6 of 6 (12–21 s) | 2.87 GB when it aborts | none |
+| consumer, 6 (the gate) | #115 | 0.06 s (0.04–0.14) | 19 MB (19–20) | 3.96 MB |
+| consumer, 1 | 2007970 | 4.07 s (3.88–4.20) | 1371 MB | 857 MB |
+| consumer, 1 | #115 | 0.01 s (0.00–0.01) | 11 MB | 0.66 MB |
+| catch (#111's gate) | 2007970 | 2.02 s (1.69–2.35) | 461 MB | 239 MB |
+| catch (#111's gate) | #115 | 0.50 s (0.33–0.78) | 89 MB | 21.5 MB |
+
+Bound by one core, and the time and memory follow the IR's size (the
+whole-IR passes and its serialization): what moved them is the IR, 1,300
+times smaller on one consumer and 11 times on #111's project. The IR now
+grows linearly with each `try`'s throw points, an inlined callee's
+included, and with the depth of nesting times them (`extract::ops`
+tests). On small generated projects where 2007970's `check` finishes, the
+verdicts and findings are the same and the models have fewer states (code
+copied into each path was a different place in the model); one that was
+`too-large` on 2007970 now finishes. #113 stays open for larger ones.
+
 ## Declared scope
 
 A real backend has hundreds of entry points. A promise is often meant for a
