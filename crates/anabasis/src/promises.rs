@@ -31,7 +31,8 @@ pub const FILE: &str = "anabasis.promises.ts";
 /// The declarations of `promise`, `step`, `ever` and `cut`, written by `anabasis init`.
 pub const DECLARATIONS_FILE: &str = "anabasis.d.ts";
 
-const RELATION_SHAPE: &str = "name the relations a promise reads through as `promise<Job & { queue: Queue }>(...)`";
+const RELATION_SHAPE: &str =
+    "name the relations a promise reads through as `promise<Job & { queue: Queue }>(...)`";
 
 /// What `anabasis init` writes to `anabasis.d.ts`.
 pub const DECLARATIONS: &str = r#"// Written by `anabasis init`; anabasis owns this file and rewrites it.
@@ -704,7 +705,10 @@ impl<'a> Reader<'_, 'a> {
         let mut through = Vec::new();
         let ty = match call.type_arguments.as_deref().map(|t| t.params.as_slice()) {
             Some([TSType::TSIntersectionType(i)]) => match i.types.as_slice() {
-                [first @ TSType::TSTypeReference(_), TSType::TSTypeLiteral(lit)] => {
+                [
+                    first @ TSType::TSTypeReference(_),
+                    TSType::TSTypeLiteral(lit),
+                ] => {
                     for member in &lit.members {
                         let oxc_ast::ast::TSSignature::TSPropertySignature(p) = member else {
                             return Err(self.error(lit.span, RELATION_SHAPE));

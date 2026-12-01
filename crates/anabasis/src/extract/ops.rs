@@ -157,9 +157,9 @@ impl ICond {
     pub fn binds(&self, out: &mut Vec<BindId>) {
         match self {
             ICond::Opaque => {}
-            ICond::Status { bind, .. }
-            | ICond::Matched(bind)
-            | ICond::Some { list: bind, .. } => out.push(*bind),
+            ICond::Status { bind, .. } | ICond::Matched(bind) | ICond::Some { list: bind, .. } => {
+                out.push(*bind)
+            }
             ICond::Elapsed { stamp: name, .. } | ICond::Outcome { value: name, .. } => {
                 if let Root::Bind(b) = name.root {
                     out.push(b);

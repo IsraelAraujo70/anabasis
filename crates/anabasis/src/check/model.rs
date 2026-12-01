@@ -957,8 +957,8 @@ fn compile_with(
     let has_inputs = procs
         .iter()
         .any(|p| p.fields.iter().any(|f| f.kind == FieldKind::Input));
-    let starts_absent = stmts()
-        .any(|s| !s.parent && matches!(s.kind, StmtKind::Create { .. } | StmtKind::Havoc));
+    let starts_absent =
+        stmts().any(|s| !s.parent && matches!(s.kind, StmtKind::Create { .. } | StmtKind::Havoc));
     let used: BTreeSet<usize> = stmts().filter_map(|s| s.needs_set).collect();
     // Only the fields some statement finds the row by are kept; renumber.
     let renumber: BTreeMap<usize, usize> = used.iter().enumerate().map(|(n, o)| (*o, n)).collect();
@@ -3517,7 +3517,9 @@ impl<'m> ProcCompiler<'m> {
             StmtKind::Read { throws, .. } | StmtKind::Write { throws, .. } => {
                 vec![(Outcome::Hit, false), (Outcome::Miss, *throws)]
             }
-            StmtKind::LockRow { throws, .. } => vec![(Outcome::Locked, false), (Outcome::Miss, *throws)],
+            StmtKind::LockRow { throws, .. } => {
+                vec![(Outcome::Locked, false), (Outcome::Miss, *throws)]
+            }
             StmtKind::LockVal { sure: false, .. } => {
                 vec![(Outcome::Locked, false), (Outcome::Miss, false)]
             }

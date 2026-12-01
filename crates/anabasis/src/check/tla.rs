@@ -945,7 +945,9 @@ fn spec_with(model: &Model, observe: bool) -> String {
     };
     // The related row's value, when the model holds it: `par` takes `p`.
     let with_par = |rows: String, p: &str| match &model.parent {
-        Some(_) => format!("{{[x \\in Rows |-> IF x = {PAR} THEN q ELSE j[x]] : j \\in {rows}, q \\in {p}}}"),
+        Some(_) => format!(
+            "{{[x \\in Rows |-> IF x = {PAR} THEN q ELSE j[x]] : j \\in {rows}, q \\in {p}}}"
+        ),
         None => rows,
     };
     let row_set = |v: &str| {
@@ -968,12 +970,18 @@ fn spec_with(model: &Model, observe: bool) -> String {
         match &model.parent {
             Some(_) => init.push(format!(
                 "status \\in {}",
-                with_par(format!("{{[x \\in Slots |-> {}]}}", string(ABSENT)), &par_start)
+                with_par(
+                    format!("{{[x \\in Slots |-> {}]}}", string(ABSENT)),
+                    &par_start
+                )
             )),
             None => init.push(format!("status = {}", per_row(&string(ABSENT)))),
         }
     } else {
-        init.push(format!("status \\in {}", with_par(row_set("States"), &par_start)));
+        init.push(format!(
+            "status \\in {}",
+            with_par(row_set("States"), &par_start)
+        ));
     }
     if has_vals(model) {
         if model.starts_absent && !observe {
@@ -2397,7 +2405,14 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 s.set_local(&[(f.clone(), string(NO_ROW))]);
             }
         }
-        (StmtKind::ReadMany { field, filter, exact }, Outcome::Miss) => {
+        (
+            StmtKind::ReadMany {
+                field,
+                filter,
+                exact,
+            },
+            Outcome::Miss,
+        ) => {
             if *exact {
                 // It leaves the tracked row out only when it does not match.
                 let v = s.view_at(model, Some("x"));
@@ -2785,10 +2800,7 @@ fn bulk_write(
     if in_tx {
         s.rl = s.bind(
             "rl",
-            format!(
-                "[x \\in Rows |-> IF x \\in {hit} THEN me ELSE {}[x]]",
-                s.rl
-            ),
+            format!("[x \\in Rows |-> IF x \\in {hit} THEN me ELSE {}[x]]", s.rl),
         );
     } else if model.has_tx {
         // Only the rows it wrote commit: another row may hold another

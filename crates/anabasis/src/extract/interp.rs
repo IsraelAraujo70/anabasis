@@ -2668,7 +2668,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if self.value_reaches_db(&Value::Func(f.clone())) {
             return None;
         }
-        let element = self.new_bind(BindKind::Element, Some(entity), Some("each".into()), Some(list));
+        let element = self.new_bind(
+            BindKind::Element,
+            Some(entity),
+            Some("each".into()),
+            Some(list),
+        );
         let row = Value::Row(Rc::new(RowVal {
             bind: element,
             entity,

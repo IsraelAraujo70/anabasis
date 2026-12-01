@@ -40,13 +40,20 @@ fn run(ir: &Ir, checker: Checker) -> Report {
 fn verdict(ir: &Ir) -> (Verdict, Vec<u32>) {
     let summary = |r: &Report| {
         let p = r.promises.first().expect("one user promise");
-        (p.verdict, p.findings.iter().map(|f| f.at.line).collect::<Vec<_>>(), p.states)
+        (
+            p.verdict,
+            p.findings.iter().map(|f| f.at.line).collect::<Vec<_>>(),
+            p.states,
+        )
     };
     let report = summary(&run(ir, Checker::everystate()));
     match Checker::tlc() {
         Ok(tlc) => {
             let reference = summary(&run(ir, tlc));
-            assert_eq!(reference, report, "TLC (left) and everystate (right) disagree");
+            assert_eq!(
+                reference, report,
+                "TLC (left) and everystate (right) disagree"
+            );
         }
         Err(e) if std::env::var_os("ANABASIS_REQUIRE_TLC").is_some() => panic!("{e:?}"),
         Err(_) => {}
@@ -118,7 +125,8 @@ fn claim_job(related: Value, line: u32) -> Value {
 }
 
 fn create_queue(counted: bool) -> Value {
-    let mut c = json!({"op": "create", "entity": "Queue", "status": {"default": true}, "at": at(1)});
+    let mut c =
+        json!({"op": "create", "entity": "Queue", "status": {"default": true}, "at": at(1)});
     if counted {
         c["set"] = json!({"running": 0});
     }
@@ -126,8 +134,14 @@ fn create_queue(counted: bool) -> Value {
 }
 
 fn resume() -> Value {
-    process("resume", 60, vec![json!({"op": "write", "entity": "Queue", "row": {"id": "queueId"},
-        "where": {"in": ["PAUSED"]}, "to": "ACTIVE", "on_no_match": "noop", "at": at(60)})])
+    process(
+        "resume",
+        60,
+        vec![
+            json!({"op": "write", "entity": "Queue", "row": {"id": "queueId"},
+        "where": {"in": ["PAUSED"]}, "to": "ACTIVE", "on_no_match": "noop", "at": at(60)}),
+        ],
+    )
 }
 
 // --- A write of another entity filtering on the tracked row (case 33) -----
@@ -155,15 +169,23 @@ fn counted_claim(related: Value, count_first: bool) -> Value {
 }
 
 fn counted_processes(claim: Value) -> Vec<Value> {
-    let pause = process("pause", 20, vec![json!({"op": "write", "entity": "Queue",
+    let pause = process(
+        "pause",
+        20,
+        vec![json!({"op": "write", "entity": "Queue",
         "row": {"id": "queueId"}, "where": {"in": ["ACTIVE"]},
         "match": [{"field": "running", "op": "=", "value": 0}], "to": "PAUSED",
-        "on_no_match": "noop", "at": at(20)})]);
+        "on_no_match": "noop", "at": at(20)})],
+    );
     // A gauge that never goes below zero: the jobs it counts are not in
     // this model.
-    let finish = process("finish", 50, vec![json!({"op": "write", "entity": "Queue",
+    let finish = process(
+        "finish",
+        50,
+        vec![json!({"op": "write", "entity": "Queue",
         "row": {"id": "queueId"}, "where": "any", "match": [{"field": "running", "op": ">", "value": 0}],
-        "set": {"running": {"sub": 1}}, "on_no_match": "noop", "at": at(50)})]);
+        "set": {"running": {"sub": 1}}, "on_no_match": "noop", "at": at(50)})],
+    );
     vec![create_queue(true), pause, resume(), claim, finish]
 }
 
@@ -172,9 +194,17 @@ fn counted_processes(claim: Value) -> Vec<Value> {
 /// the filter read as opaque) the paused queue counts a run.
 #[test]
 fn a_write_of_another_entity_matches_only_while_the_related_row_passes() {
-    let with = queues(true, runs_nothing(), counted_processes(counted_claim(active_queue(), true)));
+    let with = queues(
+        true,
+        runs_nothing(),
+        counted_processes(counted_claim(active_queue(), true)),
+    );
     assert_eq!(verdict(&with), (Verdict::Holds, vec![]));
-    let without = queues(true, runs_nothing(), counted_processes(counted_claim(json!([]), true)));
+    let without = queues(
+        true,
+        runs_nothing(),
+        counted_processes(counted_claim(json!([]), true)),
+    );
     assert_eq!(verdict(&without), (Verdict::Violated, vec![40]));
 }
 
@@ -183,7 +213,11 @@ fn a_write_of_another_entity_matches_only_while_the_related_row_passes() {
 /// ACTIVE queue races with the pause, which commits in between.
 #[test]
 fn a_relation_filter_reads_the_related_row_without_locking_it() {
-    let late = queues(true, runs_nothing(), counted_processes(counted_claim(active_queue(), false)));
+    let late = queues(
+        true,
+        runs_nothing(),
+        counted_processes(counted_claim(active_queue(), false)),
+    );
     assert_eq!(verdict(&late), (Verdict::Violated, vec![40]));
 }
 
@@ -208,8 +242,10 @@ fn pause(checks: bool, exact: bool) -> Value {
                "bind": "jobs", "at": at(24)}),
     ];
     if checks {
-        body.push(json!({"op": "if", "cond": {"some": "jobs", "in": ["RUNNING"]}, "at": at(25),
-                         "then": [{"op": "throw", "at": at(26)}]}));
+        body.push(
+            json!({"op": "if", "cond": {"some": "jobs", "in": ["RUNNING"]}, "at": at(25),
+                         "then": [{"op": "throw", "at": at(26)}]}),
+        );
     }
     process("pause", 20, vec![tx(20, body)])
 }
@@ -219,18 +255,29 @@ fn pause(checks: bool, exact: bool) -> Value {
 fn locked_claim(related: Value, locks: bool, throws: bool) -> Value {
     let mut body = vec![claim_job(related, 41), throw_unless("claimed", 42)];
     if locks {
-        body.insert(0, json!({"op": "lock", "kind": "row", "entity": "Queue", "row": {"id": "queueId"},
-                              "throws": throws, "at": at(40)}));
+        body.insert(
+            0,
+            json!({"op": "lock", "kind": "row", "entity": "Queue", "row": {"id": "queueId"},
+                              "throws": throws, "at": at(40)}),
+        );
     }
     process("claim", 39, vec![tx(39, body)])
 }
 
 fn related_processes(pause: Value, claim: Value) -> Vec<Value> {
-    let enqueue = process("enqueue", 10, vec![json!({"op": "create", "entity": "Job",
-        "status": {"default": true}, "set": {"queueId": "queueId"}, "at": at(10)})]);
-    let finish = process("finish", 50, vec![json!({"op": "write", "entity": "Job",
+    let enqueue = process(
+        "enqueue",
+        10,
+        vec![json!({"op": "create", "entity": "Job",
+        "status": {"default": true}, "set": {"queueId": "queueId"}, "at": at(10)})],
+    );
+    let finish = process(
+        "finish",
+        50,
+        vec![json!({"op": "write", "entity": "Job",
         "row": {"id": "jobId"}, "where": {"in": ["RUNNING"]}, "to": "DONE", "on_no_match": "noop",
-        "at": at(50)})]);
+        "at": at(50)})],
+    );
     vec![create_queue(false), pause, resume(), enqueue, claim, finish]
 }
 
@@ -239,11 +286,17 @@ fn related_processes(pause: Value, claim: Value) -> Vec<Value> {
 /// queue; one that does not ask does.
 #[test]
 fn a_promise_reads_the_status_of_the_related_row() {
-    let fixed = queues(false, no_job_runs_paused(),
-        related_processes(pause(true, true), locked_claim(active_queue(), true, true)));
+    let fixed = queues(
+        false,
+        no_job_runs_paused(),
+        related_processes(pause(true, true), locked_claim(active_queue(), true, true)),
+    );
     assert_eq!(verdict(&fixed), (Verdict::Holds, vec![]));
-    let buggy = queues(false, no_job_runs_paused(),
-        related_processes(pause(true, true), locked_claim(json!([]), true, true)));
+    let buggy = queues(
+        false,
+        no_job_runs_paused(),
+        related_processes(pause(true, true), locked_claim(json!([]), true, true)),
+    );
     assert_eq!(verdict(&buggy), (Verdict::Violated, vec![41]));
 }
 
@@ -251,8 +304,11 @@ fn a_promise_reads_the_status_of_the_related_row() {
 /// look at the jobs both pass, and both commit: a write skew.
 #[test]
 fn a_relation_filter_without_the_related_rows_lock_is_a_write_skew() {
-    let skew = queues(false, no_job_runs_paused(),
-        related_processes(pause(true, true), locked_claim(active_queue(), false, true)));
+    let skew = queues(
+        false,
+        no_job_runs_paused(),
+        related_processes(pause(true, true), locked_claim(active_queue(), false, true)),
+    );
     assert_eq!(verdict(&skew), (Verdict::Violated, vec![41]));
 }
 
@@ -261,14 +317,23 @@ fn a_relation_filter_without_the_related_rows_lock_is_a_write_skew() {
 /// it may miss it, and the pause lands on a running job.
 #[test]
 fn an_exact_list_of_the_related_rows_children_holds_the_tracked_row() {
-    let exact = queues(false, no_job_runs_paused(),
-        related_processes(pause(true, true), locked_claim(active_queue(), true, true)));
+    let exact = queues(
+        false,
+        no_job_runs_paused(),
+        related_processes(pause(true, true), locked_claim(active_queue(), true, true)),
+    );
     assert_eq!(verdict(&exact), (Verdict::Holds, vec![]));
-    let inexact = queues(false, no_job_runs_paused(),
-        related_processes(pause(true, false), locked_claim(active_queue(), true, true)));
+    let inexact = queues(
+        false,
+        no_job_runs_paused(),
+        related_processes(pause(true, false), locked_claim(active_queue(), true, true)),
+    );
     assert_eq!(verdict(&inexact), (Verdict::Violated, vec![24]));
-    let unchecked = queues(false, no_job_runs_paused(),
-        related_processes(pause(false, true), locked_claim(active_queue(), true, true)));
+    let unchecked = queues(
+        false,
+        no_job_runs_paused(),
+        related_processes(pause(false, true), locked_claim(active_queue(), true, true)),
+    );
     assert_eq!(verdict(&unchecked), (Verdict::Violated, vec![24]));
 }
 
@@ -282,13 +347,24 @@ fn an_exact_list_of_the_related_rows_children_holds_the_tracked_row() {
 fn a_row_is_made_only_once_its_related_row_exists() {
     let read_job = json!({"op": "read", "entity": "Job", "row": {"id": "jobId"}, "where": "any",
                           "bind": "job", "on_no_match": "throw", "at": at(38)});
-    let claim = process("claim", 37, vec![tx(37, vec![
-        read_job,
-        json!({"op": "lock", "kind": "row", "entity": "Queue", "row": {"id": "queueId"}, "at": at(40)}),
-        claim_job(active_queue(), 41),
-        throw_unless("claimed", 42),
-    ])]);
-    let fk = queues(false, no_job_runs_paused(), related_processes(pause(true, true), claim));
+    let claim = process(
+        "claim",
+        37,
+        vec![tx(
+            37,
+            vec![
+                read_job,
+                json!({"op": "lock", "kind": "row", "entity": "Queue", "row": {"id": "queueId"}, "at": at(40)}),
+                claim_job(active_queue(), 41),
+                throw_unless("claimed", 42),
+            ],
+        )],
+    );
+    let fk = queues(
+        false,
+        no_job_runs_paused(),
+        related_processes(pause(true, true), claim),
+    );
     assert_eq!(verdict(&fk), (Verdict::Holds, vec![]));
 }
 
@@ -301,8 +377,11 @@ fn a_filter_through_another_foreign_key_reads_another_row() {
         {"entity": "Queue", "fk": "queueId", "row": {"id": "queueId"}, "where": "any"},
         {"entity": "Queue", "fk": "originId", "row": {"id": "?"}, "where": {"in": ["ACTIVE"]}},
     ]);
-    let other = queues(false, no_job_runs_paused(),
-        related_processes(pause(true, true), locked_claim(related, true, true)));
+    let other = queues(
+        false,
+        no_job_runs_paused(),
+        related_processes(pause(true, true), locked_claim(related, true, true)),
+    );
     assert_eq!(verdict(&other), (Verdict::Violated, vec![41]));
 }
 
@@ -404,10 +483,13 @@ fn the_fixed_twins_hold() {
 #[test]
 fn counting_the_run_after_the_claim_races_with_the_pause() {
     let v = verdict_after(Q33, P33, "rel-33-late-count", |d| {
-        let count =
-            "      await tx.queue.update({ where: { id: queueId }, data: { running: { increment: 1 } } });\n";
+        let count = "      await tx.queue.update({ where: { id: queueId }, data: { running: { increment: 1 } } });\n";
         edit(&d.join(SERVICE), count, "");
-        edit(&d.join(SERVICE), "      return claimed;\n    });\n  }\n\n  finish", &format!("{count}      return claimed;\n    }});\n  }}\n\n  finish"));
+        edit(
+            &d.join(SERVICE),
+            "      return claimed;\n    });\n  }\n\n  finish",
+            &format!("{count}      return claimed;\n    }});\n  }}\n\n  finish"),
+        );
     });
     assert_eq!(v, "violated");
 }
@@ -417,7 +499,11 @@ fn counting_the_run_after_the_claim_races_with_the_pause() {
 #[test]
 fn is_not_is_no_filter_for_an_active_queue() {
     let v = verdict_after(Q33, P33, "rel-33-is-not", |d| {
-        edit(&d.join(SERVICE), FILTER, "status: JobStatus.PENDING, queue: { isNot: { status: QueueStatus.ACTIVE } } },");
+        edit(
+            &d.join(SERVICE),
+            FILTER,
+            "status: JobStatus.PENDING, queue: { isNot: { status: QueueStatus.ACTIVE } } },",
+        );
     });
     assert_eq!(v, "violated");
 }
@@ -426,7 +512,11 @@ fn is_not_is_no_filter_for_an_active_queue() {
 #[test]
 fn is_is_the_filter_on_the_related_row() {
     let v = verdict_after(Q33, P33, "rel-33-is", |d| {
-        edit(&d.join(SERVICE), FILTER, "status: JobStatus.PENDING, queue: { is: { status: QueueStatus.ACTIVE } } },");
+        edit(
+            &d.join(SERVICE),
+            FILTER,
+            "status: JobStatus.PENDING, queue: { is: { status: QueueStatus.ACTIVE } } },",
+        );
     });
     assert_eq!(v, "holds");
 }
@@ -436,7 +526,11 @@ fn is_is_the_filter_on_the_related_row() {
 #[test]
 fn a_filter_a_paused_queue_passes_keeps_nothing_out() {
     let v = verdict_after(Q33, P33, "rel-33-not-in", |d| {
-        edit(&d.join(SERVICE), FILTER, "status: JobStatus.PENDING, queue: { status: { not: QueueStatus.ACTIVE } } },");
+        edit(
+            &d.join(SERVICE),
+            FILTER,
+            "status: JobStatus.PENDING, queue: { status: { not: QueueStatus.ACTIVE } } },",
+        );
     });
     assert_eq!(v, "violated");
 }
@@ -458,7 +552,11 @@ fn a_claim_without_the_queues_lock_races_with_the_pause() {
 #[test]
 fn a_pause_that_counts_other_jobs_misses_the_running_one() {
     let v = verdict_after(Q34, P34, "rel-34-pending", |d| {
-        edit(&d.join(SERVICE), "job.status === JobStatus.RUNNING", "job.status === JobStatus.PENDING");
+        edit(
+            &d.join(SERVICE),
+            "job.status === JobStatus.RUNNING",
+            "job.status === JobStatus.PENDING",
+        );
     });
     assert_eq!(v, "violated");
 }
@@ -480,7 +578,11 @@ fn every_is_not_some() {
 #[test]
 fn a_list_cut_by_take_may_miss_the_running_job() {
     let v = verdict_after(Q34, P34, "rel-34-take", |d| {
-        edit(&d.join(SERVICE), "{ where: { queueId }, select: { status: true } }", "{ where: { queueId }, select: { status: true }, take: 10 }");
+        edit(
+            &d.join(SERVICE),
+            "{ where: { queueId }, select: { status: true } }",
+            "{ where: { queueId }, select: { status: true }, take: 10 }",
+        );
     });
     assert_eq!(v, "violated");
 }
@@ -518,8 +620,16 @@ fn a_filter_through_another_relation_is_not_on_the_related_row() {
             "  jobs        Job[]",
             "  jobs        Job[]       @relation(\"queue\")\n  origins     Job[]       @relation(\"origin\")",
         );
-        edit(&d.join(SERVICE), "data: { queueId, payload }", "data: { queueId, originId: queueId, payload }");
-        edit(&d.join(SERVICE), FILTER, "status: JobStatus.PENDING, origin: { status: QueueStatus.ACTIVE } },");
+        edit(
+            &d.join(SERVICE),
+            "data: { queueId, payload }",
+            "data: { queueId, originId: queueId, payload }",
+        );
+        edit(
+            &d.join(SERVICE),
+            FILTER,
+            "status: JobStatus.PENDING, origin: { status: QueueStatus.ACTIVE } },",
+        );
     });
     assert_eq!(v, "violated");
 }
@@ -549,10 +659,17 @@ fn an_update_that_sets_nothing_locks_nothing() {
     for (name, data) in [
         ("rel-34-empty", "{}"),
         ("rel-34-undefined", "{ lastClaimAt: undefined }"),
-        ("rel-34-set-undefined", "{ lastClaimAt: { set: undefined } }"),
+        (
+            "rel-34-set-undefined",
+            "{ lastClaimAt: { set: undefined } }",
+        ),
     ] {
         let v = verdict_after(Q34, P34, name, |d| {
-            edit(&d.join(SERVICE), "data: { lastClaimAt: new Date() }", &format!("data: {data}"));
+            edit(
+                &d.join(SERVICE),
+                "data: { lastClaimAt: new Date() }",
+                &format!("data: {data}"),
+            );
         });
         assert_eq!(v, "violated", "{name}");
     }
