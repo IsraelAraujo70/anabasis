@@ -313,8 +313,9 @@ contract, in [`model.md`](model.md#refinement).
 - A user-promise violation that only an uncommitted value outside the
   followed range raised is refined: the range computed values are followed
   in widens (inputs and other chosen values keep theirs) and the promise is
-  checked again, at most `MAX_REFINEMENTS` (3) times; past that, the
-  violation is reported as before, with a note.
+  checked again, at most `MAX_REFINEMENTS` (3) times. A refined verdict is
+  kept only from a model that stopped at no value; otherwise the unrefined
+  verdict is reported, with a note.
 - The report lists every refinement (range before and after, the
   statements that asked for it), in text and JSON.
 - `docs/model.md` states the soundness argument: refinement removes only
@@ -326,10 +327,13 @@ contract, in [`model.md`](model.md#refinement).
   committed, then undone by a second write) stays violated at the same
   line. Both reproduce on Postgres, and their traces conform.
 - `tests/model.rs`, hand-written IR: a value followed to its rollback (and
-  the non-transactional twin untouched), a value followed to its commit
-  (the violation moves to the commit), and the limit. Each was seen
-  failing with the rule mutated: no refinement, refining every violation,
-  the followed range ignored, inputs widened with it, the limit off by one.
+  the non-transactional twin untouched),
+  a refined round that still stops (the unrefined verdict stands), the
+  cross-review's case (a stop on a value that keeps the promise must not
+  hide a later commit), and the limit. Each was seen failing with the rule
+  mutated: no refinement, refining every violation, the followed range
+  ignored, inputs widened with it, the limit off by one, keeping a round
+  that stopped.
 - Same verdicts and state counts on everystate and TLC.
 - Not in #24: reintroducing a filter the IR dropped. The IR does not keep
   those filters; once it does (#28, #42), that refinement needs its own

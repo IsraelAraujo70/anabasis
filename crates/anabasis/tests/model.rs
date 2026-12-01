@@ -1227,12 +1227,13 @@ fn refinements(report: &Report, name: &str) -> Vec<Round> {
         .collect()
 }
 
-/// A debit of 5 from 0 leaves -5 uncommitted, outside the range -2..6. The
-/// model used to stop there and assume the run commits it (a violation at
-/// line 12). Refinement follows the run further: it adds 1 and commits -4,
-/// which breaks the promise at line 13, where the commit is folded.
+/// A debit of 5 from 0 leaves -5 uncommitted, outside the range -2..6: a
+/// violation at line 12 that only that value raised. Every refined round
+/// still stops somewhere (a debit that misses and a credit that lands grow
+/// the balance without end), and a stop could hide what the run does next,
+/// so no refined verdict is kept: the unrefined one stands, with a note.
 #[test]
-fn an_uncommitted_value_past_the_range_is_followed_to_its_commit() {
+fn a_refined_model_that_still_stops_keeps_the_unrefined_verdict() {
     let ir = acct(
         vec![floor("bal-floor", 0)],
         vec![
@@ -1254,14 +1255,71 @@ fn an_uncommitted_value_past_the_range_is_followed_to_its_commit() {
     let (report, s) = user_check(&ir);
     assert_eq!(
         verdict_of(&s, "bal-floor"),
-        (Verdict::Violated, vec![13]),
+        (Verdict::Violated, vec![12, 13]),
         "{}",
         check::report::render(&report)
     );
-    assert_eq!(
-        refinements(&report, "bal-floor"),
-        vec![((-2, 6), (-10, 14), vec![12])]
+    assert_eq!(refinements(&report, "bal-floor"), vec![]);
+    let notes = &report.promises[0].notes;
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(&at(12)) && n.contains("unrefined verdict")),
+        "{notes:?}"
     );
+}
+
+/// From the cross-review: from 5, a top-up of 6 leaves 11 uncommitted,
+/// outside -2..6, a violation only that value raised. A refined round
+/// follows the 11, then stops at -989, which keeps the promise, so it
+/// raises no violation; but the run goes on to commit 11. Keeping that
+/// round's verdict would be a false pass. A round that stops anywhere is
+/// not kept.
+#[test]
+fn a_refined_round_that_stops_on_a_value_keeping_the_promise_is_not_kept() {
+    let ir = acct(
+        vec![ceiling("bal-limit", 5)],
+        vec![
+            process(
+                "Acct.open",
+                1,
+                vec![
+                    throw_if(
+                        json!({"or": [cmp(json!("body.bal"), "<=", json!(0)),
+                                      cmp(json!("body.bal"), ">", json!(5))]}),
+                        2,
+                    ),
+                    acct_create(json!("body.bal"), 4),
+                ],
+            ),
+            process(
+                "Acct.reserve",
+                10,
+                vec![
+                    throw_if(cmp(json!("body.amt"), "<=", json!(0)), 11),
+                    tx(
+                        "read_committed",
+                        12,
+                        vec![
+                            acct_write(json!("any"), json!([]), json!({"add": "body.amt"}), 13),
+                            acct_write(json!("any"), json!([]), json!({"sub": 1000}), 14),
+                            acct_write(json!("any"), json!([]), json!({"add": 1000}), 15),
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    let (verdict, lines) = verdict_of(&s, "bal-limit");
+    assert_eq!(
+        verdict,
+        Verdict::Violated,
+        "{}",
+        check::report::render(&report)
+    );
+    assert!(lines.contains(&13), "{lines:?}");
+    assert_eq!(refinements(&report, "bal-limit"), vec![]);
 }
 
 /// Corpus case 42: a top-up adds an input inside a transaction, reads the
@@ -1338,8 +1396,8 @@ fn a_value_past_the_range_is_followed_to_its_rollback() {
 }
 
 /// Refinement stops after `MAX_REFINEMENTS` rounds: a debit of 1000 leaves
-/// every range the refinements reach, and the violation it raises is
-/// reported as before, with a note that says why.
+/// every range the refinements reach, and the unrefined verdict is
+/// reported, with a note that says why.
 #[test]
 fn refinement_stops_at_its_limit() {
     let ir = acct(
@@ -1367,13 +1425,11 @@ fn refinement_stops_at_its_limit() {
         "{}",
         check::report::render(&report)
     );
-    let rounds = refinements(&report, "bal-floor");
-    assert_eq!(rounds.len(), check::MAX_REFINEMENTS, "{rounds:?}");
+    assert_eq!(refinements(&report, "bal-floor"), vec![]);
     let notes = &report.promises[0].notes;
     assert!(
-        notes
-            .iter()
-            .any(|n| n.contains("uncommitted value outside") && n.contains(&at(12))),
+        notes.iter().any(|n| n.contains(&at(12))
+            && n.contains(&format!("tried {} round(s)", check::MAX_REFINEMENTS))),
         "{notes:?}"
     );
 }

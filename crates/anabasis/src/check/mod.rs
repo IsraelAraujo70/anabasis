@@ -346,29 +346,78 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
         );
         // Refinement (`docs/model.md`): a violation only an uncommitted value
         // outside the followed range raised may be a run the model stopped
-        // too early. Follow computed values further and check again, a
-        // bounded number of times.
-        let mut refinements = Vec::new();
-        let mut runs = 0;
-        let exploration = loop {
-            let mut exploration = run::explore(&model, dir, checker)
-                .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
-            runs += exploration.runs;
-            let suspects = report::uncommitted_only(&exploration);
-            if suspects.is_empty() || refinements.len() == MAX_REFINEMENTS {
-                exploration.runs = runs;
-                break exploration;
-            }
+        // too early. Follow computed values further and check again. A
+        // refined verdict is kept only when the refined model stopped at no
+        // value at all: a stop there could hide what the run does next, which
+        // the unrefined model covered by its violation. Otherwise, after at
+        // most `MAX_REFINEMENTS` rounds, the unrefined verdict stands.
+        let mut first = run::explore(&model, dir, checker)
+            .map_err(|e| miette!("checking the promise {}: {e}", promise.name))?;
+        let mut runs = first.runs;
+        let mut suspects = report::uncommitted_only(&first);
+        let mut tried: Vec<report::Refinement> = Vec::new();
+        let mut kept = None;
+        let mut failed = None;
+        while !suspects.is_empty() && tried.len() < MAX_REFINEMENTS {
             let (lo, hi) = model.follow;
             let width = hi.saturating_sub(lo).max(1);
             let to = (lo.saturating_sub(width), hi.saturating_add(width));
-            refinements.push(report::Refinement {
+            tried.push(report::Refinement {
                 from: model.follow,
                 to,
                 at: suspects,
             });
             model.follow = to;
+            match run::explore(&model, dir, checker) {
+                Err(e) => {
+                    failed = Some(e.to_string());
+                    break;
+                }
+                Ok(refined) => {
+                    runs += refined.runs;
+                    suspects = report::stopped_at(&refined);
+                    if suspects.is_empty() {
+                        kept = Some(refined);
+                        break;
+                    }
+                }
+            }
+        }
+        let (mut exploration, refinements, given_up) = match kept {
+            Some(refined) => (refined, tried, None),
+            None => {
+                model.follow = model.values;
+                let given_up = tried.last().map(|last| {
+                    let why = match &failed {
+                        Some(e) => format!("its last round failed ({e})"),
+                        None => format!(
+                            "each round still stopped at a value it could not follow (last at {})",
+                            last.at
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    };
+                    format!(
+                        "the violation at {} comes from an uncommitted value outside {}..{}, which the run may still roll back; refinement tried {} round(s), up to {}..{}, and {why}, so this is the unrefined verdict",
+                        tried[0]
+                            .at
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        tried[0].from.0,
+                        tried[0].from.1,
+                        tried.len(),
+                        last.to.0,
+                        last.to.1
+                    )
+                });
+                (std::mem::take(&mut first), Vec::new(), given_up)
+            }
         };
+        exploration.runs = runs;
         // No state at all: no row in the range keeps the promise, so nothing
         // was checked. Never a pass.
         if exploration.distinct == 0 {
@@ -381,13 +430,10 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
                 promise.name
             ));
         }
-        return Ok(SliceReport::Promise(report::promise_report(
-            promise,
-            &model,
-            &exploration,
-            refinements,
-            start.elapsed(),
-        )));
+        let mut report =
+            report::promise_report(promise, &model, &exploration, refinements, start.elapsed());
+        report.notes.extend(given_up);
+        return Ok(SliceReport::Promise(report));
     }
     let model = model::compile(
         &slice.ir,

@@ -261,7 +261,9 @@ pub struct UserReport {
     pub instances: u32,
     /// The range numeric values take.
     pub values: (i64, i64),
-    /// How the model was refined before this verdict, in order.
+    /// How the model was refined before this verdict, in order; empty when
+    /// the verdict is the unrefined one (a note says when refinement was
+    /// tried and not kept).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refinements: Vec<Refinement>,
     pub states: u64,
@@ -270,9 +272,10 @@ pub struct UserReport {
     pub notes: Vec<String>,
 }
 
-/// One refinement: a violation at `at` depended only on an uncommitted value
-/// outside the range computed values were followed in, so the range was
-/// widened from `from` to `to` and the promise checked again.
+/// One round of refinement: the range computed values are followed in went
+/// from `from` to `to`, because of `at`: the statements whose violation
+/// came only from an uncommitted value outside `from` (the first round), or
+/// where the previous round still stopped at a value outside it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Refinement {
     pub from: (i64, i64),
@@ -295,6 +298,18 @@ pub fn uncommitted_only(exploration: &Exploration) -> Vec<Loc> {
         .filter(|(_, only)| *only)
         .map(|(at, _)| parse_loc(at))
         .collect()
+}
+
+/// The places where the model stopped at a computed value outside the
+/// followed range (a `bound` event): what the run did next there is unknown.
+pub fn stopped_at(exploration: &Exploration) -> Vec<Loc> {
+    let places: BTreeSet<&str> = exploration
+        .found
+        .iter()
+        .filter(|f| f.event.kind == EventKind::Bound)
+        .map(|f| f.event.at.as_str())
+        .collect();
+    places.into_iter().map(parse_loc).collect()
 }
 
 /// A step that can leave the row breaking a user promise, and how.
@@ -570,16 +585,6 @@ pub fn promise_report(
             r.at.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
             lo = r.from.0,
             hi = r.from.1
-        ));
-    }
-    let left = uncommitted_only(exploration);
-    if !left.is_empty() {
-        notes.push(format!(
-            "the violation at {} comes from an uncommitted value outside {}..{}, which the run may still roll back; refinement stopped after {} rounds",
-            left.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
-            model.follow.0,
-            model.follow.1,
-            refinements.len()
         ));
     }
     let mut by_process: Vec<(String, usize)> = model

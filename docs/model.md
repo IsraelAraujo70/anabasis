@@ -312,34 +312,41 @@ anabasis *refines* the model and checks the promise again from scratch:
   creates) are still chosen in the range of "The range" above. Widening
   those too would never end: a top-up of the largest input on the largest
   balance leaves every range that holds the input.
-- **When it stops.** When no violation is of that kind any more, or after
-  `MAX_REFINEMENTS` (3) rounds. Then the violations are reported as before,
-  with a note naming the statements whose violation still comes from an
-  uncommitted value outside the range.
-- **The report** lists each round: the range before and after, and the
-  statements that asked for it (`refined:` in the text, `refinements` in
-  the JSON).
+- **When a refined verdict is kept.** Only when the refined model stopped
+  at no value at all (no `bound` event): then every run is followed to its
+  end. A refined round that still stops somewhere asks for another round,
+  for the statements where it stopped. After `MAX_REFINEMENTS` (3) rounds
+  without such a model, or when a round fails, the unrefined verdict is
+  reported, with a note naming the statements and the rounds tried.
+- **The report** lists each round of a kept refinement: the range before
+  and after, and the statements that asked for it (in the notes, and in
+  `refinements` in the JSON).
 
-**Why it keeps the contract.** Call the model after k rounds M(k), and its
-followed range F(k); F(k+1) contains F(k). Every M(k) has the same initial
-states, the same choices and the same steps: the followed range appears in
-one rule only, the one that stops at a state where a computed value is
-outside it. So every behaviour of M(k) is a behaviour of M(k+1), or a prefix
-of one that M(k) cut at a state with a value in F(k+1) but not in F(k). A
-violation that a committed value raised is checked on the exact value,
-which does not depend on F, so M(k+1) finds it too. The one thing M(k+1)
-can drop is the `uncommitted` violation, and that was never a behaviour: it
-stood for "the run may go on to commit this value", a continuation M(k) did
-not compute. M(k+1) computes it, by the same rules as every other step: if
-some way on commits a value that breaks the promise, M(k+1) reports it
-where the commit is (the statement it is folded into); if a way on leaves
-F(k+1) again, it raises the same kind of violation and asks for another
-round. So refinement only takes away the assumption that a run commits what
-it holds, where following the run shows it does not; it never takes away a
-step the code can make. What stays true of any pass is what was true
-before: it holds within the instance bound and the range of chosen values,
-and a value that leaves the last followed range is not followed further
-(the note says where).
+**Why it keeps the contract.** Call the unrefined model M, with followed
+range V (the range of chosen values), and a refined one M', with followed
+range F, which contains V. Both have the same initial states, the same
+choices and the same steps. The followed range appears only in the rule
+that stops at a state where a computed value is outside it, and in the
+events that rule raises (`bound`, and the `uncommitted` violation). So
+every behaviour of M is a behaviour of M', or a prefix of one that M cut
+at a state with a value in F but not in V.
+
+M' is kept only when it stops nowhere. Then every behaviour from the
+chosen values is followed exactly, to its end, by the rules every other
+step follows; the violations it finds (each checked on the committed row,
+at the commit) are exactly those of the code from those choices, and it
+holds every behaviour of M. What M' drops is what M's stops stood for: an
+`uncommitted` violation said "the run may go on to commit this value", and
+M' computes what the run goes on to do. A refined round that stops
+somewhere is not kept, because a stop is a new place where it would not
+know what comes next: one that keeps the promise raises no violation, so
+the run that later commits a breaking value would pass (the cross-review
+found this: from 5, a top-up of 6 leaves 11, followed, then a write of
+-1000 stops at -989, and the commit of 11 goes unseen). Then M's verdict
+stands, which is what anabasis reported before refinement. So refinement
+only replaces a verdict with one from a model that follows every run to
+its end, and never takes away a step the code can make. A pass stays what
+it was: within the instance bound and the range of chosen values.
 
 Refinement does not reintroduce filters the IR dropped (a write that may
 miss a row because of a filter on a field the model does not track): the IR
