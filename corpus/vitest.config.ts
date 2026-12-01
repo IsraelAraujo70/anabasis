@@ -13,6 +13,9 @@ export default defineConfig({
       },
     }),
   ],
+  // A monorepo case imports its libraries by `paths` aliases, each twin
+  // from its own tsconfigs.
+  resolve: { tsconfigPaths: true },
   test: {
     include: ['cases/*/scenario.test.ts'],
     globalSetup: ['harness/src/global-setup.ts'],
