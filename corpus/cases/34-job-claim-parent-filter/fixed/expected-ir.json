@@ -1,0 +1,86 @@
+{
+  "ir": 12,
+  "entities": [
+    { "name": "Queue", "status": {"field": "status", "enum": "QueueStatus", "at": "prisma/schema.prisma:24:3"},
+      "default": "ACTIVE", "terminal": [], "generated": ["id"],
+      "states": [
+        {"name": "ACTIVE", "at": "prisma/schema.prisma:11:3"},
+        {"name": "PAUSED", "at": "prisma/schema.prisma:12:3"}
+      ] },
+    { "name": "Job", "status": {"field": "status", "enum": "JobStatus", "at": "prisma/schema.prisma:37:3"},
+      "default": "PENDING", "terminal": ["DONE"], "generated": ["id"],
+      "states": [
+        {"name": "PENDING", "at": "prisma/schema.prisma:16:3"},
+        {"name": "RUNNING", "at": "prisma/schema.prisma:17:3"},
+        {"name": "DONE", "at": "prisma/schema.prisma:18:3"}
+      ],
+      "relations": [{"field": "queueId", "entity": "Queue", "references": "id", "at": "prisma/schema.prisma:34:3"}] }
+  ],
+  "processes": [
+    { "id": "JobsController.createQueue", "trigger": {"kind": "http", "route": "POST /queues"},
+      "at": "src/jobs/jobs.controller.ts:17:3",
+      "body": [
+        { "op": "create", "entity": "Queue", "status": {"default": true},
+          "at": "src/jobs/jobs.service.ts:10:12", "via": ["src/jobs/jobs.controller.ts:18:12"] }
+      ] },
+    { "id": "JobsController.pause", "trigger": {"kind": "http", "route": "POST /queues/:queueId/pause"},
+      "at": "src/jobs/jobs.controller.ts:22:3",
+      "body": [
+        { "op": "transaction", "isolation": "read_committed", "at": "src/jobs/jobs.service.ts:20:12", "via": ["src/jobs/jobs.controller.ts:23:12"],
+          "body": [
+            { "op": "write", "entity": "Queue", "row": {"id": "queueId"}, "where": {"in": ["ACTIVE"]}, "to": "PAUSED",
+              "on_no_match": "noop", "bind": "paused", "at": "src/jobs/jobs.service.ts:21:28", "via": ["src/jobs/jobs.controller.ts:23:12"] },
+            { "op": "if", "cond": {"not": {"matched": "paused"}}, "at": "src/jobs/jobs.service.ts:25:7", "via": ["src/jobs/jobs.controller.ts:23:12"],
+              "then": [
+                { "op": "throw", "at": "src/jobs/jobs.service.ts:26:9", "via": ["src/jobs/jobs.controller.ts:23:12"] }
+              ] },
+            { "op": "read_many", "entity": "Job", "where": "any", "match": [{"field": "queueId", "op": "=", "value": "queueId"}],
+              "exact": true, "bind": "jobs", "at": "src/jobs/jobs.service.ts:30:26", "via": ["src/jobs/jobs.controller.ts:23:12"] },
+            { "op": "if", "cond": {"some": "jobs", "in": ["RUNNING"]}, "at": "src/jobs/jobs.service.ts:32:7", "via": ["src/jobs/jobs.controller.ts:23:12"],
+              "then": [
+                { "op": "throw", "at": "src/jobs/jobs.service.ts:33:9", "via": ["src/jobs/jobs.controller.ts:23:12"] }
+              ] }
+          ] }
+      ] },
+    { "id": "JobsController.resume", "trigger": {"kind": "http", "route": "POST /queues/:queueId/resume"},
+      "at": "src/jobs/jobs.controller.ts:27:3",
+      "body": [
+        { "op": "write", "entity": "Queue", "row": {"id": "queueId"}, "where": {"in": ["PAUSED"]}, "to": "ACTIVE",
+          "on_no_match": "noop", "at": "src/jobs/jobs.service.ts:40:27", "via": ["src/jobs/jobs.controller.ts:28:12"] }
+      ] },
+    { "id": "JobsController.enqueue", "trigger": {"kind": "http", "route": "POST /queues/:queueId/jobs"},
+      "at": "src/jobs/jobs.controller.ts:32:3",
+      "body": [
+        { "op": "create", "entity": "Job", "status": {"default": true}, "set": {"queueId": "queueId"},
+          "at": "src/jobs/jobs.service.ts:15:12", "via": ["src/jobs/jobs.controller.ts:33:12"] }
+      ] },
+    { "id": "JobsController.claim", "trigger": {"kind": "http", "route": "POST /queues/:queueId/jobs/:jobId/claim"},
+      "at": "src/jobs/jobs.controller.ts:37:3",
+      "body": [
+        { "op": "transaction", "isolation": "read_committed", "at": "src/jobs/jobs.service.ts:52:12", "via": ["src/jobs/jobs.controller.ts:38:12"],
+          "body": [
+            { "op": "lock", "kind": "row", "entity": "Queue", "row": {"id": "queueId"}, "throws": true,
+              "at": "src/jobs/jobs.service.ts:54:13", "via": ["src/jobs/jobs.controller.ts:38:12"] },
+            { "op": "write", "entity": "Job", "row": {"id": "jobId"}, "where": {"in": ["PENDING"]}, "to": "RUNNING",
+              "related": [{"entity": "Queue", "fk": "queueId", "row": {"id": "queueId"}, "where": {"in": ["ACTIVE"]}}],
+              "on_no_match": "noop", "bind": "claimed", "at": "src/jobs/jobs.service.ts:55:29", "via": ["src/jobs/jobs.controller.ts:38:12"] },
+            { "op": "if", "cond": {"not": {"matched": "claimed"}}, "at": "src/jobs/jobs.service.ts:59:7", "via": ["src/jobs/jobs.controller.ts:38:12"],
+              "then": [
+                { "op": "throw", "at": "src/jobs/jobs.service.ts:60:9", "via": ["src/jobs/jobs.controller.ts:38:12"] }
+              ] }
+          ] }
+      ] },
+    { "id": "JobsController.finish", "trigger": {"kind": "http", "route": "POST /queues/:queueId/jobs/:jobId/finish"},
+      "at": "src/jobs/jobs.controller.ts:42:3",
+      "body": [
+        { "op": "write", "entity": "Job", "row": {"id": "jobId"}, "where": {"in": ["RUNNING"]}, "to": "DONE",
+          "on_no_match": "noop", "at": "src/jobs/jobs.service.ts:67:28", "via": ["src/jobs/jobs.controller.ts:43:12"] }
+      ] }
+  ],
+  "transition_tables": [],
+  "promises": [
+    { "name": "no-job-runs-in-a-paused-queue", "entity": "Job", "at": "anabasis.promises.ts:7:1",
+      "holds": {"or": [{"cmp": [{"field": "status"}, "!=", "RUNNING"]}, {"cmp": [{"field": "status", "via": "queueId"}, "!=", "PAUSED"]}]} }
+  ],
+  "uncovered": []
+}

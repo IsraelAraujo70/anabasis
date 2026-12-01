@@ -7,6 +7,37 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### v1.x, write filters on a related row and fields read by `findMany` (#42)
+
+**Formats**
+
+- IR **v12** (on top of #45's v11): a `write` carries `related` (filters on
+  a row it relates to by a foreign key); a `read_many` carries `match` and
+  `exact`; a condition may be `{"some": list, "in": [...]}`; a promise's
+  field term may carry `via` (a foreign key it reads through); a row `lock`
+  may carry `throws`. See [`ir.md`](docs/ir.md#what-changed-from-v11-and-why).
+
+**Added**
+
+- A write whose `where` filters on a related row (`queue: { status: ACTIVE
+  }`) is followed: the model reads that row in a step of its own, at the
+  statement's snapshot and without its lock, as Postgres does
+  ([`model.md`](docs/model.md#a-related-row)).
+- A promise may read the status of the row a required relation names:
+  `promise<Job & { queue: Queue }>(name, (j) => j.status !== RUNNING ||
+  j.queue.status !== PAUSED)`. The model holds that row next to the
+  tracked one.
+- `rows.some(...)`, `rows.filter(...).length > 0` and `rows.every(...)` over
+  a `findMany`, when the predicate tests the row's status.
+- An `update` of a row by id whose `data` changes nothing tracked, but
+  surely sets a column, is a row lock.
+- Corpus cases `33-job-queue-paused` and `34-job-claim-parent-filter`.
+
+**Fixed**
+
+- A write of no one row outside a transaction, in a model of several rows,
+  committed every row, another transaction's uncommitted write included; it
+  now commits the rows it wrote.
 ### v1.x, outbox causality and external calls as events (#45)
 
 **Formats**

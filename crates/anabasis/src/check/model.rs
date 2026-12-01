@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     Callback, CmpOp, Cond, CreateStatus, Delivery, Entity, Expr, Ir, Isolation, Key, KeyPart,
-    LeaseKind, Loc, Lock, OnNoMatch, Op, PromiseKind, Provider, Row, Rule, Term, To, Update,
-    UserPromise, Val, Where,
+    LeaseKind, Loc, Lock, OnNoMatch, Op, PromiseKind, Provider, Related, Row, Rule, Term, To,
+    Update, UserPromise, Val, Where,
 };
 
 /// The status of a row that does not exist (yet, or any more).
@@ -192,6 +192,26 @@ pub struct Model {
     pub msgs: u32,
     /// Some consumer claims the id of the message it got (`mark`, `markBy`).
     pub marks: bool,
+    /// For a promise that reads the row's related row (`j.queue.status`):
+    /// that row, `par`, held next to the tracked one.
+    pub parent: Option<ParentModel>,
+}
+
+/// The row a promise reads through a foreign key of the tracked row: the
+/// tracked row's own related row, a row of another entity with its status,
+/// committed copy and lock, and no numbers. Statements on that entity hit it
+/// when the row they name is it (a choice per name, as for the tracked row).
+#[derive(Debug, Clone)]
+pub struct ParentModel {
+    pub entity: String,
+    /// The tracked row's foreign key that names it.
+    pub fk: String,
+    /// The related entity's statuses, in enum order.
+    pub states: Vec<String>,
+    /// Something creates rows of the related entity.
+    pub starts_absent: bool,
+    /// The status a create that does not set one gives.
+    pub default: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +225,9 @@ pub struct ModelProvider {
 impl Model {
     /// The model holds several rows.
     pub fn multi(&self) -> bool {
+        if self.parent.is_some() {
+            return true;
+        }
         self.rows > 1
     }
 
@@ -294,6 +317,9 @@ pub struct Stmt {
     /// `Model::set_later`): only a write that gave the row a value in it lets
     /// the statement find it.
     pub needs_set: Option<usize>,
+    /// On the related row `par` (`Model::parent`), not on a row of the
+    /// entity.
+    pub parent: bool,
 }
 
 impl Stmt {
@@ -403,6 +429,8 @@ pub enum StmtKind {
     ReadMany {
         field: Option<String>,
         filter: Vec<String>,
+        /// The tracked row is in the list exactly when it matches `filter`.
+        exact: bool,
     },
     Write {
         field: Option<String>,
@@ -424,6 +452,8 @@ pub enum StmtKind {
     },
     LockRow {
         slot: Option<String>,
+        /// It throws when it finds no row.
+        throws: bool,
     },
     LockKey {
         key: usize,
@@ -480,6 +510,9 @@ pub enum StmtKind {
 pub enum Vals {
     One(String),
     Any,
+    /// One of these (the related row's statuses, for code the extractor
+    /// cannot follow).
+    Set(Vec<String>),
     /// The status is left as it was.
     Keep,
 }
@@ -987,6 +1020,27 @@ fn compile_with(
         }
         Target::Status => BTreeSet::new(),
     };
+    // The related row a promise reads (`j.queue.status`).
+    let parent = match target {
+        Target::Promise(UserPromise {
+            rule: Rule::Holds(holds),
+            ..
+        }) => holds.vias().into_iter().next().and_then(|fk| {
+            let rel = entity.relations.iter().find(|r| r.field == fk)?;
+            let other = ir.entities.iter().find(|e| e.name == rel.entity)?;
+            Some(ParentModel {
+                entity: other.name.clone(),
+                fk,
+                states: other.states.iter().map(|s| s.name.clone()).collect(),
+                starts_absent: ir.processes.iter().any(|p| {
+                    has_havoc(&p.body, &other.name) || creates_entity(&p.body, &other.name)
+                }),
+                default: other.default.clone(),
+            })
+        }),
+        Target::Status => None,
+        Target::Promise(_) => None,
+    };
     let mode = Mode {
         promise: promise.is_some(),
         status: status_tracked,
@@ -998,6 +1052,7 @@ fn compile_with(
         set_later: &set_later,
         lease: lease.as_ref(),
         providers: &providers,
+        parent: parent.as_ref(),
         counters: &counters,
         children: &children,
         outbox: outbox.as_ref(),
@@ -1070,7 +1125,7 @@ fn compile_with(
         .iter()
         .any(|p| p.fields.iter().any(|f| f.kind == FieldKind::Input));
     let starts_absent =
-        stmts().any(|s| matches!(s.kind, StmtKind::Create { .. } | StmtKind::Havoc));
+        stmts().any(|s| !s.parent && matches!(s.kind, StmtKind::Create { .. } | StmtKind::Havoc));
     let used: BTreeSet<usize> = stmts().filter_map(|s| s.needs_set).collect();
     // Only the fields some statement finds the row by are kept; renumber.
     let renumber: BTreeMap<usize, usize> = used.iter().enumerate().map(|(n, o)| (*o, n)).collect();
@@ -1153,6 +1208,7 @@ fn compile_with(
         slot_keys: shared.slot_keys,
         symmetry: false,
         providers,
+        parent,
         cap: values.1.max(1) + 1,
         msgs: if outbox.is_some() && marks_or_msgs.1 {
             instances
@@ -1234,12 +1290,15 @@ enum Class {
     Picked { bind: String, lp: Option<usize> },
     /// The element of loop `lp`, which walks a `read_many` of the entity.
     Element { lp: usize },
+    /// A row of the related entity (`Model::parent`) named by a value fixed
+    /// for the run: whether it is `par`.
+    Parent { value: String },
 }
 
 impl Class {
     fn loop_id(&self) -> Option<usize> {
         match self {
-            Class::Param { .. } => None,
+            Class::Param { .. } | Class::Parent { .. } => None,
             Class::LoopParam { lp, .. } | Class::Element { lp } => Some(*lp),
             Class::Picked { lp, .. } => *lp,
         }
@@ -1312,6 +1371,8 @@ struct Mode<'m> {
     lease: Option<&'m LeaseModel>,
     /// The providers declared for the entity.
     providers: &'m [&'m Provider],
+    /// The related row the promise reads.
+    parent: Option<&'m ParentModel>,
     /// The counts the promise reads.
     counters: &'m [Counter],
     /// For each counter of related rows: the entity its rows are of, the
@@ -1386,6 +1447,10 @@ struct ProcCompiler<'m> {
     callback: Option<&'m Callback>,
     /// Fields holding what a provider said, by the name of the value.
     heard: BTreeMap<String, String>,
+    /// For a write of another entity with a filter on a row of this one
+    /// (`queue: { status: ACTIVE }`), by the write's bind: the read that
+    /// stands for the filter's look at that row, and the filter.
+    related: BTreeMap<String, Vec<(String, Related)>>,
     /// The outbox the process is fed by, when the model holds its messages.
     delivery: Option<&'m Delivery>,
 }
@@ -1504,6 +1569,7 @@ impl<'m> ProcCompiler<'m> {
             domains: BTreeMap::new(),
             callback: None,
             heard: BTreeMap::new(),
+            related: BTreeMap::new(),
             delivery: None,
         }
     }
@@ -1583,6 +1649,85 @@ impl<'m> ProcCompiler<'m> {
         entity == self.entity.name
     }
 
+    /// The entity of the related row the promise reads (`Model::parent`).
+    fn is_parent(&self, entity: &str) -> bool {
+        self.mode.parent.is_some_and(|p| p.entity == entity)
+    }
+
+    /// A row of the related entity a statement names: `par` or not, a
+    /// choice per name fixed for the run. A name nobody can name again
+    /// (`"?"`, or rooted at a bind made in a loop) is no class: chosen at
+    /// the statement.
+    fn related_named(&self, row: &Row) -> Named {
+        let none = Named {
+            class: None,
+            through: None,
+        };
+        let Row::Unique { value, .. } = row else {
+            return none;
+        };
+        if value == "?" {
+            return none;
+        }
+        let root = self
+            .binds
+            .iter()
+            .filter(|(b, _)| value == b.as_str() || value.starts_with(&format!("{b}.")))
+            .max_by_key(|(b, _)| b.len());
+        if root.is_some_and(|(_, info)| info.lp.is_some()) {
+            return none;
+        }
+        Named {
+            class: Some(Class::Parent {
+                value: value.clone(),
+            }),
+            through: None,
+        }
+    }
+
+    /// A statement on a row of the related entity: on `par` when the row it
+    /// names is `par`.
+    fn on_parent(&self, named: &Named, assign: &Assign, mut node: SNode, at: &Loc) -> Vec<SNode> {
+        if let SNode::Stmt(stmt) = &mut node {
+            stmt.parent = true;
+        }
+        match named.class.as_ref().map(|c| assign.get(c).copied()) {
+            Some(Some(true)) => vec![node],
+            Some(Some(false)) => vec![],
+            // Maybe `par`, maybe another row.
+            Some(None) | None => vec![SNode::If {
+                cond: PCond::Opaque,
+                at: at.clone(),
+                then: vec![node],
+                otherwise: vec![],
+            }],
+        }
+    }
+
+    /// The related entity's statuses a filter on it matches.
+    fn parent_statuses(&self, filter: &Where) -> Vec<String> {
+        let Some(p) = self.mode.parent else {
+            return Vec::new();
+        };
+        p.states
+            .iter()
+            .filter(|s| match filter {
+                Where::Any | Where::SameAs(_) => true,
+                Where::In(set) => set.contains(s),
+                Where::NotIn(set) => !set.contains(s),
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn parent_stmt(kind: StmtKind, at: &Loc, via: &[Loc]) -> SNode {
+        let mut node = Self::stmt(kind, at, via);
+        if let SNode::Stmt(stmt) = &mut node {
+            stmt.parent = true;
+        }
+        node
+    }
+
     /// Records every bind and loop of the body.
     fn index(&mut self, ops: &[Op], lp: Option<usize>) {
         for op in ops {
@@ -1600,10 +1745,25 @@ impl<'m> ProcCompiler<'m> {
                     entity,
                     row,
                     bind: Some(bind),
+                    related,
                     ..
                 } => {
                     let kind = BindKind::Write { row: row.clone() };
                     self.add_bind(bind, entity, kind, lp);
+                    if !self.mine(entity) {
+                        let mut reads = Vec::new();
+                        let mine: Vec<&Related> =
+                            related.iter().filter(|r| self.mine(&r.entity)).collect();
+                        for r in mine {
+                            let read = related_bind(bind, reads.len());
+                            let kind = BindKind::Read { row: r.row.clone() };
+                            self.add_bind(&read, &r.entity, kind, lp);
+                            reads.push((read, r.clone()));
+                        }
+                        if !reads.is_empty() {
+                            self.related.insert(bind.clone(), reads);
+                        }
+                    }
                 }
                 Op::ForEach {
                     source,
@@ -1783,8 +1943,53 @@ impl<'m> ProcCompiler<'m> {
                         through: None,
                     }),
                 },
-                Op::Write { entity, row, .. } if self.mine(entity) => {
+                Op::Write {
+                    entity,
+                    row,
+                    related,
+                    ..
+                } if self.mine(entity) => {
                     named.extend(self.named_row(row));
+                    for r in related
+                        .iter()
+                        .filter(|r| self.mode.parent.is_some_and(|p| p.fk == r.fk))
+                    {
+                        named.push(self.related_named(&r.row));
+                    }
+                }
+                Op::Read { entity, row, .. }
+                | Op::Write { entity, row, .. }
+                | Op::Lock {
+                    lock: Lock::Row { entity, row },
+                    ..
+                } if self.is_parent(entity) => named.push(self.related_named(row)),
+                Op::ReadMany {
+                    entity, matches, ..
+                } if self.mine(entity) => {
+                    if let Some(p) = self.mode.parent {
+                        for m in matches.iter().filter(|m| m.field == p.fk) {
+                            if let Val::Name(v) = &m.value {
+                                named.push(self.related_named(&Row::Unique {
+                                    field: "id".into(),
+                                    value: v.clone(),
+                                }));
+                            }
+                        }
+                    }
+                }
+                // The look a relation filter takes at a row of this entity.
+                Op::Write {
+                    bind: Some(bind), ..
+                } if self.related.contains_key(bind) => {
+                    for (read, r) in &self.related[bind] {
+                        named.push(self.named_row(&r.row).unwrap_or(Named {
+                            class: Some(Class::Picked {
+                                bind: read.clone(),
+                                lp: self.binds[read].lp,
+                            }),
+                            through: None,
+                        }));
+                    }
                 }
                 Op::Lock {
                     lock: Lock::Row { entity, row },
@@ -1929,6 +2134,7 @@ impl<'m> ProcCompiler<'m> {
     fn vals_list(&self, vals: &Vals) -> Vec<String> {
         match vals {
             Vals::One(s) => vec![s.clone()],
+            Vals::Set(v) => v.clone(),
             Vals::Any | Vals::Keep => self.states.to_vec(),
         }
     }
@@ -1940,7 +2146,7 @@ impl<'m> ProcCompiler<'m> {
             Class::Param { field, .. } | Class::LoopParam { field, .. } => {
                 self.generated.contains(field)
             }
-            Class::Picked { .. } | Class::Element { .. } => false,
+            Class::Picked { .. } | Class::Element { .. } | Class::Parent { .. } => false,
         }
     }
 
@@ -1950,7 +2156,7 @@ impl<'m> ProcCompiler<'m> {
             Class::Param { field, .. } | Class::LoopParam { field, .. } => {
                 self.mode.set_later.iter().position(|f| f == field)
             }
-            Class::Picked { .. } | Class::Element { .. } => None,
+            Class::Picked { .. } | Class::Element { .. } | Class::Parent { .. } => None,
         }
     }
 
@@ -1986,6 +2192,11 @@ impl<'m> ProcCompiler<'m> {
     fn field_of(&self, bind: &str, assign: &Assign) -> Option<String> {
         let info = self.binds.get(bind)?;
         match &info.kind {
+            // A read or write of the related row: known when it names `par`.
+            BindKind::Read { row } | BindKind::Write { row } if self.is_parent(&info.entity) => {
+                let class = self.related_named(row).class?;
+                (assign.get(&class) == Some(&true)).then(|| bind_field(bind))
+            }
             BindKind::Read { row } if self.mine(&info.entity) => {
                 let tracked = match self.named_row(row) {
                     Some(named) => Self::tracked(assign, &named) != Some(false),
@@ -2241,9 +2452,42 @@ impl<'m> ProcCompiler<'m> {
             },
             Cond::Matched(bind) => match self.field_of(bind, assign) {
                 Some(field) => PCond::Matched(field),
-                None => PCond::Opaque,
+                None => match self.related.get(bind).cloned() {
+                    // A write of another entity matched only if the related
+                    // row it saw passed the filter; and then maybe not (its
+                    // own row is not in this model).
+                    Some(reads) => {
+                        let mut all: Vec<PCond> = reads
+                            .iter()
+                            .map(|(read, r)| self.related_cond(read, r, assign))
+                            .collect();
+                        all.push(PCond::Opaque);
+                        PCond::And(all)
+                    }
+                    None => PCond::Opaque,
+                },
             },
             Cond::Elapsed { stamp, ms } => self.elapsed(stamp, *ms, assign),
+            // Some listed row has one of `states`: true when the tracked row
+            // is in the list with one; otherwise the rows the model does not
+            // hold decide.
+            Cond::Some { list, states } => match self.binds.get(list) {
+                Some(info)
+                    if matches!(info.kind, BindKind::ReadMany)
+                        && self.mine(&info.entity)
+                        && self.mode.status =>
+                {
+                    PCond::Or(vec![
+                        PCond::Status {
+                            field: listed_field(list),
+                            negated: false,
+                            states: states.clone(),
+                        },
+                        PCond::Opaque,
+                    ])
+                }
+                _ => PCond::Opaque,
+            },
             Cond::Outcome {
                 value,
                 negated,
@@ -2269,6 +2513,37 @@ impl<'m> ProcCompiler<'m> {
             Cond::And(cs) => PCond::And(cs.iter().map(|c| self.cond(c, assign)).collect()),
             Cond::Or(cs) => PCond::Or(cs.iter().map(|c| self.cond(c, assign)).collect()),
         }
+    }
+
+    /// Whether the related row a relation filter looked at (through the read
+    /// `read`) passed it: its status, and its numbers when tracked. Opaque
+    /// when the read is not of a row this model holds.
+    fn related_cond(&mut self, read: &str, r: &Related, assign: &Assign) -> PCond {
+        let Some(field) = self.field_of(read, assign) else {
+            return PCond::Opaque;
+        };
+        let mut all = Vec::new();
+        if r.filter != Where::Any {
+            all.push(match self.mode.status {
+                true => PCond::Status {
+                    field,
+                    negated: false,
+                    states: self.statuses(&r.filter),
+                },
+                false => PCond::Opaque,
+            });
+        }
+        for m in &r.matches {
+            all.push(self.cond(
+                &Cond::Cmp {
+                    left: Val::Name(format!("{read}.{}", m.field)),
+                    op: m.op,
+                    right: m.value.clone(),
+                },
+                assign,
+            ));
+        }
+        PCond::And(all)
     }
 
     /// A wait on a stamp a read saw: exact on the lease's time field of a read
@@ -2320,7 +2595,7 @@ impl<'m> ProcCompiler<'m> {
                 match &mut stmt.kind {
                     StmtKind::Read { slot, .. }
                     | StmtKind::Write { slot, .. }
-                    | StmtKind::LockRow { slot }
+                    | StmtKind::LockRow { slot, .. }
                     | StmtKind::LockKey { slot, .. } => *slot = Some(f),
                     _ => {}
                 }
@@ -2365,6 +2640,7 @@ impl<'m> ProcCompiler<'m> {
             atomic: false,
             needs_born: false,
             needs_set: None,
+            parent: false,
         })
     }
 
@@ -2396,7 +2672,180 @@ impl<'m> ProcCompiler<'m> {
     fn specialize(&mut self, ops: &[Op], assign: &Assign) -> Vec<SNode> {
         let mut out = Vec::new();
         for op in ops {
+            // A write of another entity whose filter asks a row of this one
+            // (`queue: { status: ACTIVE }`): Postgres reads that row at the
+            // statement's snapshot, without locking it. A read of the row at
+            // the statement stands for that look; whether the write matched
+            // then depends on what it saw (`cond`).
+            if let Op::Write {
+                bind: Some(bind),
+                at,
+                via,
+                ..
+            } = op
+                && let Some(reads) = self.related.get(bind).cloned()
+            {
+                let reads: Vec<Op> = reads
+                    .into_iter()
+                    .map(|(read, r)| Op::Read {
+                        entity: r.entity,
+                        row: r.row,
+                        filter: Where::Any,
+                        matches: Vec::new(),
+                        exact: false,
+                        bind: read,
+                        on_no_match: OnNoMatch::Noop,
+                        at: at.clone(),
+                        via: via.clone(),
+                    })
+                    .collect();
+                out.extend(self.specialize(&reads, assign));
+            }
+            // A write that may change the tracked row's foreign key to `par`
+            // (`data: { queueId }`, `queue: { connect }`, raw SQL), or code
+            // the extractor cannot follow on the entity: the row may now
+            // relate to another row, of any status. `par` takes any status,
+            // or none, there.
+            if let Some(p) = self.mode.parent {
+                let moves = match op {
+                    Op::Write { entity, set, .. } => self.mine(entity) && set.contains_key(&p.fk),
+                    Op::Havoc { entity, .. } => self.mine(entity),
+                    _ => false,
+                };
+                if moves {
+                    let (at, via) = match op {
+                        Op::Write { at, via, .. } | Op::Havoc { at, via, .. } => (at, via),
+                        _ => unreachable!("matched above"),
+                    };
+                    out.push(Self::parent_stmt(StmtKind::Havoc, at, via));
+                }
+            }
             match op {
+                // The related row the promise reads (`Model::parent`): its
+                // status, lock and existence, no numbers.
+                Op::Create {
+                    entity,
+                    status,
+                    at,
+                    via,
+                    ..
+                } if self.is_parent(entity) => {
+                    let p = self.mode.parent.expect("a related row");
+                    let status = match status {
+                        CreateStatus::State(s) => Vals::One(s.clone()),
+                        CreateStatus::Default => match &p.default {
+                            Some(d) => Vals::One(d.clone()),
+                            None => Vals::Set(p.states.clone()),
+                        },
+                        CreateStatus::Unknown => Vals::Set(p.states.clone()),
+                    };
+                    let kind = StmtKind::Create {
+                        status,
+                        set: Vec::new(),
+                        stamp: None,
+                    };
+                    out.push(Self::parent_stmt(kind, at, via));
+                }
+                Op::Read {
+                    entity,
+                    row: row @ Row::Unique { .. },
+                    filter,
+                    bind,
+                    on_no_match,
+                    at,
+                    via,
+                    ..
+                } if self.is_parent(entity) => {
+                    let statuses = self.parent_statuses(filter);
+                    let field = bind_field(bind);
+                    let mut domain = statuses.clone();
+                    domain.push(NO_ROW.into());
+                    self.domains.insert(field.clone(), domain);
+                    let kind = StmtKind::Read {
+                        field: Some(field),
+                        nums: Vec::new(),
+                        filter: statuses,
+                        throws: *on_no_match == OnNoMatch::Throw,
+                        slot: None,
+                        pick: false,
+                        matches: Vec::new(),
+                        exact: false,
+                        other: false,
+                    };
+                    let named = self.related_named(row);
+                    let node = Self::stmt(kind, at, via);
+                    out.extend(self.on_parent(&named, assign, node, at));
+                }
+                Op::Write {
+                    entity,
+                    row,
+                    filter,
+                    to,
+                    on_no_match,
+                    bind,
+                    at,
+                    via,
+                    ..
+                } if self.is_parent(entity) => {
+                    let p = self.mode.parent.expect("a related row");
+                    let to = match to {
+                        Some(To::State(s)) => Vals::One(s.clone()),
+                        Some(To::Unknown) => Vals::Set(p.states.clone()),
+                        None => Vals::Keep,
+                    };
+                    let bulk = *row == Row::All;
+                    let field = bind.as_ref().filter(|_| !bulk).map(|b| bind_field(b));
+                    if let Some(field) = &field {
+                        let mut domain = match &to {
+                            Vals::One(s) => vec![s.clone()],
+                            Vals::Set(v) => v.clone(),
+                            Vals::Any | Vals::Keep => p.states.clone(),
+                        };
+                        domain.push(NO_ROW.into());
+                        self.domains.insert(field.clone(), domain);
+                    }
+                    let kind = StmtKind::Write {
+                        field,
+                        filter: self.parent_statuses(filter),
+                        same_as: None,
+                        matches: Vec::new(),
+                        to,
+                        set: Vec::new(),
+                        sets: Vec::new(),
+                        stamp: None,
+                        throws: *on_no_match == OnNoMatch::Throw && !bulk,
+                        bulk: false,
+                        slot: None,
+                    };
+                    let node = Self::stmt(kind, at, via);
+                    // A write of no one row may or may not include it.
+                    let named = if bulk {
+                        Named {
+                            class: None,
+                            through: None,
+                        }
+                    } else {
+                        self.related_named(row)
+                    };
+                    out.extend(self.on_parent(&named, assign, node, at));
+                }
+                Op::Lock {
+                    lock: Lock::Row { entity, row },
+                    throws,
+                    at,
+                    via,
+                } if self.is_parent(entity) => {
+                    let kind = StmtKind::LockRow {
+                        slot: None,
+                        throws: *throws,
+                    };
+                    let node = Self::stmt(kind, at, via);
+                    let named = self.related_named(row);
+                    out.extend(self.on_parent(&named, assign, node, at));
+                }
+                Op::Havoc { entity, at, via } if self.is_parent(entity) => {
+                    out.push(Self::parent_stmt(StmtKind::Havoc, at, via));
+                }
                 Op::Create {
                     entity,
                     status,
@@ -2533,16 +2982,50 @@ impl<'m> ProcCompiler<'m> {
                 Op::ReadMany {
                     entity,
                     filter,
+                    matches,
+                    exact,
                     bind,
                     at,
                     via,
                 } if self.mine(entity) => {
-                    let statuses = self.statuses(filter);
+                    let mut statuses = self.statuses(filter);
+                    // Filtered on the foreign key of the related row the
+                    // promise reads, and on nothing the IR leaves out: the
+                    // tracked row, whose related row is `par`, is listed
+                    // exactly when it matches and the key names `par`. A
+                    // snapshot older than the statement may miss it.
+                    let fresh = self.tx_iso.first().is_none_or(|i| {
+                        matches!(
+                            i,
+                            Isolation::ReadCommitted
+                                | Isolation::ReadUncommitted
+                                | Isolation::Serializable
+                        )
+                    });
+                    let mut whole = false;
+                    if let Some(p) = self.mode.parent
+                        && let [m] = matches.as_slice()
+                        && m.field == p.fk
+                        && m.op == CmpOp::Eq
+                        && let Val::Name(v) = &m.value
+                    {
+                        let named = self.related_named(&Row::Unique {
+                            field: "id".into(),
+                            value: v.clone(),
+                        });
+                        match named.class.as_ref().and_then(|c| assign.get(c).copied()) {
+                            // Another row's: the tracked row is not listed.
+                            Some(false) => statuses.clear(),
+                            Some(true) => whole = *exact && fresh && self.mode.status,
+                            None => {}
+                        }
+                    }
                     let field = listed_field(bind);
                     self.domains.insert(field.clone(), statuses.clone());
                     let kind = StmtKind::ReadMany {
                         field: Some(field),
                         filter: statuses,
+                        exact: whole,
                     };
                     out.push(Self::stmt(kind, at, via));
                 }
@@ -2554,6 +3037,7 @@ impl<'m> ProcCompiler<'m> {
                     to,
                     set,
                     sets,
+                    related,
                     on_no_match,
                     bind,
                     at,
@@ -2644,13 +3128,85 @@ impl<'m> ProcCompiler<'m> {
                         slot: None,
                     };
                     let node = Self::stmt(kind, at, via);
-                    match self.named_row(row) {
-                        Some(named) => out.extend(self.on_row(&named, assign, node, at)),
-                        None => out.push(node),
+                    let place = |me: &mut Self, node: SNode| match me.named_row(row) {
+                        Some(named) => me.on_row(&named, assign, node, at),
+                        None => vec![node],
+                    };
+                    // Only a filter through the foreign key that names `par`;
+                    // one through another relation to the same entity
+                    // (`origin: {...}`) is another row's, and left out.
+                    let rel: Vec<&Related> = related
+                        .iter()
+                        .filter(|r| self.mode.parent.is_some_and(|p| p.fk == r.fk))
+                        .collect();
+                    if rel.is_empty() {
+                        out.extend(place(self, node));
+                        continue;
+                    }
+                    // A filter on the related row (`queue: { status: ACTIVE
+                    // }`): Postgres reads it at the statement's snapshot,
+                    // without locking it. A read of `par`, the tracked row's
+                    // related row, stands for that look; the write then
+                    // matches only if what it saw passes. The same write with
+                    // a filter nothing passes stands for the other case.
+                    let mut none = node.clone();
+                    if let SNode::Stmt(Stmt {
+                        kind: StmtKind::Write { filter, .. },
+                        ..
+                    }) = &mut none
+                    {
+                        filter.clear();
+                    }
+                    let p = self.mode.parent.expect("a related row");
+                    let mut conds = Vec::new();
+                    // The foreign key in the same `where` names another row
+                    // than `par`: the tracked row does not match.
+                    let mut elsewhere = false;
+                    for (k, r) in rel.iter().enumerate() {
+                        let read = related_bind(&at.to_string(), k);
+                        let field = bind_field(&read);
+                        let mut domain = p.states.clone();
+                        domain.push(NO_ROW.into());
+                        self.domains.insert(field.clone(), domain);
+                        let kind = StmtKind::Read {
+                            field: Some(field.clone()),
+                            nums: Vec::new(),
+                            filter: p.states.clone(),
+                            throws: false,
+                            slot: None,
+                            pick: false,
+                            matches: Vec::new(),
+                            exact: false,
+                            other: false,
+                        };
+                        out.push(Self::parent_stmt(kind, at, via));
+                        conds.push(PCond::Status {
+                            field,
+                            negated: false,
+                            states: self.parent_statuses(&r.filter),
+                        });
+                        if let Some(class) = self.related_named(&r.row).class
+                            && assign.get(&class) == Some(&false)
+                        {
+                            elsewhere = true;
+                        }
+                    }
+                    if elsewhere {
+                        out.extend(place(self, none));
+                    } else {
+                        let then = place(self, node);
+                        let otherwise = place(self, none);
+                        out.push(SNode::If {
+                            cond: PCond::And(conds),
+                            at: at.clone(),
+                            then,
+                            otherwise,
+                        });
                     }
                 }
                 Op::Lock {
                     lock: Lock::Row { entity, row },
+                    throws,
                     at,
                     via,
                 } if self.mine(entity) => {
@@ -2658,7 +3214,11 @@ impl<'m> ProcCompiler<'m> {
                     if let Some(named) = self.named_row(row)
                         && named.class.is_some()
                     {
-                        let node = Self::stmt(StmtKind::LockRow { slot: None }, at, via);
+                        let kind = StmtKind::LockRow {
+                            slot: None,
+                            throws: *throws,
+                        };
+                        let node = Self::stmt(kind, at, via);
                         out.extend(self.on_row(&named, assign, node, at));
                     }
                 }
@@ -2673,6 +3233,7 @@ impl<'m> ProcCompiler<'m> {
                         },
                     at,
                     via,
+                    ..
                 } if self.mode.multi && !self.mine(entity) => {
                     let Some(target) = self.ir.entities.iter().find(|e| e.name == *entity) else {
                         continue;
@@ -2718,6 +3279,7 @@ impl<'m> ProcCompiler<'m> {
                     lock: Lock::Key { key },
                     at,
                     via,
+                    ..
                 } => {
                     let Some(rows) = self.key_rows(key) else {
                         continue;
@@ -3068,6 +3630,7 @@ impl<'m> ProcCompiler<'m> {
                             atomic: false,
                             needs_born: false,
                             needs_set: None,
+                            parent: false,
                         });
                         let stmt = self.stmts.len() - 1;
                         end = self.add(G::Stmt { stmt, next: end });
@@ -3337,7 +3900,10 @@ impl<'m> ProcCompiler<'m> {
             StmtKind::Read { throws, .. } | StmtKind::Write { throws, .. } => {
                 vec![(Outcome::Hit, false), (Outcome::Miss, *throws)]
             }
-            StmtKind::LockRow { .. } | StmtKind::LockVal { sure: false, .. } => {
+            StmtKind::LockRow { throws, .. } => {
+                vec![(Outcome::Locked, false), (Outcome::Miss, *throws)]
+            }
+            StmtKind::LockVal { sure: false, .. } => {
                 vec![(Outcome::Locked, false), (Outcome::Miss, false)]
             }
             StmtKind::LockKey { .. } | StmtKind::LockVal { .. } => vec![(Outcome::Locked, false)],
@@ -3381,7 +3947,7 @@ impl<'m> ProcCompiler<'m> {
                         e.fields(&mut uses);
                     }
                 }
-                StmtKind::LockRow { slot } | StmtKind::LockKey { slot, .. } => {
+                StmtKind::LockRow { slot, .. } | StmtKind::LockKey { slot, .. } => {
                     uses.extend(slot.clone());
                 }
                 StmtKind::LockVal { value, .. } => value.fields(&mut uses),
@@ -3718,7 +4284,7 @@ impl<'m> ProcCompiler<'m> {
                                 e.fields(&mut used);
                             }
                         }
-                        StmtKind::LockRow { slot } | StmtKind::LockKey { slot, .. } => {
+                        StmtKind::LockRow { slot, .. } | StmtKind::LockKey { slot, .. } => {
                             used.extend(slot.clone());
                         }
                         StmtKind::LockVal { value, .. } => value.fields(&mut used),
@@ -3873,6 +4439,12 @@ impl<'m> ProcCompiler<'m> {
 
 /// A TLA+ field name for a bind: letters and digits as they are, `_` as
 /// `__`, anything else as `_<hex>_`, so two binds never share a field.
+/// The bind of the read that stands for the `i`-th relation filter of write
+/// `bind` on this model's entity. `@` is in no name of the IR.
+fn related_bind(bind: &str, i: usize) -> String {
+    format!("{bind}@{i}")
+}
+
 fn bind_field(name: &str) -> String {
     format!("b_{}", escape(name))
 }
@@ -4281,6 +4853,18 @@ pub fn kleene(cond: &PCond, vals: &BTreeMap<&str, &str>) -> Option<bool> {
 }
 
 /// Whether a body runs code the extractor cannot follow on `entity`.
+/// Whether some statement of `ops` creates a row of `entity`.
+fn creates_entity(ops: &[Op], entity: &str) -> bool {
+    ops.iter().any(|op| match op {
+        Op::Create { entity: e, .. } => e == entity,
+        Op::If {
+            then, otherwise, ..
+        } => creates_entity(then, entity) || creates_entity(otherwise, entity),
+        Op::Transaction { body, .. } | Op::ForEach { body, .. } => creates_entity(body, entity),
+        _ => false,
+    })
+}
+
 fn has_havoc(ops: &[Op], entity: &str) -> bool {
     ops.iter().any(|op| match op {
         Op::Havoc { entity: e, .. } => e == entity,

@@ -73,6 +73,8 @@ committed row breaking them ([how they are checked](../docs/model.md#user-promis
 | `39-payment-honest-provider` | card gateway with store credit, declared provider | `checkout` takes a charge with no answer (a timeout) for a decline and gives the store credit back | `no-credit-back-for-a-charged-card` (user, under `assume(gateway, 'honest')`) | the gateway charged the card and lost its answer: the customer paid and keeps the credit |
 | `40-job-lease` | job queue with redelivery | `take` takes a running job over without reading the clock, `finish` writes without the delivery's fencing token | `job-lease/after-expiry`, `job-lease/fenced` (user, a `lease`) | a redelivery inside the lease takes the job over; a worker that lost its lease overwrites the result |
 | `42-cegar-voucher-top-up` | gift voucher with a balance limit | `topUp` commits the increment, then tests the limit and undoes the excess with a second write | `balance-within-limit` (user) | another session reads 7 on a voucher limited to 5; the fixed twin, which tests inside the transaction and rolls back, was a false alarm before refinement (#24) |
+| `33-job-queue-paused` | job queue with a pause | the claim's `where` does not ask the job's queue to be ACTIVE | `paused-queue-runs-nothing` (user) | a job enqueued into a paused queue is claimed and runs |
+| `34-job-claim-parent-filter` | job queue with a pause | the same claim; the pause counts the running jobs from a `findMany` in memory | `no-job-runs-in-a-paused-queue` (user, `promise<Job & { queue: Queue }>`) | a job runs in a paused queue |
 
 Between them the cases use every pattern of the v1 table: `update`,
 `updateMany` and `upsert` with `status` literals, `in`, `notIn` and `not`;

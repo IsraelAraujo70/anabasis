@@ -824,6 +824,25 @@ fn rows_text(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
         }
         out.push(format!("row {i}: {}", parts.join(", ")));
     }
+    // The related row the promise reads.
+    if let Some(p) = &model.parent {
+        let slot = "par";
+        let mine = model.has_tx && get("rowLock", slot).is_some_and(|h| is_me(h.items(), me));
+        let sv = if mine || !model.has_tx {
+            "status"
+        } else {
+            "committed"
+        };
+        let st = get(sv, slot)
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "?".into());
+        let st = if st == super::model::ABSENT {
+            "none".to_owned()
+        } else {
+            st
+        };
+        out.push(format!("its {} row: {st}", p.entity));
+    }
     out.join("; ")
 }
 
@@ -1035,8 +1054,17 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
                     Some(Outcome::Other) => " (finds a row of none of these)",
                     _ => "",
                 };
+                let on = match &model.parent {
+                    Some(p) if stmt.parent => format!(" on the {} row", p.entity),
+                    _ => String::new(),
+                };
+                let rows = if model.parent.is_some() {
+                    "row"
+                } else {
+                    "rows"
+                };
                 format!(
-                    "{kind}{did}: {} rows {}",
+                    "{kind}{on}{did}: {} {rows} {}",
                     entity,
                     rows_text(model, after, (pid, k))
                 )
