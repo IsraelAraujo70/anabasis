@@ -16,9 +16,9 @@ a change to a format's version is always listed here, under **Formats**.
   `create` and a write set relations in `set`; a `read` carries `match`
   and `exact`; a promise over two rows carries `rows`, and its field terms
   `row`. See [`ir.md`](docs/ir.md#what-changed-from-v6-and-why).
-- Check report **v4** (was 3, from #24): every entity and user promise
+- Check report **v5** (was 4, from #72): every entity and user promise
   report gains `growth` (row bound, symmetry, local states per run of each
-  process). A watch line keeps `watch`: **1**; its report says `check`: **4**.
+  process). A watch line keeps `watch`: **1**; its report says `check`: **5**.
 
 **Added**
 
@@ -31,6 +31,27 @@ a change to a format's version is always listed here, under **Formats**.
   `28-booking-seats` goes from 1,060,410 to 20,592 states with 3 rows.
 - The report says where the states grew.
 - Corpus case `28-booking-seats`.
+
+### v0.6, first contact with real code (#12, #13, #14)
+
+**Formats**
+
+- Check report **v4** (3 in 0.7.0): a new field, `not_selected`, lists
+  the slices `check --entity` left out (absent when empty). A watch line
+  keeps `watch`: **1**; its report says `check`: **4**.
+
+**Added**
+
+- `check --entity NAME` (repeatable) checks only the named entities; the
+  others are listed as not selected, and the exit code speaks of the
+  checked ones; with a baseline, entries about the entities left out are
+  not stale. With `--changed`, `--update-baseline` or `--format sarif` it
+  is refused.
+- [`docs/field-report.md`](docs/field-report.md): anabasis on four public
+  NestJS + Prisma backends, every finding triaged, the false-alarm rate and
+  its target; [`docs/field-test/`](docs/field-test/) reruns it from
+  scratch, and `examples/check_ir` checks an IR from a file for its
+  diagnostic.
 
 ### v1.x, time and leases (#46)
 

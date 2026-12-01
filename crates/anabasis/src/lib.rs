@@ -92,6 +92,48 @@ pub fn update_baseline(
     Ok(report)
 }
 
+/// Like [`check_project`], but checks only the named entities (their
+/// built-in promises and the user promises about them); the report lists
+/// the other slices as not selected, and baseline entries about them are
+/// not stale. A name that is not an entity with a status, nor the model of
+/// a user promise, is an error.
+pub fn check_entities(
+    dir: &Path,
+    checker: check::Checker,
+    out: Option<PathBuf>,
+    names: &[String],
+) -> Result<check::Report, Report> {
+    let known_findings = baseline::read(dir)?;
+    let Loaded {
+        ir,
+        config,
+        functions,
+        ..
+    } = load(dir)?;
+    let opts = options(checker, &config, out)?;
+    let slices = check::slices(&ir, opts.instances, opts.values);
+    let known: std::collections::BTreeSet<&str> =
+        slices.iter().map(|s| s.entity().name.as_str()).collect();
+    if let Some(unknown) = names.iter().find(|n| !known.contains(n.as_str())) {
+        let list: Vec<&str> = known.into_iter().collect();
+        return Err(miette!(
+            "--entity {unknown}: not an entity anabasis checks in this project (it checks: {})",
+            list.join(", ")
+        ));
+    }
+    let left_out: Vec<check::Slice> = slices
+        .into_iter()
+        .filter(|s| !names.contains(&s.entity().name))
+        .collect();
+    let mut report = check::check_since(&ir, &opts, &check::Baseline::unchecked(left_out))?.report;
+    report.not_selected = std::mem::take(&mut report.unchanged);
+    functions.annotate(&mut report);
+    if let Some(entries) = known_findings {
+        baseline::apply(&mut report, &entries);
+    }
+    Ok(report)
+}
+
 /// Like [`check_project`], but checks only the entities whose slice differs
 /// from the one at the merge base of `rev` and `HEAD`, in the git repository
 /// holding `dir`; the report lists the others as unchanged. The project is
