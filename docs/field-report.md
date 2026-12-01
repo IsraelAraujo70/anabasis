@@ -23,7 +23,7 @@ repository.
   entities have nothing else, and 24 such processes alone run out of
   memory. The contract holds (nothing is dropped silently), but it is paid
   for with every verdict.
-- **On the code anabasis does model, it is mostly right.** A diagnostic,
+- **On the code anabasis does model, most findings are real bugs.** A diagnostic,
   which leaves out the havoc-only processes and so is not a verdict ([how,
   and why its findings count](#the-diagnostic)), finished on 52 of 57
   entities. Of its 98 findings on modeled code, 79 are real bugs, 17 are
@@ -39,7 +39,7 @@ repository.
   [drafts](#draft-bug-reports), sent nowhere. anabasis put them at the right
   lines, but its traces are often not real runs: every status test in these
   projects is opaque to it (#65), so many traces pass a test the code would
-  fail; the race that makes each one real was found by reading the code.
+  fail; where a race is needed, it was found by reading the code.
 - **What to fix first** is in [the issues](#unsupported-patterns): nine
   patterns, led by opaque nested writes (#57, 107 locations), GraphQL
   resolvers (#58, all of one project), a property-name rule that makes every
@@ -92,7 +92,7 @@ Because no full check finished, every finding below comes from a
 diagnostic: the IR of each entity without the processes whose every
 statement on it is a havoc (`field-test/diagnose.py`), checked by
 `examples/check_ir`. The havocs inside the processes it keeps (deletes,
-opaque nested creates) stay, and do feed modeled writes: 15 of the triaged
+opaque nested creates) stay, and do feed modeled writes: 15 of the triaged (counted by hand)
 transitions go through one. Leaving processes out drops behaviours, which
 the contract forbids, so the diagnostic is **not a verdict on the project**.
 What it does say:
@@ -218,7 +218,8 @@ Every finding is in [`field-test/triage.tsv`](field-test/triage.tsv), one per
   in [`field-test/judgments.tsv`](field-test/judgments.tsv).
 - **False alarm, intended**: the behaviour happens, but the code means it (an
   admin endpoint that sets any status, a sync that mirrors a provider, an
-  undo) or it is harmless (a race that only writes the same status again);
+  undo) or it is harmless (a race that only writes the same status again,
+  with no other effect);
   the built-in promise or our terminal guess does not fit.
 - **False alarm, model**: the behaviour cannot happen; the abstraction made
   it.
@@ -253,7 +254,7 @@ Every finding is in [`field-test/triage.tsv`](field-test/triage.tsv), one per
   low because every status test in those projects is opaque (#65): the
   races show as terminal overwrites instead.
 - **Transitions and traces.** A location counts as a bug when one listed
-  transition is real; the list itself is less precise. In 22 of the 39
+  transition is real; the list itself is less precise. In 22 of the 39 (counted by hand)
   buggy locations, at least one trace has a run pass a status test the code
   would fail (the test is opaque), sometimes after a delete or a nested
   create the model reads as "anything"; most of those transitions are still
@@ -361,7 +362,9 @@ invoice made, stock added, credit applied.
    row. The locations are the `bug` rows of `judgments.tsv`.
 2. Reversing an accrual twice concurrently creates two reversal entries
    (`src/modules/reconciliation/reconciliation.service.ts:202`; journals are
-   safe, their reversal number is unique).
+   safe, their reversal number is unique). The status race itself only
+   writes REVERSED again; the harm, the second entry, is outside what the
+   built-in promises see, as with billku's double stock.
 3. A dispute can be opened on a RESOLVED or WRITTEN_OFF deduction
    (`src/modules/deductions/deductions.service.ts:658`), and resolving the
    last dispute moves the deduction back to UNDER_REVIEW whatever its status
@@ -385,11 +388,14 @@ the model (#59); in amplication no writer is (#58).
 
 "Killed for memory": everystate stopped with no output, and the kernel log
 shows the out-of-memory killer taking it at 11.5 GB (four checks shared
-16 GB). One run per process does not save it: the state space comes from
-how many processes there are and what each havoc may do, not from runs of
-the same process. More time or memory is not the fix; fewer havocs
-(#57, #63, #64, #65) and a model that does not multiply equivalent havoc
-processes (#61) are.
+16 GB, so when each died depends on its neighbours too). One run per
+process does not finish in 15 minutes either. Our reading, not measured
+(no state count comes out of a killed or stopped run): the state space
+grows with the number of havoc processes rather than with runs of one
+process, so fewer havocs (#57, #63, #64, #65) and a model that does not
+multiply equivalent havoc processes (#61) matter more than time or
+memory. The long run's outputs are not kept with the main results;
+`long.sh` reruns it.
 
 ## Cross-review
 
@@ -413,7 +419,11 @@ scripts and found them consistent, and it changed the triage:
   corrected.
 
 The reviewer read the code of 30 of the 39 bug locations and agreed with
-each.
+each. A second round checked those fixes, found every number consistent
+with the scripts, and asked for softer wording where the evidence is a
+reading (above), for the hand-counted numbers to say so (the 15 havoc
+transitions, the 22 traces, the 32 races and 29 endpoints, the 30
+reviewed), and for the accrual reversal below to say where its harm is.
 
 ## Limits of this report
 

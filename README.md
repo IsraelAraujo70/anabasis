@@ -202,7 +202,7 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
 - **v0.6, first contact with real code**: in review. On four public NestJS +
   Prisma backends ([the field report](docs/field-report.md)) extraction
   takes under 0.1 s, but no entity's check finishes in 120 s: 93% of the
-  processes in each slice are code the extractor does not follow (havoc).
+  processes in the slices are code the extractor does not follow (havoc).
   A diagnostic without those processes finds real bugs at 39 writes (mostly
   check-then-act races); 27.8% of the writes it flags are false alarms, one
   of them made by the abstraction, the rest code doing on purpose (or

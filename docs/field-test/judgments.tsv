@@ -2,7 +2,7 @@
 # Findings at a havoc are unsupported patterns by construction (triage.py), named by the havoc's reason.
 # class: bug (a real bug: the behaviour happens on the project's database and the project would not want it; the location is a bug when
 #             at least one transition anabasis lists happens through some real interleaving, even if anabasis's own trace for it does not),
-#        intended (false alarm: the behaviour happens, but the code means it, or it is harmless (a race that only writes the status again);
+#        intended (false alarm: the behaviour happens, but the code means it, or it is harmless (a race that only writes the status again, with no other effect);
 #                  the built-in promise or our terminal guess does not fit),
 #        model (false alarm: the behaviour cannot happen; the abstraction added it)
 # project	at	promise (* for every promise at that location)	class	why
@@ -50,7 +50,7 @@ vieterp-tpm	src/modules/planning/planning.service.ts:227:27	*	bug	check-then-act
 vieterp-tpm	src/modules/planning/planning.service.ts:266:27	*	bug	check-then-act: complete scenario, as planning.service.ts:227
 vieterp-tpm	src/modules/planning/planning.service.ts:301:27	*	intended	archive tests not ARCHIVED and writes ARCHIVED by id; a race only writes ARCHIVED again: harmless
 vieterp-tpm	src/modules/reconciliation/reconciliation.service.ts:139:27	*	bug	check-then-act: post accrual tests PENDING, writes POSTED by id; two posts, or a post and a reverse, interleave
-vieterp-tpm	src/modules/reconciliation/reconciliation.service.ts:202:11	*	bug	check-then-act: reverse tests POSTED on a read, creates the reversal and writes REVERSED by id: two reversals of one accrual
+vieterp-tpm	src/modules/reconciliation/reconciliation.service.ts:202:11	*	bug	check-then-act: reverse tests POSTED on a read, creates the reversal and writes REVERSED by id. The status race only writes REVERSED again, but each run creates a reversal entry (nothing unique on reversedEntryId): two reversals of one accrual, a harm outside the built-in promises
 vieterp-tpm	src/modules/reconciliation/reconciliation.service.ts:349:27	*	bug	check-then-act: post journal tests the status on a read, writes POSTED by id: a journal reversed in between is posted again (REVERSED -> POSTED); the VOIDED -> POSTED that anabasis also lists cannot happen (no code writes VOIDED)
 vieterp-tpm	src/modules/reconciliation/reconciliation.service.ts:430:11	terminal-is-final	model	the only transition listed, VOIDED -> REVERSED, cannot happen: no code writes VOIDED to a journal; the model got it from the havoc of the nested `lines` create in a process the diagnostic kept
 vieterp-tpm	src/modules/reconciliation/reconciliation.service.ts:430:11	transition-is-guarded	model	the reversal journal is created as `REV-${journalNumber}` and journalNumber is @unique: a second concurrent reverse fails on that create before this write, a guard anabasis does not model (unique constraints, #41)
