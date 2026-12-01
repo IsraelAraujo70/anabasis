@@ -28,8 +28,8 @@ why = "No model has a status enum."
 [user.payouts-within-amount]
 verdict = "violated"
 why = """
-A payout sums what the transfer paid out so far and creates its own in a later statement of a READ COMMITTED transaction that locks nothing. Two payouts both sum before either creates, both find room, and together they pay out more than the transfer."""
+A payout credits itself, then sums the payouts of the transfer and rolls back when the total passes the amount. In a READ COMMITTED transaction that locks nothing, the sum sees its own payout but not another one not yet committed: two payouts both sum before either commits, both pass, and their commits, at the end of each transaction (after its last statement, the sum), pay out more than the transfer."""
 [[user.payouts-within-amount.at]]
 file = "src/transfers/transfers.service.ts"
-line = 27
-snippet = "return tx.payout.create({ data: { transferId, recipientId, amount } });"
+line = 25
+snippet = "const paid = await tx.payout.aggregate({ where: { transferId }, _sum: { amount: true } });"

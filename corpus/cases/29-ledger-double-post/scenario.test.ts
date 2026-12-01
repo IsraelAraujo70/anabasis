@@ -5,6 +5,7 @@ import {
   connectSql,
   databaseName,
   databaseUrl,
+  expectConformance,
   history,
   Interleaver,
   isQuery,
@@ -40,19 +41,19 @@ async function boot(variant: 'buggy' | 'fixed', interleaver: Interleaver) {
 }
 
 // Interleaving: the provider delivers `payment.failed` twice. The first
-// delivery marks the payment FAILED and is held right there, inside its
-// transaction, holding the row's lock; the second one reads the payment and
-// waits on that lock in its own write; then the first resumes and commits.
+// delivery reads the payment and is held right there; the second one runs to
+// the end (the payment is PENDING, it marks it FAILED and gives the money
+// back); then the first resumes and writes.
 describe('a failure event delivered twice gives the money back twice', () => {
   it.each([
     {
       variant: 'buggy' as const,
-      // Both twins serialize on the row lock of the status write.
-      secondWhileFirstHeld: 'blocked',
+      // Only a read is held: nothing to wait for.
+      secondWhileFirstHeld: 'settled',
       first: { ok: true, value: { received: true } },
       second: { ok: true, value: { received: true } },
-      // The second delivery matched FAILED too, and wrote another reversal:
-      // the payer gets the amount back twice.
+      // The first delivery's write matched FAILED too, and wrote another
+      // reversal: the payer gets the amount back twice.
       entries: [
         { kind: 'DEBIT', amount: 30 },
         { kind: 'REVERSAL', amount: 30 },
@@ -63,9 +64,9 @@ describe('a failure event delivered twice gives the money back twice', () => {
     },
     {
       variant: 'fixed' as const,
-      secondWhileFirstHeld: 'blocked',
-      first: { ok: true, value: { received: true } },
+      secondWhileFirstHeld: 'settled',
       // Acknowledged, and nothing written: the payment had left PENDING.
+      first: { ok: true, value: { received: true } },
       second: { ok: true, value: { received: true } },
       entries: [
         { kind: 'DEBIT', amount: 30 },
@@ -82,13 +83,13 @@ describe('a failure event delivered twice gives the money back twice', () => {
       const payment = await traceRun(() => payments.pay('payer-1', 30));
       const event = { type: 'payment.failed' as const, paymentId: payment.id };
 
-      const firstHasMarked = interleaver.pauseAfter(isQuery('Payment', 'updateMany'));
+      const firstHasRead = interleaver.pauseAfter(isQuery('Payment', 'findUniqueOrThrow'));
       const first = outcome(traceRun(() => webhook.handle(event)));
-      await untilHeld(firstHasMarked, first);
+      await untilHeld(firstHasRead, first);
 
       const second = outcome(traceRun(() => webhook.handle(event)));
       const secondWhileFirstHeld = await settledOrBlocked(second, databaseName(CASE, variant));
-      firstHasMarked.release();
+      firstHasRead.release();
 
       const [firstDone, secondDone] = await Promise.all([first, second]);
       const entries = await sql<{ kind: string; amount: number }>`
@@ -112,6 +113,9 @@ describe('a failure event delivered twice gives the money back twice', () => {
   });
 });
 
-// Phase B of #40: the extractor reads `rows(...)` promises; until then
-// `anabasis conform` rejects this project's promises file.
-it.todo('the traces conform to the models');
+// M5: both traces conform to their own twin's models (the promises over
+// related rows are listed as not checked: conform follows each row); the
+// buggy run, read against the fixed twin's model, leaves it: the held
+// delivery's write matches a payment already FAILED, which the fixed write
+// cannot.
+it('the traces conform to the models', () => expectConformance(CASE, 'leaves'));

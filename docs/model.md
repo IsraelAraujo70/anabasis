@@ -392,8 +392,15 @@ explored), 2 concurrent runs of each process, everystate:
 | 2 | 4,548 states | 737 states | 6.2 |
 | 3 | 1,060,410 states (114 s) | 20,592 states (11.6 s) | 51.5 |
 
-Case `30-job-batch-complete` (#40) is measured the same way when its
-promises over related rows land on this model.
+Case `30-job-batch-complete` (#40) does not land on this model: its
+promises count related rows, and their models hold one Batch row and
+numbers for its jobs ([Related rows](#related-rows)), so no row bound
+applies. Symmetry still applies to the runs; its fixed twin, everystate:
+
+| Promise | Without symmetry | With symmetry | Factor |
+|---|---|---|---|
+| `completed-batch-has-only-done-jobs` | SYM_OFF_1 states | SYM_ON_1 states | F1 |
+| `failed-batch-has-a-failed-job` | SYM_OFF_2 states | SYM_ON_2 states | F2 |
 
 ### Where the states grew
 
@@ -403,6 +410,74 @@ of its runs can be in (its statement nodes times the values of each field of
 its local record), largest first: the factor each run of that process
 multiplies the states by. It is read from the model, not from the run, so it
 costs nothing and is the same on both checkers.
+
+## Related rows
+
+A promise over one row may count or total the rows of another model tied to
+it (`rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind ===
+EntryKind.REVERSAL).count() <= 1`; `every` and `some` are counts compared
+with 0). Its model does not hold the related rows: it holds one row of the
+promise's entity, as every model of one row does, and per term a number on
+that row, how many related rows pass the term's filter or the total of its
+field over them. The IR is rewritten into these terms before the model is
+built (`check/related.rs`):
+
+- **A create of a related row** adds 1 (or the value of the term's field)
+  to each number whose filter its status and enum fields pass, on the row
+  its foreign key names. A foreign key the IR cannot name may be any row's.
+  When the IR cannot tell whether the new row passes a filter, the number
+  may grow or not. A new row of the promise's entity starts with every
+  number at 0: a foreign key names a row that exists.
+- **A write of a related row** that moves it into a filter adds 1; one that
+  moves it out takes 1, and only when some row is counted there (the
+  database finds the row it moves; a number never counts fewer rows than
+  exist). The row it acts on is the one its filter's foreign key names, or
+  any row. A write the IR cannot tell the effect of (a bulk write, one that
+  changes a foreign key, a total whose old value it does not know) makes the
+  number any value. A write that changes no number leaves the model, and so
+  does a test of what it matched.
+- **A `count` or `aggregate({ _sum })`** whose filter counts exactly the
+  rows of one term (its foreign key, then the status and enum filters
+  only) reads that term's number from the row its foreign key names. It
+  finds nothing only when that row is not there. Any other count, one in a
+  transaction whose snapshot may be older than the statement
+  (`repeatable_read`, `snapshot`, unknown), or one the extractor could not
+  read whole, is a number nobody knows: the tests on it are opaque.
+- **Other statements on related rows** (reads, locks on them) leave the
+  model; code the extractor cannot follow on them may set any value, a
+  havoc of the promise's row.
+
+Two things differ from a write of the promise's row, and both come from
+the database locking the related row and not the promise's row:
+
+- **No lock.** A rewritten write neither waits for nor takes the promise
+  row's lock, so another run may write the row (shut a box) between a
+  related row's create and its commit. (Postgres takes a key-share lock on
+  the parent for a child's insert; it blocks only `FOR UPDATE` on the
+  parent. Leaving it out only removes waiting.)
+- **Pending changes.** In a transaction, what a run adds to a number is the
+  run's own until it commits (a local field of the run), added to the row
+  at the commit and forgotten at a rollback; a count in the same transaction
+  sees it, others do not. Two transactions may hold pending changes of the
+  same number at once, so such a transaction commits in a step of its own,
+  after its last statement: folding the commit into that statement, as the
+  model does when the row's lock keeps others out, would hide two runs that
+  both count before either commits. A take inside a transaction would need
+  the related row's lock to stay correct while pending: it is code the
+  extractor cannot follow, a havoc of the promise's row.
+
+The status of the promise's row stays in such a model even when the promise
+does not name it: which related rows the code creates often depends on it
+(a reversal only for the delivery that moved the payment out of PENDING).
+The numbers are integers in the range, as other fields are, widened to the
+promise's literals, and a number past it stops the run as a value does.
+
+`conform` lists these promises as not checked: a trace shows related rows
+one by one, and pairing them up into the numbers is work of its own.
+
+A pass holds within the instance bound and the range of values, as for any
+promise. No row bound applies: the model counts related rows, it does not
+hold them, and a count is only bounded by the range.
 
 ## Providers and declared assumptions
 
@@ -823,6 +898,11 @@ Where the model says more than the code does (false alarms):
   and rolls back may look like it commits a broken row.
 - Every input may be negative or zero unless the code tests it: validation
   the extractor does not see (a DTO decorator) is not assumed.
+- A promise over related rows forgets which related row is which: a write
+  of an item by id may move any counted item of the row, and one whose
+  foreign key the filter does not give may be any row's. A take from a count
+  inside a transaction is a havoc of the row. A count whose filter is not
+  exactly one term's is any number.
 - A cut (`cut(fn)` in `anabasis.promises.ts`) makes what the function returns
   any value, so tests on it are opaque: the model gets smaller and less
   precise, never smaller than the code.

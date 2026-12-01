@@ -13,6 +13,9 @@ export class BatchesService {
   /** Adds a job to a batch that is still open. */
   addJob(batchId: string) {
     return this.prisma.$transaction(async (tx) => {
+      // A plain read: nothing keeps a settle from counting this batch's jobs
+      // while a job joins it, or this job from joining a batch a settle is
+      // completing.
       const batch = await tx.batch.findUniqueOrThrow({ where: { id: batchId } });
       if (batch.status !== BatchStatus.OPEN) {
         throw new ConflictException(`batch ${batchId} is ${batch.status}`);
@@ -49,6 +52,9 @@ export class BatchesService {
 
   private settle(batchId: string) {
     return this.prisma.$transaction(async (tx) => {
+      // The counts and the write that settles the batch are separate
+      // statements: a job created in between is in neither count, and the
+      // batch completes with it.
       const failed = await tx.job.count({ where: { batchId, status: JobStatus.FAILED } });
       if (failed > 0) {
         return tx.batch.updateMany({

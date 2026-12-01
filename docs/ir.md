@@ -1,4 +1,4 @@
-# IR, version 9
+# IR, version 10
 
 The version is the `ir` field; when it goes up is in
 [`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
@@ -85,6 +85,28 @@ part each adapter supplies.
    recognized.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
+
+## What changed from v9, and why
+
+A promise may now count and total the rows of another model tied to its
+row (#40, corpus cases `29-ledger-double-post`, `30-job-batch-complete`,
+`31-transfer-lock-parent`), and the code's own counts and sums of them are
+followed. These are additions: every v9 IR is a v10 IR with the version
+changed.
+
+1. **Count and sum terms.** A promise term may be `{"count": R}` or
+   `{"sum": R}`, where `R` is `{"entity", "link", "where", "field"}`: the
+   rows of `entity` whose foreign key `link` holds the promise row's id and
+   that pass `where` (left out: all of them), a test of their status and
+   enum fields; `field`, for a sum, the integer it totals. `every(t)` is a
+   count of the rows failing `t` that is 0, `some(t)` one of the rows
+   passing it above 0. The related entity lists `link` in `relations` and
+   the fields `where` and `field` read in `fields`.
+2. **`aggregate`.** `{"op": "aggregate", "entity", "where", "match",
+   "sum", "bind"}`: a Prisma `count` or `aggregate({ _sum: { f: true } })`
+   whose whole filter is in `where` and `match` (else it is no operation,
+   and a test of its number is opaque). `bind` names the number;
+   `paid._sum.amount ?? 0` is that name (a sum over no rows is 0).
 
 ## What changed from v8, and why
 
@@ -375,7 +397,8 @@ the two rows of a promise over two different rows. `holds` is `{"cmp": [a,
 op, b]}`, `{"not": e}`, `{"and": [...]}` or `{"or": [...]}`, where a term is
 `{"field": "<name>"}` (the status, a tracked field or a relation; with
 `"row"`, on that row), an integer, a decimal literal (`{"dec": "0.5"}`),
-or a status or enum value name, and `op`
+or a status or enum value name, or a count or a sum of related rows
+(`{"count": R}`, `{"sum": R}`; see "What changed from v9"), and `op`
 is one of `=`, `!=`, `<`, `<=`, `>`, `>=` (the status and an enum field are
 compared with one of their values, by `=` and `!=` only, and a relation
 with a relation, by `=` and `!=`); or `{"provider": <name>, "in" |
@@ -442,6 +465,7 @@ tables below give the details.
 | `if` | `cond`, `then`, optional `else` | a branch | TypeScript `if`, `?:`, `&&`/`\|\|`, `switch` arms |
 | `for_each` | optional `source`, `bind`, `body` | a loop | TypeScript `for ... of` |
 | `throw` | | ends the run, rolling back the transactions it leaves | TypeScript `throw` |
+| `aggregate` | `entity`, `where`, optional `match`, optional `sum`, `bind` | reads how many rows match, or the total of `sum` over them | Prisma `count`, `aggregate({ _sum })` |
 | `havoc` | `entity` | anything may happen to rows of the entity | what the extractor cannot follow |
 | `ask` | `provider`, `row`, `bind` | asks a provider about one row; `bind` is its answer, or nothing. Not a statement | a call of a function `answers` links |
 
@@ -712,6 +736,7 @@ TypeScript:
 | `create`, the `create` part of `upsert` | `create`; `set` from `data` (a `Decimal` field also takes a decimal string), else a numeric `@default`, else `"?"` |
 | `findUnique(OrThrow)`, `findFirst(OrThrow)` | `read` (`on_no_match`: `throw` for the `OrThrow` forms, else `noop`) |
 | `findMany`, when a loop walks it | `read_many` |
+| `count({ where })`, `aggregate({ where, _sum: { f: true } })` of a tracked model, when every key of `where` is the status or a tracked field or foreign key compared with a value the IR can name | `aggregate`; any other `count`, `aggregate` or `groupBy` is a number nobody knows |
 | `update`, `updateMany`, the `update` part of `upsert` | `write` (`on_no_match`: `throw` for `update`, `noop` for `updateMany`) |
 | `where.status`: a literal, `equals`, `in`, `notIn`, `not`, `AND`, `OR`, `NOT` | `where` |
 | `where` on a tracked field, top level and its `AND`: `equals`, `not`, `lt`, `lte`, `gt`, `gte`, a plain value | `match` |
@@ -762,7 +787,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 9,
+  "ir": 10,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -869,7 +894,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 9,
+  "ir": 10,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],

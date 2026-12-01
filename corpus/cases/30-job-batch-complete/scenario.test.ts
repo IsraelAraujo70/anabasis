@@ -5,6 +5,7 @@ import {
   connectSql,
   databaseName,
   databaseUrl,
+  expectConformance,
   history,
   Interleaver,
   outcome,
@@ -126,6 +127,8 @@ describe('a failed job fails its batch', () => {
   });
 });
 
-// Phase B of #40: the extractor reads `rows(...)` promises; until then
-// `anabasis conform` rejects this project's promises file.
-it.todo('the traces conform to the models');
+// M5: both traces conform to their own twin's models (the promises over
+// related rows are listed as not checked: conform follows each row); the
+// buggy run, read against the fixed twin's model, leaves it: it reads the
+// batch without the lock the fixed model takes first.
+it('the traces conform to the models', () => expectConformance(CASE, 'leaves'));

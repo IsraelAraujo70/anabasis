@@ -7,6 +7,27 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### v1.x, promises over related rows (#40)
+
+**Formats**
+
+- IR **v10**: a promise term may be a count or a sum of related rows,
+  `{"count": R}` / `{"sum": R}` with `R` = `{"entity", "link", "where",
+  "field"}`, and the code's `count` and `aggregate({ _sum })` of a tracked
+  model are the new operation `aggregate`. See
+  [`ir.md`](docs/ir.md#what-changed-from-v9-and-why).
+
+**Added**
+
+- `rows<Model>((c) => c.fk === row.id && ...)` in promises, with
+  `.count()`, `.sum((c) => c.field)`, `.every(test)` and `.some(test)`,
+  declared in `anabasis.d.ts`; anything outside the subset is an error at
+  its file:line. The model keeps, per term, a number on the promise's row:
+  creates and writes of related rows add to it without a lock on the row,
+  pending until their transaction commits, in a step of its own. `conform`
+  lists these promises as not checked. Corpus cases `29-ledger-double-post`,
+  `30-job-batch-complete`, `31-transfer-lock-parent`.
+
 ### v1.x, `Decimal` fields in promises (#38)
 
 **Formats**

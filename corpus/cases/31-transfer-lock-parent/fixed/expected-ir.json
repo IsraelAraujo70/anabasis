@@ -1,0 +1,243 @@
+{
+  "ir": 10,
+  "entities": [
+    {
+      "name": "Transfer",
+      "status": null,
+      "states": [],
+      "default": null,
+      "terminal": [],
+      "generated": [
+        "id"
+      ],
+      "fields": [
+        {
+          "name": "amount",
+          "at": "prisma/schema.prisma:13:3"
+        }
+      ]
+    },
+    {
+      "name": "Payout",
+      "status": null,
+      "states": [],
+      "default": null,
+      "terminal": [],
+      "generated": [
+        "id"
+      ],
+      "fields": [
+        {
+          "name": "amount",
+          "at": "prisma/schema.prisma:25:3"
+        }
+      ],
+      "relations": [
+        {
+          "field": "transferId",
+          "entity": "Transfer",
+          "references": "id",
+          "at": "prisma/schema.prisma:22:3"
+        }
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "TransfersController.receive",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /transfers"
+      },
+      "at": "src/transfers/transfers.controller.ts:18:3",
+      "body": [
+        {
+          "op": "if",
+          "cond": {
+            "cmp": [
+              "body.amount",
+              "<=",
+              0
+            ]
+          },
+          "at": "src/transfers/transfers.service.ts:9:5",
+          "via": [
+            "src/transfers/transfers.controller.ts:19:12"
+          ],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/transfers/transfers.service.ts:10:7",
+              "via": [
+                "src/transfers/transfers.controller.ts:19:12"
+              ]
+            }
+          ]
+        },
+        {
+          "op": "create",
+          "entity": "Transfer",
+          "status": {
+            "default": true
+          },
+          "set": {
+            "amount": "body.amount"
+          },
+          "at": "src/transfers/transfers.service.ts:12:12",
+          "via": [
+            "src/transfers/transfers.controller.ts:19:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "TransfersController.payOut",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /transfers/:id/payouts"
+      },
+      "at": "src/transfers/transfers.controller.ts:23:3",
+      "body": [
+        {
+          "op": "if",
+          "cond": {
+            "cmp": [
+              "body.amount",
+              "<=",
+              0
+            ]
+          },
+          "at": "src/transfers/transfers.service.ts:17:5",
+          "via": [
+            "src/transfers/transfers.controller.ts:24:12"
+          ],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/transfers/transfers.service.ts:18:7",
+              "via": [
+                "src/transfers/transfers.controller.ts:24:12"
+              ]
+            }
+          ]
+        },
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/transfers/transfers.service.ts:20:12",
+          "via": [
+            "src/transfers/transfers.controller.ts:24:12"
+          ],
+          "body": [
+            {
+              "op": "lock",
+              "kind": "row",
+              "entity": "Transfer",
+              "row": {
+                "id": "id"
+              },
+              "at": "src/transfers/transfers.service.ts:23:13",
+              "via": [
+                "src/transfers/transfers.controller.ts:24:12"
+              ]
+            },
+            {
+              "op": "read",
+              "entity": "Transfer",
+              "row": {
+                "id": "id"
+              },
+              "where": "any",
+              "bind": "transfer",
+              "on_no_match": "throw",
+              "at": "src/transfers/transfers.service.ts:24:30",
+              "via": [
+                "src/transfers/transfers.controller.ts:24:12"
+              ]
+            },
+            {
+              "op": "create",
+              "entity": "Payout",
+              "status": {
+                "default": true
+              },
+              "set": {
+                "amount": "body.amount",
+                "transferId": "id"
+              },
+              "at": "src/transfers/transfers.service.ts:27:28",
+              "via": [
+                "src/transfers/transfers.controller.ts:24:12"
+              ]
+            },
+            {
+              "op": "aggregate",
+              "entity": "Payout",
+              "where": "any",
+              "match": [
+                {
+                  "field": "transferId",
+                  "op": "=",
+                  "value": "id"
+                }
+              ],
+              "sum": "amount",
+              "bind": "paid",
+              "at": "src/transfers/transfers.service.ts:28:26",
+              "via": [
+                "src/transfers/transfers.controller.ts:24:12"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": {
+                "cmp": [
+                  "paid",
+                  ">",
+                  "transfer.amount"
+                ]
+              },
+              "at": "src/transfers/transfers.service.ts:29:7",
+              "via": [
+                "src/transfers/transfers.controller.ts:24:12"
+              ],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/transfers/transfers.service.ts:30:9",
+                  "via": [
+                    "src/transfers/transfers.controller.ts:24:12"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "promises": [
+    {
+      "name": "payouts-within-amount",
+      "entity": "Transfer",
+      "at": "anabasis.promises.ts:4:1",
+      "holds": {
+        "cmp": [
+          {
+            "sum": {
+              "entity": "Payout",
+              "link": "transferId",
+              "field": "amount"
+            }
+          },
+          "<=",
+          {
+            "field": "amount"
+          }
+        ]
+      }
+    }
+  ],
+  "uncovered": []
+}

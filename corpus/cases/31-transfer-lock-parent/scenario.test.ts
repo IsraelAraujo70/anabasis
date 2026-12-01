@@ -5,6 +5,7 @@ import {
   connectSql,
   databaseName,
   databaseUrl,
+  expectConformance,
   Interleaver,
   isQuery,
   outcome,
@@ -91,6 +92,8 @@ describe('two payouts of the same transfer race for what is left', () => {
   });
 });
 
-// Phase B of #40: the extractor reads `rows(...)` promises; until then
-// `anabasis conform` rejects this project's promises file.
-it.todo('the traces conform to the models');
+// M5: both traces conform to their own twin's models. The project's only
+// promise is over related rows, which conform lists as not checked (it
+// follows each row), and no entity has a status: no model reads the traces,
+// so the buggy run also conforms to the fixed twin.
+it('the traces conform to the models', () => expectConformance(CASE, 'conforms'));

@@ -878,8 +878,15 @@ binary first: they give exactly the findings the tests expect.
 
 #### Promises over related rows (#40)
 
-Status: corpus cases written (phase A); the extractor and the model wait for
-the neutral IR (#28) and the multi-row model (#39).
+Status: done, in review (IR v10; how it works in
+[`model.md`](model.md#related-rows)). Cases 29, 30 and 31 give their
+verdicts on everystate and TLC, their fixed twins pass, their scenarios
+reproduce the bugs on Postgres and their traces conform. What changed from
+the plan below while doing it: the model does not hold the related rows in
+the slots of #39 but a number per term on the promise's row, so no row bound
+applies (and none is widened); `conform` lists these promises as not
+checked; `every` and `some` are counts in the IR; the code's own counts and
+sums enter the IR as `aggregate`, which a promise's model reads.
 
 A promise reaches the rows of another model tied to its row with `rows`,
 declared in `anabasis.d.ts` next to `promise`, so `tsc` checks every field:
@@ -931,9 +938,9 @@ Acceptance:
   as the user promises of M4 are; a write, create or havoc of a child row
   is in the promise's slice, and a child whose link the model cannot pin
   (an input, an opaque value) may be tied to the tracked row.
-- The child row bound covers the promise: `count() <= n` needs `n + 1`
-  child rows, so the bound is widened to it and the report says so, as the
-  value range is widened to the promise's literals.
+- ~~The child row bound covers the promise~~: no row bound, the model
+  counts rows; a count is bounded by the range of values, widened to the
+  promise's literals as any value is.
 - Each new model rule has a hand-written-IR test in `tests/model.rs`, seen
   failing with the rule mutated: the count over committed rows only, `sum`
   past the value range, `every` on no rows, `some` after a child is

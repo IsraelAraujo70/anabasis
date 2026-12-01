@@ -1,0 +1,332 @@
+{
+  "ir": 10,
+  "entities": [
+    {
+      "name": "Payment",
+      "status": {
+        "field": "status",
+        "enum": "PaymentStatus",
+        "at": "prisma/schema.prisma:25:3"
+      },
+      "states": [
+        {
+          "name": "PENDING",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "SETTLED",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "FAILED",
+          "at": "prisma/schema.prisma:13:3"
+        }
+      ],
+      "default": "PENDING",
+      "terminal": [
+        "SETTLED",
+        "FAILED"
+      ],
+      "generated": [
+        "id"
+      ],
+      "fields": [
+        {
+          "name": "amount",
+          "at": "prisma/schema.prisma:24:3"
+        }
+      ]
+    },
+    {
+      "name": "LedgerEntry",
+      "status": null,
+      "states": [],
+      "default": null,
+      "terminal": [],
+      "generated": [
+        "id"
+      ],
+      "fields": [
+        {
+          "name": "kind",
+          "enum": "EntryKind",
+          "values": [
+            "DEBIT",
+            "REVERSAL"
+          ],
+          "at": "prisma/schema.prisma:37:3"
+        },
+        {
+          "name": "amount",
+          "at": "prisma/schema.prisma:38:3"
+        }
+      ],
+      "relations": [
+        {
+          "field": "paymentId",
+          "entity": "Payment",
+          "references": "id",
+          "at": "prisma/schema.prisma:35:3"
+        }
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "PaymentsController.pay",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /payments"
+      },
+      "at": "src/payments/payments.controller.ts:14:3",
+      "body": [
+        {
+          "op": "if",
+          "cond": {
+            "cmp": [
+              "body.amount",
+              "<=",
+              0
+            ]
+          },
+          "at": "src/payments/payments.service.ts:11:5",
+          "via": [
+            "src/payments/payments.controller.ts:15:12"
+          ],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/payments/payments.service.ts:12:7",
+              "via": [
+                "src/payments/payments.controller.ts:15:12"
+              ]
+            }
+          ]
+        },
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/payments/payments.service.ts:14:12",
+          "via": [
+            "src/payments/payments.controller.ts:15:12"
+          ],
+          "body": [
+            {
+              "op": "create",
+              "entity": "Payment",
+              "status": {
+                "default": true
+              },
+              "set": {
+                "amount": "body.amount"
+              },
+              "at": "src/payments/payments.service.ts:15:29",
+              "via": [
+                "src/payments/payments.controller.ts:15:12"
+              ]
+            },
+            {
+              "op": "create",
+              "entity": "LedgerEntry",
+              "status": {
+                "default": true
+              },
+              "set": {
+                "amount": "body.amount",
+                "kind": {
+                  "label": "DEBIT"
+                },
+                "paymentId": "?"
+              },
+              "at": "src/payments/payments.service.ts:16:13",
+              "via": [
+                "src/payments/payments.controller.ts:15:12"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ProviderWebhookController.handle",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /webhooks/provider"
+      },
+      "at": "src/payments/provider-webhook.controller.ts:20:3",
+      "body": [
+        {
+          "op": "if",
+          "cond": "opaque",
+          "at": "src/payments/provider-webhook.controller.ts:22:7",
+          "then": [
+            {
+              "op": "write",
+              "entity": "Payment",
+              "row": {
+                "id": "event.paymentId"
+              },
+              "where": {
+                "in": [
+                  "PENDING"
+                ]
+              },
+              "to": "SETTLED",
+              "on_no_match": "noop",
+              "at": "src/payments/payments.service.ts:23:12",
+              "via": [
+                "src/payments/provider-webhook.controller.ts:23:15"
+              ]
+            }
+          ],
+          "else": [
+            {
+              "op": "if",
+              "cond": "opaque",
+              "at": "src/payments/provider-webhook.controller.ts:25:7",
+              "then": [
+                {
+                  "op": "transaction",
+                  "isolation": "read_committed",
+                  "at": "src/payments/payments.service.ts:31:12",
+                  "via": [
+                    "src/payments/provider-webhook.controller.ts:26:15"
+                  ],
+                  "body": [
+                    {
+                      "op": "read",
+                      "entity": "Payment",
+                      "row": {
+                        "id": "event.paymentId"
+                      },
+                      "where": "any",
+                      "bind": "payment",
+                      "on_no_match": "throw",
+                      "at": "src/payments/payments.service.ts:32:29",
+                      "via": [
+                        "src/payments/provider-webhook.controller.ts:26:15"
+                      ]
+                    },
+                    {
+                      "op": "write",
+                      "entity": "Payment",
+                      "row": {
+                        "id": "event.paymentId"
+                      },
+                      "where": {
+                        "in": [
+                          "PENDING"
+                        ]
+                      },
+                      "to": "FAILED",
+                      "on_no_match": "noop",
+                      "bind": "marked",
+                      "at": "src/payments/payments.service.ts:37:28",
+                      "via": [
+                        "src/payments/provider-webhook.controller.ts:26:15"
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "cond": {
+                        "matched": "marked"
+                      },
+                      "at": "src/payments/payments.service.ts:41:7",
+                      "via": [
+                        "src/payments/provider-webhook.controller.ts:26:15"
+                      ],
+                      "then": [
+                        {
+                          "op": "create",
+                          "entity": "LedgerEntry",
+                          "status": {
+                            "default": true
+                          },
+                          "set": {
+                            "amount": "payment.amount",
+                            "kind": {
+                              "label": "REVERSAL"
+                            },
+                            "paymentId": "event.paymentId"
+                          },
+                          "at": "src/payments/payments.service.ts:44:13",
+                          "via": [
+                            "src/payments/provider-webhook.controller.ts:26:15"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "promises": [
+    {
+      "name": "at-most-one-reversal",
+      "entity": "Payment",
+      "at": "anabasis.promises.ts:5:1",
+      "holds": {
+        "cmp": [
+          {
+            "count": {
+              "entity": "LedgerEntry",
+              "link": "paymentId",
+              "where": {
+                "cmp": [
+                  {
+                    "field": "kind"
+                  },
+                  "=",
+                  "REVERSAL"
+                ]
+              }
+            }
+          },
+          "<=",
+          1
+        ]
+      }
+    },
+    {
+      "name": "reversals-within-amount",
+      "entity": "Payment",
+      "at": "anabasis.promises.ts:8:1",
+      "holds": {
+        "cmp": [
+          {
+            "sum": {
+              "entity": "LedgerEntry",
+              "link": "paymentId",
+              "where": {
+                "cmp": [
+                  {
+                    "field": "kind"
+                  },
+                  "=",
+                  "REVERSAL"
+                ]
+              },
+              "field": "amount"
+            }
+          },
+          "<=",
+          {
+            "field": "amount"
+          }
+        ]
+      }
+    }
+  ],
+  "uncovered": [
+    {
+      "at": "src/payments/payments.service.ts:16:13",
+      "why": "a value of LedgerEntry.paymentId the extractor cannot evaluate: modeled as any value"
+    }
+  ]
+}
