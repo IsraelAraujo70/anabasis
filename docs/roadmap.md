@@ -1273,6 +1273,27 @@ model, each as its own runs (930 MB of TLA+ for one model).
 - Measured on the #92 synthetic project with havoc-only routes added: see
   [`model.md`](model.md#performance).
 
+### The loader on a real monorepo: doc comments and `paths` aliases (#96, #97)
+
+Status: done in the PR that closes #96 and #97.
+
+On a real NestJS + Prisma monorepo anabasis stopped before extracting:
+
+- The schema reader refused `/** ... */` comments, which Prisma accepts.
+  They now read as blanks that keep every line and column, so a schema with
+  them gives the same IR as without them (`tests/monorepo.rs`, on corpus
+  case 97's schema, with comments on models, fields and enum values).
+- No `paths` alias resolved, in any project: imports were resolved from a
+  directory, which skips the search for the `tsconfig.json` that owns the
+  importing file. They are now resolved from the file, so a package config
+  that a solution-style root references, and that extends a base config
+  holding `paths`, applies its aliases. Corpus case 97 is laid out as an Nx
+  workspace (`apps/`, `libs/`, solution-style root, `tsconfig.base.json`);
+  every alias resolves, and with one alias taken out of the base config
+  the library's writes are listed as not covered again, each at its line.
+- A file no tsconfig claims gets no aliases, as in `tsc`: its imports of an
+  alias do not resolve and what they reach is not covered.
+
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
 In the order of the goal above. Each adapter needs corpus cases (planted

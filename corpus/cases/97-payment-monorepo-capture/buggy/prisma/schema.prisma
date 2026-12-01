@@ -1,0 +1,43 @@
+/**
+ * The payments workspace. The client is generated into the db library,
+ * which every other library imports as `@shop/db`.
+ */
+generator client {
+  provider = "prisma-client"
+  output   = "../libs/db/src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/**
+ * Where a card payment is. A payment is authorized first and captured
+ * later; until it is captured it can be voided.
+ */
+enum PaymentStatus {
+  /** Created, not yet sent to the card network. */
+  PENDING
+  AUTHORIZED /** The funds are held on the card. */
+  CAPTURED
+  /** Captured, then given back. Final. */
+  REFUNDED
+  /**
+   * Released before capture. Final.
+   */
+  VOIDED
+}
+
+/** One card payment of an order. */
+model Payment {
+  /** Our id, sent to the card network as the idempotency key. */
+  id          String        @id @default(uuid())
+  orderId     String /** The order this pays for. */
+  amountCents Int
+  status      PaymentStatus @default(PENDING) /** See `PaymentStatus`. */
+  createdAt   DateTime      @default(now())
+  /**
+   * Set by the client on every write.
+   */
+  updatedAt   DateTime      @updatedAt
+}

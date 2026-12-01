@@ -1,0 +1,110 @@
+//! The loader on a project laid out as a real monorepo (corpus case 97): a
+//! schema with `/** */` doc comments (#96), and libraries reached through
+//! `paths` aliases of a base tsconfig under a solution-style root (#97).
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use common::{TempDir, copy_project, edit};
+
+fn case() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../corpus/cases/97-payment-monorepo-capture/buggy")
+}
+
+fn ir_json(dir: &Path) -> serde_json::Value {
+    let ir = anabasis::extract(dir).unwrap_or_else(|e| panic!("{}: {e:?}", dir.display()));
+    serde_json::to_value(ir).expect("the IR serializes")
+}
+
+/// `text` with every `/* ... */` taken out, its line breaks kept.
+fn without_block_comments(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        let end = rest[start..].find("*/").expect("a closed comment") + start + 2;
+        out.extend(rest[start..end].chars().filter(|&c| c == '\n'));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[test]
+fn doc_comments_in_the_schema_change_nothing_in_the_ir() {
+    let tmp = TempDir::new("monorepo-doc-comments");
+    copy_project(&case(), &tmp.0);
+    let schema = tmp.0.join("prisma/schema.prisma");
+    let with = fs::read_to_string(&schema).expect("the schema");
+    // On models, fields and enums, on their own lines and after code.
+    for commented in [
+        "/** One card payment of an order. */",
+        "/** The funds are held on the card. */",
+        "/** See `PaymentStatus`. */",
+    ] {
+        assert!(with.contains(commented), "the case has `{commented}`");
+    }
+    let expected = ir_json(&tmp.0);
+
+    fs::write(&schema, without_block_comments(&with)).expect("write the schema");
+    assert!(
+        !fs::read_to_string(&schema)
+            .expect("the schema")
+            .contains("/*")
+    );
+    assert_eq!(ir_json(&tmp.0), expected);
+}
+
+#[test]
+fn every_alias_of_the_base_tsconfig_resolves() {
+    let ir = ir_json(&case());
+    assert_eq!(ir["uncovered"], serde_json::json!([]));
+    // Each route reaches the library's service, and the service's client
+    // came through `@shop/db`.
+    let processes = ir["processes"].as_array().expect("processes");
+    assert_eq!(processes.len(), 5);
+    for p in processes {
+        assert!(
+            !p["body"].as_array().expect("a body").is_empty(),
+            "{} reaches the database",
+            p["id"]
+        );
+    }
+}
+
+#[test]
+fn an_alias_that_does_not_resolve_is_still_not_covered() {
+    let tmp = TempDir::new("monorepo-broken-alias");
+    copy_project(&case(), &tmp.0);
+    edit(
+        &tmp.0.join("tsconfig.base.json"),
+        r#"      "@shop/db": ["./libs/db/src/index.ts"],
+      "@shop/payments": ["./libs/payments/src/index.ts"]"#,
+        r#"      "@shop/db": ["./libs/db/src/index.ts"]"#,
+    );
+    let ir = anabasis::extract(&tmp.0).unwrap_or_else(|e| panic!("{e:?}"));
+    // `@shop/payments` resolves to nothing: no route reaches a write, and
+    // every write of the library is listed with its file and line. They are
+    // still seen as writes of Payment: `@shop/db` resolves.
+    assert!(
+        ir.processes.iter().all(|p| p.body.is_empty()),
+        "{:?}",
+        ir.processes
+    );
+    let uncovered: BTreeSet<(String, u32)> = ir
+        .uncovered
+        .iter()
+        .inspect(|u| assert!(u.why.starts_with("writes Payment"), "{}", u.why))
+        .map(|u| (u.at.file.clone(), u.at.line))
+        .collect();
+    let service = "libs/payments/src/lib/payments.service.ts";
+    let want: BTreeSet<(String, u32)> = [9, 13, 26, 31, 39]
+        .into_iter()
+        .map(|line| (service.to_owned(), line))
+        .collect();
+    assert_eq!(uncovered, want);
+}

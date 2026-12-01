@@ -81,6 +81,7 @@ committed row breaking them ([how they are checked](../docs/model.md#user-promis
 | `33-job-queue-paused` | job queue with a pause | the claim's `where` does not ask the job's queue to be ACTIVE | `paused-queue-runs-nothing` (user) | a job enqueued into a paused queue is claimed and runs |
 | `34-job-claim-parent-filter` | job queue with a pause | the same claim; the pause counts the running jobs from a `findMany` in memory | `no-job-runs-in-a-paused-queue` (user, `promise<Job & { queue: Queue }>`) | a job runs in a paused queue |
 | `41-payment-failed-refunded` | payment declined by the provider | FAILED and its refund written in two autocommit statements | `failed-payment-is-refunded` (user) | the run dies between the writes: a failed payment never gets its credit back, even when the provider redelivers |
+| `97-payment-monorepo-capture` | card payments in an Nx-style monorepo (`apps/api`, `libs/*`, `paths` aliases in a base tsconfig, solution-style root; `/** */` doc comments in the schema) | `capture` reads AUTHORIZED and writes CAPTURED by id alone | terminal-is-final, transition-is-guarded, no-stale-transition | a void commits while the warehouse's capture is held after its read: a voided payment is captured |
 
 Between them the cases use every pattern of the v1 table: `update`,
 `updateMany` and `upsert` with `status` literals, `in`, `notIn` and `not`;

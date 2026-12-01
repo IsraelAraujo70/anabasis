@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    // Types only: both twins' libraries have the same API.
+    "paths": {
+      "@shop/db": ["./buggy/libs/db/src/index.ts"],
+      "@shop/payments": ["./buggy/libs/payments/src/index.ts"]
+    }
+  },
+  "include": ["scenario.test.ts"],
+  "exclude": []
+}

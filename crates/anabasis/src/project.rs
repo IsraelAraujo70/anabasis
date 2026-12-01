@@ -230,16 +230,21 @@ impl<'a> Project<'a> {
         if let Some(hit) = self.resolved.borrow().get(&key) {
             return *hit;
         }
-        let dir = self.root.join(&self.files[from].rel);
-        let dir = dir.parent().unwrap_or(&self.root);
-        let found = self
-            .resolver
-            .resolve(dir, specifier)
-            .ok()
-            .and_then(|r| r.path().canonicalize().ok())
-            .and_then(|p| self.by_path.get(&p).copied());
+        let found = self.resolve_at(&self.root.join(&self.files[from].rel), specifier);
         self.resolved.borrow_mut().insert(key, found);
         found
+    }
+
+    /// Resolves from a file, not a directory: only then does the resolver
+    /// look for the `tsconfig.json` that owns the file (following
+    /// `references`, as in a solution-style root, and `extends`, where a
+    /// monorepo keeps its `paths`) and apply its aliases.
+    fn resolve_at(&self, file: &Path, specifier: &str) -> Option<FileId> {
+        self.resolver
+            .resolve_file(file, specifier)
+            .ok()
+            .and_then(|r| r.path().canonicalize().ok())
+            .and_then(|p| self.by_path.get(&p).copied())
     }
 
     pub fn loc(&self, file: FileId, offset: u32) -> Loc {
@@ -249,11 +254,7 @@ impl<'a> Project<'a> {
     /// The project file a specifier in a file at the project root (the
     /// promises file) points at.
     pub fn resolve_from_root(&self, specifier: &str) -> Option<FileId> {
-        self.resolver
-            .resolve(&self.root, specifier)
-            .ok()
-            .and_then(|r| r.path().canonicalize().ok())
-            .and_then(|p| self.by_path.get(&p).copied())
+        self.resolve_at(&self.root.join(crate::promises::FILE), specifier)
     }
 
     pub fn loc_in(&self, f: &SourceFile<'_>, offset: u32) -> Loc {
