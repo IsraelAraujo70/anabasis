@@ -1582,9 +1582,11 @@ fn nested_payloads<'a>(nested: &Obj<'a>) -> Vec<Value<'a>> {
 
 /// The canonical name of a value used to select a row, if it has one.
 /// Whether the call's `data` surely sets a column: an inline object with a
-/// property whose value cannot be `undefined` (a literal, `new X()`, a
-/// template, an object or an array). Prisma sends no `UPDATE`, and takes no
-/// lock, when every value it is given is `undefined` or there is none.
+/// property whose value cannot be `undefined` (a literal, `new X()` or a
+/// template). Prisma sends no `UPDATE`, and takes no lock, when every value
+/// it is given is `undefined` or there is none; an object value may be an
+/// operator on `undefined` (`{ set: undefined }`) or a nested write that
+/// leaves this row alone (`tags: { connect }`).
 fn data_surely_sets(call: &CallExpression<'_>) -> bool {
     use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
     let defined = |e: &Expression<'_>| {
@@ -1596,8 +1598,6 @@ fn data_surely_sets(call: &CallExpression<'_>) -> bool {
                 | Expression::NullLiteral(_)
                 | Expression::TemplateLiteral(_)
                 | Expression::NewExpression(_)
-                | Expression::ObjectExpression(_)
-                | Expression::ArrayExpression(_)
         )
     };
     let Some(Argument::ObjectExpression(arg)) = call.arguments.first() else {

@@ -121,7 +121,7 @@ additions: every v10 IR is a v11 IR with the version changed.
    `update` whose `data` changes nothing tracked and whose `where` is only
    the unique field that names the row, and whose `data` surely sets a
    column (`queue.update({ where: { id }, data: { lastClaimAt: new Date() }
-   })`: an inline value that cannot be `undefined`), is a row lock: it
+   })`: an inline literal, `new X()` or template, which cannot be `undefined`), is a row lock: it
    serializes with the other writers of that row, and `update` throws on a
    missing row (an `updateMany` does not). Prisma sends no `UPDATE`, and
    locks nothing, when `data` sets no column, so a `data` that may be empty

@@ -546,7 +546,11 @@ fn a_job_moved_to_another_queue_relates_to_another_row() {
 /// column: the claim races with the pause again.
 #[test]
 fn an_update_that_sets_nothing_locks_nothing() {
-    for (name, data) in [("rel-34-empty", "{}"), ("rel-34-undefined", "{ lastClaimAt: undefined }")] {
+    for (name, data) in [
+        ("rel-34-empty", "{}"),
+        ("rel-34-undefined", "{ lastClaimAt: undefined }"),
+        ("rel-34-set-undefined", "{ lastClaimAt: { set: undefined } }"),
+    ] {
         let v = verdict_after(Q34, P34, name, |d| {
             edit(&d.join(SERVICE), "data: { lastClaimAt: new Date() }", &format!("data: {data}"));
         });

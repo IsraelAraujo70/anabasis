@@ -77,15 +77,6 @@
 .processes[].body[].body[].cond.not_in
 .processes[].body[].body[].cond.some
 .processes[].body[].body[].cond.status
-.processes[].body[].body[].else
-.processes[].body[].body[].else[].at
-.processes[].body[].body[].else[].entity
-.processes[].body[].body[].else[].kind
-.processes[].body[].body[].else[].op
-.processes[].body[].body[].else[].row
-.processes[].body[].body[].else[].row.id
-.processes[].body[].body[].else[].throws
-.processes[].body[].body[].else[].via
 .processes[].body[].body[].entity
 .processes[].body[].body[].exact
 .processes[].body[].body[].isolation
