@@ -84,15 +84,32 @@ impl<'p, 'a> Extractor<'p, 'a> {
             alternatives.push(Choice::Miss(Rc::new(split.keys.clone())));
         }
         self.choices.depth += 1;
+        // Each branch starts from the same locals; a binding that outlives
+        // the block (`var`) ends as any of the values the branches left.
+        let before = self.frame().locals.clone();
+        let mut after: Vec<HashMap<oxc_semantic::SymbolId, Value<'a>>> = Vec::new();
         let branches: Vec<Vec<IOp>> = alternatives
             .into_iter()
             .map(|choice| {
+                self.frame_mut().locals = before.clone();
                 self.choices.chosen.insert(split.key.clone(), choice);
                 let ops = self.capture(|x| x.exec_seq(stmts));
                 self.choices.chosen.remove(&split.key);
+                after.push(self.frame().locals.clone());
                 ops
             })
             .collect();
+        let mut merged = after.pop().unwrap_or_default();
+        for locals in after {
+            let symbols: Vec<_> = merged.keys().chain(locals.keys()).copied().collect();
+            for symbol in symbols {
+                let a = merged.get(&symbol).cloned().unwrap_or(Value::Undefined);
+                let b = locals.get(&symbol).cloned().unwrap_or(Value::Undefined);
+                let v = self.merge(a, b);
+                merged.insert(symbol, v);
+            }
+        }
+        self.frame_mut().locals = merged;
         self.choices.depth -= 1;
         if branches.iter().all(Vec::is_empty) {
             return true;
@@ -124,7 +141,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Choice::Miss(missed)
                 if !obj.opaque && obj.props.iter().all(|(k, _)| missed.contains(k)) =>
             {
-                Value::Undefined
+                Value::Missing
             }
             Choice::Miss(_) => Value::Unknown,
         })
@@ -167,31 +184,44 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn key_is_covered(&self, key: &ChoiceKey, keys: &[String]) -> bool {
         match key {
             // A nullable status column may hold null, which no table has.
-            ChoiceKey::Status(bind) => self.binds[*bind].entity.is_some_and(|e| {
-                let ent = &self.ents[e];
-                let required = ent.status_field.as_ref().is_some_and(|f| {
-                    self.p.schema.models[ent.model]
-                        .field(f)
-                        .is_some_and(|f| !f.optional)
-                });
-                required && ent.states.iter().all(|s| keys.contains(s))
-            }),
+            ChoiceKey::Status(bind) if self.whole_row(*bind) => {
+                self.binds[*bind].entity.is_some_and(|e| {
+                    let ent = &self.ents[e];
+                    let required = ent.status_field.as_ref().is_some_and(|f| {
+                        self.p.schema.models[ent.model]
+                            .field(f)
+                            .is_some_and(|f| !f.optional)
+                    });
+                    required && ent.states.iter().all(|s| keys.contains(s))
+                })
+            }
             ChoiceKey::Name(name) => match (&name.root, name.path.as_slice()) {
-                (Root::Bind(bind), [field]) => self.binds[*bind].entity.is_some_and(|e| {
-                    let schema = &self.p.schema;
-                    schema.models[self.ents[e].model]
-                        .field(field)
-                        .is_some_and(|f| {
-                            !f.optional
-                                && !f.list
-                                && schema
-                                    .enum_def(&f.ty)
-                                    .is_some_and(|d| d.values.iter().all(|(v, _)| keys.contains(v)))
-                        })
-                }),
+                (Root::Bind(bind), [field]) if self.whole_row(*bind) => {
+                    self.binds[*bind].entity.is_some_and(|e| {
+                        let schema = &self.p.schema;
+                        schema.models[self.ents[e].model]
+                            .field(field)
+                            .is_some_and(|f| {
+                                !f.optional
+                                    && !f.list
+                                    && schema.enum_def(&f.ty).is_some_and(|d| {
+                                        d.values.iter().all(|(v, _)| keys.contains(v))
+                                    })
+                            })
+                    })
+                }
                 _ => false,
             },
+            ChoiceKey::Status(_) => false,
         }
+    }
+
+    /// The read (or the read a loop element comes from) carries every field:
+    /// a `select` that leaves the field out is a value of `undefined`, which
+    /// a cast lets the code index with.
+    fn whole_row(&self, bind: BindId) -> bool {
+        let info = &self.binds[bind];
+        info.whole_row && info.source.is_none_or(|s| self.binds[s].whole_row)
     }
 
     /// Evaluates without keeping anything it emitted. Only for expressions
@@ -396,8 +426,46 @@ pub(crate) fn const_equal(left: &Value<'_>, right: &Value<'_>, strict: bool) -> 
         (V::Null, V::Undefined) | (V::Undefined, V::Null) => !strict,
         (V::Str(_) | V::Num(_) | V::Bool(_), V::Null | V::Undefined)
         | (V::Null | V::Undefined, V::Str(_) | V::Num(_) | V::Bool(_)) => false,
+        // A missing key is never one of the table's values; it may be
+        // `undefined` or not.
+        (V::Missing, V::Str(_) | V::Num(_) | V::Bool(_) | V::Null)
+        | (V::Str(_) | V::Num(_) | V::Bool(_) | V::Null, V::Missing)
+            if strict =>
+        {
+            false
+        }
         // Mixed types: strict is false; loose may coerce.
         (V::Str(_) | V::Num(_) | V::Bool(_), V::Str(_) | V::Num(_) | V::Bool(_)) if strict => false,
         _ => return None,
     })
+}
+
+/// A Prisma argument with every `Missing` value as `undefined`: Prisma omits
+/// a field set to `undefined`, and rejects one set to a function or object,
+/// which fails the statement (a failure the model already has).
+pub(crate) fn omit_missing<'a>(v: &Value<'a>) -> Value<'a> {
+    fn has_missing(v: &Value<'_>) -> bool {
+        match v {
+            Value::Missing => true,
+            Value::Object(o) => o.props.iter().any(|(_, v)| has_missing(v)),
+            Value::Array(items) => items.iter().any(has_missing),
+            _ => false,
+        }
+    }
+    if !has_missing(v) {
+        return v.clone();
+    }
+    match v {
+        Value::Missing => Value::Undefined,
+        Value::Object(o) => Value::Object(Rc::new(super::value::Obj {
+            props: o
+                .props
+                .iter()
+                .map(|(k, v)| (k.clone(), omit_missing(v)))
+                .collect(),
+            opaque: o.opaque,
+        })),
+        Value::Array(items) => Value::Array(Rc::new(items.iter().map(omit_missing).collect())),
+        other => other.clone(),
+    }
 }

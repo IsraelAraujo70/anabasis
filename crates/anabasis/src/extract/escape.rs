@@ -170,11 +170,15 @@ fn value_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, nest: u32, d
         // `const next = TABLE[key]`: an alias, as safe as what its own
         // references do with it.
         AstKind::VariableDeclarator(d) if d.init.as_ref().is_some_and(|i| i.span() == span) => {
+            let scoping = sem.scoping();
             match d
                 .id
                 .get_binding_identifier()
                 .and_then(|id| id.symbol_id.get())
             {
+                // A module-level alias may be exported: importers are not
+                // followed from here.
+                Some(alias) if scoping.symbol_scope_id(alias) == scoping.root_scope_id() => true,
                 Some(alias) => sem
                     .scoping()
                     .get_resolved_references(alias)
@@ -220,13 +224,15 @@ fn member_escapes(
     match nodes.kind(parent) {
         // Calling a method that does not change the value; on a deep value,
         // only one that hands nothing out.
-        AstKind::CallExpression(c) if c.callee.span() == span => {
-            deep && !matches!(
-                nodes.kind(node),
-                AstKind::StaticMemberExpression(m)
-                    if matches!(m.property.name.as_str(), "includes" | "indexOf" | "lastIndexOf" | "has" | "join")
-            )
-        }
+        // `forEach`, `map`, `reduce` and the like hand the array itself to
+        // their callback, which may change it: only these read it and hand
+        // nothing out (on a deep value, not even a copy).
+        AstKind::CallExpression(c) if c.callee.span() == span => !matches!(
+            nodes.kind(node),
+            AstKind::StaticMemberExpression(m)
+                if matches!(m.property.name.as_str(), "includes" | "indexOf" | "lastIndexOf" | "has" | "join")
+                    || (!deep && matches!(m.property.name.as_str(), "at" | "slice" | "toString"))
+        ),
         AstKind::StaticMemberExpression(m) if m.object.span() == span => {
             member_escapes(p, sem, parent, nest.saturating_sub(1), depth + 1)
         }

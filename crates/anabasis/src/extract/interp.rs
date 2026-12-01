@@ -374,21 +374,40 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn exec_for_of(&mut self, s: &'a ForOfStatement<'a>) {
         let source = self.eval(&s.right);
         // A constant array: one body per element, in order. A `break` or
-        // `continue` ends its own iteration only, which allows more runs
-        // than the code has, never fewer.
+        // `continue` ends its iteration, and the iterations after it may run
+        // or not: more runs than the code has, never fewer.
         if let Value::Array(items) = &source
             && items.len() <= super::lookup::MAX_UNROLL
             && let ForStatementLeft::VariableDeclaration(d) = &s.left
             && let Some(d) = d.declarations.first()
         {
+            let mut iterations = Vec::new();
             for item in items.iter() {
                 self.bind_pattern(&d.id, item.clone());
                 let exit = self.fresh_id();
                 self.frame_mut().breakables.push((exit, true));
                 let body = self.capture(|x| x.exec(&s.body));
                 self.frame_mut().breakables.pop();
-                self.block.extend(ops::eliminate_exits(body, exit));
+                iterations.push((body, exit));
             }
+            // An iteration that may exit (`break`, or `continue` on the
+            // last element) may end the loop: what follows it is optional.
+            let site = self.site(s.span);
+            let mut rest: Vec<IOp> = Vec::new();
+            for (body, exit) in iterations.into_iter().rev() {
+                if ops::block_may_exit(&body, exit) && !rest.is_empty() {
+                    rest = vec![IOp::If {
+                        cond: ICond::Opaque,
+                        site: site.clone(),
+                        then: rest,
+                        otherwise: Vec::new(),
+                    }];
+                }
+                let mut seq = ops::eliminate_exits(body, exit);
+                seq.extend(rest);
+                rest = seq;
+            }
+            self.block.extend(rest);
             return;
         }
         let (source_bind, entity, has_status, nums) = match &source {

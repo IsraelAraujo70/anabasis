@@ -70,6 +70,8 @@ pub(crate) struct BindInfo {
     /// The name to start from; `None` for a loop element named after its source.
     pub base: Option<String>,
     pub source: Option<BindId>,
+    /// A read without `select` or `omit`: its rows carry every field.
+    pub whole_row: bool,
 }
 
 pub(crate) struct Frame<'a> {
@@ -557,6 +559,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             entity,
             base,
             source,
+            whole_row: true,
         });
         self.binds.len() - 1
     }
