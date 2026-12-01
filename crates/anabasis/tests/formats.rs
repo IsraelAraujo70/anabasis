@@ -132,6 +132,15 @@ fn the_ir_carries_its_version() {
         0,
     );
     let keys = opens_with_version(&keys, "ir");
+    // 35: a step promise, `ever`, and a field only a write's filter tests.
+    let jobs = run(
+        &[
+            "extract".as_ref(),
+            corpus("35-job-step-history", "fixed").as_os_str(),
+        ],
+        0,
+    );
+    let jobs = opens_with_version(&jobs, "ir");
     // A decimal field (`type`, `scale`) and a decimal literal (`dec`).
     let decimals = run(
         &[
@@ -182,7 +191,7 @@ fn the_ir_carries_its_version() {
             opens_with_version(&text, "ir")
         })
         .collect();
-    let mut docs = vec![ir, wallet, keys, decimals, lease, provider];
+    let mut docs = vec![ir, wallet, keys, decimals, lease, provider, jobs];
     docs.extend(precise);
     docs.extend(counted);
     same_shape("ir", &docs);

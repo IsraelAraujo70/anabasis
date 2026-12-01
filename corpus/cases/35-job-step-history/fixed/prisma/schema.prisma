@@ -1,0 +1,29 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum JobStatus {
+  QUEUED
+  RUNNING
+  RETRY
+  CANCELLED
+  FAILED
+  DONE
+}
+
+model Job {
+  id            String    @id @default(uuid())
+  kind          String
+  status        JobStatus @default(QUEUED)
+  attempts      Int       @default(0)
+  // How many times the job was cancelled. The status forgets a cancel once
+  // the worker reports the stopped attempt; this count does not.
+  cancellations Int       @default(0)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+}
