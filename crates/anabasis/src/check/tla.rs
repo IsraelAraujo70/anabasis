@@ -913,7 +913,7 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
         }
         let _ = writeln!(
             out,
-            "\\* The places an event of a step stands for: every place of the havoc-only processes one step runs for.\nPlaces(at) ==\n    {cases}\nExpand(evs) == {{[e EXCEPT !.at = a] : e \\in evs, a \\in Places(e.at)}}"
+            "\\* The places an event of a step stands for: every place of the havoc-only processes one step runs for.\nPlaces(at) ==\n    {cases}\nExpand(evs) == UNION {{{{[e EXCEPT !.at = a] : a \\in Places(e.at)}} : e \\in evs}}"
         );
     }
     if !observe {
