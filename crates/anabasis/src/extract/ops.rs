@@ -53,6 +53,8 @@ impl Name {
 pub enum IVal {
     Int(i64),
     Name(Name),
+    /// A value of a tracked enum field.
+    Label(String),
     Unknown,
     /// The instant the clock gives when the statement runs.
     Now,
@@ -215,6 +217,10 @@ pub enum IOp {
         matches: Vec<(String, CmpOp, IVal)>,
         to: Option<To>,
         set: Vec<(String, IUpdate)>,
+        /// The `set_later` candidates of the entity it gives a value.
+        sets: Vec<String>,
+        /// A compare-and-set against the status this read saw.
+        same_as: Option<BindId>,
         on_no_match: OnNoMatch,
         bind: BindId,
         site: Site,

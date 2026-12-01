@@ -11,11 +11,11 @@ a change to a format's version is always listed here, under **Formats**.
 
 **Formats**
 
-- IR **v7** (on top of #46's v6): entities carry `relations` (foreign keys to other entities);
+- IR **v8** (on top of #36's v7): entities carry `relations` (foreign keys to other entities);
   the models a promise's relation points at, and theirs, are entities; a
   `create` and a write set relations in `set`; a `read` carries `match`
   and `exact`; a promise over two rows carries `rows`, and its field terms
-  `row`. See [`ir.md`](docs/ir.md#what-changed-from-v6-and-why).
+  `row`. See [`ir.md`](docs/ir.md#what-changed-from-v7-and-why).
 - Check report **v5** (was 4, from #72): every entity and user promise
   report gains `growth` (row bound, symmetry, local states per run of each
   process). A watch line keeps `watch`: **1**; its report says `check`: **5**.
@@ -31,6 +31,28 @@ a change to a format's version is always listed here, under **Formats**.
   `28-booking-seats` goes from 1,060,410 to 20,592 states with 3 rows.
 - The report says where the states grew.
 - Corpus case `28-booking-seats`.
+
+### v1.x, the precision pack (#36)
+
+**Formats**
+
+- IR **v7**: an entity may list `set_later` (unique fields no row has a
+  value in until a write gives one) and, in `fields`, enum fields (`enum`,
+  `values`) a promise names; a write may say which of those it `sets`, and
+  its `where` may be `{"same_as": bind}` (a compare-and-set against the
+  status a read saw); a value may be a `{"label": ...}` of an enum field.
+  Additions only: no earlier field changed meaning. See
+  [`ir.md`](docs/ir.md#what-changed-from-v6-and-why).
+
+**Added**
+
+- A write filtered by the status a read saw is a compare-and-set; a row
+  found by a field only a later write sets is found only after that write;
+  `uuidv7()` and other random ids of known packages in a create's `data`
+  count as generated; mapper functions and object-literal methods are
+  followed, and handing a value to a project function that keeps it
+  unchanged no longer makes it opaque; promises may read an enum field as a
+  discriminator. Corpus cases 20 to 24.
 
 ### v0.6, first contact with real code (#12, #13, #14)
 

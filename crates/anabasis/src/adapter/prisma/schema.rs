@@ -60,6 +60,9 @@ pub struct FieldDef {
     /// `@relation(fields: [...], references: [...])`: the foreign-key fields
     /// of this model and the fields of `ty` they reference.
     pub relation: Option<(Vec<String>, Vec<String>)>,
+    /// For a relation field, the scalar fields of this model it stores in
+    /// (`@relation(fields: [...])`): a write through the relation sets them.
+    pub relation_fields: Vec<String>,
     /// `@updatedAt`: the client sets it to the clock on every create and
     /// update that does not set it.
     pub updated_at: bool,
@@ -272,6 +275,7 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
         default: None,
         column: name.into(),
         relation: None,
+        relation_fields: Vec::new(),
         updated_at: false,
     };
     for (attr, args) in attributes(rest) {
@@ -279,7 +283,10 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
             "id" => field.id = true,
             "unique" => field.unique = true,
             "default" => field.default = args.map(|a| a.trim().to_owned()),
-            "relation" => field.relation = args.and_then(relation_args),
+            "relation" => {
+                field.relation = args.and_then(relation_args);
+                field.relation_fields = args.map(relation_fields).unwrap_or_default();
+            }
             "updatedAt" => field.updated_at = true,
             "map" => {
                 if let Some(column) = args.and_then(|a| unquote(a.trim())) {
@@ -309,6 +316,25 @@ fn relation_args(args: &str) -> Option<(Vec<String>, Vec<String>)> {
         )
     };
     Some((list("fields")?, list("references")?))
+}
+
+/// The names in `fields: [a, b]` of a `@relation(...)`'s arguments.
+fn relation_fields(args: &str) -> Vec<String> {
+    let Some(start) = args.find("fields:") else {
+        return Vec::new();
+    };
+    let rest = &args[start + "fields:".len()..];
+    let (Some(open), Some(close)) = (rest.find('['), rest.find(']')) else {
+        return Vec::new();
+    };
+    if close < open {
+        return Vec::new();
+    }
+    rest[open + 1..close]
+        .split(',')
+        .map(|f| f.trim().to_owned())
+        .filter(|f| !f.is_empty())
+        .collect()
 }
 
 /// `@name` or `@name(args)` attributes on a field line, with balanced

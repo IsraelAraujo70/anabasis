@@ -173,7 +173,9 @@ impl Walk<'_> {
 
     fn allowed_by(&self, filter: &Where) -> BTreeSet<String> {
         match filter {
-            Where::Any => self.states.iter().cloned().collect(),
+            // The status a read saw: as far as the filter alone says, any;
+            // the tests on that read narrow it (`assume`).
+            Where::Any | Where::SameAs(_) => self.states.iter().cloned().collect(),
             Where::In(s) => s.iter().cloned().collect(),
             Where::NotIn(s) => self
                 .states
