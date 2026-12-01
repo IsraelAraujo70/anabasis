@@ -86,4 +86,27 @@ export class FoldersController {
   clear() {
     return this.prisma.tag.deleteMany({});
   }
+
+  @Post('pins/:id/done')
+  pin(@Param('id') id: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const pin = await tx.pin.findUnique({ where: { id } });
+      await tx.$queryRaw`SELECT id FROM "Folder" WHERE id = ${pin?.folderId} FOR UPDATE`; // lock: none
+      return tx.pin.update({ where: { id }, data: { status: 'DONE' } });
+    });
+  }
+
+  @Post('tabs/:id/done')
+  tab(@Param('id') id: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const tab = await tx.tab.findUniqueOrThrow({ where: { id } });
+      await tx.$queryRaw`SELECT id FROM "Shelf" WHERE code = ${tab.shelfCode} FOR UPDATE`; // lock: unknown
+      return tx.tab.update({ where: { id }, data: { status: 'DONE' } });
+    });
+  }
+
+  @Post('shelves/:code/rename')
+  renameShelf(@Param('code') code: string, @Body() body: { code: string }) {
+    return this.prisma.shelf.update({ where: { code }, data: { code: body.code } });
+  }
 }

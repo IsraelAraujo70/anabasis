@@ -1079,7 +1079,9 @@ the Node process seeing two queries return in an order the database did not
 use; a statement inside code the extractor cannot follow (a `try`/`catch`)
 that has no statement of its own in the IR; stacks without source maps;
 work a run starts in the background (a timer, an event handler), whose
-queries inherit the run and fit no entry point.
+queries inherit the run and fit no entry point; a lock on a parent row
+(#36), which is read as a step of every tracked row whose foreign key the
+query was given, so a run on a sibling row can look like it locked this one.
 
 ## Limits
 

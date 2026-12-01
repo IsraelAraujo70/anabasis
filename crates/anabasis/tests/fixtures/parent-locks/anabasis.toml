@@ -17,3 +17,9 @@ terminal = ["DONE"]
 
 [entities.Tag]
 terminal = ["DONE"]
+
+[entities.Pin]
+terminal = ["DONE"]
+
+[entities.Tab]
+terminal = ["DONE"]

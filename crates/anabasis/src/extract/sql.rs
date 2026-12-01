@@ -41,6 +41,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     if let Some((_, m)) = others.iter().find(|(x, _)| x.eq_ignore_ascii_case(&t)) {
                         let at = self.loc(span);
                         self.untracked_writes.push((m.clone(), at));
+                        if let Some(model) = self.p.schema.models.iter().position(|x| x.name == *m)
+                        {
+                            self.parent_rekeyed(model, None);
+                        }
                     }
                 }
             }

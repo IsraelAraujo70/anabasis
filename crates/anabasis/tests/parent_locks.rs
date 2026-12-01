@@ -65,6 +65,6 @@ fn only_a_lock_on_one_parent_for_good_is_kept() {
             want.insert(i as u32 + 1, mark.trim().to_owned());
         }
     }
-    assert_eq!(want.len(), 5, "the fixture lost markers");
+    assert_eq!(want.len(), 6, "the fixture lost markers");
     assert_eq!(got, want);
 }
