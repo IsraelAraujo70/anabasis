@@ -938,7 +938,7 @@ entries, ignoring the count). The edits these tests make were run on main's
 binary first: they give exactly the findings the tests expect.
 #### Outbox causality and external calls (#45): acceptance
 
-Status: done, in review (IR v10; how it works in
+Status: done, in review (IR v11; how it works in
 [`model.md`](model.md#outbox-causality-and-calls-as-events)). Both cases give
 their verdicts on everystate and TLC with the same state counts, and every
 new rule has its test, seen failing with the rule mutated. What changed from
@@ -950,7 +950,13 @@ message is written or a call made; the outbox names the row by a foreign key
 (`OutboxMessage.order`); a counted call's function body is still followed,
 and the call is an event after it; the tests that go through the extractor
 are in `tests/outbox.rs`; `conform` lists a promise that counts as not
-checked against traces.
+checked against traces. A cross-review found four false passes, now closed
+with tests seen failing on the code before the fix: a counted call the
+extractor loses (a retry helper, `Promise.all`, a recursion) now loses the
+count with a not-covered entry, and the promise may break there; a marker
+model with a relation is not trusted (a cascade may remove a marker); two
+counts of one child model each count through their own key; more messages
+than the bound get a note that names it.
 
 Cases `37-order-outbox-ship` and `38-job-paid-call`. The third case the issue
 names, `payment-honest-provider`, is an assumption about a provider's answers
