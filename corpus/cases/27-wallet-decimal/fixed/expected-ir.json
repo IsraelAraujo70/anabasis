@@ -1,0 +1,58 @@
+{
+  "ir": 10,
+  "entities": [
+    { "name": "Wallet", "status": null, "states": [], "default": null, "terminal": [],
+      "generated": ["id"],
+      "fields": [{"name": "balance", "at": "prisma/schema.prisma:13:3", "type": "decimal", "scale": 4}] }
+  ],
+  "processes": [
+    { "id": "WalletsController.open", "trigger": {"kind": "http", "route": "POST /wallets"},
+      "at": "src/wallets/wallets.controller.ts:18:3",
+      "body": [
+        { "op": "create", "entity": "Wallet", "status": {"default": true}, "set": {"balance": 0},
+          "at": "src/wallets/wallets.service.ts:10:12", "via": ["src/wallets/wallets.controller.ts:19:12"] }
+      ] },
+    { "id": "WalletsController.deposit", "trigger": {"kind": "http", "route": "POST /wallets/:id/deposits"},
+      "at": "src/wallets/wallets.controller.ts:23:3",
+      "body": [
+        { "op": "if", "cond": {"or": [{"not": {"cmp": ["body.amount", "=", "body.amount"]}}, {"cmp": ["body.amount", "<=", 0]}]}, "at": "src/wallets/wallets.service.ts:15:5", "via": ["src/wallets/wallets.controller.ts:24:12"],
+          "then": [
+            { "op": "throw", "at": "src/wallets/wallets.service.ts:16:7", "via": ["src/wallets/wallets.controller.ts:24:12"] }
+          ] },
+        { "op": "transaction", "isolation": "read_committed", "at": "src/wallets/wallets.service.ts:18:12", "via": ["src/wallets/wallets.controller.ts:24:12"],
+          "body": [
+            { "op": "write", "entity": "Wallet", "row": {"id": "id"}, "where": "any",
+              "set": {"balance": {"add": "body.amount"}}, "on_no_match": "throw",
+              "at": "src/wallets/wallets.service.ts:19:30", "via": ["src/wallets/wallets.controller.ts:24:12"] }
+          ] }
+      ] },
+    { "id": "WalletsController.withdraw", "trigger": {"kind": "http", "route": "POST /wallets/:id/withdrawals"},
+      "at": "src/wallets/wallets.controller.ts:28:3",
+      "body": [
+        { "op": "if", "cond": {"or": [{"not": {"cmp": ["body.amount", "=", "body.amount"]}}, {"cmp": ["body.amount", "<=", 0]}]}, "at": "src/wallets/wallets.service.ts:28:5", "via": ["src/wallets/wallets.controller.ts:29:12"],
+          "then": [
+            { "op": "throw", "at": "src/wallets/wallets.service.ts:29:7", "via": ["src/wallets/wallets.controller.ts:29:12"] }
+          ] },
+        { "op": "transaction", "isolation": "read_committed", "at": "src/wallets/wallets.service.ts:31:12", "via": ["src/wallets/wallets.controller.ts:29:12"],
+          "body": [
+            { "op": "lock", "kind": "row", "entity": "Wallet", "row": {"id": "id"},
+              "at": "src/wallets/wallets.service.ts:34:13", "via": ["src/wallets/wallets.controller.ts:29:12"] },
+            { "op": "read", "entity": "Wallet", "row": {"id": "id"}, "where": "any", "bind": "wallet",
+              "on_no_match": "throw", "at": "src/wallets/wallets.service.ts:35:28", "via": ["src/wallets/wallets.controller.ts:29:12"] },
+            { "op": "if", "cond": {"cmp": ["wallet.balance", "<", "body.amount"]}, "at": "src/wallets/wallets.service.ts:36:7", "via": ["src/wallets/wallets.controller.ts:29:12"],
+              "then": [
+                { "op": "throw", "at": "src/wallets/wallets.service.ts:37:9", "via": ["src/wallets/wallets.controller.ts:29:12"] }
+              ] },
+            { "op": "write", "entity": "Wallet", "row": {"id": "id"}, "where": "any",
+              "set": {"balance": {"sub": "body.amount"}}, "on_no_match": "throw",
+              "at": "src/wallets/wallets.service.ts:39:29", "via": ["src/wallets/wallets.controller.ts:29:12"] }
+          ] }
+      ] }
+  ],
+  "transition_tables": [],
+  "promises": [
+    { "name": "balance-never-negative", "entity": "Wallet", "at": "anabasis.promises.ts:4:1",
+      "holds": {"cmp": [{"field": "balance"}, ">=", 0]} }
+  ],
+  "uncovered": []
+}

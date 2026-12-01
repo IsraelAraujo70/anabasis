@@ -7,6 +7,24 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### v1.x, `Decimal` fields in promises (#38)
+
+**Formats**
+
+- IR **v9**: an entry of `fields` may be a decimal, `{"name", "at",
+  "type": "decimal", "scale"}`, and a value or a promise term may be a
+  decimal literal, `{"dec": "10.5"}`, exact, or a sum or difference,
+  `{"plus": [a, b]}` / `{"minus": [a, b]}`. See
+  [`ir.md`](docs/ir.md#what-changed-from-v8-and-why).
+
+**Added**
+
+- Promises over `Decimal` fields (`w.balance.gte(0)`), checked on scaled
+  integers; Decimal.js comparisons, `.plus`, `.minus`, `.negated()` and
+  `new Prisma.Decimal(x)` in the code; conform reads decimals exactly and
+  counts in the coarsest unit the trace allows; corpus case
+  `27-wallet-decimal`.
+
 ### v1.x, several rows, foreign keys and symmetry (#39, #23)
 
 **Formats**

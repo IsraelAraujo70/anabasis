@@ -86,6 +86,8 @@ pub fn lower(ir: &Ir, entity: &Entity, promise: &UserPromise) -> Lowered {
             enum_name: None,
             values: Vec::new(),
             at: promise.at.clone(),
+            // A count, or a sum of an `Int` field: an integer.
+            scale: None,
         });
     }
     let holds = match &promise.rule {
@@ -771,6 +773,28 @@ fn rename_val(v: &Val, renamed: &BTreeMap<String, Option<String>>) -> Val {
             Some(None) => Val::unknown(),
             None => v.clone(),
         },
+        Val::Plus { plus } => {
+            let [a, b] = &**plus;
+            let (a, b) = (rename_val(a, renamed), rename_val(b, renamed));
+            if a.is_unknown() || b.is_unknown() {
+                Val::unknown()
+            } else {
+                Val::Plus {
+                    plus: Box::new([a, b]),
+                }
+            }
+        }
+        Val::Minus { minus } => {
+            let [a, b] = &**minus;
+            let (a, b) = (rename_val(a, renamed), rename_val(b, renamed));
+            if a.is_unknown() || b.is_unknown() {
+                Val::unknown()
+            } else {
+                Val::Minus {
+                    minus: Box::new([a, b]),
+                }
+            }
+        }
         other => other.clone(),
     }
 }

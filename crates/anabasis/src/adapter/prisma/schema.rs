@@ -57,6 +57,11 @@ pub struct FieldDef {
     pub default: Option<String>,
     /// The column name: `@map("...")`, or the field name.
     pub column: String,
+    /// For a `Decimal`, the number of decimal places the column keeps:
+    /// `@db.Decimal(p, s)` says `s`, `@db.Money` 2, and Prisma's default
+    /// on Postgres is `Decimal(65, 30)`. `None` for any other type, and for
+    /// `@db.Decimal` with no arguments: a `numeric` that keeps every place.
+    pub scale: Option<u32>,
     /// `@relation(fields: [...], references: [...])`: the foreign-key fields
     /// of this model and the fields of `ty` they reference.
     pub relation: Option<(Vec<String>, Vec<String>)>,
@@ -274,6 +279,7 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
         unique: false,
         default: None,
         column: name.into(),
+        scale: (ty == "Decimal").then_some(30),
         relation: None,
         relation_fields: Vec::new(),
         updated_at: false,
@@ -293,6 +299,17 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
                     field.column = column;
                 }
             }
+            "db.Decimal" if field.scale.is_some() => {
+                // `Decimal(p)` is `Decimal(p, 0)`; no arguments, a `numeric`
+                // that keeps every place (`None`).
+                field.scale = args.map(str::trim).filter(|a| !a.is_empty()).map(|a| {
+                    a.split(',')
+                        .nth(1)
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(0)
+                });
+            }
+            "db.Money" if field.scale.is_some() => field.scale = Some(2),
             _ => {}
         }
     }

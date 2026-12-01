@@ -91,8 +91,48 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
         ),
         (
             "promise<Stock>('a', (s) => s.units >= 0.5);",
-            "4:39",
-            "only integers",
+            "4:28",
+            "not a whole number of the field's units",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.price >= 0);",
+            "4:28",
+            "`price` is a Decimal: compare it with its methods",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.price.gte('0.001'));",
+            "4:28",
+            "it counts in 10^-2",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.price.gte('ten'));",
+            "4:40",
+            "not a decimal number",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.units.gte(0));",
+            "4:28",
+            "Decimal.js methods compare a `Decimal` field",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.price.isNegative());",
+            "4:28",
+            "a Decimal compares with .gt, .gte, .lt, .lte or .eq",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.raw.gte(0));",
+            "4:28",
+            "`raw` is a `numeric` with no scale",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.plain.gte('0.0000001'));",
+            "4:28",
+            "it counts in 10^-6",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.price.gte(0) && s.units >= 0);",
+            "4:28",
+            "different decimal places",
         ),
         (
             "promise('a', (s: Stock) => s.units >= 0);",
@@ -457,6 +497,46 @@ fn a_field_written_through_an_alias_or_a_library_is_any_value() {
     }
 }
 
+/// A `Decimal` field compares through its Decimal.js methods, against a
+/// number, a decimal string or another field, and the IR keeps the
+/// literal exact with the field's scale.
+#[test]
+fn a_decimal_field_compares_through_its_methods() {
+    let dir = project(
+        "decimal",
+        &format!(
+            "{HEADER}promise<Stock>('priced', (s) => s.price.greaterThanOrEqualTo('0.50') && !s.price.eq(99.9));\n"
+        ),
+    );
+    let ir: Ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let value = serde_json::to_value(&ir).expect("json");
+    assert_eq!(
+        value["promises"][0]["holds"],
+        serde_json::json!({"and": [
+            {"cmp": [{"field": "price"}, ">=", {"dec": "0.5"}]},
+            {"not": {"cmp": [{"field": "price"}, "=", {"dec": "99.9"}]}}
+        ]})
+    );
+    let stock = value["entities"]
+        .as_array()
+        .and_then(|es| es.iter().find(|e| e["name"] == "Stock"))
+        .expect("Stock");
+    assert_eq!(stock["fields"][0]["scale"], 2, "{stock}");
+    // Prisma's default `Decimal` keeps 30 places; the model counts
+    // millionths of it, and `0` and `'0.01'` are whole numbers of those.
+    let dir = project(
+        "decimal-default",
+        &format!("{HEADER}promise<Stock>('plain', (s) => s.plain.gte(0) && s.plain.lt('0.01'));\n"),
+    );
+    let ir: Ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let value = serde_json::to_value(&ir).expect("json");
+    let stock = value["entities"]
+        .as_array()
+        .and_then(|es| es.iter().find(|e| e["name"] == "Stock"))
+        .expect("Stock");
+    assert_eq!(stock["fields"][0]["scale"], 30, "{stock}");
+}
+
 /// A callback on a method no entry point is made from hears nothing: the
 /// report says so instead of dropping the link.
 #[test]
@@ -479,4 +559,46 @@ fn a_callback_that_is_not_an_entry_point_is_not_covered() {
     );
     assert_eq!(ir.providers.len(), 1);
     assert!(ir.processes.iter().all(|p| p.callback.is_none()));
+}
+
+/// With no decimal field tracked, the models have no NaN, so a Decimal.js
+/// test (which NaN fails both ways) is opaque; once a promise tracks a
+/// decimal field, it is a comparison and NaN is in every model.
+#[test]
+fn decimal_tests_are_opaque_until_a_decimal_field_is_tracked() {
+    let code = "import { Body, Controller, Param, Post } from '@nestjs/common';\n\
+                import { Prisma } from './generated/prisma/client.js';\n\
+                import { PrismaService } from './prisma.service.js';\n\
+                @Controller('lots')\n\
+                export class LotsController {\n\
+                  constructor(private readonly prisma: PrismaService) {}\n\
+                  @Post(':id/fill')\n\
+                  async fill(@Param('id') id: string, @Body() body: { qty: string }) {\n\
+                    const qty = new Prisma.Decimal(body.qty);\n\
+                    if (!qty.isFinite()) {\n\
+                      await this.prisma.stock.update({ where: { id }, data: { units: { decrement: 1 } } });\n\
+                    }\n\
+                  }\n\
+                }\n";
+    let conds = |promises: &str| {
+        let dir = project(
+            &format!("nan-{}", promises.len()),
+            &format!("{HEADER}{promises}\n"),
+        );
+        fs::write(dir.0.join("src/lots.controller.ts"), code).expect("write");
+        let ir: Ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+        let fill = ir
+            .processes
+            .iter()
+            .find(|p| p.id == "LotsController.fill")
+            .expect("fill");
+        serde_json::to_value(&fill.body[0]).expect("json")["cond"].clone()
+    };
+    assert_eq!(conds("promise<Stock>('u', (s) => s.units >= 0);"), "opaque");
+    assert_eq!(
+        conds(
+            "promise<Stock>('u', (s) => s.units >= 0);\npromise<Stock>('p', (s) => s.price.gte(0));"
+        ),
+        serde_json::json!({"not": {"cmp": ["body.qty", "=", "body.qty"]}})
+    );
 }
