@@ -585,8 +585,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return None;
         };
         match &name.root {
-            super::ops::Root::Param(_) => Some(IVal::Name(name.clone())),
-            super::ops::Root::Bind(b) => match self.binds[*b].entity {
+            crate::extract::ops::Root::Param(_) => Some(IVal::Name(name.clone())),
+            crate::extract::ops::Root::Bind(b) => match self.binds[*b].entity {
                 Some(e) => match name.path.as_slice() {
                     [field]
                         if self.ents[e].rels.iter().any(|(f, _)| f == field)
