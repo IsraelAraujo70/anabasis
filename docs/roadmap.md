@@ -1155,7 +1155,7 @@ Each needs a corpus case and its own plan before work starts.
   checker proves every behaviour of the extracted model is allowed by it.
 - Liveness promises that credit repairs ("a PENDING payment is eventually
   settled or failed" by a reconciler): need certain repairs first, exact
-  reads and writes in one-row models and declared retries
+  reads and writes in one-row models and declared retries (#86)
   ([why](model.md#promises-about-what-happens-later)).
 
 ## Open questions for the maintainer

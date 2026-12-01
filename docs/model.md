@@ -836,7 +836,7 @@ broken, which is what a fix such as case 41's transaction gives. A form
 that credits repairs needs certain repairs first: reads and writes whose
 whole filter the IR keeps that find the row exactly when it matches, in
 models of one row, and declared retries and redelivery (providers, the
-outbox) with their fairness. That is the follow-up issue.
+outbox) with their fairness (#86).
 
 ## Refinement
 

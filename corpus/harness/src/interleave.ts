@@ -21,8 +21,14 @@ export interface Pause {
   crash(): void;
 }
 
-/** What a crashed caller fails with (see `Pause.crash`). */
+/**
+ * What a crashed caller fails with (see `Pause.crash`). It carries the code
+ * Postgres gives a session it terminates (`57P01`), as a run whose process
+ * dies looks to the database: a failure the code does not show, which
+ * `anabasis conform` leaves out with its transaction.
+ */
 export class Crash extends Error {
+  readonly code = '57P01';
   constructor() {
     super('the run died here (a crash forced by the scenario)');
   }
