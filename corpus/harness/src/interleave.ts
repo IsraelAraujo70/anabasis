@@ -16,7 +16,9 @@ export interface Pause {
   /**
    * Makes the held caller fail with `Crash`, as if its process died right
    * after the query: what the query did stays (committed, or rolled back
-   * with its transaction), and nothing after it runs.
+   * with its transaction), and nothing after it runs, as long as the code
+   * under test does not catch the error (a `try` around the query would see
+   * a thrown error, not a dead process).
    */
   crash(): void;
 }
@@ -25,7 +27,12 @@ export interface Pause {
  * What a crashed caller fails with (see `Pause.crash`). It carries the code
  * Postgres gives a session it terminates (`57P01`), as a run whose process
  * dies looks to the database: a failure the code does not show, which
- * `anabasis conform` leaves out with its transaction.
+ * `anabasis conform` leaves out with its transaction. Build the client as
+ * every scenario does, `traced(..., client.$extends(interleaver.extension()))`:
+ * the recorder then sees each query before the interleaver holds its caller,
+ * so the trace has the query as it returned and `Crash` only on the
+ * rollback. The other way round, the query itself would carry the error and
+ * be left out although it ran.
  */
 export class Crash extends Error {
   readonly code = '57P01';
@@ -50,7 +57,7 @@ interface PendingPause {
 export class Interleaver {
   private readonly pending: PendingPause[] = [];
 
-  /** The next query that matches holds its caller until `release()`. One-shot. */
+  /** The next query that matches holds its caller until `release()` or `crash()`. One-shot. */
   pauseAfter(match: (event: QueryEvent) => boolean): Pause {
     let arrived!: () => void;
     let open!: (how: 'release' | 'crash') => void;

@@ -855,22 +855,34 @@ that.
   the promise, the runs in progress may die and nothing else runs: the row
   stays broken. A liveness promise is violated exactly when a committed row
   can break it, which is what a `promise` checks.
-- **Assuming that crons keep firing does not help yet.** A repair is
-  certain in the model only when it is a create: every write and read may
-  miss its row (a filter the IR dropped), and a row named by a value the
-  extractor could not name may be another one. So a fair cron may always
-  take the path that misses. Assuming it takes each path now and then
-  forces branches the code may never take, which breaks the contract (seen
-  in review). A "no run in progress" invariant (quiescence) has the same
-  verdicts as a `promise` too, for the first reason.
+- **Assuming that crons keep firing does not help yet.** A run repairs
+  the row for sure only when it already names it (by a value it started
+  with, such as a message's field) and its repair cannot miss (a create of
+  a counted row, a call, an outbox message). A cron names nothing: it must
+  first find the row by a read or write, and every one may miss it (a
+  filter the IR dropped) or take a row named by a value the extractor could
+  not name for another one. So a fair cron may always take the path that
+  misses. Assuming it takes each path now and then forces branches the code
+  may never take, which breaks the contract (seen in review). A consumer
+  fed by the outbox does name the row, but nothing says a message is
+  delivered again after its run died.
+- A "no run in progress" invariant (quiescence) has the same verdicts as a
+  `promise` too, for the first two reasons.
+
+The equivalence needs every run in progress to be allowed to die. A bound
+on deaths (at most one per behaviour, say) is not one: two runs that each
+broke the row and each sit before a repair that cannot miss would then
+repair it, so a liveness promise would hold where the `promise` does not.
+But a bound on crashes is an assumption the code does not give.
 
 So the liveness promise anabasis checks is a `promise` on the committed
 row: it holds only when no crash between statements can leave the row
 broken, which is what a fix such as case 41's transaction gives. A form
-that credits repairs needs certain repairs first: reads and writes whose
-whole filter the IR keeps that find the row exactly when it matches, in
-models of one row, and declared retries and redelivery (providers, the
-outbox) with their fairness (#86).
+that credits repairs needs repairs that reach the row for sure first:
+reads and writes whose whole filter the IR keeps that find the row exactly
+when it matches, in models of one row, for crons; declared retries and
+redelivery (providers, the outbox) with their fairness, for consumers
+(#86).
 
 ## Refinement
 
