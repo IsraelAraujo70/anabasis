@@ -3,7 +3,6 @@
   "entities": [
     { "name": "Booking", "status": {"field": "status", "enum": "BookingStatus", "at": "prisma/schema.prisma:25:3"},
       "default": "PENDING", "terminal": ["CANCELLED", "COMPLETED"], "generated": ["id"],
-      "set_later": ["paymentIntentId"],
       "states": [
         {"name": "PENDING", "at": "prisma/schema.prisma:11:3"},
         {"name": "AWAITING_PAYMENT", "at": "prisma/schema.prisma:12:3"},
@@ -38,7 +37,7 @@
               "via": ["src/bookings/bookings.controller.ts:15:12", "src/bookings/bookings.service.ts:38:26"] }
           ] },
         { "op": "write", "entity": "Booking", "row": {"id": "id"}, "where": {"in": ["PENDING"]},
-          "to": "AWAITING_PAYMENT", "sets": ["paymentIntentId"], "on_no_match": "noop", "at": "src/bookings/bookings.service.ts:39:29",
+          "to": "AWAITING_PAYMENT", "on_no_match": "noop", "at": "src/bookings/bookings.service.ts:39:29",
           "via": ["src/bookings/bookings.controller.ts:15:12"] }
       ] },
     { "id": "BookingsController.cancel", "trigger": {"kind": "http", "route": "POST /bookings/:id/cancel"},

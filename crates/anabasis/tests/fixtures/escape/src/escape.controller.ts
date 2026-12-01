@@ -1,0 +1,74 @@
+import { Controller, Param, Post } from '@nestjs/common';
+import { OrderStatus } from './generated/prisma/enums.js';
+import { PrismaService } from './prisma.service.js';
+
+const seen: OrderStatus[][] = [];
+
+/** Reads its list and keeps nothing. */
+function nonEmpty(list: OrderStatus[]): boolean {
+  return list.length > 0;
+}
+
+/** Overloaded: the first declaration has no body, the second widens. */
+function widen(list: OrderStatus[]): void;
+function widen(list: OrderStatus[]): void {
+  list.push(OrderStatus.DELIVERED);
+}
+
+/** Widens through `arguments`, never naming its parameter. */
+function widenAll(list: OrderStatus[]): void {
+  (arguments[0] as OrderStatus[]).push(OrderStatus.DELIVERED);
+}
+
+/** Keeps what it is handed, where later code may change it. */
+function remember(list: OrderStatus[]): boolean {
+  seen.push(list);
+  return true;
+}
+
+/** Static methods: one only reads, one is overloaded. */
+class Lists {
+  static count(list: OrderStatus[]): number {
+    return list.length > 0 ? 1 : 0;
+  }
+
+  static grow(list: OrderStatus[], extra: OrderStatus): void;
+  static grow(list: OrderStatus[]): void;
+  static grow(list: OrderStatus[]): void {
+    list.push(OrderStatus.DELIVERED);
+  }
+}
+
+@Controller('escape')
+export class EscapeController {
+  constructor(private readonly prisma: PrismaService) {}
+
+  @Post(':id/cancel')
+  async cancel(@Param('id') id: string) {
+    const order = await this.prisma.order.findUniqueOrThrow({ where: { id } });
+    const kept = [OrderStatus.PENDING];
+    nonEmpty(kept);
+    if (!kept.includes(order.status)) throw new Error('late'); // expect: {"cond": {"status": "order", "not_in": ["PENDING"]}}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const counted = [OrderStatus.PENDING];
+    Lists.count(counted);
+    if (!counted.includes(order.status)) throw new Error('late'); // expect: {"cond": {"status": "order", "not_in": ["PENDING"]}}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const widened = [OrderStatus.PENDING];
+    widen(widened);
+    if (!widened.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const also = [OrderStatus.PENDING];
+    widenAll(also);
+    if (!also.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const remembered = [OrderStatus.PENDING];
+    remember(remembered);
+    if (!remembered.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const grown = [OrderStatus.PENDING];
+    Lists.grow(grown);
+    if (!grown.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+  }
+}

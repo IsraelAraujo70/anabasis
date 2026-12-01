@@ -2147,7 +2147,13 @@ impl<'m> ProcCompiler<'m> {
                         }
                     }
                     Micro::Run { stmt, .. } => match &self.stmts[*stmt].kind {
-                        StmtKind::Write { matches, set, .. } => {
+                        StmtKind::Write {
+                            matches,
+                            set,
+                            same_as,
+                            ..
+                        } => {
+                            used.extend(same_as.iter().cloned());
                             for (_, _, e) in matches {
                                 e.fields(&mut used);
                             }

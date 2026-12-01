@@ -1,7 +1,8 @@
 # What `anabasis check` must report for this project. The corpus tests check
 # every `line` and `snippet` against the source, so they cannot drift.
 #
-# The webhook finds the payment by `providerRef`. Nothing sets that field but
+# The webhook finds the payment by `providerRef`, with `update`: a unique
+# `where`, which refuses a missing or null value. Nothing sets that field but
 # `submit`'s last write, which sets PROCESSING with it, so the webhook cannot
 # find the payment before that write and PAID always comes after it. Before
 # #36 the model let a lookup by `providerRef` hit the row at any time, and

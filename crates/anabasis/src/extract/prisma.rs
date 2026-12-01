@@ -267,6 +267,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let site = self.site(span);
         let name = self.entity_name(entity).to_owned();
+        self.lookups_by_set_later(entity, method, &get("where"));
         match method {
             "findUnique" | "findUniqueOrThrow" | "findFirst" | "findFirstOrThrow" => {
                 let (row, filter) = self.analyze_where(entity, &get("where"));
@@ -900,6 +901,47 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 ent.set_later.clear();
                 Vec::new()
             }
+        }
+    }
+
+    /// A filter on a `set_later` field that may match a row with no value
+    /// in it takes the field off the list. Prisma refuses `null` and
+    /// `undefined` for a unique field in the methods that take a unique
+    /// `where` (`findUnique`, `update`, `upsert`, ...); elsewhere `null` is
+    /// `IS NULL` (it finds exactly the rows nothing gave a value yet) and
+    /// `undefined` drops the filter, and an input may be either.
+    fn lookups_by_set_later(&mut self, entity: usize, method: &str, w: &Value<'a>) {
+        if matches!(
+            method,
+            "findUnique" | "findUniqueOrThrow" | "update" | "upsert" | "delete"
+        ) || self.ents[entity].set_later.is_empty()
+        {
+            return;
+        }
+        let Value::Object(obj) = w else {
+            // A `where` the extractor cannot see into may name any field.
+            if !matches!(w, Value::Undefined) {
+                self.ents[entity].set_later.clear();
+            }
+            return;
+        };
+        if obj.opaque {
+            self.ents[entity].set_later.clear();
+            return;
+        }
+        // Only the top level is read; a field under `AND`, `OR` or `NOT`
+        // counts too, conservatively.
+        let nested = ["AND", "OR", "NOT"]
+            .iter()
+            .any(|k| !matches!(obj.get(k), Value::Undefined));
+        let named: Vec<String> = self.ents[entity]
+            .set_later
+            .iter()
+            .filter(|f| nested || !matches!(obj.get(f), Value::Undefined))
+            .cloned()
+            .collect();
+        for f in named {
+            self.ents[entity].set_later.remove(&f);
         }
     }
 

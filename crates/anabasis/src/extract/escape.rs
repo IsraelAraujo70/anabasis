@@ -327,6 +327,9 @@ struct Callee<'a> {
     params: &'a FormalParameters<'a>,
     /// Whether its body reads `this` (an arrow's is the outer one).
     uses_this: bool,
+    /// Whether its body reads `arguments`, which reaches every parameter
+    /// without naming it.
+    uses_arguments: bool,
 }
 
 fn file_of(p: &Project<'_>, sem: &Semantic<'_>) -> Option<FileId> {
@@ -395,11 +398,9 @@ fn declared(
 fn function_at<'a>(p: &Project<'a>, file: FileId, symbol: SymbolId) -> Option<Callee<'a>> {
     let sem = &p.files[file].semantic;
     match sem.symbol_declaration(symbol).kind() {
-        AstKind::Function(f) => Some(Callee {
-            file,
-            params: &f.params,
-            uses_this: reads_this_fn(f),
-        }),
+        // An overloaded function is declared first by a signature with no
+        // body (TypeScript puts the implementation last): nothing is known.
+        AstKind::Function(f) if f.body.is_some() => Some(fn_callee(file, f)),
         AstKind::VariableDeclarator(d) if !sem.scoping().symbol_is_mutated(symbol) => {
             function_expr(file, d.init.as_ref()?)
         }
@@ -409,15 +410,13 @@ fn function_at<'a>(p: &Project<'a>, file: FileId, symbol: SymbolId) -> Option<Ca
 
 fn function_expr<'a>(file: FileId, e: &'a Expression<'a>) -> Option<Callee<'a>> {
     match super::interp::strip_parens(e) {
-        Expression::FunctionExpression(f) => Some(Callee {
-            file,
-            params: &f.params,
-            uses_this: reads_this_fn(f),
-        }),
+        Expression::FunctionExpression(f) if f.body.is_some() => Some(fn_callee(file, f)),
         Expression::ArrowFunctionExpression(a) => Some(Callee {
             file,
             params: &a.params,
             uses_this: false,
+            // An arrow's `arguments` is the enclosing function's.
+            uses_arguments: false,
         }),
         _ => None,
     }
@@ -447,11 +446,8 @@ fn member_function<'a>(
                     }
                     ObjectPropertyKind::MethodProperty(m) => {
                         if key_is(&m.key, name) {
-                            found = (m.kind == ObjectMethodKind::Method).then(|| Callee {
-                                file,
-                                params: &m.value.params,
-                                uses_this: reads_this_fn(&m.value),
-                            });
+                            found = (m.kind == ObjectMethodKind::Method && m.value.body.is_some())
+                                .then(|| fn_callee(file, &m.value));
                         }
                     }
                     ObjectPropertyKind::SpreadProperty(_) => found = None,
@@ -459,16 +455,14 @@ fn member_function<'a>(
             }
             found
         }
+        // The first definition of the name: an overloaded method's is a
+        // signature with no body, and then nothing is known.
         AstKind::Class(class) => class.body.body.iter().find_map(|el| match el {
             ClassElement::MethodDefinition(m) if m.r#static && key_is(&m.key, name) => {
-                Some(Callee {
-                    file,
-                    params: &m.value.params,
-                    uses_this: reads_this_fn(&m.value),
-                })
+                Some(m.value.body.as_ref().map(|_| fn_callee(file, &m.value)))
             }
             _ => None,
-        }),
+        })?,
         _ => None,
     }
 }
@@ -477,18 +471,35 @@ fn key_is(key: &PropertyKey<'_>, name: &str) -> bool {
     key.static_name().is_some_and(|k| k == name)
 }
 
-fn reads_this_fn(f: &oxc_ast::ast::Function<'_>) -> bool {
-    struct This(bool);
-    impl<'a> Visit<'a> for This {
+fn fn_callee<'a>(file: FileId, f: &'a oxc_ast::ast::Function<'a>) -> Callee<'a> {
+    let (uses_this, uses_arguments) = reads_this_or_arguments(f);
+    Callee {
+        file,
+        params: &f.params,
+        uses_this,
+        uses_arguments,
+    }
+}
+
+/// Whether a function's body (nested functions included, which only errs
+/// on the safe side) reads `this`, and whether it reads `arguments`.
+fn reads_this_or_arguments(f: &oxc_ast::ast::Function<'_>) -> (bool, bool) {
+    struct Reads(bool, bool);
+    impl<'a> Visit<'a> for Reads {
         fn visit_this_expression(&mut self, _: &ThisExpression) {
             self.0 = true;
         }
+        fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
+            if id.name == "arguments" {
+                self.1 = true;
+            }
+        }
     }
-    let mut v = This(false);
+    let mut v = Reads(false, false);
     if let Some(body) = &f.body {
         walk::walk_function_body(&mut v, body);
     }
-    v.0
+    (v.0, v.1)
 }
 
 /// The value at `span` is an argument of `call`, and the project function
@@ -507,6 +518,9 @@ fn kept_by_callee(
     let Some(callee) = callee_of(p, file, &call.callee) else {
         return false;
     };
+    if callee.uses_arguments {
+        return false;
+    }
     let Some(index) = call.arguments.iter().position(|a| a.span() == span) else {
         return false;
     };

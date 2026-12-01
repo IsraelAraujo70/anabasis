@@ -1,4 +1,4 @@
-import { Body, Controller, HttpCode, NotFoundException, Post } from '@nestjs/common';
+import { Body, Controller, HttpCode, Post } from '@nestjs/common';
 import { PaymentStatus } from '../generated/prisma/enums.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 
@@ -30,13 +30,11 @@ export class ProviderWebhookController {
   }
 
   private async settle(event: ChargeEvent, to: PaymentStatus) {
-    const settled = await this.prisma.payment.updateMany({
+    // Not ours, or not recorded yet: `update` finds no row and throws, and the
+    // provider retries until we answer 200.
+    await this.prisma.payment.update({
       where: { providerRef: event.providerRef, status: { in: [PaymentStatus.SUBMITTING, PaymentStatus.PROCESSING] } },
       data: { status: to },
     });
-    if (settled.count === 0) {
-      // Not ours, or not recorded yet: the provider retries until we answer 200.
-      throw new NotFoundException(`no open payment for charge ${event.providerRef}`);
-    }
   }
 }

@@ -72,8 +72,9 @@ describe('the success webhook beats the answer to charge', () => {
     },
     {
       variant: 'fixed' as const,
-      // Found by providerRef, which is not stored yet: refused, so the provider retries.
-      early: 'NotFoundException',
+      // Found by providerRef, which is not stored yet: `update` finds no row
+      // and throws, so the provider retries.
+      early: 'PrismaClientKnownRequestError',
       redelivered: true,
       status: 'PAID',
       history: ['(new) -> CREATED', 'CREATED -> SUBMITTING', 'SUBMITTING -> PROCESSING', 'PROCESSING -> PAID'],
@@ -104,6 +105,35 @@ describe('the success webhook beats the answer to charge', () => {
         status: row?.status,
         history: await history(sql, 'Payment', payment.id),
       }).toEqual(expected);
+    } finally {
+      await sql.end();
+      await app.close();
+    }
+  });
+});
+
+// What `set_later` relies on (#36): a unique `where` refuses a missing
+// providerRef, so a malformed event cannot find a payment that has none yet
+// (`updateMany` would turn `null` into IS NULL and find exactly that row).
+describe('a webhook with no providerRef', () => {
+  it.each([null, undefined])('finds no payment (%s)', async (providerRef) => {
+    const provider = new HeldProvider();
+    const { app, payments, webhook } = await boot('fixed', provider);
+    const sql = await connectSql(CASE, 'fixed');
+    try {
+      const payment = await traceRun(() => payments.create({ orderRef: 'order-2', amountCents: 100 }));
+      const submit = outcome(traceRun(() => payments.submit(payment.id)));
+      await Promise.race([provider.called, submit]);
+      const event = { type: 'charge.succeeded' as const, providerRef: providerRef as unknown as string, paymentId: payment.id };
+      const early = await outcome(traceRun(() => webhook.handle(event)));
+      provider.answer();
+      await submit;
+      expect(early.ok ? 'ok' : early.error).toBe('PrismaClientValidationError');
+      expect(await history(sql, 'Payment', payment.id)).toEqual([
+        '(new) -> CREATED',
+        'CREATED -> SUBMITTING',
+        'SUBMITTING -> PROCESSING',
+      ]);
     } finally {
       await sql.end();
       await app.close();

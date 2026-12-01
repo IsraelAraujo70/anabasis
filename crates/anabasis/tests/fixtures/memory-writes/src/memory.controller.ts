@@ -3,20 +3,6 @@ import { DEFAULTS } from './defaults.js';
 import { OrderStatus } from './generated/prisma/enums.js';
 import { PrismaService } from './prisma.service.js';
 
-const seen: object[] = [];
-
-/** A "mapper" that changes what it is handed. */
-function promote(view: { status: OrderStatus }): { status: OrderStatus } {
-  view.status = OrderStatus.PAID;
-  return view;
-}
-
-/** A predicate that keeps what it is handed. */
-function remember(view: { status: OrderStatus }): boolean {
-  seen.push(view);
-  return true;
-}
-
 @Controller('memory')
 export class MemoryController {
   constructor(private readonly prisma: PrismaService) {}
@@ -84,19 +70,5 @@ export class MemoryController {
     await this.prisma.order.findUniqueOrThrow({ where: { id: body.orderId } });
     body.orderId = body.otherId;
     await this.prisma.order.update({ where: { id: body.orderId }, data: { status: OrderStatus.SHIPPED } }); // expect: {"row": {"id": "?"}}
-  }
-
-  /** #36: a mapped object handed to project code that changes or keeps it. */
-  @Post(':id/handed-on')
-  async handedOn(@Param('id') id: string) {
-    const order = await this.prisma.order.findUniqueOrThrow({ where: { id } });
-    const view = { status: order.status };
-    promote(view);
-    if (view.status !== OrderStatus.PAID) throw new Error('not paid'); // expect: {"cond": "opaque"}
-    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
-    const kept = { status: order.status };
-    remember(kept);
-    if (kept.status !== OrderStatus.PAID) throw new Error('not paid'); // expect: {"cond": "opaque"}
-    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
   }
 }

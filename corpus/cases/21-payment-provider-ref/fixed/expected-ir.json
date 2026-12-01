@@ -162,8 +162,8 @@
                 ]
               },
               "to": "PAID",
-              "on_no_match": "noop",
-              "at": "src/payments/provider-webhook.controller.ts:33:27",
+              "on_no_match": "throw",
+              "at": "src/payments/provider-webhook.controller.ts:35:11",
               "via": [
                 "src/payments/provider-webhook.controller.ts:23:15"
               ]
@@ -188,8 +188,8 @@
                     ]
                   },
                   "to": "FAILED",
-                  "on_no_match": "noop",
-                  "at": "src/payments/provider-webhook.controller.ts:33:27",
+                  "on_no_match": "throw",
+                  "at": "src/payments/provider-webhook.controller.ts:35:11",
                   "via": [
                     "src/payments/provider-webhook.controller.ts:26:15"
                   ]
