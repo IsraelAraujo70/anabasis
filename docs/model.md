@@ -1197,6 +1197,43 @@ havoc process already makes that slow. With a budget large enough for main
 to finish (K = 2 and 3), both sides report the same verdicts, places and
 transitions; main explores 3^K times the states.
 
+## Declared scope
+
+A real backend has hundreds of entry points. A promise is often meant for a
+few of them (the provider's webhook, one worker) under the assumption that
+the rest, an admin override or a data fix, is reviewed some other way.
+`[scope]` in `anabasis.toml` says which:
+
+```toml
+[scope]
+include = [{ route = "POST /webhooks/*" }, { class = "PaymentsController" }]
+exclude = [{ class = "Admin*Controller" }, { trigger = "cron" }]
+```
+
+A pattern names entry points by `class`, by `method` (`Class.method`), by
+`route` (method and path, or the path alone when it has no space) or by
+`trigger` kind (`http`, `message`, `cron`); `*` matches any run of
+characters. An entry point is in scope when an `include` pattern matches it
+(or there is no `include`) and no `exclude` pattern does. A pattern that
+matches no entry point is an error: a typo in `include` would leave nothing
+in scope, and every promise would hold on nothing.
+
+The scope is an assumption of the check, not a fact about the code: the IR
+keeps every process, and `extract` and `conform` ignore the scope. `check`
+applies it to the processes before slicing, then slices as before. Each
+slice also keeps the processes out of scope that its slice over every
+process would have kept, and the report states, on every verdict of the
+model, how many entry points are in scope and out of it, and lists those
+excluded processes: `writes` when one creates, writes or may change rows the
+model holds, otherwise it only reads or locks them (and leaving it out may
+hide a lock that serializes writers in scope). An entry point the model
+would not keep is only counted. A not-covered entry of an excluded process
+stays in the list: the code is still there.
+
+No scope, or an empty one, is the check of every process; the report then
+has no `scope`. Changing the scope changes the slices, so `watch` and
+`check --changed` check again what it touches.
+
 ## Checking again only what changed
 
 `anabasis watch` and `anabasis check --changed` (M3) skip an entity whose
@@ -1396,6 +1433,10 @@ queries inherit the run and fit no entry point; a lock on a parent row
 query was given, so a run on a sibling row can look like it locked this one.
 
 ## Limits
+
+What a declared scope leaves out is not checked: a verdict under a scope
+holds only for the entry points in it, and the report lists every excluded
+one that touches the model's rows.
 
 Where the model says more than the code does (false alarms):
 

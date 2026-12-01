@@ -338,6 +338,44 @@ reason = "no longer found either"
     let selected = opens_with_version(&text, "check");
     assert_eq!(selected["not_selected"][0], "Invoice");
     docs.push(selected);
+    // A declared scope (#102): on an entity (52) and on a user promise (08
+    // with its restock left out).
+    let text = run(
+        &[
+            "check".as_ref(),
+            corpus("52-payment-admin-scope", "fixed").as_os_str(),
+            "--format".as_ref(),
+            "json".as_ref(),
+        ],
+        0,
+    );
+    let scoped = opens_with_version(&text, "check");
+    assert!(
+        scoped["entities"][0]["scope"]["excluded"].is_array(),
+        "{scoped}"
+    );
+    docs.push(scoped);
+    let stock = dir.0.join("stock");
+    common::copy_project(&corpus("08-stock-oversell", "fixed"), &stock);
+    let config = stock.join("anabasis.toml");
+    let mut text = fs::read_to_string(&config).unwrap_or_default();
+    text.push_str("\n[scope]\nexclude = [{ method = \"ProductsController.restock\" }]\n");
+    fs::write(&config, text).expect("write the scope");
+    let text = run(
+        &[
+            "check".as_ref(),
+            stock.as_os_str(),
+            "--format".as_ref(),
+            "json".as_ref(),
+        ],
+        0,
+    );
+    let stock = opens_with_version(&text, "check");
+    assert!(
+        stock["promises"][0]["scope"]["excluded"].is_array(),
+        "{stock}"
+    );
+    docs.push(stock);
     same_shape("check", &docs);
 }
 

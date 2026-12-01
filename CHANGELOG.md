@@ -7,6 +7,27 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### v1.x, a declared scope of entry points (#102)
+
+**Formats**
+
+- Check report **v7**: `scope` on an entity's or a user promise's report
+  when `anabasis.toml` declares one: `in_scope`, `out_of_scope`, and
+  `excluded`, the entry points out of scope that the model would otherwise
+  keep (`process`, `trigger`, `at`, `writes`). Absent with no scope.
+
+**Added**
+
+- `[scope]` in `anabasis.toml`: `include` and `exclude` lists of entry
+  points by `class`, `method`, `route` or `trigger` kind, applied before
+  slicing. Every verdict says what it covers, and every entry point out of
+  scope that touches the rows a model holds is listed, never dropped in
+  silence. No scope, or an empty one, changes nothing. See
+  [`model.md`](docs/model.md#declared-scope).
+- Corpus case `52-payment-admin-scope`: a back-office override that sets
+  any status breaks `terminal-is-final` on both twins; with the back office
+  out of scope only the webhook's late failure does.
+
 ### v1.x, a budget per model and a performance job (#92)
 
 **Formats**
