@@ -901,23 +901,23 @@ fn spec_with(model: &Model, observe: bool) -> String {
     }
     if model.msgs > 0 {
         if model.starts_absent && !observe {
-            init.push("msg = [k \\in MsgSlots |-> \"absent\"]".into());
+            init.push("msg = [mi \\in MsgSlots |-> \"absent\"]".into());
         } else {
             init.push("msg \\in [MsgSlots -> {\"absent\", \"sent\"}]".into());
         }
-        init.push("msgBy = [k \\in MsgSlots |-> NONE]".into());
+        init.push("msgBy = [mi \\in MsgSlots |-> NONE]".into());
     }
     if model.marks {
         if model.starts_absent && !observe {
-            init.push("mark = [k \\in MsgSlots |-> \"none\"]".into());
+            init.push("mark = [mi \\in MsgSlots |-> \"none\"]".into());
         } else {
             init.push("mark \\in [MsgSlots -> {\"none\", \"done\"}]".into());
             // Only a message that was sent can have been handled.
             if model.msgs > 0 {
-                init.push("\\A k \\in MsgSlots : msg[k] = \"absent\" => mark[k] = \"none\"".into());
+                init.push("\\A mi \\in MsgSlots : msg[mi] = \"absent\" => mark[mi] = \"none\"".into());
             }
         }
-        init.push("markBy = [k \\in MsgSlots |-> NONE]".into());
+        init.push("markBy = [mi \\in MsgSlots |-> NONE]".into());
     }
     // A row nothing creates starts as anything that keeps the promise.
     if model.promise.as_ref().is_some_and(|p| p.holds.is_some()) && !model.starts_absent && !observe
@@ -1925,11 +1925,11 @@ fn tx_end_counts(model: &Model, proc: &Proc, commit: bool, s: &mut Ssa) {
         let done = if commit { "\"sent\"" } else { "\"absent\"" };
         s.msg = s.bind(
             "ms",
-            format!("[k \\in MsgSlots |-> IF {by}[k] = me THEN {done} ELSE {msg}[k]]"),
+            format!("[mi \\in MsgSlots |-> IF {by}[mi] = me THEN {done} ELSE {msg}[mi]]"),
         );
         s.msg_by = s.bind(
             "mb",
-            format!("[k \\in MsgSlots |-> IF {by}[k] = me THEN NONE ELSE {by}[k]]"),
+            format!("[mi \\in MsgSlots |-> IF {by}[mi] = me THEN NONE ELSE {by}[mi]]"),
         );
     }
     if model.marks {
@@ -1937,11 +1937,11 @@ fn tx_end_counts(model: &Model, proc: &Proc, commit: bool, s: &mut Ssa) {
         let done = if commit { "\"done\"" } else { "\"none\"" };
         s.mark = s.bind(
             "mk",
-            format!("[k \\in MsgSlots |-> IF {by}[k] = me THEN {done} ELSE {mark}[k]]"),
+            format!("[mi \\in MsgSlots |-> IF {by}[mi] = me THEN {done} ELSE {mark}[mi]]"),
         );
         s.mark_by = s.bind(
             "kb",
-            format!("[k \\in MsgSlots |-> IF {by}[k] = me THEN NONE ELSE {by}[k]]"),
+            format!("[mi \\in MsgSlots |-> IF {by}[mi] = me THEN NONE ELSE {by}[mi]]"),
         );
     }
 }
@@ -2665,7 +2665,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             let (msg, by) = (s.msg.clone(), s.msg_by.clone());
             // Chosen before the step's definitions: written on the variable
             // itself, which no earlier statement of the step changed.
-            let free = format!("{{k \\in MsgSlots : {msg}[k] = \"absent\"}}");
+            let free = format!("{{mi \\in MsgSlots : {msg}[mi] = \"absent\"}}");
             let k = s.choose("mk", &format!("(IF {free} = {{}} THEN {{0}} ELSE {free})"));
             s.ev = s.bind(
                 "ev",
@@ -2729,7 +2729,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             // (the broker may hold it), and a pending one is its run's.
             s.msg = s.bind(
                 "ms",
-                format!("[k \\in MsgSlots |-> IF {msg}[k] = \"absent\" THEN {any}[k] ELSE {msg}[k]]"),
+                format!("[mi \\in MsgSlots |-> IF {msg}[mi] = \"absent\" THEN {any}[mi] ELSE {msg}[mi]]"),
             );
         }
         (kind, outcome) => unreachable!("{kind:?} has no outcome {outcome:?}"),

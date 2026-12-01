@@ -3601,32 +3601,6 @@ fn purse_at(scale: u32, promises: Vec<Value>, processes: Vec<Value>) -> Ir {
         "processes": processes,
         "transition_tables": [],
         "promises": promises,
-// #45, outbox causality and calls as events. One entity `Ord` (PENDING or
-// PAID), a child `Box` and an outbox `Msg`, both with a foreign key `ordId`
-// to `Ord`; promises count the boxes of an order, or the calls to `Api.send`.
-
-fn ord_ir(holds: Value, processes: Vec<Value>) -> Ir {
-    let rel = |line: u32| {
-        json!([{"field": "ordId", "entity": "Ord", "references": "id",
-                "at": format!("prisma/schema.prisma:{line}:3")}])
-    };
-    let value = json!({
-        "ir": 9,
-        "entities": [
-            {"name": "Ord",
-             "status": {"field": "status", "enum": "OrdStatus", "at": "prisma/schema.prisma:20:3"},
-             "default": "PENDING", "terminal": ["PAID"], "generated": ["id"],
-             "states": [{"name": "PENDING", "at": "prisma/schema.prisma:2:3"},
-                        {"name": "PAID", "at": "prisma/schema.prisma:3:3"}],
-             "fields": [{"name": "tries", "at": "prisma/schema.prisma:21:3"}]},
-            {"name": "Msg", "status": null, "states": [], "default": null, "terminal": [],
-             "generated": ["id"], "relations": rel(31)},
-            {"name": "Box", "status": null, "states": [], "default": null, "terminal": [],
-             "generated": ["id"], "relations": rel(41)},
-        ],
-        "processes": processes,
-        "transition_tables": [],
-        "promises": [{"name": "p", "entity": "Ord", "at": "anabasis.promises.ts:1:1", "holds": holds}],
         "uncovered": [],
     });
     serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
@@ -4186,6 +4160,39 @@ fn nan_reaches_a_model_of_an_integer_in_a_decimal_project() {
         "{}",
         check::report::render(&report)
     );
+}
+
+// #45, outbox causality and calls as events. One entity `Ord` (PENDING or
+// PAID), a child `Box` and an outbox `Msg`, both with a foreign key `ordId`
+// to `Ord`; promises count the boxes of an order, or the calls to `Api.send`.
+
+fn ord_ir(holds: Value, processes: Vec<Value>) -> Ir {
+    let rel = |line: u32| {
+        json!([{"field": "ordId", "entity": "Ord", "references": "id",
+                "at": format!("prisma/schema.prisma:{line}:3")}])
+    };
+    let value = json!({
+        "ir": 9,
+        "entities": [
+            {"name": "Ord",
+             "status": {"field": "status", "enum": "OrdStatus", "at": "prisma/schema.prisma:20:3"},
+             "default": "PENDING", "terminal": ["PAID"], "generated": ["id"],
+             "states": [{"name": "PENDING", "at": "prisma/schema.prisma:2:3"},
+                        {"name": "PAID", "at": "prisma/schema.prisma:3:3"}],
+             "fields": [{"name": "tries", "at": "prisma/schema.prisma:21:3"}]},
+            {"name": "Msg", "status": null, "states": [], "default": null, "terminal": [],
+             "generated": ["id"], "relations": rel(31)},
+            {"name": "Box", "status": null, "states": [], "default": null, "terminal": [],
+             "generated": ["id"], "relations": rel(41)},
+        ],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": [{"name": "p", "entity": "Ord", "at": "anabasis.promises.ts:1:1", "holds": holds}],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
 /// `rows<Box>((b) => b.ordId === o.id).count() <= n`.
 fn boxes_at_most(n: i64) -> Value {
     json!({"cmp": [{"count": {"entity": "Box", "field": "ordId"}}, "<=", n]})
@@ -4206,7 +4213,11 @@ fn pay_ord(rolls_back: bool) -> Value {
                "set": {"ordId": "id"}, "tags": {"topic": "paid"}, "at": at(14)}),
     ];
     if rolls_back {
-        body.push(json!({"op": "throw", "at": at(15)}));
+        // One more statement first: others may run while the message is
+        // written and not committed.
+        body.push(json!({"op": "read", "entity": "Ord", "row": {"id": "id"}, "where": "any",
+                         "bind": "again", "on_no_match": "throw", "at": at(15)}));
+        body.push(json!({"op": "throw", "at": at(16)}));
     }
     process("Ord.pay", 10, vec![tx("read_committed", 10, body)])
 }
@@ -4215,6 +4226,10 @@ fn pay_ord(rolls_back: bool) -> Value {
 /// `marked`, then a box for the message's order; fed by the outbox when
 /// `linked`. With `rolls_back`, its transaction always throws at its end.
 fn ship(linked: bool, marked: bool, rolls_back: bool) -> Value {
+    ship_as("Ship.on", linked, marked, rolls_back)
+}
+
+fn ship_as(id: &str, linked: bool, marked: bool, rolls_back: bool) -> Value {
     let make = json!({"op": "create", "entity": "Box", "status": {"default": true},
                       "set": {"ordId": "m.ordId"}, "at": at(24)});
     let mut body = if marked {
@@ -4228,7 +4243,7 @@ fn ship(linked: bool, marked: bool, rolls_back: bool) -> Value {
     if rolls_back {
         body.push(json!({"op": "throw", "at": at(25)}));
     }
-    let mut p = json!({"id": "Ship.on", "trigger": {"kind": "message", "transport": "kafka", "channel": "paid"},
+    let mut p = json!({"id": id, "trigger": {"kind": "message", "transport": "kafka", "channel": "paid"},
                        "at": at(20), "body": [tx("read_committed", 21, body)]});
     if linked {
         p["delivery"] = json!({"entity": "Msg", "param": "m", "filter": {"topic": "paid"},
@@ -4275,12 +4290,18 @@ fn a_marker_on_the_message_id_lets_one_delivery_through() {
 }
 
 /// A consumer with no delivery is free: any message, for any order, so a
-/// marker on a message id dedupes nothing that matters.
+/// marker on a message id dedupes nothing that matters, even next to a
+/// consumer the outbox feeds.
 #[test]
 fn a_consumer_with_no_outbox_link_stays_free() {
     let (report, s) = user_check(&ord_ir(
         boxes_at_most(1),
-        vec![ord_create_proc(), pay_ord(false), ship(false, true, false)],
+        vec![
+            ord_create_proc(),
+            pay_ord(false),
+            ship(true, true, false),
+            ship_as("Ship.free", false, true, false),
+        ],
     ));
     assert_eq!(verdict_of(&s, "p"), (Verdict::Violated, vec![24]), "{}", check::report::render(&report));
 }
