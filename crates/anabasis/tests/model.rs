@@ -1960,14 +1960,20 @@ fn purse_lock(line: u32) -> Value {
     json!({"op": "lock", "kind": "row", "entity": "Purse", "row": {"id": "id"}, "at": at(line)})
 }
 
+/// `if (!amt.isFinite() || amt.lte(0)) throw`: only NaN is not equal to
+/// itself.
+fn refuse_amount(line: u32) -> Value {
+    throw_if(
+        json!({"or": [{"not": cmp(json!("amt"), "=", json!("amt"))}, cmp(json!("amt"), "<=", json!(0))]}),
+        line,
+    )
+}
+
 fn purse_deposit() -> Value {
     process(
         "Purse.deposit",
         5,
-        vec![
-            throw_if(cmp(json!("amt"), "<=", json!(0)), 6),
-            purse_write(json!({"add": "amt"}), 8),
-        ],
+        vec![refuse_amount(6), purse_write(json!({"add": "amt"}), 8)],
     )
 }
 
@@ -1978,7 +1984,7 @@ fn purse_withdraw_locked(test: Value, take: Value) -> Value {
         "Purse.withdraw",
         9,
         vec![
-            throw_if(cmp(json!("amt"), "<=", json!(0)), 10),
+            refuse_amount(10),
             tx(
                 "read_committed",
                 11,
@@ -2003,7 +2009,7 @@ fn a_decimal_debit_tested_on_a_read_races_unless_locked() {
         "Purse.withdraw",
         9,
         vec![
-            throw_if(cmp(json!("amt"), "<=", json!(0)), 10),
+            refuse_amount(10),
             purse_read("w", 12),
             throw_if(cmp(json!("w.bal"), "<", json!("amt")), 13),
             tx(
@@ -2120,10 +2126,14 @@ fn plus_and_minus_are_followed_exactly() {
         ),
     ] {
         let mut withdraw = purse_withdraw_locked(test.clone(), take.clone());
-        withdraw["body"]
-            .as_array_mut()
-            .expect("a body")
-            .insert(0, throw_if(cmp(json!("fee"), "<", json!(0)), 10));
+        withdraw["body"].as_array_mut().expect("a body").insert(
+            0,
+            throw_if(
+                json!({"or": [{"not": cmp(json!("fee"), "=", json!("fee"))},
+                                  cmp(json!("fee"), "<", json!(0))]}),
+                10,
+            ),
+        );
         let ir = purse(
             vec![purse_floor()],
             vec![
@@ -2197,7 +2207,7 @@ fn purse_racy() -> Ir {
                 "Purse.withdraw",
                 9,
                 vec![
-                    throw_if(cmp(json!("amt"), "<=", json!(0)), 10),
+                    refuse_amount(10),
                     purse_read("w", 12),
                     throw_if(cmp(json!("w.bal"), "<", json!("amt")), 13),
                     purse_write(json!({"sub": "amt"}), 15),
@@ -2267,6 +2277,88 @@ fn conform_never_rounds_a_decimal() {
     assert_eq!(
         report.rows[0].untold.len(),
         1,
+        "{}",
+        anabasis::conform::render(&report)
+    );
+}
+
+/// A Decimal may be NaN: `amt.lte(0)` is false on it, so a debit that only
+/// tests that, and the balance it read, writes NaN, which breaks
+/// `bal.gte(0)`. Testing `isFinite` (`amt = amt`) rules it out.
+#[test]
+fn a_nan_amount_breaks_a_decimal_promise_unless_ruled_out() {
+    for (guard, expected) in [
+        (
+            throw_if(cmp(json!("amt"), "<=", json!(0)), 10),
+            (Verdict::Violated, vec![15]),
+        ),
+        (refuse_amount(10), (Verdict::Holds, vec![])),
+    ] {
+        let mut withdraw = purse_withdraw_locked(json!("amt"), json!({"sub": "amt"}));
+        withdraw["body"][0] = guard.clone();
+        let ir = purse(
+            vec![purse_floor()],
+            vec![
+                process("Purse.open", 1, vec![purse_open(2)]),
+                purse_deposit(),
+                withdraw,
+            ],
+        );
+        let (report, s) = user_check(&ir);
+        assert_eq!(
+            verdict_of(&s, "bal-floor"),
+            expected,
+            "guard {guard}\n{}",
+            check::report::render(&report)
+        );
+    }
+}
+
+/// A filter is Postgres's comparison, where NaN is greater than every
+/// number: `bal >= NaN` matches no row, so a conditional debit by a NaN
+/// amount changes nothing (Decimal.js would say the same; a plain integer
+/// comparison with the NaN marker would not).
+#[test]
+fn a_filter_compares_nan_as_postgres_does() {
+    let debit = process(
+        "Purse.withdraw",
+        9,
+        vec![
+            throw_if(cmp(json!("amt"), "<=", json!(0)), 10),
+            json!({"op": "write", "entity": "Purse", "row": {"id": "id"}, "where": "any",
+                   "match": [{"field": "bal", "op": ">=", "value": "amt"}],
+                   "set": {"bal": {"sub": "amt"}}, "on_no_match": "noop", "at": at(15)}),
+        ],
+    );
+    let ir = purse(
+        vec![purse_floor()],
+        vec![
+            process("Purse.open", 1, vec![purse_open(2)]),
+            purse_deposit(),
+            debit,
+        ],
+    );
+    let (report, s) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&s, "bal-floor"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A trace that shows a NaN balance is read as NaN, not as an unknown
+/// value: a debit that leaves NaN conforms to a model with no `isFinite`
+/// test, and the row's values are told.
+#[test]
+fn conform_reads_a_nan_balance() {
+    let mut ir = serde_json::to_value(purse_racy()).expect("json");
+    ir["processes"][2]["body"][0] = throw_if(cmp(json!("amt"), "<=", json!(0)), 10);
+    let ir: Ir = serde_json::from_value(ir).expect("IR");
+    let report = conform_lines(&ir, &purse_trace("NaN"));
+    assert!(report.conforms(), "{}", anabasis::conform::render(&report));
+    assert!(
+        report.rows.iter().all(|r| r.untold.is_empty()),
         "{}",
         anabasis::conform::render(&report)
     );

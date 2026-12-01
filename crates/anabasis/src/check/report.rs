@@ -564,7 +564,13 @@ fn row_text(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
         let v = vals
             .and_then(|r| r.field(f))
             .and_then(Value::as_int)
-            .map_or("?".to_owned(), |n| decimal(n * model.step, model.scale));
+            .map_or("?".to_owned(), |n| {
+                if model.decimal && n == super::model::NAN {
+                    "NaN".to_owned()
+                } else {
+                    decimal(n * model.step, model.scale)
+                }
+            });
         parts.push(format!("{f} {v}"));
     }
     parts.join(", ")

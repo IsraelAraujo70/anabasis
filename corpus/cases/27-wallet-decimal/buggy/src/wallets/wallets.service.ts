@@ -12,7 +12,7 @@ export class WalletsService {
 
   async deposit(id: string, amount: string) {
     const value = new Prisma.Decimal(amount);
-    if (value.lte(0)) {
+    if (!value.isFinite() || value.lte(0)) {
       throw new BadRequestException('deposit a positive amount');
     }
     return this.prisma.$transaction(async (tx) => {
@@ -25,7 +25,7 @@ export class WalletsService {
   /** Takes money out of a wallet, if there is enough. */
   async withdraw(id: string, amount: string) {
     const value = new Prisma.Decimal(amount);
-    if (value.lte(0)) {
+    if (!value.isFinite() || value.lte(0)) {
       throw new BadRequestException('withdraw a positive amount');
     }
     const wallet = await this.prisma.wallet.findUniqueOrThrow({ where: { id } });

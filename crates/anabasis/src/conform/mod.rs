@@ -358,6 +358,7 @@ fn check_row(
             .iter()
             .filter_map(|o| o.n.as_ref())
             .flat_map(|n| n.values().copied())
+            .filter(|v| *v != model::NAN)
             .fold(0i64, |g, v| gcd(g, v.unsigned_abs() as i64));
         let unit = model::Unit {
             scale: first.scale,

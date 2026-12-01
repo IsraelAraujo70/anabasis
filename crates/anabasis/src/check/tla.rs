@@ -140,6 +140,11 @@ fn has_vals(model: &Model) -> bool {
     !model.nums.is_empty()
 }
 
+/// The set a number of the model ranges over.
+fn nums_set(model: &Model) -> &'static str {
+    if model.decimal { "Nums" } else { "Values" }
+}
+
 fn shared_vars(model: &Model) -> Vec<&'static str> {
     let mut vars = vec!["status"];
     if has_vals(model) {
@@ -226,12 +231,19 @@ fn op_text(op: CmpOp) -> &'static str {
 
 fn expr(model: &Model, e: &Expr, st: &str, v: &str) -> String {
     match e {
-        Expr::Cmp { left, op, right } => format!(
-            "({} {} {})",
-            term(model, left, st, v),
-            op_text(*op),
-            term(model, right, st, v)
-        ),
+        Expr::Cmp { left, op, right } => {
+            let (a, b) = (term(model, left, st, v), term(model, right, st, v));
+            let numeric = |t: &Term| match t {
+                Term::Field { field } => model.nums.contains(field),
+                Term::Int(_) | Term::Dec { .. } => true,
+                Term::State(_) => false,
+            };
+            if numeric(left) || numeric(right) {
+                format!("({})", js_cmp(nums_set(model), &a, *op, &b))
+            } else {
+                format!("({a} {} {b})", op_text(*op))
+            }
+        }
         Expr::Not(e) => format!("~{}", expr(model, e, st, v)),
         Expr::And(es) | Expr::Or(es) => {
             let sep = if matches!(e, Expr::And(_)) {
@@ -318,6 +330,13 @@ fn spec_with(model: &Model, observe: bool) -> String {
             "Values == {}..{}",
             int(model.values.0),
             int(model.values.1)
+        );
+    }
+    if model.decimal {
+        let _ = writeln!(
+            out,
+            "\\* A Decimal may be NaN: Decimal.js comparisons with it are false, sums give it.\nNaN == {}\nNums == Values \\cup {{NaN}}\nDAdd(dx, dy) == IF dx = NaN \\/ dy = NaN THEN NaN ELSE dx + dy\nDSub(dx, dy) == IF dx = NaN \\/ dy = NaN THEN NaN ELSE dx - dy",
+            int(super::model::NAN)
         );
     }
     for (i, table) in model.tables.iter().enumerate() {
@@ -415,7 +434,8 @@ fn spec_with(model: &Model, observe: bool) -> String {
         if has_vals(model) {
             let _ = writeln!(
                 out,
-                "\\* A value computed outside the range: reported, and not followed further.\nBoundEv(n, at) == IF n \\in Values THEN {{}} ELSE New(Ev(\"bound\", at, \"-\", \"-\"))\nInRange(v) == \\A f \\in DOMAIN v : v[f] \\in Values"
+                "\\* A value computed outside the range: reported, and not followed further.\nBoundEv(n, at) == IF n \\in {nums} THEN {{}} ELSE New(Ev(\"bound\", at, \"-\", \"-\"))\nInRange(v) == \\A f \\in DOMAIN v : v[f] \\in {nums}",
+                nums = nums_set(model)
             );
         }
     }
@@ -442,7 +462,11 @@ fn spec_with(model: &Model, observe: bool) -> String {
             let zero: Vec<String> = model.nums.iter().map(|f| format!("{f} |-> 0")).collect();
             init.push(format!("vals = [{}]", zero.join(", ")));
         } else {
-            let any: Vec<String> = model.nums.iter().map(|f| format!("{f} : Values")).collect();
+            let any: Vec<String> = model
+                .nums
+                .iter()
+                .map(|f| format!("{f} : {}", nums_set(model)))
+                .collect();
             init.push(format!("vals \\in [{}]", any.join(", ")));
         }
     }
@@ -539,6 +563,8 @@ struct Ssa {
     adv: String,
     atomic: String,
     l: String,
+    /// The set numbers range over: `Nums` (with NaN) in a decimal model.
+    nums: &'static str,
     ev: String,
     lets: Vec<(String, String)>,
     guards: Vec<String>,
@@ -608,16 +634,22 @@ impl Ssa {
             NExpr::Input(f) => format!("{}.{f}", self.l),
             NExpr::BindNum { hit, value } => {
                 // A read that did not find the tracked row says nothing.
-                let any = self.choose("x", "Values");
+                let any = self.choose("x", self.nums);
                 format!(
                     "(IF {l}.{hit} \\in {} THEN {any} ELSE {l}.{value})",
                     set(&[NO_ROW, UNKNOWN]),
                     l = self.l
                 )
             }
-            NExpr::Any => self.choose("x", "Values"),
-            NExpr::Plus(ab) => format!("({} + {})", self.num(&ab[0]), self.num(&ab[1])),
-            NExpr::Minus(ab) => format!("({} - {})", self.num(&ab[0]), self.num(&ab[1])),
+            NExpr::Any => self.choose("x", self.nums),
+            NExpr::Plus(ab) => {
+                let (a, b) = (self.num(&ab[0]), self.num(&ab[1]));
+                arith(self.nums, "+", &a, &b)
+            }
+            NExpr::Minus(ab) => {
+                let (a, b) = (self.num(&ab[0]), self.num(&ab[1]));
+                arith(self.nums, "-", &a, &b)
+            }
         }
     }
 
@@ -625,24 +657,61 @@ impl Ssa {
     fn choose_inputs(&mut self, fields: &[String]) {
         let updates: Vec<(String, String)> = fields
             .iter()
-            .map(|f| (f.clone(), self.choose("x", "Values")))
+            .map(|f| (f.clone(), self.choose("x", self.nums)))
             .collect();
         self.set_local(&updates);
     }
 }
 
+/// `a + b` or `a - b`; in a decimal model, NaN when either is.
+fn arith(nums: &str, op: &str, a: &str, b: &str) -> String {
+    match (nums, op) {
+        ("Nums", "+") => format!("DAdd({a}, {b})"),
+        ("Nums", _) => format!("DSub({a}, {b})"),
+        _ => format!("({a} {op} {b})"),
+    }
+}
+
+/// A comparison in the code or the promise, as Decimal.js makes it: in a
+/// decimal model, false when either side is NaN (`.eq` included).
+fn js_cmp(nums: &str, a: &str, op: CmpOp, b: &str) -> String {
+    if nums == "Nums" {
+        format!("({a} # NaN /\\ {b} # NaN /\\ {a} {} {b})", op_text(op))
+    } else {
+        format!("{a} {} {b}", op_text(op))
+    }
+}
+
+/// A comparison of a filter, as Postgres makes it on `numeric`: NaN equals
+/// NaN and is greater than every other value.
+fn sql_cmp(nums: &str, a: &str, op: CmpOp, b: &str) -> String {
+    let plain = format!("{a} {} {b}", op_text(op));
+    if nums != "Nums" {
+        return plain;
+    }
+    match op {
+        CmpOp::Eq | CmpOp::Ne => plain,
+        CmpOp::Lt => format!("(IF {a} = NaN THEN FALSE ELSE IF {b} = NaN THEN TRUE ELSE {plain})"),
+        CmpOp::Le => format!("(IF {b} = NaN THEN TRUE ELSE IF {a} = NaN THEN FALSE ELSE {plain})"),
+        CmpOp::Gt => {
+            format!("(IF {a} = NaN THEN {b} # NaN ELSE IF {b} = NaN THEN FALSE ELSE {plain})")
+        }
+        CmpOp::Ge => format!("(IF {a} = NaN THEN TRUE ELSE IF {b} = NaN THEN FALSE ELSE {plain})"),
+    }
+}
+
 /// A comparison of the model as a TLA+ expression, on the local record `l`.
-fn cmp_text(left: &NExpr, op: CmpOp, right: &NExpr, l: &str) -> String {
-    fn side(e: &NExpr, l: &str) -> String {
+fn cmp_text(left: &NExpr, op: CmpOp, right: &NExpr, l: &str, nums: &str) -> String {
+    fn side(e: &NExpr, l: &str, nums: &str) -> String {
         match e {
             NExpr::Lit(n) => int(*n),
             NExpr::Input(f) | NExpr::BindNum { value: f, .. } => format!("{l}.{f}"),
-            NExpr::Plus(ab) => format!("({} + {})", side(&ab[0], l), side(&ab[1], l)),
-            NExpr::Minus(ab) => format!("({} - {})", side(&ab[0], l), side(&ab[1], l)),
+            NExpr::Plus(ab) => arith(nums, "+", &side(&ab[0], l, nums), &side(&ab[1], l, nums)),
+            NExpr::Minus(ab) => arith(nums, "-", &side(&ab[0], l, nums), &side(&ab[1], l, nums)),
             NExpr::Any => unreachable!("an unknown operand makes the test opaque"),
         }
     }
-    format!("{} {} {}", side(left, l), op_text(op), side(right, l))
+    js_cmp(nums, &side(left, l, nums), op, &side(right, l, nums))
 }
 
 /// The status fields of the reads a comparison uses.
@@ -657,7 +726,7 @@ fn hits<'e>(left: &'e NExpr, right: &'e NExpr) -> Vec<&'e str> {
         .collect()
 }
 
-fn can_be(cond: &PCond, value: bool, l: &str) -> String {
+fn can_be(cond: &PCond, value: bool, l: &str, nums: &str) -> String {
     match cond {
         PCond::Opaque => "TRUE".into(),
         PCond::Status {
@@ -685,7 +754,7 @@ fn can_be(cond: &PCond, value: bool, l: &str) -> String {
         PCond::Cmp { left, op, right } => {
             // A field of a read that found no row makes the test false; one
             // of a row that may not be the tracked one says nothing.
-            let c = cmp_text(left, *op, right, l);
+            let c = cmp_text(left, *op, right, l, nums);
             let hits = hits(left, right);
             let other: Vec<String> = hits
                 .iter()
@@ -707,10 +776,10 @@ fn can_be(cond: &PCond, value: bool, l: &str) -> String {
             }
             format!("({})", parts.join(" \\/ "))
         }
-        PCond::Not(c) => can_be(c, !value, l),
+        PCond::Not(c) => can_be(c, !value, l, nums),
         PCond::And(cs) | PCond::Or(cs) => {
             let all = matches!(cond, PCond::And(_)) == value;
-            let parts: Vec<String> = cs.iter().map(|c| can_be(c, value, l)).collect();
+            let parts: Vec<String> = cs.iter().map(|c| can_be(c, value, l, nums)).collect();
             if all {
                 let parts: Vec<String> = parts.into_iter().filter(|p| p != "TRUE").collect();
                 match parts.len() {
@@ -749,6 +818,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         exists: Vec::new(),
         n: 0,
         observe,
+        nums: nums_set(model),
         seen: None,
         outcome: None,
     };
@@ -761,7 +831,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                 narrows,
                 ..
             } => {
-                s.guard(can_be(cond, *value, &s.l));
+                s.guard(can_be(cond, *value, &s.l, s.nums));
                 for (field, states) in narrows {
                     let l = s.l.clone();
                     s.set_local(&[(
@@ -1152,7 +1222,8 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             };
             for (i, op, e) in matches {
                 let rhs = s.num(e);
-                s.guard(format!("{vv}.{} {} {rhs}", model.nums[*i], op_text(*op)));
+                let field = format!("{vv}.{}", model.nums[*i]);
+                s.guard(sql_cmp(s.nums, &field, *op, &rhs));
             }
             let t = target(s, to, &from);
             s.st = t.clone();
@@ -1163,8 +1234,8 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                     let old = format!("{vv}.{}", model.nums[*i]);
                     let v = match u {
                         NUpdate::Set(_) => e,
-                        NUpdate::Add(_) => format!("{old} + {e}"),
-                        NUpdate::Sub(_) => format!("{old} - {e}"),
+                        NUpdate::Add(_) => arith(s.nums, "+", &old, &e),
+                        NUpdate::Sub(_) => arith(s.nums, "-", &old, &e),
                     };
                     updates.push((*i, v));
                 }
@@ -1227,8 +1298,11 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
         (StmtKind::Havoc, Outcome::Changed) => {
             let v = s.choose("t", &format!("States \\cup {{{}}}", string(ABSENT)));
             let nv = if has_vals(model) {
-                let fields: Vec<String> =
-                    model.nums.iter().map(|f| format!("{f} : Values")).collect();
+                let fields: Vec<String> = model
+                    .nums
+                    .iter()
+                    .map(|f| format!("{f} : {}", nums_set(model)))
+                    .collect();
                 s.choose("nv", &format!("[{}]", fields.join(", ")))
             } else {
                 String::new()

@@ -526,7 +526,10 @@ fn seen(
             .map(|f| {
                 let units = match row.get(f)? {
                     Value::Number(x) => x.as_i64().and_then(|x| model.unit().int(x)),
-                    // A decimal, written as text (`"10.5"`).
+                    // A decimal, written as text (`"10.5"`), or NaN.
+                    Value::String(s) if s == "NaN" && model.decimal => {
+                        Some(crate::check::model::NAN)
+                    }
                     Value::String(s) => match crate::ir::parse_decimal(s) {
                         Some(crate::ir::Val::Int(x)) => model.unit().int(x),
                         Some(crate::ir::Val::Dec { dec }) => model.unit().dec(&dec),
@@ -794,6 +797,7 @@ pub fn value_span(obs: &[Obs]) -> Option<(i64, i64)> {
         .iter()
         .filter_map(|o| o.n.as_ref())
         .flat_map(|n| n.values().copied())
+        .filter(|v| *v != crate::check::model::NAN)
         .collect();
     Some((*all.iter().min()?, *all.iter().max()?))
 }

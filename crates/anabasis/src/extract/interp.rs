@@ -781,6 +781,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn binary(&self, op: BinaryOperator, left: &Value<'a>, right: &Value<'a>) -> Value<'a> {
         use BinaryOperator as B;
         match op {
+            // `<` and `===` on a Decimal.js object compare its text or its
+            // reference, not its number: nothing the model can say.
+            B::StrictEquality
+            | B::Equality
+            | B::StrictInequality
+            | B::Inequality
+            | B::GreaterThan
+            | B::GreaterEqualThan
+            | B::LessThan
+            | B::LessEqualThan
+                if self.is_decimal(left) || self.is_decimal(right) =>
+            {
+                Value::Cond(ICond::Opaque)
+            }
             B::StrictEquality => Value::Cond(self.equality(left, right, true)),
             B::Equality => Value::Cond(self.equality(left, right, false)),
             B::StrictInequality => Value::Cond(self.equality(left, right, true).not()),
@@ -927,6 +941,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
+    /// A Decimal.js object: one made in the code, or a tracked `Decimal`
+    /// field of a read.
+    fn is_decimal(&self, v: &Value<'a>) -> bool {
+        matches!(v, Value::Decimal(_)) || self.is_decimal_field(v)
+    }
+
     /// A tracked `Decimal` field of a read (`wallet.balance`): a Decimal.js
     /// value.
     fn is_decimal_field(&self, v: &Value<'a>) -> bool {
@@ -983,6 +1003,24 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                     _ => Value::Unknown,
                 };
+            }
+            // Only NaN is not equal to itself (`isFinite` also rules out
+            // the infinities, which a column cannot hold).
+            "isFinite" | "isNaN" => {
+                self.eval_args(&call.arguments);
+                let Some(v) = self.num_val(&Value::Decimal(Rc::new(number))) else {
+                    return Value::Cond(ICond::Opaque);
+                };
+                let finite = ICond::Cmp {
+                    left: v.clone(),
+                    op: CmpOp::Eq,
+                    right: v,
+                };
+                return Value::Cond(if prop == "isNaN" {
+                    finite.not()
+                } else {
+                    finite
+                });
             }
             "isZero" => {
                 self.eval_args(&call.arguments);

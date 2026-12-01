@@ -64,6 +64,9 @@ pub struct Model {
     /// (1, except in conform: see `conform::check_row`).
     pub scale: u32,
     pub step: i64,
+    /// It tracks a decimal field: every number may also be NaN (see
+    /// [`NAN`]).
+    pub decimal: bool,
     /// Decimal literals of the code that are not a whole number of units:
     /// tests on them are opaque and values made from them any value.
     pub off_grid: Vec<String>,
@@ -379,6 +382,12 @@ impl Model {
     }
 }
 
+/// A Decimal may be NaN: `new Prisma.Decimal('NaN')` is one, every
+/// Decimal.js comparison with it is false, arithmetic with it gives NaN,
+/// and Postgres stores it in a `numeric` column. A decimal model holds it
+/// as this integer, which no range reaches (TLC's integers are 32-bit).
+pub const NAN: i64 = -2_000_000_000;
+
 /// The unit a model counts in: `step` units of `10^-scale`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unit {
@@ -414,6 +423,7 @@ pub fn compile_in(
     step: i64,
 ) -> Model {
     let status_field = entity.status.as_ref().map(|s| s.field.clone());
+    let mut decimal = false;
     let (promise, nums, scale) = match target {
         Target::Status => (None, Vec::new(), 0),
         Target::Promise(p) => {
@@ -425,6 +435,7 @@ pub fn compile_in(
                 .filter(|f| named.contains(&f.name))
                 .collect();
             let scale = tracked.iter().filter_map(|f| f.scale).max().unwrap_or(0);
+            decimal = tracked.iter().any(|f| f.scale.is_some());
             let nums = tracked.iter().map(|f| f.name.clone()).collect();
             let status_field = status_field.filter(|f| named.contains(f));
             let promise = PromiseModel {
@@ -512,6 +523,7 @@ pub fn compile_in(
         beyond,
         scale,
         step,
+        decimal,
         has_inputs,
         terminal,
         tables,

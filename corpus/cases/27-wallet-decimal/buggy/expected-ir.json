@@ -15,7 +15,7 @@
     { "id": "WalletsController.deposit", "trigger": {"kind": "http", "route": "POST /wallets/:id/deposits"},
       "at": "src/wallets/wallets.controller.ts:23:3",
       "body": [
-        { "op": "if", "cond": {"cmp": ["body.amount", "<=", 0]}, "at": "src/wallets/wallets.service.ts:15:5", "via": ["src/wallets/wallets.controller.ts:24:12"],
+        { "op": "if", "cond": {"or": [{"not": {"cmp": ["body.amount", "=", "body.amount"]}}, {"cmp": ["body.amount", "<=", 0]}]}, "at": "src/wallets/wallets.service.ts:15:5", "via": ["src/wallets/wallets.controller.ts:24:12"],
           "then": [
             { "op": "throw", "at": "src/wallets/wallets.service.ts:16:7", "via": ["src/wallets/wallets.controller.ts:24:12"] }
           ] },
@@ -29,7 +29,7 @@
     { "id": "WalletsController.withdraw", "trigger": {"kind": "http", "route": "POST /wallets/:id/withdrawals"},
       "at": "src/wallets/wallets.controller.ts:28:3",
       "body": [
-        { "op": "if", "cond": {"cmp": ["body.amount", "<=", 0]}, "at": "src/wallets/wallets.service.ts:28:5", "via": ["src/wallets/wallets.controller.ts:29:12"],
+        { "op": "if", "cond": {"or": [{"not": {"cmp": ["body.amount", "=", "body.amount"]}}, {"cmp": ["body.amount", "<=", 0]}]}, "at": "src/wallets/wallets.service.ts:28:5", "via": ["src/wallets/wallets.controller.ts:29:12"],
           "then": [
             { "op": "throw", "at": "src/wallets/wallets.service.ts:29:7", "via": ["src/wallets/wallets.controller.ts:29:12"] }
           ] },

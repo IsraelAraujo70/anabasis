@@ -241,7 +241,7 @@ fn ops_by_line(ops: &[Op], out: &mut BTreeMap<(String, u32), Vec<serde_json::Val
 fn guards_filters_and_rows_are_never_stronger_than_the_code() {
     check_expectations(&fixture(), 14);
     check_expectations(&memory_fixture(), 4);
-    check_expectations(&values_fixture(), 4);
+    check_expectations(&values_fixture(), 5);
 }
 
 fn check_expectations(root: &Path, at_least: usize) {

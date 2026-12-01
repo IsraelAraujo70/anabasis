@@ -98,6 +98,34 @@ describe('two withdrawals of the whole balance', () => {
   });
 });
 
+// A Decimal may be NaN: every Decimal.js comparison with it is false, and
+// Postgres stores it. Without the `isFinite` test, `withdraw(id, 'NaN')`
+// passes both checks and leaves the balance NaN; both twins refuse it.
+describe('a NaN amount', () => {
+  it.each(['buggy' as const, 'fixed' as const])('%s refuses it', async (variant) => {
+    const { app, wallets } = await boot(variant, new Interleaver());
+    const sql = await connectSql(CASE, variant);
+    try {
+      const wallet = await traceRun(() => wallets.open('owner-2'));
+      await traceRun(() => wallets.deposit(wallet.id, '1.25'));
+      const refused = await Promise.all(
+        ['NaN', 'Infinity'].flatMap((amount) => [
+          outcome<unknown>(traceRun(() => wallets.deposit(wallet.id, amount))),
+          outcome<unknown>(traceRun(() => wallets.withdraw(wallet.id, amount))),
+        ]),
+      );
+      const [row] = await sql<{ balance: string }>`SELECT balance::text AS balance FROM "Wallet" WHERE id = ${wallet.id}`;
+      expect({ refused: refused.map((r) => (r.ok ? 'ok' : r.error)), balance: row?.balance }).toEqual({
+        refused: ['BadRequestException', 'BadRequestException', 'BadRequestException', 'BadRequestException'],
+        balance: '1.2500',
+      });
+    } finally {
+      await sql.end();
+      await app.close();
+    }
+  });
+});
+
 // M5: both traces conform to their own twin's models; the buggy run, read
 // against the fixed twin's model, has statements the fixed IR files elsewhere
 // (the read moved into the transaction, behind the lock).
