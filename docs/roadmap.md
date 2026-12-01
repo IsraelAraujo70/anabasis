@@ -334,7 +334,8 @@ neutral domain.
     no `$transaction` the extractor can follow, are havoc with a not-covered
     entry (`tests/unrecognized.rs`); so is any ambient wrapper whose body is
     not `if (store.getStore()) return work(); return
-    prisma.$transaction((tx) => store.run(tx, work), options)`.
+    prisma.$transaction((tx) => store.run(tx, work), options)` on a
+    store of its own file that nothing else enters (`docs/ir.md`).
   - A `try/catch` whose `try` block reaches no database statement (no
     Prisma call, no call to a function that makes one, no call that is
     handed a client) and does not leave early is an `if` with an opaque condition whose `then` is the

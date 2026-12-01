@@ -137,6 +137,16 @@ export class RoundTwoController {
     await this.prisma.order.update({ where: { id }, data: { status: next ?? OrderStatus.PAID } }); // uncovered: any
   }
 
+  /** A default in the catch parameter writes when the catch runs. */
+  @Post(':id/catch-default')
+  async catchDefault(@Param('id') id: string, @Body() body: { raw: string }) {
+    try { // uncovered: any
+      JSON.parse(body.raw);
+    } catch ({ code = this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } }) }) {
+      return code;
+    }
+  }
+
   /** A decorated field holding a handler. */
   @OnEvent('order.cancel')
   handle = async (id: string) => this.orders.setStatus(id, OrderStatus.CANCELLED); // uncovered: only

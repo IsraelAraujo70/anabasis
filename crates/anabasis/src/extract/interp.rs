@@ -404,6 +404,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn exec_try(&mut self, stmt: &'a Statement<'a>, t: &'a TryStatement<'a>) {
+        if t.handler
+            .as_ref()
+            .and_then(|h| h.param.as_ref())
+            .is_some_and(|p| has_default(&p.pattern))
+        {
+            // A default in the catch parameter runs code when the catch
+            // does; neither rule below reads it.
+            self.unsupported_stmt(
+                stmt,
+                "try/catch whose catch parameter has a default value: anything may happen to tracked rows here",
+            );
+            return;
+        }
         let handler_db = t
             .handler
             .as_ref()
@@ -2086,9 +2099,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return false;
         };
         let file = func.file;
-        if shape.work.is_none_or(|w| self.is_mutated(file, w)) {
+        let semantic = &self.p.files[file].semantic;
+        let scoping = semantic.scoping();
+        // `work` appears only where the shape put it: the join's `work()`
+        // and `run`'s argument, nowhere else (an option, the receiver, an
+        // assignment, a default parameter).
+        let Some(work) = shape.work else { return false };
+        if scoping.get_resolved_reference_ids(work).len() != shape.stores.len() {
             return false;
         }
+        // One store, declared here (an import is no declarator, below) and
+        // not exported, never reassigned, read
+        // only by `getStore()` and entered only by this shape's `run`: no
+        // other code (an interceptor, another wrapper) can put a transaction
+        // in it, or anything else.
         let symbols: Vec<Option<SymbolId>> = shape
             .stores
             .iter()
@@ -2097,24 +2121,61 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let Some(Some(store)) = symbols.first().copied() else {
             return false;
         };
-        if symbols.iter().any(|s| *s != Some(store)) || self.is_mutated(file, store) {
+        if symbols.iter().any(|s| *s != Some(store))
+            || self.is_mutated(file, store)
+            || self.p.files[file]
+                .exports
+                .values()
+                .any(|e| matches!(e, Export::Local(s) if *s == store))
+        {
             return false;
         }
-        let Some((decl_file, decl)) = self.declaration_of(file, store, 0) else {
+        let Some(run_at) = shape.stores.last().map(|id| id.span) else {
             return false;
         };
-        let oxc_ast::AstKind::VariableDeclarator(d) = self.p.files[decl_file]
-            .semantic
-            .symbol_declaration(decl)
-            .kind()
+        let nodes = semantic.nodes();
+        for r in scoping.get_resolved_reference_ids(store) {
+            let node = scoping.get_reference(*r).node_id();
+            let id_span = nodes.kind(node).span();
+            let member = nodes.parent_id(node);
+            let oxc_ast::AstKind::StaticMemberExpression(m) = nodes.kind(member) else {
+                return false;
+            };
+            let oxc_ast::AstKind::CallExpression(c) = nodes.parent_kind(member) else {
+                return false;
+            };
+            if c.callee.span() != m.span {
+                return false;
+            }
+            let allowed = match m.property.name.as_str() {
+                "getStore" => c.arguments.is_empty(),
+                "run" => id_span == run_at,
+                _ => false,
+            };
+            if !allowed {
+                return false;
+            }
+        }
+        let oxc_ast::AstKind::VariableDeclarator(d) = semantic.symbol_declaration(store).kind()
         else {
             return false;
         };
         let Some(Expression::NewExpression(n)) = d.init.as_ref().map(strip_parens) else {
             return false;
         };
-        matches!(strip_parens(&n.callee), Expression::Identifier(c)
-            if self.imported_name(decl_file, c).as_deref() == Some("AsyncLocalStorage"))
+        let Expression::Identifier(c) = strip_parens(&n.callee) else {
+            return false;
+        };
+        let Some(import) = self
+            .symbol_of(file, c)
+            .and_then(|s| self.p.files[file].imports.get(&s))
+        else {
+            return false;
+        };
+        matches!(
+            import.specifier.as_str(),
+            "node:async_hooks" | "async_hooks"
+        ) && import.name == ImportName::Named("AsyncLocalStorage".into())
     }
 
     /// An ambient wrapper: inside an open ambient transaction it joins it;
@@ -2985,4 +3046,20 @@ fn path_value<'a>(v: &Value<'a>, path: &[String]) -> Option<Value<'a>> {
         };
     }
     Some(cur)
+}
+
+/// Whether a binding pattern holds a default value anywhere.
+fn has_default(pattern: &BindingPattern<'_>) -> bool {
+    match pattern {
+        BindingPattern::BindingIdentifier(_) => false,
+        BindingPattern::AssignmentPattern(_) => true,
+        BindingPattern::ObjectPattern(p) => {
+            p.properties.iter().any(|prop| has_default(&prop.value))
+                || p.rest.as_ref().is_some_and(|r| has_default(&r.argument))
+        }
+        BindingPattern::ArrayPattern(p) => {
+            p.elements.iter().flatten().any(has_default)
+                || p.rest.as_ref().is_some_and(|r| has_default(&r.argument))
+        }
+    }
 }
