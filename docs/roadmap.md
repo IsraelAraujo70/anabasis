@@ -877,6 +877,20 @@ entries, ignoring the count). The edits these tests make were run on main's
 binary first: they give exactly the findings the tests expect.
 #### Outbox causality and external calls (#45): acceptance
 
+Status: done, in review (IR v10; how it works in
+[`model.md`](model.md#outbox-causality-and-calls-as-events)). Both cases give
+their verdicts on everystate and TLC with the same state counts, and every
+new rule has its test, seen failing with the rule mutated. What changed from
+the list below while doing it: the promise of case 37 is written in #40's
+form, `rows<Shipment>((s) => s.orderId === o.id).count() <= 1`, on a model
+of the order (a count of its committed shipments), and only `.count()` is
+built here; a model with a count keeps the status, which decides when a
+message is written or a call made; the outbox names the row by a foreign key
+(`OutboxMessage.order`); a counted call's function body is still followed,
+and the call is an event after it; the tests that go through the extractor
+are in `tests/outbox.rs`; `conform` lists a promise that counts as not
+checked against traces.
+
 Cases `37-order-outbox-ship` and `38-job-paid-call`. The third case the issue
 names, `payment-honest-provider`, is an assumption about a provider's answers
 and belongs to #22.
@@ -913,8 +927,10 @@ and belongs to #22.
 - **Not dropped silently.** A `delivers` naming something that is not an
   entry point, an outbox filter outside the promise subset, or `calls` on a
   function the extractor cannot find is an error at its file:line; a
-  consumer whose message fields do not match the row's is an error naming
-  the field.
+  consumer whose message is not a plain first parameter stays free, with a
+  not-covered entry; a message field that is not a field of the row is any
+  value, as an input is; a marker the code also deletes or updates is not
+  trusted, with a not-covered entry at each such write.
 - Every new rule has a hand-written-IR test in `tests/model.rs`, seen
   failing with the rule mutated: delivery only after commit, the payload
   binding, redelivery, the marker, a free consumer unchanged, and calls
