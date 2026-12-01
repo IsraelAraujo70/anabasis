@@ -55,6 +55,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let token = match self.framework.injection_token(&decs) {
             Some(Injection::Named(e)) => self.token_of(file, e),
             Some(Injection::ByType) => ty.and_then(|ty| self.type_token(file, ty)),
+            Some(Injection::Unknown) => None,
             None if field || unread => None,
             None => ty.and_then(|ty| self.type_token(file, ty)),
         };
@@ -141,6 +142,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
             for class in super::top_level_classes(self.p, file) {
                 let decs = self.decorators(file, &class.decorators);
                 let Some(decl) = self.framework.module(&decs) else {
+                    // A decorator the adapter did not read as the module one
+                    // (through a re-export, an alias, a namespace) may be it.
+                    for dec in &class.decorators {
+                        if let Expression::CallExpression(call) = &dec.expression
+                            && self.framework.may_declare_module(&call.arguments)
+                        {
+                            graph.incomplete.push((
+                                file,
+                                dec.span,
+                                "a decorator that may declare a module the extractor cannot read"
+                                    .into(),
+                            ));
+                        }
+                    }
                     continue;
                 };
                 let Some(id) = class.id.as_ref().and_then(|id| id.symbol_id.get()) else {

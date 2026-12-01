@@ -275,6 +275,9 @@ impl Framework for Container {
     fn entry_points(&self) -> &'static str {
         "run"
     }
+    fn may_declare_module(&self, _: &[oxc_ast::ast::Argument<'_>]) -> bool {
+        false
+    }
     fn module<'a>(&self, _: &[Decorator<'a>]) -> Option<ModuleDecl<'a>> {
         None
     }
@@ -941,4 +944,83 @@ export class Sub extends Base {{}}
     );
     let why = uncovered_of("cache-this", &app);
     assert!(why.iter().any(|w| w.contains("Base.expire")), "{why:#?}");
+}
+
+/// `Sweeper` injected through `decorator`, imported from `from`.
+fn sweeper_with_decorator(decorator_import: &str) -> String {
+    format!(
+        r#"import {{ Module }} from '@nestjs/common';
+import {{ Cron }} from '@nestjs/schedule';
+import {{ ArchivingRepo, CancellingRepo, Repo }} from './repos.js';
+{decorator_import}
+
+export class Sweeper {{
+  constructor(@InjectArchive() private readonly repo: Repo) {{}}
+
+  @Cron('* * * * *')
+  async run(id: string) {{
+    await this.repo.close(id);
+  }}
+}}
+
+@Module({{
+  providers: [Sweeper, {{ provide: Repo, useClass: CancellingRepo }}, {{ provide: 'ARCHIVE', useClass: ArchivingRepo }}],
+}})
+export class AppModule {{}}
+"#
+    )
+}
+
+#[test]
+fn a_project_decorator_from_another_file_keeps_the_type_from_naming_the_token() {
+    let app = sweeper_with_decorator("import { InjectArchive } from './tokens.js';");
+    let tokens = "import { Inject } from '@nestjs/common';\nexport const InjectArchive = () => Inject('ARCHIVE');\n";
+    let body = process_with(
+        "decorator-file",
+        &app,
+        &[("src/tokens.ts", tokens)],
+        "Sweeper.run",
+    );
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn a_package_decorator_other_than_inject_keeps_the_type_from_naming_the_token() {
+    let app = sweeper_with_decorator("import { InjectArchive } from 'archive-kit';");
+    let body = sweeper_run("decorator-package", &app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn a_module_decorator_through_an_alias_leaves_the_graph_incomplete() {
+    let app = r#"import { Module } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
+import { Module as M } from './common.js';
+import { ArchivingRepo, CancellingRepo, Repo } from './repos.js';
+
+export class Sweeper {
+  constructor(private readonly repo: Repo) {}
+
+  @Cron('* * * * *')
+  async run(id: string) {
+    await this.repo.close(id);
+  }
+}
+
+@Module({ providers: [Sweeper, { provide: Repo, useClass: CancellingRepo }] })
+export class AppModule {}
+
+@M({ providers: [Sweeper, { provide: Repo, useClass: ArchivingRepo }] })
+export class WorkerModule {}
+"#;
+    let body = process_with(
+        "module-alias",
+        app,
+        &[(
+            "src/common.ts",
+            "export { Module } from '@nestjs/common';\n",
+        )],
+        "Sweeper.run",
+    );
+    assert!(only_havoc(&body), "{body:#}");
 }

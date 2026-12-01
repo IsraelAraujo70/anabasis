@@ -130,6 +130,11 @@ pub trait Framework {
     /// its type, a field not at all).
     fn injection_token<'a>(&self, decorators: &[Decorator<'a>]) -> Option<Injection<'a>>;
 
+    /// Whether a class decorator with these arguments, which the adapter did
+    /// not read as a module, may still declare one (an alias or re-export of
+    /// the module decorator): then the graph may miss its bindings.
+    fn may_declare_module(&self, args: &[Argument<'_>]) -> bool;
+
     /// What the container injects for `token` into an instance of the class
     /// `into` (its declaration), given the project's modules.
     fn providers<'a>(
@@ -269,6 +274,8 @@ pub enum Injection<'a> {
     Named(&'a Expression<'a>),
     /// By its declared type (`@Inject()` with no token).
     ByType,
+    /// A decorator the adapter does not know may name another token.
+    Unknown,
 }
 
 /// A dependency-injection token, as the extractor resolved it from the code.

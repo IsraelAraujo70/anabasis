@@ -227,10 +227,33 @@ impl Framework for NestJs {
     }
 
     fn injection_token<'a>(&self, decorators: &[Decorator<'a>]) -> Option<Injection<'a>> {
-        let inject = find(decorators, &["@nestjs/common"], "Inject")?;
+        let Some(inject) = find(decorators, &["@nestjs/common"], "Inject") else {
+            // Decorators that change how, not what, is injected; any other
+            // (`@InjectRepository`, a project's own) may name a token.
+            let neutral = |d: &Decorator| {
+                d.package == "@nestjs/common"
+                    && matches!(d.name.as_str(), "Optional" | "Self" | "SkipSelf" | "Host")
+            };
+            return (!decorators.iter().all(neutral)).then_some(Injection::Unknown);
+        };
         Some(match inject.args.first().and_then(|a| a.as_expression()) {
             Some(e) => Injection::Named(forward_ref(e)),
             None => Injection::ByType,
+        })
+    }
+
+    fn may_declare_module(&self, args: &[Argument<'_>]) -> bool {
+        let Some(Argument::ObjectExpression(meta)) = args.first() else {
+            return false;
+        };
+        meta.properties.iter().any(|p| match p {
+            ObjectPropertyKind::ObjectProperty(p) => {
+                ["providers", "imports", "exports", "controllers"]
+                    .iter()
+                    .any(|k| p.key.is_specific_static_name(k))
+            }
+            ObjectPropertyKind::SpreadProperty(_) => true,
+            ObjectPropertyKind::MethodProperty(_) => false,
         })
     }
 

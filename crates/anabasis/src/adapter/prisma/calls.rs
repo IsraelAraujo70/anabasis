@@ -167,12 +167,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.ambient_pending = Some((work.clone(), true));
             return self.ambient_transaction(&work, isolation, site, call.span);
         }
-        if let Some((work, false)) = self.ambient_pending.clone() {
-            // The ambient wrapper's transaction: its callback hands the
-            // transaction client to async-local storage and runs `work`.
-            self.ambient_pending = Some((work.clone(), true));
-            return self.ambient_transaction(&work, isolation, site, call.span);
-        }
         match args.first() {
             Some(Value::Func(callback)) => {
                 let callback = callback.clone();
