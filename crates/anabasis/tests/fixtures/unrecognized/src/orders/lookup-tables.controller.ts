@@ -2,6 +2,7 @@ import { Body, Controller, Param, Post } from '@nestjs/common';
 import { OrderStatus } from '../generated/prisma/enums.js';
 import { PrismaService } from '../prisma.service.js';
 import { AFTER } from './lookup-alias.js';
+import { BY_CHANNEL } from './lookup-eval-table.js';
 
 /** A table someone changes in memory: its values are not what it was built with. */
 const ON_SIGNAL: Record<string, OrderStatus> = { settle: OrderStatus.PAID, drop: OrderStatus.CANCELLED };
@@ -40,6 +41,12 @@ const PLAN: Record<string, { status: OrderStatus }> = {
 const BY_SPEED: Record<string, OrderStatus> = { rush: OrderStatus.PAID, slow: OrderStatus.SHIPPED };
 
 const BY_SIZE: Record<string, { then: OrderStatus }> = { small: { then: OrderStatus.PAID }, large: { then: OrderStatus.SHIPPED } };
+
+/** An array `valueOf` hands out, and the alias changes. */
+const LAST_STEPS: OrderStatus[] = [OrderStatus.PAID, OrderStatus.SHIPPED];
+
+/** A table whose property a getter defined later replaces. */
+const BY_REGION: Record<string, OrderStatus> = { north: OrderStatus.PAID, south: OrderStatus.SHIPPED };
 
 const SETTLE: Record<string, OrderStatus> = { cash: OrderStatus.PAID, card: OrderStatus.PAID };
 
@@ -134,7 +141,7 @@ export class LookupTablesController {
   async sweep(@Param('id') id: string, @Body() body: { stop: boolean }) {
     outer: for (const first of [OrderStatus.PAID]) {
       for (const _second of [OrderStatus.SHIPPED]) {
-        if (body.stop) break outer; // expect: {"op": "if", "cond": "opaque", "then": [{"op": "write", "entity": "Order", "row": {"id": "id"}, "where": "any", "to": "PAID", "on_no_match": "throw", "at": "src/orders/lookup-tables.controller.ts:139:13"}]}
+        if (body.stop) break outer; // expect: {"op": "if", "cond": "opaque", "then": [{"op": "write", "entity": "Order", "row": {"id": "id"}, "where": "any", "to": "PAID", "on_no_match": "throw", "at": "src/orders/lookup-tables.controller.ts:146:13"}]}
       }
       await this.prisma.order.update({ where: { id }, data: { status: first } });
     }
@@ -145,7 +152,7 @@ export class LookupTablesController {
   async plain(@Param('id') id: string, @Body() body: { stop: boolean }) {
     for (const status of [OrderStatus.PAID]) {
       guard: {
-        if (body.stop) break; // expect: {"op": "if", "cond": "opaque", "then": [{"op": "write", "entity": "Order", "row": {"id": "id"}, "where": "any", "to": "PAID", "on_no_match": "throw", "at": "src/orders/lookup-tables.controller.ts:150:13"}]}
+        if (body.stop) break; // expect: {"op": "if", "cond": "opaque", "then": [{"op": "write", "entity": "Order", "row": {"id": "id"}, "where": "any", "to": "PAID", "on_no_match": "throw", "at": "src/orders/lookup-tables.controller.ts:157:13"}]}
       }
       await this.prisma.order.update({ where: { id }, data: { status } });
     }
@@ -155,7 +162,7 @@ export class LookupTablesController {
   @Post(':id/both')
   async both(@Param('id') id: string, @Body() body: { skip: boolean }) {
     a: b: for (const status of [OrderStatus.PAID]) {
-      if (body.skip) continue a; // expect: {"op": "if", "cond": "opaque", "then": [{"op": "write", "entity": "Order", "row": {"id": "id"}, "where": "any", "to": "PAID", "on_no_match": "throw", "at": "src/orders/lookup-tables.controller.ts:159:13"}]}
+      if (body.skip) continue a; // expect: {"op": "if", "cond": "opaque", "then": [{"op": "write", "entity": "Order", "row": {"id": "id"}, "where": "any", "to": "PAID", "on_no_match": "throw", "at": "src/orders/lookup-tables.controller.ts:166:13"}]}
       await this.prisma.order.update({ where: { id }, data: { status } });
     }
   }
@@ -163,7 +170,7 @@ export class LookupTablesController {
   /** Destructuring a missing key's `undefined` throws before the write. */
   @Post(':id/limit')
   async limit(@Param('id') id: string, @Body() body: { size: string }) {
-    const { then } = BY_SIZE[body.size]; // expect: {"op": "if", "cond": "opaque", "then": [{"op": "throw", "at": "src/orders/lookup-tables.controller.ts:166:11"}]}
+    const { then } = BY_SIZE[body.size]; // expect: {"op": "if", "cond": "opaque", "then": [{"op": "throw", "at": "src/orders/lookup-tables.controller.ts:173:11"}]}
     await this.prisma.order.update({ where: { id }, data: { status: then } }); // uncovered: any
   }
 
@@ -175,5 +182,35 @@ export class LookupTablesController {
 
   private async note(id: string, note = this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } })) { // uncovered: any
     return note;
+  }
+
+  /** `valueOf()` returns the array itself. */
+  @Post('grow')
+  grow() {
+    LAST_STEPS.valueOf().push(OrderStatus.CANCELLED);
+  }
+
+  @Post(':id/walk-last')
+  async walkLast(@Param('id') id: string) {
+    for (const status of LAST_STEPS) {
+      await this.prisma.order.update({ where: { id }, data: { status } }); // uncovered: any
+    }
+  }
+
+  /** A getter replaces a property without assigning it. */
+  @Post('reroute')
+  reroute() {
+    BY_REGION.__defineGetter__('north', () => OrderStatus.CANCELLED);
+  }
+
+  @Post(':id/region')
+  async region(@Param('id') id: string, @Body() body: { region: string }) {
+    await this.prisma.order.update({ where: { id }, data: { status: BY_REGION[body.region] } }); // uncovered: any
+  }
+
+  /** Another module that imports `BY_CHANNEL` calls `eval`. */
+  @Post(':id/channel')
+  async channel(@Param('id') id: string, @Body() body: { channel: string }) {
+    await this.prisma.order.update({ where: { id }, data: { status: BY_CHANNEL[body.channel] } }); // uncovered: any
   }
 }

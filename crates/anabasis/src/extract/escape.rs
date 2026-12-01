@@ -103,6 +103,10 @@ impl<'a> Extractor<'_, 'a> {
                 if !names.iter().any(|n| n.as_str() == imported) {
                     continue;
                 }
+                // A direct `eval` in the importer reaches the import too.
+                if calls_eval(self.p, other) {
+                    return true;
+                }
                 let sem = &source.semantic;
                 if sem
                     .scoping()
@@ -267,25 +271,28 @@ fn member_escapes(
     let span = nodes.kind(node).span();
     let parent = nodes.parent_id(node);
     match nodes.kind(parent) {
-        // Calling a method that does not change the value; on a deep value,
-        // only one that hands nothing out. A method that calls back with
-        // the value (`forEach((x, i, all) => ...)`) hands it to the callback,
-        // and a method picked at run time may be any of them.
+        // A method that calls back with the value (`forEach((x, i, all) =>
+        // ...)`) hands it to the callback, and a method picked at run time
+        // may be any of them. Any other method may change the value or hand
+        // it out (`valueOf()` returns it, `__defineGetter__` changes a
+        // property) unless it is one that only reads it (on a deep value,
+        // and hands out no copy of what it holds), or a project function
+        // that never reads `this`.
         AstKind::CallExpression(c) if c.callee.span() == span => {
-            let hands_to_callback = match nodes.kind(node) {
+            let (hands_to_callback, reads_only) = match nodes.kind(node) {
                 AstKind::StaticMemberExpression(m) => {
-                    CALLBACK_METHODS.contains(&m.property.name.as_str())
-                }
-                _ => true,
-            };
-            hands_to_callback
-                || deep
-                    && !matches!(
-                        nodes.kind(node),
-                        AstKind::StaticMemberExpression(m)
-                            if matches!(m.property.name.as_str(), "includes" | "indexOf" | "lastIndexOf" | "has" | "join")
+                    let name = m.property.name.as_str();
+                    (
+                        CALLBACK_METHODS.contains(&name),
+                        matches!(
+                            name,
+                            "includes" | "indexOf" | "lastIndexOf" | "has" | "join"
+                        ) || (!deep && matches!(name, "at" | "slice" | "toString")),
                     )
-                    && !callee_ignores_this(p, sem, c)
+                }
+                _ => (true, false),
+            };
+            hands_to_callback || !reads_only && !callee_ignores_this(p, sem, c)
         }
         AstKind::StaticMemberExpression(m) if m.object.span() == span => {
             member_escapes(p, sem, parent, nest.saturating_sub(1), depth + 1)
