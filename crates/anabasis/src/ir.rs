@@ -1017,7 +1017,11 @@ impl TryFrom<UserPromiseRepr> for UserPromise {
             (Some(_), None) if r.kind == PromiseKind::Step && !r.rows.is_empty() => {
                 return Err(format!("promise {}: a step is about one row", r.name));
             }
-            (Some(e), None) => Rule::Holds(e),
+            (Some(e), None) => {
+                rows_are_named(&e, &r.rows, r.kind, false)
+                    .map_err(|why| format!("promise {}: {why}", r.name))?;
+                Rule::Holds(e)
+            }
             (None, Some(l)) if r.kind == PromiseKind::Always => Rule::Lease(l),
             _ => {
                 return Err(format!(
@@ -1034,6 +1038,64 @@ impl TryFrom<UserPromiseRepr> for UserPromise {
             rows: r.rows,
             rule,
         })
+    }
+}
+
+/// Every field of `e` names a row the promise has: none for a promise over
+/// one row (or inside `ever`), one of `rows` for a promise over two rows,
+/// [`BEFORE`] or [`AFTER`] in a step; and `ever` and provider reads appear
+/// only where the model computes them (one row; a provider outside `ever`
+/// and outside a step). The parser writes nothing else; an IR read from a
+/// file may, and would otherwise be checked with another meaning.
+fn rows_are_named(
+    e: &Expr,
+    rows: &[String],
+    kind: PromiseKind,
+    in_ever: bool,
+) -> Result<(), String> {
+    if !(rows.is_empty() || rows.len() == 2 && rows[0] != rows[1]) {
+        return Err("`rows` names two different rows, or none".into());
+    }
+    match e {
+        Expr::Cmp { left, right, .. } => {
+            for t in [left, right] {
+                let Term::Field { field, row } = t else {
+                    continue;
+                };
+                let ok = match (row.as_deref(), in_ever, kind) {
+                    (None, true, _) => true,
+                    (Some(_), true, _) => false,
+                    (Some(r), false, PromiseKind::Step) => r == BEFORE || r == AFTER,
+                    (Some(r), false, PromiseKind::Always) => rows.iter().any(|n| n == r),
+                    (None, false, PromiseKind::Step) => false,
+                    (None, false, PromiseKind::Always) => rows.is_empty(),
+                };
+                if !ok {
+                    return Err(format!(
+                        "the field `{field}` names no row of the promise ({row:?})"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Expr::Outcome { .. } => {
+            if !rows.is_empty() || kind == PromiseKind::Step || in_ever {
+                return Err(
+                    "a provider is read only in a promise over one row, outside `ever`".into(),
+                );
+            }
+            Ok(())
+        }
+        Expr::Ever(inner) => {
+            if !rows.is_empty() {
+                return Err("a promise over two rows cannot ask `ever`".into());
+            }
+            rows_are_named(inner, rows, kind, true)
+        }
+        Expr::Not(e) => rows_are_named(e, rows, kind, in_ever),
+        Expr::And(es) | Expr::Or(es) => es
+            .iter()
+            .try_for_each(|e| rows_are_named(e, rows, kind, in_ever)),
     }
 }
 

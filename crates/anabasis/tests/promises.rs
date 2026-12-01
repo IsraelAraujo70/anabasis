@@ -623,3 +623,67 @@ fn a_step_compares_two_fields_only_as_one_field_before_and_after() {
         );
     }
 }
+
+/// Only the model of two rows holds foreign keys: a promise over one row, a
+/// step or an `ever` that names one is an error at the field (it would read
+/// as nothing the model tracks), and a promise over two rows may compare
+/// them, and the statuses of its two rows.
+#[test]
+fn a_foreign_key_is_named_only_by_a_promise_over_two_rows() {
+    let with_key = |name: &str, line: &str| {
+        let dir = project(name, &format!("{HEADER}{line}\n"));
+        let schema = dir.0.join("prisma/schema.prisma");
+        let text = fs::read_to_string(&schema)
+            .expect("the schema")
+            .replace(
+                "  status OrderStatus @default(OPEN)\n}",
+                "  status  OrderStatus @default(OPEN)\n  stockId String\n  stock   Stock       @relation(fields: [stockId], references: [id])\n}",
+            )
+            .replace(
+                "  units Int    @default(0)\n}",
+                "  units  Int     @default(0)\n  orders Order[]\n}",
+            );
+        assert!(text.contains("stockId String"), "{text}");
+        fs::write(&schema, text).expect("write the schema");
+        dir
+    };
+
+    for (i, (line, at)) in [
+        (
+            "promise<Order>('a', (o) => o.stockId !== o.stockId || o.status === 'OPEN');",
+            "4:28",
+        ),
+        ("step<Order>('a', (b, a) => b.stockId === a.stockId);", "4:28"),
+        (
+            "promise<Order>('a', (o) => o.status !== 'PAID' || !ever(o, (p) => p.stockId === p.stockId));",
+            "4:67",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = with_key(&format!("fk-refused-{i}"), line);
+        let err = match anabasis::extract(&dir.0) {
+            Ok(_) => panic!("`{line}` was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.starts_with(&format!("{FILE}:{at}:"))
+                && err.contains("is a foreign key: only a promise over two rows may name one"),
+            "`{line}`: got `{err}`"
+        );
+    }
+
+    let dir = with_key(
+        "fk-two-rows",
+        "promise<Order>('a', (x, y) => x.stockId !== y.stockId || x.status !== 'PAID' || y.status !== 'PAID');\n\
+         promise<Order>('b', (x, y) => x.status === y.status || x.status !== 'PAID');",
+    );
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let names: Vec<&str> = ir.promises.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(
+        serde_json::to_value(&ir.promises[1]).expect("JSON")["holds"]["or"][0],
+        serde_json::json!({"cmp": [{"field": "status", "row": "x"}, "=", {"field": "status", "row": "y"}]})
+    );
+}

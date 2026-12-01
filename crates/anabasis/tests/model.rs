@@ -3993,3 +3993,92 @@ fn a_filter_field_that_leaves_the_range_does_not_hide_a_violation() {
         "{text}"
     );
 }
+
+/// An IR read from a file is refused when a field names a row the promise
+/// does not have, or `ever` or a provider is where the model does not
+/// compute them: checked, it would read another row without a word.
+#[test]
+fn an_ir_whose_fields_name_rows_the_promise_lacks_is_refused() {
+    let parse = |kind: Option<&str>, rows: Value, holds: Value| {
+        let mut promise = json!({"name": "p", "entity": "Job", "at": "anabasis.promises.ts:1:1",
+                                 "rows": rows, "holds": holds});
+        if let Some(k) = kind {
+            promise["kind"] = json!(k);
+        }
+        let value = json!({
+            "ir": 9,
+            "entities": [{
+                "name": "Job",
+                "status": {"field": "status", "enum": "JobStatus", "at": "prisma/schema.prisma:20:3"},
+                "default": "QUEUED", "terminal": ["DONE"], "generated": ["id"],
+                "states": [{"name": "QUEUED", "at": "prisma/schema.prisma:2:3"},
+                           {"name": "DONE", "at": "prisma/schema.prisma:3:3"}],
+            }],
+            "processes": [], "transition_tables": [], "promises": [promise], "uncovered": [],
+        });
+        serde_json::from_value::<Ir>(value)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    let on = |row: Option<&str>| match row {
+        Some(r) => json!({"cmp": [{"field": "status", "row": r}, "=", "DONE"]}),
+        None => json!({"cmp": [{"field": "status"}, "=", "DONE"]}),
+    };
+    // Accepted: what the parser writes.
+    assert_eq!(parse(None, json!([]), on(None)), Ok(()));
+    assert_eq!(
+        parse(
+            Some("step"),
+            json!([]),
+            json!({"or": [on(Some("before")), on(Some("after"))]})
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        parse(
+            None,
+            json!(["a", "b"]),
+            json!({"or": [on(Some("a")), on(Some("b"))]})
+        ),
+        Ok(())
+    );
+    assert_eq!(parse(None, json!([]), json!({"ever": on(None)})), Ok(()));
+    // Refused.
+    for (kind, rows, holds, why) in [
+        (None, json!(["a", "b"]), on(Some("c")), "names no row"),
+        (
+            None,
+            json!(["a", "b", "c"]),
+            on(Some("a")),
+            "two different rows",
+        ),
+        (None, json!(["a", "a"]), on(Some("a")), "two different rows"),
+        (Some("step"), json!([]), on(Some("later")), "names no row"),
+        (Some("step"), json!([]), on(None), "names no row"),
+        (None, json!([]), on(Some("before")), "names no row"),
+        (
+            None,
+            json!([]),
+            json!({"ever": on(Some("before"))}),
+            "names no row",
+        ),
+        (
+            None,
+            json!(["a", "b"]),
+            json!({"ever": on(None)}),
+            "cannot ask `ever`",
+        ),
+        (
+            Some("step"),
+            json!([]),
+            json!({"provider": "g", "in": ["A"]}),
+            "provider",
+        ),
+    ] {
+        let got = parse(kind, rows.clone(), holds.clone());
+        assert!(
+            got.as_ref().is_err_and(|e| e.contains(why)),
+            "{kind:?} {rows} {holds}: {got:?}"
+        );
+    }
+}

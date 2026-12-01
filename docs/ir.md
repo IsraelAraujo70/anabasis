@@ -372,9 +372,10 @@ term is `{"field": "<name>"}` (the status, a tracked field or a relation;
 with `"row"`, on that row: one of `rows`, or in a step, outside `ever`,
 `"before"` or `"after"`), an integer, or a status or enum value name, and
 `op` is one of `=`, `!=`, `<`, `<=`, `>`, `>=` (the status and an enum field
-are compared with one of their values, or in a step with themselves on the
-other row, by `=` and `!=` only, and a relation with a relation, by `=` and
-`!=`); or `{"provider": <name>, "in" | "not_in": [...]}`, what that provider
+are compared with one of their values, or with themselves on the other row
+of a step or of a promise over two rows, by `=` and `!=` only, and a
+relation, which only a promise over two rows names, with a relation, by `=`
+and `!=`); or `{"provider": <name>, "in" | "not_in": [...]}`, what that provider
 did with the row against its outcomes (`null`: nothing yet; in a promise
 over one row only, outside `ever`). `{"ever": e}` (from `ever(row, ...)`,
 in a promise over one row) holds when `e` held on the committed row at some

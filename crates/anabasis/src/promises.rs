@@ -1335,6 +1335,16 @@ impl<'a> Reader<'_, 'a> {
                     };
                     let is_enum = self.schema.enum_def(&field.ty).is_some();
                     let is_ref = model.relations().iter().any(|(fk, ..)| fk.name == key);
+                    // Only the model of two rows holds foreign keys: in any
+                    // other, a key would read as nothing the model tracks.
+                    if is_ref && row.shape != Shape::Two {
+                        return Err(self.error(
+                            m.span,
+                            format!(
+                                "`{key}` is a foreign key: only a promise over two rows may name one, `(a, b) => a.{key} !== b.{key} || ...`"
+                            ),
+                        ));
+                    }
                     if !is_enum && !is_ref && field.ty != "Int" {
                         return Err(self.error(
                             m.span,
