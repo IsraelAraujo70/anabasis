@@ -250,11 +250,13 @@ pub fn parse(text: &str) -> Result<Schema, SchemaError> {
                         .find(|c: char| !c.is_ascii_alphanumeric())
                         .unwrap_or(attr.len())];
                     if name == "unique" || name == "id" {
-                        m.block_keys
-                            .push(key_fields(&attr[name.len()..]).ok_or_else(|| SchemaError {
-                                line: line_no,
-                                message: format!("`@@{name}` whose fields cannot be read"),
-                            })?);
+                        let key = key_fields(&attr[name.len()..]).ok_or_else(|| SchemaError {
+                            line: line_no,
+                            message: format!("`@@{name}` whose fields cannot be read"),
+                        })?;
+                        // A key with an argument we do not know is no key: the
+                        // model then lets more rows in, never fewer.
+                        m.block_keys.extend(key);
                     }
                     continue;
                 }
@@ -455,12 +457,29 @@ fn string_arg(text: &str) -> Option<String> {
 }
 
 /// The fields of `([a, b], name: "x")` or `(fields: [a, b])`; a field may
-/// carry arguments (`a(sort: Desc)`).
-fn key_fields(text: &str) -> Option<Vec<String>> {
+/// carry arguments (`a(sort: Desc)`). `None` when the fields cannot be read;
+/// `Some(None)` when an argument after the list is not one that leaves the
+/// key whole (`name`, `map`, `clustered`): an argument we do not know may
+/// narrow it (a partial index), and a key the model trusts too far hides a
+/// second row.
+fn key_fields(text: &str) -> Option<Option<Vec<String>>> {
     let inner = text.trim().strip_prefix('(')?.strip_suffix(')')?.trim();
     let inner = inner.strip_prefix("fields:").map_or(inner, str::trim);
     let list = inner.strip_prefix('[')?;
-    let list = &list[..list.find(']')?];
+    let close = list.find(']')?;
+    let rest = list[close + 1..].trim();
+    let known = rest
+        .split(',')
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .all(|a| {
+            let name = a.split(':').next().unwrap_or("").trim();
+            matches!(name, "name" | "map" | "clustered") && a.contains(':')
+        });
+    if !known {
+        return Some(None);
+    }
+    let list = &list[..close];
     let fields: Vec<String> = list
         .split(',')
         .map(|f| {
@@ -469,7 +488,7 @@ fn key_fields(text: &str) -> Option<Vec<String>> {
         })
         .filter(|f| !f.is_empty())
         .collect();
-    (!fields.is_empty()).then_some(fields)
+    (!fields.is_empty()).then_some(Some(fields))
 }
 
 fn unquote(text: &str) -> Option<String> {
@@ -596,6 +615,7 @@ model Seat {
   @@unique(fields: [orderId])
   @@unique([code])
   @@index([showId])
+  @@unique([row], where: { number: 1 })
 }
 "#,
         )

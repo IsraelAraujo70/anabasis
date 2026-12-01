@@ -563,11 +563,12 @@ moves and havocs follow the rules above), and a create of one:
   `createMany` without `skipDuplicates`) fails there, its run stops and its
   transaction rolls back; a `createMany` with `skipDuplicates` inserts
   nothing and goes on. Either way it adds to no number.
-- **sees the committed rows and its own pending ones**, not another run's
-  uncommitted row. Postgres makes such a create wait, then fail or skip once
-  the other commits: leaving the wait out only adds behaviours (both may
-  land), so two creates in concurrent transactions may be a false alarm,
-  never a false pass.
+- **sees the committed rows only**: not another run's uncommitted row
+  (Postgres makes the create wait, then fail or skip once the other
+  commits), and not its own pending ones (Postgres fails a second create of
+  the key in the same transaction). Leaving both out only adds behaviours
+  (both may land), so keyed creates in one transaction, or in concurrent
+  ones, may be a false alarm, never a false pass.
 
 Any other key, a composite one with the foreign key and more fields
 included, does not tell the model when it is taken: a create of a row with
@@ -577,12 +578,12 @@ skip needs nothing more today either: the write standing for a related
 create may find no row and add nothing, as every write may, which is the
 skipped run (`tests/unique.rs` fails if that stops being so).
 
-Outside related rows, `skipDuplicates` changes nothing in the model:
-`createMany` returns no row, so no later step of the run names the row it
-made, and the row a skip leaves behind is one an earlier create made, which
-the model already follows. A plain count of related rows (#45's counters)
-does not read keys yet: its creates always land, which only adds
-behaviours.
+Outside related rows, `skipDuplicates` needs nothing in a model of one
+row: a create there may already insert nothing and go on (its miss has no
+condition), which is the skipped run. An `upsert` is a create that skips
+on its own key: the row its `where` finds is updated instead. #45's plain
+counts of related rows do not read keys: a create that may skip counts in
+all of its counters or in none, and one that fails is a run that stops.
 
 ## A related row
 

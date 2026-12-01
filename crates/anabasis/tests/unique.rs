@@ -262,6 +262,48 @@ fn a_skip_on_a_key_the_model_does_not_count_may_insert_nothing() {
     assert_eq!(verdict(&ir), (Verdict::Violated, vec![13]));
 }
 
+// --- A plain count of related rows (#45's counters) -------------------------
+
+/// `Order` (PENDING, SHIPPED) and `Shipment` (by `orderId`), with "a shipped
+/// order has a shipment": a lower bound on a plain count. A shipment
+/// inserted with `skipDuplicates` may be skipped (its tracking reference
+/// belongs to another order), and the order ships with none. (Mutation: the
+/// counters count a create that may skip as always inserted: a false pass.)
+#[test]
+fn a_create_that_may_skip_may_count_in_no_counter() {
+    let value = json!({
+        "ir": 14,
+        "entities": [
+            {"name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:20:3"},
+             "default": "PENDING", "terminal": ["SHIPPED"], "generated": ["id"],
+             "states": [{"name": "PENDING", "at": "prisma/schema.prisma:2:3"},
+                        {"name": "SHIPPED", "at": "prisma/schema.prisma:3:3"}]},
+            {"name": "Shipment", "status": null, "states": [], "default": null, "terminal": [],
+             "generated": ["id"],
+             "relations": [{"field": "orderId", "entity": "Order", "references": "id",
+                            "at": "prisma/schema.prisma:13:3"}]},
+        ],
+        "processes": [
+            process("place", 1, vec![json!({"op": "create", "entity": "Order",
+                                             "status": {"default": true}, "at": at(2)})]),
+            process("ship", 10, vec![json!({"op": "transaction", "isolation": "read_committed",
+                "at": at(11), "body": [
+                    {"op": "create", "entity": "Shipment", "status": {"default": true},
+                     "set": {"orderId": "id"}, "on_conflict": "skip", "at": at(12)},
+                    {"op": "write", "entity": "Order", "row": {"id": "id"}, "where": {"in": ["PENDING"]},
+                     "to": "SHIPPED", "on_no_match": "throw", "at": at(13)},
+                ]})]),
+        ],
+        "transition_tables": [],
+        "promises": [{"name": "shipped-has-a-shipment", "entity": "Order", "at": "anabasis.promises.ts:4:1",
+                      "holds": {"or": [{"cmp": [{"field": "status"}, "!=", "SHIPPED"]},
+                                       {"cmp": [{"count": {"entity": "Shipment", "field": "orderId"}}, ">=", 1]}]}}],
+        "uncovered": [],
+    });
+    let ir: Ir = serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"));
+    assert_eq!(verdict(&ir).0, Verdict::Violated);
+}
+
 // --- The fixed twin of case 32, edited --------------------------------------
 
 fn case() -> PathBuf {

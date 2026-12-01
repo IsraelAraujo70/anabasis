@@ -510,7 +510,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     status,
                     set,
                     tags,
-                    on_conflict: OnConflict::Throw,
+                    // A row its `where` finds is updated, not created: on its
+                    // own key the create part never fails, it is skipped.
+                    on_conflict: OnConflict::Skip,
                     site: site.clone(),
                 };
                 let to = self.data_status(entity, &update, span);

@@ -539,10 +539,11 @@ impl Lowerer<'_, '_> {
         self.push_writes(row, sure, maybe, Vec::new(), None, at, via, &mut ops);
         // A unique key of the new row (#41). On its foreign key alone, the
         // promise row's count of them says whether it is taken: the create
-        // fails or skips when it is not 0, and adds nothing then. Its own
-        // view is the committed rows plus its own pending ones: another
-        // run's uncommitted row would make it wait, then fail, which only
-        // removes behaviours, so leaving that out keeps the contract.
+        // fails or skips when it is not 0, and adds nothing then. It sees
+        // the committed count only: another run's uncommitted row (Postgres
+        // waits, then fails or skips) and its own pending one (Postgres
+        // fails a second create in the transaction) would only remove
+        // behaviours, so leaving them out keeps the contract.
         let count = self
             .numbers
             .iter()

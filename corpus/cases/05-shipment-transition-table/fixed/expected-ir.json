@@ -64,7 +64,7 @@
     { "id": "ShipmentsController.create", "trigger": {"kind": "http", "route": "POST /shipments"},
       "at": "src/shipments/shipments.controller.ts:11:3",
       "body": [
-        { "op": "create", "entity": "Shipment", "status": "LABEL_CREATED",
+        { "op": "create", "entity": "Shipment", "status": "LABEL_CREATED", "on_conflict": "skip",
           "at": "src/shipments/shipments.controller.ts:12:12" }
       ] },
     { "id": "ShipmentsController.markLost", "trigger": {"kind": "http", "route": "POST /shipments/:trackingCode/lost"},
