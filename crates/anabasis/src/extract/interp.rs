@@ -19,7 +19,7 @@ use super::ops::{self, ICond, IOp, IVal, Name};
 use super::value::{
     ClassRef, Func, FuncKind, Handle, Instance, Obj, RowVal, Sql, TPart, Unresolved, Value,
 };
-use super::{BindKind, Extractor, Frame};
+use super::{BindKind, BreakKind, Breakable, Extractor, Frame};
 use crate::ir::{CmpOp, Isolation};
 use crate::project::{Export, FileId, ImportName};
 
@@ -111,37 +111,40 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Statement::ForOfStatement(s) => self.exec_for_of(s),
             Statement::BreakStatement(b) => {
                 let label = b.label.as_ref().map(|l| l.name.as_str());
-                let target = self
-                    .frame()
-                    .breakables
-                    .iter()
-                    .rev()
-                    .find(|(_, _, l)| label.is_none() || l.as_deref() == label);
-                if let Some(&(exit, _, _)) = target {
+                let target = self.frame().breakables.iter().rev().find(|t| t.takes_break(label));
+                if let Some(exit) = target.map(|t| t.exit) {
                     self.emit(IOp::Exit(exit));
                 }
             }
             Statement::ContinueStatement(c) => {
                 let label = c.label.as_ref().map(|l| l.name.as_str());
-                let target = self.frame().breakables.iter().rev().find(|(_, is_loop, l)| {
-                    *is_loop && (label.is_none() || l.as_deref() == label)
-                });
-                if let Some(&(exit, _, _)) = target {
+                let target = self.frame().breakables.iter().rev().find(|t| t.takes_continue(label));
+                if let Some(exit) = target.map(|t| t.exit) {
                     self.emit(IOp::Exit(exit));
                 }
             }
-            // A labeled loop or switch takes the label; any other labeled
-            // statement is a block that `break label` leaves.
+            // A labeled loop or switch takes every label in front of it
+            // (`a: b: for`); any other labeled statement is a block that only
+            // `break label` leaves.
             Statement::LabeledStatement(l) => {
-                let name = l.label.name.as_str().to_owned();
-                match &l.body {
+                let mut labels = vec![l.label.name.as_str().to_owned()];
+                let mut body = &l.body;
+                while let Statement::LabeledStatement(inner) = body {
+                    labels.push(inner.label.name.as_str().to_owned());
+                    body = &inner.body;
+                }
+                match body {
                     Statement::ForOfStatement(_) | Statement::SwitchStatement(_) => {
-                        self.label = Some(name);
-                        self.exec(&l.body);
+                        self.labels = labels;
+                        self.exec(body);
                     }
                     body => {
                         let exit = self.fresh_id();
-                        self.frame_mut().breakables.push((exit, false, Some(name)));
+                        self.frame_mut().breakables.push(Breakable {
+                            exit,
+                            kind: BreakKind::Block,
+                            labels,
+                        });
                         let ops = self.capture(|x| x.exec(body));
                         self.frame_mut().breakables.pop();
                         self.block.extend(ops::eliminate_exits(ops, exit));
@@ -200,6 +203,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
             BindingPattern::ObjectPattern(p) => {
+                self.missing_may_throw(&value, p.span);
                 for prop in &p.properties {
                     let sub = match key_name(&prop.key) {
                         Some(key) => self.member(&value, &key),
@@ -242,7 +246,30 @@ impl<'p, 'a> Extractor<'p, 'a> {
     ) -> Value<'a> {
         match value {
             Value::Undefined => self.eval(default),
-            Value::Missing => {
+            // Surely not `undefined`: the default does not run.
+            Value::Null
+            | Value::Bool(_)
+            | Value::Num(_)
+            | Value::Str(_)
+            | Value::Template(_)
+            | Value::Array(_)
+            | Value::Object(_)
+            | Value::Func(_)
+            | Value::Instance(_)
+            | Value::Class(_)
+            | Value::Enum(_)
+            | Value::Db(_)
+            | Value::Delegate(..)
+            | Value::Row(_)
+            | Value::Rows { .. }
+            | Value::Status(_)
+            | Value::Count(_)
+            | Value::WriteResult(_)
+            | Value::Cond(_)
+            | Value::Sql(_)
+            | Value::PrismaNs => value,
+            // Maybe `undefined`: the default may run, and what it runs may not.
+            maybe => {
                 let mut taken = Value::Unknown;
                 let ops = self.capture(|x| taken = x.eval(default));
                 if !ops.is_empty() {
@@ -254,9 +281,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         otherwise: Vec::new(),
                     });
                 }
-                self.merge(taken, Value::Missing)
+                // A missing key is either the default or not `undefined`, and
+                // so is a value that may be a database handle; an input or an
+                // unknown value already stands for any other value.
+                match maybe {
+                    Value::Missing => self.merge(taken, Value::Missing),
+                    other if self.value_reaches_db(&taken) => self.merge(taken, other),
+                    other => other,
+                }
             }
-            other => other,
+        }
+    }
+
+    /// Reading a property of a lookup by a missing key throws when it is
+    /// `undefined` (and not when it is an `Object.prototype` member).
+    fn missing_may_throw(&mut self, object: &Value<'a>, span: Span) {
+        if matches!(object, Value::Missing) {
+            let site = self.site(span);
+            self.emit(IOp::If {
+                cond: ICond::Opaque,
+                site: site.clone(),
+                then: vec![IOp::Throw { site }],
+                otherwise: Vec::new(),
+            });
         }
     }
 
@@ -384,10 +431,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn exec_switch(&mut self, s: &'a SwitchStatement<'a>) {
-        let label = self.label.take();
+        let labels = std::mem::take(&mut self.labels);
         let disc = self.eval(&s.discriminant);
         let exit = self.fresh_id();
-        self.frame_mut().breakables.push((exit, false, label));
+        self.frame_mut().breakables.push(Breakable {
+            exit,
+            kind: BreakKind::Switch,
+            labels,
+        });
         let mut arms = Vec::new();
         for i in 0..s.cases.len() {
             let case = &s.cases[i];
@@ -423,7 +474,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn exec_for_of(&mut self, s: &'a ForOfStatement<'a>) {
-        let label = self.label.take();
+        let labels = std::mem::take(&mut self.labels);
         let source = self.eval(&s.right);
         // A constant array: one body per element, in order. A `break` or
         // `continue` ends its iteration, and the iterations after it may run
@@ -437,9 +488,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             for item in items.iter() {
                 self.bind_pattern(&d.id, item.clone());
                 let exit = self.fresh_id();
-                self.frame_mut()
-                    .breakables
-                    .push((exit, true, label.clone()));
+                self.frame_mut().breakables.push(Breakable {
+                    exit,
+                    kind: BreakKind::Loop,
+                    labels: labels.clone(),
+                });
                 let body = self.capture(|x| x.exec(&s.body));
                 self.frame_mut().breakables.pop();
                 iterations.push((body, exit));
@@ -497,7 +550,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.bind_pattern(pattern, element);
         }
         let exit = self.fresh_id();
-        self.frame_mut().breakables.push((exit, true, label));
+        self.frame_mut().breakables.push(Breakable {
+            exit,
+            kind: BreakKind::Loop,
+            labels,
+        });
         let body = self.capture(|x| x.exec(&s.body));
         self.frame_mut().breakables.pop();
         let body = ops::eliminate_exits(body, exit);
@@ -1224,10 +1281,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match m {
             MemberExpression::StaticMemberExpression(s) => {
                 let object = self.eval(&s.object);
+                if !s.optional {
+                    self.missing_may_throw(&object, s.span);
+                }
                 self.member(&object, s.property.name.as_str())
             }
             MemberExpression::ComputedMemberExpression(c) => {
                 let object = self.eval(&c.object);
+                if !c.optional {
+                    self.missing_may_throw(&object, c.span);
+                }
                 let key = self.eval(&c.expression);
                 if let Some(v) = self.chosen_lookup(&object, &key) {
                     return v;

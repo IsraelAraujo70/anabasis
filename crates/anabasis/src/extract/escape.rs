@@ -7,7 +7,7 @@
 //! reference makes the binding opaque.
 
 use oxc_ast::AstKind;
-use oxc_ast::ast::{CallExpression, Expression, UnaryOperator};
+use oxc_ast::ast::{BindingPattern, CallExpression, Expression, UnaryOperator};
 use oxc_semantic::{NodeId, Semantic, SymbolId};
 use oxc_span::GetSpan;
 
@@ -170,21 +170,35 @@ fn value_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, nest: u32, d
         // `const next = TABLE[key]`: an alias, as safe as what its own
         // references do with it.
         AstKind::VariableDeclarator(d) if d.init.as_ref().is_some_and(|i| i.span() == span) => {
+            // `const next = T[k]` is an alias of the value; `const { a } =
+            // T[k]` and `const [a] = T[k]` copy its properties, one level
+            // down. Each is as safe as what its own references do with it.
+            let (symbols, nest) = match &d.id {
+                BindingPattern::BindingIdentifier(id) => (vec![id.symbol_id.get()], nest),
+                BindingPattern::ObjectPattern(o) if o.rest.is_none() => (
+                    o.properties
+                        .iter()
+                        .map(|prop| pattern_symbol(&prop.value))
+                        .collect(),
+                    nest.saturating_sub(1),
+                ),
+                BindingPattern::ArrayPattern(a) if a.rest.is_none() => (
+                    // A hole binds nothing.
+                    a.elements.iter().flatten().map(pattern_symbol).collect(),
+                    nest.saturating_sub(1),
+                ),
+                _ => return true,
+            };
             let scoping = sem.scoping();
-            match d
-                .id
-                .get_binding_identifier()
-                .and_then(|id| id.symbol_id.get())
-            {
-                // A module-level alias may be exported: importers are not
-                // followed from here.
+            symbols.into_iter().any(|symbol| match symbol {
+                // A nested pattern, or a module-level alias, which may be
+                // exported: importers are not followed from here.
+                None => true,
                 Some(alias) if scoping.symbol_scope_id(alias) == scoping.root_scope_id() => true,
-                Some(alias) => sem
-                    .scoping()
+                Some(alias) => scoping
                     .get_resolved_references(alias)
                     .any(|r| r.is_write() || value_escapes(p, sem, r.node_id(), nest, depth + 1)),
-                None => true,
-            }
+            })
         }
         AstKind::TemplateLiteral(_) => matches!(
             nodes.kind(nodes.parent_id(parent)),
@@ -334,5 +348,15 @@ fn safe_call(p: &Project<'_>, call: &CallExpression<'_>) -> bool {
                 || (m.object.is_specific_id("JSON") && name == "stringify")
         }
         _ => false,
+    }
+}
+
+/// The symbol a pattern binds, when it is a plain name (with or without a
+/// default); `None` for a nested pattern.
+fn pattern_symbol(pattern: &BindingPattern<'_>) -> Option<SymbolId> {
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => id.symbol_id.get(),
+        BindingPattern::AssignmentPattern(a) => pattern_symbol(&a.left),
+        _ => None,
     }
 }

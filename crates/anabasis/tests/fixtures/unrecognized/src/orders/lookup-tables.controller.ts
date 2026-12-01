@@ -39,6 +39,8 @@ const PLAN: Record<string, { status: OrderStatus }> = {
 
 const BY_SPEED: Record<string, OrderStatus> = { rush: OrderStatus.PAID, slow: OrderStatus.SHIPPED };
 
+const BY_SIZE: Record<string, { then: OrderStatus }> = { small: { then: OrderStatus.PAID }, large: { then: OrderStatus.SHIPPED } };
+
 const SETTLE: Record<string, OrderStatus> = { cash: OrderStatus.PAID, card: OrderStatus.PAID };
 
 /** Constant lookup tables (#44) the extractor must not trust. */
@@ -136,5 +138,42 @@ export class LookupTablesController {
       }
       await this.prisma.order.update({ where: { id }, data: { status: first } });
     }
+  }
+
+  /** A plain `break` inside a labeled block leaves the loop, not the block. */
+  @Post(':id/plain')
+  async plain(@Param('id') id: string, @Body() body: { stop: boolean }) {
+    for (const status of [OrderStatus.PAID]) {
+      guard: {
+        if (body.stop) break; // expect: {"op": "if", "cond": "opaque", "then": [{"op": "write", "entity": "Order", "row": {"id": "id"}, "where": "any", "to": "PAID", "on_no_match": "throw", "at": "src/orders/lookup-tables.controller.ts:150:13"}]}
+      }
+      await this.prisma.order.update({ where: { id }, data: { status } });
+    }
+  }
+
+  /** `continue a` reaches a loop with two labels. */
+  @Post(':id/both')
+  async both(@Param('id') id: string, @Body() body: { skip: boolean }) {
+    a: b: for (const status of [OrderStatus.PAID]) {
+      if (body.skip) continue a; // expect: {"op": "if", "cond": "opaque", "then": [{"op": "write", "entity": "Order", "row": {"id": "id"}, "where": "any", "to": "PAID", "on_no_match": "throw", "at": "src/orders/lookup-tables.controller.ts:159:13"}]}
+      await this.prisma.order.update({ where: { id }, data: { status } });
+    }
+  }
+
+  /** Destructuring a missing key's `undefined` throws before the write. */
+  @Post(':id/limit')
+  async limit(@Param('id') id: string, @Body() body: { size: string }) {
+    const { then } = BY_SIZE[body.size]; // expect: {"op": "if", "cond": "opaque", "then": [{"op": "throw", "at": "src/orders/lookup-tables.controller.ts:166:11"}]}
+    await this.prisma.order.update({ where: { id }, data: { status: then } }); // uncovered: any
+  }
+
+  /** A default runs when the argument may be `undefined`, an input included. */
+  @Post(':id/touch')
+  async touch(@Param('id') id: string, @Body() body: { note?: string }) {
+    await this.note(id, body.note);
+  }
+
+  private async note(id: string, note = this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } })) { // uncovered: any
+    return note;
   }
 }
