@@ -47,6 +47,12 @@ pub struct TransactionConfig {
     /// name (`runTransaction`) or as `Class.method`.
     #[serde(default)]
     pub wrappers: Vec<String>,
+    /// Injected clients, by type name (`Db`), that send each call to the
+    /// transaction a wrapper keeps in async-local storage, and to the plain
+    /// client outside one. A wrapper whose callback takes no client is
+    /// ambient: calls through these clients inside it join its transaction.
+    #[serde(default)]
+    pub ambient: Vec<String>,
 }
 
 pub fn parse(text: &str) -> Result<Config, toml::de::Error> {
