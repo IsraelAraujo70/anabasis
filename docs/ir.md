@@ -1,4 +1,4 @@
-# IR, version 11
+# IR, version 12
 
 The version is the `ir` field; when it goes up is in
 [`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
@@ -86,12 +86,12 @@ part each adapter supplies.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
 
-## What changed from v10, and why
+## What changed from v11, and why
 
 A write may filter on a related row, a promise may read one, and code may
 test the rows a `findMany` returned in memory (#42, corpus cases
 `33-job-queue-paused` and `34-job-claim-parent-filter`). These are
-additions: every v10 IR is a v11 IR with the version changed.
+additions: every v11 IR is a v12 IR with the version changed.
 
 1. **`related` on `write`**: a filter on a row the written row relates to
    by a single-field foreign key (`queue: { status: ACTIVE }`, or the same
@@ -127,6 +127,41 @@ additions: every v10 IR is a v11 IR with the version changed.
    locks nothing, when `data` sets no column, so a `data` that may be empty
    or all `undefined` stays out.
 
+## What changed from v10, and why
+
+A consumer fed by an outbox, an idempotency marker and calls to an outside
+API (#45, corpus cases `37-order-outbox-ship` and `38-job-paid-call`).
+These are additions: every v10 IR is a v11 IR with the version changed.
+
+1. **`delivery` on a process**: `{ "entity", "param", "filter", "at" }`,
+   from `delivers(Consumer.prototype.handle, outbox<Row>(m => ...))` in
+   `anabasis.promises.ts`. The process runs only for a row of `entity` that
+   a committed transaction created and that `filter` (text fields equal to
+   literals) matches; `param`, its first parameter, holds that row's
+   fields by name. A model with no `delivery` on a consumer keeps it free,
+   as before. The outbox is an entity, with its `relations`.
+2. **`tags` on a `create`**: the text fields some delivery filters on that
+   the create sets to a literal (`{"topic": "order.paid"}`); a field left
+   out may hold anything, so the row may match any filter on it.
+3. **`claim`**: `{ "entity", "key", "bind", "at" }`, an insert that skips a
+   duplicate key (`createMany({ data: [{ key }], skipDuplicates: true })`)
+   of one row whose unique fields are `key`, on any model, an entity or
+   not; `bind` holds whether it inserted (`{"matched": bind}`, from
+   `.count`). When the code also writes that model another way (a delete,
+   an update, raw SQL), every claim on it has key `"?"` and each such
+   write is in `uncovered`: a marker someone may remove proves nothing.
+4. **`call`**: `{ "target", "args", "at" }`, a call to a function some
+   promise counts (`calls(fn, ...)`), after the function's own statements,
+   with the values of the argument fields the promises read, as the run
+   called it (the callee may change them afterwards). Not a database
+   statement.
+5. **Count terms in a promise**: `{"count": {"entity", "field"}}`, the
+   committed rows of `entity` whose foreign key `field` holds the promise
+   row's id (`rows<Child>(c => c.field === p.id).count()`), and
+   `{"calls": {"target", "row", "match"}}`, the calls to `target` whose
+   argument field `row` holds the row's id and, for each `{"arg", "field"}`
+   of `match` (at most one), whose argument field `arg` equals the row's
+   field `field` when the promise is checked. Both are integers.
 ## What changed from v9, and why
 
 Promises about a step and about a row's past (#43). Added fields only: every
@@ -424,6 +459,24 @@ keeps `scale` places; `times` lists the time fields a lease names, in schema
 order (left out when empty); `relations` lists its foreign keys to other
 entities (see "What changed from v7").
 
+**Promise**: `{ "name", "entity", "at", "rows", "holds" }`, from
+`anabasis.promises.ts`. `rows` (left out for a promise on one row) names
+the two rows of a promise over two different rows. `holds` is `{"cmp": [a,
+op, b]}`, `{"not": e}`, `{"and": [...]}` or `{"or": [...]}`, where a term is
+`{"field": "<name>"}` (the status, a tracked field or a relation; with
+`"row"`, on that row), an integer, a decimal literal (`{"dec": "0.5"}`),
+or a status or enum value name, and `op`
+is one of `=`, `!=`, `<`, `<=`, `>`, `>=` (the status and an enum field are
+compared with one of their values, by `=` and `!=` only, and a relation
+with a relation, by `=` and `!=`); or `{"provider": <name>, "in" |
+"not_in": [...]}`, what that provider did with the row against its outcomes
+(`null`: nothing yet; not in a promise over two rows). A term may also be
+a count, an integer: `{"count": {"entity", "field"}}`, the committed rows
+of `entity` whose foreign key `field` holds the row's id, or `{"calls":
+{"target", "row", "match"}}`, the calls to `target` whose argument field
+`row` holds the row's id and whose argument field `arg` equals the row's
+field `field` for each `{"arg", "field"}` of `match` (at most one); neither
+in a promise over two rows (see "What changed from v10").
 **Promise**: `{ "name", "entity", "kind"?, "at", "rows"?, "holds" }`, from
 `anabasis.promises.ts`. `kind` is absent for `promise` (the row at every
 moment) and `"step"` for `step` (every step that changes what its model
@@ -474,6 +527,10 @@ provider calls this process to report what it did with the row `row`, and
 the input `outcome` carries it. The extractor writes it only when both are
 plain parameters of the method (or properties of one); otherwise the link
 is listed in `uncovered` and the process stays adversarial.
+`delivery` (left out when absent) is `{ "entity", "param", "filter", "at" }`:
+the process runs only for a row of the outbox `entity` that a committed
+transaction created and `filter` matches, with that row's fields in its
+first parameter `param` (see "What changed from v10").
 
 **Transition table**: a module-level `const` whose name ends in `_PREDECESSORS`,
 mapping each status to the statuses it may come from (a TypeScript
@@ -498,7 +555,7 @@ tables below give the details.
 
 | `op` | Fields | Meaning | v1 source |
 |---|---|---|---|
-| `create` | `entity`, `status`: `{ "default": true }`, a status, or `"unknown"`; `set` | inserts one row | Prisma `create`, `upsert` |
+| `create` | `entity`, `status`: `{ "default": true }`, a status, or `"unknown"`; `set`; `tags` (an outbox row's text fields a delivery filters on, set to a literal) | inserts one row | Prisma `create`, `upsert` |
 | `read` | `entity`, `row`, `where`, optional `match`, optional `exact`, `bind`, `on_no_match` | reads one row | Prisma `findUnique`, `findFirst` |
 | `read_many` | `entity`, `where`, `bind` | reads the rows a loop walks | Prisma `findMany` |
 | `write` | `entity`, `row`, `where`, optional `match`, optional `to`, optional `set`, optional `sets`, `on_no_match`, optional `bind` | updates the rows it matches | Prisma `update`, `updateMany`, `upsert`; a raw `UPDATE` (Postgres) |
@@ -509,6 +566,8 @@ tables below give the details.
 | `throw` | | ends the run, rolling back the transactions it leaves | TypeScript `throw` |
 | `havoc` | `entity` | anything may happen to rows of the entity | what the extractor cannot follow |
 | `ask` | `provider`, `row`, `bind` | asks a provider about one row; `bind` is its answer, or nothing. Not a statement | a call of a function `answers` links |
+| `claim` | `entity` (any model), `key`, `bind` | inserts one row unless its unique `key` exists; `bind` says whether it inserted | `createMany({ data: [{ key }], skipDuplicates: true })` |
+| `call` | `target`, `args` | a call some promise counts, with the argument fields it reads. Not a statement | a call of a function `calls` names |
 
 Every operation also has `at`, and `via` when it was inlined.
 
@@ -827,7 +886,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 11,
+  "ir": 12,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -934,7 +993,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 11,
+  "ir": 12,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],

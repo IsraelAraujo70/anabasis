@@ -1,0 +1,32 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+why = "Both status writes are guarded by PENDING."
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user.order-ships-once]
+verdict = "violated"
+why = """
+The connector delivers each outbox row at least once, and the consumer creates a parcel on every delivery: the second delivery of the one `order.paid` row of an order books a second parcel. Nothing records that the message was already handled."""
+[[user.order-ships-once.at]]
+file = "src/shipping/order-paid.consumer.ts"
+line = 18
+snippet = "this.prisma.shipment.create({ data: { orderId: message.orderId } });"

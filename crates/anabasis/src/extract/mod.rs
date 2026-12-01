@@ -36,7 +36,7 @@ use crate::adapter::nestjs::NestJs;
 use crate::adapter::{self, Framework};
 use crate::ir::{self, Ir, Loc, Trigger, Uncovered};
 use crate::project::{FileId, ImportName, Project};
-use crate::promises::{ArgPath, Cut, CutTarget, Link, Promises};
+use crate::promises::{ArgPath, CallsDecl, Cut, CutTarget, DeliveryDecl, Link, Promises};
 use ops::{BindId, ExitId, IOp, Name, Site};
 use value::{ClassRef, Handle, Instance, Value};
 
@@ -76,6 +76,9 @@ pub(crate) struct EntityInfo {
     pub set_later: BTreeSet<String>,
     /// The tracked enum fields (some of `nums`), with their values.
     pub enums: BTreeMap<String, Vec<String>>,
+    /// For an outbox some consumer is fed by: the text fields its delivery
+    /// filters on, which a create records when it sets them to a literal.
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +89,8 @@ pub(crate) enum BindKind {
     Element,
     /// What a call to a provider answered.
     Answer,
+    /// Whether an insert that skips duplicates inserted.
+    Claim,
 }
 
 /// A callback link named in the terms of one process.
@@ -174,6 +179,14 @@ pub(crate) struct Extractor<'p, 'a> {
     /// Entry points a provider calls (`callback`), by key, and whether some
     /// process was made from each.
     callbacks: HashMap<usize, (Link, bool)>,
+    /// Consumers fed by an outbox (`delivers`), by key, and whether some
+    /// process was made from each.
+    deliveries: HashMap<usize, (DeliveryDecl, bool)>,
+    /// Functions a promise counts the calls of (`calls`), by key.
+    counted: HashMap<usize, CallsDecl>,
+    /// Writes of models that are not entities (a model name, where): an
+    /// insert-if-absent on such a model is no marker anyone can trust.
+    pub untracked_writes: Vec<(String, Loc)>,
     /// The outcome input of the process being extracted, when the provider
     /// calls it.
     pub callback_outcome: Option<Name>,
@@ -281,6 +294,8 @@ fn extract_with(
     let transition_tables = ex.transition_tables();
     ex.report_unrecognized_entry_points(&processed);
     ex.report_unused_callbacks();
+    ex.unused_deliveries()?;
+    ex.untrust_claims(&mut processes);
     ex.report_unreached_sites();
     // After the processes: which ids no create sets is known only then.
     let entities = ex.entities_ir();
@@ -321,11 +336,39 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn new(p: &'p Project<'a>, promises: &Promises, extra: &Wanted) -> Self {
         let mut ents = Vec::new();
         let mut model_entity = vec![None; p.schema.models.len()];
+        // The foreign keys a count of related rows ties to a promise's row,
+        // by the model they are fields of.
+        let mut counted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for promise in &promises.promises {
+            if let ir::Rule::Holds(e) = &promise.rule {
+                let mut terms = Vec::new();
+                e.counts(&mut terms);
+                for t in terms {
+                    if let ir::Term::Count { count } = t {
+                        counted
+                            .entry(count.entity.clone())
+                            .or_default()
+                            .insert(count.field.clone());
+                    }
+                }
+            }
+        }
+        // An outbox a consumer is fed by: its foreign keys name the rows the
+        // message is about.
+        for d in &promises.deliveries {
+            if let Some(model) = p.schema.model(&d.entity) {
+                counted
+                    .entry(d.entity.clone())
+                    .or_default()
+                    .extend(model.relations().iter().map(|(fk, ..)| fk.name.clone()));
+            }
+        }
         let named_of = |model: &str| {
             let mut named = BTreeSet::new();
             for promise in promises.promises.iter().filter(|u| u.entity == model) {
                 promise.fields(&mut named);
             }
+            named.extend(counted.get(model).into_iter().flatten().cloned());
             named
         };
         // A model whose rows a foreign key a promise names point at is an
@@ -358,7 +401,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let status = model
                 .field("status")
                 .and_then(|f| Some((f, p.schema.enum_def(&f.ty)?)));
-            let mut named = BTreeSet::new();
+            let mut named = counted.get(&model.name).cloned().unwrap_or_default();
             let mut times = BTreeSet::new();
             let mut leased = false;
             for promise in promises.promises.iter().filter(|u| u.entity == model.name) {
@@ -454,6 +497,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 made: BTreeSet::new(),
                 set_later,
                 enums,
+                tags: promises
+                    .deliveries
+                    .iter()
+                    .filter(|d| d.entity == model.name)
+                    .flat_map(|d| d.filter.keys().cloned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
             });
         }
         relational.extend(related.iter().cloned());
@@ -504,6 +555,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             wanted: BTreeMap::new(),
             answers: HashMap::new(),
             callbacks: HashMap::new(),
+            deliveries: HashMap::new(),
+            counted: HashMap::new(),
+            untracked_writes: Vec::new(),
             callback_outcome: None,
             binds: Vec::new(),
             frames: Vec::new(),
@@ -778,6 +832,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 params.push(pname);
             }
         }
+        let delivery = self.delivery_of(home, method, &params);
         let callback = self.callback_of(home, method);
         if let Some(cb) = &callback {
             self.callback_outcome = Some(cb.outcome.clone());
@@ -804,8 +859,156 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 },
                 outcome: render(&cb.outcome),
             }),
+            delivery,
             body,
         }
+    }
+
+    /// The outbox an entry point is fed by, with the parameter that holds the
+    /// row. A parameter the extractor cannot name (destructured, reassigned)
+    /// leaves the consumer free, with a not-covered entry.
+    fn delivery_of(
+        &mut self,
+        home: ClassRef<'a>,
+        method: &'a MethodDefinition<'a>,
+        params: &[String],
+    ) -> Option<ir::Delivery> {
+        let key = std::ptr::from_ref(&*method.value) as usize;
+        let (decl, seen) = self.deliveries.get_mut(&key)?;
+        *seen = true;
+        let decl = decl.clone();
+        let param = method.value.params.items.first().and_then(|p| {
+            let id = p.pattern.get_binding_identifier()?;
+            let symbol = id.symbol_id.get()?;
+            (p.initializer.is_none() && !self.is_mutated(home.file, symbol))
+                .then(|| id.name.as_str().to_owned())
+        });
+        match param {
+            Some(param) if params.first() == Some(&param) => Some(ir::Delivery {
+                entity: decl.entity,
+                param,
+                filter: decl.filter,
+                at: decl.at,
+            }),
+            _ => {
+                self.uncovered.insert(Uncovered {
+                    at: decl.at,
+                    why: "a consumer whose message is not a plain first parameter: it stays free, any message may reach it".into(),
+                });
+                None
+            }
+        }
+    }
+
+    /// A claim on a model the code also writes another way (a delete, an
+    /// update, raw SQL) proves nothing: its key is unknown, so it dedupes
+    /// nothing, and each such write is listed.
+    fn untrust_claims(&mut self, processes: &mut [ir::Process]) {
+        fn walk(ops: &mut [ir::Op], models: &BTreeSet<String>) {
+            for op in ops {
+                match op {
+                    ir::Op::Claim { entity, key, .. } if models.contains(entity) => {
+                        for v in key.values_mut() {
+                            *v = "?".into();
+                        }
+                    }
+                    ir::Op::Transaction { body, .. } | ir::Op::ForEach { body, .. } => {
+                        walk(body, models);
+                    }
+                    ir::Op::If {
+                        then, otherwise, ..
+                    } => {
+                        walk(then, models);
+                        walk(otherwise, models);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        fn claimed(ops: &[ir::Op], out: &mut BTreeSet<String>) {
+            for op in ops {
+                match op {
+                    ir::Op::Claim { entity, .. } => {
+                        out.insert(entity.clone());
+                    }
+                    ir::Op::Transaction { body, .. } | ir::Op::ForEach { body, .. } => {
+                        claimed(body, out);
+                    }
+                    ir::Op::If {
+                        then, otherwise, ..
+                    } => {
+                        claimed(then, out);
+                        claimed(otherwise, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut models = BTreeSet::new();
+        for p in processes.iter() {
+            claimed(&p.body, &mut models);
+        }
+        let mut written: BTreeSet<String> = self
+            .untracked_writes
+            .iter()
+            .filter(|(m, _)| models.contains(m))
+            .map(|(m, _)| m.clone())
+            .collect();
+        // A marker with a relation may lose rows the code never names: a
+        // cascade from the row it points at, a nested write from the other
+        // side. Not trusted either, listed at the model.
+        let rel = self.p.schema_rel.clone();
+        for model in &models {
+            let Some(def) = self.p.schema.model(model) else {
+                continue;
+            };
+            let related = def
+                .fields
+                .iter()
+                .find(|f| self.p.schema.model(&f.ty).is_some());
+            if let Some(f) = related {
+                written.insert(model.clone());
+                self.uncovered.insert(Uncovered {
+                    at: Loc {
+                        file: rel.clone(),
+                        line: f.at.line,
+                        column: f.at.column,
+                    },
+                    why: format!(
+                        "{model}, whose rows an insert that skips duplicates marks, is related to another model: a cascade or a nested write may remove a marker, so it is not trusted and dedupes nothing"
+                    ),
+                });
+            }
+        }
+        for (model, at) in &self.untracked_writes {
+            if written.contains(model) {
+                self.uncovered.insert(Uncovered {
+                    at: at.clone(),
+                    why: format!(
+                        "a write of {model}, whose rows an insert that skips duplicates marks: the marker is not trusted, it dedupes nothing"
+                    ),
+                });
+            }
+        }
+        for p in processes.iter_mut() {
+            walk(&mut p.body, &written);
+        }
+    }
+
+    /// `delivers` links whose method no entry point was made from.
+    fn unused_deliveries(&self) -> Result<(), miette::Report> {
+        match self.deliveries.values().find(|(_, seen)| !seen) {
+            Some((d, _)) => Err(miette::miette!(
+                "{}: `delivers` names a method that is not an entry point (a controller route, message handler, queue processor or cron)",
+                d.at
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// The `calls` declaration of the function with this key.
+    pub(crate) fn counted_calls(&self, key: usize) -> Option<&CallsDecl> {
+        self.counted.get(&key)
     }
 
     /// The callback link of an entry point, with its row and outcome named
@@ -1047,6 +1250,24 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     link.at
                 ));
             }
+        }
+        for d in &promises.deliveries {
+            let Some(key) = self.resolve_target(&d.target) else {
+                return Err(miette::miette!(
+                    "{}: `delivers` names no function or method of the project's code",
+                    d.at
+                ));
+            };
+            self.deliveries.insert(key, (d.clone(), false));
+        }
+        for c in &promises.calls {
+            let Some(key) = self.resolve_target(&c.target) else {
+                return Err(miette::miette!(
+                    "{}: `calls` names no function or method of the project's code",
+                    c.at
+                ));
+            };
+            self.counted.insert(key, c.clone());
         }
         Ok(())
     }

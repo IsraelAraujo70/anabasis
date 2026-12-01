@@ -77,7 +77,7 @@ fn queues(counted: bool, promise: Value, processes: Vec<Value>) -> Ir {
         queue["fields"] = json!([{"name": "running", "at": "prisma/schema.prisma:21:3"}]);
     }
     let value = json!({
-        "ir": 11,
+        "ir": 12,
         "entities": [queue, {
             "name": "Job",
             "status": {"field": "status", "enum": "JobStatus", "at": "prisma/schema.prisma:30:3"},
@@ -393,7 +393,7 @@ fn a_filter_through_another_foreign_key_reads_another_row() {
 #[test]
 fn a_bulk_write_commits_only_its_own_rows() {
     let value = json!({
-        "ir": 11,
+        "ir": 12,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},

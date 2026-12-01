@@ -27,7 +27,7 @@ fn ir(processes: Vec<Value>) -> Ir {
         })
     };
     let value = json!({
-        "ir": 11,
+        "ir": 12,
         "entities": [entity("Doc", 1), entity("Tag", 10)],
         "processes": processes,
         "transition_tables": [],

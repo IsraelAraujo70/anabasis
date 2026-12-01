@@ -1,0 +1,275 @@
+{
+  "ir": 12,
+  "entities": [
+    {
+      "name": "Order",
+      "status": {
+        "field": "status",
+        "enum": "OrderStatus",
+        "at": "prisma/schema.prisma:18:3"
+      },
+      "states": [
+        {
+          "name": "PENDING",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "PAID",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "CANCELLED",
+          "at": "prisma/schema.prisma:13:3"
+        }
+      ],
+      "default": "PENDING",
+      "terminal": [
+        "PAID",
+        "CANCELLED"
+      ],
+      "generated": [
+        "id"
+      ]
+    },
+    {
+      "name": "OutboxMessage",
+      "status": null,
+      "states": [],
+      "default": null,
+      "terminal": [],
+      "generated": [
+        "id"
+      ],
+      "relations": [
+        {
+          "field": "orderId",
+          "entity": "Order",
+          "references": "id",
+          "at": "prisma/schema.prisma:31:3"
+        }
+      ]
+    },
+    {
+      "name": "Shipment",
+      "status": null,
+      "states": [],
+      "default": null,
+      "terminal": [],
+      "generated": [
+        "id"
+      ],
+      "relations": [
+        {
+          "field": "orderId",
+          "entity": "Order",
+          "references": "id",
+          "at": "prisma/schema.prisma:40:3"
+        }
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "OrdersController.create",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /orders"
+      },
+      "at": "src/orders/orders.controller.ts:9:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Order",
+          "status": {
+            "default": true
+          },
+          "at": "src/orders/orders.service.ts:13:12",
+          "via": [
+            "src/orders/orders.controller.ts:10:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.markPaid",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /orders/:id/paid"
+      },
+      "at": "src/orders/orders.controller.ts:15:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/orders/orders.service.ts:18:11",
+          "via": [
+            "src/orders/orders.controller.ts:16:12"
+          ],
+          "body": [
+            {
+              "op": "write",
+              "entity": "Order",
+              "row": {
+                "id": "id"
+              },
+              "where": {
+                "in": [
+                  "PENDING"
+                ]
+              },
+              "to": "PAID",
+              "on_no_match": "noop",
+              "bind": "paid",
+              "at": "src/orders/orders.service.ts:19:26",
+              "via": [
+                "src/orders/orders.controller.ts:16:12"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": {
+                "not": {
+                  "matched": "paid"
+                }
+              },
+              "at": "src/orders/orders.service.ts:23:7",
+              "via": [
+                "src/orders/orders.controller.ts:16:12"
+              ],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/orders/orders.service.ts:24:9",
+                  "via": [
+                    "src/orders/orders.controller.ts:16:12"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "create",
+              "entity": "OutboxMessage",
+              "status": {
+                "default": true
+              },
+              "set": {
+                "orderId": "id"
+              },
+              "tags": {
+                "topic": "order.paid"
+              },
+              "at": "src/orders/orders.service.ts:26:13",
+              "via": [
+                "src/orders/orders.controller.ts:16:12"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.cancel",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /orders/:id/cancel"
+      },
+      "at": "src/orders/orders.controller.ts:20:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "PENDING"
+            ]
+          },
+          "to": "CANCELLED",
+          "on_no_match": "noop",
+          "at": "src/orders/orders.service.ts:31:29",
+          "via": [
+            "src/orders/orders.controller.ts:21:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrderPaidConsumer.onOrderPaid",
+      "trigger": {
+        "kind": "message",
+        "transport": "kafka",
+        "channel": "order.paid"
+      },
+      "at": "src/shipping/order-paid.consumer.ts:17:3",
+      "delivery": {
+        "entity": "OutboxMessage",
+        "param": "message",
+        "filter": {
+          "topic": "order.paid"
+        },
+        "at": "anabasis.promises.ts:7:1"
+      },
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/shipping/order-paid.consumer.ts:18:11",
+          "body": [
+            {
+              "op": "claim",
+              "entity": "ProcessedMessage",
+              "key": {
+                "messageId": "message.id"
+              },
+              "bind": "marked",
+              "at": "src/shipping/order-paid.consumer.ts:21:28"
+            },
+            {
+              "op": "if",
+              "cond": {
+                "matched": "marked"
+              },
+              "at": "src/shipping/order-paid.consumer.ts:25:7",
+              "then": [
+                {
+                  "op": "create",
+                  "entity": "Shipment",
+                  "status": {
+                    "default": true
+                  },
+                  "set": {
+                    "orderId": "message.orderId"
+                  },
+                  "at": "src/shipping/order-paid.consumer.ts:26:13"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "promises": [
+    {
+      "name": "order-ships-once",
+      "entity": "Order",
+      "at": "anabasis.promises.ts:9:1",
+      "holds": {
+        "cmp": [
+          {
+            "count": {
+              "entity": "Shipment",
+              "field": "orderId"
+            }
+          },
+          "<=",
+          1
+        ]
+      }
+    }
+  ],
+  "uncovered": []
+}

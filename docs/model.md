@@ -584,6 +584,79 @@ when a charge gets no answer and keeps the promise under the honest
 gateway; without `assume(gateway, 'honest')` a forged FAILED for a charged
 card breaks it, at the same write (`tests/model.rs`).
 
+## Outbox causality and calls as events
+
+A promise may count rows of another model tied to its row by a foreign
+key, `rows<Shipment>((s) => s.orderId === o.id).count() <= 1`, or calls to a
+function that leaves the process, `calls(GeocoderClient.prototype.geocode,
+(c) => c.jobId === j.id && c.attempt === j.attempts) <= 1`; and a consumer
+may be declared fed by an outbox, `delivers(Consumer.prototype.handle,
+outbox<OutboxMessage>((m) => m.topic === 'order.paid'))` (#45). The model of
+such a promise is the model of one row (the promise's), with these
+additions.
+
+- **Counts** (`cnt`) hold the committed count of each term, saturating at
+  one past the range (`Counts`), which every literal the promise compares
+  a count with is inside. A create of a counted row whose foreign key
+  names the tracked row (a variant, like any row a run names) needs the
+  row to exist; inside a transaction it is counted when the transaction
+  commits (the run's own `pend` field), and forgotten when it rolls back.
+  A count of calls is a function from the value of the argument the
+  promise compares to a count: a call names the tracked row through its
+  argument, counts at once, and no rollback undoes it: a transaction
+  with a call stops once more before its commit, so others see the call
+  with the row as it was committed before. A count is a number of things:
+  in a project with `Decimal` fields it and what it is compared with are
+  never scaled to the field's units, and `ever` reads the counts of the
+  same moment as the row. Two counts of one
+  child model by two foreign keys each count a create through their own
+  key. Code the extractor cannot follow that touches the counted rows or
+  the tracked row, a write that moves a counted row's foreign key, and a
+  counted function the extractor loses (handed to code it cannot follow,
+  such as a retry helper, or called recursively: it counts as reaching
+  model state, like a query) leave the count unknown: the step reports the
+  promise as breakable there and is not followed further, rather than
+  choosing every count (a count per key would multiply the states by every
+  function from keys to counts).
+- **The status stays.** A count changes on steps that write no field the
+  promise names (a create of another row, a call), so the slice of named
+  fields would drop what decides them: a model with a count keeps the
+  status, and with it every process that writes it.
+- **Messages** (`msg`, `msgBy`): with a consumer fed by an outbox whose
+  foreign key names the tracked row, the model holds the messages about
+  the row, one slot each, up to the instance bound. A create of an outbox
+  row about the tracked row, matching some consumer's filter (its `tags`),
+  takes a free slot: pending, owned by its transaction, until it commits
+  (sent) or rolls back (free again); outside a transaction it is sent at
+  once. With no free slot the step is not followed, and a note names the
+  bound: a pass holds within it, as within the instance bound. A sent message stays sent: the broker may hold it after the
+  row is deleted, so code the extractor cannot follow may add messages,
+  never take one back.
+- **Delivery.** A run of a consumer fed by the outbox, in the variant where
+  the message's foreign key is the tracked row, starts only once some
+  message is sent, and remembers which (`dm`): any of them, any number of
+  times, concurrently included. A rolled-back message is never delivered.
+  In the variant where it names another row, the run's statements on the
+  tracked row leave the model, as for any other row.
+- **Markers** (`mark`, `markBy`): a `claim` keyed by the delivered
+  message's id, in a run about the tracked row, inserts when the message
+  has no marker (held by its transaction until it commits, done after), and
+  inserts nothing when it is done or this run's own; another run's
+  uncommitted marker makes it wait. Any other claim (another key, a key the
+  IR does not name, a message about another row) says nothing: its
+  `matched` test is opaque. A marker model the code also deletes, updates
+  or writes through raw SQL, or one with a relation (a cascade or a nested
+  write may remove a marker the code never names), is not trusted: every
+  claim on it says nothing, with a not-covered entry.
+- **A free consumer** (no `delivers`, or a parameter the extractor cannot
+  name) is modeled as before: any message, any id, any row. On case 37's
+  fixed twin that breaks the promise: the marker dedupes a message, and
+  only the outbox (one message per paid order) makes the parcel unique
+  (`tests/outbox.rs`).
+
+`conform` lists the model of a promise that counts as not checked: a call
+is not a query, and a count spans rows of another model.
+
 ## Leases
 
 `lease<Job>('job-lease', (j) => j.leasedAt, LEASE_MS)` declares that a run
