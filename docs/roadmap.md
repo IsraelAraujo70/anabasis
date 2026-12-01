@@ -1229,6 +1229,26 @@ production size, and never hang it.
   entities, 224 processes) with a limit of 120 s and the planted verdicts;
   its time is in [`model.md`](model.md#performance), before #91 and after.
 
+### `check --entity` builds one entity, and havoc-only processes collapse (#101)
+
+Status: done in the PR that closes #101.
+
+On a real monorepo `check --entity X` ran out of memory (killed near 9.6 GB)
+before any promise: it built every entity's slice and model first, and 427
+processes the extractor could not follow at all were copied into every
+model, each as its own runs (930 MB of TLA+ for one model).
+
+- `check --entity X` builds only the slices and models of the entities it
+  names; the others are listed as not selected without being compiled.
+- The havoc-only processes of a model that have the same shape run as one,
+  which raises each event at every place it stands for; the soundness
+  argument is in [`model.md`](model.md#havoc-only-processes). A lease's
+  model and `conform` collapse nothing. `tests/model.rs` shows the model
+  does not grow with their number (seen failing without the collapse) and
+  each is still reported at its place on everystate and TLC.
+- Measured on the #92 synthetic project with havoc-only routes added: see
+  [`model.md`](model.md#performance).
+
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
 In the order of the goal above. Each adapter needs corpus cases (planted

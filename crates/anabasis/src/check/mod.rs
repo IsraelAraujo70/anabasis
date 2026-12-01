@@ -214,10 +214,39 @@ pub fn slices_with(
     rows: u32,
     symmetry: bool,
 ) -> Vec<Slice> {
-    let mut out: Vec<Slice> = ir
+    slices_of(ir, instances, values, rows, symmetry, &|_| true)
+}
+
+/// The entity and [`Slice::key`] of every slice of `ir`, in [`slices`]'
+/// order, without building them.
+pub(crate) fn slice_keys(ir: &Ir) -> Vec<(&str, String)> {
+    let entities = ir
         .entities
         .iter()
         .filter(|e| e.status.is_some())
+        .map(|e| (e.name.as_str(), e.name.clone()));
+    let promises = ir
+        .promises
+        .iter()
+        .filter(|p| ir.entities.iter().any(|e| e.name == p.entity))
+        .map(|p| (p.entity.as_str(), format!("{}: {}", p.entity, p.name)));
+    entities.chain(promises).collect()
+}
+
+/// [`slices_with`], only for the entities `keep` selects: the others are
+/// never compiled.
+fn slices_of(
+    ir: &Ir,
+    instances: u32,
+    values: (i64, i64),
+    rows: u32,
+    symmetry: bool,
+    keep: &dyn Fn(&str) -> bool,
+) -> Vec<Slice> {
+    let mut out: Vec<Slice> = ir
+        .entities
+        .iter()
+        .filter(|e| e.status.is_some() && keep(&e.name))
         .map(|entity| {
             // The model keeps a process for what it does to the row, and
             // also for a lock that may block those who do (a constant
@@ -260,7 +289,7 @@ pub fn slices_with(
             }
         })
         .collect();
-    for promise in &ir.promises {
+    for promise in ir.promises.iter().filter(|p| keep(&p.entity)) {
         let Some(entity) = ir.entities.iter().find(|e| e.name == promise.entity) else {
             continue;
         };
@@ -466,6 +495,17 @@ pub struct Incremental {
 /// `since` does not have). An unchanged slice keeps the report `since` has
 /// for it, or is listed in [`Report::unchanged`] when it has none.
 pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremental, Error> {
+    check_since_of(ir, opts, since, &|_| true)
+}
+
+/// [`check_since`] on the slices of the entities `keep` selects; the others
+/// are neither compiled nor listed.
+pub(crate) fn check_since_of(
+    ir: &Ir,
+    opts: &Options,
+    since: &Baseline,
+    keep: &dyn Fn(&str) -> bool,
+) -> Result<Incremental, Error> {
     let dir = WorkDir::new(opts.out.as_deref())?;
     let end = Instant::now() + Duration::from_secs(opts.budget.total);
     let mut entities = Vec::new();
@@ -473,7 +513,14 @@ pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremen
     let mut unchanged = Vec::new();
     let mut checked = Vec::new();
     let mut baseline = Baseline::default();
-    for slice in slices_with(ir, opts.instances, opts.values, opts.rows, opts.symmetry) {
+    for slice in slices_of(
+        ir,
+        opts.instances,
+        opts.values,
+        opts.rows,
+        opts.symmetry,
+        keep,
+    ) {
         let slice = slice.budgeted(&opts.budget);
         let key = slice.key();
         let report = match since.entries.get(&key) {
@@ -543,6 +590,7 @@ fn check_slice(
             slice.rows,
         );
         model.symmetry = slice.symmetry;
+        model.collapse_havoc();
         let (mut exploration, mut refinements, mut given_up) =
             explore_refined(&mut model, dir, checker, promise, budget)?;
         // A field only a filter brought in (a version counter) may leave the
@@ -566,6 +614,7 @@ fn check_slice(
                 slice.rows,
             );
             model.symmetry = slice.symmetry;
+            model.collapse_havoc();
             (exploration, refinements, given_up) =
                 explore_refined(&mut model, dir, checker, promise, budget)?;
         }
@@ -609,6 +658,7 @@ fn check_slice(
         1,
     );
     model.symmetry = slice.symmetry;
+    model.collapse_havoc();
     let exploration = run::explore(&model, dir, checker, budget)
         .map_err(|e| miette!("checking {}: {e}", entity.name))?;
     let unguarded = guarded::unguarded(&slice.ir.processes, entity);

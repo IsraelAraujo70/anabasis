@@ -118,12 +118,8 @@ pub fn check_entities(
         ..
     } = load(dir)?;
     let opts = options(checker, &config, out)?;
-    let slices: Vec<check::Slice> = check::slices(&ir, opts.instances, opts.values)
-        .into_iter()
-        .map(|s| s.budgeted(&opts.budget))
-        .collect();
-    let known: std::collections::BTreeSet<&str> =
-        slices.iter().map(|s| s.entity().name.as_str()).collect();
+    let keys = check::slice_keys(&ir);
+    let known: std::collections::BTreeSet<&str> = keys.iter().map(|(e, _)| *e).collect();
     if let Some(unknown) = names.iter().find(|n| !known.contains(n.as_str())) {
         let list: Vec<&str> = known.into_iter().collect();
         return Err(miette!(
@@ -131,12 +127,16 @@ pub fn check_entities(
             list.join(", ")
         ));
     }
-    let left_out: Vec<check::Slice> = slices
+    // Only the selected entities' slices are built: on a large project the
+    // others' models would take the memory and time of the whole check.
+    let selected = |entity: &str| names.iter().any(|n| n == entity);
+    let mut report =
+        check::check_since_of(&ir, &opts, &check::Baseline::default(), &selected)?.report;
+    report.not_selected = keys
         .into_iter()
-        .filter(|s| !names.contains(&s.entity().name))
+        .filter(|(e, _)| !selected(e))
+        .map(|(_, key)| key)
         .collect();
-    let mut report = check::check_since(&ir, &opts, &check::Baseline::unchecked(left_out))?.report;
-    report.not_selected = std::mem::take(&mut report.unchanged);
     functions.annotate(&mut report);
     if let Some(entries) = known_findings {
         baseline::apply(&mut report, &entries);

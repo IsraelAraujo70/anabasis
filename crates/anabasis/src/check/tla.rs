@@ -822,8 +822,46 @@ fn spec_with(model: &Model, observe: bool) -> String {
     }
     let _ = writeln!(
         out,
-        "Ev(k, at, from, to) == [k |-> k, at |-> at, from |-> from, to |-> to]\nNew(e) == IF e \\in Seen THEN {{}} ELSE {{e}}"
+        "Ev(k, at, from, to) == [k |-> k, at |-> at, from |-> from, to |-> to]"
     );
+    let collapsed: Vec<(String, Vec<String>)> = model
+        .procs
+        .iter()
+        .flat_map(|p| {
+            p.stmts
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.places.is_empty())
+                .map(|(i, s)| {
+                    // Places of one helper reached from several processes
+                    // differ only in their call path: one event each.
+                    let places: BTreeSet<String> = s
+                        .places
+                        .iter()
+                        .map(|pl| string(&pl.at.to_string()))
+                        .collect();
+                    (place_token(p.pid, i), places.into_iter().collect())
+                })
+        })
+        .collect();
+    if collapsed.is_empty() {
+        let _ = writeln!(out, "New(e) == IF e \\in Seen THEN {{}} ELSE {{e}}");
+    } else {
+        // A step of a process that stands for several havoc-only ones
+        // raises its events at every place it stands for.
+        let mut cases = String::from("{at}");
+        for (token, places) in collapsed.iter().rev() {
+            cases = format!(
+                "IF at = {} THEN {{{}}}\n    ELSE {cases}",
+                string(token),
+                places.join(", ")
+            );
+        }
+        let _ = writeln!(
+            out,
+            "\\* The places an event of a step stands for: every place of the havoc-only processes one step runs for.\nPlaces(at) ==\n    {cases}\nNew(e) == {{[e EXCEPT !.at = a] : a \\in Places(e.at)}} \\ Seen"
+        );
+    }
     let mut trans = vec![
         "(IF from \\in Terminal THEN New(Ev(\"terminal\", at, from, to)) ELSE {})".to_owned(),
         "(IF stale THEN New(Ev(\"stale\", at, from, to)) ELSE {})".to_owned(),
@@ -1993,7 +2031,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
     // A user promise is checked on the committed row, after the step.
     let mut hist_next = None;
     if model.promise.as_ref().is_some_and(|p| p.holds.is_some()) {
-        let at = string(&stmt.at.to_string());
+        let at = event_at(proc, stmt);
         let (cs0, cv0) = if model.has_tx {
             ("committed", "cvals")
         } else {
@@ -2215,6 +2253,27 @@ fn block(lets: &[(String, String)], conj: &[String], ind: usize) -> String {
         let _ = writeln!(out, "{pad}{lead}/\\ {c}");
     }
     out.trim_end().to_owned()
+}
+
+/// Where a step of `stmt` raises its events: its place, or, for a statement
+/// that stands for several places ([`Stmt::places`]), a token `Places` maps
+/// to all of them.
+fn event_at(proc: &Proc, stmt: &super::model::Stmt) -> String {
+    if stmt.places.is_empty() {
+        return string(&stmt.at.to_string());
+    }
+    let i = proc
+        .stmts
+        .iter()
+        .position(|s| std::ptr::eq(s, stmt))
+        .expect("a statement of its process");
+    string(&place_token(proc.pid, i))
+}
+
+/// The token of statement `i` of process `pid` that stands for several
+/// places; no place is written like it.
+fn place_token(pid: usize, i: usize) -> String {
+    format!("*{pid}.{i}")
 }
 
 pub fn describe_kind(kind: &StmtKind) -> &'static str {
@@ -2485,7 +2544,7 @@ fn row_of(model: &Model, s: &mut Ssa, slot: &Option<String>) -> Option<String> {
 }
 
 fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, s: &mut Ssa) {
-    let at = string(&stmt.at.to_string());
+    let at = event_at(proc, stmt);
     let all = |list: &[String]| list.len() == model.states.len();
     let multi = model.multi();
     let fields = model.tracked();
