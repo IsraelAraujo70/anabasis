@@ -365,7 +365,7 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
             tried.push(report::Refinement {
                 from: model.follow,
                 to,
-                at: suspects,
+                at: suspects.clone(),
             });
             model.follow = to;
             match run::explore(&model, dir, checker) {
