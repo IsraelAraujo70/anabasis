@@ -271,6 +271,19 @@ promise<Wallet>('closed-wallet-is-empty', (w) => w.status !== WalletStatus.CLOSE
 
 A promise compares the row's status and `Int` fields with each other or with
 literals, joined by `&&`, `||` and `!`; anything else is an error at its line.
+
+A provider, a queue or a webhook has no code to read, so by default what it
+says can be anything, any number of times. The same file can declare one,
+what the code hears from it, and what it can be trusted to say
+([how it is modeled](docs/model.md#providers-and-declared-assumptions)):
+
+```ts
+const gateway = provider<Payment, 'PAID' | 'FAILED'>('gateway', ['PAID', 'FAILED']);
+answers(gateway, GatewayClient.prototype.charge, (paymentId) => ({ id: paymentId }));
+callback(gateway, GatewayWebhookController.prototype.handle, (e) => ({ row: { id: e.paymentId }, outcome: e.status }));
+assume(gateway, 'honest'); // it says only what it did: FAILED only for a card it never charges
+promise<Payment>('no-credit-back-for-a-charged-card', (p) => gateway(p) !== 'PAID' || p.creditReturned === 0);
+```
 Include the file and `anabasis.d.ts` (from `anabasis init`) in your
 `tsconfig`, so a renamed field fails `tsc`. `check` exits 0 when every promise holds and 1 when one is violated;
 with `--changed` that is about the entities it checked (the branch's changes

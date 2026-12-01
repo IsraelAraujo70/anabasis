@@ -268,6 +268,70 @@ SARIF (#18):
 Done when: each item has its corpus case and the corpus stays at zero false
 alarms with the same verdicts on everystate and TLC.
 
+### Declared assumptions (#22)
+
+Status: done. Corpus case 39 (`39-payment-honest-provider`) gives its
+verdicts on everystate and TLC and its traces conform on Postgres; the
+reader, the extractor (IR v5) and the model follow the declarations; each
+new rule has a hand-written-IR test in `tests/model.rs` seen failing with
+the rule mutated; how it is modeled is in
+[`model.md`](model.md#providers-and-declared-assumptions).
+
+A provider, a queue or a webhook has no code to read. Without a
+declaration the model stays adversarial, as today: an answer or a
+callback may say anything, at any moment, any number of times. A
+declaration can only take behaviours away, so each one is an assumption
+the user states and the report repeats.
+
+Acceptance:
+
+- `anabasis.promises.ts` declares a provider and what it did with each
+  row, decided once: `const gateway = provider<Payment, 'PAID' |
+  'FAILED'>('gateway', ['PAID', 'FAILED'])`. That is the provider's
+  phantom state; the database does not hold it, and a promise may read it
+  (`gateway(p) !== 'PAID' || p.creditReturned === 0`).
+- `answers(gateway, GatewayClient.prototype.charge, (id) => ({ id }))`
+  says a function asks the provider about one row and returns one of its
+  outcomes or nothing (`undefined` or a throw: a timeout, after which the
+  provider may or may not have acted). `callback(gateway,
+  Webhook.prototype.handle, (e) => ({ row: { id: e.paymentId }, outcome:
+  e.status }))` says an entry point reports what the provider did with a
+  row; it may arrive twice, late and in any order, which needs no
+  declaration because it is what the model already does.
+- `assume(gateway, 'honest')`: an answer or a callback says only what the
+  provider has already done. Without it the provider is adversarial: its
+  phantom state still exists, but an answer or a callback may say any
+  outcome, whatever it did.
+- Every declaration is typed against the code: a renamed method, a row
+  field that is not on the model, an outcome the function cannot return
+  or a report that reads a field of the wrong type fails the project's
+  `tsc` (seen failing on case 39). What anabasis cannot read (a link whose
+  row or outcome is not a plain path of the arguments, a function no
+  entry point reaches, an entry point that is not a process) is an error
+  or a note at its file:line, never a silent assumption.
+- The model: the provider is an action of its own that takes the row's
+  phantom state from nothing to one outcome at any moment and never again;
+  an honest callback for the tracked row runs only after that, with that
+  outcome; an honest answer is that outcome or nothing. A promise that
+  names the provider keeps it in its slice; a slice whose processes link
+  to an honest provider keeps its phantom state too, and otherwise the
+  links stay adversarial, which only adds behaviours.
+- Case 39 gives its verdicts on everystate and TLC: the buggy twin (no
+  answer taken for a decline, credit given back) violates
+  `no-credit-back-for-a-charged-card` at the write that gives the credit
+  back; the fixed twin (no answer leaves the payment PENDING) holds; and
+  the fixed twin without `assume(gateway, 'honest')` is violated at the
+  same write by a forged FAILED, which a model test shows.
+- `conform` reads the corpus traces with the phantom state chosen at the
+  start and not observed: a trace conforms when some outcome explains
+  every answer and every callback it shows, so a fake provider in a test
+  that breaks its own declared honesty does not conform.
+- Each new rule (the decision made once, honest callbacks after the
+  decision, an honest answer that may be nothing, adversarial without the
+  assumption) has a hand-written-IR test in `tests/model.rs`, seen failing
+  with the rule mutated. The outbox and external calls as events (#45)
+  build on these declarations.
+
 ### v1.x, richer promises and real-backend patterns
 
 Real NestJS + Prisma backends state their invariants over more than one row

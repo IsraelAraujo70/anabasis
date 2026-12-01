@@ -162,6 +162,7 @@ pub fn slices(ir: &Ir, instances: u32, values: (i64, i64)) -> Vec<Slice> {
                         .cloned()
                         .collect(),
                     promises: Vec::new(),
+                    providers: providers_of(ir, &entity.name),
                     uncovered: Vec::new(),
                 },
                 instances,
@@ -195,6 +196,7 @@ pub fn slices(ir: &Ir, instances: u32, values: (i64, i64)) -> Vec<Slice> {
                     .collect(),
                 transition_tables: Vec::new(),
                 promises: vec![promise.clone()],
+                providers: providers_of(ir, &entity.name),
                 uncovered: Vec::new(),
             },
             instances,
@@ -202,6 +204,16 @@ pub fn slices(ir: &Ir, instances: u32, values: (i64, i64)) -> Vec<Slice> {
         });
     }
     out
+}
+
+/// The providers declared for `entity`: what a callback or an answer about
+/// its rows may say depends on them.
+fn providers_of(ir: &Ir, entity: &str) -> Vec<crate::ir::Provider> {
+    ir.providers
+        .iter()
+        .filter(|p| p.entity == entity)
+        .cloned()
+        .collect()
 }
 
 /// Whether some statement in `ops` is on a row of `entity`.
@@ -229,7 +241,7 @@ fn names(ops: &[Op], entity: &str) -> bool {
         Op::If {
             then, otherwise, ..
         } => names(then, entity) || names(otherwise, entity),
-        Op::Throw { .. } => false,
+        Op::Throw { .. } | Op::Ask { .. } => false,
     })
 }
 
