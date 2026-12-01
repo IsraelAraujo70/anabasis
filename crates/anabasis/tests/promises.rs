@@ -82,7 +82,7 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
         (
             "promise<Order>('a', (o) => o.status < 'PAID');",
             "4:28",
-            "a status is compared with === or !== only",
+            "a status or enum is compared with === or !== only",
         ),
         (
             "promise<Stock>('a', (s) => { return s.units >= 0; });",
