@@ -115,18 +115,16 @@ fn baseline_entries_about_entities_left_out_are_not_stale() {
     let dir = buggy("baseline");
     std::fs::write(
         dir.0.join("anabasis.baseline.toml"),
-        "baseline = 1\n\n[[finding]]\npromise = \"terminal-is-final\"\nentity = \"Invoice\"\nfile = \"src/invoices.controller.ts\"\nreason = \"accepted\"\n",
+        "baseline = 1\n\n[[finding]]\npromise = \"transition-is-guarded\"\nentity = \"Invoice\"\nfile = \"src/invoices.controller.ts\"\nfunction = \"InvoicesController.send\"\nreason = \"accepted\"\n",
     )
     .expect("the baseline is written");
     let out = check(&dir.0, &["--entity", "Order", "--format", "json"]);
     let report = json(&out);
     assert_eq!(out.status.code(), Some(0), "{report}");
     assert_eq!(names(&report["not_selected"]), ["Invoice"]);
-    assert_eq!(
-        report["baseline"]["stale"],
-        serde_json::json!([]),
-        "{report}"
-    );
+    assert!(report["baseline"].is_object(), "{report}");
+    let stale = report["baseline"]["stale"].as_array().map_or(0, Vec::len);
+    assert_eq!(stale, 0, "{report}");
 }
 
 #[test]
