@@ -524,7 +524,13 @@ fn collapsed_note(model: &Model) -> Vec<String> {
         return Vec::new();
     }
     const SHOWN: usize = 5;
-    let mut names = model.collapsed[..model.collapsed.len().min(SHOWN)].join(", ");
+    let shown: Vec<&str> = model
+        .collapsed
+        .iter()
+        .take(SHOWN)
+        .map(|(_, id)| id.as_str())
+        .collect();
+    let mut names = shown.join(", ");
     if model.collapsed.len() > SHOWN {
         names.push_str(&format!(" and {} more", model.collapsed.len() - SHOWN));
     }
