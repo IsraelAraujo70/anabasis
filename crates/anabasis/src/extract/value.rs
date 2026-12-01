@@ -11,7 +11,7 @@ use crate::ir::Loc;
 use crate::project::FileId;
 
 /// Which connection a statement runs on: the client (autocommit) or the
-/// transaction client of one `$transaction`.
+/// transaction client of one transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Handle {
     Client,
@@ -44,7 +44,7 @@ pub enum Value<'a> {
     Status(BindId),
     /// The row a read returned (or a loop element).
     Row(Rc<RowVal>),
-    /// What `findMany` returned.
+    /// What a read of many rows returned.
     Rows {
         bind: BindId,
         entity: usize,
@@ -63,33 +63,39 @@ pub enum Value<'a> {
         list: BindId,
         states: Option<Vec<String>>,
     },
-    /// What `update`/`updateMany` returned.
+    /// What a write returned.
     WriteResult(BindId),
-    /// `count` of an `updateMany`.
+    /// How many rows a write changed.
     Count(BindId),
     Cond(ICond),
     Db(Handle),
-    /// `prisma.order`: the delegate of a model (by index in the schema).
+    /// `client.order`: the accessor of a model (by index in the schema).
     Delegate(Handle, usize),
     Instance(Rc<Instance<'a>>),
     Class(ClassRef<'a>),
     Func(Rc<Func<'a>>),
-    /// A Prisma enum object (`OrderStatus`).
+    /// An enum of the schema (`OrderStatus`).
     Enum(String),
-    /// `Prisma.sql\`...\``.
+    /// A raw statement fragment the data-access adapter built.
     Sql(Rc<Sql<'a>>),
-    /// `prisma[name]` or `prisma.order[name]` with a name only known at run
+    /// `client[name]` or `client.order[name]` with a name only known at run
     /// time: any model (`None`) or any method of one model.
     DbDynamic(Handle, Option<usize>),
     /// One of several values chosen at run time (a condition, a fallback, a
     /// reassignment), at least one of which reaches the database. Holds the
     /// candidates the extractor saw, so their database calls count as reached.
     Reaching(Rc<Vec<Value<'a>>>),
-    /// The `Prisma` namespace of the generated client.
-    PrismaNs,
-    /// `Prisma.Decimal`, the Decimal.js class Prisma re-exports.
+    /// The namespace object of the data-access library (its helpers and
+    /// enums), which only the data-access adapter reads.
+    Namespace,
+    /// Exactly one of these values, which one decided by something the
+    /// code does not show (the container's configuration). Member access
+    /// maps over the alternatives, and a call on it runs each one as an
+    /// alternative of the IR: an `if` with an opaque condition per value.
+    OneOf(Rc<Vec<Value<'a>>>),
+    /// The Decimal.js class the data-access library re-exports.
     DecimalCtor,
-    /// A Decimal.js value made from this value (`new Prisma.Decimal(x)`):
+    /// A Decimal.js value made from this value (`new Decimal(x)`):
     /// the same number, with Decimal.js methods.
     Decimal(Rc<Value<'a>>),
     /// A number already in the IR's terms (a sum or a difference).
@@ -276,6 +282,12 @@ pub struct Instance<'a> {
     /// Fields set by an explicit `new` call; `None` for injected instances,
     /// whose fields come from the constructor's parameter types.
     pub fields: Option<HashMap<String, Value<'a>>>,
+    /// Built by the container in a module the graph reads (an entry point,
+    /// a provider the graph answered with): its injected dependencies may
+    /// come from the graph. An instance the declared type of a field or a
+    /// parameter gives (the old rule) was not seen being built there: its
+    /// dependencies keep their declared types at every level.
+    pub container: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -311,8 +323,8 @@ impl Func<'_> {
 pub struct Sql<'a> {
     pub text: String,
     pub params: Vec<Value<'a>>,
-    /// Built from other fragments (`Prisma.raw`, `Prisma.join`, nested
-    /// `Prisma.sql`): the text is not the statement that runs.
+    /// Built from other fragments at run time: the text is not the
+    /// statement that runs.
     pub dynamic: bool,
 }
 
@@ -347,13 +359,24 @@ impl<'a> Value<'a> {
             (Value::Enum(a), Value::Enum(b)) => a == b,
             (Value::Class(a), Value::Class(b)) => a.key() == b.key(),
             (Value::Instance(a), Value::Instance(b)) => {
-                a.fields.is_none() && b.fields.is_none() && a.class.key() == b.class.key()
+                a.fields.is_none()
+                    && b.fields.is_none()
+                    && a.container == b.container
+                    && a.class.key() == b.class.key()
             }
-            (Value::PrismaNs, Value::PrismaNs) => true,
+            (Value::Namespace, Value::Namespace) => true,
             (Value::DecimalCtor, Value::DecimalCtor) => true,
             (Value::Decimal(a), Value::Decimal(b)) => a.same(b),
             (Value::Number(a), Value::Number(b)) => a == b,
             _ => false,
         }
+    }
+}
+
+/// The canonical name of a value used to select a row, if it has one.
+pub(crate) fn name_of(v: &Value<'_>) -> Option<Name> {
+    match v {
+        Value::Name(n) => Some(n.clone()),
+        _ => None,
     }
 }

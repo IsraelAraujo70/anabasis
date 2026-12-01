@@ -13,11 +13,9 @@ use oxc_ast::ast::{
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
 
-use super::interp::lower_first;
-use super::prisma::{CLIENT_DB_METHODS, MODEL_METHODS, WRITE_METHODS};
 use super::value::{ClassRef, Func, FuncKind, Instance, Unresolved, Value};
 use super::{Extractor, Frame};
-use crate::adapter::{Framework, RawStatement};
+use crate::adapter::{CallShape, RawStatement};
 use crate::ir::Uncovered;
 use crate::project::Project;
 
@@ -25,13 +23,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
     pub(crate) fn value_reaches_db(&mut self, v: &Value<'a>) -> bool {
         match v {
             Value::Db(_) | Value::Delegate(..) | Value::DbDynamic(..) | Value::Reaching(_) => true,
+            Value::OneOf(alts) => {
+                let alts = alts.clone();
+                alts.iter().any(|v| self.value_reaches_db(v))
+            }
             Value::Instance(inst) => match &inst.fields {
                 Some(fields) => {
                     let fields: Vec<Value<'a>> = fields.values().cloned().collect();
                     fields.iter().any(|f| self.value_reaches_db(f))
-                        || self.class_reaches_db(inst.class)
+                        || self.class_reaches_db(inst.class, inst.class, inst.container)
                 }
-                None => self.class_reaches_db(inst.class),
+                None => self.class_reaches_db(inst.class, inst.class, inst.container),
             },
             Value::Func(f) => self.func_reaches_db(f),
             Value::Unresolved(dep) => {
@@ -59,7 +61,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         implementations
             .into_iter()
-            .any(|c| self.class_reaches_db(c))
+            .any(|c| self.class_reaches_db(c, c, false))
     }
 
     /// The database calls of every implementation sit behind the `havoc` of
@@ -69,6 +71,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let instance = Value::Instance(Rc::new(Instance {
                 class,
                 fields: None,
+                container: false,
             }));
             for element in &class.class.body.body {
                 if let ClassElement::MethodDefinition(m) = element {
@@ -146,13 +149,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn func_reaches_db(&mut self, f: &Rc<Func<'a>>) -> bool {
-        let key = f.key();
         // A function a promise counts the calls of changes model state (a
         // count) as much as a query does: where the extractor loses it (a
         // callback it cannot follow, a recursion), the count is havoc.
-        if self.counted_calls(key).is_some() {
+        if self.counted_calls(f.key()).is_some() {
             return true;
         }
+        // What `this.x` is depends on the instance's class (its module gives
+        // its dependencies): the class is part of the key, and a function
+        // whose `this` is several instances is never cached.
+        let this = match &f.this {
+            Value::Instance(i) => i.class.key() * 2 + usize::from(i.container),
+            Value::OneOf(_) => return self.scan_func(f, false),
+            _ => 0,
+        };
+        let key = (f.key(), this);
         match self.fn_taint.get(&key) {
             Some(Some(done)) if f.lexical_via.is_none() => return *done,
             Some(None) => return false,
@@ -217,7 +228,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let o = o.clone();
                 o.props.iter().for_each(|(_, v)| self.mark_value_sites(v));
             }
-            Value::Array(items) | Value::Reaching(items) => {
+            Value::Array(items) | Value::Reaching(items) | Value::OneOf(items) => {
                 let items = items.clone();
                 items.iter().for_each(|v| self.mark_value_sites(v));
             }
@@ -232,8 +243,30 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
-    fn class_reaches_db(&mut self, class: ClassRef<'a>) -> bool {
-        let key = class.key();
+    /// Whether the parent class `parent`, reached through `super` from code
+    /// whose `this` is `this`, reaches the database: its dependencies are
+    /// those the container gives the class of `this`.
+    pub(crate) fn parent_reaches_db(&mut self, parent: ClassRef<'a>, this: &Value<'a>) -> bool {
+        match this {
+            Value::Instance(i) => self.class_reaches_db(parent, i.class, i.container),
+            Value::OneOf(alts) => {
+                let alts = alts.clone();
+                alts.iter().any(|a| self.parent_reaches_db(parent, a))
+            }
+            _ => self.class_reaches_db(parent, parent, false),
+        }
+    }
+
+    /// Whether `class`, as the declaring class of an instance of `into`
+    /// (itself or a subclass), reaches the database: its dependencies are
+    /// those the container gives `into`.
+    fn class_reaches_db(
+        &mut self,
+        class: ClassRef<'a>,
+        into: ClassRef<'a>,
+        container: bool,
+    ) -> bool {
+        let key = (class.key(), into.key() * 2 + usize::from(container));
         match self.class_taint.get(&key) {
             Some(Some(done)) => return *done,
             Some(None) => return false,
@@ -246,20 +279,28 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 .is_some(),
             _ => false,
         });
-        let found = counted || self.scan_class(class);
+        let found = counted || self.scan_class(class, into, container);
         self.class_taint.insert(key, Some(found));
         found
     }
 
-    fn scan_class(&mut self, class: ClassRef<'a>) -> bool {
+    fn scan_class(&mut self, class: ClassRef<'a>, into: ClassRef<'a>, container: bool) -> bool {
         let instance = Value::Instance(Rc::new(Instance {
             class,
             fields: None,
+            container,
         }));
         if let Some(ctor) = super::interp::constructor(class) {
             for param in &ctor.params.items {
-                if let Some(ty) = &param.type_annotation {
-                    let v = self.value_of_type(class.file, ty);
+                if param.type_annotation.is_some() || !param.decorators.is_empty() {
+                    let v = self.injected(
+                        class.file,
+                        &param.decorators,
+                        param.type_annotation.as_deref(),
+                        class,
+                        container.then_some(into),
+                        false,
+                    );
                     if self.value_reaches_db(&v) {
                         return true;
                     }
@@ -270,7 +311,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
             match element {
                 ClassElement::PropertyDefinition(p) => {
                     if let Some(ty) = &p.type_annotation {
-                        let v = self.value_of_type(class.file, ty);
+                        let v = self.injected(
+                            class.file,
+                            &p.decorators,
+                            Some(ty),
+                            class,
+                            container.then_some(into),
+                            true,
+                        );
                         if self.value_reaches_db(&v) {
                             return true;
                         }
@@ -294,7 +342,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         match self.super_class(class) {
-            Some(parent) => self.class_reaches_db(parent),
+            Some(parent) => self.class_reaches_db(parent, into, container),
             None => false,
         }
     }
@@ -306,6 +354,41 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// (`@OnEvent`, `@Interval`, `@Process`, ...), its lifecycle hooks, and
     /// module-level statements.
     /// When it reaches the database, it is not in the model.
+    /// An instance of `class` or of any class that extends it: an inherited
+    /// method runs on each, with the dependencies the container gives each.
+    fn any_instance(&mut self, class: ClassRef<'a>) -> Value<'a> {
+        let mut out = vec![Value::Instance(Rc::new(Instance {
+            class,
+            fields: None,
+            container: true,
+        }))];
+        for file in 0..self.p.files.len() {
+            for c in super::top_level_classes(self.p, file) {
+                let cref = ClassRef { file, class: c };
+                let mut parent = self.super_class(cref);
+                let mut depth = 0;
+                while let Some(p) = parent
+                    && depth < 32
+                {
+                    if p.key() == class.key() {
+                        out.push(Value::Instance(Rc::new(Instance {
+                            class: cref,
+                            fields: None,
+                            container: true,
+                        })));
+                        break;
+                    }
+                    parent = self.super_class(p);
+                    depth += 1;
+                }
+            }
+        }
+        match out.len() {
+            1 => out.pop().unwrap_or(Value::Unknown),
+            _ => Value::OneOf(Rc::new(out)),
+        }
+    }
+
     pub(crate) fn report_unrecognized_entry_points(
         &mut self,
         processed: &HashSet<(usize, String)>,
@@ -329,16 +412,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             let f = Rc::new(Func {
                                 file,
                                 kind,
-                                this: Value::Instance(Rc::new(Instance {
-                                    class: cref,
-                                    fields: None,
-                                })),
+                                this: self.any_instance(cref),
                                 lexical_via: None,
                                 name: None,
                                 home: Some(cref),
                                 bound: Vec::new(),
                             });
-                            if self.func_reaches_db(&f) {
+                            if self.counted_calls(f.key()).is_some() || self.scan_func(&f, false) {
                                 let text = self.p.span_text(file, dec.span);
                                 let label =
                                     text.split('(').next().unwrap_or(text).trim().to_owned();
@@ -380,16 +460,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let f = Rc::new(Func {
                         file,
                         kind: FuncKind::Function(&m.value),
-                        this: Value::Instance(Rc::new(Instance {
-                            class: cref,
-                            fields: None,
-                        })),
+                        this: self.any_instance(cref),
                         lexical_via: None,
                         name: None,
                         home: Some(cref),
                         bound: Vec::new(),
                     });
-                    if self.func_reaches_db(&f) {
+                    // Not through the cache: it holds the method with an
+                    // instance of its own class only.
+                    if self.counted_calls(f.key()).is_some() || self.scan_func(&f, false) {
                         let at = self.p.loc(file, super::method_start(self.p, file, m));
                         self.uncovered.insert(Uncovered {
                             at,
@@ -461,11 +540,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     continue;
                 }
                 let why = match site.kind {
-                    SiteKind::Model { model, method } => {
+                    SiteKind::Model { model, writes } => {
                         let Some(entity) = self.model_entity[model] else {
                             continue;
                         };
-                        if !WRITE_METHODS.contains(&method.as_str()) {
+                        if !writes {
                             continue;
                         }
                         format!(
@@ -564,11 +643,18 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
         }
         let home = self.ex.frame().home;
         if let Some(parent) = home.and_then(|home| self.ex.super_class(home)) {
-            let inst = Value::Instance(Rc::new(Instance {
-                class: parent,
-                fields: None,
-            }));
-            self.hit(&inst);
+            let this = self.ex.frame().this.clone();
+            if self.ex.parent_reaches_db(parent, &this) {
+                self.found = true;
+                if self.mark {
+                    let inst = Value::Instance(Rc::new(Instance {
+                        class: parent,
+                        fields: None,
+                        container: false,
+                    }));
+                    self.mark_value(&inst);
+                }
+            }
         }
     }
 
@@ -604,7 +690,7 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
             }
             self.skip_functions = true;
         }
-        if db_call(self.ex.p, it).is_some() {
+        if self.ex.p.data.call_shape(&self.ex.p.schema, it).is_some() {
             self.found = true;
             if self.mark {
                 let file = self.ex.file();
@@ -618,7 +704,7 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
         if self.done() {
             return;
         }
-        if raw_tag(&it.tag) {
+        if self.ex.p.data.is_raw_tag(&it.tag) {
             self.found = true;
             if self.mark {
                 let file = self.ex.file();
@@ -632,7 +718,7 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
 enum SiteKind {
     Model {
         model: usize,
-        method: String,
+        writes: bool,
     },
     /// Raw SQL; the text when it is a literal template.
     Raw(Option<String>),
@@ -650,22 +736,22 @@ struct SiteFinder<'p, 'a> {
 
 impl<'a> Visit<'a> for SiteFinder<'_, 'a> {
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        match db_call(self.p, it) {
-            Some(DbCall::Model { model, method }) => self.sites.push(Site {
+        match self.p.data.call_shape(&self.p.schema, it) {
+            Some(CallShape::Model { model, writes, .. }) => self.sites.push(Site {
                 span: it.span,
-                kind: SiteKind::Model { model, method },
+                kind: SiteKind::Model { model, writes },
             }),
-            Some(DbCall::Raw) => self.sites.push(Site {
+            Some(CallShape::Raw) => self.sites.push(Site {
                 span: it.span,
                 kind: SiteKind::Raw(None),
             }),
-            Some(DbCall::Transaction) | None => {}
+            Some(CallShape::Transaction) | None => {}
         }
         walk::walk_call_expression(self, it);
     }
 
     fn visit_tagged_template_expression(&mut self, it: &TaggedTemplateExpression<'a>) {
-        if raw_tag(&it.tag) {
+        if self.p.data.is_raw_tag(&it.tag) {
             let mut text = String::new();
             for (i, quasi) in it.quasi.quasis.iter().enumerate() {
                 text.push_str(quasi.value.raw.as_str());
@@ -682,41 +768,9 @@ impl<'a> Visit<'a> for SiteFinder<'_, 'a> {
     }
 }
 
-enum DbCall {
-    Model { model: usize, method: String },
-    Raw,
-    Transaction,
-}
-
-/// `<x>.<model>.<method>(...)` or `<x>.$transaction/$executeRaw...(...)`,
-/// whatever `<x>` is.
-fn db_call(p: &Project<'_>, call: &CallExpression<'_>) -> Option<DbCall> {
-    let member = super::interp::strip_parens(&call.callee).as_member_expression()?;
-    let method = super::interp::prop_name(member)?;
-    if CLIENT_DB_METHODS.contains(&method) {
-        return Some(if method == "$transaction" {
-            DbCall::Transaction
-        } else {
-            DbCall::Raw
-        });
-    }
-    if !MODEL_METHODS.contains(&method) {
-        return None;
-    }
-    let accessor = super::interp::prop_name(member.object().as_member_expression()?)?;
-    let model = p
-        .schema
-        .models
-        .iter()
-        .position(|m| lower_first(&m.name) == accessor)?;
-    Some(DbCall::Model {
-        model,
-        method: method.to_owned(),
-    })
-}
-
+/// Whether a call is one of the data-access library's, by its shape.
 pub(crate) fn is_db_call(p: &Project<'_>, call: &CallExpression<'_>) -> bool {
-    db_call(p, call).is_some()
+    p.data.call_shape(&p.schema, call).is_some()
 }
 
 /// Whether `stmts` can leave early (`return`, `break`, `continue`), not
@@ -745,11 +799,4 @@ pub(crate) fn leaves_early(stmts: &[Statement<'_>]) -> bool {
         exits.visit_statement(stmt);
     }
     exits.0
-}
-
-fn raw_tag(tag: &Expression<'_>) -> bool {
-    super::interp::strip_parens(tag)
-        .as_member_expression()
-        .and_then(super::interp::prop_name)
-        .is_some_and(|p| p == "$executeRaw" || p == "$queryRaw")
 }

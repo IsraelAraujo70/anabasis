@@ -2,6 +2,8 @@
 //! are ids, names are structured, early exits are still there, and nothing
 //! has been pruned yet. `finalize` turns it into `ir::Op`.
 
+use std::collections::BTreeSet;
+
 use crate::ir::{CmpOp, CreateStatus, Isolation, Loc, OnNoMatch, To, Where};
 
 pub type BindId = usize;
@@ -412,6 +414,61 @@ pub fn eliminate_exits(block: Vec<IOp>, target: ExitId) -> Vec<IOp> {
         }
     }
     out
+}
+
+/// A status filter while it is being built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Filter {
+    Any,
+    In(BTreeSet<String>),
+    NotIn(BTreeSet<String>),
+}
+
+impl Filter {
+    pub fn and(self, other: Filter) -> Filter {
+        match (self, other) {
+            (Filter::Any, f) | (f, Filter::Any) => f,
+            (Filter::In(a), Filter::In(b)) => Filter::In(&a & &b),
+            (Filter::NotIn(a), Filter::NotIn(b)) => Filter::NotIn(&a | &b),
+            (Filter::In(a), Filter::NotIn(b)) | (Filter::NotIn(b), Filter::In(a)) => {
+                Filter::In(&a - &b)
+            }
+        }
+    }
+
+    pub fn or(self, other: Filter) -> Filter {
+        match (self, other) {
+            (Filter::Any, _) | (_, Filter::Any) => Filter::Any,
+            (Filter::In(a), Filter::In(b)) => Filter::In(&a | &b),
+            (Filter::NotIn(a), Filter::NotIn(b)) => Filter::NotIn(&a & &b),
+            (Filter::In(a), Filter::NotIn(b)) | (Filter::NotIn(b), Filter::In(a)) => {
+                Filter::NotIn(&b - &a)
+            }
+        }
+    }
+
+    pub fn negate(self) -> Filter {
+        match self {
+            Filter::Any => Filter::Any,
+            Filter::In(a) => Filter::NotIn(a),
+            Filter::NotIn(a) => Filter::In(a),
+        }
+    }
+
+    /// As IR, with states in enum order.
+    pub fn to_where(&self, states: &[String]) -> Where {
+        let ordered = |set: &BTreeSet<String>| {
+            let mut v: Vec<String> = set.iter().cloned().collect();
+            v.sort_by_key(|s| states.iter().position(|x| x == s));
+            v
+        };
+        match self {
+            Filter::Any => Where::Any,
+            Filter::In(set) => Where::In(ordered(set)),
+            Filter::NotIn(set) if set.is_empty() => Where::Any,
+            Filter::NotIn(set) => Where::NotIn(ordered(set)),
+        }
+    }
 }
 
 /// The one transaction in `ops`, when every other operation around it is a

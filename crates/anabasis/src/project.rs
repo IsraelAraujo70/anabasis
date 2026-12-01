@@ -21,7 +21,7 @@ use oxc_semantic::{Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{SourceType, Span};
 
 use crate::adapter::prisma::schema::{self, Schema};
-use crate::adapter::{Database, prisma};
+use crate::adapter::{DataAccess, Database, prisma};
 use crate::config::{self, Config};
 use crate::ir::Loc;
 
@@ -66,6 +66,8 @@ pub struct Project<'a> {
     pub schema: Schema,
     /// The database the schema's datasource names: its adapter.
     pub database: &'static dyn Database,
+    /// The data-access library the code calls: its adapter.
+    pub(crate) data: &'static dyn DataAccess,
     pub schema_rel: String,
     pub config: Config,
     pub files: Vec<SourceFile<'a>>,
@@ -209,6 +211,7 @@ impl<'a> Project<'a> {
             root,
             schema,
             database,
+            data: &prisma::PRISMA,
             schema_rel: SCHEMA_PATH.into(),
             config,
             files,

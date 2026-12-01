@@ -697,7 +697,7 @@ impl Model {
     }
 }
 
-/// A Decimal may be NaN: `new Prisma.Decimal('NaN')` is one, every
+/// A Decimal may be NaN: `new Decimal('NaN')` is one, every
 /// Decimal.js comparison with it is false, arithmetic with it gives NaN,
 /// and Postgres stores it in a `numeric` column. A decimal model holds it
 /// as this integer, which no range reaches (TLC's integers are 32-bit).
@@ -1946,7 +1946,7 @@ impl<'m> ProcCompiler<'m> {
             info.kind,
             BindKind::Write { row: Row::All } | BindKind::ReadMany
         ) {
-            // `updateMany` and `findMany` return no single row to name.
+            // A write of every matching row and a read of many rows name no single row.
             return fresh;
         }
         let class = match info.lp {

@@ -229,6 +229,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let sub = match &value {
                         Value::Array(items) => items.get(i).cloned().unwrap_or(Value::Undefined),
                         reaching @ Value::Reaching(_) => reaching.clone(),
+                        Value::OneOf(alts) => self.unsure(alts),
                         _ => Value::Unknown,
                     };
                     self.bind_pattern(element, sub);
@@ -275,7 +276,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             | Value::WriteResult(_)
             | Value::Cond(_)
             | Value::Sql(_)
-            | Value::PrismaNs => value,
+            | Value::Namespace => value,
             // Maybe `undefined`: the default may run, and what it runs may not.
             maybe => {
                 let mut taken = Value::Unknown;
@@ -1255,7 +1256,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// `a === b` as a condition.
-    /// Prisma returns `null` for a missing row, so `=== undefined` never holds.
+    /// A read returns `null` for a missing row, so `=== undefined` never holds.
     pub(crate) fn equality(&self, left: &Value<'a>, right: &Value<'a>, strict: bool) -> ICond {
         // Two Decimal.js objects are equal only when they are the same object.
         if self.is_decimal(left) || self.is_decimal(right) {
@@ -1439,8 +1440,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
-    /// `new Prisma.Decimal(x)`: the value `x`, with Decimal.js methods.
-    fn decimal_of(&mut self, args: &'a [Argument<'a>]) -> Value<'a> {
+    /// A Decimal.js value made from `x` (the data-access library's Decimal
+    /// class): the value `x`, with Decimal.js methods.
+    pub(crate) fn decimal_of(&mut self, args: &'a [Argument<'a>]) -> Value<'a> {
         let args = self.eval_args(args);
         match args.into_iter().next() {
             Some(v @ (Value::Num(_) | Value::Str(_) | Value::Name(_) | Value::Number(_))) => {
@@ -1624,46 +1626,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .expressions
             .iter()
             .zip(&params)
-            .any(|(e, v)| matches!(v, Value::Sql(_)) || is_sql_fragment(e));
-        let tag = strip_parens(&t.tag);
-        if let Some(member) = tag.as_member_expression()
-            && let Some(prop) = prop_name(member)
-        {
-            if prop == "$executeRaw" || prop == "$queryRaw" {
-                let object = self.eval(member.object());
-                match object {
-                    Value::Db(_) if dynamic => self.havoc_all(
-                        t.span,
-                        "raw SQL assembled from fragments at run time: anything may happen to tracked rows here",
-                    ),
-                    Value::Db(h) => {
-                        let h = self.here(h);
-                        self.raw_sql(t.span, h, &text, &params)
-                    }
-                    _ => self.havoc_all(
-                        t.span,
-                        "raw SQL on a client the extractor cannot identify: anything may happen to tracked rows here",
-                    ),
-                }
-                self.visited.insert((self.file(), t.span.start));
-                return Value::Unknown;
-            }
-            if prop == "sql" {
-                return Value::Sql(Rc::new(Sql {
-                    text,
-                    params,
-                    dynamic,
-                }));
-            }
-        }
-        if let Expression::Identifier(id) = tag
-            && id.name == "sql"
-        {
-            return Value::Sql(Rc::new(Sql {
-                text,
-                params,
-                dynamic,
-            }));
+            .any(|(e, v)| matches!(v, Value::Sql(_)) || self.p.data.is_fragment(e));
+        let data = self.p.data;
+        if let Some(v) = data.tagged(self, &t.tag, t.span, text, params, dynamic) {
+            return v;
         }
         self.eval(&t.tag);
         Value::Unknown
@@ -1718,6 +1684,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Instance(Rc::new(Instance {
                     class,
                     fields: Some(fields),
+                    container: false,
                 }))
             }
             _ => {
@@ -1737,11 +1704,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let Expression::Identifier(id) = strip_parens(callee) else {
             return false;
         };
-        if self.imported_name(self.file(), id).as_deref() == Some("PrismaClient") {
+        if self
+            .imported_name(self.file(), id)
+            .is_some_and(|n| self.p.data.is_client_class(&n))
+        {
             return true;
         }
         match self.lookup(id) {
-            Value::Class(class) => self.is_prisma_client(class),
+            Value::Class(class) => self.extends_client(class),
             _ => false,
         }
     }
@@ -1785,6 +1755,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             items.get(n as usize).cloned().unwrap_or(Value::Undefined)
                         }
                         reaching @ Value::Reaching(_) => reaching.clone(),
+                        Value::OneOf(alts) => self.unsure(alts),
                         _ => Value::Unknown,
                     },
                     _ => match object {
@@ -1794,6 +1765,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         Value::Delegate(h, model) => Value::DbDynamic(h, Some(model)),
                         Value::DbDynamic(h, model) => Value::DbDynamic(h, model),
                         reaching @ Value::Reaching(_) => reaching,
+                        Value::OneOf(alts) => self.unsure(&alts),
                         // Some element, unknown which.
                         Value::Array(items)
                             if self.value_reaches_db(&Value::Array(items.clone())) =>
@@ -1869,27 +1841,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Value::WriteResult(bind) if key == "count" => Value::Count(*bind),
             Value::Unresolved(_) | Value::DbDynamic(..) | Value::Reaching(_) => object.clone(),
-            Value::PrismaNs if key == "Decimal" => Value::DecimalCtor,
-            Value::PrismaNs => match key {
-                "TransactionIsolationLevel" => {
-                    let levels = crate::adapter::prisma::ISOLATION_LEVELS;
-                    Value::Object(Rc::new(Obj {
-                        props: levels
-                            .iter()
-                            .map(|l| ((*l).to_owned(), Value::Str((*l).to_owned())))
-                            .collect(),
-                        opaque: false,
-                    }))
-                }
-                "empty" => Value::Sql(Rc::new(Sql {
-                    text: String::new(),
-                    params: Vec::new(),
-                    dynamic: true,
-                })),
-                name if self.p.schema.enum_def(name).is_some() => Value::Enum(name.to_owned()),
-                _ => Value::Unknown,
-            },
-            Value::Db(h) => match self.model_by_accessor(key) {
+            Value::OneOf(alts) => {
+                let alts = alts.clone();
+                let values = alts.iter().map(|a| self.member(a, key)).collect();
+                one_of(values)
+            }
+            Value::Namespace => self.p.data.namespace_member(&self.p.schema, key),
+            Value::Db(h) => match self.p.data.model_accessor(&self.p.schema, key) {
                 Some(model) => Value::Delegate(self.here(*h), model),
                 None => Value::Unknown,
             },
@@ -1909,14 +1867,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             _ => Value::Unknown,
         }
-    }
-
-    fn model_by_accessor(&self, key: &str) -> Option<usize> {
-        self.p
-            .schema
-            .models
-            .iter()
-            .position(|m| lower_first(&m.name) == key)
     }
 
     fn instance_member(&mut self, inst: &Rc<Instance<'a>>, key: &str) -> Value<'a> {
@@ -1954,10 +1904,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     ClassElement::PropertyDefinition(prop)
                         if !prop.r#static && prop.key.is_specific_static_name(key) =>
                     {
+                        // A field the code assigns anywhere is not only what
+                        // the container gave it: the declared type decides.
+                        if inst.fields.is_none()
+                            && let Some(ty) = &prop.type_annotation
+                            && self.writes.writes_field(key)
+                        {
+                            return self.value_of_type(c.file, ty);
+                        }
                         if inst.fields.is_none()
                             && let Some(ty) = &prop.type_annotation
                         {
-                            return self.value_of_type(c.file, ty);
+                            return self.injected(
+                                c.file,
+                                &prop.decorators,
+                                Some(ty),
+                                c,
+                                inst.container.then_some(inst.class),
+                                true,
+                            );
                         }
                         let v = match &prop.value {
                             Some(init) => {
@@ -1993,11 +1958,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         .pattern
                         .get_binding_identifier()
                         .is_some_and(|id| id.name == key);
-                    if is_property && named {
+                    if is_property && named && self.writes.writes_field(key) {
                         return match &param.type_annotation {
                             Some(ty) => self.value_of_type(c.file, ty),
                             None => Value::Unknown,
                         };
+                    }
+                    if is_property && named {
+                        return self.injected(
+                            c.file,
+                            &param.decorators,
+                            param.type_annotation.as_deref(),
+                            c,
+                            inst.container.then_some(inst.class),
+                            false,
+                        );
                     }
                 }
             }
@@ -2128,7 +2103,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let TSTypeName::IdentifierReference(id) = &r.type_name else {
             return Value::Unknown;
         };
-        if self.imported_name(file, id).as_deref() == Some("PrismaClient") {
+        if self
+            .imported_name(file, id)
+            .is_some_and(|n| self.p.data.is_client_class(&n))
+        {
             return Value::Db(Handle::Client);
         }
         let name = id.name.as_str();
@@ -2145,7 +2123,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         match self.lookup_in(file, id) {
             Value::Class(class) => {
-                if self.is_prisma_client(class) {
+                if self.extends_client(class) {
                     Value::Db(Handle::Client)
                 } else if class.class.r#abstract {
                     unresolved(self).unwrap_or(Value::Unknown)
@@ -2153,6 +2131,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Instance(Rc::new(Instance {
                         class,
                         fields: None,
+                        container: false,
                     }))
                 }
             }
@@ -2184,7 +2163,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.declaration_of(file, symbol, 0)
     }
 
-    fn declaration_of(
+    pub(crate) fn declaration_of(
         &self,
         file: FileId,
         symbol: SymbolId,
@@ -2228,18 +2207,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
-    fn is_prisma_client(&mut self, class: ClassRef<'a>) -> bool {
+    /// Whether a class is the data-access client or extends it.
+    pub(crate) fn extends_client(&mut self, class: ClassRef<'a>) -> bool {
         let Some(heritage) = &class.class.heritage else {
             return false;
         };
         let Expression::Identifier(id) = &heritage.expression else {
             return false;
         };
-        if self.imported_name(class.file, id).as_deref() == Some("PrismaClient") {
+        if self
+            .imported_name(class.file, id)
+            .is_some_and(|n| self.p.data.is_client_class(&n))
+        {
             return true;
         }
         match self.super_class(class) {
-            Some(parent) => self.is_prisma_client(parent),
+            Some(parent) => self.extends_client(parent),
             None => false,
         }
     }
@@ -2413,8 +2396,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
-    /// What a package import means to the extractor: Prisma enums and the
-    /// `Prisma` / `$Enums` namespaces of the generated client.
+    /// What a package import means to the extractor: an id generator of a
+    /// known package, else whatever the data-access adapter says (its enums,
+    /// its namespace), else nothing.
     fn external_import(&self, specifier: &str, name: &ImportName) -> Value<'a> {
         let ImportName::Named(name) = name else {
             return Value::Unknown;
@@ -2422,24 +2406,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if is_id_generator(specifier, name) {
             return Value::IdGenerator;
         }
-        if self.p.schema.enum_def(name).is_some() {
-            return Value::Enum(name.clone());
-        }
-        let enums = || Obj {
-            props: self
-                .p
-                .schema
-                .enums
-                .iter()
-                .map(|e| (e.name.clone(), Value::Enum(e.name.clone())))
-                .collect(),
-            opaque: true,
-        };
-        match name.as_str() {
-            "$Enums" => Value::Object(Rc::new(enums())),
-            "Prisma" => Value::PrismaNs,
-            _ => Value::Unknown,
-        }
+        self.p.data.package_import(&self.p.schema, name)
     }
 
     /// Evaluates a module-level initializer: literals, objects, arrays,
@@ -2588,7 +2555,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let alts = alts.clone();
                 self.reaching_call(call, &alts)
             }
-            Value::PrismaNs if prop == "Decimal" => self.decimal_of(&call.arguments),
+            Value::OneOf(alts) => {
+                let alts = alts.clone();
+                self.alternatives(call.span, &alts, |x, alt| {
+                    x.call_method(call, alt, object_expr, prop)
+                })
+            }
+            Value::Namespace => {
+                let data = self.p.data;
+                match data.namespace_call(self, call, prop) {
+                    Some(v) => v,
+                    None => self.unknown_call(call, Some((object_expr, prop))),
+                }
+            }
             Value::Decimal(inner) => {
                 let inner = (**inner).clone();
                 self.decimal_method(call, inner, object_expr, prop)
@@ -2596,24 +2575,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Name(_) if self.is_decimal_field(&object) => {
                 self.decimal_method(call, object, object_expr, prop)
             }
-            Value::PrismaNs if matches!(prop, "raw" | "join" | "sql") => {
-                self.eval_args(&call.arguments);
-                Value::Sql(Rc::new(Sql {
-                    text: String::new(),
-                    params: Vec::new(),
-                    dynamic: true,
-                }))
-            }
             Value::Db(h) => {
                 let h = self.here(*h);
-                self.client_call(call, h, prop)
+                let data = self.p.data;
+                data.client_call(self, call, h, prop)
             }
-            Value::DbDynamic(_, model) => self.dynamic_db_call(call, *model),
+            Value::DbDynamic(_, model) => {
+                let data = self.p.data;
+                data.dynamic_call(self, call, *model)
+            }
             Value::Func(f) if matches!(prop, "bind" | "call" | "apply") => {
                 let f = f.clone();
                 self.function_method(call, &f, prop)
             }
-            Value::Delegate(h, model) => self.prisma_call(call, *h, *model, prop),
+            Value::Delegate(h, model) => {
+                let data = self.p.data;
+                data.model_call(self, call, *h, *model, prop)
+            }
             Value::Rows {
                 bind,
                 entity,
@@ -2737,7 +2715,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn call_value(&mut self, call: &'a CallExpression<'a>, f: Value<'a>) -> Value<'a> {
         match f {
             Value::Reaching(alts) => self.reaching_call(call, &alts),
-            Value::DbDynamic(_, model) => self.dynamic_db_call(call, model),
+            Value::OneOf(alts) => {
+                self.alternatives(call.span, &alts, |x, alt| x.call_value(call, alt))
+            }
+            Value::DbDynamic(_, model) => {
+                let data = self.p.data;
+                data.dynamic_call(self, call, model)
+            }
             Value::IdGenerator => {
                 self.eval_args(&call.arguments);
                 Value::RandomId
@@ -2753,7 +2737,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         .is_some_and(|(work, _)| work.key() == func.key())
                 {
                     // The ambient wrapper's own body runs its callback
-                    // outside a `$transaction` only to join one already
+                    // outside a transaction only to join one already
                     // open, and none is.
                     self.eval_args(&call.arguments);
                     return Value::Unknown;
@@ -2770,6 +2754,52 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 self.unknown_call(call, None)
             }
+        }
+    }
+
+    /// Runs `run` once per value of a `OneOf`, each as an alternative: the
+    /// IR gets an `if` with an opaque condition per alternative but the last.
+    /// The result is one of the values the alternatives returned.
+    pub(crate) fn alternatives(
+        &mut self,
+        span: Span,
+        alts: &[Value<'a>],
+        mut run: impl FnMut(&mut Self, Value<'a>) -> Value<'a>,
+    ) -> Value<'a> {
+        let site = self.site(span);
+        let mut branches = Vec::new();
+        let mut values = Vec::new();
+        for alt in alts {
+            let mut value = Value::Unknown;
+            let ops = self.capture(|x| value = run(x, alt.clone()));
+            branches.push(ops);
+            values.push(value);
+        }
+        if branches.iter().any(|b| !b.is_empty()) {
+            let mut acc = branches.pop().unwrap_or_default();
+            while let Some(then) = branches.pop() {
+                acc = vec![IOp::If {
+                    cond: ICond::Opaque,
+                    site: site.clone(),
+                    then,
+                    otherwise: acc,
+                }];
+            }
+            self.block.extend(acc);
+        }
+        let mut values = values.into_iter();
+        let first = values.next().unwrap_or(Value::Unknown);
+        values.fold(first, |acc, v| self.merge(acc, v))
+    }
+
+    /// Some value of a `OneOf`, unknown which, where the interpreter cannot
+    /// keep them apart: as any other value chosen at run time.
+    fn unsure(&mut self, alts: &Rc<Vec<Value<'a>>>) -> Value<'a> {
+        let v = Value::Reaching(alts.clone());
+        if self.value_reaches_db(&v) {
+            v
+        } else {
+            Value::Unknown
         }
     }
 
@@ -2812,7 +2842,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 self.havoc_all(
                     call.span,
-                    format!("the ambient wrapper `{wrapper}` is not `if (store.getStore()) return work(); return prisma.$transaction((tx) => store.run(tx, work), options);`: anything may happen to tracked rows here"),
+                    format!("the ambient wrapper `{wrapper}` is not `if (store.getStore()) return work(); return client.<open a transaction>((tx) => store.run(tx, work), options);`: anything may happen to tracked rows here"),
                 );
                 return Value::Unknown;
             }
@@ -2860,7 +2890,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// constant `new AsyncLocalStorage()` (the store the ambient clients
     /// read, which `anabasis.toml` vouches for).
     fn ambient_shape_ok(&mut self, func: &Rc<Func<'a>>, work_at: usize) -> bool {
-        let Some(shape) = ambient_shape(func, work_at) else {
+        let Some(shape) = ambient_shape(func, work_at, self.p.data) else {
             return false;
         };
         let file = func.file;
@@ -2944,7 +2974,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// An ambient wrapper: inside an open ambient transaction it joins it;
-    /// otherwise its body opens one with `$transaction`, and `work` runs in
+    /// otherwise its body opens one through the client, and `work` runs in
     /// it with ambient clients sent there. The body's other paths (the
     /// branch that joins a transaction already open, which cannot be taken
     /// here) and its throws and returns leave the IR when they reach no
@@ -2974,7 +3004,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             self.havoc_all(
                 call.span,
-                format!("the ambient wrapper `{wrapper}` opens no `$transaction` the extractor can follow: anything may happen to tracked rows here"),
+                format!("the ambient wrapper `{wrapper}` opens no transaction the extractor can follow: anything may happen to tracked rows here"),
             );
             return Value::Unknown;
         }
@@ -2994,7 +3024,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         value
     }
 
-    /// The `$transaction` an ambient wrapper's body opens: `work` runs in it,
+    /// The transaction an ambient wrapper's body opens: `work` runs in it,
     /// and ambient clients send their calls to it.
     pub(crate) fn ambient_transaction(
         &mut self,
@@ -3153,7 +3183,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let row = args
                 .get(link.row.1.index)
                 .and_then(|a| path_value(a, &link.row.1.path))
-                .and_then(|v| super::prisma::name_of(&v));
+                .and_then(|v| super::value::name_of(&v));
             let base = answer_hint.unwrap_or_else(|| "answer".into());
             let bind = self.new_bind(BindKind::Answer, None, Some(base), None);
             let site = self.site(span);
@@ -3211,37 +3241,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         member: Option<(&'a Expression<'a>, &str)>,
     ) -> Value<'a> {
         if let Some((object, prop)) = member {
-            // `something.order.update(...)` on a client the extractor lost track of.
-            if let Some(model) = object
-                .as_member_expression()
-                .and_then(prop_name)
-                .and_then(|accessor| self.model_by_accessor(accessor))
-                && super::prisma::MODEL_METHODS.contains(&prop)
-            {
-                self.visited.insert((self.file(), call.span.start));
-                if let Some(entity) = self.model_entity[model] {
-                    let name = self.entity_name(entity).to_owned();
-                    self.havoc(
-                        entity,
-                        call.span,
-                        format!(
-                            "looks like a Prisma call on {name}, but the extractor cannot tell which client runs it: anything may happen to {name} rows here"
-                        ),
-                    );
-                }
-                self.eval_args(&call.arguments);
-                return Value::Unknown;
-            }
-            if prop.starts_with('$') && super::prisma::CLIENT_DB_METHODS.contains(&prop) {
-                self.visited.insert((self.file(), call.span.start));
-                self.havoc_all(
-                    call.span,
-                    format!(
-                        "`{prop}` on a client the extractor cannot identify: anything may happen to tracked rows here"
-                    ),
-                );
-                self.eval_args(&call.arguments);
-                return Value::Unknown;
+            // A call of the data-access library on a client the extractor lost track of.
+            let data = self.p.data;
+            if let Some(v) = data.lost_call(self, call, object, prop) {
+                return v;
             }
         }
         let args = self.eval_args(&call.arguments);
@@ -3344,29 +3347,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
         Value::Unknown
     }
 
-    /// `prisma[model].update(...)` or `prisma.order[method](...)`.
-    fn dynamic_db_call(&mut self, call: &'a CallExpression<'a>, model: Option<usize>) -> Value<'a> {
-        self.visited.insert((self.file(), call.span.start));
-        self.eval_args(&call.arguments);
-        match model.and_then(|m| self.model_entity[m]) {
-            Some(entity) => {
-                let name = self.entity_name(entity).to_owned();
-                self.havoc(
-                    entity,
-                    call.span,
-                    format!(
-                        "a Prisma method chosen at run time on {name}: anything may happen to {name} rows here"
-                    ),
-                );
-            }
-            None => self.havoc_all(
-                call.span,
-                "a Prisma model or method chosen at run time: anything may happen to tracked rows here",
-            ),
-        }
-        Value::Unknown
-    }
-
     /// `f.bind(thisArg, ...)`, `f.call(thisArg, ...)`, `f.apply(thisArg, [...])`.
     fn function_method(
         &mut self,
@@ -3435,11 +3415,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let reaches = match parent {
             Some(p) => {
-                let inst = Value::Instance(Rc::new(Instance {
-                    class: p,
-                    fields: None,
-                }));
-                self.value_reaches_db(&inst)
+                let this = self.frame().this.clone();
+                self.parent_reaches_db(p, &this)
             }
             None => false,
         };
@@ -3597,16 +3574,18 @@ fn ends_with_exit(stmts: &[Statement<'_>]) -> bool {
     )
 }
 
-/// A piece of SQL that is not a value: `Prisma.raw(...)`, `Prisma.join(...)`,
-/// `Prisma.empty` or a nested `sql` template.
-fn is_sql_fragment(e: &Expression<'_>) -> bool {
-    match strip_parens(e) {
-        Expression::TaggedTemplateExpression(_) => true,
-        Expression::CallExpression(c) => strip_parens(&c.callee)
-            .as_member_expression()
-            .and_then(prop_name)
-            .is_some_and(|p| matches!(p, "raw" | "join" | "sql")),
-        other => other.as_member_expression().and_then(prop_name) == Some("empty"),
+/// One of `values`: the value itself when there is one, else a `OneOf`.
+fn one_of(mut values: Vec<Value<'_>>) -> Value<'_> {
+    let mut distinct: Vec<Value<'_>> = Vec::new();
+    for v in values.drain(..) {
+        if !distinct.iter().any(|d| d.same(&v)) {
+            distinct.push(v);
+        }
+    }
+    match distinct.len() {
+        0 => Value::Unknown,
+        1 => distinct.pop().unwrap_or(Value::Unknown),
+        _ => Value::OneOf(Rc::new(distinct)),
     }
 }
 
@@ -3703,7 +3682,7 @@ pub(crate) fn lower_first(name: &str) -> String {
 
 /// An ambient wrapper in the one shape the extractor models: an optional
 /// `if (<store>.getStore()) return work();` (joining a transaction already
-/// open), then `return <client>.$transaction((tx) => <store>.run(tx, work),
+/// open), then `return <client>.<open a transaction>((tx) => <store>.run(tx, work),
 /// options?)`, with `work` the parameter at `work_at`. Gives the `work`
 /// parameter and the `<store>` receivers, which the caller checks are one
 /// `AsyncLocalStorage` and that `work` is never reassigned.
@@ -3712,7 +3691,11 @@ struct Shape<'b, 'a> {
     stores: Vec<&'b IdentifierReference<'a>>,
 }
 
-fn ambient_shape<'b, 'a>(func: &'b Func<'a>, work_at: usize) -> Option<Shape<'b, 'a>> {
+fn ambient_shape<'b, 'a>(
+    func: &'b Func<'a>,
+    work_at: usize,
+    data: &dyn crate::adapter::DataAccess,
+) -> Option<Shape<'b, 'a>> {
     let (params, body) = match func.kind {
         FuncKind::Function(f) => (&f.params, Body::Stmts(&f.body.as_ref()?.statements)),
         FuncKind::Arrow(a) => (&a.params, Body::of_arrow(&a.body)),
@@ -3741,7 +3724,7 @@ fn ambient_shape<'b, 'a>(func: &'b Func<'a>, work_at: usize) -> Option<Shape<'b,
             }
         }
     };
-    stores.push(store_transaction(tx, work)?);
+    stores.push(store_transaction(tx, work, data)?);
     Some(Shape {
         work: id.symbol_id.get(),
         stores,
@@ -3861,16 +3844,18 @@ fn join_store<'b, 'a>(stmt: &'b Statement<'a>, work: &str) -> Option<&'b Identif
     (call.arguments.is_empty() && s.alternate.is_none() && returns_work).then_some(store)
 }
 
-/// `<client>.$transaction((tx) => <store>.run(tx, work), options?)`: the store.
+/// `<client>.<open a transaction>((tx) => <store>.run(tx, work), options?)`,
+/// the opening method being the data-access adapter's: the store.
 fn store_transaction<'b, 'a>(
     e: &'b Expression<'a>,
     work: &str,
+    data: &dyn crate::adapter::DataAccess,
 ) -> Option<&'b IdentifierReference<'a>> {
     let Expression::CallExpression(call) = unwrap_await(e) else {
         return None;
     };
     let member = strip_parens(&call.callee).as_member_expression()?;
-    if prop_name(member) != Some("$transaction")
+    if !prop_name(member).is_some_and(|m| data.opens_transaction(m))
         || call.arguments.is_empty()
         || call.arguments.len() > 2
     {

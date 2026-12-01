@@ -446,33 +446,3 @@ pub(crate) fn const_equal(left: &Value<'_>, right: &Value<'_>, strict: bool) -> 
         _ => return None,
     })
 }
-
-/// A Prisma argument with every `Missing` value as `undefined`: Prisma omits
-/// a field set to `undefined`, and rejects one set to a function or object,
-/// which fails the statement (a failure the model already has).
-pub(crate) fn omit_missing<'a>(v: &Value<'a>) -> Value<'a> {
-    fn has_missing(v: &Value<'_>) -> bool {
-        match v {
-            Value::Missing => true,
-            Value::Object(o) => o.props.iter().any(|(_, v)| has_missing(v)),
-            Value::Array(items) => items.iter().any(has_missing),
-            _ => false,
-        }
-    }
-    if !has_missing(v) {
-        return v.clone();
-    }
-    match v {
-        Value::Missing => Value::Undefined,
-        Value::Object(o) => Value::Object(Rc::new(super::value::Obj {
-            props: o
-                .props
-                .iter()
-                .map(|(k, v)| (k.clone(), omit_missing(v)))
-                .collect(),
-            opaque: o.opaque,
-        })),
-        Value::Array(items) => Value::Array(Rc::new(items.iter().map(omit_missing).collect())),
-        other => other.clone(),
-    }
-}

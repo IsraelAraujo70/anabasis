@@ -430,6 +430,30 @@ neutral domain.
 - Outbox causality and external calls as events (#45, with #22); time and
   leases (#46, done).
 - A baseline of known findings, so CI fails only on new ones (#47).
+- Calls resolved through dependency injection and function values, with a
+  budget (#66). In two steps:
+  - *PR 1, the seams (in progress).* The interpreter knows no stack by
+    name: a `DataAccess` trait with Prisma behind it (every Prisma name
+    under `src/adapter/prisma`), the framework answering "which providers
+    does the container inject for this token into this class" (NestJS
+    from the `@Module` graph: a set, nothing, or "cannot say"), and a value
+    that is a set of alternatives, whose calls become alternatives of the
+    IR. Done when no corpus verdict, trace, not-covered entry or
+    `expected-ir.json` changes (the suite with TLC is green), each trait
+    has a unit test with a fake implementation, and `git grep` finds no
+    Prisma name in `src/extract`.
+  - *PR 2, the resolution.* An inclusion-based points-to analysis with
+    1-CFA and a budget on depth and size for function values (callbacks,
+    constant maps of strategies, factories) and the providers PR 1 leaves
+    to the type (`useValue`, `useFactory`); calls resolve to a set of
+    targets taken as alternatives, and where the budget runs out or the
+    value comes from outside, `havoc` and an `uncovered` entry. Corpus
+    cases 43-order-di-tokens, 44-payment-strategy-map, 45-job-callback;
+    the report counts calls resolved to one target, to several and to
+    `havoc`. Done when the three cases give their verdicts on everystate
+    and TLC, the corpus verdicts do not change, each resolution rule has a
+    test seen failing with the rule mutated, and `tests/unrecognized.rs`
+    has a line for each case that must stay `havoc`.
 - Liveness promises (#26): answered, they are `promise`s on the committed
   row until repairs can be certain ([why](model.md#promises-about-what-happens-later));
   corpus case `41-payment-failed-refunded` kills a run between two

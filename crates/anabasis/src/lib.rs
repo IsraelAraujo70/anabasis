@@ -13,7 +13,7 @@ pub mod baseline;
 pub mod check;
 mod config;
 pub mod conform;
-mod extract;
+pub(crate) mod extract;
 mod git;
 pub mod ir;
 pub mod mermaid;

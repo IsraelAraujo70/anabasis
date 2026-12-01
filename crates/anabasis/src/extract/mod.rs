@@ -1,4 +1,4 @@
-//! TypeScript + Prisma schema in, IR out.
+//! TypeScript + the data model in, IR out.
 //!
 //! The extractor finds the entry points (controller routes, Kafka and BullMQ
 //! handlers, crons) and runs each one symbolically: services and helpers are
@@ -13,13 +13,13 @@
 
 mod escape;
 mod finalize;
-mod interp;
+mod inject;
+pub(crate) mod interp;
 mod lookup;
-mod ops;
-mod prisma;
+pub(crate) mod ops;
 mod sql;
 mod taint;
-mod value;
+pub(crate) mod value;
 mod writes;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -155,12 +155,12 @@ pub(crate) struct Extractor<'p, 'a> {
     pub visited: HashSet<(FileId, u32)>,
     module_values: HashMap<(FileId, SymbolId), Value<'a>>,
     module_pending: HashSet<(FileId, SymbolId)>,
-    fn_taint: HashMap<usize, Option<bool>>,
-    class_taint: HashMap<usize, Option<bool>>,
+    fn_taint: HashMap<(usize, usize), Option<bool>>,
+    class_taint: HashMap<(usize, usize), Option<bool>>,
     /// Functions whose database calls were already counted as reached.
     marked: HashSet<usize>,
-    /// The framework adapter: which methods are entry points.
-    pub(crate) framework: NestJs,
+    /// The framework adapter: entry points and dependency injection.
+    pub(crate) framework: Rc<dyn Framework>,
     /// Properties written in memory anywhere in the project.
     pub writes: writes::WriteSet,
     /// Roots of reads and inputs that code the extractor cannot follow may
@@ -178,6 +178,8 @@ pub(crate) struct Extractor<'p, 'a> {
     keyed: BTreeSet<String>,
     /// Functions whose return value is any value (`cut` in the promises file).
     cuts: HashSet<usize>,
+    /// The dependency-injection modules, read on first use.
+    modules: Option<Rc<adapter::ModuleGraph<'a>>>,
     /// Per entity, `Int` fields not tracked yet that the `where` of a write
     /// changing a tracked field or the status of a promised entity tests.
     pub wanted: BTreeMap<String, BTreeSet<String>>,
@@ -262,13 +264,24 @@ impl Breakable {
 }
 
 pub fn extract(project: &Project<'_>, promises: &Promises) -> Result<Ir, miette::Report> {
+    let framework = Box::new(NestJs::new(project.files.iter().map(|f| f.text)));
+    extract_with(project, promises, framework)
+}
+
+/// [`extract`] with another framework adapter.
+pub(crate) fn extract_with(
+    project: &Project<'_>,
+    promises: &Promises,
+    framework: Box<dyn Framework>,
+) -> Result<Ir, miette::Report> {
+    let framework: Rc<dyn Framework> = Rc::from(framework);
     // An `Int` field a promise does not name, but that the filter of a write
     // changing what it names tests, decides that write: it is tracked too,
     // and so are the writes of it, until the set closes (backward slicing).
     // Extraction is cheap, so it runs again with the wider set.
     let mut extra: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     loop {
-        let (ir, wanted) = extract_with(project, promises, &extra)?;
+        let (ir, wanted) = extract_once(project, promises, &extra, framework.clone())?;
         let mut grew = false;
         for (entity, fields) in wanted {
             let set = extra.entry(entity).or_default();
@@ -284,12 +297,14 @@ pub fn extract(project: &Project<'_>, promises: &Promises) -> Result<Ir, miette:
 
 type Wanted = BTreeMap<String, BTreeSet<String>>;
 
-fn extract_with(
+fn extract_once(
     project: &Project<'_>,
     promises: &Promises,
     extra: &Wanted,
+    framework: Rc<dyn Framework>,
 ) -> Result<(Ir, Wanted), miette::Report> {
     let mut ex = Extractor::new(project, promises, extra);
+    ex.framework = framework;
     ex.resolve_cuts(&promises.cuts)?;
     ex.resolve_links(promises)?;
     let mut processes = Vec::new();
@@ -448,7 +463,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let generated = model
                 .unique_fields()
                 .filter(|f| match f.default.as_deref() {
-                    Some(d) => generated_default(d),
+                    Some(d) => p.data.generated_default(d),
                     None => !f.optional,
                 })
                 .map(|f| f.name.clone())
@@ -574,7 +589,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             fn_taint: HashMap::new(),
             class_taint: HashMap::new(),
             marked: HashSet::new(),
-            framework: NestJs::new(p.files.iter().map(|f| f.text)),
+            framework: Rc::new(NestJs::new(p.files.iter().map(|f| f.text))),
             writes: writes::WriteSet::of(p),
             dirty: HashSet::new(),
             pure: 0,
@@ -582,6 +597,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             track_times,
             keyed,
             cuts: HashSet::new(),
+            modules: None,
             wanted: BTreeMap::new(),
             answers: HashMap::new(),
             callbacks: HashMap::new(),
@@ -610,7 +626,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn entities_ir(&mut self) -> Vec<ir::Entity> {
         let schema = &self.p.schema;
         let rel = &self.p.schema_rel;
-        let loc = |pos: crate::adapter::prisma::schema::Pos| Loc {
+        let loc = |pos: crate::adapter::Pos| Loc {
             file: rel.clone(),
             line: pos.line,
             column: pos.column,
@@ -787,7 +803,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// The decorators the framework adapter can see: each one imported by
     /// name from a package (others are left out).
-    fn decorators(
+    pub(crate) fn decorators(
         &self,
         file: FileId,
         decorators: &'a [Decorator<'a>],
@@ -849,6 +865,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let this = Value::Instance(Rc::new(Instance {
             class,
             fields: None,
+            container: true,
         }));
         self.frames = vec![Frame {
             file: home.file,
@@ -1506,9 +1523,8 @@ pub(crate) fn method_start(p: &Project<'_>, file: FileId, method: &MethodDefinit
     u32::try_from(i).unwrap_or(method.span.start)
 }
 
-/// A `@default(...)` whose value Prisma or the database draws at random when
-/// the row is created, so nobody can know it before. `autoincrement()` and
-/// `sequence()` are not: the next number can be guessed.
+/// Makes unknown the key of each lock on a parent row whose key field some
+/// write moves: the lock no longer names one parent.
 fn drop_moved_parent_locks(ops: &mut [ir::Op], ex: &Extractor<'_, '_>) {
     for op in ops {
         match op {
@@ -1546,6 +1562,8 @@ fn drop_moved_parent_locks(ops: &mut [ir::Op], ex: &Extractor<'_, '_>) {
     }
 }
 
+/// Keeps in each write's `sets` only the fields the entity sets after it is
+/// created.
 fn keep_set_later(ops: &mut [ir::Op], ents: &[EntityInfo]) {
     for op in ops {
         match op {
@@ -1568,10 +1586,4 @@ fn keep_set_later(ops: &mut [ir::Op], ents: &[EntityInfo]) {
             _ => {}
         }
     }
-}
-
-fn generated_default(default: &str) -> bool {
-    ["uuid", "cuid", "nanoid", "ulid"]
-        .iter()
-        .any(|f| default.starts_with(&format!("{f}(")))
 }

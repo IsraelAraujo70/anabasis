@@ -4,9 +4,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::ops::{
-    BindId, ICond, IKey, IKeyPart, IOp, IRow, IUpdate, IVal, Name, Root, Site, val_binds,
+    BindId, Filter, ICond, IKey, IKeyPart, IOp, IRow, IUpdate, IVal, Name, Root, Site, val_binds,
 };
-use super::prisma::Filter;
 use super::{BindInfo, BindKind, EntityInfo};
 use crate::ir::{self, Cond, Key, KeyPart, Lock, Op, Row, Update, Val};
 
