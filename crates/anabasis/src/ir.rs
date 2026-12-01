@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,6 +86,10 @@ pub struct Entity {
     /// these numeric fields are in the IR.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<NumField>,
+    /// The time fields some lease names, in schema order: each holds an
+    /// instant the clock gave, or none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub times: Vec<NumField>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -526,6 +530,14 @@ pub enum Cond {
         op: CmpOp,
         right: Val,
     },
+    /// At least `ms` milliseconds have passed since the instant `stamp` (a
+    /// time field of a read) holds, by the clock read where the test runs.
+    /// A stamp that holds none, or a read that found no row, counts as
+    /// long ago: the test holds.
+    Elapsed {
+        stamp: String,
+        ms: i64,
+    },
     /// An answer of a provider or the outcome input of a callback is in /
     /// not in `outcomes`; `None` is no answer.
     Outcome {
@@ -556,6 +568,10 @@ enum CondRepr {
     },
     Cmp {
         cmp: (Val, CmpOp, Val),
+    },
+    Elapsed {
+        elapsed: String,
+        ms: i64,
     },
     OutcomeIn {
         outcome: String,
@@ -601,6 +617,7 @@ impl From<Cond> for CondRepr {
             Cond::Cmp { left, op, right } => CondRepr::Cmp {
                 cmp: (left, op, right),
             },
+            Cond::Elapsed { stamp, ms } => CondRepr::Elapsed { elapsed: stamp, ms },
             Cond::Outcome {
                 value,
                 negated: false,
@@ -650,6 +667,7 @@ impl TryFrom<CondRepr> for Cond {
             CondRepr::Cmp {
                 cmp: (left, op, right),
             } => Cond::Cmp { left, op, right },
+            CondRepr::Elapsed { elapsed, ms } => Cond::Elapsed { stamp: elapsed, ms },
             CondRepr::OutcomeIn { outcome, outcomes } => Cond::Outcome {
                 value: outcome,
                 negated: false,
@@ -754,6 +772,38 @@ pub enum Val {
     Minus {
         minus: Box<[Val; 2]>,
     },
+    /// For a time field: the instant the clock gives when the statement
+    /// runs (`{"now": true}`).
+    Now(Now),
+    /// For a time field: no instant (`null`).
+    Null,
+}
+
+/// The marker of [`Val::Now`]: serialized as `{"now": true}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Now;
+
+impl Serialize for Now {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(1))?;
+        map.serialize_entry("now", &true)?;
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Now {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Repr {
+            now: bool,
+        }
+        match Repr::deserialize(d)? {
+            Repr { now: true } => Ok(Now),
+            Repr { now: false } => Err(serde::de::Error::custom("`now` is always true")),
+        }
+    }
 }
 
 /// An exact decimal literal that is not an integer: digits with one `.`,
@@ -974,12 +1024,116 @@ pub struct FieldCmp {
 /// A promise from `anabasis.promises.ts`: what must hold for every row of
 /// `entity`, at every moment.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "UserPromiseRepr", into = "UserPromiseRepr")]
 pub struct UserPromise {
     pub name: String,
     pub entity: String,
     pub at: Loc,
-    pub holds: Expr,
+    pub rule: Rule,
+}
+
+/// What a user promise asks.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Rule {
+    /// `holds` must be true of every committed row, at every moment.
+    Holds(Expr),
+    /// One of the two promises of a lease.
+    Lease(Lease),
+}
+
+impl UserPromise {
+    /// Every field the promise is about: those `holds` names, or the
+    /// lease's time field.
+    pub fn fields(&self, out: &mut std::collections::BTreeSet<String>) {
+        match &self.rule {
+            Rule::Holds(e) => e.fields(out),
+            Rule::Lease(l) => {
+                out.insert(l.field.clone());
+            }
+        }
+    }
+}
+
+/// A lease (`lease<Row>(name, r => r.takenAt, ms)`): a run that writes the
+/// clock into `field` owns the row for `ms` milliseconds, or until another
+/// run writes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lease {
+    pub field: String,
+    pub ms: i64,
+    pub kind: LeaseKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseKind {
+    /// A run takes a row another run holds only once that lease ran out.
+    AfterExpiry,
+    /// A run whose lease another run took writes the row no more.
+    Fenced,
+}
+
+impl LeaseKind {
+    pub const ALL: [LeaseKind; 2] = [LeaseKind::AfterExpiry, LeaseKind::Fenced];
+
+    /// The suffix of the promise's name: `job-lease/after-expiry`.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            LeaseKind::AfterExpiry => "after-expiry",
+            LeaseKind::Fenced => "fenced",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserPromiseRepr {
+    name: String,
+    entity: String,
+    at: Loc,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    holds: Option<Expr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease: Option<Lease>,
+}
+
+impl From<UserPromise> for UserPromiseRepr {
+    fn from(p: UserPromise) -> Self {
+        let (holds, lease) = match p.rule {
+            Rule::Holds(e) => (Some(e), None),
+            Rule::Lease(l) => (None, Some(l)),
+        };
+        UserPromiseRepr {
+            name: p.name,
+            entity: p.entity,
+            at: p.at,
+            holds,
+            lease,
+        }
+    }
+}
+
+impl TryFrom<UserPromiseRepr> for UserPromise {
+    type Error = String;
+    fn try_from(r: UserPromiseRepr) -> Result<Self, String> {
+        let rule = match (r.holds, r.lease) {
+            (Some(e), None) => Rule::Holds(e),
+            (None, Some(l)) => Rule::Lease(l),
+            _ => {
+                return Err(format!(
+                    "promise {}: give exactly one of `holds` and `lease`",
+                    r.name
+                ));
+            }
+        };
+        Ok(UserPromise {
+            name: r.name,
+            entity: r.entity,
+            at: r.at,
+            rule,
+        })
+    }
 }
 
 /// A promise's expression: comparisons of the row's fields and literals.

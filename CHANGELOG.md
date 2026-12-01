@@ -1,7 +1,7 @@
 # Changelog
 
-What changed in anabasis, newest first. Nothing is released yet: every
-entry below is on `main`, grouped by milestone, with its pull request. The
+What changed in anabasis, newest first, grouped by milestone, with its pull
+request. The
 output formats and their versions are in [`docs/formats.md`](docs/formats.md);
 a change to a format's version is always listed here, under **Formats**.
 
@@ -11,11 +11,11 @@ a change to a format's version is always listed here, under **Formats**.
 
 **Formats**
 
-- IR **v6**: an entry of `fields` may be a decimal, `{"name", "at",
+- IR **v7**: an entry of `fields` may be a decimal, `{"name", "at",
   "type": "decimal", "scale"}`, and a value or a promise term may be a
   decimal literal, `{"dec": "10.5"}`, exact, or a sum or difference,
   `{"plus": [a, b]}` / `{"minus": [a, b]}`. See
-  [`ir.md`](docs/ir.md#what-changed-from-v5-and-why).
+  [`ir.md`](docs/ir.md#what-changed-from-v6-and-why).
 
 **Added**
 
@@ -24,6 +24,34 @@ a change to a format's version is always listed here, under **Formats**.
   `new Prisma.Decimal(x)` in the code; conform reads decimals exactly and
   counts in the coarsest unit the trace allows; corpus case
   `27-wallet-decimal`.
+
+### v1.x, time and leases (#46)
+
+**Formats**
+
+- IR **v6** (on top of #22's v5): an entity lists the time fields a lease names (`times`); a
+  `create` or `write` sets one to the clock (`{"now": true}`) or to no
+  instant (`null`); a condition `{"elapsed": "<read>.<field>", "ms": n}`
+  tests whether `n` milliseconds passed since the instant a read saw; a
+  user promise holds either `holds` or `lease` (`field`, `ms`, `kind`:
+  `after_expiry` or `fenced`). `fields` also lists every required integer
+  of an entity a lease names. See
+  [`ir.md`](docs/ir.md#what-changed-from-v5-and-why).
+
+**Added**
+
+- `lease<Row>(name, (r) => r.takenAt, ms)` in `anabasis.promises.ts`: the
+  promises `<name>/after-expiry` (a run takes a row another run holds only
+  once its lease ran out) and `<name>/fenced` (a run whose lease another
+  run took writes the row no more), checked on an abstract clock that only
+  moves forward. Corpus case `40-job-lease`.
+
+## 0.7.0
+
+First published release: prebuilt binaries on GitHub Releases, `cargo install
+anabasis`, and `npm install anabasis`. Everything below this heading up to
+the first milestone is in it. 0.x: the formats are versioned, but the
+command line may still change before 1.0.
 
 ### v1.x, refinement (#24)
 

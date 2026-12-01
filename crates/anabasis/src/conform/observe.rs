@@ -517,14 +517,21 @@ fn seen(
         Some(PRESENT.to_owned())
     };
     let mut off_grid = false;
-    let n = if model.nums.is_empty() {
+    // A lease's time field holds a level no trace shows: not observed.
+    let observed: Vec<&String> = model
+        .nums
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| model.lease.as_ref().is_none_or(|l| l.field != *i))
+        .map(|(_, f)| f)
+        .collect();
+    let n = if observed.is_empty() {
         None
     } else {
-        model
-            .nums
+        observed
             .iter()
             .map(|f| {
-                let units = match row.get(f)? {
+                let units = match row.get(f.as_str())? {
                     // A nullable field holding null: no value observed.
                     Value::Null => return None,
                     Value::Number(x) => x.as_i64().and_then(|x| model.unit().int(x)),
@@ -542,7 +549,7 @@ fn seen(
                 if units.is_none() {
                     off_grid = true;
                 }
-                units.map(|x| (f.clone(), x))
+                units.map(|x| ((*f).clone(), x))
             })
             .collect()
     };
@@ -740,6 +747,15 @@ fn touches(q: &Query, model: &Model, entity: &str, ir: &Ir, database: &dyn Datab
         None => changes(q, ir, database),
         Some(m) if m != entity => false,
         Some(_) => match q.op.as_str() {
+            // A fenced lease's model has a step for every write of the row.
+            op if prisma::is_update(op)
+                && model
+                    .lease
+                    .as_ref()
+                    .is_some_and(|l| l.kind == crate::ir::LeaseKind::Fenced) =>
+            {
+                true
+            }
             op if prisma::is_update(op) => {
                 let status = model
                     .promise

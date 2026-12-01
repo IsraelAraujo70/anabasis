@@ -365,7 +365,10 @@ fn check_row(
             step: g,
         };
         let fits = match target {
-            Target::Promise(p) => model::promise_fits(&p.holds, unit),
+            Target::Promise(p) => match &p.rule {
+                crate::ir::Rule::Holds(holds) => model::promise_fits(holds, unit),
+                crate::ir::Rule::Lease(_) => true,
+            },
             Target::Status => true,
         };
         if g > 1 && fits {

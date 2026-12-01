@@ -62,6 +62,9 @@ pub struct FieldDef {
     /// on Postgres is `Decimal(65, 30)`. `None` for any other type, and for
     /// `@db.Decimal` with no arguments: a `numeric` that keeps every place.
     pub scale: Option<u32>,
+    /// `@updatedAt`: the client sets it to the clock on every create and
+    /// update that does not set it.
+    pub updated_at: bool,
 }
 
 impl Schema {
@@ -245,12 +248,14 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
         default: None,
         column: name.into(),
         scale: (ty == "Decimal").then_some(30),
+        updated_at: false,
     };
     for (attr, args) in attributes(rest) {
         match attr {
             "id" => field.id = true,
             "unique" => field.unique = true,
             "default" => field.default = args.map(|a| a.trim().to_owned()),
+            "updatedAt" => field.updated_at = true,
             "map" => {
                 if let Some(column) = args.and_then(|a| unquote(a.trim())) {
                     field.column = column;

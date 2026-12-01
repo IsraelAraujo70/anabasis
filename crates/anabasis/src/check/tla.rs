@@ -12,13 +12,14 @@
 //! driver adds it to `Seen` (a module of its own) and runs again until a run
 //! finds nothing new. See `docs/model.md`.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use super::model::{
     ABSENT, Action, FieldKind, Heard, KNOWN, Micro, Model, NExpr, NO_ROW, NOT_YET, NOTHING,
-    NUpdate, OTHER_OUTCOME, Outcome, PCond, Proc, StmtKind, UNKNOWN, Vals,
+    NUpdate, OTHER_OUTCOME, Outcome, PCond, Proc, Stamp, StmtKind, TOOK, UNKNOWN, Vals,
 };
-use crate::ir::{CmpOp, Expr, Term};
+use crate::ir::{CmpOp, Expr, LeaseKind, Term};
 
 pub const INVARIANT: &str = "NoEvent";
 /// The `from` of a `promise` event that only an uncommitted value outside the
@@ -188,11 +189,36 @@ fn shared_vars(model: &Model) -> Vec<&'static str> {
     if model.has_born {
         vars.push("born");
     }
+    if model.lease.is_some() {
+        vars.push("holder");
+        if model.has_tx {
+            vars.push("cholder");
+        }
+    }
     if has_did(model) {
         vars.push("did");
     }
     vars.push("event");
     vars
+}
+
+/// The numeric record `vals` as `conform` observes it: without the lease's
+/// time field, whose level no trace shows. `None` when nothing is left.
+fn observed(model: &Model, vals: &str) -> Option<String> {
+    match &model.lease {
+        None if has_vals(model) => Some(vals.to_owned()),
+        None => None,
+        Some(l) => {
+            let fields: Vec<String> = model
+                .nums
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != l.field)
+                .map(|(_, f)| format!("{f} |-> {vals}.{f}"))
+                .collect();
+            (!fields.is_empty()).then(|| format!("[{}]", fields.join(", ")))
+        }
+    }
 }
 
 fn proc_var(proc: &Proc) -> String {
@@ -213,6 +239,7 @@ fn default_of(kind: FieldKind) -> String {
         FieldKind::Listed => string(NO_ROW),
         FieldKind::Known => "States".into(),
         FieldKind::Num | FieldKind::Input => "0".into(),
+        FieldKind::Took => "FALSE".into(),
         FieldKind::Outcome => string(NOTHING),
     }
 }
@@ -370,6 +397,12 @@ fn spec_with(model: &Model, observe: bool) -> String {
     let terminal: Vec<&String> = model.terminal.iter().collect();
     let _ = writeln!(out, "Terminal == {}", set(&terminal));
     let _ = writeln!(out, "NONE == <<0, 0>>");
+    if model.lease.is_some() {
+        let _ = writeln!(
+            out,
+            "\\* The lease's holder when it is no run alive: a run that ended, or code the extractor cannot follow.\nGONE == <<0, 1>>"
+        );
+    }
     let runs: Vec<String> = (1..=model.instances).map(|i| i.to_string()).collect();
     let _ = writeln!(out, "Runs == {{{}}}", runs.join(", "));
     if model.has_inputs || has_vals(model) {
@@ -467,7 +500,9 @@ fn spec_with(model: &Model, observe: bool) -> String {
         out,
         "ReachEv(to) == IF to \\in States THEN New(Ev(\"reach\", \"-\", \"-\", to)) ELSE {{}}"
     );
-    if let Some(promise) = &model.promise {
+    if let Some(promise) = &model.promise
+        && let Some(holds) = &promise.holds
+    {
         let params = row_args(model, "hst", "hv", "hd");
         let before = row_args(model, "ps0", "pv0", "pd0");
         let after = row_args(model, "ps1", "pv1", "pd1");
@@ -476,32 +511,32 @@ fn spec_with(model: &Model, observe: bool) -> String {
             "\\* The promise `{}`, on a row that exists.\nHolds({params}) == hst = {} \\/ {}",
             promise.name,
             string(ABSENT),
-            expr(model, &promise.holds, "hst", "hv", "hd")
+            expr(model, holds, "hst", "hv", "hd")
         );
         let (h0, h1) = (format!("Holds({before})"), format!("Holds({after})"));
         let _ = writeln!(
             out,
             "\\* A step that leaves the committed row breaking the promise.\nPromEv({before}, {after}, at) == IF {h0} /\\ ~{h1} THEN New(Ev(\"promise\", at, \"-\", \"-\")) ELSE {{}}"
         );
-        if has_vals(model) {
+        if has_vals(model) && model.has_tx {
+            // Kept apart from `promise` events with `from` = `uncommitted`:
+            // a refinement may follow the run to what it does next.
             let _ = writeln!(
                 out,
-                "\\* A value computed outside the range: reported, and not followed further.\nBoundEv(n, at) == IF n \\in {fol} THEN {{}} ELSE New(Ev(\"bound\", at, \"-\", \"-\"))\nInRange(v) == \\A f \\in DOMAIN v : v[f] \\in {fol}",
-                fol = if model.decimal {
-                    "(Followed \\cup {NaN})"
-                } else {
-                    "Followed"
-                }
+                "\\* An uncommitted value outside the range that breaks the promise: the run may commit it as it is.\nUncommittedEv({before}, {after}, at) == IF {h0} /\\ ~{h1} THEN New(Ev(\"promise\", at, \"{UNCOMMITTED}\", \"-\")) ELSE {{}}"
             );
-            if model.has_tx {
-                // Kept apart from `promise` events with `from` = `uncommitted`:
-                // a refinement may follow the run to what it does next.
-                let _ = writeln!(
-                    out,
-                    "\\* An uncommitted value outside the range that breaks the promise: the run may commit it as it is.\nUncommittedEv({before}, {after}, at) == IF {h0} /\\ ~{h1} THEN New(Ev(\"promise\", at, \"{UNCOMMITTED}\", \"-\")) ELSE {{}}"
-                );
-            }
         }
+    }
+    if model.promise.is_some() && has_vals(model) {
+        let _ = writeln!(
+            out,
+            "\\* A value computed outside the range: reported, and not followed further.\nBoundEv(n, at) == IF n \\in {fol} THEN {{}} ELSE New(Ev(\"bound\", at, \"-\", \"-\"))\nInRange(v) == \\A f \\in DOMAIN v : v[f] \\in {fol}",
+            fol = if model.decimal {
+                "(Followed \\cup {NaN})"
+            } else {
+                "Followed"
+            }
+        );
     }
     out.push('\n');
     for proc in &model.procs {
@@ -559,8 +594,20 @@ fn spec_with(model: &Model, observe: bool) -> String {
         }
     }
     // A row nothing creates starts as anything that keeps the promise.
-    if model.promise.is_some() && !model.starts_absent && !observe {
+    if model.promise.as_ref().is_some_and(|p| p.holds.is_some()) && !model.starts_absent && !observe
+    {
         init.push(holds(model, "status", "vals", "did"));
+    }
+    // A row made outside the code may be held by anyone.
+    if model.lease.is_some() {
+        if model.starts_absent && !observe {
+            init.push("holder = NONE".into());
+        } else {
+            init.push("holder \\in {NONE, GONE}".into());
+        }
+        if model.has_tx {
+            init.push("cholder = holder".into());
+        }
     }
     if model.has_tx {
         init.push("committed = status".into());
@@ -592,7 +639,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
     }
     init.push("event = {}".into());
     if observe {
-        let n = if has_vals(model) { ", n |-> vals" } else { "" };
+        let n = observed(model, "vals").map_or(String::new(), |v| format!(", n |-> {v}"));
         init.push(format!(
             "step = [p |-> 0, k |-> 0, a |-> 0, t |-> \"\", s |-> \"\", o |-> \"\", v |-> \"-\"{n}]"
         ));
@@ -726,6 +773,12 @@ struct Ssa {
     /// What the statement saw or left: the status and the numeric record.
     seen: Option<(String, String)>,
     outcome: Option<Outcome>,
+    /// The lease's holder, as the row-lock holder sees it and committed.
+    hd: String,
+    chd: String,
+    /// Local fields a read of this step set: a wait tested on them is tested
+    /// on the clock of the read.
+    fresh: BTreeSet<String>,
 }
 
 impl Ssa {
@@ -880,6 +933,21 @@ fn hits<'e>(left: &'e NExpr, right: &'e NExpr) -> Vec<&'e str> {
 fn can_be(cond: &PCond, value: bool, l: &str, nums: &str) -> String {
     match cond {
         PCond::Opaque => "TRUE".into(),
+        // The level was brought to the clock of the test (see `Micro::Branch`).
+        PCond::Elapsed { hit, level, need } => {
+            let h = format!("{l}.{hit}");
+            let passed = format!("{l}.{level} >= {need}");
+            if value {
+                // A read that found no row holds no stamp: long ago.
+                format!("({h} \\in {} \\/ {passed})", set(&[UNKNOWN, NO_ROW]))
+            } else {
+                format!(
+                    "({h} = {} \\/ ({h} # {} /\\ ~({passed})))",
+                    string(UNKNOWN),
+                    string(NO_ROW)
+                )
+            }
+        }
         PCond::Status {
             field,
             negated,
@@ -980,6 +1048,9 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         nums: nums_set(model),
         seen: None,
         outcome: None,
+        hd: "holder".into(),
+        chd: "cholder".into(),
+        fresh: BTreeSet::new(),
     };
     let all_states = |list: &[String]| list.len() == model.states.len();
     for m in &action.micro {
@@ -990,6 +1061,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                 narrows,
                 ..
             } => {
+                waits(model, cond, &mut s);
                 s.guard(can_be(cond, *value, &s.l, s.nums));
                 for (field, states) in narrows {
                     let l = s.l.clone();
@@ -1044,6 +1116,14 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                         s.vals = s.bind("vs", format!("IF {rl} = me THEN {cvs} ELSE {vs}"));
                     }
                 }
+                if model.lease.is_some() {
+                    let (hd, chd) = (s.hd.clone(), s.chd.clone());
+                    if *commit {
+                        s.chd = s.bind("ch", format!("IF {rl} = me THEN {hd} ELSE {chd}"));
+                    } else {
+                        s.hd = s.bind("hd", format!("IF {rl} = me THEN {chd} ELSE {hd}"));
+                    }
+                }
                 s.rl = s.bind("rl", format!("IF {rl} = me THEN NONE ELSE {rl}"));
                 if !model.keys.is_empty() {
                     let adv = s.adv.clone();
@@ -1084,8 +1164,17 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
             Micro::Throw => {}
         }
     }
+    // A run that ends while holding the lease leaves it to nobody alive.
+    if model.lease.is_some() && action.to.is_none() {
+        let hd = s.hd.clone();
+        s.hd = s.bind("hd", format!("IF {hd} = me THEN GONE ELSE {hd}"));
+        if model.has_tx {
+            let chd = s.chd.clone();
+            s.chd = s.bind("ch", format!("IF {chd} = me THEN GONE ELSE {chd}"));
+        }
+    }
     // A user promise is checked on the committed row, after the step.
-    if model.promise.is_some() {
+    if model.promise.as_ref().is_some_and(|p| p.holds.is_some()) {
         let at = string(&stmt.at.to_string());
         let (before, after) = if model.has_tx {
             (
@@ -1161,6 +1250,12 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
     if model.has_born {
         finals.push(format!("born' = {}", s.born));
     }
+    if model.lease.is_some() {
+        finals.push(format!("holder' = {}", s.hd));
+        if model.has_tx {
+            finals.push(format!("cholder' = {}", s.chd));
+        }
+    }
     if has_did(model) {
         finals.push("did' = did".into());
     }
@@ -1170,11 +1265,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
             .seen
             .clone()
             .unwrap_or_else(|| (string("-"), s.vals.clone()));
-        let n = if has_vals(model) {
-            format!(", n |-> {n}")
-        } else {
-            String::new()
-        };
+        let n = observed(model, &n).map_or(String::new(), |n| format!(", n |-> {n}"));
         finals.push(format!(
             "step' = [p |-> {}, k |-> k, a |-> {}, t |-> {}, s |-> {}, o |-> {}, v |-> {v}{n}]",
             proc.pid,
@@ -1276,6 +1367,128 @@ fn target(s: &mut Ssa, vals: &Vals, from: &str) -> String {
     }
 }
 
+/// Time passes between the statement of a step and a test of a wait: each
+/// stamp level the test reads grows to the clock it reads. A stamp the read
+/// of this same step took is the one the row it read still holds, which
+/// grows with it; one read in an earlier step grows alone (the row may hold
+/// another stamp by now).
+fn waits(model: &Model, cond: &PCond, s: &mut Ssa) {
+    fn levels<'c>(c: &'c PCond, out: &mut Vec<&'c str>) {
+        match c {
+            PCond::Elapsed { level, .. } => {
+                if !out.contains(&level.as_str()) {
+                    out.push(level);
+                }
+            }
+            PCond::Not(c) => levels(c, out),
+            PCond::And(cs) | PCond::Or(cs) => cs.iter().for_each(|c| levels(c, out)),
+            _ => {}
+        }
+    }
+    let Some(lease) = &model.lease else { return };
+    let mut found = Vec::new();
+    levels(cond, &mut found);
+    let f = &model.nums[lease.field];
+    for level in found {
+        let old = format!("{}.{level}", s.l);
+        let x = s.choose("x", "Values");
+        s.guard(format!(
+            "({x} = {old} \\/ ({old} < {x} /\\ {x} <= {}))",
+            lease.max
+        ));
+        s.set_local(&[(level.to_owned(), x.clone())]);
+        if s.fresh.contains(level) {
+            let grow = |v: &str| format!("[{v} EXCEPT !.{f} = IF @ >= {x} THEN @ ELSE {x}]");
+            if model.has_tx {
+                // The read saw the committed row, unless this run holds it.
+                let (vs, cvs, rl) = (s.vals.clone(), s.cvals.clone(), s.rl.clone());
+                s.vals = s.bind(
+                    "vs",
+                    format!("IF {rl} \\in {{NONE, me}} THEN {} ELSE {vs}", grow(&vs)),
+                );
+                s.cvals = s.bind("cv", format!("IF {rl} = me THEN {cvs} ELSE {}", grow(&cvs)));
+            } else {
+                let vs = s.vals.clone();
+                s.vals = s.bind("vs", grow(&vs));
+            }
+        }
+    }
+}
+
+/// What a create or write that hit the row does to the lease: writing the
+/// clock takes it, `null` frees it, anything else leaves it to some other run.
+///
+/// `any` is the holder an unreadable value leaves: any run, this one
+/// included (an instant the extractor cannot read may be the clock).
+fn take(model: &Model, proc: &Proc, stamp: Stamp, any: Option<&str>, in_tx: bool, s: &mut Ssa) {
+    if model.lease.is_none() {
+        return;
+    }
+    s.hd = match stamp {
+        Stamp::Now => "me",
+        Stamp::Null => "NONE",
+        Stamp::Any => any.expect("a holder chosen for an unreadable value"),
+    }
+    .into();
+    if !in_tx && model.has_tx {
+        s.chd = s.hd.clone();
+    }
+    if has_field(proc, TOOK) {
+        match stamp {
+            Stamp::Now => s.set_local(&[(TOOK.into(), "TRUE".into())]),
+            Stamp::Any => {
+                let took = format!("{}.{TOOK} \\/ {} = me", s.l, s.hd);
+                s.set_local(&[(TOOK.into(), took)]);
+            }
+            Stamp::Null => {}
+        }
+    }
+}
+
+/// Whether a write of `stamp` takes the lease for this run: the clock does,
+/// an unreadable value does when the holder chosen for it is this run.
+fn takes(model: &Model, stamp: Option<Stamp>, s: &mut Ssa) -> (Option<String>, Option<String>) {
+    if model.lease.is_none() {
+        return (None, None);
+    }
+    match stamp {
+        Some(Stamp::Now) => (Some("TRUE".into()), None),
+        Some(Stamp::Any) => {
+            let h = s.choose("h", "{me, NONE, GONE}");
+            (Some(format!("{h} = me")), Some(h))
+        }
+        _ => (None, None),
+    }
+}
+
+/// The lease's events at a step that changes the row: `takes` says whether
+/// it takes the lease, `old` is the level of the stamp it overwrites.
+fn lease_events(model: &Model, proc: &Proc, takes: Option<&str>, old: &str, at: &str, s: &mut Ssa) {
+    let Some(lease) = &model.lease else { return };
+    let hd = s.hd.clone();
+    let cond = match lease.kind {
+        // Taking a lease another run holds and that has not run out.
+        LeaseKind::AfterExpiry => takes.map(|t| {
+            format!(
+                "{t} /\\ {hd} \\notin {{NONE, me}} /\\ {old} < {}",
+                lease.need
+            )
+        }),
+        // Writing the row after another run took the lease.
+        LeaseKind::Fenced if has_field(proc, TOOK) => Some(format!("{}.{TOOK} /\\ {hd} # me", s.l)),
+        LeaseKind::Fenced => None,
+    };
+    if let Some(cond) = cond {
+        s.ev = s.bind(
+            "ev",
+            format!(
+                "{} \\cup (IF {cond} THEN New(Ev(\"promise\", {at}, \"-\", \"-\")) ELSE {{}})",
+                s.ev
+            ),
+        );
+    }
+}
+
 /// The record of numeric fields after `updates` on `base`; each new value
 /// outside the range records a `bound` event at `at`.
 fn updated(
@@ -1308,7 +1521,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
     }
     s.outcome = Some(outcome);
     match (&stmt.kind, outcome) {
-        (StmtKind::Create { status, set }, Outcome::Hit) => {
+        (StmtKind::Create { status, set, stamp }, Outcome::Hit) => {
             let v = s.view(model);
             s.guard(format!("{v} = {}", string(ABSENT)));
             if model.has_tx {
@@ -1334,6 +1547,10 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             if model.promise.is_none() {
                 s.ev = s.bind("ev", format!("{} \\cup ReachEv({t})", s.ev));
             }
+            if let Some(stamp) = stamp {
+                let (_, any) = takes(model, Some(*stamp), s);
+                take(model, proc, *stamp, any.as_deref(), stmt.in_tx, s);
+            }
             s.seen = Some((t, s.vals.clone()));
         }
         (
@@ -1355,6 +1572,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 let vv = s.bind("vv", s.view_vals(model));
                 for (i, f) in nums {
                     updates.push((f.clone(), format!("{vv}.{}", model.nums[*i])));
+                    s.fresh.insert(f.clone());
                 }
                 vv
             } else {
@@ -1395,6 +1613,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 matches,
                 to,
                 set: changes,
+                stamp,
                 ..
             },
             Outcome::Hit,
@@ -1416,6 +1635,11 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             }
             let t = target(s, to, &from);
             s.st = t.clone();
+            let (taking, any) = takes(model, *stamp, s);
+            if let Some(lease) = &model.lease {
+                let old = format!("{vv}.{}", model.nums[lease.field]);
+                lease_events(model, proc, taking.as_deref(), &old, &at, s);
+            }
             if has_vals(model) {
                 let mut updates = Vec::new();
                 for (i, u) in changes {
@@ -1437,6 +1661,9 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 if has_vals(model) {
                     s.cvals = s.vals.clone();
                 }
+            }
+            if let Some(stamp) = stamp {
+                take(model, proc, *stamp, any.as_deref(), stmt.in_tx, s);
             }
             if model.promise.is_none() {
                 let stale = format!("{from} \\notin {}.{KNOWN}", s.l);
@@ -1485,6 +1712,21 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             s.adv = s.bind("adv", format!("[{} EXCEPT !.{f} = me]", s.adv));
         }
         (StmtKind::Havoc, Outcome::Changed) => {
+            // Code the extractor cannot follow may write any instant, the
+            // clock included, and so take the lease for this run.
+            let havoc_holder = match &model.lease {
+                Some(lease) => {
+                    let h = s.choose("h", "{me, NONE, GONE}");
+                    let old = format!("{}.{}", s.view_vals(model), model.nums[lease.field]);
+                    lease_events(model, proc, Some(&format!("{h} = me")), &old, &at, s);
+                    if has_field(proc, TOOK) {
+                        let took = format!("{}.{TOOK} \\/ {h} = me", s.l);
+                        s.set_local(&[(TOOK.into(), took)]);
+                    }
+                    Some(h)
+                }
+                None => None,
+            };
             let v = s.choose("t", &format!("States \\cup {{{}}}", string(ABSENT)));
             let nv = if has_vals(model) {
                 let fields: Vec<String> = model
@@ -1512,7 +1754,16 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                     s.cvals = s.bind("cv", format!("IF {inner} THEN {cvs} ELSE {nv}"));
                 }
                 s.rl = s.bind("rl", format!("IF {inner} THEN me ELSE {rl}"));
+                if let Some(h) = &havoc_holder {
+                    let chd = s.chd.clone();
+                    s.hd = h.clone();
+                    s.chd = s.bind("ch", format!("IF {inner} THEN {chd} ELSE {h}"));
+                }
             } else {
+                if let Some(h) = &havoc_holder {
+                    s.hd = h.clone();
+                    s.chd = h.clone();
+                }
                 if model.has_tx {
                     s.guard(format!("{} = NONE", s.rl));
                     s.cm = v.clone();

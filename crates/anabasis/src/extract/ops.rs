@@ -47,7 +47,8 @@ impl Name {
     }
 }
 
-/// An integer as the extractor knows it.
+/// An integer as the extractor knows it, or, for a time field, the clock
+/// or no instant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IVal {
     Int(i64),
@@ -59,6 +60,10 @@ pub enum IVal {
     /// `a - b`, exact (never with `Unknown` inside).
     Minus(Box<[IVal; 2]>),
     Unknown,
+    /// The instant the clock gives when the statement runs.
+    Now,
+    /// No instant (`null`).
+    Null,
 }
 
 impl IVal {
@@ -112,6 +117,12 @@ pub enum ICond {
         states: Vec<String>,
     },
     Matched(BindId),
+    /// At least `ms` milliseconds passed since the instant a time field of a
+    /// read holds (`stamp`), by a clock read after the last statement.
+    Elapsed {
+        stamp: Name,
+        ms: i64,
+    },
     /// Two integers compare so; never `IVal::Unknown`.
     Cmp {
         left: IVal,
@@ -139,8 +150,8 @@ impl ICond {
         match self {
             ICond::Opaque => {}
             ICond::Status { bind, .. } | ICond::Matched(bind) => out.push(*bind),
-            ICond::Outcome { value, .. } => {
-                if let Root::Bind(b) = value.root {
+            ICond::Elapsed { stamp: name, .. } | ICond::Outcome { value: name, .. } => {
+                if let Root::Bind(b) = name.root {
                     out.push(b);
                 }
             }

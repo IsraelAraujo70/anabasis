@@ -18,7 +18,7 @@ fn ir(generated: &[&str], processes: Vec<Value>) -> Ir {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 6,
+        "ir": 7,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -713,7 +713,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
         .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
         .collect();
     let value = json!({
-        "ir": 6,
+        "ir": 7,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:20:3"},
@@ -763,7 +763,7 @@ fn a_run_can_commit_and_go_on_to_the_next_outer_iteration() {
 /// `Acct` with the promises and processes given.
 fn acct(promises: Vec<Value>, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 6,
+        "ir": 7,
         "entities": [{
             "name": "Acct",
             "status": {"field": "status", "enum": "AcctStatus", "at": "prisma/schema.prisma:20:3"},
@@ -2115,7 +2115,7 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
 /// processes given.
 fn pay_with(honest: bool, holds: Value, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 6,
+        "ir": 7,
         "entities": [{
             "name": "Pay",
             "status": {"field": "status", "enum": "PayStatus", "at": "prisma/schema.prisma:20:3"},
@@ -2429,6 +2429,258 @@ fn an_honest_answer_may_be_no_outcome() {
     );
 }
 
+// Time and leases (#46): a lease on `Job.leasedAt` for 30 000 ms gives the
+// promises `job-lease/after-expiry` and `job-lease/fenced`, checked on an
+// abstract clock (`docs/model.md`, "Leases").
+
+/// `Job`: QUEUED, RUNNING, DONE (terminal); the tracked `Int` `token`, the
+/// time field `leasedAt`, and the lease `job-lease` on it.
+fn job(processes: Vec<Value>) -> Ir {
+    let promise = |kind: &str| {
+        json!({"name": format!("job-lease/{}", kind.replace('_', "-")), "entity": "Job",
+               "at": "anabasis.promises.ts:5:1",
+               "lease": {"field": "leasedAt", "ms": 30000, "kind": kind}})
+    };
+    let value = json!({
+        "ir": 7,
+        "entities": [{
+            "name": "Job",
+            "status": {"field": "status", "enum": "JobStatus", "at": "prisma/schema.prisma:20:3"},
+            "default": "QUEUED",
+            "terminal": ["DONE"],
+            "generated": ["id"],
+            "states": [
+                {"name": "QUEUED", "at": "prisma/schema.prisma:2:3"},
+                {"name": "RUNNING", "at": "prisma/schema.prisma:3:3"},
+                {"name": "DONE", "at": "prisma/schema.prisma:4:3"},
+            ],
+            "fields": [{"name": "token", "at": "prisma/schema.prisma:22:3"}],
+            "times": [{"name": "leasedAt", "at": "prisma/schema.prisma:21:3"}],
+        }],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": [promise("after_expiry"), promise("fenced")],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// Creates a queued job that nobody holds (`leasedAt` null).
+fn enqueue() -> Value {
+    process(
+        "Job.enqueue",
+        1,
+        vec![
+            json!({"op": "create", "entity": "Job", "status": {"default": true},
+                     "set": {"token": 0, "leasedAt": null}, "at": at(2)}),
+        ],
+    )
+}
+
+/// A write by id from `from`, taking the lease with the delivery's `attempt`
+/// as token; `fence` adds a filter on the token.
+fn take_write(from: &str, to: Option<&str>, fence: Option<&str>, line: u32) -> Value {
+    let mut w = json!({"op": "write", "entity": "Job", "row": {"id": "id"}, "where": {"in": [from]},
+                       "set": {"token": "attempt", "leasedAt": {"now": true}},
+                       "on_no_match": "throw", "at": at(line)});
+    if let Some(to) = to {
+        w["to"] = json!(to);
+    }
+    if let Some(v) = fence {
+        w["match"] = json!([{"field": "token", "op": "=", "value": v}]);
+    }
+    w
+}
+
+/// Takes a queued job, and ends: its run holds the lease no more, but the
+/// lease is still the job's.
+fn take() -> Value {
+    process(
+        "Job.take",
+        10,
+        vec![take_write("QUEUED", Some("RUNNING"), None, 11)],
+    )
+}
+
+/// A redelivery of a running job: reads it, refuses one that is not
+/// running; with `clock`, refuses while the lease runs; with `fence`, refuses an older delivery and writes only if
+/// the token is still the one it read.
+fn reclaim(clock: bool, fence: bool) -> Value {
+    let mut body = vec![
+        json!({"op": "read", "entity": "Job", "row": {"id": "id"}, "where": "any",
+               "bind": "j", "on_no_match": "throw", "at": at(21)}),
+        // Only a running job is taken over: a queued one is the first take's.
+        throw_if(json!({"status": "j", "not_in": ["RUNNING"]}), 23),
+    ];
+    if clock {
+        body.push(throw_if(
+            json!({"not": {"elapsed": "j.leasedAt", "ms": 30000}}),
+            22,
+        ));
+    }
+    if fence {
+        body.push(throw_if(cmp(json!("attempt"), "<=", json!("j.token")), 24));
+    }
+    body.push(take_write("RUNNING", None, fence.then_some("j.token"), 26));
+    process("Job.reclaim", 20, body)
+}
+
+/// Takes a queued job and finishes it in the same run; `fence` finishes only
+/// while the token is still the run's own.
+fn work(fence: bool) -> Value {
+    let mut finish = json!({"op": "write", "entity": "Job", "row": {"id": "id"},
+                            "where": {"in": ["RUNNING"]}, "to": "DONE", "on_no_match": "noop",
+                            "at": at(33)});
+    if fence {
+        finish["match"] = json!([{"field": "token", "op": "=", "value": "attempt"}]);
+    }
+    process(
+        "Job.work",
+        30,
+        vec![take_write("QUEUED", Some("RUNNING"), None, 31), finish],
+    )
+}
+
+/// Case 40's buggy takeover never reads the clock: it takes a lease that has
+/// not run out, held by a run that already ended (the lease outlives its
+/// run). Seen failing with the after-expiry event removed, and with the
+/// holder of a run that ends set to nobody.
+#[test]
+fn a_takeover_that_never_reads_the_clock_takes_a_live_lease() {
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), reclaim(false, false)]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![26]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Case 40's fixed takeover: the clock read right after the read says the
+/// lease ran out, and the write is fenced on the token read with it, so the
+/// stamp it overwrites is the one that ran out. Time passes between the read
+/// and the test for the stamp and the row alike. Seen failing (a false
+/// alarm) with the row left behind when the stamp read in the same step
+/// grows, and with a wait that holds whatever the stamp's level.
+#[test]
+fn a_fenced_takeover_after_the_wait_keeps_the_lease() {
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), reclaim(true, true)]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Testing the wait on the read is not enough: two redeliveries both read
+/// the expired lease, the first takes it, and the second overwrites a lease
+/// that just started. Seen failing with the holder not taken by a write of
+/// the clock.
+#[test]
+fn a_wait_tested_on_the_read_needs_a_fence() {
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), reclaim(true, false)]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![26]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Case 40's buggy finish asks only for a RUNNING job: a run whose lease a
+/// takeover took still writes DONE. The run's token in the finish's filter
+/// stops it. Seen failing with the fenced event removed, and with the run's
+/// record of its take reset after the step that took.
+#[test]
+fn a_finish_without_the_token_writes_after_losing_the_lease() {
+    let (report, buggy) = user_check(&job(vec![enqueue(), work(false), reclaim(true, true)]));
+    assert_eq!(
+        verdict_of(&buggy, "job-lease/fenced"),
+        (Verdict::Violated, vec![33]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, fixed) = user_check(&job(vec![enqueue(), work(true), reclaim(true, true)]));
+    assert_eq!(
+        verdict_of(&fixed, "job-lease/fenced"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A test of time the model does not follow is opaque: both branches. A
+/// takeover guarded only by one is a violation, never a silent pass.
+#[test]
+fn a_time_test_the_model_does_not_follow_guards_nothing() {
+    let mut opaque = reclaim(false, true);
+    opaque["body"]
+        .as_array_mut()
+        .expect("a body")
+        .insert(1, throw_if(json!("opaque"), 22));
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), opaque]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![26]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// An instant the extractor cannot read may be the clock: a takeover that
+/// writes one over a live lease, without reading the clock, takes it. Seen
+/// failing with the holder of an unreadable instant never this run.
+#[test]
+fn an_unreadable_instant_may_take_the_lease() {
+    let mut any = reclaim(false, false);
+    let body = any["body"].as_array_mut().expect("a body");
+    let last = body.len() - 1;
+    body[last]["set"]["leasedAt"] = json!("?");
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), any]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![26]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Code the extractor cannot follow may write the clock over a live lease,
+/// for the run it is in. Seen failing with havoc's holder never this run.
+#[test]
+fn code_the_extractor_cannot_follow_may_take_the_lease() {
+    let havoc = process(
+        "Job.sync",
+        40,
+        vec![json!({"op": "havoc", "entity": "Job", "at": at(41)})],
+    );
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), havoc]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![11, 41]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A write that touches nothing the model tracks still writes the row: a
+/// run that lost the lease and then writes it breaks `fenced`. Seen failing
+/// with such writes left out of the fenced model.
+#[test]
+fn a_write_of_nothing_tracked_after_losing_the_lease_is_not_fenced() {
+    let mut w = work(true);
+    w["body"][1] = json!({"op": "write", "entity": "Job", "row": {"id": "id"},
+                          "where": {"in": ["RUNNING"]}, "on_no_match": "noop", "at": at(33)});
+    let (report, summary) = user_check(&job(vec![enqueue(), w, reclaim(true, true)]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/fenced"),
+        (Verdict::Violated, vec![33]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // `Decimal` fields (#38): a tracked field carries its `scale`, the model
 // counts units of `10^-scale`, and a literal that is not an integer is
@@ -2437,7 +2689,7 @@ fn an_honest_answer_may_be_no_outcome() {
 /// `Purse`: a decimal balance `bal` with `scale` places, no status.
 fn purse_at(scale: u32, promises: Vec<Value>, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 6,
+        "ir": 7,
         "entities": [{
             "name": "Purse",
             "status": null,
