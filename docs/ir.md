@@ -474,8 +474,10 @@ access throws, which ends the same way for the guard).
 
 A module-level object whose values are plain data (strings, numbers,
 booleans, and arrays and objects of them) and that nothing changes, directly,
-through a local alias or a destructured copy of one of its parts, or
-through a callback that receives one (`forEach`, `map`), is a table (a module-level alias may be
+through a local alias or a destructured copy of one of its parts, through
+a callback that receives one (`forEach`, `map`), through any method that
+does more than read it (`valueOf()` hands it out, `__defineGetter__` changes
+it), or through a direct `eval` in a file that imports it, is a table (a module-level alias may be
 exported, so it counts as a change): `OUTCOME_STATUS`,
 `NEXT_STEPS`. An index by a literal or an enum member folds to that key's
 value. An index by a name the IR does not hold (an input, a field of a read)
