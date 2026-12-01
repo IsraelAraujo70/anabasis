@@ -528,7 +528,7 @@ mod tests {
                 )
                 .replacen(
                     "/\\ TLCSet(1, TLCGet(1) \\cup new)",
-                    "/\\ TLCSet(1, TLCGet(1) \\cup new)\n             /\\ TLCSet(2, TRUE)",
+                    "/\\ TLCSet(1, TLCGet(1) \\cup new)\n                 /\\ TLCSet(2, TRUE)",
                     1,
                 );
             assert_eq!(

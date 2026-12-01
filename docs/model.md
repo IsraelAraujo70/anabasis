@@ -982,14 +982,23 @@ A step that only exists to report is not followed further: a value
 computed outside the range, a count code anabasis cannot follow left at any
 value, a message with no free slot. Such a step is taken only when it does
 an event, carries `Halt` in `event`, and `Report` drops the state once it
-printed what was new.
+printed what was new. Its guard reads the event set with `Halt` in it
+(`ev` never holds `Halt`, so `ev ∪ {Halt} # {Halt}` is `ev # {}`), so the
+condition is evaluated once per step: a checker does not keep a `LET`'s
+value, and this is where the time of a step goes.
+
+A promise with a field only a filter brought in may be checked again
+without it ([refinement](#refinement), the wider model). Which model is
+kept, and its refinement, read only the events, so these runs print the
+events without keeping `trail`, and the model that is kept runs once more
+with it for the traces.
 
 With symmetry, the checker picks which permutation of a state stands for
 it by comparing every variable, those outside the fingerprint too. A
 variable outside it that a permutation changes could then make two
-permutations of one state count as two states. So every variable outside
-the fingerprint holds text, which no permutation changes: `trail` holds the
-states as `ToString` gives them, and `step` the run as text.
+permutations of one state count as two states. So no variable outside the
+fingerprint holds a run: `trail` holds the states as text (`ToString`), and
+`step` the run's number (`RunNo`).
 
 **Before #91** the only invariant was `event = {}`, with `event` in the
 fingerprint: a run stopped at the first step that did an event no earlier
@@ -1002,12 +1011,12 @@ it. So one run reports the same events with the same counterexamples, and
 `one_run_reports_what_the_rerun_loop_finds` (`check/run.rs`) checks it on
 every model of the corpus against that loop.
 
-The state counts changed on 6 of the 66 corpus projects, all down (case
-28's `one-active-hold-per-seat`, fixed: 737 to 689 states; cases 29 and
-36 too): before, `step` held the run as a model value, so two permutations
-of a state reached by different runs could count twice. Every verdict,
-place, transition and counterexample of the corpus is the same as before,
-on everystate and on TLC.
+The state counts changed on 8 of the 66 corpus projects (cases 28, 29, 30
+and 36), all down: case 28's `one-active-hold-per-seat`, fixed, 737 to 689
+states; case 30's `Job`, 21 to 20. Before, `step` held the run as a model
+value, so two permutations of a state reached by different runs could count
+twice. Every verdict, place, transition and counterexample of the corpus is
+the same as before, on everystate and on TLC.
 
 ### Speed
 
@@ -1078,11 +1087,23 @@ summary has the time.
 | When | Time | Checker runs | Machine |
 |---|---|---|---|
 | #92, before #91 (one worker, a run per event) | 58–72 s (4 runs: 67.0, 58.3, 62.6, 71.9) | 368 | 4 vCPU sandbox |
-| after #91 | to be measured when #91 is on main | | |
+| #92, before #91, GitHub runner | 97.0 s | 368 | `ubuntu-latest`, 4 vCPU |
+| after #91, GitHub runner | 35.5 s (one run) | 168 | `ubuntu-latest`, 4 vCPU |
+| before #91, Boat sandbox on 4 CPUs (`taskset`) | median 54.8 s (5 runs: 53.6 to 55.6) | 368 | 8 vCPU, load 1 to 3 |
+| after #91, same sandbox, runs interleaved with the line above | median 14.7 s (5 runs: 14.4 to 15.4) | 168 | 8 vCPU, load 1 to 3 |
 
-Most of it is the four models of a promise over two rows, 11 to 12 s each:
-their first exploration carries the amount the filters brought in, then the
-promise is checked again without it (the note says so).
+Every run gives the planted verdicts (the job fails otherwise). Before
+#91 the check runs on one core (CPU 97%) and its time is the sum of its
+100 models; most of it is the four models of a promise over two rows, 10 to
+12 s each: their first exploration carries the amount the filters brought
+in, then the promise is checked again without it (the note says so). After
+#91 the models run side by side (CPU 331% of 400%): the floor is the
+largest of the longest model (10.3 s) and the CPU of all of them over 4
+cores (49.6 s / 4 = 12.4 s), so 14.7 s is 3.7 times faster, under the
+4 times the cores allow. The CPU of all models went down too (58.4 s to
+49.6 s): one run per model instead of one per event. On the GitHub runner
+those four models take about 26 s each when they run together, against 10 s
+in the sandbox.
 
 ## Checking again only what changed
 

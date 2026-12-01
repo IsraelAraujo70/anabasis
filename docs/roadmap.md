@@ -1239,12 +1239,14 @@ project, in a CI job.
   the first time a step does it, with its trace, instead of a loop of runs
   that each stopped at the first new event. A user promise is probed first:
   one that holds ends after a run with no trace kept.
-  Corpus: 441 checker runs to 145.
+  Corpus: 441 checker runs to 145. The `performance` job: 97.0 s to
+  35.5 s on the GitHub runner (median 54.8 s to 14.7 s over 5 interleaved
+  runs on a 4-CPU sandbox, [details](model.md#performance)).
 - Models are checked side by side, as many as there are cores and 2 GB of
   available memory each (`ANABASIS_JOBS` overrides it). TLC runs with a
   1.5 GB heap.
 - Every verdict, place, transition and counterexample of the corpus is the
-  same as before, on everystate and on TLC. State counts went down on 6
+  same as before, on everystate and on TLC. State counts went down on 8
   projects: a run named by a model value outside the fingerprint could make
   symmetry count one state twice.
 - `one_run_reports_what_the_rerun_loop_finds` runs the old loop and the
