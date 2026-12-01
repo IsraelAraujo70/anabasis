@@ -26,7 +26,7 @@ pub use report::{EntityReport, Finding, Promise, Report, UserReport, Verdict};
 pub use run::Checker;
 pub use scope::{Pattern, Scope, TriggerKind};
 
-use crate::ir::{Entity, Ir, Key, KeyPart, Lock, Op, UserPromise};
+use crate::ir::{Entity, Ir, Key, KeyPart, Lock, Op, Rule, Term, UserPromise};
 use model::Target;
 
 /// Concurrent runs of each process when `anabasis.toml` does not say.
@@ -152,6 +152,10 @@ pub struct Slice {
     /// With a declared scope: the processes it left out that this slice
     /// would otherwise keep, which the report names. `None` with no scope.
     excluded: Option<Vec<report::Excluded>>,
+    /// Building the model that decides what the slice keeps went over the
+    /// budget: the slice keeps every process with a statement on the
+    /// entity, and its check is too large without building it again.
+    over: Option<run::Over>,
 }
 
 impl Slice {
@@ -235,7 +239,16 @@ pub fn slices_with(
     symmetry: bool,
     scope: &Scope,
 ) -> Vec<Slice> {
-    slices_of(ir, instances, values, rows, symmetry, scope, &|_| true)
+    slices_of(
+        ir,
+        instances,
+        values,
+        rows,
+        symmetry,
+        scope,
+        &|_| true,
+        None,
+    )
 }
 
 /// The entity and [`Slice::key`] of every slice of `ir`, in [`slices`]'
@@ -255,8 +268,11 @@ pub(crate) fn slice_keys(ir: &Ir) -> Vec<(&str, String)> {
 }
 
 /// [`slices_with`], only for the entities `keep` selects: the others are
-/// never compiled. With a scope, the slices of the processes in it, each
-/// with the processes out of it that the slice of every process keeps.
+/// never compiled. With a scope, the slices of the processes in it alone,
+/// each with the processes out of it that it could keep ([`excluded`]).
+/// With a budget (and the whole check's end), building the model that
+/// decides what a slice keeps stays inside it.
+#[allow(clippy::too_many_arguments)]
 fn slices_of(
     ir: &Ir,
     instances: u32,
@@ -265,36 +281,91 @@ fn slices_of(
     symmetry: bool,
     scope: &Scope,
     keep: &dyn Fn(&str) -> bool,
+    budget: Option<(&Budget, Instant)>,
 ) -> Vec<Slice> {
-    let all = unscoped_slices(ir, instances, values, rows, symmetry, keep);
     if scope.is_empty() {
-        return all;
+        return unscoped_slices(ir, instances, values, rows, symmetry, keep, budget);
     }
-    let scoped = unscoped_slices(&scope.apply(ir), instances, values, rows, symmetry, keep);
-    // The same entities and promises, in the same order: which slices
-    // there are depends on them alone, never on the processes.
-    scoped
+    let scoped = scope.apply(ir);
+    unscoped_slices(&scoped, instances, values, rows, symmetry, keep, budget)
         .into_iter()
-        .zip(all)
-        .map(|(mut slice, whole)| {
-            let entities: Vec<&str> = whole.ir.entities.iter().map(|e| e.name.as_str()).collect();
-            slice.excluded = Some(
-                whole
-                    .ir
-                    .processes
-                    .iter()
-                    .filter(|p| !scope.admits(p))
-                    .map(|p| report::Excluded {
-                        process: p.id.clone(),
-                        trigger: p.trigger.clone(),
-                        at: p.at.clone(),
-                        writes: entities.iter().any(|e| writes(&p.body, e)),
-                    })
-                    .collect(),
-            );
+        .map(|mut slice| {
+            slice.excluded = Some(excluded(ir, &slice, scope));
             slice
         })
         .collect()
+}
+
+/// The processes out of `scope` that `slice` could keep were they in it:
+/// those with a statement on an entity the slice holds or on an outbox
+/// whose rows it counts (the scope may leave out its consumer); a lock on a key
+/// whose rows are all of those entities (a constant key included); and,
+/// for a promise that counts calls, a call. Read off each process's own
+/// statements, with no model built: it may list a process the model would
+/// not keep, never leave out one it would.
+fn excluded(ir: &Ir, slice: &Slice, scope: &Scope) -> Vec<report::Excluded> {
+    let mut entities: Vec<&str> = slice.ir.entities.iter().map(|e| e.name.as_str()).collect();
+    let mut counts_calls = false;
+    // A promise that reads a related row (`via`) already holds every entity
+    // its relations reach ([`unscoped_slices`]).
+    if let Some(UserPromise {
+        rule: Rule::Holds(holds),
+        ..
+    }) = slice.promise()
+    {
+        let mut terms = Vec::new();
+        holds.counts(&mut terms);
+        counts_calls = terms.iter().any(|t| matches!(t, Term::Calls { .. }));
+        if terms.iter().any(|t| matches!(t, Term::Count { .. })) {
+            entities.extend(
+                ir.processes
+                    .iter()
+                    .filter_map(|p| p.delivery.as_ref())
+                    .map(|d| d.entity.as_str()),
+            );
+        }
+    }
+    let keeps = |ops: &[Op]| {
+        entities.iter().any(|e| names(ops, e))
+            || any_op(ops, &|op| match op {
+                Op::Lock {
+                    lock:
+                        Lock::Key {
+                            key: Key::Known { parts, .. },
+                        },
+                    ..
+                } => parts.iter().all(|part| match part {
+                    KeyPart::Row { row, .. } => entities.contains(&row.as_str()),
+                    KeyPart::Text(_) => true,
+                }),
+                Op::Call { .. } => counts_calls,
+                _ => false,
+            })
+    };
+    ir.processes
+        .iter()
+        .filter(|p| !scope.admits(p) && keeps(&p.body))
+        .map(|p| report::Excluded {
+            process: p.id.clone(),
+            trigger: p.trigger.clone(),
+            at: p.at.clone(),
+            writes: entities.iter().any(|e| writes(&p.body, e)),
+        })
+        .collect()
+}
+
+/// Whether `f` holds for some statement in `ops`, nested ones included.
+fn any_op(ops: &[Op], f: &dyn Fn(&Op) -> bool) -> bool {
+    ops.iter().any(|op| {
+        f(op)
+            || match op {
+                Op::Transaction { body, .. } | Op::ForEach { body, .. } => any_op(body, f),
+                Op::If {
+                    then, otherwise, ..
+                } => any_op(then, f) || any_op(otherwise, f),
+                _ => false,
+            }
+    })
 }
 
 /// The slices of every process of `ir`.
@@ -305,7 +376,15 @@ fn unscoped_slices(
     rows: u32,
     symmetry: bool,
     keep: &dyn Fn(&str) -> bool,
+    budget: Option<(&Budget, Instant)>,
 ) -> Vec<Slice> {
+    // Each model's own time from when it starts, never past the end.
+    let bound = || {
+        budget.map(|(b, end)| run::Budget {
+            states: b.states,
+            deadline: end.min(Instant::now() + Duration::from_secs(b.seconds)),
+        })
+    };
     let mut out: Vec<Slice> = ir
         .entities
         .iter()
@@ -316,7 +395,7 @@ fn unscoped_slices(
             // advisory key); `transition-is-guarded` reads every process with
             // a statement on the entity. A process neither keeps can change
             // nothing in this entity's report.
-            let kept = kept(&model::compile_collapsed(
+            let model = model::compile_collapsed(
                 ir,
                 entity,
                 instances,
@@ -324,7 +403,9 @@ fn unscoped_slices(
                 Target::Status,
                 1,
                 false,
-            ));
+                bound(),
+            );
+            let kept = model.as_ref().map(kept).unwrap_or_default();
             let processes = ir
                 .processes
                 .iter()
@@ -353,6 +434,7 @@ fn unscoped_slices(
                 symmetry,
                 budget: (0, 0, 0),
                 excluded: None,
+                over: model.err(),
             }
         })
         .collect();
@@ -371,8 +453,24 @@ fn unscoped_slices(
             Target::Promise(promise),
             rows,
             false,
+            bound(),
         );
-        let kept = kept(&model);
+        // A model over the budget keeps every process with a statement on
+        // the entity, and reads every entity it could.
+        let kept = match &model {
+            Ok(model) => kept(model),
+            Err(_) => (0..ir.processes.len())
+                .filter(|i| names(&ir.processes[*i].body, &entity.name))
+                .collect(),
+        };
+        let (multi, msgs) = match &model {
+            Ok(m) => (m.multi(), m.msgs > 0),
+            Err(_) => (true, true),
+        };
+        let mut terms = Vec::new();
+        if let Rule::Holds(holds) = &promise.rule {
+            holds.counts(&mut terms);
+        }
         // A promise over two rows also reads the entities its relations
         // reach (a lock on a parent row, a relation read through), and
         // whether anything writes those relations.
@@ -387,7 +485,7 @@ fn unscoped_slices(
             }
         }
         let mut writers = BTreeSet::new();
-        if model.multi() {
+        if multi {
             let mut todo: Vec<&str> = entity.relations.iter().map(|r| r.entity.as_str()).collect();
             while let Some(name) = todo.pop() {
                 if entities.iter().any(|e| e.name == name) {
@@ -406,20 +504,15 @@ fn unscoped_slices(
         }
         // Counts of related rows read the entities of those rows, and the
         // outbox whose messages the model holds.
-        if model
-            .counters
-            .iter()
-            .any(|c| matches!(c.term, crate::ir::Term::Count { .. }))
-        {
-            let mut names: Vec<String> = model
-                .counters
+        if terms.iter().any(|t| matches!(t, Term::Count { .. })) {
+            let mut names: Vec<String> = terms
                 .iter()
-                .filter_map(|c| match &c.term {
-                    crate::ir::Term::Count { count } => Some(count.entity.clone()),
+                .filter_map(|t| match t {
+                    Term::Count { count } => Some(count.entity.clone()),
                     _ => None,
                 })
                 .collect();
-            if model.msgs > 0 {
+            if msgs {
                 names.extend(
                     ir.processes
                         .iter()
@@ -453,10 +546,15 @@ fn unscoped_slices(
             },
             instances,
             values: Some(values),
-            rows: model.rows,
+            rows: match &model {
+                Ok(m) => m.rows,
+                Err(_) if promise.rows.len() == 2 => rows.max(2),
+                Err(_) => 1,
+            },
             symmetry,
             budget: (0, 0, 0),
             excluded: None,
+            over: model.err(),
         });
     }
     out
@@ -633,6 +731,7 @@ pub(crate) fn check_since_of(
         opts.symmetry,
         &opts.scope,
         keep,
+        Some((&opts.budget, end)),
     )
     .into_iter()
     .map(|slice| slice.budgeted(&opts.budget))
@@ -812,8 +911,12 @@ fn check_slice(
 ) -> Result<SliceReport, Error> {
     let start = Instant::now();
     let entity = slice.entity();
+    let bound = Some(budget);
+    if let Some(over) = slice.over {
+        return Ok(unbuilt(slice, over, start));
+    }
     if let (Some(promise), Some(values)) = (slice.promise(), slice.values) {
-        let mut model = model::compile_collapsed(
+        let built = model::compile_collapsed(
             &slice.ir,
             entity,
             slice.instances,
@@ -821,7 +924,12 @@ fn check_slice(
             Target::Promise(promise),
             slice.rows,
             false,
+            bound,
         );
+        let mut model = match built {
+            Ok(model) => model,
+            Err(over) => return Ok(unbuilt(slice, over, start)),
+        };
         model.symmetry = slice.symmetry;
         // With a field only a filter brought in, this model may be dropped
         // for a wider one (below): which one, and its refinement, read only
@@ -841,7 +949,7 @@ fn check_slice(
             .any(|f| f.event.kind == tla::EventKind::Bound);
         if left_range && !model.sliced.is_empty() && exploration.over.is_none() {
             wider = Some(model.sliced.clone());
-            model = model::compile_collapsed(
+            model = match model::compile_collapsed(
                 &slice.ir,
                 entity,
                 slice.instances,
@@ -849,7 +957,11 @@ fn check_slice(
                 Target::Promise(promise),
                 slice.rows,
                 true,
-            );
+                bound,
+            ) {
+                Ok(model) => model,
+                Err(over) => return Ok(unbuilt(slice, over, start)),
+            };
             model.symmetry = slice.symmetry;
             (exploration, refinements, given_up) =
                 explore_refined(&mut model, dir, checker, promise, budget, true)?;
@@ -892,7 +1004,7 @@ fn check_slice(
         }
         return Ok(SliceReport::Promise(report));
     }
-    let mut model = model::compile_collapsed(
+    let mut model = match model::compile_collapsed(
         &slice.ir,
         entity,
         slice.instances,
@@ -900,7 +1012,11 @@ fn check_slice(
         Target::Status,
         1,
         false,
-    );
+        bound,
+    ) {
+        Ok(model) => model,
+        Err(over) => return Ok(unbuilt(slice, over, start)),
+    };
     model.symmetry = slice.symmetry;
     let exploration = run::explore(&model, dir, checker, budget, true)
         .map_err(|e| miette!("checking {}: {e}", entity.name))?;
@@ -911,6 +1027,45 @@ fn check_slice(
         report::over_budget_entity(&mut report, over, exploration.found.len());
     }
     Ok(SliceReport::Entity(report))
+}
+
+/// The report of a slice whose model went over the budget before it was
+/// built: too large, with the shape of a model of no process.
+fn unbuilt(slice: &Slice, over: run::Over, start: Instant) -> SliceReport {
+    let empty = Ir {
+        processes: Vec::new(),
+        ..slice.ir.clone()
+    };
+    let entity = slice.entity();
+    let none = run::Exploration::default();
+    match (slice.promise(), slice.values) {
+        (Some(promise), Some(values)) => {
+            let target = Target::Promise(promise);
+            let model = model::compile(&empty, entity, slice.instances, values, target, slice.rows);
+            let mut report =
+                report::promise_report(promise, &model, &none, Vec::new(), start.elapsed());
+            // The empty model's notes are about no process: not this one's.
+            report.notes.clear();
+            report.slice.processes = slice.processes().len();
+            report::over_budget_promise(&mut report, over, 0);
+            SliceReport::Promise(report)
+        }
+        _ => {
+            let model = model::compile(
+                &empty,
+                entity,
+                slice.instances,
+                DEFAULT_VALUES,
+                Target::Status,
+                1,
+            );
+            let mut report = report::entity_report(entity, &model, &none, &[], start.elapsed());
+            report.notes.clear();
+            report.processes = slice.processes().len();
+            report::over_budget_entity(&mut report, over, 0);
+            SliceReport::Entity(report)
+        }
+    }
 }
 
 /// Explores `model`, refining it while a violation comes only from an

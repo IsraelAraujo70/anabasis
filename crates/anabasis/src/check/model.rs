@@ -13,6 +13,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::time::Instant;
+
+use super::run::{Budget, Over};
 
 use crate::ir::{
     Callback, CmpOp, Cond, CreateStatus, Delivery, Entity, Expr, Ir, Isolation, Key, KeyPart,
@@ -853,8 +856,9 @@ pub fn compile_in(
     step: i64,
 ) -> Model {
     compile_with(
-        ir, entity, instances, values, target, rows, step, false, false,
+        ir, entity, instances, values, target, rows, step, false, false, None,
     )
+    .unwrap_or_else(|_| unreachable!("no bound, never over it"))
 }
 
 /// [`compile`] for `check`: the havoc-only processes of the same shape run
@@ -863,7 +867,13 @@ pub fn compile_in(
 /// it names are tracked: the fields only a filter brings in (see
 /// `promise_fields`) are left out, and those filters with them, which only
 /// adds behaviours.
-pub fn compile_collapsed(
+///
+/// Building it stays inside `bound`, when there is one: past its deadline,
+/// or with a process that starts in more cases than its states (each case
+/// is a state of its own), it stops with what went over, and the model is
+/// too large.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_collapsed(
     ir: &Ir,
     entity: &Entity,
     instances: u32,
@@ -871,9 +881,10 @@ pub fn compile_collapsed(
     target: Target<'_>,
     rows: u32,
     named_only: bool,
-) -> Model {
+    bound: Option<Budget>,
+) -> Result<Model, Over> {
     compile_with(
-        ir, entity, instances, values, target, rows, 1, named_only, true,
+        ir, entity, instances, values, target, rows, 1, named_only, true, bound,
     )
 }
 
@@ -888,7 +899,8 @@ fn compile_with(
     step: i64,
     named_only: bool,
     collapse: bool,
-) -> Model {
+    bound: Option<Budget>,
+) -> Result<Model, Over> {
     // A promise over related rows: its model is the one of the IR rewritten
     // so that the related rows are numbers on the promise's row.
     let lowered;
@@ -1210,6 +1222,7 @@ fn compile_with(
         counters: &counters,
         children: &children,
         outbox: outbox.as_ref(),
+        bound,
     };
     // A havoc may take a lease for the run it is in: a lease's model
     // collapses nothing.
@@ -1221,7 +1234,7 @@ fn compile_with(
             .as_ref()
             .filter(|d| outbox.as_ref().is_some_and(|o| o.entity == d.entity));
         c.index(&process.body, None);
-        if let Some(proc) = c.finish(i + 1, process) {
+        if let Some(proc) = c.finish(i + 1, process)? {
             match &mut collapsing {
                 Some(collapse) => collapse.push(&mut procs, proc),
                 None => procs.push(proc),
@@ -1336,7 +1349,7 @@ fn compile_with(
     } else {
         Vec::new()
     };
-    Model {
+    Ok(Model {
         entity: entity.name.clone(),
         promise,
         off_grid,
@@ -1379,7 +1392,7 @@ fn compile_with(
         marks: marks_or_msgs.0,
         counters,
         collapsed,
-    }
+    })
 }
 
 static EMPTY: BTreeSet<Loc> = BTreeSet::new();
@@ -1556,6 +1569,8 @@ struct Mode<'m> {
     /// the foreign key naming the tracked row, the field that references,
     /// its unique fields, and the filters of the consumers fed by it.
     outbox: Option<&'m Outbox>,
+    /// How far building the model may go; `None` outside `check`.
+    bound: Option<Budget>,
 }
 
 /// An outbox the model holds messages of.
@@ -4396,7 +4411,7 @@ impl<'m> ProcCompiler<'m> {
         out
     }
 
-    fn finish(mut self, pid: usize, process: &'m crate::ir::Process) -> Option<Proc> {
+    fn finish(mut self, pid: usize, process: &'m crate::ir::Process) -> Result<Option<Proc>, Over> {
         let (id, body) = (process.id.as_str(), process.body.as_slice());
         self.callback = process
             .callback
@@ -4407,8 +4422,24 @@ impl<'m> ProcCompiler<'m> {
         let mut top_set = by_loop.remove(&None).unwrap_or_default();
         top_set.extend(self.delivered_class());
         let top: Vec<Class> = top_set.into_iter().collect();
+        // One entry per choice of the rows the run names: each starts in a
+        // state of its own, so more of them than the budget's states is a
+        // model too large to build.
+        if let Some(bound) = self.mode.bound {
+            let cases = 1u64.checked_shl(top.len() as u32).unwrap_or(u64::MAX);
+            if top.len() >= 64 || cases > bound.states {
+                return Err(Over::Cases(cases));
+            }
+        }
         let mut entries = Vec::new();
         for bits in 0..(1u64 << top.len()) {
+            if self
+                .mode
+                .bound
+                .is_some_and(|b| Instant::now() >= b.deadline)
+            {
+                return Err(Over::Building);
+            }
             let assign: Assign = top
                 .iter()
                 .enumerate()
@@ -4439,7 +4470,7 @@ impl<'m> ProcCompiler<'m> {
             }
         }
         if entries.is_empty() {
-            return None;
+            return Ok(None);
         }
         // The backward slice of a user promise: a process that writes
         // nothing the promise names (only reads or locks) changes no state
@@ -4460,7 +4491,7 @@ impl<'m> ProcCompiler<'m> {
             )
         });
         if self.mode.promise && !effects {
-            return None;
+            return Ok(None);
         }
         // Inputs fixed for the run take their values when it starts.
         let mut start: Vec<String> = self
@@ -4714,13 +4745,13 @@ impl<'m> ProcCompiler<'m> {
                 Field { name, kind }
             })
             .collect();
-        Some(Proc {
+        Ok(Some(Proc {
             pid,
             id: id.into(),
             stmts: self.stmts,
             fields,
             actions,
-        })
+        }))
     }
 }
 
