@@ -1,6 +1,7 @@
 /target
 node_modules/
 corpus/cases/*/*/src/generated/
+corpus/cases/*/*/libs/*/src/generated/
 corpus/traces/
 examples/*/src/generated/
 __pycache__/

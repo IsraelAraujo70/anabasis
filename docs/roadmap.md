@@ -1333,6 +1333,33 @@ endpoint that legitimately writes a status failed the promise forever.
   entity an excluded entry point writes loses its `set_later` fields in the
   scoped check (sound, less precise: #107).
 
+### The loader on a real monorepo: doc comments and `paths` aliases (#96, #97)
+
+Status: done in the PR that closes #96 and #97.
+
+On a real NestJS + Prisma monorepo anabasis stopped before extracting:
+
+- The schema reader refused `/** ... */` comments, which Prisma accepts.
+  They now read as blanks that keep every line and column, so a schema with
+  them gives the same IR as without them (`tests/monorepo.rs`, on corpus
+  case 97's schema, with comments on models, fields and enum values).
+- No `paths` alias resolved, in any project: imports were resolved from a
+  directory, which skips the search for the `tsconfig.json` that owns the
+  importing file. They are now resolved from the file, so a package config
+  that a solution-style root references, and that extends a base config
+  holding `paths`, applies its aliases. Corpus case 97 is laid out as an Nx
+  workspace (`apps/`, `libs/`, solution-style root, `tsconfig.base.json`);
+  every alias resolves, and with one alias taken out of the base config
+  the library's writes are listed as not covered again, each at its line.
+- Every `tsconfig.json` is loaded once before resolution, each after the
+  configs it references: oxc_resolver otherwise caches a package config
+  loaded as the root's reference without its own `references`, and which
+  config owns a file depended on which import was resolved first.
+- A tsconfig that does not load (a preset not installed or not exported)
+  costs its aliases, never the relative imports of its files.
+- A file no tsconfig claims gets no aliases, as in `tsc`: its imports of an
+  alias do not resolve and what they reach is not covered.
+
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
 In the order of the goal above. Each adapter needs corpus cases (planted

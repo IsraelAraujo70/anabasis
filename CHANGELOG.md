@@ -28,6 +28,17 @@ a change to a format's version is always listed here, under **Formats**.
   any status breaks `terminal-is-final` on both twins; with the back office
   out of scope only the webhook's late failure does.
 
+### The loader on a real monorepo (#96, #97)
+
+**Fixed**
+
+- The Prisma schema may hold `/* ... */` and `/** ... */` comments; they
+  change nothing in the IR.
+- `paths` aliases resolve, through the `tsconfig.json` that owns each file:
+  solution-style roots with `references` and package configs that extend a
+  base config, as in Nx workspaces. Before, no alias resolved and the code
+  behind one was not covered.
+
 ### v1.x, a budget per model and a performance job (#92)
 
 **Formats**
