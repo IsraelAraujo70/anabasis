@@ -480,11 +480,22 @@ impl Render<'_> {
             IOp::ReadMany {
                 entity,
                 filter,
+                matches,
+                exact,
                 bind,
                 site,
             } => Op::ReadMany {
                 entity: ent(entity),
                 filter: self.filter(*entity, filter),
+                matches: matches
+                    .iter()
+                    .map(|(field, op, v)| ir::FieldCmp {
+                        field: field.clone(),
+                        op: *op,
+                        value: self.val(v),
+                    })
+                    .collect(),
+                exact: *exact,
                 bind: self.name(*bind),
                 at: site.at.clone(),
                 via: site.via.clone(),
@@ -498,6 +509,7 @@ impl Render<'_> {
                 set,
                 sets,
                 same_as,
+                related,
                 on_no_match,
                 bind,
                 site,
@@ -531,21 +543,45 @@ impl Render<'_> {
                 // Filtered against the final `set_later` once every process
                 // is read (`extract`).
                 sets: sets.clone(),
+                related: related
+                    .iter()
+                    .map(|r| ir::Related {
+                        entity: ent(&r.entity),
+                        row: self.row(&r.row),
+                        filter: self.filter(r.entity, &r.filter),
+                        matches: r
+                            .matches
+                            .iter()
+                            .map(|(field, op, v)| ir::FieldCmp {
+                                field: field.clone(),
+                                op: *op,
+                                value: self.val(v),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
                 on_no_match: *on_no_match,
                 bind: self.refs.contains(bind).then(|| self.name(*bind)),
                 at: site.at.clone(),
                 via: site.via.clone(),
             },
-            IOp::LockRow { entity, row, site } => Op::Lock {
+            IOp::LockRow {
+                entity,
+                row,
+                throws,
+                site,
+            } => Op::Lock {
                 lock: Lock::Row {
                     entity: ent(entity),
                     row: self.row(row),
                 },
+                throws: *throws,
                 at: site.at.clone(),
                 via: site.via.clone(),
             },
             IOp::LockKey { key, site } => Op::Lock {
                 lock: Lock::Key { key: self.key(key) },
+                throws: false,
                 at: site.at.clone(),
                 via: site.via.clone(),
             },
@@ -673,6 +709,10 @@ impl Render<'_> {
                 }
             }
             ICond::Matched(bind) => Cond::Matched(self.name(*bind)),
+            ICond::Some { list, states } => Cond::Some {
+                list: self.name(*list),
+                states: self.states(self.binds[*list].entity.unwrap_or(0), states),
+            },
             ICond::Elapsed { stamp, ms } => Cond::Elapsed {
                 stamp: self.render_name(stamp),
                 ms: *ms,
@@ -720,6 +760,8 @@ fn nnf(cond: ICond, negated: bool) -> ICond {
             negated: n ^ negated,
             outcomes,
         },
+        some @ ICond::Some { .. } if negated => some.not(),
+        some @ ICond::Some { .. } => some,
         ICond::Matched(bind) if negated => ICond::Matched(bind).not(),
         ICond::Matched(bind) => ICond::Matched(bind),
         // A field of a read that found no row makes a comparison and its

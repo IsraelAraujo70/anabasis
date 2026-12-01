@@ -84,7 +84,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     value,
                 };
                 let site = self.site(span);
-                self.emit(IOp::LockRow { entity, row, site });
+                self.emit(IOp::LockRow {
+                    entity,
+                    row,
+                    throws: false,
+                    site,
+                });
             }
             RawStatement::OtherLock(why) => self.uncover(span, why),
             RawStatement::Update(tables) => {
@@ -121,6 +126,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         set,
                         sets: Vec::new(),
                         same_as: None,
+                        related: Vec::new(),
                         on_no_match: OnNoMatch::Noop,
                         bind,
                         site,

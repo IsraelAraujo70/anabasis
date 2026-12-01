@@ -27,6 +27,8 @@ pub const FILE: &str = "anabasis.promises.ts";
 /// The declarations of `promise` and `cut`, written by `anabasis init`.
 pub const DECLARATIONS_FILE: &str = "anabasis.d.ts";
 
+const RELATION_SHAPE: &str = "name the relations a promise reads through as `promise<Job & { queue: Queue }>(...)`";
+
 /// What `anabasis init` writes to `anabasis.d.ts`.
 pub const DECLARATIONS: &str = r#"// Written by `anabasis init`; anabasis owns this file and rewrites it.
 // The declarations `anabasis.promises.ts` is type-checked against. Nothing
@@ -235,6 +237,10 @@ struct Row<'s> {
     params: Vec<&'s str>,
     model: &'s str,
     providers: &'s [Provider],
+    /// The relations the type argument lets the promise read through
+    /// (`promise<Job & { queue: Queue }>`): relation field, foreign key,
+    /// related model.
+    relations: Vec<(String, String, String)>,
 }
 
 impl<'a> Reader<'_, 'a> {
@@ -636,10 +642,38 @@ impl<'a> Reader<'_, 'a> {
         call: &'a oxc_ast::ast::CallExpression<'a>,
         providers: &[Provider],
     ) -> Result<UserPromise, Report> {
-        let model = match call.type_arguments.as_deref().map(|t| t.params.as_slice()) {
+        // `Job & { queue: Queue }`: a row of Job, which the promise may read
+        // its queue through.
+        let mut through = Vec::new();
+        let ty = match call.type_arguments.as_deref().map(|t| t.params.as_slice()) {
+            Some([TSType::TSIntersectionType(i)]) => match i.types.as_slice() {
+                [first @ TSType::TSTypeReference(_), TSType::TSTypeLiteral(lit)] => {
+                    for member in &lit.members {
+                        let oxc_ast::ast::TSSignature::TSPropertySignature(p) = member else {
+                            return Err(self.error(lit.span, RELATION_SHAPE));
+                        };
+                        let key = p
+                            .key
+                            .static_name()
+                            .and_then(|k| k.into_cow_str())
+                            .map(|k| k.into_owned());
+                        let (Some(key), Some(ann)) = (key, &p.type_annotation) else {
+                            return Err(self.error(p.span, RELATION_SHAPE));
+                        };
+                        let target = self.model_of(&ann.type_annotation, p.span)?;
+                        through.push((key, target, p.span));
+                    }
+                    Some(first)
+                }
+                _ => return Err(self.error(i.span, RELATION_SHAPE)),
+            },
+            Some([ty]) => Some(ty),
+            _ => None,
+        };
+        let model = match ty {
             // The model the type names, through an alias it was imported
             // under (`import type { Order as Stock }` names Order).
-            Some([TSType::TSTypeReference(r)]) => match &r.type_name {
+            Some(TSType::TSTypeReference(r)) => match &r.type_name {
                 oxc_ast::ast::TSTypeName::IdentifierReference(id) => {
                     let import = id
                         .reference_id
@@ -729,10 +763,40 @@ impl<'a> Reader<'_, 'a> {
         } else {
             Vec::new()
         };
+        let mut relations = Vec::new();
+        for (name, target, span) in through {
+            let rel = model_def.field(&name).and_then(|f| {
+                let (fks, _) = f.relation.as_ref()?;
+                let [fk] = fks.as_slice() else { return None };
+                (f.ty == target).then(|| fk.clone())
+            });
+            let Some(fk) = rel else {
+                return Err(self.error(
+                    span,
+                    format!(
+                        "`{name}` is not a relation of {model} to {target} through one foreign key"
+                    ),
+                ));
+            };
+            if model_def.field(&fk).is_some_and(|f| f.optional) {
+                return Err(self.error(
+                    span,
+                    format!("`{fk}` may be null: a promise reads through required relations only"),
+                ));
+            }
+            if params.len() == 2 {
+                return Err(self.error(
+                    span,
+                    "a promise over two rows reads no relation: give it one row",
+                ));
+            }
+            relations.push((name, fk, target));
+        }
         let row = Row {
             params,
             model: &model_def.name,
             providers,
+            relations,
         };
         let holds = self.expr(&row, body)?;
         Ok(UserPromise {
@@ -1116,7 +1180,18 @@ impl<'a> Reader<'_, 'a> {
         right: Term,
     ) -> Result<Expr, Report> {
         let model = self.schema.model(row.model).expect("checked by the caller");
+        // The model a field term is of: the row's, or the related one's.
+        let model_of_term = |t: &Term| match t {
+            Term::Field { via: Some(fk), .. } => row
+                .relations
+                .iter()
+                .find(|(_, f, _)| f == fk)
+                .and_then(|(_, _, target)| self.schema.model(target))
+                .unwrap_or(model),
+            _ => model,
+        };
         let kind = |t: &Term| match t {
+            Term::Field { via: Some(_), .. } => Kind::Status,
             Term::Field { field, .. } => match model.field(field) {
                 Some(f) if f.ty == "Int" => Kind::Int,
                 _ if model.relations().iter().any(|(fk, ..)| fk.name == *field) => Kind::Ref,
@@ -1154,14 +1229,14 @@ impl<'a> Reader<'_, 'a> {
             }
             // The values of the field on the other side: the status's
             // states, or the values of another enum field.
-            let field = [&left, &right]
+            let (field, field_model) = [&left, &right]
                 .into_iter()
                 .find_map(|t| match t {
-                    Term::Field { field, .. } => Some(field.as_str()),
+                    Term::Field { field, .. } => Some((field.as_str(), model_of_term(t))),
                     _ => None,
                 })
                 .expect("one side is a field");
-            let values = model
+            let values = field_model
                 .field(field)
                 .and_then(|f| self.schema.enum_def(&f.ty))
                 .map(|e| e.values.iter().map(|(v, _)| v.clone()).collect::<Vec<_>>())
@@ -1207,6 +1282,49 @@ impl<'a> Reader<'_, 'a> {
             Expression::StringLiteral(s) => {
                 Ok(Term::State(s.value.as_str().unwrap_or_default().to_owned()))
             }
+            // `j.queue.status`: the status of the row a relation names.
+            Expression::StaticMemberExpression(m)
+                if matches!(&m.object, Expression::StaticMemberExpression(_)) =>
+            {
+                let Expression::StaticMemberExpression(inner) = &m.object else {
+                    unreachable!("matched above")
+                };
+                let (Expression::Identifier(object), relation) =
+                    (&inner.object, inner.property.name.as_str())
+                else {
+                    return Err(self.error(m.span, "name a field of the row: `p.field`"));
+                };
+                let Some((_, fk, target)) = row
+                    .relations
+                    .iter()
+                    .find(|(name, ..)| name == relation)
+                    .filter(|_| row.params.contains(&object.name.as_str()))
+                else {
+                    return Err(self.error(
+                        inner.span,
+                        format!(
+                            "`{relation}` is not a relation the type argument names: `promise<{} & {{ {relation}: Model }}>`",
+                            row.model
+                        ),
+                    ));
+                };
+                let key = m.property.name.as_str();
+                let target_def = self.schema.model(target).expect("a model of the schema");
+                let is_enum = target_def
+                    .field(key)
+                    .is_some_and(|f| self.schema.enum_def(&f.ty).is_some() && !f.optional && !f.list);
+                if !is_enum {
+                    return Err(self.error(
+                        m.span,
+                        format!("through a relation, a promise reads the related row's status only (an enum field of {target})"),
+                    ));
+                }
+                Ok(Term::Field {
+                    field: key.into(),
+                    row: None,
+                    via: Some(fk.clone()),
+                })
+            }
             Expression::StaticMemberExpression(m) => {
                 let Expression::Identifier(object) = &m.object else {
                     return Err(self.error(m.span, "name a field of the row: `p.field`"));
@@ -1240,6 +1358,7 @@ impl<'a> Reader<'_, 'a> {
                     return Ok(Term::Field {
                         field: key.into(),
                         row: which,
+                        via: None,
                     });
                 }
                 // `WalletStatus.CLOSED`: a member of a Prisma enum.

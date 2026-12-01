@@ -137,6 +137,9 @@ fn model_values(model: &Model, observe: bool) -> Vec<String> {
         out.extend((1..=model.rows).map(|i| format!("row{i}")));
         out.extend((1..=model.rows).map(|i| format!("id{i}")));
     }
+    if model.parent.is_some() {
+        out.push(PAR.into());
+    }
     if model.symmetry && !observe {
         for proc in &model.procs {
             out.extend((1..=model.instances).map(|i| run_value(proc.pid, i)));
@@ -186,6 +189,9 @@ pub fn seen_module(model: &Model, events: &[Event]) -> String {
         seen_module_name(model)
     )
 }
+
+/// The model value of the related row a promise reads (`Model::parent`).
+const PAR: &str = "par";
 
 fn has_vals(model: &Model) -> bool {
     !model.nums.is_empty() || !model.refs.is_empty()
@@ -331,7 +337,9 @@ type Env<'e> = [(Option<&'e str>, &'e str, &'e str)];
 
 fn term(model: &Model, t: &Term, other: &Term, env: &Env<'_>) -> String {
     match t {
-        Term::Field { field, row } => {
+        // The related row's status, in a promise that reads it.
+        Term::Field { via: Some(_), .. } => "hp".to_owned(),
+        Term::Field { field, row, .. } => {
             let (_, st, v) = env
                 .iter()
                 .find(|(name, ..)| *name == row.as_deref())
@@ -511,6 +519,16 @@ fn spec_with(model: &Model, observe: bool) -> String {
         let _ = writeln!(out, "Slots == {{{}}}", slots.join(", "));
         let ids: Vec<String> = (1..=model.rows).map(|i| format!("id{i}")).collect();
         let _ = writeln!(out, "Ids == {{{}}}", ids.join(", "));
+        // The rows the row variables hold: the slots, and the related row.
+        match &model.parent {
+            Some(p) => {
+                let _ = writeln!(out, "Rows == Slots \\cup {{{PAR}}}");
+                let _ = writeln!(out, "PStates == {}", set(&p.states));
+            }
+            None => {
+                let _ = writeln!(out, "Rows == Slots");
+            }
+        }
     }
     if symmetry {
         // Every permutation of the runs of each process and of the rows at
@@ -647,7 +665,25 @@ fn spec_with(model: &Model, observe: bool) -> String {
     if let Some(promise) = &model.promise
         && let Some(holds) = &promise.holds
     {
-        if multi {
+        if model.parent.is_some() {
+            // One row of the entity, and the related row it names.
+            let _ = writeln!(
+                out,
+                "\\* The promise `{}`, on a row that exists and its related row.\nHolds1(ha, hva, hp) == ha = {} \\/ {}",
+                promise.name,
+                string(ABSENT),
+                expr(model, holds, &[(None, "ha", "hva")], "hd")
+            );
+            let (params, va) = if has_vals(model) {
+                ("hst, hv", "hv[x]")
+            } else {
+                ("hst", "<<>>")
+            };
+            let _ = writeln!(
+                out,
+                "Holds({params}) == \\A x \\in Slots : Holds1(hst[x], {va}, hst[{PAR}])"
+            );
+        } else if multi {
             let names: Vec<&str> = promise.rows.iter().map(String::as_str).collect();
             let (a, b) = (names.first().copied(), names.get(1).copied());
             let env = [(a, "ha", "hva"), (b, "hb", "hvb")];
@@ -721,10 +757,15 @@ fn spec_with(model: &Model, observe: bool) -> String {
     // Init.
     let per_row = |v: &str| {
         if multi {
-            format!("[x \\in Slots |-> {v}]")
+            format!("[x \\in Rows |-> {v}]")
         } else {
             v.to_owned()
         }
+    };
+    // The related row's value, when the model holds it: `par` takes `p`.
+    let with_par = |rows: String, p: &str| match &model.parent {
+        Some(_) => format!("{{[x \\in Rows |-> IF x = {PAR} THEN q ELSE j[x]] : j \\in {rows}, q \\in {p}}}"),
+        None => rows,
     };
     let row_set = |v: &str| {
         if multi {
@@ -734,12 +775,24 @@ fn spec_with(model: &Model, observe: bool) -> String {
         }
     };
     let mut init = Vec::new();
+    // What the related row starts as: absent when the code creates such
+    // rows, else any status.
+    let par_start = match &model.parent {
+        Some(p) if p.starts_absent && !observe => format!("{{{}}}", string(ABSENT)),
+        _ => format!("PStates \\cup {{{}}}", string(ABSENT)),
+    };
     if observe {
         init.push(format!("status \\in States \\cup {{{}}}", string(ABSENT)));
     } else if model.starts_absent {
-        init.push(format!("status = {}", per_row(&string(ABSENT))));
+        match &model.parent {
+            Some(_) => init.push(format!(
+                "status \\in {}",
+                with_par(format!("{{[x \\in Slots |-> {}]}}", string(ABSENT)), &par_start)
+            )),
+            None => init.push(format!("status = {}", per_row(&string(ABSENT)))),
+        }
     } else {
-        init.push(format!("status \\in {}", row_set("States")));
+        init.push(format!("status \\in {}", with_par(row_set("States"), &par_start)));
     }
     if has_vals(model) {
         if model.starts_absent && !observe {
@@ -767,7 +820,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
                 .collect();
             init.push(format!(
                 "vals \\in {}",
-                row_set(&format!("[{}]", any.join(", ")))
+                with_par(row_set(&format!("[{}]", any.join(", "))), "{<<>>}")
             ));
         }
     }
@@ -853,7 +906,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
             init.push(format!("born = (status # {})", string(ABSENT)));
         } else if multi {
             init.push(format!(
-                "born = [x \\in Slots |-> {}]",
+                "born = [x \\in Rows |-> {}]",
                 if model.starts_absent { "FALSE" } else { "TRUE" }
             ));
         } else {
@@ -1365,7 +1418,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                 // Per row, with several rows.
                 let each = |e: String| {
                     if model.multi() {
-                        format!("[x \\in Slots |-> {e}]")
+                        format!("[x \\in Rows |-> {e}]")
                     } else {
                         e
                     }
@@ -1683,6 +1736,7 @@ fn target(s: &mut Ssa, vals: &Vals, from: &str) -> String {
     match vals {
         Vals::One(v) => string(v),
         Vals::Any => s.choose("t", "States"),
+        Vals::Set(v) => s.choose("t", &set(v)),
         Vals::Keep => from.to_owned(),
     }
 }
@@ -1870,14 +1924,16 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
     let all = |list: &[String]| list.len() == model.states.len();
     let multi = model.multi();
     let fields = model.tracked();
+    // A statement on the related row (`Model::parent`) acts on `par`.
+    let par = stmt.parent.then(|| PAR.to_owned());
     // The row, for a statement on a named row that needs it created first.
-    let mut named_row: Option<String> = None;
-    if stmt.needs_born {
+    let mut named_row: Option<String> = par.clone();
+    if stmt.needs_born && !stmt.parent {
         if multi {
             let slot = match &stmt.kind {
                 StmtKind::Read { slot, .. }
                 | StmtKind::Write { slot, .. }
-                | StmtKind::LockRow { slot }
+                | StmtKind::LockRow { slot, .. }
                 | StmtKind::LockKey { slot, .. } => slot.clone(),
                 _ => None,
             };
@@ -1904,7 +1960,9 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
     match (&stmt.kind, outcome) {
         (StmtKind::Create { status, set, stamp }, Outcome::Hit) => {
             // Several rows: any of them that is absent.
-            let r = if multi {
+            let r = if par.is_some() {
+                par.clone()
+            } else if multi {
                 Some(s.choose("r", "Slots"))
             } else {
                 None
@@ -1914,6 +1972,13 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             s.guard(format!("{v} = {}", string(ABSENT)));
             if model.has_tx {
                 s.guard(format!("{} = NONE", s.at(&s.rl, r)));
+            }
+            // The foreign key: a row of the entity is made only once its
+            // related row exists for this transaction (Postgres waits for
+            // one another transaction is making).
+            if model.parent.is_some() && !stmt.parent {
+                let p = s.view_at(model, Some(PAR));
+                s.guard(format!("{p} # {}", string(ABSENT)));
             }
             let t = target(s, status, ABSENT);
             let (st, vals, cm, cvals, rl, born) = (
@@ -2014,7 +2079,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 s.set_local(&[(f.clone(), string(FOUND))]);
             }
         }
-        (StmtKind::ReadMany { field, filter }, Outcome::Hit) => {
+        (StmtKind::ReadMany { field, filter, .. }, Outcome::Hit) => {
             let r = if multi {
                 Some(s.choose("r", "Slots"))
             } else {
@@ -2052,7 +2117,12 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 s.set_local(&[(f.clone(), string(NO_ROW))]);
             }
         }
-        (StmtKind::ReadMany { field, .. }, Outcome::Miss) => {
+        (StmtKind::ReadMany { field, filter, exact }, Outcome::Miss) => {
+            if *exact {
+                // It leaves the tracked row out only when it does not match.
+                let v = s.view_at(model, Some("x"));
+                s.guard(format!("~(\\E x \\in Slots : {v} \\in {})", set(filter)));
+            }
             s.seen = Some((string(NO_ROW), s.vals.clone()));
             if let Some(f) = field {
                 s.set_local(&[(f.clone(), string(NO_ROW))]);
@@ -2173,6 +2243,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             if has_field(proc, KNOWN) {
                 let known = match to {
                     Vals::One(_) => format!("{{{t}}}"),
+                    Vals::Set(v) => set(v),
                     Vals::Any | Vals::Keep => "States".into(),
                 };
                 updates.push((KNOWN.to_owned(), known));
@@ -2190,7 +2261,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 s.set_local(&[(f.clone(), string(v))]);
             }
         }
-        (StmtKind::LockRow { slot }, Outcome::Locked) => {
+        (StmtKind::LockRow { slot, .. }, Outcome::Locked) => {
             let r = match named_row.clone() {
                 Some(r) => Some(r),
                 None => row_of(model, s, slot),
@@ -2202,7 +2273,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             let rl = s.rl.clone();
             s.rl = s.put("rl", &rl, r, "me");
         }
-        (StmtKind::LockRow { slot }, Outcome::Miss) => {
+        (StmtKind::LockRow { slot, .. }, Outcome::Miss) => {
             let r = match named_row.clone() {
                 Some(r) => Some(r),
                 None => row_of(model, s, slot),
@@ -2234,7 +2305,9 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
         }
         (StmtKind::LockVal { .. }, Outcome::Miss) => {}
         (StmtKind::Havoc, Outcome::Changed) => {
-            let r = if multi {
+            let r = if par.is_some() {
+                par.clone()
+            } else if multi {
                 Some(s.choose("r", "Slots"))
             } else {
                 None
@@ -2259,8 +2332,12 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 }
                 None => None,
             };
-            let v = s.choose("t", &format!("States \\cup {{{}}}", string(ABSENT)));
-            let nv = if has_vals(model) {
+            let states = if stmt.parent { "PStates" } else { "States" };
+            let v = s.choose("t", &format!("{states} \\cup {{{}}}", string(ABSENT)));
+            let nv = if has_vals(model) && stmt.parent {
+                // The related row holds no numbers.
+                s.at(&s.vals, r)
+            } else if has_vals(model) {
                 let fs: Vec<String> = model
                     .nums
                     .iter()
@@ -2375,10 +2452,11 @@ fn bulk_write(
     let t = match to {
         Vals::One(v) => string(v),
         Vals::Any => s.choose("t", "[Slots -> States]") + "[x]",
+        Vals::Set(v) => s.choose("t", &format!("[Slots -> {}]", set(v))) + "[x]",
         Vals::Keep => s.view_at(model, Some("x")),
     };
     let new_st = format!(
-        "[x \\in Slots |-> IF x \\in {hit} THEN {t} ELSE {}[x]]",
+        "[x \\in Rows |-> IF x \\in {hit} THEN {t} ELSE {}[x]]",
         s.st
     );
     s.st = s.bind("st", new_st);
@@ -2412,7 +2490,7 @@ fn bulk_write(
         s.vals = s.bind(
             "vs",
             format!(
-                "[x \\in Slots |-> IF x \\in {hit} THEN [{vv} EXCEPT {}] ELSE {}[x]]",
+                "[x \\in Rows |-> IF x \\in {hit} THEN [{vv} EXCEPT {}] ELSE {}[x]]",
                 ex.join(", "),
                 s.vals
             ),
@@ -2422,14 +2500,24 @@ fn bulk_write(
         s.rl = s.bind(
             "rl",
             format!(
-                "[x \\in Slots |-> IF x \\in {hit} THEN me ELSE {}[x]]",
+                "[x \\in Rows |-> IF x \\in {hit} THEN me ELSE {}[x]]",
                 s.rl
             ),
         );
     } else if model.has_tx {
-        s.cm = s.bind("cm", s.st.clone());
+        // Only the rows it wrote commit: another row may hold another
+        // transaction's uncommitted write.
+        let (st, cm) = (s.st.clone(), s.cm.clone());
+        s.cm = s.bind(
+            "cm",
+            format!("[x \\in Rows |-> IF x \\in {hit} THEN {st}[x] ELSE {cm}[x]]"),
+        );
         if has_vals(model) {
-            s.cvals = s.bind("cv", s.vals.clone());
+            let (vs, cvs) = (s.vals.clone(), s.cvals.clone());
+            s.cvals = s.bind(
+                "cv",
+                format!("[x \\in Rows |-> IF x \\in {hit} THEN {vs}[x] ELSE {cvs}[x]]"),
+            );
         }
     }
     s.seen = Some((string(UNKNOWN), s.vals.clone()));

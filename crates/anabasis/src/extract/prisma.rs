@@ -9,7 +9,7 @@ use std::rc::Rc;
 use oxc_ast::ast::{Argument, CallExpression};
 use oxc_span::Span;
 
-use super::ops::{BindId, IOp, IRow, IUpdate, IVal, Name};
+use super::ops::{BindId, IOp, IRelated, IRow, IUpdate, IVal, Name};
 use super::value::{Handle, Obj, RowVal, Value};
 use super::{BindKind, Extractor};
 use crate::adapter;
@@ -330,6 +330,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             "findMany" => {
                 let (_, filter) = self.analyze_where(entity, &get("where"));
+                let mut matches = self.num_filter(entity, &get("where"));
+                matches.extend(self.rel_filter(entity, &get("where")));
+                // `skip`, `cursor`, `take`, `distinct` and anything unknown
+                // may leave out a row that matches.
+                let plain = match &arg {
+                    Value::Object(o) if !o.opaque => o.props.iter().all(|(k, _)| {
+                        matches!(
+                            k.as_str(),
+                            "where" | "select" | "include" | "omit" | "orderBy"
+                        )
+                    }),
+                    Value::Undefined => true,
+                    _ => false,
+                };
+                let exact = plain
+                    && !self.ents[entity].rels.is_empty()
+                    && self.where_exact(entity, &get("where"), &matches);
                 let (has_status, nums) = self.selected(entity, &arg);
                 let base = self
                     .pending_name
@@ -340,6 +357,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.emit(IOp::ReadMany {
                     entity,
                     filter,
+                    matches,
+                    exact,
                     bind,
                     site,
                 });
@@ -374,6 +393,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let (row, filter) = self.analyze_where(entity, &get("where"));
                 let same_as = self.compare_and_set(entity, &filter, &get("where"));
                 let matches = self.num_filter(entity, &get("where"));
+                let related = self.related_filters(entity, &get("where"));
                 let data = get("data");
                 self.nested_writes(span, model, &data);
                 let to = self.data_status(entity, &data, span);
@@ -386,6 +406,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     && sets.is_empty()
                     && self.ents[entity].times.is_empty()
                 {
+                    // It changes nothing tracked, but it locks the row it
+                    // names until the transaction ends when nothing in its
+                    // `where` can keep it from matching (`queue.update({
+                    // where: { id }, data: { lastClaimAt } })`): a lock that
+                    // serializes it with the other writers of that row.
+                    if matches!(row, IRow::Unique { value: Some(_), .. })
+                        && filter == Where::Any
+                        && same_as.is_none()
+                        && matches.is_empty()
+                        && related.is_empty()
+                        && self.where_only_names_row(&get("where"))
+                    {
+                        self.emit(IOp::LockRow {
+                            entity,
+                            row,
+                            throws: method == "update",
+                            site,
+                        });
+                    }
                     return Value::Unknown;
                 }
                 let filter = if same_as.is_some() {
@@ -409,6 +448,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     set,
                     sets,
                     same_as,
+                    related,
                     on_no_match,
                     bind,
                     site,
@@ -465,6 +505,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 set,
                                 sets,
                                 same_as: None,
+                                related: Vec::new(),
                                 on_no_match: OnNoMatch::Noop,
                                 bind,
                                 site,
@@ -521,6 +562,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let (filter, _) = self.status_filter(entity, obj);
         (row, filter.to_where(&self.ents[entity].states))
+    }
+
+    /// Whether a `where` has one key, the unique field that names the row:
+    /// nothing else in it can keep the row from matching.
+    fn where_only_names_row(&self, w: &Value<'a>) -> bool {
+        matches!(w, Value::Object(o) if !o.opaque && o.props.len() == 1)
     }
 
     /// What a `where` says about tracked numeric fields: comparisons every
@@ -580,6 +627,63 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             _ => {}
         }
+    }
+
+    /// What a `where` says about the rows the written row relates to through
+    /// a single-field foreign key (`queue: { status: ACTIVE }`, or the same
+    /// under `is`), at the top level: the related entity's status and
+    /// tracked numbers. The related row is the one the foreign key names in
+    /// the same `where` (`queueId`), else `"?"`. A filter on a model that is
+    /// not an entity, or one it cannot read, is left out: it only matches
+    /// more rows.
+    pub(crate) fn related_filters(&self, entity: usize, w: &Value<'a>) -> Vec<IRelated> {
+        let mut out = Vec::new();
+        let Value::Object(obj) = w else {
+            return out;
+        };
+        if obj.opaque {
+            return out;
+        }
+        let model = &self.p.schema.models[self.ents[entity].model];
+        for (fk, target, referenced) in model.relations() {
+            let Some(relation) = model.relation_field(&fk.name) else {
+                continue;
+            };
+            let Some(other) = self
+                .ents
+                .iter()
+                .position(|e| self.p.schema.models[e.model].name == target)
+            else {
+                continue;
+            };
+            let inner = match obj.get(relation) {
+                Value::Object(o) if !o.opaque && o.props.len() == 1 && o.has("is") => o.get("is"),
+                Value::Object(o) if !o.opaque && !o.has("is") && !o.has("isNot") => {
+                    Value::Object(o)
+                }
+                _ => continue,
+            };
+            let (_, filter) = self.analyze_where(other, &inner);
+            let matches = self.num_filter(other, &inner);
+            if filter == Where::Any && matches.is_empty() {
+                continue;
+            }
+            let named = match obj.get(&fk.name) {
+                Value::Object(o) if !o.opaque && o.props.len() == 1 => o.get("equals"),
+                v => v,
+            };
+            let row = IRow::Unique {
+                field: referenced.to_owned(),
+                value: name_of(&named),
+            };
+            out.push(IRelated {
+                entity: other,
+                row,
+                filter,
+                matches,
+            });
+        }
+        out
     }
 
     /// What a `where` says about relations: a plain value or `equals`, at

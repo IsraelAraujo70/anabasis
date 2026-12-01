@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -218,6 +218,13 @@ pub enum Op {
         entity: String,
         #[serde(rename = "where")]
         filter: Where,
+        /// What the filter says about relations, as on `read`.
+        #[serde(default, rename = "match", skip_serializing_if = "Vec::is_empty")]
+        matches: Vec<FieldCmp>,
+        /// The whole `where` is in `where` and `match`: a row the model holds
+        /// is in the list exactly when it matches them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact: bool,
         bind: String,
         at: Loc,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -241,6 +248,10 @@ pub enum Op {
         /// The `set_later` fields of the entity it gives a value.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sets: Vec<String>,
+        /// What the filter says about a related row (`queue: { status:
+        /// ACTIVE }`): the row matches only while that row does too.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        related: Vec<Related>,
         on_no_match: OnNoMatch,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bind: Option<String>,
@@ -251,6 +262,10 @@ pub enum Op {
     Lock {
         #[serde(flatten)]
         lock: Lock,
+        /// A row lock that throws when it finds no row: Prisma's `update`
+        /// of a row it only locks (`data` changes nothing tracked).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        throws: bool,
         at: Loc,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         via: Vec<Loc>,
@@ -545,6 +560,13 @@ pub enum Cond {
         negated: bool,
         outcomes: Vec<Option<String>>,
     },
+    /// Some row of the list `read_many` `list` returned has its status in
+    /// `states` (`rows.some(r => r.status === S)`, `rows.filter(...).length
+    /// > 0`).
+    Some {
+        list: String,
+        states: Vec<String>,
+    },
     Not(Box<Cond>),
     And(Vec<Cond>),
     Or(Vec<Cond>),
@@ -581,6 +603,11 @@ enum CondRepr {
     OutcomeNotIn {
         outcome: String,
         not_in: Vec<Option<String>>,
+    },
+    Some {
+        some: String,
+        #[serde(rename = "in")]
+        states: Vec<String>,
     },
     Not {
         not: Box<CondRepr>,
@@ -634,6 +661,7 @@ impl From<Cond> for CondRepr {
                 outcome: value,
                 not_in: outcomes,
             },
+            Cond::Some { list, states } => CondRepr::Some { some: list, states },
             Cond::Not(inner) => CondRepr::Not {
                 not: Box::new((*inner).into()),
             },
@@ -678,6 +706,7 @@ impl TryFrom<CondRepr> for Cond {
                 negated: true,
                 outcomes: not_in,
             },
+            CondRepr::Some { some, states } => Cond::Some { list: some, states },
             CondRepr::Not { not } => Cond::Not(Box::new(Cond::try_from(*not)?)),
             CondRepr::And { and } => Cond::And(
                 and.into_iter()
@@ -896,6 +925,24 @@ impl CmpOp {
     }
 }
 
+/// A filter on a row of another entity that the written row relates to
+/// through a foreign key (`queue: { status: ACTIVE }` on a job): the write
+/// matches a row only while its related row satisfies `where` and `match`.
+/// Postgres reads the related row at the statement's snapshot, without
+/// locking it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Related {
+    pub entity: String,
+    /// The related row, named by the foreign key's value in the same
+    /// `where` (`queueId`), or `"?"`.
+    pub row: Row,
+    #[serde(rename = "where")]
+    pub filter: Where,
+    #[serde(default, rename = "match", skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<FieldCmp>,
+}
+
 /// One condition of a filter on a numeric field: `field op value`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1058,6 +1105,10 @@ pub enum Term {
         field: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         row: Option<String>,
+        /// The foreign key the field is read through: `j.queue.status` is
+        /// the `status` of the row `queueId` names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<String>,
     },
     Int(i64),
     State(String),
@@ -1159,8 +1210,16 @@ impl Expr {
         match self {
             Expr::Cmp { left, right, .. } => {
                 for t in [left, right] {
-                    if let Term::Field { field, .. } = t {
-                        out.insert(field.clone());
+                    match t {
+                        // Read through a relation: the row's own field it
+                        // names is the foreign key.
+                        Term::Field { via: Some(fk), .. } => {
+                            out.insert(fk.clone());
+                        }
+                        Term::Field { field, .. } => {
+                            out.insert(field.clone());
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1168,6 +1227,30 @@ impl Expr {
             Expr::Not(e) => e.fields(out),
             Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| e.fields(out)),
         }
+    }
+
+    /// The foreign keys the expression reads a related row through, in
+    /// order, once each.
+    pub fn vias(&self) -> Vec<String> {
+        fn walk(e: &Expr, out: &mut Vec<String>) {
+            match e {
+                Expr::Cmp { left, right, .. } => {
+                    for t in [left, right] {
+                        if let Term::Field { via: Some(fk), .. } = t
+                            && !out.contains(fk)
+                        {
+                            out.push(fk.clone());
+                        }
+                    }
+                }
+                Expr::Outcome { .. } => {}
+                Expr::Not(e) => walk(e, out),
+                Expr::And(es) | Expr::Or(es) => es.iter().for_each(|e| walk(e, out)),
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, &mut out);
+        out
     }
 
     /// Every provider the expression reads.
