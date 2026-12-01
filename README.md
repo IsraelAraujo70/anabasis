@@ -293,6 +293,13 @@ once the lease another run holds ran out (`job-lease/after-expiry`), and a
 run whose lease was taken over writes the row no more (`job-lease/fenced`),
 checked on an abstract clock ([how](docs/model.md#leases)).
 
+`eventually<Payment>('failed-payment-gets-refunded', (p) => ...)` takes the
+same expressions as a `promise` and asks less: a row may break it, but does
+not stay broken. A run may die halfway (at most one per behaviour), runs in
+progress keep going and crons keep firing, so a reconciliation cron can
+repair what a crash left; the report shows the behaviour that never repairs
+it ([how](docs/model.md#promises-about-what-happens-later)).
+
 
 A provider, a queue or a webhook has no code to read, so by default what it
 says can be anything, any number of times. The same file can declare one,

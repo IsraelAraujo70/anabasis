@@ -462,7 +462,9 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
             Target::Promise(promise),
             slice.rows,
         );
-        model.symmetry = slice.symmetry;
+        // Symmetry can hide a liveness violation (TLC warns so): off for
+        // an `eventually` promise.
+        model.symmetry = slice.symmetry && promise.kind != crate::ir::PromiseKind::Eventually;
         let (mut exploration, mut refinements, mut given_up) =
             explore_refined(&mut model, dir, checker, promise)?;
         // A field only a filter brought in (a version counter) may leave the
@@ -485,7 +487,7 @@ fn check_slice(slice: &Slice, checker: &Checker, dir: &Path) -> Result<SliceRepo
                 Target::Promise(promise),
                 slice.rows,
             );
-            model.symmetry = slice.symmetry;
+            model.symmetry = slice.symmetry && promise.kind != crate::ir::PromiseKind::Eventually;
             (exploration, refinements, given_up) =
                 explore_refined(&mut model, dir, checker, promise)?;
         }

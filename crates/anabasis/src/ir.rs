@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1391,9 +1391,9 @@ fn rows_are_named(
                     (None, true, _) => true,
                     (Some(_), true, _) => false,
                     (Some(r), false, PromiseKind::Step) => r == BEFORE || r == AFTER,
-                    (Some(r), false, PromiseKind::Always) => rows.iter().any(|n| n == r),
+                    (Some(r), false, _) => rows.iter().any(|n| n == r),
                     (None, false, PromiseKind::Step) => false,
-                    (None, false, PromiseKind::Always) => rows.is_empty(),
+                    (None, false, _) => rows.is_empty(),
                 };
                 if !ok {
                     return Err(format!(
@@ -1435,11 +1435,27 @@ pub enum PromiseKind {
     /// before or after the step (`row`), and `ever` is about the moments up
     /// to `before`.
     Step,
+    /// A row that breaks the expression keeps it again later, as long as
+    /// every run in progress keeps taking steps (`!holds ~> holds`): its
+    /// fields name the row, as in `Always`.
+    Eventually,
 }
 
 impl PromiseKind {
     fn is_always(&self) -> bool {
         *self == PromiseKind::Always
+    }
+
+    /// Its expression is about the row at one moment, as `Always`'s is
+    /// (every kind but `Step`).
+    pub fn about_a_moment(self) -> bool {
+        self != PromiseKind::Step
+    }
+
+    /// Its model lets a run die between two statements (#26): a promise
+    /// about what happens later.
+    pub fn runs_may_die(self) -> bool {
+        self == PromiseKind::Eventually
     }
 }
 

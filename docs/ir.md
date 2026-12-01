@@ -86,6 +86,18 @@ part each adapter supplies.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
 
+## What changed from v13, and why
+
+A promise may ask that a row which breaks it does not stay broken (#26,
+corpus case `41-payment-failed-refunded`). This is an addition: every v13
+IR is a v14 IR with the version changed.
+
+1. **`"kind": "eventually"`** on a promise, besides `step` (and `always`,
+   when absent): `holds` is about the row at one moment, as in a
+   `promise` over one row, and the promise is that a committed row breaking
+   it keeps it again later ([model.md](model.md#promises-about-what-happens-later)).
+   It comes from `eventually<Row>(name, (r) => ...)`.
+
 ## What changed from v12, and why
 
 A promise may now filter, total and test the rows of another model tied
@@ -195,6 +207,7 @@ v9 IR reads the same, with `"ir"` bumped (readers deny unknown fields).
 |---|---|---|
 | `"ir": 9` | `"ir": 10` | the shape grew |
 | a promise is about the row at every moment | `"kind": "step"` (absent means `always`): about every step that changes the committed row | `step<Row>(name, (before, after) => ...)` in `anabasis.promises.ts` |
+| a promise says the row never breaks | `"kind": "eventually"`: a row that breaks it does not stay broken (v14) | `eventually<Row>(name, (r) => ...)` in `anabasis.promises.ts` |
 | a field term's `row` names one of two rows | in a step, `"row": "before" \| "after"` | a step names the row before and after it |
 | `holds` has `cmp`, `not`, `and`, `or` and provider terms | also `{"ever": e}`: `e` held on the committed row at some moment since the create, up to the moment the enclosing expression is about; fields inside name that moment's row | the row's past, without a variable in the code |
 | `fields` are the `Int` fields promises name | also the `Int` fields the `where` of a write tests, when the write changes the status or a field of an entity a promise names, until the set closes | that filter decides what the promise sees (corpus case 35) |

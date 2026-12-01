@@ -65,6 +65,10 @@ pub struct Found {
     pub event: Event,
     /// From the initial state to the step that did it.
     pub trace: Trace,
+    /// For an `eventually` promise's counterexample, which goes on forever:
+    /// `Some(None)` when nothing happens after the last state, `Some(Some(i))`
+    /// when the behaviour goes from the last state back to state `i`.
+    pub lasso: Option<Option<usize>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -79,6 +83,8 @@ pub struct Exploration {
 struct Outcome {
     trace: Option<Vec<TraceState>>,
     distinct: u64,
+    /// Where a liveness counterexample loops (see [`Found::lasso`]).
+    lasso: Option<Option<usize>>,
 }
 
 /// A run cannot go on: the checker failed or printed something unexpected.
@@ -118,10 +124,17 @@ pub fn explore(model: &Model, dir: &Path, checker: &Checker) -> Result<Explorati
             format!("{}.tla", tla::seen_module_name(model)),
             tla::seen_module(model, &seen),
         )?;
-        let outcome = run(checker, dir, &name)?;
+        let outcome = run(checker, dir, &name, false)?;
         result.runs += 1;
         let Some(trace) = outcome.trace else {
             result.distinct = outcome.distinct;
+            if model
+                .promise
+                .as_ref()
+                .is_some_and(|p| p.kind == crate::ir::PromiseKind::Eventually)
+            {
+                liveness(model, dir, checker, &name, &mut result)?;
+            }
             return Ok(result);
         };
         let last = trace
@@ -137,6 +150,7 @@ pub fn explore(model: &Model, dir: &Path, checker: &Checker) -> Result<Explorati
                 result.found.push(Found {
                     event,
                     trace: trace.clone(),
+                    lasso: None,
                 });
             }
         }
@@ -147,6 +161,53 @@ pub fn explore(model: &Model, dir: &Path, checker: &Checker) -> Result<Explorati
             )));
         }
     }
+}
+
+/// An `eventually` promise, once every event is seen: one more run with its
+/// property, which gives one behaviour that breaks it, if any. It is placed
+/// at the step into the state the behaviour stops in or loops back to.
+fn liveness(
+    model: &Model,
+    dir: &Path,
+    checker: &Checker,
+    name: &str,
+    result: &mut Exploration,
+) -> Result<(), RunError> {
+    fs::write(dir.join(format!("{name}.cfg")), tla::cfg_liveness(model))
+        .map_err(|e| RunError(format!("{name}.cfg: {e}")))?;
+    let outcome = run(checker, dir, name, true)?;
+    result.runs += 1;
+    result.distinct = outcome.distinct;
+    let Some(trace) = outcome.trace else {
+        return Ok(());
+    };
+    // The step into the state the behaviour stops in, or loops back to:
+    // after it, the row never keeps the promise again.
+    let entry = match outcome.lasso {
+        Some(Some(i)) if i > 0 => &trace[i],
+        _ => trace.last().unwrap_or(&trace[0]),
+    };
+    let (pid, _, aid) = entry.step();
+    let at = model
+        .procs
+        .iter()
+        .find(|p| p.pid == pid)
+        .and_then(|p| {
+            let a = p.actions.iter().find(|a| a.id == aid)?;
+            Some(p.stmts[a.stmt].at.to_string())
+        })
+        .ok_or_else(|| RunError(format!("{name}: a liveness counterexample with no step")))?;
+    result.found.push(Found {
+        event: Event {
+            kind: EventKind::Promise,
+            at,
+            from: "-".into(),
+            to: "-".into(),
+        },
+        trace: Rc::new(trace),
+        lasso: outcome.lasso,
+    });
+    Ok(())
 }
 
 fn events_of(state: &TraceState) -> Result<Vec<Event>, String> {
@@ -177,14 +238,16 @@ fn events_of(state: &TraceState) -> Result<Vec<Event>, String> {
     Ok(out)
 }
 
-fn run(checker: &Checker, dir: &Path, name: &str) -> Result<Outcome, RunError> {
+/// One run of the checker; with `live`, the configuration has the property
+/// of an `eventually` promise, whose counterexample is a lasso.
+fn run(checker: &Checker, dir: &Path, name: &str, live: bool) -> Result<Outcome, RunError> {
     match checker {
-        Checker::Everystate { bin } => everystate(bin, dir, name),
-        Checker::Tlc { java, jar } => tlc(java, jar, dir, name),
+        Checker::Everystate { bin } => everystate(bin, dir, name, live),
+        Checker::Tlc { java, jar } => tlc(java, jar, dir, name, live),
     }
 }
 
-fn everystate(bin: &Path, dir: &Path, name: &str) -> Result<Outcome, RunError> {
+fn everystate(bin: &Path, dir: &Path, name: &str, live: bool) -> Result<Outcome, RunError> {
     let out = Command::new(bin)
         .current_dir(dir)
         .args(["-json", "-workers", "1", "-config"])
@@ -206,8 +269,17 @@ fn everystate(bin: &Path, dir: &Path, name: &str) -> Result<Outcome, RunError> {
         Some("ok") => Ok(Outcome {
             trace: None,
             distinct,
+            lasso: None,
         }),
-        Some("invariant") if json.get("name").and_then(|n| n.as_str()) == Some(tla::INVARIANT) => {
+        Some(status @ ("invariant" | "liveness"))
+            if json.get("name").and_then(|n| n.as_str())
+                == Some(if status == "invariant" {
+                    tla::INVARIANT
+                } else {
+                    tla::LIVENESS
+                })
+                && (status == "invariant" || live) =>
+        {
             let steps = json
                 .get("trace")
                 .and_then(|t| t.as_array())
@@ -227,16 +299,35 @@ fn everystate(bin: &Path, dir: &Path, name: &str) -> Result<Outcome, RunError> {
                 }
                 trace.push(TraceState { vars });
             }
+            // A loop back ends with a state equal to an earlier one: drop
+            // it, and say which one it is.
+            let lasso = (status == "liveness").then(|| {
+                let looped = json.get("loopTo").and_then(|l| l.as_i64()).unwrap_or(-1) >= 0;
+                let last = trace.last().map(|t| t.vars.clone());
+                match last {
+                    Some(last) if looped && trace.len() > 1 => {
+                        let back = trace[..trace.len() - 1]
+                            .iter()
+                            .position(|t| same_state(&t.vars, &last));
+                        if back.is_some() {
+                            trace.pop();
+                        }
+                        back
+                    }
+                    _ => None,
+                }
+            });
             Ok(Outcome {
                 trace: Some(trace),
                 distinct,
+                lasso,
             })
         }
         other => Err(fail(&format!("unexpected status {other:?}"))),
     }
 }
 
-fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunError> {
+fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str, live: bool) -> Result<Outcome, RunError> {
     let meta = dir.join(format!("{name}.states"));
     // TLC copies the standard modules (`Integers.tla`) out of its jar into
     // the JVM's temporary directory before parsing them; two TLC runs
@@ -283,11 +374,21 @@ fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunEr
         return Ok(Outcome {
             trace: None,
             distinct,
+            lasso: None,
         });
     }
-    if !stdout.contains(&format!("Error: Invariant {} is violated.", tla::INVARIANT)) {
+    let temporal = live && stdout.contains("Error: Temporal properties were violated.");
+    if !temporal && !stdout.contains(&format!("Error: Invariant {} is violated.", tla::INVARIANT)) {
         return Err(fail("neither a pass nor the invariant"));
     }
+    // `Back to state N: <...>`, or `State N: Stuttering`.
+    let lasso = temporal.then(|| {
+        stdout.lines().find_map(|l| {
+            let rest = l.strip_prefix("Back to state ")?;
+            let n: usize = rest.split(':').next()?.trim().parse().ok()?;
+            n.checked_sub(1)
+        })
+    });
     let mut trace = Vec::new();
     let mut current: Option<BTreeMap<String, Value>> = None;
     let mut pending: Option<(String, String)> = None;
@@ -305,6 +406,13 @@ fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunEr
         Ok(())
     };
     for line in stdout.lines() {
+        if line.starts_with("Back to state ") || line.contains(": Stuttering") {
+            flush(&mut pending, &mut current)?;
+            if let Some(state) = current.take() {
+                trace.push(TraceState { vars: state });
+            }
+            break;
+        }
         if line.starts_with("State ") && line.contains(": <") {
             flush(&mut pending, &mut current)?;
             if let Some(state) = current.take() {
@@ -336,5 +444,17 @@ fn tlc(java: &Path, jar: &Path, dir: &Path, name: &str) -> Result<Outcome, RunEr
     Ok(Outcome {
         trace: Some(trace),
         distinct,
+        lasso,
     })
+}
+
+/// The same state, as the fingerprint sees it (`step` aside).
+fn same_state(a: &BTreeMap<String, Value>, b: &BTreeMap<String, Value>) -> bool {
+    let strip = |m: &BTreeMap<String, Value>| {
+        m.iter()
+            .filter(|(k, _)| k.as_str() != "step")
+            .map(|(k, v)| (k.clone(), format!("{v:?}")))
+            .collect::<Vec<_>>()
+    };
+    strip(a) == strip(b)
 }

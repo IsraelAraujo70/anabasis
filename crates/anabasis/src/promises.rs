@@ -77,6 +77,19 @@ export declare function promise<Row>(name: string, holds: (row: Row, other: Row)
 export declare function step<Row>(name: string, holds: (before: Row, after: Row) => boolean): void;
 
 /**
+ * A row of `Row` that breaks `holds` keeps it again later: a run that left
+ * it broken, or died halfway (a crash, a lost connection), is repaired by
+ * what runs after it. Every run in progress keeps taking steps until it
+ * ends or dies, at most one run dies, and every cron keeps firing; nothing
+ * else has to start (a request, a message): `eventually<Payment>(
+ * 'failed-payment-gets-refunded', (p) => p.status !== PaymentStatus.FAILED ||
+ * rows<Refund>((r) => r.paymentId === p.id).count() >= 1)`. The same
+ * expressions as a `promise` over one row. A `promise` says the row never
+ * breaks; this says it does not stay broken.
+ */
+export declare function eventually<Row>(name: string, holds: (row: Row) => boolean): void;
+
+/**
  * Treat what `fn` returns as any value: `cut(PricingService.prototype.quote)`.
  * Its statements are still followed; the reads that only fed its result leave
  * the model, which gets smaller and less precise.
@@ -411,7 +424,7 @@ impl<'a> Reader<'_, 'a> {
                     let Expression::CallExpression(call) = &e.expression else {
                         return Err(self.error(
                             e.span,
-                            "only `promise<Model>(name, row => ...)`, `step<Model>(name, (before, after) => ...)` and `cut(fn)` calls may follow the imports",
+                            "only `promise<Model>(name, row => ...)`, `step<Model>(name, (before, after) => ...)`, `eventually<Model>(name, row => ...)` and `cut(fn)` calls may follow the imports",
                         ));
                     };
                     let callee = match &call.callee {
@@ -432,10 +445,17 @@ impl<'a> Reader<'_, 'a> {
                             }
                         }
                         "assume" => self.assume(call, &mut out.providers)?,
-                        "promise" | "step" | "lease" => {
+                        "promise" | "step" | "lease" | "eventually" => {
                             let declared = match callee {
                                 "promise" => {
                                     vec![self.promise(call, PromiseKind::Always, &out.providers)?]
+                                }
+                                "eventually" => {
+                                    vec![self.promise(
+                                        call,
+                                        PromiseKind::Eventually,
+                                        &out.providers,
+                                    )?]
                                 }
                                 "step" => {
                                     vec![self.promise(call, PromiseKind::Step, &out.providers)?]
@@ -463,7 +483,7 @@ impl<'a> Reader<'_, 'a> {
                         other => {
                             return Err(self.error(
                                 call.callee.span(),
-                                format!("`{other}` is not `promise`, `step`, `lease`, `cut`, `answers`, `callback`, `assume` or `delivers`"),
+                                format!("`{other}` is not `promise`, `step`, `eventually`, `lease`, `cut`, `answers`, `callback`, `assume` or `delivers`"),
                             ));
                         }
                     }
@@ -836,6 +856,7 @@ impl<'a> Reader<'_, 'a> {
         let callee = match kind {
             PromiseKind::Always => "promise",
             PromiseKind::Step => "step",
+            PromiseKind::Eventually => "eventually",
         };
         let model = match ty {
             // The model the type names, through an alias it was imported
@@ -879,6 +900,7 @@ impl<'a> Reader<'_, 'a> {
             let example = match kind {
                 PromiseKind::Always => "promise<Product>('name', (p) => ...)",
                 PromiseKind::Step => "step<Job>('name', (before, after) => ...)",
+                PromiseKind::Eventually => "eventually<Payment>('name', (p) => ...)",
             };
             return Err(self.error(
                 call.span,
@@ -905,12 +927,14 @@ impl<'a> Reader<'_, 'a> {
         let items = arrow.params.items.as_slice();
         let (min, expected) = match kind {
             PromiseKind::Always => (1, "one parameter, the row, or two, two different rows"),
+            PromiseKind::Eventually => (1, "one parameter, the row"),
             PromiseKind::Step => (
                 2,
                 "the row before and the row after: `(before, after) => ...`",
             ),
         };
-        if items.len() < min || items.len() > 2 || arrow.params.rest.is_some() {
+        let max = if kind.runs_may_die() { 1 } else { 2 };
+        if items.len() < min || items.len() > max || arrow.params.rest.is_some() {
             return Err(self.error(arrow.params.span, format!("the function takes {expected}")));
         }
         let mut params = Vec::new();
@@ -925,8 +949,8 @@ impl<'a> Reader<'_, 'a> {
         }
         let shape = match (kind, params.len()) {
             (PromiseKind::Step, _) => Shape::Step,
-            (PromiseKind::Always, 2) => Shape::Two,
-            (PromiseKind::Always, _) => Shape::One,
+            (_, 2) => Shape::Two,
+            (_, _) => Shape::One,
         };
         let body = match &arrow.body {
             ArrowFunctionBody::FunctionBody(_) => None,

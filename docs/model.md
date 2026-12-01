@@ -801,6 +801,58 @@ step only removes growths the real row could not have without the read
 seeing them, since the row holds that same stamp until another statement
 runs.
 
+## Promises about what happens later
+
+`eventually<Row>(name, (r) => holds)` (#26) asks that a row which breaks
+`holds` does not stay broken: on the committed row, `!holds ~> holds`. It
+reads the same expressions as a `promise` over one row. A `promise` says
+the row never breaks; `eventually` allows it to break and asks that what
+runs afterwards repairs it. Its model is the one a `promise` gets, with
+three changes, and the checker checks a temporal property instead of an
+event.
+
+- **A run may die.** At every statement a run stops at, it may die instead
+  of running it (a crash, a lost connection, a statement failing for a
+  reason the code does not show): its transaction rolls back, its locks go,
+  and its instance is idle again; what it committed stays. The report
+  shows the step as "dies before this statement". At most one run dies per
+  behaviour (`dead`, `MAX_DEATHS`): with no bound, a run that repairs the
+  row could die every time, and no row that ever breaks would be repaired.
+  Like the instance bound, a pass holds within it.
+- **Runs in progress keep going.** Every run that started takes steps
+  until it ends or dies (weak fairness on each run's steps from a statement
+  node, its death included). A run cannot stall halfway forever, but it may
+  wait on a lock for as long as the holder keeps it.
+- **Crons keep firing.** A cron starts again and again, and now and then
+  takes each way its code allows to start (weak fairness on each of its
+  start actions: the row it reads, or a miss). Nothing else has to start:
+  no request, message or webhook is assumed to come, so a repair behind one
+  repairs nothing here. Redelivery and retries come with the declared
+  assumptions of providers and outboxes.
+
+The temporal property is not an event, so it does not go through the loop
+that reruns the checker: first the loop runs as for any promise (the
+events of values that leave the range), then one more run checks the
+property, with symmetry off (TLC warns that symmetry can hide liveness
+violations). It finds one behaviour that breaks it, if any, as a lasso: the
+steps to a state, then either nothing more (every run idle) or a cycle back
+to an earlier state. The violation is placed at the step into the state
+the behaviour stays in or loops back to, and the report ends the steps
+with what happens forever after. everystate prints the lasso with its last
+state equal to an earlier one, TLC as "Back to state N" or "Stuttering";
+both are read to the same trace.
+
+Why there is no form "holds whenever no run is in progress" (quiescence):
+with the death step it says the same as a `promise`. From any state whose
+committed row breaks `holds`, every run in progress may die, and a death
+rolls back only what is uncommitted, so a state with no run in progress and
+the same committed row is reachable. Without the death step it would pass
+code a crash breaks, which the contract forbids. Corpus case
+`41-payment-failed-refunded` has both promises on the same expression: the
+`promise` is violated at the first of two autocommit writes, the
+`eventually` where the run dies before the second, and the transaction of
+the fixed twin passes both.
+
 ## Refinement
 
 A violation of a user promise can come from the model stopping too early.
@@ -1085,6 +1137,12 @@ queries inherit the run and fit no entry point.
 
 Where the model says more than the code does (false alarms):
 
+- In an `eventually` promise's model, a loop may run forever, a run may
+  wait forever for a lock another run holds only while it keeps looping,
+  and a row a cron reads through a filter the IR dropped may be missed
+  every time but for the fairness of each start: a repair the code makes
+  in finitely many steps can look like one that never comes.
+
 - Promises are checked when a write lands, not when its transaction commits:
   a write that is then rolled back, or overwritten by the same transaction,
   is still checked.
@@ -1147,6 +1205,11 @@ Where the model says more than the code does (false alarms):
   honest, and an honest answer may be nothing at any time.
 
 Where the model may say less (a pass that is not a proof):
+
+- An `eventually` promise holds within one death per behaviour, and
+  assumes crons keep firing and take, now and then, each way they may
+  start: a cron that stops, or a filter that keeps a row out of its reach
+  for good, is outside the model.
 
 - A decimal model follows values on the column's grid only: an input with
   more places, rounded by the database on write, is not followed (the

@@ -5367,3 +5367,177 @@ fn a_related_write_may_find_no_row() {
         check::report::render(&report)
     );
 }
+
+// #26: `eventually` promises. A run may die before any statement it stops
+// at (at most one per behaviour), every run in progress keeps taking steps,
+// and a cron keeps firing; the promise is `!holds ~> holds` on the
+// committed row. The IR is case 41's: a declined payment fails and gets a
+// refund row, which always counts (a create does not miss).
+
+fn liv_pay(kind: Option<&str>, processes: Vec<Value>) -> Ir {
+    let mut promise = json!({
+        "name": "failed-is-refunded", "entity": "Pay", "at": "anabasis.promises.ts:2:1",
+        "holds": {"or": [{"cmp": [{"field": "status"}, "!=", "FAILED"]},
+                         {"cmp": [{"count": {"entity": "Refund", "field": "payId"}}, ">=", 1]}]},
+    });
+    if let Some(kind) = kind {
+        promise["kind"] = json!(kind);
+    }
+    let value = json!({
+        "ir": 14,
+        "entities": [
+            {
+                "name": "Pay",
+                "status": {"field": "status", "enum": "PayStatus", "at": "prisma/schema.prisma:20:3"},
+                "default": "PENDING",
+                "terminal": ["FAILED"],
+                "generated": ["id"],
+                "states": [
+                    {"name": "PENDING", "at": "prisma/schema.prisma:2:3"},
+                    {"name": "FAILED", "at": "prisma/schema.prisma:3:3"},
+                ],
+            },
+            {
+                "name": "Refund", "status": null, "states": [], "default": null,
+                "terminal": [], "generated": ["id"],
+                "relations": [{"field": "payId", "entity": "Pay", "references": "id",
+                               "at": "prisma/schema.prisma:31:3"}],
+            },
+        ],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": [promise],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+fn liv_pay_start() -> Value {
+    process(
+        "Pay.start",
+        1,
+        vec![json!({"op": "create", "entity": "Pay", "status": {"default": true}, "at": at(2)})],
+    )
+}
+
+fn liv_refund_for(row: &str, line: u32) -> Value {
+    json!({"op": "create", "entity": "Refund", "status": {"default": true},
+           "set": {"payId": row}, "at": at(line)})
+}
+
+/// `Pay.decline`: writes FAILED, then creates the refund when it did, as
+/// two autocommit statements or inside one transaction.
+fn liv_decline(in_transaction: bool) -> Value {
+    let body = vec![
+        json!({"op": "write", "entity": "Pay", "row": {"id": "id"}, "where": {"in": ["PENDING"]},
+               "to": "FAILED", "on_no_match": "noop", "bind": "failed", "at": at(21)}),
+        json!({"op": "if", "cond": {"matched": "failed"}, "at": at(22),
+               "then": [liv_refund_for("id", 23)]}),
+    ];
+    let body = if in_transaction {
+        vec![tx("read_committed", 20, body)]
+    } else {
+        body
+    };
+    process("Pay.decline", 20, body)
+}
+
+/// A process that gives a failed payment it reads its refund, started by
+/// `trigger`.
+fn liv_sweep(trigger: Value) -> Value {
+    json!({
+        "id": "Pay.sweep",
+        "trigger": trigger,
+        "at": at(30),
+        "body": [
+            {"op": "read", "entity": "Pay", "row": {"id": "?"}, "where": "any", "bind": "p",
+             "on_no_match": "throw", "at": at(31)},
+            {"op": "if", "cond": {"status": "p", "in": ["FAILED"]}, "at": at(32),
+             "then": [liv_refund_for("p.id", 33)]},
+        ],
+    })
+}
+
+/// A run may die before a statement: with two autocommit statements, one
+/// that dies before the refund leaves a failed payment without it for good
+/// (nothing repairs it), placed where it died. Every run in progress keeps
+/// going, so without the death the run would create it. Mutation: no death
+/// step (the autocommit shape holds).
+#[test]
+fn a_run_may_die_before_any_statement() {
+    let (report, s) = user_check(&liv_pay(
+        Some("eventually"),
+        vec![liv_pay_start(), liv_decline(false)],
+    ));
+    assert_eq!(
+        verdict_of(&s, "failed-is-refunded"),
+        (Verdict::Violated, vec![23]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A run that dies in a transaction rolls it back: its writes commit
+/// together or not at all. Mutation: a death that commits (the
+/// transaction shape is violated).
+#[test]
+fn a_run_that_dies_rolls_its_transaction_back() {
+    let (report, s) = user_check(&liv_pay(
+        Some("eventually"),
+        vec![liv_pay_start(), liv_decline(true)],
+    ));
+    assert_eq!(
+        verdict_of(&s, "failed-is-refunded"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// What `eventually` adds to `promise`: a cron that refunds failed payments
+/// repairs a run that died halfway, so the row does not stay broken,
+/// though it breaks (the `promise` is violated). Mutations: no fairness on
+/// the cron's start, no fairness on runs in progress (the cron's runs
+/// stall), or no bound on deaths (the cron dies every time): each leaves
+/// the row broken for good.
+#[test]
+fn a_cron_that_keeps_firing_repairs_the_row() {
+    let cron = liv_sweep(json!({"kind": "cron", "schedule": "EVERY_MINUTE"}));
+    let (report, s) = user_check(&liv_pay(
+        Some("eventually"),
+        vec![liv_pay_start(), liv_decline(false), cron.clone()],
+    ));
+    assert_eq!(
+        verdict_of(&s, "failed-is-refunded"),
+        (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+    let (report, s) = user_check(&liv_pay(
+        None,
+        vec![liv_pay_start(), liv_decline(false), cron],
+    ));
+    assert_eq!(
+        verdict_of(&s, "failed-is-refunded"),
+        (Verdict::Violated, vec![21]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// Only crons keep firing: the same repair behind an HTTP route need never
+/// be called. Mutation: fairness on starting every process (it holds).
+#[test]
+fn nothing_but_a_cron_has_to_start() {
+    let route = liv_sweep(json!({"kind": "http", "route": "POST /sweep"}));
+    let (report, s) = user_check(&liv_pay(
+        Some("eventually"),
+        vec![liv_pay_start(), liv_decline(false), route],
+    ));
+    assert_eq!(
+        verdict_of(&s, "failed-is-refunded"),
+        (Verdict::Violated, vec![23]),
+        "{}",
+        check::report::render(&report)
+    );
+}

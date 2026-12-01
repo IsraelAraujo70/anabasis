@@ -7,6 +7,22 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### v1.x, promises about what happens later (#26)
+
+**Formats**
+
+- IR **v14** (on top of #40's v13): a promise's `kind` may be
+  `eventually`. See [`ir.md`](docs/ir.md#what-changed-from-v13-and-why).
+
+**Added**
+
+- `eventually<Model>(name, (r) => ...)` in promises: a row that breaks the
+  expression keeps it again later. Its model lets a run die before any
+  statement (at most one per behaviour), keeps every run in progress going
+  and every cron firing, and is checked as a temporal property on
+  everystate and TLC, with the lasso in the report. Corpus case
+  `41-payment-failed-refunded`.
+
 ### v1.x, promises over related rows (#40)
 
 **Formats**

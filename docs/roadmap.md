@@ -430,72 +430,44 @@ neutral domain.
 - Outbox causality and external calls as events (#45, with #22); time and
   leases (#46, done).
 - A baseline of known findings, so CI fails only on new ones (#47).
-- Promises about what a run restores at its end, and about what happens
-  eventually (#26).
+- Promises about what happens later: a row that breaks a promise does not
+  stay broken (#26).
 
-#### Quiescence and liveness promises (#26)
+#### Promises about what happens later (#26)
 
-Status: phase A (criteria, corpus case, model tests sketched); waits on
-#28 (neutral IR), #39 (several rows) and the `exists` form of #40.
+Status: done, in review. One form, `eventually<Row>(name, (r) => holds)`:
+a row that breaks `holds` does not stay broken ([how](model.md#promises-about-what-happens-later)).
+The quiescence form planned in phase A was dropped: with runs that may die,
+it says what a `promise` says (decision in `plan.md` and on #33).
 
-A promise like "a FAILED payment has a refund" is broken for a moment by
-every correct run (between its two writes, inside a transaction or not), so
-`promise` cannot state it. Two new forms in `anabasis.promises.ts`:
-
-- `quiescent<Row>(name, row => expr)`: holds in every state where no run is
-  in progress. A safety property: an invariant `Quiescent => P`, checked by
-  the same event loop as every other promise, on everystate and TLC.
-- `eventually<Row>(name, row => when, row => then)`: every row for which
-  `when` holds later satisfies `then` (`[](when => <>then)` per row), under
-  weak fairness on every run already in progress. A TLA+ `PROPERTY`; both
-  checkers support it (decision in `plan.md`).
-
-Both need one rule the model lacks today: **a run may die between any two
-statements** (a crash, a lost connection, a statement failing for a reason
-the code does not show). Its transaction rolls back, its locks go, its
-instance is idle again, and what it committed before stays. Today the
-model leaves this out because a stopped run is already a behaviour; with
-these forms it is not (a run stopped forever is never quiescent, and an
-unfair one never makes progress), so dying becomes a step.
+- A run may die before any statement it stops at (at most one per
+  behaviour): its transaction rolls back, what it committed stays.
+- Every run in progress keeps taking steps; every cron keeps firing, and
+  takes each way it may start now and then; nothing else has to start.
+- Checked as a TLA+ property after the usual event loop, on everystate and
+  TLC, with symmetry off; the report shows the lasso.
 
 Corpus case `41-payment-failed-refunded`: when the provider declines,
 `decline` writes FAILED and creates a `Refund`. Buggy: two autocommit
 statements; fixed: one transaction. The scenario kills the run right after
 the FAILED write on Postgres, then redelivers the event: the buggy twin
 stays FAILED with no refund for good, the fixed twin rolled back and then
-refunds.
+refunds. `failed-payment-is-refunded` (a `promise`) is violated at the
+FAILED write, `failed-payment-gets-refunded` (`eventually`) where the run
+dies before the refund; the fixed twin passes both, with the same verdicts
+and state counts on everystate and TLC.
 
-Done when:
+Done when (met):
 
-- `quiescent` and `eventually` are accepted in `anabasis.promises.ts` with
-  the expression subset of `promise` plus `exists` (#40); anything else is an
-  error at its file:line. `anabasis init` writes their declarations.
-- Case 41 gives `failed-payment-is-refunded` (quiescent) and
-  `failed-payment-gets-refunded` (eventually) violated on the buggy twin at
-  the refund's `create`, with a trace that ends in the run dying, and both
-  hold on the fixed twin; the same verdicts and number of states on
-  everystate and TLC; the built-in promises keep their verdicts.
-- Every other corpus case keeps its verdicts and state counts: the death
-  step exists only in models of these two forms.
-- Hand-written-IR tests in `tests/model.rs`, each seen failing with its rule
-  mutated: without the death step the buggy model passes `quiescent`; a run
-  in a transaction that dies leaves nothing behind (the fixed model passes);
-  `Quiescent` counts a run waiting on a lock as in progress; with the death
-  step taken out, the buggy shape (two autocommit writes) passes
-  `eventually` only because of fairness, and fails without it (the run
-  stalls between them); fairness does not force a new run to start (a
-  `when` that only a run nobody started would fix stays violated).
-- The report of an `eventually` violation shows the lasso: the steps up to
-  the state that repeats forever, and which runs are idle there.
-- `docs/model.md` says what each form means, the death step, the fairness
-  assumed, and the limits: a `for_each` may run forever in the model, so
-  `eventually` over a loop can be a false alarm; symmetry (#23) is turned
-  off for `eventually` models, since TLC warns it can hide liveness
-  violations.
-- `anabasis conform` accepts a run that died: a transaction rolled back by
-  an error the code does not throw and no query failed (the scenario's
-  forced crash) is the death step, and every scenario trace of case 41
-  conforms to its own twin.
+- `eventually` is accepted in `anabasis.promises.ts` with the expressions
+  of a `promise` over one row, and `anabasis init` declares it; IR v14.
+- Case 41 gives its verdicts on both checkers, and every other case keeps
+  its verdicts and state counts (the death step exists only in these
+  models).
+- Hand-written-IR tests in `tests/model.rs`, each seen failing with its
+  rule mutated: the death step, the rollback of a death, fairness on runs
+  in progress, fairness on a cron's starts, the bound on deaths, and no
+  fairness on other starts.
 
 Done when: every issue of the milestone is closed, the corpus stays at zero
 false alarms, and everystate and TLC agree on every model.

@@ -1,18 +1,18 @@
 import type { Payment, Refund } from './src/generated/prisma/client.js';
 import { PaymentStatus } from './src/generated/prisma/enums.js';
-import { eventually, exists, quiescent } from './anabasis.js';
+import { eventually, promise, rows } from './anabasis.js';
 
-// A declined payment's held credit always goes back. A run is allowed to be
-// between the two writes; once no run is in progress, the refund is there.
-quiescent<Payment>(
+// A declined payment's held credit goes back with it: no moment, as the
+// database stores it, has a failed payment without its refund.
+promise<Payment>(
   'failed-payment-is-refunded',
-  (p) => p.status !== PaymentStatus.FAILED || exists<Refund>((r) => r.paymentId === p.id),
+  (p) => p.status !== PaymentStatus.FAILED || rows<Refund>((r) => r.paymentId === p.id).count() >= 1,
 );
 
-// The same promise read over time: a payment that fails gets its refund,
-// provided every run that started keeps going until it ends or dies.
+// Weaker, over time: a failed payment without its refund gets one later.
+// A run may die halfway; what runs after it (a cron that keeps firing, say)
+// may repair the row.
 eventually<Payment>(
   'failed-payment-gets-refunded',
-  (p) => p.status === PaymentStatus.FAILED,
-  (p) => exists<Refund>((r) => r.paymentId === p.id),
+  (p) => p.status !== PaymentStatus.FAILED || rows<Refund>((r) => r.paymentId === p.id).count() >= 1,
 );

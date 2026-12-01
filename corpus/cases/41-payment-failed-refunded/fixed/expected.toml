@@ -1,8 +1,8 @@
 # What `anabasis check` must report for this project. The corpus tests check
 # every `line` and `snippet` against the source, so they cannot drift.
-# `[user.*]` are the promises of anabasis.promises.ts. A `quiescent` or
-# `eventually` violation is placed at the statement the run died before: the
-# write that never happened.
+# `[user.*]` are the promises of anabasis.promises.ts. An `eventually`
+# violation is placed at the step into the state the behaviour stays in: here,
+# the run dying before the refund's create.
 
 uncovered = []
 

@@ -23,6 +23,11 @@ use super::model::{
 use crate::ir::{AFTER, BEFORE, CmpOp, Expr, LeaseKind, PromiseKind, Term};
 
 pub const INVARIANT: &str = "NoEvent";
+/// The property of an `eventually` promise (#26).
+pub const LIVENESS: &str = "Recovers";
+/// How many runs may die in one behaviour of an `eventually` promise's
+/// model: more would let a run that repairs the row die every time.
+pub const MAX_DEATHS: u32 = 1;
 /// The `from` of a `promise` event that only an uncommitted value outside the
 /// range raised: the model stopped there and assumed the run commits it.
 pub const UNCOMMITTED: &str = "uncommitted";
@@ -130,6 +135,12 @@ pub fn cfg(model: &Model) -> String {
         let _ = writeln!(out, "SYMMETRY Sym");
     }
     out
+}
+
+/// The configuration with the property of an `eventually` promise: checked
+/// once every event has been seen (`run::explore`).
+pub fn cfg_liveness(model: &Model) -> String {
+    format!("{}PROPERTY {LIVENESS}\n", cfg(model))
 }
 
 /// The model values a module declares: the rows of a model of several rows
@@ -304,8 +315,20 @@ fn shared_vars(model: &Model) -> Vec<&'static str> {
     if has_hist(model) {
         vars.push("hist");
     }
+    if has_deaths(model) {
+        vars.push("dead");
+    }
     vars.push("event");
     vars
+}
+
+/// Runs may die in this model (#26): it counts the deaths, at most
+/// [`MAX_DEATHS`] per behaviour.
+fn has_deaths(model: &Model) -> bool {
+    model
+        .promise
+        .as_ref()
+        .is_some_and(|p| p.kind.runs_may_die())
 }
 
 /// The model holds counts a promise reads (`cnt`).
@@ -885,7 +908,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
         let ever = |i: usize| format!("hh.{}", ever_field(i));
         match promise.kind {
             // One row of the entity, and the related row it names.
-            PromiseKind::Always if model.parent.is_some() => {
+            k if k.about_a_moment() && model.parent.is_some() => {
                 let c = Ctx {
                     env: &[(None, "ha", "hva")],
                     d: "hd",
@@ -913,7 +936,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
                     "\\* A step that leaves the committed rows breaking the promise.\nBreaks({row0}, {row1}) == Holds({row0}) /\\ ~Holds({row1})"
                 );
             }
-            PromiseKind::Always if multi => {
+            k if k.about_a_moment() && multi => {
                 let names: Vec<&str> = promise.rows.iter().map(String::as_str).collect();
                 let (a, b) = (names.first().copied(), names.get(1).copied());
                 let c = Ctx {
@@ -944,7 +967,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
                     "\\* A step that leaves the committed rows breaking the promise.\nBreaks({row0}, {row1}) == Holds({row0}) /\\ ~Holds({row1})"
                 );
             }
-            PromiseKind::Always => {
+            PromiseKind::Always | PromiseKind::Eventually => {
                 let c = Ctx {
                     env: &[(None, "hst", "hv")],
                     d: "hd",
@@ -991,6 +1014,18 @@ fn spec_with(model: &Model, observe: bool) -> String {
             out,
             "PromEv({row0}, {row1}, at) == IF Breaks({row0}, {row1}) THEN New(Ev(\"promise\", at, \"-\", \"-\")) ELSE {{}}"
         );
+        if promise.kind == PromiseKind::Eventually {
+            let (cs, cv) = if model.has_tx {
+                ("committed", "cvals")
+            } else {
+                ("status", "vals")
+            };
+            let row = row_args(model, cs, cv, "did", "hist", "cnt");
+            let _ = writeln!(
+                out,
+                "\\* A committed row that breaks the promise keeps it again later.\n{LIVENESS} == ~Holds({row}) ~> Holds({row})"
+            );
+        }
         if has_vals(model) && model.has_tx {
             // Kept apart from `promise` events with `from` = `uncommitted`:
             // a refinement may follow the run to what it does next.
@@ -1255,6 +1290,9 @@ fn spec_with(model: &Model, observe: bool) -> String {
             init.push(format!("given \\in SUBSET {fields}"));
         }
     }
+    if has_deaths(model) {
+        init.push("dead = 0".into());
+    }
     init.push("event = {}".into());
     if observe {
         let n = observed(model, "vals").map_or(String::new(), |v| format!(", n |-> {v}"));
@@ -1319,9 +1357,76 @@ fn spec_with(model: &Model, observe: bool) -> String {
     } else {
         let _ = writeln!(out, "Next ==\n{}", bullets(&next, 4, "\\/"));
     }
-    let _ = writeln!(out, "\nSpec == Init /\\ [][Next]_vars");
+    if model
+        .promise
+        .as_ref()
+        .is_some_and(|p| p.kind == PromiseKind::Eventually)
+    {
+        out.push_str(&fairness(model, symmetry));
+        let _ = writeln!(out, "\nSpec == Init /\\ [][Next]_vars /\\ Fair");
+    } else {
+        let _ = writeln!(out, "\nSpec == Init /\\ [][Next]_vars");
+    }
     let _ = writeln!(out, "{INVARIANT} == event = {{}}");
     let _ = writeln!(out, "====");
+    out
+}
+
+/// The fairness of an `eventually` promise's model (after its actions,
+/// which it names): every run in progress keeps taking steps.
+fn fairness(model: &Model, symmetry: bool) -> String {
+    let mut out = String::new();
+    let runs_of = |proc: &Proc| {
+        if symmetry {
+            runs_name(model, proc)
+        } else {
+            "Runs".to_owned()
+        }
+    };
+    let mut fair = Vec::new();
+    for p in &model.procs {
+        let going: Vec<String> = p
+            .actions
+            .iter()
+            .filter(|a| a.from.is_some())
+            .map(|a| format!("{}(k)", action_name(p, a)))
+            .collect();
+        if going.is_empty() {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "\\* A step of a run of {} in progress, its death included.\nGoing{}(k) == {}",
+            p.id,
+            p.pid,
+            going.join(" \\/ ")
+        );
+        fair.push(format!(
+            "(\\A k \\in {} : WF_vars(Going{}(k)))",
+            runs_of(p),
+            p.pid
+        ));
+    }
+    // A cron keeps firing, and now and then takes each way its code allows
+    // to start (each row it may find, a miss too): each start is fair.
+    for p in model.procs.iter().filter(|p| p.cron) {
+        for a in p.actions.iter().filter(|a| a.from.is_none()) {
+            fair.push(format!(
+                "WF_vars(\\E k \\in {} : {}(k))",
+                runs_of(p),
+                action_name(p, a)
+            ));
+        }
+    }
+    let fair = if fair.is_empty() {
+        "TRUE".to_owned()
+    } else {
+        fair.join(" /\\ ")
+    };
+    let _ = writeln!(
+        out,
+        "\\* Every run in progress keeps taking steps until it ends or dies, and every cron keeps firing, each way it may start; nothing else has to start a run.\nFair == {fair}"
+    );
     out
 }
 
@@ -1970,7 +2075,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                 }
             }
             Micro::Run { outcome, .. } => run(model, proc, stmt, *outcome, &mut s),
-            Micro::Throw => {}
+            Micro::Throw | Micro::Die => {}
         }
     }
     // A run that ends while holding the lease leaves it to nobody alive.
@@ -1984,6 +2089,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
     }
     // A user promise is checked on the committed row, after the step.
     let mut hist_next = None;
+    let kind = model.promise.as_ref().map(|p| p.kind);
     if model.promise.as_ref().is_some_and(|p| p.holds.is_some()) {
         let at = string(&stmt.at.to_string());
         let (cs0, cv0) = if model.has_tx {
@@ -2006,11 +2112,17 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         };
         let before = row_args(model, cs0, cv0, "did", "hist", "cnt");
         let after = row_args(model, &cs1, &cv1, "did", &h1, &s.cnt);
-        s.ev = s.bind(
-            "ev",
-            format!("{} \\cup PromEv({before}, {after}, {at})", s.ev),
-        );
-        if has_vals(model) && model.has_tx {
+        match kind {
+            // A property, not an event (`Recovers`).
+            Some(PromiseKind::Eventually) => {}
+            _ => {
+                s.ev = s.bind(
+                    "ev",
+                    format!("{} \\cup PromEv({before}, {after}, {at})", s.ev),
+                );
+            }
+        }
+        if has_vals(model) && model.has_tx && !kind.is_some_and(PromiseKind::runs_may_die) {
             // An uncommitted value that leaves the range cannot be followed to
             // its commit: if it breaks the promise, that counts as breaking it
             // here (the run may commit it as it is).
@@ -2121,6 +2233,14 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
     if model.marks {
         finals.push(format!("mark' = {}", s.mark));
         finals.push(format!("markBy' = {}", s.mark_by));
+    }
+    if has_deaths(model) {
+        if action.micro.iter().any(|m| matches!(m, Micro::Die)) {
+            s.guards.push(format!("dead < {MAX_DEATHS}"));
+            finals.push("dead' = dead + 1".into());
+        } else {
+            finals.push("dead' = dead".into());
+        }
     }
     finals.push(format!("event' = {}", s.ev));
     if observe {
