@@ -23,6 +23,9 @@ use super::model::{
 use crate::ir::{AFTER, BEFORE, CmpOp, Expr, LeaseKind, PromiseKind, Term};
 
 pub const INVARIANT: &str = "NoEvent";
+/// The invariant that fails at the first state past the run's budget of
+/// distinct states (`run::Budget`): the run stops there.
+pub const BUDGET: &str = "UnderBudget";
 /// The `from` of a `promise` event that only an uncommitted value outside the
 /// range raised: the model stopped there and assumed the run commits it.
 pub const UNCOMMITTED: &str = "uncommitted";
@@ -169,7 +172,8 @@ fn runs_name(model: &Model, proc: &Proc) -> String {
     }
 }
 
-pub fn seen_module(model: &Model, events: &[Event]) -> String {
+/// With `states`, also [`BUDGET`]: fewer distinct states than that so far.
+pub fn seen_module(model: &Model, events: &[Event], states: Option<u64>) -> String {
     let items: Vec<String> = events
         .iter()
         .map(|e| {
@@ -187,8 +191,12 @@ pub fn seen_module(model: &Model, events: &[Event]) -> String {
     } else {
         format!("{{\n    {}\n  }}", items.join(",\n    "))
     };
+    let budget = match states {
+        Some(n) => format!("EXTENDS Naturals, TLC\n{BUDGET} == TLCGet(\"distinct\") < {n}\n"),
+        None => String::new(),
+    };
     format!(
-        "---- MODULE {} ----\n\\* What earlier runs of the checker found. Rewritten before every run.\nSeen == {body}\n====\n",
+        "---- MODULE {} ----\n{budget}\\* What earlier runs of the checker found. Rewritten before every run.\nSeen == {body}\n====\n",
         seen_module_name(model)
     )
 }

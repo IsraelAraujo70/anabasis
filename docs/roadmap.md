@@ -1209,6 +1209,26 @@ Done when:
   not checked (#40), and on any other model a failing create is a run that
   stops there, today's rule. Both traces of case 32 conform.
 
+### Check fits in CI: a budget per model and a performance job (#92)
+
+Status: done in the PR that closes #92.
+
+`anabasis check` has to fit a CI job, one to two minutes on a project of
+production size, and never hang it.
+
+- Each model has a budget of time and distinct states, `[check.budget]` in
+  `anabasis.toml` (60 s and 5,000,000 states per model, 100 s for the whole
+  check). A model over it is stopped and reported as too large, not
+  covered (`too-large` on each of its promises), with its slice size and
+  where its states grew; never as a pass. `check` exits with
+  `[check.budget] exit` (3 by default, never 0) when that is the worst
+  outcome. `tests/budget.rs` checks it on everystate and TLC for both
+  limits, seen failing with the stop read as the end of the exploration and
+  with the report ignoring it.
+- The `performance` job in CI runs `check` on a generated project (32
+  entities, 224 processes) with a limit of 120 s and the planted verdicts;
+  its time is in [`model.md`](model.md#performance), before #91 and after.
+
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
 In the order of the goal above. Each adapter needs corpus cases (planted

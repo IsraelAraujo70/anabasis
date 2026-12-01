@@ -44,6 +44,7 @@ fn main() -> ExitCode {
         values: check::DEFAULT_VALUES,
         rows: check::DEFAULT_ROWS,
         symmetry: check::DEFAULT_SYMMETRY,
+        budget: check::Budget::default(),
         out: None,
     };
     match check::check(&ir, &opts) {
@@ -55,11 +56,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
-            if report.violated() {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            }
+            ExitCode::from(report.exit_code())
         }
         Err(e) => {
             eprintln!("{e:?}");

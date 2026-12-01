@@ -968,6 +968,60 @@ everystate runs the models (`-json`); TLC (`tla2tools.jar`) is the reference,
 and the tests check that both give the same verdicts, places, transitions and
 number of states on every model.
 
+### The budget
+
+`check` must fit a CI job and never hang one (#92). Each model has a budget,
+`[check.budget]` in `anabasis.toml`:
+
+| Key | Default | What it bounds |
+|---|---|---|
+| `seconds` | 60 | wall time of one model: every checker run, refinement and recheck in it |
+| `total` | 100 | wall time of the whole check: a model that starts later has no time left |
+| `states` | 5,000,000 | distinct states of one checker run |
+| `exit` | 3 | the exit code when a model is over its budget and nothing is violated; not 0 |
+
+The states are counted by the checker itself: every run's configuration has
+a second invariant, `UnderBudget == TLCGet("distinct") < states`, which both
+everystate and TLC evaluate, so the run stops at the first state past the
+budget, at a step or already at the initial states. The time is a
+deadline: anabasis kills the checker when it passes, with every process it
+started (the npm `everystate` is a launcher that runs the real checker as
+its child).
+
+A model stopped either way is **too large, not covered**: every promise of it
+gets the verdict `too-large` (never `holds`), with a note naming the limit,
+and the report keeps its slice size and the line that says where the states
+grew. Nothing found before the stop is shown: a partial exploration may have
+missed what decides a dead state, and a violation it did find is listed
+again once the bounds are lowered (`[check] instances`, `rows`, `values`).
+`check` exits 1 when a promise is violated, else `exit` when a model was
+too large. `--update-baseline` and `--format sarif` refuse to run then
+(the baseline would drop the entries of the models it could not see, and
+code scanning would close their alerts as fixed), and their baseline
+entries are not stale. A slice holds the budget's limits, so a change to
+`[check.budget]` checks every model again under `watch` and `--changed`,
+and `watch` never reuses the report of a model that was too large: it may
+fit now.
+
+### Performance
+
+The `performance` job in CI (`.github/scripts/performance.py`) generates a
+synthetic project (`.github/scripts/synthetic-project.py`: 32 generic
+entities with a lifecycle and an amount, 224 processes, two promises each and
+a promise over two rows on one in eight, a planted stale write in one in
+four), runs `check` on it with a limit of 120 s, and fails on a slower check,
+a model over its budget, or verdicts other than the planted ones. The job
+summary has the time.
+
+| When | Time | Checker runs | Machine |
+|---|---|---|---|
+| #92, before #91 (one worker, a run per event) | 58–72 s (4 runs: 67.0, 58.3, 62.6, 71.9) | 368 | 4 vCPU sandbox |
+| after #91 | to be measured when #91 is on main | | |
+
+Most of it is the four models of a promise over two rows, 11 to 12 s each:
+their first exploration carries the amount the filters brought in, then the
+promise is checked again without it (the note says so).
+
 ## Checking again only what changed
 
 `anabasis watch` and `anabasis check --changed` (M3) skip an entity whose
