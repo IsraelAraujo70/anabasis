@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,8 +82,14 @@ pub struct Entity {
     /// and that no create in the code sets: no run can name the row by them
     /// before a create made it. In schema order.
     pub generated: Vec<String>,
-    /// The integer fields some user promise names, in schema order. Only
-    /// these numeric fields are in the IR.
+    /// Unique fields with no default that no create sets and nothing the
+    /// extractor cannot follow may set: the row has no value in them until a
+    /// write sets one (`Op::Write::sets`), so no run can find the row by them
+    /// before that. In schema order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_later: Vec<String>,
+    /// The fields some user promise names besides the status, in schema
+    /// order: integers, and enums (`values`). Only these fields are in the IR.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<NumField>,
     /// The time fields some lease names, in schema order: each holds an
@@ -92,22 +98,32 @@ pub struct Entity {
     pub times: Vec<NumField>,
 }
 
+/// A field a user promise names: an integer, or, with `values`, an enum
+/// that is not the status (a discriminator such as a ledger line's type).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "NumFieldRepr", into = "NumFieldRepr")]
 pub struct NumField {
     pub name: String,
+    /// The enum's type name, for an enum field.
+    pub enum_name: Option<String>,
+    /// The enum's values, in order, for an enum field.
+    pub values: Vec<String>,
     pub at: Loc,
     /// For a decimal field, the places its column keeps: the model counts
     /// its values in units of `10^-scale`. `None` for an integer field.
     pub scale: Option<u32>,
 }
 
-/// `{"name", "at"}` for an integer; `{"name", "at", "type": "decimal",
-/// "scale"}` for a decimal.
+/// `{"name", "at"}` for an integer; `{"name", "enum", "values", "at"}`
+/// for an enum; `{"name", "at", "type": "decimal", "scale"}` for a decimal.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NumFieldRepr {
     name: String,
+    #[serde(default, rename = "enum", skip_serializing_if = "Option::is_none")]
+    enum_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    values: Vec<String>,
     at: Loc,
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     ty: Option<NumType>,
@@ -125,6 +141,8 @@ impl From<NumField> for NumFieldRepr {
     fn from(f: NumField) -> Self {
         NumFieldRepr {
             name: f.name,
+            enum_name: f.enum_name,
+            values: f.values,
             at: f.at,
             ty: f.scale.map(|_| NumType::Decimal),
             scale: f.scale,
@@ -138,6 +156,8 @@ impl TryFrom<NumFieldRepr> for NumField {
         match (&r.ty, r.scale) {
             (Some(NumType::Decimal), Some(_)) | (None, None) => Ok(NumField {
                 name: r.name,
+                enum_name: r.enum_name,
+                values: r.values,
                 at: r.at,
                 scale: r.scale,
             }),
@@ -248,6 +268,9 @@ pub enum Op {
         /// What it does to tracked numeric fields.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         set: BTreeMap<String, Update>,
+        /// The `set_later` fields of the entity it gives a value.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sets: Vec<String>,
         on_no_match: OnNoMatch,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bind: Option<String>,
@@ -472,6 +495,8 @@ pub enum Where {
     Any,
     In(Vec<String>),
     NotIn(Vec<String>),
+    /// The status an earlier read (the bind) saw: a compare-and-set.
+    SameAs(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -485,6 +510,9 @@ enum WhereRepr {
     NotIn {
         not_in: Vec<String>,
     },
+    SameAs {
+        same_as: String,
+    },
 }
 
 impl From<Where> for WhereRepr {
@@ -493,6 +521,7 @@ impl From<Where> for WhereRepr {
             Where::Any => WhereRepr::Any("any".into()),
             Where::In(states) => WhereRepr::In { states },
             Where::NotIn(not_in) => WhereRepr::NotIn { not_in },
+            Where::SameAs(same_as) => WhereRepr::SameAs { same_as },
         }
     }
 }
@@ -505,6 +534,7 @@ impl TryFrom<WhereRepr> for Where {
             WhereRepr::Any(s) => Err(format!("where must be \"any\" or an object, not {s:?}")),
             WhereRepr::In { states } => Ok(Where::In(states)),
             WhereRepr::NotIn { not_in } => Ok(Where::NotIn(not_in)),
+            WhereRepr::SameAs { same_as } => Ok(Where::SameAs(same_as)),
         }
     }
 }
@@ -755,7 +785,9 @@ impl TryFrom<KeyRepr> for Key {
 /// inputs and binds (`"qty"`, `"product.stock"`). `"?"` is a value the
 /// extractor could not name: any value. A literal that is not an integer is
 /// `{"dec": "10.5"}`, exact, in canonical form (see [`Dec`]); a sum or a
-/// difference of two values is `{"plus": [a, b]}` or `{"minus": [a, b]}`.
+/// difference of two values is `{"plus": [a, b]}` or `{"minus": [a, b]}`. A
+/// value of an enum field is a label (`{"label": "DEBIT"}`), or the name of
+/// such a field of a read.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Val {
@@ -771,6 +803,9 @@ pub enum Val {
     /// `a - b` (Decimal.js `.minus`; `.negated()` is `0 - a`), exact.
     Minus {
         minus: Box<[Val; 2]>,
+    },
+    Label {
+        label: String,
     },
     /// For a time field: the instant the clock gives when the statement
     /// runs (`{"now": true}`).
@@ -1157,8 +1192,8 @@ pub enum Expr {
     Or(Vec<Expr>),
 }
 
-/// A field of the row (the status, or a tracked number), a number, or a
-/// status name.
+/// A field of the row (the status, or a tracked number or enum), a number,
+/// or a status or enum value name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Term {

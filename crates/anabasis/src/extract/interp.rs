@@ -8,9 +8,9 @@ use oxc_ast::ast::{
     BindingPattern, CallExpression, ChainElement, ClassElement, ConditionalExpression, Expression,
     ForOfStatement, ForStatementLeft, Function, IdentifierReference, LogicalExpression,
     LogicalOperator, MemberExpression, MethodDefinitionKind, NewExpression, ObjectExpression,
-    ObjectPropertyKind, PropertyKey, Statement, SwitchStatement, TSType, TSTypeAnnotation,
-    TSTypeName, TaggedTemplateExpression, TemplateLiteral, TryStatement, UnaryOperator,
-    VariableDeclaration,
+    ObjectMethodKind, ObjectPropertyKind, PropertyKey, Statement, SwitchStatement, TSType,
+    TSTypeAnnotation, TSTypeName, TaggedTemplateExpression, TemplateLiteral, TryStatement,
+    UnaryOperator, VariableDeclaration,
 };
 use oxc_semantic::SymbolId;
 use oxc_span::{GetSpan, Span};
@@ -40,7 +40,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Runs `f` with an empty block and returns what it emitted.
     pub(crate) fn capture(&mut self, f: impl FnOnce(&mut Self)) -> Vec<IOp> {
         let saved = std::mem::take(&mut self.block);
+        let settled = std::mem::take(&mut self.settled);
         f(self);
+        self.settled = settled;
         std::mem::replace(&mut self.block, saved)
     }
 
@@ -149,6 +151,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     pub(crate) fn bind_pattern(&mut self, pattern: &'a BindingPattern<'a>, value: Value<'a>) {
+        // A random id kept in a variable or a parameter may be used before
+        // the create that writes it: it is generated only written straight
+        // into the create's `data`.
+        let value = forget_random(value);
         match pattern {
             BindingPattern::BindingIdentifier(id) => {
                 if let Some(symbol) = id.symbol_id.get() {
@@ -486,7 +492,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     return Value::Unknown;
                 }
                 self.awaited = true;
-                self.eval(&a.argument)
+                let v = self.eval(&a.argument);
+                self.settled = self.block.len();
+                v
             }
             Expression::ParenthesizedExpression(p) => self.eval_forward(&p.expression, awaited),
             Expression::TSAsExpression(t) => self.eval_forward(&t.expression, awaited),
@@ -645,7 +653,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Undefined | Value::Null => {}
                     _ => self.overridable(&mut obj),
                 },
-                ObjectPropertyKind::MethodProperty(_) => {}
+                ObjectPropertyKind::MethodProperty(m) => match (key_name(&m.key), m.kind) {
+                    (Some(key), ObjectMethodKind::Method) => {
+                        let f = self.closure(FuncKind::Function(&m.value), false);
+                        obj.props.push((key, f));
+                    }
+                    // A getter or setter runs code on every access, and a
+                    // computed name hides which property it is.
+                    _ => {
+                        obj.props.clear();
+                        obj.opaque = true;
+                    }
+                },
             }
         }
         Value::Object(Rc::new(obj))
@@ -1040,15 +1059,39 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// `left op right` on integers, when the project tracks numeric fields
     /// and both sides are integers the IR can name (not two literals).
     pub(crate) fn num_cmp(&self, left: &Value<'a>, op: CmpOp, right: &Value<'a>) -> ICond {
+        // A tracked enum field of a read against one of its values.
+        if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+            for (field, label) in [(left, right), (right, left)] {
+                if let (Some(IVal::Name(n)), Value::Str(s)) = (self.num_val(field), label)
+                    && let Some(values) = self.enum_field_of(&n)
+                {
+                    return if values.contains(s) {
+                        ICond::Cmp {
+                            left: IVal::Name(n),
+                            op,
+                            right: IVal::Label(s.clone()),
+                        }
+                    } else {
+                        ICond::Opaque
+                    };
+                }
+            }
+        }
         // Equality is kept only against a literal or a tracked field: two
         // inputs compared for equality are as often strings as numbers.
         let anchored = |v: &IVal| match v {
             // A sum is a number, never a string.
-            IVal::Int(_) | IVal::Dec(_) | IVal::Plus(_) | IVal::Minus(_) => true,
+            IVal::Int(_) | IVal::Dec(_) | IVal::Plus(_) | IVal::Minus(_) | IVal::Label(_) => true,
             IVal::Name(n) => matches!(n.root, ops::Root::Bind(b) if self.binds[b].entity.is_some()),
             IVal::Unknown | IVal::Now | IVal::Null => false,
         };
         match (self.num_val(left), self.num_val(right)) {
+            // An enum field is compared only with its own values (above).
+            (Some(IVal::Name(n)), _) | (_, Some(IVal::Name(n)))
+                if self.enum_field_of(&n).is_some() =>
+            {
+                ICond::Opaque
+            }
             (Some(l), Some(r))
                 if !matches!(
                     (&l, &r),
@@ -1062,6 +1105,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
             _ => ICond::Opaque,
+        }
+    }
+
+    /// The values of the tracked enum field a name is, when it is one: a
+    /// field of a read of an entity.
+    pub(crate) fn enum_field_of(&self, name: &Name) -> Option<&Vec<String>> {
+        let ops::Root::Bind(b) = name.root else {
+            return None;
+        };
+        let e = self.binds[b].entity?;
+        match name.path.as_slice() {
+            [field] => self.ents[e].enums.get(field),
+            _ => None,
         }
     }
 
@@ -1953,7 +2009,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     ImportName::Default => self.export_value(target, "default", 0),
                     ImportName::Namespace => Value::Unknown,
                 },
-                None => self.external_import(&import.name),
+                None => self.external_import(&import.specifier, &import.name),
             };
         }
         let semantic = &self.p.files[file].semantic;
@@ -2038,7 +2094,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     ImportName::Default => self.export_value(target, "default", depth + 1),
                     ImportName::Namespace => Value::Unknown,
                 },
-                None => self.external_import(&name),
+                None => self.external_import(&specifier, &name),
             },
             None => {
                 for specifier in self.p.files[file].star_exports.clone() {
@@ -2056,10 +2112,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// What a package import means to the extractor: Prisma enums and the
     /// `Prisma` / `$Enums` namespaces of the generated client.
-    fn external_import(&self, name: &ImportName) -> Value<'a> {
+    fn external_import(&self, specifier: &str, name: &ImportName) -> Value<'a> {
         let ImportName::Named(name) = name else {
             return Value::Unknown;
         };
+        if is_id_generator(specifier, name) {
+            return Value::IdGenerator;
+        }
         if self.p.schema.enum_def(name).is_some() {
             return Value::Enum(name.clone());
         }
@@ -2137,6 +2196,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// starts may run after whatever follows: their place in the order is
     /// not known.
     fn detach_unawaited(&mut self, start: usize, awaited: bool, span: Span) {
+        // Statements an argument awaited ran before the call started.
+        let start = start.max(self.settled.min(self.block.len()));
         if awaited || self.block.len() <= start {
             return;
         }
@@ -2292,6 +2353,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match f {
             Value::Reaching(alts) => self.reaching_call(call, &alts),
             Value::DbDynamic(_, model) => self.dynamic_db_call(call, model),
+            Value::IdGenerator => {
+                self.eval_args(&call.arguments);
+                Value::RandomId
+            }
             Value::Func(func) => {
                 if let Some(wrapper) = self.wrapper_name(func.name.as_deref()) {
                     return self.wrapper_call(call, func, wrapper);
@@ -2445,7 +2510,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.block.extend(ops::eliminate_exits(ops, exit));
         let mut returns = frame.returns.into_iter();
         let first = returns.next().unwrap_or(Value::Undefined);
-        let value = returns.fold(first, |acc, v| self.merge(acc, v));
+        let value = forget_random(returns.fold(first, |acc, v| self.merge(acc, v)));
         // A cut function returns any value; a database handle it returns is
         // kept, since "any value" is never one.
         if self.is_cut(key) && !self.value_reaches_db(&value) {
@@ -2954,6 +3019,50 @@ pub(crate) fn lower_first(name: &str) -> String {
     match chars.next() {
         Some(first) => first.to_lowercase().chain(chars).collect(),
         None => String::new(),
+    }
+}
+
+/// Functions of known packages that return a random id (time-ordered ones
+/// included: their random part is what no other run can guess). Name-based
+/// UUIDs (`v3`, `v5`) and time-only ones (`v1`, `v6`) are not.
+fn is_id_generator(specifier: &str, name: &str) -> bool {
+    matches!(
+        (specifier, name),
+        ("uuid", "v4" | "v7")
+            | ("node:crypto" | "crypto", "randomUUID")
+            | ("nanoid", "nanoid")
+            | ("ulid", "ulid")
+            | ("@paralleldrive/cuid2", "createId")
+    )
+}
+
+/// `v` with every random id it holds (`uuidv7()`) made an ordinary unknown
+/// value: one the code may hand on before a create writes it.
+fn forget_random(v: Value<'_>) -> Value<'_> {
+    match v {
+        Value::RandomId => Value::Unknown,
+        Value::Object(o) if o.props.iter().any(|(_, v)| holds_random(v)) => {
+            let mut o = (*o).clone();
+            o.props = o
+                .props
+                .into_iter()
+                .map(|(k, v)| (k, forget_random(v)))
+                .collect();
+            Value::Object(Rc::new(o))
+        }
+        Value::Array(items) if items.iter().any(holds_random) => {
+            Value::Array(Rc::new(items.iter().cloned().map(forget_random).collect()))
+        }
+        other => other,
+    }
+}
+
+fn holds_random(v: &Value<'_>) -> bool {
+    match v {
+        Value::RandomId => true,
+        Value::Object(o) => o.props.iter().any(|(_, v)| holds_random(v)),
+        Value::Array(items) => items.iter().any(holds_random),
+        _ => false,
     }
 }
 

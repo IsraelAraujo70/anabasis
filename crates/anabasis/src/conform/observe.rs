@@ -531,7 +531,13 @@ fn seen(
         observed
             .iter()
             .map(|f| {
-                let units = match row.get(f.as_str())? {
+                let v = row.get(f.as_str())?;
+                // An enum field's value is its index, as in the model.
+                if let Some(values) = model.enums.get(f.as_str()) {
+                    let x = values.iter().position(|e| Some(e.as_str()) == v.as_str())? as i64;
+                    return Some(((*f).clone(), x));
+                }
+                let units = match v {
                     // A nullable field holding null: no value observed.
                     Value::Null => return None,
                     Value::Number(x) => x.as_i64().and_then(|x| model.unit().int(x)),

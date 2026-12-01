@@ -721,10 +721,14 @@ fn row_text(model: &Model, state: &TraceState, me: (usize, usize)) -> String {
             _ => parts.push(format!(
                 "{f} {}",
                 v.map_or("?".to_owned(), |n| {
-                    if model.decimal && n == super::model::NAN {
-                        "NaN".to_owned()
-                    } else {
-                        decimal(n * model.step, model.scale)
+                    // An enum field holds the index of its value.
+                    match model.enums.get(f) {
+                        Some(values) => usize::try_from(n)
+                            .ok()
+                            .and_then(|i| values.get(i).cloned())
+                            .unwrap_or_else(|| format!("(no value {n})")),
+                        None if model.decimal && n == super::model::NAN => "NaN".to_owned(),
+                        None => decimal(n * model.step, model.scale),
                     }
                 })
             )),

@@ -75,6 +75,10 @@ pub enum Value<'a> {
     Decimal(Rc<Value<'a>>),
     /// A number already in the IR's terms (a sum or a difference).
     Number(super::ops::IVal),
+    /// A function of a known package that makes a random id (`uuid`'s `v7`).
+    IdGenerator,
+    /// What such a function returned: a value no other run can know.
+    RandomId,
     /// A dependency typed by a project interface or abstract class: the
     /// extractor cannot tell which implementation the container injects.
     Unresolved(Rc<Unresolved>),

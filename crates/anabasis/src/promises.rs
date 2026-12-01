@@ -5,8 +5,9 @@
 //! so a renamed field fails the build. anabasis reads it with oxc and accepts
 //! a small subset: imports, then `promise<Model>(name, row => expression)`
 //! and `cut(function)` calls. An expression is comparisons of the row's
-//! status or `Int` fields with each other or with literals, joined by `&&`,
-//! `||` and `!`; a `Decimal` field compares through its Decimal.js methods
+//! status, enum, `Int` or `Decimal` fields with each other or with literals
+//! (an enum field with one of its values), joined by `&&`, `||` and `!`; a
+//! `Decimal` field compares through its Decimal.js methods
 //! (`w.balance.gte(0)`). Anything else is an error at its file:line.
 
 use std::collections::BTreeSet;
@@ -37,9 +38,10 @@ pub const DECLARATIONS: &str = r#"// Written by `anabasis init`; anabasis owns t
 /**
  * Something that must hold for every row of `Row` at every moment, as the
  * database stores it: `promise<Product>('stock-never-negative', p => p.stock >= 0)`.
- * `holds` may compare the row's status and `Int` fields with each other or
- * with literals, and what a provider did with the row (`gateway(p) === 'PAID'`)
- * with its outcomes, joined by `&&`, `||` and `!`.
+ * `holds` may compare the row's status, enum and `Int` fields with each other
+ * or with literals (an enum field with one of its values), and what a
+ * provider did with the row (`gateway(p) === 'PAID'`) with its outcomes,
+ * joined by `&&`, `||` and `!`.
  */
 export declare function promise<Row>(name: string, holds: (row: Row) => boolean): void;
 
@@ -1213,26 +1215,43 @@ impl<'a> Reader<'_, 'a> {
         }
         if lk == Kind::Status {
             if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
-                return Err(self.error(span, "a status is compared with === or !== only"));
+                return Err(self.error(span, "a status or enum is compared with === or !== only"));
             }
             if matches!((&left, &right), (Term::Field { .. }, Term::Field { .. })) {
-                return Err(self.error(span, "compare the status with a status name"));
+                return Err(self.error(
+                    span,
+                    "compare the status or enum field with one of its values",
+                ));
             }
-            let states = model
-                .field("status")
+            // The values of the field on the other side: the status's
+            // states, or the values of another enum field.
+            let field = [&left, &right]
+                .into_iter()
+                .find_map(|t| match t {
+                    Term::Field { field } => Some(field.as_str()),
+                    _ => None,
+                })
+                .expect("one side is a field");
+            let values = model
+                .field(field)
                 .and_then(|f| self.schema.enum_def(&f.ty))
                 .map(|e| e.values.iter().map(|(v, _)| v.clone()).collect::<Vec<_>>())
                 .unwrap_or_default();
+            let what = if field == "status" {
+                "a status"
+            } else {
+                "a value"
+            };
             for t in [&left, &right] {
                 if let Term::State(s) = t
-                    && !states.contains(s)
+                    && !values.contains(s)
                 {
                     return Err(self.error(
                         span,
                         format!(
-                            "`{s}` is not a status of {} (it has {})",
+                            "`{s}` is not {what} of {}.{field} (it has {})",
                             row.model,
-                            states.join(", ")
+                            values.join(", ")
                         ),
                     ));
                 }
@@ -1269,12 +1288,12 @@ impl<'a> Reader<'_, 'a> {
                             format!("{} has no field `{key}`", row.model),
                         ));
                     };
-                    let is_status = key == "status" && self.schema.enum_def(&field.ty).is_some();
-                    if !is_status && field.ty != "Int" && field.ty != "Decimal" {
+                    let is_enum = self.schema.enum_def(&field.ty).is_some();
+                    if !is_enum && field.ty != "Int" && field.ty != "Decimal" {
                         return Err(self.error(
                             m.span,
                             format!(
-                                "`{key}` is a {}: a promise may name the status, `Int` and `Decimal` fields only",
+                                "`{key}` is a {}: a promise may name the status, enum, `Int` and `Decimal` fields only",
                                 field.ty
                             ),
                         ));

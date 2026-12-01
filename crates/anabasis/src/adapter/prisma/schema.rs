@@ -62,6 +62,9 @@ pub struct FieldDef {
     /// on Postgres is `Decimal(65, 30)`. `None` for any other type, and for
     /// `@db.Decimal` with no arguments: a `numeric` that keeps every place.
     pub scale: Option<u32>,
+    /// For a relation field, the scalar fields of this model it stores in
+    /// (`@relation(fields: [...])`): a write through the relation sets them.
+    pub relation_fields: Vec<String>,
     /// `@updatedAt`: the client sets it to the clock on every create and
     /// update that does not set it.
     pub updated_at: bool,
@@ -248,6 +251,7 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
         default: None,
         column: name.into(),
         scale: (ty == "Decimal").then_some(30),
+        relation_fields: Vec::new(),
         updated_at: false,
     };
     for (attr, args) in attributes(rest) {
@@ -255,6 +259,7 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
             "id" => field.id = true,
             "unique" => field.unique = true,
             "default" => field.default = args.map(|a| a.trim().to_owned()),
+            "relation" => field.relation_fields = args.map(relation_fields).unwrap_or_default(),
             "updatedAt" => field.updated_at = true,
             "map" => {
                 if let Some(column) = args.and_then(|a| unquote(a.trim())) {
@@ -276,6 +281,25 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
         }
     }
     Ok(field)
+}
+
+/// The names in `fields: [a, b]` of a `@relation(...)`'s arguments.
+fn relation_fields(args: &str) -> Vec<String> {
+    let Some(start) = args.find("fields:") else {
+        return Vec::new();
+    };
+    let rest = &args[start + "fields:".len()..];
+    let (Some(open), Some(close)) = (rest.find('['), rest.find(']')) else {
+        return Vec::new();
+    };
+    if close < open {
+        return Vec::new();
+    }
+    rest[open + 1..close]
+        .split(',')
+        .map(|f| f.trim().to_owned())
+        .filter(|f| !f.is_empty())
+        .collect()
 }
 
 /// `@name` or `@name(args)` attributes on a field line, with balanced

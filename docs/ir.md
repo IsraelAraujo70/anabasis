@@ -1,4 +1,4 @@
-# IR, version 7
+# IR, version 8
 
 The version is the `ir` field; when it goes up is in
 [`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
@@ -86,10 +86,10 @@ part each adapter supplies.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
 
-## What changed from v6, and why
+## What changed from v7, and why
 
 Promises over money speak of `Decimal` columns (#38, corpus case
-`27-wallet-decimal`). These are additions: every v6 IR is a v7 IR with
+`27-wallet-decimal`). These are additions: every v7 IR is a v8 IR with
 the version changed.
 
 1. **Decimal fields.** An entry of `fields` may be `{"name", "at", "type":
@@ -106,6 +106,44 @@ the version changed.
 3. **Sums and differences.** A value may be `{"plus": [a, b]}` or
    `{"minus": [a, b]}` (Decimal.js `.plus`, `.minus`; `.negated()` is
    `{"minus": [0, a]}`), followed exactly wherever a value goes.
+
+## What changed from v6, and why
+
+Real backends (#36) guard writes and name rows in ways v6 could not say, so
+correct code came out as a false alarm. Each addition is a field that is
+left out when it does not apply, and no earlier field changed meaning.
+
+1. **`where: {"same_as": <bind>}`.** A write filtered by the status an
+   earlier read saw (`where: { id, status: current.status }`) is a
+   compare-and-set: it matches only while the row still has that status.
+   v4 could only drop such a filter (`"any"`), which made every guarded
+   webhook look like a race (case `20-order-cas-webhook`).
+2. **`set_later` on an entity, and `sets` on a write.** A unique field with
+   no default that no create sets has no value until a write gives it one
+   (a provider's reference, recorded with the status that follows the
+   call), so no run can find the row by it before that write (case
+   `21-payment-provider-ref`). Anything that may give the field a value
+   another way takes it off the list: a create that sets it, `data` the
+   extractor cannot see into, raw SQL that writes the table, `havoc`. So
+   does a lookup by it that may match a row with no value: only Prisma's
+   unique `where` (`findUnique`, `update`, `upsert`) refuses a `null` or
+   missing value, while `findFirst` or `updateMany` read `null` as `IS NULL`
+   and drop an `undefined` filter, and an input may be either. A unique
+   `where` that gives another unique field too drops an `undefined` one and
+   finds the row by the other, and a field a relation stores its key in
+   (`@relation(fields: [...])`) gets a value through `connect`, which no
+   `data` names: neither is listed. A compound unique key (`a_b`, from
+   `@@unique` or `@@id`) counts as another unique field.
+3. **Enum fields in `fields`, and `{"label": ...}` values.** A promise may
+   read an enum that is not the status as a discriminator (a ledger line's
+   `type`, case `24-ledger-entry-type`). Such a field is in `fields` with
+   `enum` and `values`; a create, a write, a filter and a test give it one
+   of its values as a label, or name it on a read (`entry.type`), and the
+   model holds the value's position in `values`.
+4. **App-made ids are `generated`.** Not a new field: a unique field with
+   no default is generated when every create gives it the result of a
+   random id generator of a known package written in its own `data` (`id:
+   uuidv7()`), and at least one does (case `22-order-uuidv7`).
 
 ## What changed from v5, and why
 
@@ -280,10 +318,13 @@ location (`null` when the record has no state field); `states` lists the
 values in order with their locations; `default` is the state a create gets
 when it names none (or `null`); `terminal` comes from `anabasis.toml`;
 `generated` lists the unique fields no run can know before a create made the
-row (see "What changed from v1"), in schema order; `fields` lists the integer and decimal
-fields some promise names (and every required integer of an entity a
-lease names), in schema order (left out when empty): `{"name", "at"}` for an
-integer, `{"name", "at", "type": "decimal", "scale"}` for a decimal that
+row (see "What changed from v1"), in schema order; `set_later` lists the
+unique fields no row has a value in until a write gives it one (see "What
+changed from v6"), in schema order (left out when empty); `fields` lists the
+fields besides the status some promise names (and every required integer of
+an entity a lease names), in schema order (left out when empty): `{ "name",
+"at" }` for an integer, plus `"enum"` (the type's name) and `"values"` (in
+order) for an enum, or `"type": "decimal"` and `"scale"` for a decimal that
 keeps `scale` places; `times` lists the time fields a lease names, in schema
 order (left out when empty).
 
@@ -291,9 +332,11 @@ order (left out when empty).
 `anabasis.promises.ts`. `holds` is `{"cmp": [a, op, b]}`, `{"not": e}`,
 `{"and": [...]}` or `{"or": [...]}`, where a term is `{"field": "<name>"}`
 (the status or a tracked field), an integer, a decimal literal (`{"dec":
-"0.5"}`), or a status name, and `op` is one of `=`, `!=`, `<`, `<=`, `>`, `>=`; or `{"provider": <name>, "in" |
-"not_in": [...]}`, what that provider did with the row against its
-outcomes (`null`: nothing yet).
+"0.5"}`), or a status or enum value name,
+and `op` is one of `=`, `!=`, `<`, `<=`, `>`, `>=` (the status and an enum
+field are compared with one of their values, by `=` and `!=` only); or
+`{"provider": <name>, "in" | "not_in": [...]}`, what that provider did with
+the row against its outcomes (`null`: nothing yet).
 
 **Provider**: `{ "name", "entity", "outcomes", "honest", "at" }`, from
 `anabasis.promises.ts`: an outside system that does one thing per row of
@@ -349,7 +392,7 @@ tables below give the details.
 | `create` | `entity`, `status`: `{ "default": true }`, a status, or `"unknown"`; `set` | inserts one row | Prisma `create`, `upsert` |
 | `read` | `entity`, `row`, `where`, `bind`, `on_no_match` | reads one row | Prisma `findUnique`, `findFirst` |
 | `read_many` | `entity`, `where`, `bind` | reads the rows a loop walks | Prisma `findMany` |
-| `write` | `entity`, `row`, `where`, optional `match`, optional `to`, optional `set`, `on_no_match`, optional `bind` | updates the rows it matches | Prisma `update`, `updateMany`, `upsert`; a raw `UPDATE` (Postgres) |
+| `write` | `entity`, `row`, `where`, optional `match`, optional `to`, optional `set`, optional `sets`, `on_no_match`, optional `bind` | updates the rows it matches | Prisma `update`, `updateMany`, `upsert`; a raw `UPDATE` (Postgres) |
 | `lock` | `kind`: `row` (with `entity`, `row`) or `key` (with `key`) | an exclusive lock held until the transaction ends | Postgres `FOR UPDATE`, `pg_advisory_xact_lock` |
 | `transaction` | `isolation`, optional `wrapper`, `body` | its statements' locks and rollback, at a level | Prisma `$transaction(fn)`, configured wrappers |
 | `if` | `cond`, `then`, optional `else` | a branch | TypeScript `if`, `?:`, `&&`/`\|\|`, `switch` arms |
@@ -366,14 +409,22 @@ Every operation also has `at`, and `via` when it was inlined.
 - `where` is what the statement's filter says about the status: `"any"`,
   `{ "in": [...] }` or `{ "not_in": [...] }`. The data-access adapter maps its
   filter forms onto these; a filter on something the IR does not track is
-  dropped, which only matches more rows.
+  dropped, which only matches more rows. On a `write`, `{ "same_as": <bind> }`
+  asks for the status the read `bind` saw: a compare-and-set, given only when
+  nothing else in the filter speaks of the status. It matches only when that
+  read saw the row the write names and the row still has that status; when
+  the read saw another row (or none), it says nothing.
+- `sets` on a `write` lists the entity's `set_later` fields its `data` gives
+  a value (left out when empty).
 - `to` is a status or `"unknown"`; a write that leaves the status alone has
   none (it is in the IR for a tracked field it sets).
 - A **value** is a number: an integer, a decimal literal (`{"dec":
   "10.5"}`), a sum or difference of two values (`{"plus": [a, b]}`,
   `{"minus": [a, b]}`), or a name (see below) of a number: an input
   (`"qty"`, `"body.amount"`), a tracked field of a read (`"product.stock"`)
-  or of an element of a list the IR does not track. `"?"` is any value.
+  or of an element of a list the IR does not track. `"?"` is any value. A
+  value of an enum field is `{ "label": "<value>" }`, or the name of such a
+  field of a read (`"entry.type"`).
 - `set` on a `create` gives every tracked field of the new row its value:
   what the statement says, else the schema's integer default, else `"?"`. On
   a `write` it gives each tracked field the write touches a value,
@@ -431,7 +482,9 @@ callback's outcome input is one of those outcomes; `null` is no answer), or
 only through a declared link (`answers`, `callback`); anything else about a
 string stays opaque. A `cmp` appears only when the project tracks a
 numeric field; an equality needs a literal or a tracked field on one side
-(two inputs compared for equality are as often strings as numbers). A field of
+(two inputs compared for equality are as often strings as numbers). A tracked
+enum field is compared only with one of its labels, by `=` (`!==` is a `not`
+of it); anything else about it is `"opaque"`. A field of
 a read that found no row makes a `cmp` false and its negation true
 (`p?.stock < qty` is false), so a negated `cmp` stays a `not`. Negations are pushed down to the atoms (a
 negated status test flips `in` and `not_in`), tests of the same bind are
@@ -486,7 +539,7 @@ cannot map, and another adapter lists its own.
 | `delete`, `deleteMany`, `createMany`, other model methods | `havoc` |
 | a nested write into a tracked model through a relation | `havoc` |
 | a statement on the client inside a transaction (it runs outside it) | `havoc` |
-| an object or array changed after it was built (`list.push(...)`, `delete where.status`), handed to other code, or copied while it holds other objects | treated as unknown: a `data` becomes a write of `"unknown"`, a filter `"any"`, a list in a test `"opaque"` |
+| an object or array changed after it was built (`list.push(...)`, `delete where.status`), handed to other code, or copied while it holds other objects | treated as unknown: a `data` becomes a write of `"unknown"`, a filter `"any"`, a list in a test `"opaque"`. Handed to a function or a static or object-literal method of the project that neither changes the parameter that receives it nor hands it on (a mapper, a predicate such as `isPaid(order)`), it stays known. The function must have a body, be declared once and not reassigned, and not read `arguments` or call `eval` (default values of its parameters included). A method of a `const` object literal counts only when every reference to that object, in its file and in the files that import it, reads one of its members (an alias, an argument or a write may replace the method), no file loads its module with `import()`, and the object has no method that reads `this`, no getter or setter and no property with a computed name. A static method of a class never counts: there are too many ways to replace one. A method that calls back with the value (`forEach`, `map`, `reduce`, ...) hands it on, and a file that calls `eval` keeps nothing known |
 | a property written in memory anywhere in the project (`x.status = ...`, `delete x.id`, `Object.assign`, a computed key), or a read or input handed to code that may change it | values of that property are not trusted: a status test becomes `"opaque"`, a row name through it `"?"`, an object that could gain it unknown |
 | a class field the code assigns anywhere (`this.step = ...`, `this.step++`), instance or static, or any field once `this` is handed to a call (`set(this, 'step', 1)`) or a writer like `Object.assign` is taken as a value | not its initial value: unknown (a database handle it starts with is kept) |
 | a value chosen at run time (a `?:`, a `??` fallback, a reassignment) that may be the client, a delegate or a function that reaches the database | `havoc` of every entity when called |
@@ -552,9 +605,13 @@ the database work they reach is `uncovered`.
 | `<`, `===` and the other JavaScript comparisons on a Decimal.js object | `"opaque"`: they compare its text or its reference, never its number |
 | `.plus` / `.add`, `.minus` / `.sub`, `.negated()` of two numbers the IR can name | `{"plus": [a, b]}`, `{"minus": [a, b]}` (`negated`: `{"minus": [0, a]}`) |
 | any other Decimal.js method (`.mul`, `.div`, `.mod`, `.abs`, `.toDecimalPlaces`, ...), `Number(d)` | a value the extractor does not follow: `"?"` with an `uncovered` entry where a write uses it, `"opaque"` in a test |
+| `enum` fields (not the status) a user promise names | `fields`, with `enum` and `values` |
 | a `DateTime` field a lease names | `times`; every required `Int` field of its model in `fields` |
 | `new Date()`, `Date.now()`, `getTime()` of a field in `times` | the clock and a stamp, in `set` (`{"now": true}`) and `elapsed` |
 | `@id` / `@unique` fields with `@default(uuid())`, `cuid()`, `nanoid()` or `ulid()` that no create sets | `generated` (not `autoincrement()` or `sequence()`, whose next value anyone can guess) |
+| `@id` / `@unique` fields with no default that every create sets, in its own `data`, to a call of `v4` or `v7` from `uuid`, `randomUUID` from `node:crypto` or `crypto`, `nanoid` from `nanoid`, `ulid` from `ulid` or `createId` from `@paralleldrive/cuid2` | `generated` (not through a variable, a parameter or a function of the project: the run may hold the id before the create) |
+| optional `@unique` fields with no default that no create sets | `set_later`, unless `data` the extractor cannot see into, raw SQL that writes the table or `havoc` may give them a value, or a lookup other than a unique `where` (`findFirst`, `updateMany`, ...) filters on them |
+| `where.status` set to a read's `status` (`status: order.status`, or `equals`) | `where: {"same_as": "order"}` |
 | `create`, the `create` part of `upsert` | `create`; `set` from `data` (a `Decimal` field also takes a decimal string), else a numeric `@default`, else `"?"` |
 | `findUnique(OrThrow)`, `findFirst(OrThrow)` | `read` (`on_no_match`: `throw` for the `OrThrow` forms, else `noop`) |
 | `findMany`, when a loop walks it | `read_many` |
@@ -607,7 +664,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 7,
+  "ir": 8,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -714,7 +771,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 7,
+  "ir": 8,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],
