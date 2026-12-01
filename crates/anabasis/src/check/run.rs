@@ -191,10 +191,16 @@ pub fn explore(
 /// `<<mark, events, trace>>` holds the events a step was the first to do and
 /// the states from the initial one to that step (none without `traces`).
 fn found(stdout: &str, vars: &[String], traces: bool) -> Result<Vec<Found>, String> {
-    let mark = format!("<<\"{}\"", tla::FOUND_MARK);
+    // TLC breaks a long value over lines, `<< "anabasis-found",`.
+    let mark = format!("\"{}\"", tla::FOUND_MARK);
     let mut out: Vec<Found> = Vec::new();
     let mut rest = stdout;
-    while let Some(at) = rest.find(&mark) {
+    while let Some(found_at) = rest.find(&mark) {
+        let at = rest[..found_at]
+            .trim_end()
+            .strip_suffix("<<")
+            .map(str::len)
+            .ok_or("a printed mark outside a tuple")?;
         let (value, len) = value::parse_prefix(&rest[at..])
             .map_err(|e| format!("cannot read what the checker printed: {e}"))?;
         rest = &rest[at + len..];
