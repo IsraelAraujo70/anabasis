@@ -240,6 +240,7 @@ anabasis check path/to/project --out models/        # keep the generated .tla an
 anabasis check path/to/project --checker tlc        # TLC instead of everystate
 anabasis check path/to/project --changed origin/main # only entities this branch changed
 anabasis check path/to/project --changed HEAD        # only entities uncommitted edits changed
+anabasis check path/to/project --update-baseline     # accept today's findings: CI fails only on new ones
 anabasis watch path/to/project                      # check, then again on every save
 anabasis conform path/to/project trace.jsonl        # every run a test recorded is a behaviour of the models
 anabasis extract path/to/project                    # the IR, as JSON
@@ -294,6 +295,12 @@ against where it left `origin/main`, uncommitted ones included), so CI needs
 that commit in its clone (`fetch-depth: 0`). On `main` itself, after a merge,
 `--changed origin/main` compares a commit with itself and checks nothing: run
 the full `check` there.
+A project adopting anabasis with findings it cannot fix at once accepts them
+with `--update-baseline`, which writes `anabasis.baseline.toml`: from then
+on `check` exits 1 only on a finding the file does not list, and the report
+marks each finding known or new. Entries name a finding without its line
+(promise, entity, file, function, transition), so moving code keeps it
+known ([format](docs/formats.md#the-baseline-of-known-findings)).
 It needs [everystate](https://github.com/mattzcarey/everystate)
 (`npm install -g everystate@0.4.4`, or `ANABASIS_EVERYSTATE`); `--checker tlc`
 needs Java and `ANABASIS_TLC_JAR` pointing at `tla2tools.jar`.
