@@ -233,6 +233,8 @@ pub fn growth(model: &Model) -> Growth {
                     super::model::FieldKind::Id => u64::from(model.rows),
                     super::model::FieldKind::Slot => u64::from(model.rows) + 1,
                     super::model::FieldKind::Took => 2,
+                    super::model::FieldKind::Msg => u64::from(model.msgs) + 1,
+                    super::model::FieldKind::Pend => u64::try_from(model.cap).unwrap_or(1) + 1,
                     // An outcome, `nothing` or another one.
                     super::model::FieldKind::Outcome => {
                         model
@@ -1053,6 +1055,40 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
                 format!("runs code anabasis cannot follow, which leaves the row {to}")
             }
             (StmtKind::Commit { .. }, _) => "reaches the end of its transaction".into(),
+            (StmtKind::Child { counter }, _) => {
+                let child = match &model.counters[*counter].term {
+                    crate::ir::Term::Count { count } => count.entity.clone(),
+                    _ => "counted".into(),
+                };
+                let landed = if stmt.in_tx {
+                    ", counted when its transaction commits"
+                } else {
+                    " (committed)"
+                };
+                format!("creates a {child} row of this {entity} row{landed}")
+            }
+            (StmtKind::Event { counter, .. }, _) => {
+                let target = match &model.counters[*counter].term {
+                    crate::ir::Term::Calls { calls } => calls.target.clone(),
+                    _ => "a counted function".into(),
+                };
+                format!("calls {target} for this {entity} row (no rollback undoes it)")
+            }
+            (StmtKind::Message, _) => {
+                let landed = if stmt.in_tx {
+                    ", sent when its transaction commits"
+                } else {
+                    " (committed)"
+                };
+                format!("writes an outbox message about this {entity} row{landed}")
+            }
+            (StmtKind::Claim { .. }, Some(Outcome::Miss)) => {
+                "finds the id of the message it got already marked: inserts nothing".into()
+            }
+            (StmtKind::Claim { .. }, _) => "marks the id of the message it got as handled".into(),
+            (StmtKind::CountHavoc { .. } | StmtKind::MsgHavoc, _) => {
+                format!("runs code anabasis cannot follow on rows tied to this {entity} row")
+            }
         };
         // What a provider said on the way, when the run keeps it.
         let local = after

@@ -162,8 +162,18 @@ fn the_ir_carries_its_version() {
         opens_with_version(&text, "ir")
     })
     .collect();
+    // 37, 38: a consumer fed by an outbox, an insert that skips duplicates,
+    // a count of related rows; a call a promise counts.
+    let counted: Vec<Value> = ["37-order-outbox-ship", "38-job-paid-call"]
+        .iter()
+        .map(|c| {
+            let text = run(&["extract".as_ref(), corpus(c, "fixed").as_os_str()], 0);
+            opens_with_version(&text, "ir")
+        })
+        .collect();
     let mut docs = vec![ir, wallet, keys, lease, provider];
     docs.extend(precise);
+    docs.extend(counted);
     same_shape("ir", &docs);
 }
 

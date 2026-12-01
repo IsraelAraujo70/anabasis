@@ -22,6 +22,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .map(|e| self.p.schema.models[e.model].table.clone())
             .collect();
         let class = self.p.database.classify(text, &tables);
+        // Writes of tables that are not entities, which may be markers.
+        let others: Vec<(String, String)> = self
+            .p
+            .schema
+            .models
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.model_entity[*i].is_none())
+            .map(|(_, m)| (m.table.clone(), m.name.clone()))
+            .collect();
+        if !others.is_empty() {
+            let names: Vec<String> = others.iter().map(|(t, _)| t.clone()).collect();
+            if let RawStatement::Update(ts) | RawStatement::OtherWrite(ts) =
+                self.p.database.classify(text, &names)
+            {
+                for t in ts {
+                    if let Some((_, m)) = others.iter().find(|(x, _)| x.eq_ignore_ascii_case(&t)) {
+                        let at = self.loc(span);
+                        self.untracked_writes.push((m.clone(), at));
+                    }
+                }
+            }
+        }
         let entity_of_table =
             |table: &str| tables.iter().position(|t| t.eq_ignore_ascii_case(table));
         match class {

@@ -7,6 +7,33 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### v1.x, outbox causality and external calls as events (#45)
+
+**Formats**
+
+- IR **v9** (on top of #39's v8): a process fed by an outbox carries
+  `delivery` (the outbox entity, the parameter holding the row, the filter);
+  a `create` may carry `tags` (text fields a delivery filters on, set to a
+  literal); new operations `claim` (an insert that skips a duplicate key,
+  with the bind saying whether it inserted) and `call` (a call a promise
+  counts, with the argument fields it reads); a promise term may be
+  `{"count": {entity, field}}` or `{"calls": {target, row, match}}`. See
+  [`ir.md`](docs/ir.md#what-changed-from-v8-and-why).
+
+**Added**
+
+- `delivers(Consumer.prototype.handle, outbox<Row>(m => ...))`: the consumer
+  runs only for a row of the outbox a committed transaction wrote, with
+  that row's fields, at least once; a consumer with no `delivers` stays
+  free ([`model.md`](docs/model.md#outbox-causality-and-calls-as-events)).
+- `rows<Child>((c) => c.fk === p.id).count()` and `calls(fn, (c) => ...)` in
+  promises: counts of related rows (committed with their transaction) and
+  of calls to a function that leaves the process (no rollback undoes one).
+- Idempotency markers: `createMany({ data: [{ key }], skipDuplicates: true })`
+  on the delivered message's id waits for another run's uncommitted insert
+  and inserts nothing after a committed one.
+- Corpus cases `37-order-outbox-ship` and `38-job-paid-call`.
+
 ### v1.x, several rows, foreign keys and symmetry (#39, #23)
 
 **Formats**

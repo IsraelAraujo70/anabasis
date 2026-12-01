@@ -3579,3 +3579,181 @@ fn a_key_outside_the_table_writes_no_status() {
         check::report::render(&report)
     );
 }
+
+// #45, outbox causality and calls as events. One entity `Ord` (PENDING or
+// PAID), a child `Box` and an outbox `Msg`, both with a foreign key `ordId`
+// to `Ord`; promises count the boxes of an order, or the calls to `Api.send`.
+
+fn ord_ir(holds: Value, processes: Vec<Value>) -> Ir {
+    let rel = |line: u32| {
+        json!([{"field": "ordId", "entity": "Ord", "references": "id",
+                "at": format!("prisma/schema.prisma:{line}:3")}])
+    };
+    let value = json!({
+        "ir": 9,
+        "entities": [
+            {"name": "Ord",
+             "status": {"field": "status", "enum": "OrdStatus", "at": "prisma/schema.prisma:20:3"},
+             "default": "PENDING", "terminal": ["PAID"], "generated": ["id"],
+             "states": [{"name": "PENDING", "at": "prisma/schema.prisma:2:3"},
+                        {"name": "PAID", "at": "prisma/schema.prisma:3:3"}],
+             "fields": [{"name": "tries", "at": "prisma/schema.prisma:21:3"}]},
+            {"name": "Msg", "status": null, "states": [], "default": null, "terminal": [],
+             "generated": ["id"], "relations": rel(31)},
+            {"name": "Box", "status": null, "states": [], "default": null, "terminal": [],
+             "generated": ["id"], "relations": rel(41)},
+        ],
+        "processes": processes,
+        "transition_tables": [],
+        "promises": [{"name": "p", "entity": "Ord", "at": "anabasis.promises.ts:1:1", "holds": holds}],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// `rows<Box>((b) => b.ordId === o.id).count() <= n`.
+fn boxes_at_most(n: i64) -> Value {
+    json!({"cmp": [{"count": {"entity": "Box", "field": "ordId"}}, "<=", n]})
+}
+
+fn ord_create() -> Value {
+    json!({"op": "create", "entity": "Ord", "status": {"default": true}, "set": {"tries": 0}, "at": at(2)})
+}
+
+/// Pays a pending order and writes its message in one transaction; with
+/// `rolls_back`, the transaction always throws at its end.
+fn pay_ord(rolls_back: bool) -> Value {
+    let mut body = vec![
+        json!({"op": "write", "entity": "Ord", "row": {"id": "id"}, "where": {"in": ["PENDING"]},
+               "to": "PAID", "on_no_match": "noop", "bind": "paid", "at": at(11)}),
+        throw_if(json!({"not": {"matched": "paid"}}), 12),
+        json!({"op": "create", "entity": "Msg", "status": {"default": true},
+               "set": {"ordId": "id"}, "tags": {"topic": "paid"}, "at": at(14)}),
+    ];
+    if rolls_back {
+        body.push(json!({"op": "throw", "at": at(15)}));
+    }
+    process("Ord.pay", 10, vec![tx("read_committed", 10, body)])
+}
+
+/// The consumer: in a transaction, a marker on the message's id when
+/// `marked`, then a box for the message's order; fed by the outbox when
+/// `linked`. With `rolls_back`, its transaction always throws at its end.
+fn ship(linked: bool, marked: bool, rolls_back: bool) -> Value {
+    let make = json!({"op": "create", "entity": "Box", "status": {"default": true},
+                      "set": {"ordId": "m.ordId"}, "at": at(24)});
+    let mut body = if marked {
+        vec![
+            json!({"op": "claim", "entity": "Seen", "key": {"msgId": "m.id"}, "bind": "fresh", "at": at(22)}),
+            json!({"op": "if", "cond": {"matched": "fresh"}, "at": at(23), "then": [make]}),
+        ]
+    } else {
+        vec![make]
+    };
+    if rolls_back {
+        body.push(json!({"op": "throw", "at": at(25)}));
+    }
+    let mut p = json!({"id": "Ship.on", "trigger": {"kind": "message", "transport": "kafka", "channel": "paid"},
+                       "at": at(20), "body": [tx("read_committed", 21, body)]});
+    if linked {
+        p["delivery"] = json!({"entity": "Msg", "param": "m", "filter": {"topic": "paid"},
+                               "at": "anabasis.promises.ts:2:1"});
+    }
+    p
+}
+
+fn ord_create_proc() -> Value {
+    process("Ord.create", 1, vec![ord_create()])
+}
+
+/// A consumer fed by the outbox runs only for a message a committed
+/// transaction wrote: when the transaction that writes it always rolls
+/// back, no box is ever made; when it commits, one is.
+#[test]
+fn a_message_is_delivered_only_after_its_transaction_commits() {
+    let (report, s) = user_check(&ord_ir(
+        boxes_at_most(0),
+        vec![ord_create_proc(), pay_ord(true), ship(true, false, false)],
+    ));
+    assert_eq!(verdict_of(&s, "p"), (Verdict::Holds, vec![]), "{}", check::report::render(&report));
+    let (report, s) = user_check(&ord_ir(
+        boxes_at_most(0),
+        vec![ord_create_proc(), pay_ord(false), ship(true, false, false)],
+    ));
+    assert_eq!(verdict_of(&s, "p"), (Verdict::Violated, vec![24]), "{}", check::report::render(&report));
+}
+
+/// The one message of an order may be delivered twice: an unmarked consumer
+/// books two boxes, a marked one books one.
+#[test]
+fn a_marker_on_the_message_id_lets_one_delivery_through() {
+    let (report, s) = user_check(&ord_ir(
+        boxes_at_most(1),
+        vec![ord_create_proc(), pay_ord(false), ship(true, false, false)],
+    ));
+    assert_eq!(verdict_of(&s, "p"), (Verdict::Violated, vec![24]), "{}", check::report::render(&report));
+    let (report, s) = user_check(&ord_ir(
+        boxes_at_most(1),
+        vec![ord_create_proc(), pay_ord(false), ship(true, true, false)],
+    ));
+    assert_eq!(verdict_of(&s, "p"), (Verdict::Holds, vec![]), "{}", check::report::render(&report));
+}
+
+/// A consumer with no delivery is free: any message, for any order, so a
+/// marker on a message id dedupes nothing that matters.
+#[test]
+fn a_consumer_with_no_outbox_link_stays_free() {
+    let (report, s) = user_check(&ord_ir(
+        boxes_at_most(1),
+        vec![ord_create_proc(), pay_ord(false), ship(false, true, false)],
+    ));
+    assert_eq!(verdict_of(&s, "p"), (Verdict::Violated, vec![24]), "{}", check::report::render(&report));
+}
+
+/// A box counts when its transaction commits: one that always rolls back
+/// leaves the count at zero.
+#[test]
+fn a_counted_row_counts_when_its_transaction_commits() {
+    let (report, s) = user_check(&ord_ir(
+        boxes_at_most(0),
+        vec![ord_create_proc(), pay_ord(false), ship(true, false, true)],
+    ));
+    assert_eq!(verdict_of(&s, "p"), (Verdict::Holds, vec![]), "{}", check::report::render(&report));
+}
+
+/// `calls(Api.send, (c) => c.ordId === o.id && c.try === o.tries) <= 1`.
+fn calls_per_try() -> Value {
+    json!({"cmp": [{"calls": {"target": "Api.send", "row": "ordId",
+                              "match": [{"arg": "try", "field": "tries"}]}}, "<=", 1]})
+}
+
+fn send(line: u32) -> Value {
+    json!({"op": "call", "target": "Api.send", "args": {"ordId": "id", "try": "o.tries"}, "at": at(line)})
+}
+
+/// A call is an event no rollback undoes, counted per value of the
+/// argument the promise compares: two calls with the same try break the
+/// promise even when each run rolls back after it; a try that moves on
+/// between the calls does not.
+#[test]
+fn calls_are_counted_per_key_and_no_rollback_undoes_one() {
+    let read = json!({"op": "read", "entity": "Ord", "row": {"id": "id"}, "where": "any",
+                      "bind": "o", "on_no_match": "throw", "at": at(11)});
+    let undone = process("Ord.try", 10, vec![tx("read_committed", 10, vec![
+        read.clone(),
+        send(12),
+        json!({"op": "throw", "at": at(13)}),
+    ])]);
+    let (report, s) = user_check(&ord_ir(calls_per_try(), vec![ord_create_proc(), undone]));
+    assert_eq!(verdict_of(&s, "p"), (Verdict::Violated, vec![12]), "{}", check::report::render(&report));
+    // Each call moves the try on first, under the row's lock: one call per try.
+    let moving = process("Ord.try", 10, vec![tx("read_committed", 10, vec![
+        json!({"op": "write", "entity": "Ord", "row": {"id": "id"}, "where": "any",
+               "set": {"tries": {"add": 1}}, "on_no_match": "throw", "at": at(11)}),
+        json!({"op": "read", "entity": "Ord", "row": {"id": "id"}, "where": "any",
+               "bind": "o", "on_no_match": "throw", "at": at(12)}),
+        send(13),
+    ])]);
+    let (report, s) = user_check(&ord_ir(calls_per_try(), vec![ord_create_proc(), moving]));
+    assert_eq!(verdict_of(&s, "p").0, Verdict::Holds, "{}", check::report::render(&report));
+}

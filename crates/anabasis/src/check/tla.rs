@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use super::model::{
-    ABSENT, Action, FOUND, FieldKind, Heard, KNOWN, Micro, Model, NExpr, NO_ROW, NO_SLOT, NOT_YET,
+    ABSENT, Action, DELIVERED, FOUND, FieldKind, Heard, KNOWN, Micro, Model, NExpr, NO_ROW, NO_SLOT, NOT_YET, PRESENT,
     NOTHING, NUpdate, OTHER_OUTCOME, Outcome, PCond, Proc, Stamp, StmtKind, TOOK, UNKNOWN, Vals,
 };
 use crate::ir::{CmpOp, Expr, LeaseKind, Term};
@@ -249,8 +249,50 @@ fn shared_vars(model: &Model) -> Vec<&'static str> {
     if has_did(model) {
         vars.push("did");
     }
+    if has_cnt(model) {
+        vars.push("cnt");
+    }
+    if model.msgs > 0 {
+        vars.extend(["msg", "msgBy"]);
+    }
+    if model.marks {
+        vars.extend(["mark", "markBy"]);
+    }
     vars.push("event");
     vars
+}
+
+/// The model holds counts a promise reads (`cnt`).
+fn has_cnt(model: &Model) -> bool {
+    !model.counters.is_empty()
+}
+
+/// The field of `cnt` that holds counter `i`.
+fn cnt_field(i: usize) -> String {
+    format!("c{}", i + 1)
+}
+
+/// What `cnt` holds when every count is zero, or any count.
+fn cnt_init(model: &Model, any: bool) -> String {
+    let fields: Vec<String> = model
+        .counters
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let f = cnt_field(i);
+            match (c.keyed, any) {
+                (false, false) => format!("{f} |-> 0"),
+                (true, false) => format!("{f} |-> [v \\in Followed |-> 0]"),
+                (false, true) => format!("{f} : Counts"),
+                (true, true) => format!("{f} : [Followed -> Counts]"),
+            }
+        })
+        .collect();
+    if any {
+        format!("cnt \\in [{}]", fields.join(", "))
+    } else {
+        format!("cnt = [{}]", fields.join(", "))
+    }
 }
 
 /// The numeric record `vals` as `conform` observes it: without the lease's
@@ -294,6 +336,7 @@ fn default_of(kind: FieldKind) -> String {
         FieldKind::Slot => string(NO_SLOT),
         FieldKind::Took => "FALSE".into(),
         FieldKind::Outcome => string(NOTHING),
+        FieldKind::Msg | FieldKind::Pend => "0".into(),
     }
 }
 
@@ -308,19 +351,22 @@ fn domain_of(kind: FieldKind) -> &'static str {
 
 /// `Holds(...)` applied to a status and, when the model tracks numbers, a
 /// record of them, and, when it holds what providers did, that record.
-fn holds(model: &Model, st: &str, vals: &str, did: &str) -> String {
-    format!("Holds({})", row_args(model, st, vals, did))
+fn holds(model: &Model, st: &str, vals: &str, did: &str, cnt: &str) -> String {
+    format!("Holds({})", row_args(model, st, vals, did, cnt))
 }
 
 /// The arguments that say what a promise reads of the row: its status, its
 /// numbers, what the providers did with it.
-fn row_args(model: &Model, st: &str, vals: &str, did: &str) -> String {
+fn row_args(model: &Model, st: &str, vals: &str, did: &str, cnt: &str) -> String {
     let mut args = vec![st.to_owned()];
     if has_vals(model) {
         args.push(vals.to_owned());
     }
     if has_did(model) {
         args.push(did.to_owned());
+    }
+    if has_cnt(model) {
+        args.push(cnt.to_owned());
     }
     args.join(", ")
 }
@@ -329,8 +375,24 @@ fn row_args(model: &Model, st: &str, vals: &str, did: &str) -> String {
 /// promise over one row), its status and record.
 type Env<'e> = [(Option<&'e str>, &'e str, &'e str)];
 
-fn term(model: &Model, t: &Term, other: &Term, env: &Env<'_>) -> String {
+fn term(model: &Model, t: &Term, other: &Term, env: &Env<'_>, c: &str) -> String {
     match t {
+        Term::Count { .. } | Term::Calls { .. } => {
+            let i = model
+                .counters
+                .iter()
+                .position(|k| k.term == *t)
+                .expect("a count of the model");
+            let f = format!("{c}.{}", cnt_field(i));
+            match t {
+                Term::Calls { calls } if !calls.matches.is_empty() => {
+                    let (_, _, v) = env[0];
+                    let key = format!("{v}.{}", calls.matches[0].field);
+                    format!("(IF {key} \\in DOMAIN {f} THEN {f}[{key}] ELSE 0)")
+                }
+                _ => f,
+            }
+        }
         Term::Field { field, row } => {
             let (_, st, v) = env
                 .iter()
@@ -373,13 +435,13 @@ fn op_text(op: CmpOp) -> &'static str {
     }
 }
 
-fn expr(model: &Model, e: &Expr, env: &Env<'_>, d: &str) -> String {
+fn expr(model: &Model, e: &Expr, env: &Env<'_>, d: &str, c: &str) -> String {
     match e {
         Expr::Cmp { left, op, right } => format!(
             "({} {} {})",
-            term(model, left, right, env),
+            term(model, left, right, env, c),
             op_text(*op),
-            term(model, right, left, env)
+            term(model, right, left, env, c)
         ),
         Expr::Outcome {
             provider,
@@ -393,14 +455,14 @@ fn expr(model: &Model, e: &Expr, env: &Env<'_>, d: &str) -> String {
             let op = if *negated { "\\notin" } else { "\\in" };
             format!("({} {op} {})", did_of(model, d, provider), set(&values))
         }
-        Expr::Not(e) => format!("~{}", expr(model, e, env, d)),
+        Expr::Not(e) => format!("~{}", expr(model, e, env, d, c)),
         Expr::And(es) | Expr::Or(es) => {
             let sep = if matches!(e, Expr::And(_)) {
                 " /\\ "
             } else {
                 " \\/ "
             };
-            let parts: Vec<String> = es.iter().map(|e| expr(model, e, env, d)).collect();
+            let parts: Vec<String> = es.iter().map(|e| expr(model, e, env, d, c)).collect();
             format!("({})", parts.join(sep))
         }
     }
@@ -457,7 +519,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
     let symmetry = model.symmetry && !observe;
     let _ = writeln!(out, "---- MODULE {name} ----");
     let mut extends = vec![seen_module_name(model)];
-    if model.has_inputs || has_vals(model) || multi {
+    if model.has_inputs || has_vals(model) || multi || has_cnt(model) || model.msgs > 0 {
         extends.push("Integers".into());
     }
     if symmetry {
@@ -539,6 +601,16 @@ fn spec_with(model: &Model, observe: bool) -> String {
                 gens.join(", ")
             );
         }
+    }
+    if has_cnt(model) {
+        let _ = writeln!(
+            out,
+            "\\* A count saturates at its last value, past every bound a promise compares it with.\nCounts == 0..{}\nCMin(a, b) == IF a < b THEN a ELSE b",
+            model.cap
+        );
+    }
+    if model.msgs > 0 {
+        let _ = writeln!(out, "MsgSlots == 1..{}", model.msgs);
     }
     if model.has_inputs || has_vals(model) {
         let _ = writeln!(
@@ -655,7 +727,7 @@ fn spec_with(model: &Model, observe: bool) -> String {
                 out,
                 "\\* The promise `{}`, on two different rows that exist.\nHolds2(ha, hva, hb, hvb) == ha = {abs} \\/ hb = {abs} \\/ {}",
                 promise.name,
-                expr(model, holds, &env, "hd"),
+                expr(model, holds, &env, "hd", "hc"),
                 abs = string(ABSENT),
             );
             // With no tracked field there is no record: its place is empty.
@@ -669,17 +741,17 @@ fn spec_with(model: &Model, observe: bool) -> String {
                 "Holds({params}) == \\A x, y \\in Slots : x # y => Holds2(hst[x], {va}, hst[y], {vb})"
             );
         } else {
-            let params = row_args(model, "hst", "hv", "hd");
+            let params = row_args(model, "hst", "hv", "hd", "hc");
             let _ = writeln!(
                 out,
                 "\\* The promise `{}`, on a row that exists.\nHolds({params}) == hst = {} \\/ {}",
                 promise.name,
                 string(ABSENT),
-                expr(model, holds, &[(None, "hst", "hv")], "hd")
+                expr(model, holds, &[(None, "hst", "hv")], "hd", "hc")
             );
         }
-        let before = row_args(model, "ps0", "pv0", "pd0");
-        let after = row_args(model, "ps1", "pv1", "pd1");
+        let before = row_args(model, "ps0", "pv0", "pd0", "pc0");
+        let after = row_args(model, "ps1", "pv1", "pd1", "pc1");
         let (h0, h1) = (format!("Holds({before})"), format!("Holds({after})"));
         let _ = writeln!(
             out,
@@ -795,10 +867,33 @@ fn spec_with(model: &Model, observe: bool) -> String {
             init.push(format!("did = [{}]", fields.join(", ")));
         }
     }
+    if has_cnt(model) {
+        init.push(cnt_init(model, !model.starts_absent || observe));
+    }
+    if model.msgs > 0 {
+        if model.starts_absent && !observe {
+            init.push("msg = [k \\in MsgSlots |-> \"absent\"]".into());
+        } else {
+            init.push("msg \\in [MsgSlots -> {\"absent\", \"sent\"}]".into());
+        }
+        init.push("msgBy = [k \\in MsgSlots |-> NONE]".into());
+    }
+    if model.marks {
+        if model.starts_absent && !observe {
+            init.push("mark = [k \\in MsgSlots |-> \"none\"]".into());
+        } else {
+            init.push("mark \\in [MsgSlots -> {\"none\", \"done\"}]".into());
+            // Only a message that was sent can have been handled.
+            if model.msgs > 0 {
+                init.push("\\A k \\in MsgSlots : msg[k] = \"absent\" => mark[k] = \"none\"".into());
+            }
+        }
+        init.push("markBy = [k \\in MsgSlots |-> NONE]".into());
+    }
     // A row nothing creates starts as anything that keeps the promise.
     if model.promise.as_ref().is_some_and(|p| p.holds.is_some()) && !model.starts_absent && !observe
     {
-        init.push(holds(model, "status", "vals", "did"));
+        init.push(holds(model, "status", "vals", "did", "cnt"));
     }
     // A row made outside the code may be held by anyone.
     if model.lease.is_some() {
@@ -977,8 +1072,8 @@ fn provider_text(model: &Model, i: usize, provider: &super::model::ModelProvider
             };
             format!(
                 "PromEv({}, {}, {})",
-                row_args(model, st, vs, "did"),
-                row_args(model, st, vs, "did'"),
+                row_args(model, st, vs, "did", "cnt"),
+                row_args(model, st, vs, "did'", "cnt"),
                 string(&provider.at.to_string())
             )
         }
@@ -1035,6 +1130,12 @@ struct Ssa {
     /// Local fields a read of this step set: a wait tested on them is tested
     /// on the clock of the read.
     fresh: BTreeSet<String>,
+    /// The committed counts, the outbox's messages and their markers.
+    cnt: String,
+    msg: String,
+    msg_by: String,
+    mark: String,
+    mark_by: String,
 }
 
 impl Ssa {
@@ -1308,6 +1409,11 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         hd: "holder".into(),
         chd: "cholder".into(),
         fresh: BTreeSet::new(),
+        cnt: "cnt".into(),
+        msg: "msg".into(),
+        msg_by: "msgBy".into(),
+        mark: "mark".into(),
+        mark_by: "markBy".into(),
     };
     let all_states = |list: &[String]| list.len() == model.states.len();
     for m in &action.micro {
@@ -1356,6 +1462,13 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                         )
                     }
                     Heard::Any { values } => s.choose("w", &set(values)),
+                    // A message about the tracked row a committed
+                    // transaction wrote.
+                    Heard::Delivered => {
+                        let m = s.choose("m", "MsgSlots");
+                        s.guard(format!("{}[{m}] = \"sent\"", s.msg));
+                        m
+                    }
                 };
                 s.set_local(&[(field.clone(), word)]);
             }
@@ -1440,6 +1553,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                     let vlk = s.vlk.clone();
                     s.vlk = s.bind("vlk", format!("ReleaseRows({vlk}, me)"));
                 }
+                tx_end_counts(model, proc, *commit, &mut s);
                 if *atomic {
                     s.atomic = "NONE".into();
                 }
@@ -1489,13 +1603,13 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         let at = string(&stmt.at.to_string());
         let (before, after) = if model.has_tx {
             (
-                row_args(model, "committed", "cvals", "did"),
-                row_args(model, &s.cm, &s.cvals, "did"),
+                row_args(model, "committed", "cvals", "did", "cnt"),
+                row_args(model, &s.cm, &s.cvals, "did", &s.cnt),
             )
         } else {
             (
-                row_args(model, "status", "vals", "did"),
-                row_args(model, &s.st, &s.vals, "did"),
+                row_args(model, "status", "vals", "did", "cnt"),
+                row_args(model, &s.st, &s.vals, "did", &s.cnt),
             )
         };
         s.ev = s.bind(
@@ -1512,7 +1626,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                     "{ev} \\cup (IF InRange({vs}) THEN {{}} ELSE UncommittedEv({before}, {after}, {at}))",
                     ev = s.ev,
                     vs = s.vals,
-                    after = row_args(model, &s.st, &s.vals, "did"),
+                    after = row_args(model, &s.st, &s.vals, "did", &s.cnt),
                 ),
             );
         }
@@ -1578,6 +1692,17 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
     }
     if has_did(model) {
         finals.push("did' = did".into());
+    }
+    if has_cnt(model) {
+        finals.push(format!("cnt' = {}", s.cnt));
+    }
+    if model.msgs > 0 {
+        finals.push(format!("msg' = {}", s.msg));
+        finals.push(format!("msgBy' = {}", s.msg_by));
+    }
+    if model.marks {
+        finals.push(format!("mark' = {}", s.mark));
+        finals.push(format!("markBy' = {}", s.mark_by));
     }
     finals.push(format!("event' = {}", s.ev));
     if observe {
@@ -1674,8 +1799,62 @@ pub fn describe_kind(kind: &StmtKind) -> &'static str {
         StmtKind::Write { .. } => "write",
         StmtKind::LockRow { .. } | StmtKind::LockVal { .. } => "row lock",
         StmtKind::LockKey { .. } => "advisory lock",
-        StmtKind::Havoc => "havoc",
+        StmtKind::Havoc | StmtKind::CountHavoc { .. } | StmtKind::MsgHavoc => "havoc",
         StmtKind::Commit { .. } => "commit",
+        StmtKind::Child { .. } | StmtKind::Message => "create",
+        StmtKind::Event { .. } => "call",
+        StmtKind::Claim { .. } => "claim",
+    }
+}
+
+/// The end of a transaction for the counts and the outbox: a commit counts
+/// the rows the run created and sends its messages; a rollback forgets
+/// both, and frees its markers.
+fn tx_end_counts(model: &Model, proc: &Proc, commit: bool, s: &mut Ssa) {
+    let mut zero = Vec::new();
+    for (i, c) in model.counters.iter().enumerate() {
+        let f = super::model::pend_field(i);
+        if c.keyed || !has_field(proc, &f) {
+            continue;
+        }
+        if commit {
+            let cnt = s.cnt.clone();
+            s.cnt = s.bind(
+                "cn",
+                format!(
+                    "[{cnt} EXCEPT !.{c} = CMin(@ + {l}.{f}, {cap})]",
+                    c = cnt_field(i),
+                    l = s.l,
+                    cap = model.cap
+                ),
+            );
+        }
+        zero.push((f, "0".to_owned()));
+    }
+    s.set_local(&zero);
+    if model.msgs > 0 {
+        let (msg, by) = (s.msg.clone(), s.msg_by.clone());
+        let done = if commit { "\"sent\"" } else { "\"absent\"" };
+        s.msg = s.bind(
+            "ms",
+            format!("[k \\in MsgSlots |-> IF {by}[k] = me THEN {done} ELSE {msg}[k]]"),
+        );
+        s.msg_by = s.bind(
+            "mb",
+            format!("[k \\in MsgSlots |-> IF {by}[k] = me THEN NONE ELSE {by}[k]]"),
+        );
+    }
+    if model.marks {
+        let (mark, by) = (s.mark.clone(), s.mark_by.clone());
+        let done = if commit { "\"done\"" } else { "\"none\"" };
+        s.mark = s.bind(
+            "mk",
+            format!("[k \\in MsgSlots |-> IF {by}[k] = me THEN {done} ELSE {mark}[k]]"),
+        );
+        s.mark_by = s.bind(
+            "kb",
+            format!("[k \\in MsgSlots |-> IF {by}[k] = me THEN NONE ELSE {by}[k]]"),
+        );
     }
 }
 
@@ -2234,6 +2413,9 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
         }
         (StmtKind::LockVal { .. }, Outcome::Miss) => {}
         (StmtKind::Havoc, Outcome::Changed) => {
+            if has_cnt(model) {
+                s.cnt = s.choose("cn", &cnt_init(model, true).replacen("cnt \\in ", "", 1));
+            }
             let r = if multi {
                 Some(s.choose("r", "Slots"))
             } else {
@@ -2347,6 +2529,115 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             s.seen = Some((v, nv));
         }
         (StmtKind::Create { .. }, Outcome::Miss) | (StmtKind::Commit { .. }, Outcome::Hit) => {}
+        (StmtKind::Child { counter }, Outcome::Hit) => {
+            // The row's foreign key names the tracked row, which must exist.
+            s.guard(format!("{} # {}", s.view_at(model, None), string(ABSENT)));
+            let f = super::model::pend_field(*counter);
+            if stmt.in_tx && has_field(proc, &f) {
+                let l = s.l.clone();
+                s.set_local(&[(f.clone(), format!("CMin({l}.{f} + 1, {})", model.cap))]);
+            } else {
+                let cnt = s.cnt.clone();
+                s.cnt = s.bind(
+                    "cn",
+                    format!(
+                        "[{cnt} EXCEPT !.{} = CMin(@ + 1, {})]",
+                        cnt_field(*counter),
+                        model.cap
+                    ),
+                );
+            }
+        }
+        (StmtKind::Event { counter, key }, Outcome::Hit) => {
+            let cnt = s.cnt.clone();
+            let c = cnt_field(*counter);
+            let next = match key {
+                Some(e) => {
+                    let k = s.num_in(e, "Values");
+                    let k = s.bind("ck", k);
+                    format!(
+                        "IF {k} \\in DOMAIN {cnt}.{c} THEN [{cnt} EXCEPT !.{c}[{k}] = CMin(@ + 1, {cap})] ELSE {cnt}",
+                        cap = model.cap
+                    )
+                }
+                None => format!("[{cnt} EXCEPT !.{c} = CMin(@ + 1, {})]", model.cap),
+            };
+            s.cnt = s.bind("cn", next);
+        }
+        (StmtKind::Message, Outcome::Hit) => {
+            // A free slot; with none left, the step says so and the model is
+            // not followed further (the bound on messages is the instance
+            // bound).
+            let (msg, by) = (s.msg.clone(), s.msg_by.clone());
+            // Chosen before the step's definitions: written on the variable
+            // itself, which no earlier statement of the step changed.
+            let free = format!("{{k \\in MsgSlots : {msg}[k] = \"absent\"}}");
+            let k = s.choose("mk", &format!("(IF {free} = {{}} THEN {{0}} ELSE {free})"));
+            s.ev = s.bind(
+                "ev",
+                format!(
+                    "{} \\cup (IF {k} = 0 THEN New(Ev(\"bound\", {at}, \"-\", \"-\")) ELSE {{}})",
+                    s.ev
+                ),
+            );
+            s.guard(format!("({k} # 0 \\/ {} # {{}})", s.ev));
+            let (state, owner) = if stmt.in_tx {
+                ("\"pending\"", "me")
+            } else {
+                ("\"sent\"", "NONE")
+            };
+            s.msg = s.bind(
+                "ms",
+                format!("IF {k} = 0 THEN {msg} ELSE [{msg} EXCEPT ![{k}] = {state}]"),
+            );
+            s.msg_by = s.bind(
+                "mb",
+                format!("IF {k} = 0 THEN {by} ELSE [{by} EXCEPT ![{k}] = {owner}]"),
+            );
+        }
+        (StmtKind::Claim { field }, outcome) => {
+            let k = format!("{}.{DELIVERED}", s.l);
+            let (mark, by) = (s.mark.clone(), s.mark_by.clone());
+            if outcome == Outcome::Hit {
+                s.guard(format!("{mark}[{k}] = \"none\""));
+                let (state, owner) = if stmt.in_tx {
+                    ("\"held\"", "me")
+                } else {
+                    ("\"done\"", "NONE")
+                };
+                s.mark = s.bind("mk", format!("[{mark} EXCEPT ![{k}] = {state}]"));
+                s.mark_by = s.bind("kb", format!("[{by} EXCEPT ![{k}] = {owner}]"));
+            } else {
+                // Another run's committed insert, or this run's own: nothing
+                // inserted. An uncommitted one of another run makes it wait.
+                s.guard(format!("({mark}[{k}] = \"done\" \\/ {by}[{k}] = me)"));
+            }
+            if let Some(f) = field {
+                let v = if outcome == Outcome::Hit { PRESENT } else { NO_ROW };
+                s.set_local(&[(f.clone(), string(v))]);
+            }
+        }
+        (StmtKind::CountHavoc { counter }, Outcome::Changed) => {
+            let c = cnt_field(*counter);
+            let dom = if model.counters[*counter].keyed {
+                "[Followed -> Counts]"
+            } else {
+                "Counts"
+            };
+            let v = s.choose("cv", dom);
+            let cnt = s.cnt.clone();
+            s.cnt = s.bind("cn", format!("[{cnt} EXCEPT !.{c} = {v}]"));
+        }
+        (StmtKind::MsgHavoc, Outcome::Changed) => {
+            let msg = s.msg.clone();
+            let any = s.choose("mh", "[MsgSlots -> {\"absent\", \"sent\"}]");
+            // New rows may appear; a message already sent stays deliverable
+            // (the broker may hold it), and a pending one is its run's.
+            s.msg = s.bind(
+                "ms",
+                format!("[k \\in MsgSlots |-> IF {msg}[k] = \"absent\" THEN {any}[k] ELSE {msg}[k]]"),
+            );
+        }
         (kind, outcome) => unreachable!("{kind:?} has no outcome {outcome:?}"),
     }
 }
