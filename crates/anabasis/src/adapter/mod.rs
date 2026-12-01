@@ -335,6 +335,10 @@ pub struct Module<'a> {
 pub struct ModuleGraph<'a> {
     pub modules: Vec<Module<'a>>,
     pub incomplete: Vec<(FileId, Span, String)>,
+    /// Classes the code of a value or factory provider names: it may build
+    /// instances of them whose dependencies the container does not inject
+    /// (and that the framework still runs, such as a cron on one).
+    pub built: Vec<Token>,
 }
 
 /// What the container injects for a token.

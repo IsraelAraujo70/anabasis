@@ -209,7 +209,8 @@ impl Framework for NestJs {
                                 let e = forward_ref(e);
                                 match key.as_str() {
                                     "imports" => decl.imports.push(e),
-                                    "exports" => decl.exports.push(e),
+                                    // `{ provide: TOKEN, ... }` exports TOKEN.
+                                    "exports" => decl.exports.push(provided_token(e)),
                                     _ => decl.declares.push(e),
                                 }
                             }
@@ -239,7 +240,7 @@ impl Framework for NestJs {
         token: &Token,
         into: Option<&Token>,
     ) -> Providers<'a> {
-        if !graph.incomplete.is_empty() {
+        if !graph.incomplete.is_empty() || into.is_some_and(|c| graph.built.contains(c)) {
             return Providers::Unknown;
         }
         let homes: Vec<&Module<'a>> = match into {
@@ -339,6 +340,21 @@ fn elements<'a>(e: &'a Expression<'a>) -> Option<Vec<Result<&'a Expression<'a>, 
             })
             .collect(),
     )
+}
+
+/// The token a provider object names (`{ provide: TOKEN, ... }`), else the
+/// expression itself.
+fn provided_token<'a>(e: &'a Expression<'a>) -> &'a Expression<'a> {
+    if let Expression::ObjectExpression(obj) = e {
+        for p in &obj.properties {
+            if let ObjectPropertyKind::ObjectProperty(p) = p
+                && p.key.is_specific_static_name("provide")
+            {
+                return &p.value;
+            }
+        }
+    }
+    e
 }
 
 /// `forwardRef(() => X)` is `X`.
@@ -539,6 +555,7 @@ mod tests {
                 module("B", &[("Repo", "Remote")], &[], &["Repo"]),
             ],
             incomplete: Vec::new(),
+            built: Vec::new(),
         };
         let got = nest().providers(&graph, &name("Repo"), Some(&name("Svc")));
         assert_eq!(set(got), Some(vec!["impl:Local".to_owned()]));
@@ -554,6 +571,7 @@ mod tests {
                 module("C", &[("Repo", "Remote")], &[], &["Repo"]),
             ],
             incomplete: Vec::new(),
+            built: Vec::new(),
         };
         let nest = nest();
         assert_eq!(
@@ -578,6 +596,7 @@ mod tests {
                 global,
             ],
             incomplete: Vec::new(),
+            built: Vec::new(),
         };
         let nest = nest();
         assert_eq!(
@@ -595,6 +614,7 @@ mod tests {
         let graph = ModuleGraph {
             modules: vec![module("A", &[("Repo", "One")], &[], &[])],
             incomplete: Vec::new(),
+            built: Vec::new(),
         };
         assert!(set(nest().providers(&graph, &name("Repo"), Some(&name("Svc")))).is_none());
     }
@@ -604,6 +624,7 @@ mod tests {
         let graph = ModuleGraph {
             modules: vec![module("A", &[("Svc", "Svc"), ("Repo", "One")], &[], &[])],
             incomplete: vec![(0, oxc_span::Span::default(), "a spread".into())],
+            built: Vec::new(),
         };
         assert!(set(nest().providers(&graph, &name("Repo"), Some(&name("Svc")))).is_none());
     }

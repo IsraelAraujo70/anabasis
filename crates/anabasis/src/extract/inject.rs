@@ -167,6 +167,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             _ => None,
                         },
                         ProviderDecl::Bound { token, how } => {
+                            if let ProvideDecl::Value(code)
+                            | ProvideDecl::Factory { factory: code, .. } = &how
+                            {
+                                match self.classes_named(file, code) {
+                                    Some(classes) => graph.built.extend(classes),
+                                    None => graph.incomplete.push((
+                                        file,
+                                        oxc_span::GetSpan::span(*code),
+                                        "a provider whose code calls the project's own functions"
+                                            .into(),
+                                    )),
+                                }
+                            }
                             let token = self.token_of(file, token);
                             token.map(|t| (t, self.provide(file, how)))
                         }
@@ -195,8 +208,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                 }
                 for e in decl.exports {
-                    if let Some(t) = self.token_of(file, e) {
-                        module.exports.push(t);
+                    match self.token_of(file, e) {
+                        Some(t) => module.exports.push(t),
+                        None => graph.incomplete.push((
+                            file,
+                            oxc_span::GetSpan::span(e),
+                            "an export the extractor cannot resolve".into(),
+                        )),
                     }
                 }
                 for e in decl.declares {
@@ -248,6 +266,45 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let graph = Rc::new(graph);
         self.modules = Some(graph.clone());
         graph
+    }
+
+    /// The project classes code names, when everything else of the project
+    /// it names is a constant: `None` when it may call a function of the
+    /// project, which can build anything.
+    fn classes_named(&mut self, file: FileId, code: &'a Expression<'a>) -> Option<Vec<Token>> {
+        struct Refs(Vec<oxc_semantic::ReferenceId>);
+        impl<'b> oxc_ast_visit::Visit<'b> for Refs {
+            fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'b>) {
+                if let Some(r) = it.reference_id.get() {
+                    self.0.push(r);
+                }
+            }
+        }
+        let mut refs = Refs(Vec::new());
+        oxc_ast_visit::Visit::visit_expression(&mut refs, code);
+        let mut out = Vec::new();
+        for r in refs.0 {
+            let scoping = self.p.files[file].semantic.scoping();
+            let Some(symbol) = scoping.get_reference(r).symbol_id() else {
+                continue;
+            };
+            // Parameters and locals of the factory itself.
+            if scoping.symbol_scope_id(symbol) != scoping.root_scope_id() {
+                continue;
+            }
+            let Some((f, s)) = self.declaration_of(file, symbol, 0) else {
+                continue;
+            };
+            match self.p.files[f].semantic.symbol_declaration(s).kind() {
+                AstKind::Class(_) => out.push(Token::Class { file: f, symbol: s }),
+                AstKind::Function(_) => return None,
+                _ => match self.module_value(f, s) {
+                    super::value::Value::Func(_) | super::value::Value::Unknown => return None,
+                    _ => {}
+                },
+            }
+        }
+        Some(out)
     }
 
     fn provide(&mut self, file: FileId, how: ProvideDecl<'a>) -> Provide<'a> {

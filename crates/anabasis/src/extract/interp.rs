@@ -1613,7 +1613,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.declaration_of(file, symbol, 0)
     }
 
-    fn declaration_of(
+    pub(crate) fn declaration_of(
         &self,
         file: FileId,
         symbol: SymbolId,

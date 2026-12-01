@@ -742,3 +742,51 @@ export class AppModule {}
     let body = sweeper_run("empty-inject", app);
     assert_eq!(write_to(&body), Some("CANCELLED"), "{body:#}");
 }
+
+#[test]
+fn a_class_a_factory_also_builds_gets_nothing_from_the_graph() {
+    let app = format!(
+        "{APP_HEAD}
+import {{ PrismaClient }} from '@prisma/client';
+
+@Module({{ providers: [Sweeper, {{ provide: Repo, useClass: CancellingRepo }}] }})
+export class SweepModule {{}}
+
+@Module({{
+  providers: [
+    {{
+      provide: 'ARCHIVE_SWEEPER',
+      useFactory: (db: PrismaClient) => new Sweeper(new ArchivingRepo(db)),
+      inject: [PrismaClient],
+    }},
+  ],
+}})
+export class ArchiveModule {{}}
+"
+    );
+    let body = sweeper_run("factory-builds", &app);
+    assert!(only_havoc(&body), "{body:#}");
+}
+
+#[test]
+fn an_export_written_as_a_provider_exports_its_token() {
+    let app = format!(
+        "{APP_HEAD}
+@Module({{
+  providers: [{{ provide: Repo, useClass: ArchivingRepo }}],
+  exports: [{{ provide: Repo, useClass: ArchivingRepo }}],
+}})
+export class InfraModule {{}}
+
+@Global()
+@Module({{ providers: [{{ provide: Repo, useClass: CancellingRepo }}], exports: [Repo] }})
+export class SharedModule {{}}
+
+@Module({{ imports: [InfraModule, SharedModule], providers: [Sweeper] }})
+export class AppModule {{}}
+"
+    );
+    let body = sweeper_run("export-object", &app);
+    let text = body.to_string();
+    assert!(text.contains("\"ARCHIVED\""), "{body:#}");
+}

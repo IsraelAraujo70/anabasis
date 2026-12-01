@@ -532,11 +532,15 @@ gets every one of them. The graph says nothing, and the declared type
 decides, for a class no module holds (a factory may build it), for a token
 whose provider is `useExisting`, `useValue` or `useFactory` (not followed
 yet), for a field without `@Inject` (the code fills it; `@Inject()` with no
-token injects it by its type), for a parameter with a decorator the adapter
+token injects it by its type), for a class the code of a
+`useValue` or `useFactory` provider names (it may build its own instance,
+which the framework runs too), for a parameter with a decorator the adapter
 cannot read (the project's own `@InjectRepo()` may name another token), for a constructor
 parameter of a parent class when a subclass has a constructor of its own
 (`super(...)` passes it), and when part of the graph cannot be read: a
-spread of providers, an import that is not a module it reads (one through a
+spread of providers, an import or export it cannot resolve (an export
+written as `{ provide }` exports its token), a value or factory provider
+whose code calls a function of the project, an import that is not a module it reads (one through a
 barrel's `export *` included), a module class with a static method or a
 parent class (it can build dynamic modules). A token imported from a package (`APP_GUARD`) is a token like any
 other, and dynamic modules of packages (`ConfigModule.forRoot()`) are
