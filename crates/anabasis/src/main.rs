@@ -199,6 +199,14 @@ fn main() -> ExitCode {
                 None => anabasis::check_project(&project, c, out),
             });
             match report {
+                // Code scanning would read a model with no results as fixed
+                // and close its alerts.
+                Ok(report) if matches!(format, CheckFormat::Sarif) && report.too_large() => {
+                    eprintln!(
+                        "--format sarif needs every model checked: a model went over its budget (`[check.budget]` in anabasis.toml), so it has no results, and code scanning would close its alerts as fixed; raise the budget or run without --format sarif to see which"
+                    );
+                    ExitCode::from(2)
+                }
                 Ok(report) => {
                     let json = match format {
                         CheckFormat::Text => {

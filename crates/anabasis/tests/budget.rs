@@ -139,7 +139,34 @@ fn a_model_over_its_states_is_too_large_never_a_pass() {
         // the model is not covered, and the user lowers its bounds to see it.
         let buggy = check(&ir("buggy"), checker.clone(), states(3));
         assert_too_large(&buggy, name, "distinct states");
+        // Over the budget at the initial states, before any step.
+        let initial = check(&ir("fixed"), checker.clone(), states(1));
+        assert_too_large(&initial, name, "distinct states");
     }
+}
+
+#[test]
+fn a_model_too_large_is_checked_again_next_time() {
+    require_everystate();
+    let opts = |budget| Options {
+        checker: Checker::everystate(),
+        instances: check::DEFAULT_INSTANCES,
+        values: check::DEFAULT_VALUES,
+        rows: check::DEFAULT_ROWS,
+        symmetry: check::DEFAULT_SYMMETRY,
+        budget,
+        out: None,
+    };
+    let ir = ir("fixed");
+    let first = check::check_since(&ir, &opts(states(3)), &check::Baseline::default())
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(first.report.too_large());
+    // The same slices, with a budget they fit: `watch` checks them again
+    // rather than keep the earlier report.
+    let again = check::check_since(&ir, &opts(Budget::default()), &first.baseline)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(!again.report.too_large());
+    assert_eq!(again.checked.len(), first.checked.len());
 }
 
 #[test]
@@ -212,6 +239,36 @@ fn check_exits_with_the_configured_code_when_a_model_is_too_large() {
     let out = run(&app, &["--update-baseline"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(!app.join("anabasis.baseline.toml").exists());
+    // Code scanning would close the alerts of a model with no results.
+    let out = run(&app, &["--format", "sarif"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--format sarif needs every model"));
+}
+
+#[test]
+fn a_model_out_of_time_is_killed_with_its_checker() {
+    // Four runs of each process take the checker far past a second; the
+    // npm launcher of everystate runs the real checker as its child, which
+    // must die with it.
+    let (_dir, app) = project("kill", "seconds = 1\ntotal = 2");
+    let toml = app.join("anabasis.toml");
+    let text = fs::read_to_string(&toml).expect("anabasis.toml");
+    fs::write(&toml, format!("[check]\ninstances = 4\n\n{text}")).expect("anabasis.toml");
+    let start = std::time::Instant::now();
+    let out = run(&app, &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("the time ran out"));
 }
 
 #[test]

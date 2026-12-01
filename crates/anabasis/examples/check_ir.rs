@@ -56,11 +56,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
-            if report.violated() {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            }
+            ExitCode::from(report.exit_code())
         }
         Err(e) => {
             eprintln!("{e:?}");

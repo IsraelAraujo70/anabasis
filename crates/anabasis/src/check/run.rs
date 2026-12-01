@@ -238,8 +238,12 @@ const OVER_TIME: Outcome = Outcome {
     over: Some(Over::Time),
 };
 
-/// Runs `cmd` to its end, or kills it at `deadline` (`None`).
+/// Runs `cmd` to its end, or kills it at `deadline` (`None`), with every
+/// process it started: a checker installed by npm is a launcher that runs
+/// the real one as its child, which would keep the pipes open.
 fn output_until(cmd: &mut Command, deadline: Instant) -> std::io::Result<Option<Output>> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut *cmd, 0);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -262,6 +266,7 @@ fn output_until(cmd: &mut Command, deadline: Instant) -> std::io::Result<Option<
             break Some(status);
         }
         if Instant::now() >= deadline {
+            kill_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -275,6 +280,28 @@ fn output_until(cmd: &mut Command, deadline: Instant) -> std::io::Result<Option<
         stdout,
         stderr,
     }))
+}
+
+/// Kills the process `pid` and every process it started.
+fn kill_tree(pid: u32) {
+    // The process group `output_until` gave it.
+    #[cfg(unix)]
+    let mut kill = {
+        let mut c = Command::new("kill");
+        c.args(["-KILL", "--", &format!("-{pid}")]);
+        c
+    };
+    #[cfg(windows)]
+    let mut kill = {
+        let mut c = Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &pid.to_string()]);
+        c
+    };
+    let _ = kill
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn everystate(bin: &Path, dir: &Path, name: &str, deadline: Instant) -> Result<Outcome, RunError> {
@@ -307,7 +334,8 @@ fn everystate(bin: &Path, dir: &Path, name: &str, deadline: Instant) -> Result<O
             distinct,
             over: None,
         }),
-        Some("invariant") if invariant == Some(tla::BUDGET) => Ok(Outcome {
+        // `invariant-init`: the initial states alone are over the budget.
+        Some("invariant" | "invariant-init") if invariant == Some(tla::BUDGET) => Ok(Outcome {
             trace: None,
             distinct,
             over: Some(Over::States(distinct)),
@@ -403,7 +431,9 @@ fn tlc(
             over: None,
         });
     }
-    if stdout.contains(&format!("Error: Invariant {} is violated.", tla::BUDGET)) {
+    // "is violated." on a step, "is violated by the initial state:" on an
+    // initial state.
+    if stdout.contains(&format!("Error: Invariant {} is violated", tla::BUDGET)) {
         return Ok(Outcome {
             trace: None,
             distinct,
@@ -486,5 +516,18 @@ mod tests {
         .expect("echo runs")
         .expect("echo ends in time");
         assert_eq!(out.stdout, b"done\n");
+        // A child that outlives its parent's kill would hold the pipes open.
+        let start = Instant::now();
+        let out = output_until(
+            Command::new("sh").args(["-c", "sleep 30; true"]),
+            start + Duration::from_millis(200),
+        )
+        .expect("sh runs");
+        assert!(out.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
     }
 }

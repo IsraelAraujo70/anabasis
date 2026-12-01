@@ -983,7 +983,10 @@ number of states on every model.
 The states are counted by the checker itself: every run's configuration has
 a second invariant, `UnderBudget == TLCGet("distinct") < states`, which both
 everystate and TLC evaluate, so the run stops at the first state past the
-budget. The time is a deadline: anabasis kills the checker when it passes.
+budget, at a step or already at the initial states. The time is a
+deadline: anabasis kills the checker when it passes, with every process it
+started (the npm `everystate` is a launcher that runs the real checker as
+its child).
 
 A model stopped either way is **too large, not covered**: every promise of it
 gets the verdict `too-large` (never `holds`), with a note naming the limit,
@@ -992,8 +995,11 @@ grew. Nothing found before the stop is shown: a partial exploration may have
 missed what decides a dead state, and a violation it did find is listed
 again once the bounds are lowered (`[check] instances`, `rows`, `values`).
 `check` exits 1 when a promise is violated, else `exit` when a model was
-too large. `--update-baseline` refuses to run then (it would drop the
-entries of the models it could not see), and their entries are not stale.
+too large. `--update-baseline` and `--format sarif` refuse to run then
+(the baseline would drop the entries of the models it could not see, and
+code scanning would close their alerts as fixed), and their baseline
+entries are not stale. `watch` and `--changed` never reuse the report of a
+model that was too large: it is checked again, since it may fit now.
 
 ### Performance
 

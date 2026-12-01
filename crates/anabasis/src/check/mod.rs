@@ -411,6 +411,15 @@ enum SliceReport {
     Promise(UserReport),
 }
 
+impl SliceReport {
+    fn too_large(&self) -> bool {
+        match self {
+            SliceReport::Entity(r) => r.promises.iter().any(|p| p.verdict == Verdict::TooLarge),
+            SliceReport::Promise(r) => r.verdict == Verdict::TooLarge,
+        }
+    }
+}
+
 /// What an earlier check knew about each slice: the slice, and its report
 /// when that check ran it.
 #[derive(Debug, Clone, Default)]
@@ -454,7 +463,13 @@ pub fn check_since(ir: &Ir, opts: &Options, since: &Baseline) -> Result<Incremen
     for slice in slices_with(ir, opts.instances, opts.values, opts.rows, opts.symmetry) {
         let key = slice.key();
         let report = match since.entries.get(&key) {
-            Some((earlier, report)) if *earlier == slice => report.clone(),
+            // A model too large then may fit now (a larger budget, or
+            // time the other models no longer take): never reused.
+            Some((earlier, report))
+                if *earlier == slice && !report.as_ref().is_some_and(SliceReport::too_large) =>
+            {
+                report.clone()
+            }
             _ => {
                 checked.push(key.clone());
                 let budget = run::Budget {
