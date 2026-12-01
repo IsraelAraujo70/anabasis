@@ -1,0 +1,4 @@
+# What anabasis needs to know that the schema and the code do not say.
+# A released hold stays released: a new hold is a new row.
+[entities.SeatHold]
+terminal = ["RELEASED"]

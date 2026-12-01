@@ -57,6 +57,9 @@ pub struct FieldDef {
     pub default: Option<String>,
     /// The column name: `@map("...")`, or the field name.
     pub column: String,
+    /// `@relation(fields: [...], references: [...])`: the foreign-key fields
+    /// of this model and the fields of `ty` they reference.
+    pub relation: Option<(Vec<String>, Vec<String>)>,
     /// For a relation field, the scalar fields of this model it stores in
     /// (`@relation(fields: [...])`): a write through the relation sets them.
     pub relation_fields: Vec<String>,
@@ -78,6 +81,32 @@ impl Schema {
 impl ModelDef {
     pub fn field(&self, name: &str) -> Option<&FieldDef> {
         self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// Single-field foreign keys, in schema order: the field (its position
+    /// is the foreign-key field's), the model it references and the
+    /// referenced field.
+    pub fn relations(&self) -> Vec<(&FieldDef, &str, &str)> {
+        let mut out = Vec::new();
+        for f in &self.fields {
+            if let Some((fields, refs)) = &f.relation
+                && let ([fk], [target]) = (fields.as_slice(), refs.as_slice())
+                && let Some(fk) = self.field(fk)
+            {
+                out.push((fk, f.ty.as_str(), target.as_str()));
+            }
+        }
+        out.sort_by_key(|(fk, ..)| (fk.at.line, fk.at.column));
+        out
+    }
+
+    /// The relation field (`seat Seat @relation(fields: [seatId], ...)`)
+    /// whose foreign key is `fk`.
+    pub fn relation_field(&self, fk: &str) -> Option<&str> {
+        self.fields.iter().find_map(|f| match &f.relation {
+            Some((fields, _)) if fields.len() == 1 && fields[0] == fk => Some(f.name.as_str()),
+            _ => None,
+        })
     }
 
     /// Fields that identify one row on their own: `@id` first, then `@unique`.
@@ -245,6 +274,7 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
         unique: false,
         default: None,
         column: name.into(),
+        relation: None,
         relation_fields: Vec::new(),
         updated_at: false,
     };
@@ -253,7 +283,10 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
             "id" => field.id = true,
             "unique" => field.unique = true,
             "default" => field.default = args.map(|a| a.trim().to_owned()),
-            "relation" => field.relation_fields = args.map(relation_fields).unwrap_or_default(),
+            "relation" => {
+                field.relation = args.and_then(relation_args);
+                field.relation_fields = args.map(relation_fields).unwrap_or_default();
+            }
             "updatedAt" => field.updated_at = true,
             "map" => {
                 if let Some(column) = args.and_then(|a| unquote(a.trim())) {
@@ -264,6 +297,25 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
         }
     }
     Ok(field)
+}
+
+/// The `fields` and `references` lists of a `@relation(...)`, when it has
+/// both.
+fn relation_args(args: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let list = |key: &str| -> Option<Vec<String>> {
+        let at = args.find(&format!("{key}:"))?;
+        let rest = &args[at + key.len() + 1..];
+        let open = rest.find('[')?;
+        let close = rest.find(']')?;
+        Some(
+            rest[open + 1..close]
+                .split(',')
+                .map(|f| f.trim().to_owned())
+                .filter(|f| !f.is_empty())
+                .collect(),
+        )
+    };
+    Some((list("fields")?, list("references")?))
 }
 
 /// The names in `fields: [a, b]` of a `@relation(...)`'s arguments.

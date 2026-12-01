@@ -8,9 +8,12 @@
  * `holds` may compare the row's status, enum and `Int` fields with each other
  * or with literals (an enum field with one of its values), and what a
  * provider did with the row (`gateway(p) === 'PAID'`) with its outcomes,
- * joined by `&&`, `||` and `!`.
+ * joined by `&&`, `||` and `!`. With a second parameter it must hold for
+ * every two different rows, and may also compare their ids and foreign keys:
+ * `promise<SeatHold>('one-active-hold-per-seat', (a, b) =>
+ * a.seatId !== b.seatId || a.status !== 'ACTIVE' || b.status !== 'ACTIVE')`.
  */
-export declare function promise<Row>(name: string, holds: (row: Row) => boolean): void;
+export declare function promise<Row>(name: string, holds: (row: Row, other: Row) => boolean): void;
 
 /**
  * Treat what `fn` returns as any value: `cut(PricingService.prototype.quote)`.
