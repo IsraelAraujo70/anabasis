@@ -71,7 +71,7 @@ impl fmt::Display for Verdict {
 
 /// The version of the JSON report (`check --format json`), in its `check`
 /// field. `docs/formats.md` says when it goes up.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -264,10 +264,55 @@ pub struct UserReport {
     pub instances: u32,
     /// The range numeric values take.
     pub values: (i64, i64),
+    /// How the model was refined before this verdict, in order; empty when
+    /// the verdict is the unrefined one (a note says when refinement was
+    /// tried and not kept).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refinements: Vec<Refinement>,
     pub states: u64,
     pub runs: usize,
     pub seconds: f64,
     pub notes: Vec<String>,
+}
+
+/// One round of refinement: the range computed values are followed in went
+/// from `from` to `to`, because of `at`: the statements whose violation
+/// came only from an uncommitted value outside `from` (the first round), or
+/// where the previous round still stopped at a value outside it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Refinement {
+    pub from: (i64, i64),
+    pub to: (i64, i64),
+    pub at: Vec<Loc>,
+}
+
+/// The places where every violation found was raised only by an uncommitted
+/// value outside the followed range, which a refinement may follow further.
+pub fn uncommitted_only(exploration: &Exploration) -> Vec<Loc> {
+    let mut places: BTreeMap<&str, bool> = BTreeMap::new();
+    for found in &exploration.found {
+        if found.event.kind == EventKind::Promise {
+            let only = places.entry(&found.event.at).or_insert(true);
+            *only &= found.event.from == super::tla::UNCOMMITTED;
+        }
+    }
+    places
+        .into_iter()
+        .filter(|(_, only)| *only)
+        .map(|(at, _)| parse_loc(at))
+        .collect()
+}
+
+/// The places where the model stopped at a computed value outside the
+/// followed range (a `bound` event): what the run did next there is unknown.
+pub fn stopped_at(exploration: &Exploration) -> Vec<Loc> {
+    let places: BTreeSet<&str> = exploration
+        .found
+        .iter()
+        .filter(|f| f.event.kind == EventKind::Bound)
+        .map(|f| f.event.at.as_str())
+        .collect();
+    places.into_iter().map(parse_loc).collect()
 }
 
 /// A step that can leave the row breaking a user promise, and how.
@@ -483,6 +528,7 @@ pub fn promise_report(
     promise: &UserPromise,
     model: &Model,
     exploration: &Exploration,
+    refinements: Vec<Refinement>,
     elapsed: Duration,
 ) -> UserReport {
     let mut notes = Vec::new();
@@ -527,9 +573,28 @@ pub fn promise_report(
     if !bounds.is_empty() {
         notes.push(format!(
             "a value left the range {}..{} at {}: not followed past there",
-            model.values.0,
-            model.values.1,
+            model.follow.0,
+            model.follow.1,
             bounds.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    // Each round as a note too, so every output that shows notes (text,
+    // SARIF) says the verdict came after a refinement.
+    for (round, r) in refinements.iter().enumerate() {
+        let at =
+            r.at.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+        let (lo, hi) = r.from;
+        let why = if round == 0 {
+            format!("the violation at {at} came only from an uncommitted value outside {lo}..{hi}")
+        } else {
+            format!("the previous round still stopped at a value outside {lo}..{hi} at {at}")
+        };
+        notes.push(format!(
+            "refined: values followed in {}..{} instead of {lo}..{hi}: {why}",
+            r.to.0, r.to.1
         ));
     }
     let mut by_process: Vec<(String, usize)> = model
@@ -557,6 +622,7 @@ pub fn promise_report(
         },
         instances: model.instances,
         values: model.values,
+        refinements,
         states: exploration.distinct,
         runs: exploration.runs,
         seconds: elapsed.as_secs_f64(),
