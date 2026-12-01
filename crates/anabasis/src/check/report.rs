@@ -412,10 +412,11 @@ pub fn promise_report(
     if model.scale > 0 {
         let (lo, hi) = model.values;
         notes.push(format!(
-            "values count units of {}, the places the decimal columns keep (the range {lo}..{hi} is {}..{}): an input with more places is rounded by the database when written, while a test in the code sees it unrounded, and the model does not follow that",
+            "values count units of {} (the range {lo}..{hi} is {}..{}), and may be NaN: a value with more places is not followed (the database rounds an input to the places its column keeps, while a test in the code sees it unrounded; a column that keeps more than {} places is counted in this unit)",
             decimal(model.step, model.scale),
             decimal(lo * model.step, model.scale),
             decimal(hi * model.step, model.scale),
+            crate::ir::MAX_UNIT_SCALE,
         ));
     }
     if !model.off_grid.is_empty() {
@@ -622,6 +623,24 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
     for (i, pair) in trace.windows(2).enumerate() {
         let (before, after) = (&pair[0], &pair[1]);
         let (pid, k, aid) = after.step();
+        if pid == 0
+            && let Some(provider) = aid.checked_sub(1).and_then(|i| model.providers.get(i))
+        {
+            let did = after
+                .vars
+                .get("did")
+                .and_then(|d| d.field(&super::tla::did_field(model, &provider.name)))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            steps.push(Step {
+                process: format!("provider {}", provider.name),
+                run: 0,
+                at: provider.at.clone(),
+                via: vec![],
+                what: format!("acts on the row: {did}"),
+            });
+            continue;
+        }
         let Some(proc) = model.procs.iter().find(|p| p.pid == pid) else {
             continue;
         };
@@ -710,6 +729,33 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str) -> Vec<Step
             }
             (StmtKind::Commit { .. }, _) => "reaches the end of its transaction".into(),
         };
+        // What a provider said on the way, when the run keeps it.
+        let local = after
+            .vars
+            .get(&format!("p{pid}"))
+            .and_then(|runs| runs.items().get(k.wrapping_sub(1)).cloned());
+        let mut ran = false;
+        for m in &action.micro {
+            if matches!(m, Micro::Run { .. }) {
+                ran = true;
+            }
+            // A word no later step reads is reset at the end of the step:
+            // the state after it no longer says what was heard.
+            if let Micro::Hear { field, .. } = m
+                && action.to.is_some()
+                && !action.resets.contains(field)
+                && let Some(word) = local
+                    .as_ref()
+                    .and_then(|l| l.field(field))
+                    .and_then(Value::as_str)
+            {
+                what = if ran {
+                    format!("{what}; the provider answers {word}")
+                } else {
+                    format!("the provider says {word}; {what}")
+                };
+            }
+        }
         for m in &action.micro {
             match m {
                 Micro::TxEnd { commit: true, .. } => what.push_str(", commits"),

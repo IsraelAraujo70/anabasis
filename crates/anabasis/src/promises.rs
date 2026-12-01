@@ -19,7 +19,7 @@ use oxc_ast::ast::{
 use oxc_span::{GetSpan, Span};
 
 use crate::adapter::prisma::schema::Schema;
-use crate::ir::{CmpOp, Expr, Loc, Term, UserPromise, Val, parse_decimal};
+use crate::ir::{CmpOp, Expr, Loc, Provider, Term, UserPromise, Val, parse_decimal};
 use crate::project::{ImportName, Project, SourceFile};
 
 /// The promises file, at the project root.
@@ -36,7 +36,8 @@ pub const DECLARATIONS: &str = r#"// Written by `anabasis init`; anabasis owns t
  * Something that must hold for every row of `Row` at every moment, as the
  * database stores it: `promise<Product>('stock-never-negative', p => p.stock >= 0)`.
  * `holds` may compare the row's status and `Int` fields with each other or
- * with literals, joined by `&&`, `||` and `!`.
+ * with literals, and what a provider did with the row (`gateway(p) === 'PAID'`)
+ * with its outcomes, joined by `&&`, `||` and `!`.
  */
 export declare function promise<Row>(name: string, holds: (row: Row) => boolean): void;
 
@@ -46,6 +47,67 @@ export declare function promise<Row>(name: string, holds: (row: Row) => boolean)
  * the model, which gets smaller and less precise.
  */
 export declare function cut(fn: (...args: never[]) => unknown): void;
+
+/**
+ * What an outside system (a payment gateway, a carrier, a queue) has done
+ * with a row: `undefined` while it has done nothing, then one of its outcomes,
+ * decided once and never changed. The database does not hold it; only
+ * promises read it, as `gateway(row)`.
+ */
+export interface Provider<Row, Outcome extends string> {
+  (row: Row): Outcome | undefined;
+}
+
+/**
+ * Declares an outside system that does one thing per row of `Row`, at any
+ * moment, ending in one of `outcomes`:
+ * `const gateway = provider<Payment, 'PAID' | 'FAILED'>('gateway', ['PAID', 'FAILED'])`.
+ * `answers` and `callback` say where the code hears from it; `assume` says
+ * what it can be trusted to say.
+ */
+export declare function provider<Row, Outcome extends string>(
+  name: string,
+  outcomes: readonly Outcome[],
+): Provider<Row, Outcome>;
+
+/**
+ * `fn` asks the provider about one row and returns what it did, or nothing
+ * (`undefined`, or a throw: a timeout, after which the provider may or may
+ * not have acted). `row` names the row from `fn`'s arguments:
+ * `answers(gateway, GatewayClient.prototype.charge, (paymentId) => ({ id: paymentId }))`.
+ */
+export declare function answers<Row, Outcome extends string, Args extends unknown[]>(
+  provider: Provider<Row, Outcome>,
+  fn: (...args: Args) => Promise<NoInfer<Outcome> | undefined> | NoInfer<Outcome> | undefined,
+  row: (...args: Args) => Partial<Row>,
+): void;
+
+/**
+ * `fn` is an entry point the provider calls to report what it did with a
+ * row; `report` reads the row and the outcome from its arguments:
+ * `callback(gateway, GatewayWebhookController.prototype.handle, (e) => ({ row: { id: e.paymentId }, outcome: e.status }))`.
+ * A callback may arrive any number of times, late, and in any order.
+ */
+export declare function callback<Row, Outcome extends string, Args extends unknown[]>(
+  provider: Provider<Row, Outcome>,
+  fn: (...args: Args) => unknown,
+  report: (...args: Args) => { row: Partial<Row>; outcome: NoInfer<Outcome> },
+): void;
+
+/**
+ * What the provider can be trusted to do. Nothing assumed, it is
+ * adversarial: an answer or a callback may say anything, whatever the
+ * provider did. `'honest'`: it acts once per row, a callback comes after
+ * that and carries what it did, and an answer says what it did or nothing
+ * (a gateway sends FAILED only for a payment it never charges, and never
+ * retries one it declined).
+ */
+export type Assumption = 'honest';
+
+export declare function assume<Row, Outcome extends string>(
+  provider: Provider<Row, Outcome>,
+  ...assumptions: Assumption[]
+): void;
 "#;
 
 /// What `anabasis init` writes to `anabasis.promises.ts` when there is none.
@@ -83,6 +145,34 @@ pub enum CutTarget {
 pub struct Promises {
     pub promises: Vec<UserPromise>,
     pub cuts: Vec<Cut>,
+    /// `provider(...)` declarations, with `honest` from `assume`.
+    pub providers: Vec<Provider>,
+    /// `answers(...)`: calls that ask a provider about a row.
+    pub answers: Vec<Link>,
+    /// `callback(...)`: entry points a provider calls about a row.
+    pub callbacks: Vec<Link>,
+}
+
+/// An argument of a linked function, or a property path inside it:
+/// `event.paymentId` is argument 0, path `["paymentId"]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArgPath {
+    pub index: usize,
+    pub path: Vec<String>,
+}
+
+/// A function linked to a provider by `answers` or `callback`.
+#[derive(Debug, Clone)]
+pub struct Link {
+    /// The provider's name.
+    pub provider: String,
+    pub at: Loc,
+    pub target: CutTarget,
+    /// The unique field that names the row, and the argument that holds its
+    /// value.
+    pub row: (String, ArgPath),
+    /// For a callback: the argument that carries the outcome.
+    pub outcome: Option<ArgPath>,
 }
 
 /// Names of the promises anabasis checks on its own; a user promise may not
@@ -100,24 +190,36 @@ pub fn read(project: &Project<'_>) -> Result<Promises, Report> {
     let Some(file) = &project.promises else {
         return Ok(Promises::default());
     };
-    let reader = Reader {
+    let mut reader = Reader {
         project,
         file,
         schema: &project.schema,
+        consts: Vec::new(),
     };
     reader.read()
 }
+
+/// Outcome names the model uses for itself; no provider may take one.
+const RESERVED_OUTCOMES: [&str; 3] = [
+    crate::check::model::NOT_YET,
+    crate::check::model::NOTHING,
+    crate::check::model::OTHER_OUTCOME,
+];
 
 struct Reader<'p, 'a> {
     project: &'p Project<'a>,
     file: &'p SourceFile<'a>,
     schema: &'p Schema,
+    /// `const` names bound to providers, and the index of each in
+    /// `Promises::providers`.
+    consts: Vec<(String, usize)>,
 }
 
 /// The row parameter's name and the model it is a row of.
 struct Row<'s> {
     param: &'s str,
     model: &'s str,
+    providers: &'s [Provider],
 }
 
 impl<'a> Reader<'_, 'a> {
@@ -137,12 +239,16 @@ impl<'a> Reader<'_, 'a> {
         .with_source_code(NamedSource::new(FILE, self.file.text.to_owned()))
     }
 
-    fn read(&self) -> Result<Promises, Report> {
+    fn read(&mut self) -> Result<Promises, Report> {
         let mut out = Promises::default();
         let mut names = BTreeSet::new();
         for stmt in &self.file.program.body {
             match stmt {
                 Statement::ImportDeclaration(_) => {}
+                Statement::VariableDeclaration(v) => {
+                    let p = self.provider_decl(v, &out.providers)?;
+                    out.providers.push(p);
+                }
                 Statement::ExpressionStatement(e) => {
                     let Expression::CallExpression(call) = &e.expression else {
                         return Err(self.error(
@@ -157,8 +263,17 @@ impl<'a> Reader<'_, 'a> {
                         }
                     };
                     match callee {
+                        "answers" | "callback" => {
+                            let link = self.link(call, callee == "callback", &out.providers)?;
+                            if callee == "callback" {
+                                out.callbacks.push(link);
+                            } else {
+                                out.answers.push(link);
+                            }
+                        }
+                        "assume" => self.assume(call, &mut out.providers)?,
                         "promise" => {
-                            let p = self.promise(call)?;
+                            let p = self.promise(call, &out.providers)?;
                             if BUILT_IN.contains(&p.name.as_str()) {
                                 return Err(self.error(
                                     call.span,
@@ -177,7 +292,7 @@ impl<'a> Reader<'_, 'a> {
                         other => {
                             return Err(self.error(
                                 call.callee.span(),
-                                format!("`{other}` is not `promise` or `cut`"),
+                                format!("`{other}` is not `promise`, `cut`, `answers`, `callback` or `assume`"),
                             ));
                         }
                     }
@@ -185,7 +300,7 @@ impl<'a> Reader<'_, 'a> {
                 other => {
                     return Err(self.error(
                         other.span(),
-                        "only imports, `promise(...)` and `cut(...)` calls may be in this file",
+                        "only imports, `const x = provider(...)`, and `promise`, `cut`, `answers`, `callback` and `assume` calls may be in this file",
                     ));
                 }
             }
@@ -193,7 +308,313 @@ impl<'a> Reader<'_, 'a> {
         Ok(out)
     }
 
-    fn promise(&self, call: &'a oxc_ast::ast::CallExpression<'a>) -> Result<UserPromise, Report> {
+    /// The model a type argument names, through an alias it was imported
+    /// under (`import type { Order as Stock }` names Order).
+    fn model_of(&self, ty: &'a TSType<'a>, span: Span) -> Result<String, Report> {
+        Ok(match ty {
+            TSType::TSTypeReference(r) => match &r.type_name {
+                oxc_ast::ast::TSTypeName::IdentifierReference(id) => {
+                    let import = id
+                        .reference_id
+                        .get()
+                        .and_then(|rid| self.file.semantic.scoping().get_reference(rid).symbol_id())
+                        .and_then(|symbol| self.file.imports.get(&symbol));
+                    match import.map(|i| (&i.specifier, &i.name)) {
+                        Some((specifier, ImportName::Named(original))) => {
+                            self.exported_model(specifier, original, r.span)?
+                        }
+                        Some(_) => {
+                            return Err(self.error(
+                                r.span,
+                                "import the model's type by name: `import type { Product } from ...`",
+                            ));
+                        }
+                        None => id.name.as_str().to_owned(),
+                    }
+                }
+                other => other.to_string(),
+            },
+            _ => {
+                return Err(self.error(span, "write the model as a type: `Payment`"));
+            }
+        })
+    }
+
+    /// `const gateway = provider<Payment, 'PAID' | 'FAILED'>('gateway', ['PAID', 'FAILED'])`.
+    fn provider_decl(
+        &mut self,
+        v: &'a oxc_ast::ast::VariableDeclaration<'a>,
+        declared: &[Provider],
+    ) -> Result<Provider, Report> {
+        let shape = "declare a provider as `const gateway = provider<Model, 'A' | 'B'>('gateway', ['A', 'B'])`";
+        let [d] = v.declarations.as_slice() else {
+            return Err(self.error(v.span, shape));
+        };
+        let (Some(id), Some(Expression::CallExpression(call))) =
+            (d.id.get_binding_identifier(), &d.init)
+        else {
+            return Err(self.error(v.span, shape));
+        };
+        if v.kind != oxc_ast::ast::VariableDeclarationKind::Const
+            || !matches!(&call.callee, Expression::Identifier(c) if c.name == "provider")
+        {
+            return Err(self.error(v.span, shape));
+        }
+        let model = match call.type_arguments.as_deref().map(|t| t.params.as_slice()) {
+            Some([ty, _]) => self.model_of(ty, call.span)?,
+            _ => {
+                return Err(self.error(
+                    call.span,
+                    "write the model and the outcomes as type arguments: `provider<Payment, 'PAID' | 'FAILED'>(...)`",
+                ));
+            }
+        };
+        if self.schema.model(&model).is_none() {
+            return Err(self.error(
+                call.span,
+                format!("`{model}` is not a model in prisma/schema.prisma"),
+            ));
+        }
+        let [name, outcomes] = call.arguments.as_slice() else {
+            return Err(self.error(call.span, shape));
+        };
+        let oxc_ast::ast::Argument::StringLiteral(name) = name else {
+            return Err(self.error(name.span(), "the provider's name must be a string literal"));
+        };
+        let name = name.value.as_str().unwrap_or_default().to_owned();
+        if name.is_empty() {
+            return Err(self.error(call.span, "the provider's name is empty"));
+        }
+        if declared.iter().any(|p| p.name == name) {
+            return Err(self.error(
+                call.span,
+                format!("a provider named `{name}` is declared above"),
+            ));
+        }
+        let oxc_ast::ast::Argument::ArrayExpression(list) = outcomes else {
+            return Err(self.error(
+                outcomes.span(),
+                "list the outcomes as string literals: `['PAID', 'FAILED']`",
+            ));
+        };
+        let mut values = Vec::new();
+        for item in &list.elements {
+            let oxc_ast::ast::ArrayExpressionElement::StringLiteral(s) = item else {
+                return Err(self.error(item.span(), "an outcome must be a string literal"));
+            };
+            let o = s.value.as_str().unwrap_or_default().to_owned();
+            if o.is_empty() || RESERVED_OUTCOMES.contains(&o.as_str()) {
+                return Err(self.error(s.span, format!("`{o}` cannot be an outcome")));
+            }
+            if values.contains(&o) {
+                return Err(self.error(s.span, format!("`{o}` is listed twice")));
+            }
+            values.push(o);
+        }
+        if values.is_empty() {
+            return Err(self.error(list.span, "a provider needs at least one outcome"));
+        }
+        self.consts
+            .push((id.name.as_str().to_owned(), declared.len()));
+        Ok(Provider {
+            name,
+            entity: model,
+            outcomes: values,
+            honest: false,
+            at: self.loc(v.span),
+        })
+    }
+
+    /// The provider a `const` name stands for.
+    fn provider_arg(
+        &self,
+        e: Option<&'a Expression<'a>>,
+        span: Span,
+        providers: &[Provider],
+    ) -> Result<usize, Report> {
+        match e {
+            Some(Expression::Identifier(id)) => self
+                .consts
+                .iter()
+                .find(|(n, _)| n == id.name.as_str())
+                .map(|(_, i)| *i)
+                .filter(|i| *i < providers.len())
+                .ok_or_else(|| {
+                    self.error(
+                        id.span,
+                        format!("`{}` is not a provider declared above", id.name),
+                    )
+                }),
+            _ => Err(self.error(span, "name a provider declared above")),
+        }
+    }
+
+    /// `assume(gateway, 'honest')`.
+    fn assume(
+        &self,
+        call: &'a oxc_ast::ast::CallExpression<'a>,
+        providers: &mut [Provider],
+    ) -> Result<(), Report> {
+        let mut args = call.arguments.iter();
+        let i = self.provider_arg(
+            args.next().and_then(|a| a.as_expression()),
+            call.span,
+            providers,
+        )?;
+        let mut any = false;
+        for a in args {
+            match a {
+                oxc_ast::ast::Argument::StringLiteral(s) if s.value.as_str() == Some("honest") => {
+                    providers[i].honest = true;
+                    any = true;
+                }
+                other => {
+                    return Err(self.error(other.span(), "the only assumption is `'honest'`"));
+                }
+            }
+        }
+        if !any {
+            return Err(self.error(
+                call.span,
+                "say what is assumed: `assume(gateway, 'honest')`",
+            ));
+        }
+        Ok(())
+    }
+
+    /// `answers(p, fn, (a) => ({ id: a }))` or
+    /// `callback(p, fn, (e) => ({ row: { id: e.paymentId }, outcome: e.status }))`.
+    fn link(
+        &self,
+        call: &'a oxc_ast::ast::CallExpression<'a>,
+        is_callback: bool,
+        providers: &[Provider],
+    ) -> Result<Link, Report> {
+        let what = if is_callback { "callback" } else { "answers" };
+        let [p, f, map] = call.arguments.as_slice() else {
+            return Err(self.error(
+                call.span,
+                format!("`{what}` takes a provider, a function and an arrow function"),
+            ));
+        };
+        let i = self.provider_arg(p.as_expression(), p.span(), providers)?;
+        let provider = &providers[i];
+        let target = self.fn_target(f.as_expression(), f.span(), what)?;
+        let oxc_ast::ast::Argument::ArrowFunctionExpression(arrow) = map else {
+            return Err(self.error(map.span(), "write the mapping as an arrow function"));
+        };
+        let mut params = Vec::new();
+        for item in &arrow.params.items {
+            match item.pattern.get_binding_identifier() {
+                Some(id) if item.initializer.is_none() => params.push(id.name.as_str()),
+                _ => return Err(self.error(item.span, "a parameter must be a plain name")),
+            }
+        }
+        let body = match &arrow.body {
+            ArrowFunctionBody::FunctionBody(_) => None,
+            other => other.as_expression(),
+        };
+        let Some(body) = body.map(strip_parens) else {
+            return Err(self.error(arrow.span, "the mapping's body must be one object literal"));
+        };
+        let props = object_props(body).ok_or_else(|| {
+            self.error(body.span(), "the mapping's body must be one object literal")
+        })?;
+        let (row, outcome) = if is_callback {
+            let mut row = None;
+            let mut outcome = None;
+            for (key, value, span) in props {
+                match key.as_str() {
+                    "row" => row = Some((value, span)),
+                    "outcome" => outcome = Some(self.arg_path(value, &params)?),
+                    other => {
+                        return Err(
+                            self.error(span, format!("`{other}` is not `row` or `outcome`"))
+                        );
+                    }
+                }
+            }
+            let (Some((row, span)), Some(outcome)) = (row, outcome) else {
+                return Err(self.error(body.span(), "give both `row` and `outcome`"));
+            };
+            let props = object_props(strip_parens(row)).ok_or_else(|| {
+                self.error(
+                    span,
+                    "`row` must be an object literal: `{ id: e.paymentId }`",
+                )
+            })?;
+            (
+                self.row_of(props, &params, &provider.entity, span)?,
+                Some(outcome),
+            )
+        } else {
+            (
+                self.row_of(props, &params, &provider.entity, body.span())?,
+                None,
+            )
+        };
+        Ok(Link {
+            provider: provider.name.clone(),
+            at: self.loc(call.span),
+            target,
+            row,
+            outcome,
+        })
+    }
+
+    /// `{ id: a }`: one unique field of `model`, from an argument.
+    fn row_of(
+        &self,
+        props: Vec<(String, &'a Expression<'a>, Span)>,
+        params: &[&str],
+        model: &str,
+        span: Span,
+    ) -> Result<(String, ArgPath), Report> {
+        let [(field, value, fspan)] = props.as_slice() else {
+            return Err(self.error(span, "name the row by one unique field: `{ id: ... }`"));
+        };
+        let def = self.schema.model(model).expect("checked at the provider");
+        if !def.unique_fields().any(|f| f.name == *field) {
+            return Err(self.error(
+                *fspan,
+                format!("`{field}` is not a unique field of {model}"),
+            ));
+        }
+        Ok((field.clone(), self.arg_path(value, params)?))
+    }
+
+    /// `e.paymentId`: an argument of the linked function, or a property path
+    /// inside it.
+    fn arg_path(&self, e: &'a Expression<'a>, params: &[&str]) -> Result<ArgPath, Report> {
+        let mut path = Vec::new();
+        let mut cur = strip_parens(e);
+        loop {
+            match cur {
+                Expression::StaticMemberExpression(m) => {
+                    path.push(m.property.name.as_str().to_owned());
+                    cur = strip_parens(&m.object);
+                }
+                Expression::Identifier(id) => {
+                    let Some(index) = params.iter().position(|p| *p == id.name.as_str()) else {
+                        break;
+                    };
+                    path.reverse();
+                    return Ok(ArgPath { index, path });
+                }
+                _ => break,
+            }
+        }
+        Err(self.error(
+            e.span(),
+            "name an argument or a property of one: `e.paymentId`",
+        ))
+    }
+
+    fn promise(
+        &self,
+        call: &'a oxc_ast::ast::CallExpression<'a>,
+        providers: &[Provider],
+    ) -> Result<UserPromise, Report> {
         let model = match call.type_arguments.as_deref().map(|t| t.params.as_slice()) {
             // The model the type names, through an alias it was imported
             // under (`import type { Order as Stock }` names Order).
@@ -280,6 +701,7 @@ impl<'a> Reader<'_, 'a> {
         let row = Row {
             param,
             model: &model_def.name,
+            providers,
         };
         let holds = self.expr(&row, body)?;
         // The model of a promise counts every number in one unit.
@@ -421,6 +843,9 @@ impl<'a> Reader<'_, 'a> {
                         ));
                     }
                 };
+                if let Some(e) = self.provider_cmp(row, b.span, &b.left, op, &b.right)? {
+                    return Ok(e);
+                }
                 let left = self.term(row, &b.left)?;
                 let right = self.term(row, &b.right)?;
                 for t in [&left, &right] {
@@ -444,7 +869,96 @@ impl<'a> Reader<'_, 'a> {
 
     /// The decimal places of a `Decimal` field of the row's model.
     fn scale(&self, row: &Row<'_>, field: &str) -> Option<u32> {
-        self.schema.model(row.model)?.field(field)?.scale
+        // In the unit the model counts in.
+        self.schema
+            .model(row.model)?
+            .field(field)?
+            .scale
+            .map(crate::ir::unit_scale)
+    }
+
+    /// `gateway(p) === 'PAID'` or `gateway(p) !== undefined`, either way
+    /// round; `None` when neither side reads a provider.
+    fn provider_cmp(
+        &self,
+        row: &Row<'_>,
+        span: Span,
+        left: &'a Expression<'a>,
+        op: CmpOp,
+        right: &'a Expression<'a>,
+    ) -> Result<Option<Expr>, Report> {
+        let read = |e: &'a Expression<'a>| -> Result<Option<usize>, Report> {
+            let Expression::CallExpression(c) = strip_parens(e) else {
+                return Ok(None);
+            };
+            let Expression::Identifier(callee) = &c.callee else {
+                return Ok(None);
+            };
+            let Some(&(_, i)) = self.consts.iter().find(|(n, _)| n == callee.name.as_str()) else {
+                return Ok(None);
+            };
+            match c.arguments.as_slice() {
+                [oxc_ast::ast::Argument::Identifier(a)] if a.name.as_str() == row.param => {}
+                _ => {
+                    return Err(self.error(
+                        c.span,
+                        format!("a provider reads the row: `{}({})`", callee.name, row.param),
+                    ));
+                }
+            }
+            if row.providers[i].entity != row.model {
+                return Err(self.error(
+                    c.span,
+                    format!(
+                        "`{}` acts on {}, not on {}",
+                        callee.name, row.providers[i].entity, row.model
+                    ),
+                ));
+            }
+            Ok(Some(i))
+        };
+        let (i, other) = match (read(left)?, read(right)?) {
+            (Some(i), None) => (i, right),
+            (None, Some(i)) => (i, left),
+            (None, None) => return Ok(None),
+            (Some(_), Some(_)) => {
+                return Err(self.error(span, "compare what a provider did with an outcome"));
+            }
+        };
+        let provider = &row.providers[i];
+        let value = match strip_parens(other) {
+            Expression::StringLiteral(s) => {
+                let o = s.value.as_str().unwrap_or_default().to_owned();
+                if !provider.outcomes.contains(&o) {
+                    return Err(self.error(
+                        s.span,
+                        format!(
+                            "`{o}` is not an outcome of `{}` (it has {})",
+                            provider.name,
+                            provider.outcomes.join(", ")
+                        ),
+                    ));
+                }
+                Some(o)
+            }
+            Expression::Identifier(id) if id.name == "undefined" => None,
+            other => {
+                return Err(self.error(
+                    other.span(),
+                    "compare what a provider did with one of its outcomes, or `undefined`",
+                ));
+            }
+        };
+        let negated = match op {
+            CmpOp::Eq => false,
+            CmpOp::Ne => true,
+            _ => return Err(self.error(span, "compare what a provider did with === or !==")),
+        };
+        Ok(Some(Expr::Outcome {
+            provider: provider.name.clone(),
+            negated,
+            outcomes: vec![value],
+        }))
     }
 
     fn comparison(
@@ -570,6 +1084,12 @@ impl<'a> Reader<'_, 'a> {
                             ),
                         ));
                     }
+                    if field.ty == "Decimal" && field.scale.is_none() {
+                        return Err(self.error(
+                            m.span,
+                            format!("`{key}` is a `numeric` with no scale: it keeps every decimal place, which the model cannot count; declare `@db.Decimal(p, s)`"),
+                        ));
+                    }
                     if field.optional || field.list {
                         return Err(self.error(
                             m.span,
@@ -605,8 +1125,22 @@ impl<'a> Reader<'_, 'a> {
         let [arg] = call.arguments.as_slice() else {
             return Err(self.error(call.span, "`cut` takes one function"));
         };
-        let Some(e) = arg.as_expression() else {
-            return Err(self.error(arg.span(), "`cut` takes one function"));
+        let target = self.fn_target(arg.as_expression(), arg.span(), "cut")?;
+        Ok(Cut {
+            at: self.loc(call.span),
+            target,
+        })
+    }
+
+    /// An imported function, `Class.prototype.method` or `Class.method`.
+    fn fn_target(
+        &self,
+        e: Option<&'a Expression<'a>>,
+        span: Span,
+        what: &str,
+    ) -> Result<CutTarget, Report> {
+        let Some(e) = e else {
+            return Err(self.error(span, format!("`{what}` takes a function")));
         };
         let imported = |id: &oxc_ast::ast::IdentifierReference<'a>| {
             let symbol = self
@@ -662,15 +1196,38 @@ impl<'a> Reader<'_, 'a> {
             other => {
                 return Err(self.error(
                     other.span(),
-                    "`cut` takes an imported function, `Class.prototype.method` or `Class.method`",
+                    format!(
+                        "`{what}` takes an imported function, `Class.prototype.method` or `Class.method`"
+                    ),
                 ));
             }
         };
-        Ok(Cut {
-            at: self.loc(call.span),
-            target,
-        })
+        Ok(target)
     }
+}
+
+fn strip_parens<'x, 'a>(e: &'x Expression<'a>) -> &'x Expression<'a> {
+    match e {
+        Expression::ParenthesizedExpression(p) => strip_parens(&p.expression),
+        Expression::TSAsExpression(a) => strip_parens(&a.expression),
+        other => other,
+    }
+}
+
+/// The plain `key: value` properties of an object literal.
+fn object_props<'x, 'a>(e: &'x Expression<'a>) -> Option<Vec<(String, &'x Expression<'a>, Span)>> {
+    let Expression::ObjectExpression(o) = e else {
+        return None;
+    };
+    let mut out = Vec::new();
+    for p in &o.properties {
+        let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(p) = p else {
+            return None;
+        };
+        let key = p.key.static_name()?.into_cow_str()?.into_owned();
+        out.push((key, &p.value, p.span));
+    }
+    Some(out)
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]

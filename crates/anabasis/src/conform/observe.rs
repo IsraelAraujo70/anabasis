@@ -525,6 +525,8 @@ fn seen(
             .iter()
             .map(|f| {
                 let units = match row.get(f)? {
+                    // A nullable field holding null: no value observed.
+                    Value::Null => return None,
                     Value::Number(x) => x.as_i64().and_then(|x| model.unit().int(x)),
                     // A decimal, written as text (`"10.5"`), or NaN.
                     Value::String(s) if s == "NaN" && model.decimal => {

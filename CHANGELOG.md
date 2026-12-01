@@ -11,11 +11,11 @@ a change to a format's version is always listed here, under **Formats**.
 
 **Formats**
 
-- IR **v5**: an entry of `fields` may be a decimal, `{"name", "at",
+- IR **v6**: an entry of `fields` may be a decimal, `{"name", "at",
   "type": "decimal", "scale"}`, and a value or a promise term may be a
   decimal literal, `{"dec": "10.5"}`, exact, or a sum or difference,
   `{"plus": [a, b]}` / `{"minus": [a, b]}`. See
-  [`ir.md`](docs/ir.md#what-changed-from-v4-and-why).
+  [`ir.md`](docs/ir.md#what-changed-from-v5-and-why).
 
 **Added**
 
@@ -24,6 +24,26 @@ a change to a format's version is always listed here, under **Formats**.
   `new Prisma.Decimal(x)` in the code; conform reads decimals exactly and
   counts in the coarsest unit the trace allows; corpus case
   `27-wallet-decimal`.
+
+### v1.x, declared assumptions about providers (#22)
+
+**Formats**
+
+- IR **v5**: `providers` (each declared provider, its outcomes and whether
+  it is honest), `callback` on a process, the `ask` operation, `outcome`
+  conditions and provider terms in promises. Additions only: an IR with no
+  provider is its v4 form. See
+  [`ir.md`](docs/ir.md#what-changed-from-v4-and-why).
+
+**Added**
+
+- `anabasis.promises.ts` declares a provider (`provider`), the calls that
+  ask it about a row (`answers`), the entry points it calls (`callback`)
+  and `assume(p, 'honest')`; a promise may read what the provider did. The
+  model holds that as phantom state, decided once; nothing declared stays
+  adversarial ([model.md](docs/model.md#providers-and-declared-assumptions)).
+- Corpus case `39-payment-honest-provider`: a charge with no answer taken
+  for a decline gives store credit back for a charged card.
 
 ### v1.0, stack-neutral IR (#56)
 

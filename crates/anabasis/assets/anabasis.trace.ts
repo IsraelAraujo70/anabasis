@@ -196,12 +196,14 @@ function describe(error: unknown) {
 }
 
 /** JSON for what Prisma returns: integers that do not fit a double, decimals and bytes as text. */
-function replacer(_key: string, value: unknown): unknown {
+function replacer(this: Record<string, unknown>, key: string, value: unknown): unknown {
   if (typeof value === 'bigint') return value.toString();
   if (value instanceof Uint8Array) return Buffer.from(value).toString('base64');
-  if (value && typeof value === 'object' && (value as { constructor?: { name?: string } }).constructor?.name === 'Decimal') {
-    // Fixed notation: `String` writes 1e-7 for a small Decimal.
-    return (value as unknown as { toFixed(): string }).toFixed();
+  // A Decimal's `toJSON` runs before the replacer and may write `1e-7`: read
+  // the value itself and write it in fixed notation.
+  const raw = this[key];
+  if (raw && typeof raw === 'object' && (raw as { constructor?: { name?: string } }).constructor?.name === 'Decimal') {
+    return (raw as { toFixed(): string }).toFixed();
   }
   return value;
 }

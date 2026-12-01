@@ -1,5 +1,5 @@
 {
-  "ir": 5,
+  "ir": 6,
   "entities": [
     { "name": "Wallet", "status": null, "states": [], "default": null, "terminal": [],
       "generated": ["id"],

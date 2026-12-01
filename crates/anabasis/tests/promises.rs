@@ -58,7 +58,7 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
             "4:1",
             "a promise anabasis checks on its own",
         ),
-        ("const floor = 0;", "4:1", "only imports"),
+        ("const floor = 0;", "4:1", "declare a provider as"),
         (
             "promise<Stock>('a', (s) => s.units ?? 0);",
             "4:28",
@@ -120,6 +120,16 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
             "a Decimal compares with .gt, .gte, .lt, .lte or .eq",
         ),
         (
+            "promise<Stock>('a', (s) => s.raw.gte(0));",
+            "4:28",
+            "`raw` is a `numeric` with no scale",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.plain.gte('0.0000001'));",
+            "4:28",
+            "not a whole number of the field's units (it keeps 6 decimal places)",
+        ),
+        (
             "promise<Stock>('a', (s) => s.price.gte(0) && s.units >= 0);",
             "4:28",
             "different decimal places",
@@ -138,6 +148,100 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
     ];
     for (i, (line, at, message)) in cases.iter().enumerate() {
         let dir = project(&format!("bad-{i}"), &format!("{HEADER}{line}\n"));
+        let err = match anabasis::extract(&dir.0) {
+            Ok(_) => panic!("`{line}` was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.starts_with(&format!("{FILE}:{at}:")) && err.contains(message),
+            "`{line}`: expected `{FILE}:{at}: ...{message}...`, got `{err}`"
+        );
+    }
+}
+
+/// Every way out of the subset for providers and their links, the message
+/// it gives and where: line 4 is the first after the header.
+#[test]
+fn a_provider_outside_the_subset_is_an_error_at_its_place() {
+    let cases = [
+        (
+            "const g = provider<Stock, 'A'>('g', []);",
+            "4:37",
+            "a provider needs at least one outcome",
+        ),
+        (
+            "const g = provider<Stock, 'A'>('g', ['(other)']);",
+            "4:38",
+            "cannot be an outcome",
+        ),
+        (
+            "const g = provider<Stock, 'A'>('g', ['A', 'A']);",
+            "4:43",
+            "is listed twice",
+        ),
+        (
+            "let g = provider<Stock, 'A'>('g', ['A']);",
+            "4:1",
+            "declare a provider as",
+        ),
+        (
+            "const g = provider<Stok, 'A'>('g', ['A']);",
+            "4:11",
+            "`Stok` is not a model",
+        ),
+        (
+            "const g = provider<Stock, 'A' | 'B'>('g', ['A', 'B']);\nconst h = provider<Stock, 'A'>('g', ['A']);",
+            "5:11",
+            "a provider named `g` is declared above",
+        ),
+        (
+            "assume(h, 'honest');",
+            "4:8",
+            "`h` is not a provider declared above",
+        ),
+        (
+            "const g = provider<Stock, 'A' | 'B'>('g', ['A', 'B']);\nassume(g, 'lazy');",
+            "5:11",
+            "the only assumption is `'honest'`",
+        ),
+        (
+            "const g = provider<Stock, 'A' | 'B'>('g', ['A', 'B']);\npromise<Stock>('a', (s) => g(s) === 'C');",
+            "5:37",
+            "`C` is not an outcome of `g`",
+        ),
+        (
+            "const g = provider<Stock, 'A' | 'B'>('g', ['A', 'B']);\npromise<Stock>('a', (s) => g(s) > 'A');",
+            "5:28",
+            "compare what a provider did with === or !==",
+        ),
+        (
+            "const g = provider<Order, 'A'>('g', ['A']);\npromise<Stock>('a', (s) => g(s) === 'A');",
+            "5:28",
+            "`g` acts on Order, not on Stock",
+        ),
+        (
+            "const g = provider<Stock, 'A' | 'B'>('g', ['A', 'B']);\nanswers(g, StockService.prototype.enough, (id) => ({ units: id }));",
+            "5:54",
+            "`units` is not a unique field of Stock",
+        ),
+        (
+            "const g = provider<Stock, 'A' | 'B'>('g', ['A', 'B']);\nanswers(g, StockService.prototype.enough, (id) => ({ id: other }));",
+            "5:58",
+            "name an argument or a property of one",
+        ),
+        (
+            "const g = provider<Stock, 'A' | 'B'>('g', ['A', 'B']);\ncallback(g, StockService.prototype.enough, (id) => ({ row: { id } }));",
+            "5:53",
+            "give both `row` and `outcome`",
+        ),
+        (
+            "const g = provider<Stock, 'A' | 'B'>('g', ['A', 'B']);\nanswers(g, StockService.prototype.missing, (id) => ({ id }));",
+            "5:1",
+            "`answers` names no function or method",
+        ),
+    ];
+    for (i, (line, at, message)) in cases.iter().enumerate() {
+        let dir = project(&format!("bad-provider-{i}"), &format!("{HEADER}{line}\n"));
         let err = match anabasis::extract(&dir.0) {
             Ok(_) => panic!("`{line}` was accepted"),
             Err(e) => e.to_string(),
@@ -418,4 +522,41 @@ fn a_decimal_field_compares_through_its_methods() {
         .and_then(|es| es.iter().find(|e| e["name"] == "Stock"))
         .expect("Stock");
     assert_eq!(stock["fields"][0]["scale"], 2, "{stock}");
+    // Prisma's default `Decimal` keeps 30 places; the model counts
+    // millionths of it, and `0` and `'0.01'` are whole numbers of those.
+    let dir = project(
+        "decimal-default",
+        &format!("{HEADER}promise<Stock>('plain', (s) => s.plain.gte(0) && s.plain.lt('0.01'));\n"),
+    );
+    let ir: Ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let value = serde_json::to_value(&ir).expect("json");
+    let stock = value["entities"]
+        .as_array()
+        .and_then(|es| es.iter().find(|e| e["name"] == "Stock"))
+        .expect("Stock");
+    assert_eq!(stock["fields"][0]["scale"], 30, "{stock}");
+}
+
+/// A callback on a method no entry point is made from hears nothing: the
+/// report says so instead of dropping the link.
+#[test]
+fn a_callback_that_is_not_an_entry_point_is_not_covered() {
+    let dir = project(
+        "callback-unused",
+        &format!(
+            "{HEADER}import {{ callback }} from './anabasis.js';\n\
+             const g = provider<Stock, 'A'>('g', ['A']);\n\
+             callback(g, StockService.prototype.enough, (id, units) => ({{ row: {{ id }}, outcome: units }}));\n"
+        ),
+    );
+    let ir: Ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        ir.uncovered.iter().any(|u| u.at.line == 6
+            && u.why
+                .contains("`callback` names a method that is not an entry point")),
+        "{:?}",
+        ir.uncovered
+    );
+    assert_eq!(ir.providers.len(), 1);
+    assert!(ir.processes.iter().all(|p| p.callback.is_none()));
 }
