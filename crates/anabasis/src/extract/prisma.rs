@@ -578,7 +578,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// values it can name) and the sum is of one tracked integer field.
     /// Anything else is a number nobody knows, which only makes the tests on
     /// it opaque.
-    fn count_rows(&mut self, entity: usize, method: &str, arg: &Value<'a>, site: super::ops::Site) -> Value<'a> {
+    fn count_rows(
+        &mut self,
+        entity: usize,
+        method: &str,
+        arg: &Value<'a>,
+        site: super::ops::Site,
+    ) -> Value<'a> {
         let opts = match arg {
             Value::Object(o) if !o.opaque => o.clone(),
             Value::Undefined => Rc::new(Obj {
@@ -597,7 +603,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     };
                     match fields.props.as_slice() {
                         [(field, Value::Bool(true))]
-                            if !fields.opaque && self.ents[entity].nums.contains(field)
+                            if !fields.opaque
+                                && self.ents[entity].nums.contains(field)
                                 && !self.ents[entity].enums.contains_key(field) =>
                         {
                             sum = Some(field.clone());

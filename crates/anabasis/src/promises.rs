@@ -24,8 +24,8 @@ use oxc_span::{GetSpan, Span};
 
 use crate::adapter::prisma::schema::Schema;
 use crate::ir::{
-    AFTER, ArgField, BEFORE, CallCount, CmpOp, Expr, Lease, LeaseKind, Loc, PromiseKind,
-    Provider, RelatedRows, Rule, Term, UserPromise, Val, parse_decimal,
+    AFTER, ArgField, BEFORE, CallCount, CmpOp, Expr, Lease, LeaseKind, Loc, PromiseKind, Provider,
+    RelatedRows, Rule, Term, UserPromise, Val, parse_decimal,
 };
 use crate::project::{ImportName, Project, SourceFile};
 
@@ -2299,7 +2299,9 @@ impl<'a> Reader<'_, 'a> {
             [p] if arrow.params.rest.is_none() && p.initializer.is_none() => {
                 match p.pattern.get_binding_identifier() {
                     Some(id) => id.name.as_str(),
-                    None => return Err(self.error(p.span, "the row parameter must be a plain name")),
+                    None => {
+                        return Err(self.error(p.span, "the row parameter must be a plain name"));
+                    }
                 }
             }
             _ => {
@@ -2314,10 +2316,7 @@ impl<'a> Reader<'_, 'a> {
             other => other.as_expression(),
         };
         let Some(body) = body.filter(|_| !arrow.r#async) else {
-            return Err(self.error(
-                arrow.span,
-                "the function's body must be one expression",
-            ));
+            return Err(self.error(arrow.span, "the function's body must be one expression"));
         };
         Ok((param, body))
     }
@@ -2365,10 +2364,7 @@ impl<'a> Reader<'_, 'a> {
             b.operator,
             BinaryOperator::StrictEquality | BinaryOperator::Equality
         ) {
-            return Err(self.error(
-                b.span,
-                "the rows are tied to the promise's row with ===",
-            ));
+            return Err(self.error(b.span, "the rows are tied to the promise's row with ==="));
         }
         match model.relations().into_iter().find(|(f, ..)| f.name == fk) {
             Some((_, target, r)) if target == row.model && r == refd => Ok(Some(fk.to_owned())),
@@ -2387,7 +2383,10 @@ impl<'a> Reader<'_, 'a> {
     /// || and !.
     fn child_test(&self, crow: &Row<'_>, e: &'a Expression<'a>) -> Result<Expr, Report> {
         let parsed = self.expr(crow, e)?;
-        let model = self.schema.model(crow.model).expect("checked by the caller");
+        let model = self
+            .schema
+            .model(crow.model)
+            .expect("checked by the caller");
         fn check(
             r: &Reader<'_, '_>,
             model: &crate::adapter::prisma::schema::ModelDef,
@@ -2410,10 +2409,14 @@ impl<'a> Reader<'_, 'a> {
                     }
                     Ok(())
                 }
-                Expr::Outcome { .. } => Err(r.error(span, "a test of the rows cannot read a provider")),
+                Expr::Outcome { .. } => {
+                    Err(r.error(span, "a test of the rows cannot read a provider"))
+                }
                 Expr::Ever(_) => Err(r.error(span, "a test of the rows cannot ask `ever`")),
                 Expr::Not(x) => check(r, model, x, span),
-                Expr::And(xs) | Expr::Or(xs) => xs.iter().try_for_each(|x| check(r, model, x, span)),
+                Expr::And(xs) | Expr::Or(xs) => {
+                    xs.iter().try_for_each(|x| check(r, model, x, span))
+                }
             }
         }
         check(self, model, &parsed, e.span())?;
@@ -2476,15 +2479,15 @@ impl<'a> Reader<'_, 'a> {
             "sum" => {
                 let (param, body) = self.rows_arrow(args, c.span, "sum")?;
                 let field = match strip_parens(body) {
-                    Expression::StaticMemberExpression(m)
-                        if matches!(&m.object, Expression::Identifier(o) if o.name == param) =>
-                    {
+                    Expression::StaticMemberExpression(m) if matches!(&m.object, Expression::Identifier(o) if o.name == param) => {
                         m.property.name.as_str()
                     }
                     other => {
                         return Err(self.error(
                             other.span(),
-                            format!("`sum` totals one field of the rows: `({param}) => {param}.amount`"),
+                            format!(
+                                "`sum` totals one field of the rows: `({param}) => {param}.amount`"
+                            ),
                         ));
                     }
                 };
@@ -2494,7 +2497,11 @@ impl<'a> Reader<'_, 'a> {
                     Some(f) => {
                         return Err(self.error(
                             body.span(),
-                            format!("`{field}` is a {}{}: `sum` totals a required `Int` field", f.ty, if f.optional { "?" } else { "" }),
+                            format!(
+                                "`{field}` is a {}{}: `sum` totals a required `Int` field",
+                                f.ty,
+                                if f.optional { "?" } else { "" }
+                            ),
                         ));
                     }
                     None => {
@@ -2538,7 +2545,9 @@ impl<'a> Reader<'_, 'a> {
             other => {
                 return Err(self.error(
                     c.span,
-                    format!("`{other}` is not supported on `rows(...)`: use count, sum, every or some"),
+                    format!(
+                        "`{other}` is not supported on `rows(...)`: use count, sum, every or some"
+                    ),
                 ));
             }
         };

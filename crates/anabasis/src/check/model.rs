@@ -4114,7 +4114,9 @@ impl<'m> ProcCompiler<'m> {
     fn write_deltas(&self, stmt: &Stmt) -> Vec<String> {
         match &stmt.kind {
             StmtKind::Write {
-                rewritten: true, set, ..
+                rewritten: true,
+                set,
+                ..
             } if stmt.in_tx => set
                 .iter()
                 .map(|(i, _)| delta_field(&self.mode.nums[*i]))
@@ -4143,7 +4145,10 @@ impl<'m> ProcCompiler<'m> {
 
     /// Every pending-change field of the process.
     fn all_deltas(&self) -> BTreeSet<String> {
-        self.stmts.iter().flat_map(|s| self.write_deltas(s)).collect()
+        self.stmts
+            .iter()
+            .flat_map(|s| self.write_deltas(s))
+            .collect()
     }
 
     fn successors(&self, node: usize) -> Vec<usize> {
@@ -4881,7 +4886,13 @@ fn creates(block: &[SNode]) -> bool {
 /// Some statement in `block` stands for a statement on related rows.
 fn writes_related(block: &[SNode]) -> bool {
     block.iter().any(|n| match n {
-        SNode::Stmt(s) => matches!(s.kind, StmtKind::Write { rewritten: true, .. }),
+        SNode::Stmt(s) => matches!(
+            s.kind,
+            StmtKind::Write {
+                rewritten: true,
+                ..
+            }
+        ),
         SNode::If {
             then, otherwise, ..
         } => writes_related(then) || writes_related(otherwise),

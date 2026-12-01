@@ -16,10 +16,9 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use super::model::{
-    delta_field,
     ABSENT, Action, DELIVERED, FOUND, FieldKind, Heard, KNOWN, Micro, Model, NExpr, NO_ROW,
     NO_SLOT, NOT_YET, NOTHING, NUpdate, OTHER_OUTCOME, Outcome, PCond, PRESENT, Proc, Stamp,
-    StmtKind, TOOK, UNKNOWN, Vals,
+    StmtKind, TOOK, UNKNOWN, Vals, delta_field,
 };
 use crate::ir::{AFTER, BEFORE, CmpOp, Expr, LeaseKind, PromiseKind, Term};
 
@@ -1924,8 +1923,10 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                             );
                         }
                     }
-                    let reset: Vec<(String, String)> =
-                        deltas.iter().map(|(d, _)| (d.clone(), "0".into())).collect();
+                    let reset: Vec<(String, String)> = deltas
+                        .iter()
+                        .map(|(d, _)| (d.clone(), "0".into()))
+                        .collect();
                     s.set_local(&reset);
                 }
                 if !model.keys.is_empty() {

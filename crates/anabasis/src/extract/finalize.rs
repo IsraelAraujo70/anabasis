@@ -339,7 +339,9 @@ impl Render<'_> {
     fn name_defs(&mut self, ops: &[IOp]) {
         for op in ops {
             match op {
-                IOp::Read { bind, .. } | IOp::ReadMany { bind, .. } | IOp::Aggregate { bind, .. } => {
+                IOp::Read { bind, .. }
+                | IOp::ReadMany { bind, .. }
+                | IOp::Aggregate { bind, .. } => {
                     self.name(*bind);
                 }
                 IOp::Write { bind, .. } if self.refs.contains(bind) => {

@@ -956,12 +956,27 @@ fn every_and_some_are_counts() {
             ">", 0
         ]})
     );
-    let entry = ir.entities.iter().find(|e| e.name == "LedgerEntry").expect("an entity");
+    let entry = ir
+        .entities
+        .iter()
+        .find(|e| e.name == "LedgerEntry")
+        .expect("an entity");
     assert_eq!(
-        entry.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+        entry
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
         ["kind"]
     );
-    assert_eq!(entry.relations.iter().map(|r| r.field.as_str()).collect::<Vec<_>>(), ["paymentId"]);
+    assert_eq!(
+        entry
+            .relations
+            .iter()
+            .map(|r| r.field.as_str())
+            .collect::<Vec<_>>(),
+        ["paymentId"]
+    );
 }
 
 /// The terms of one promise over rows of one model tie them by one foreign

@@ -5060,7 +5060,11 @@ fn box_promise(name: &str, holds: Value) -> Value {
 }
 
 fn open_box(line: u32) -> Value {
-    process("open", line, vec![json!({"op": "create", "entity": "Box", "status": {"default": true}, "at": at(line)})])
+    process(
+        "open",
+        line,
+        vec![json!({"op": "create", "entity": "Box", "status": {"default": true}, "at": at(line)})],
+    )
 }
 
 fn add_item(link: &str, line: u32) -> Value {
@@ -5137,8 +5141,10 @@ fn a_related_row_takes_no_lock_on_the_promise_row() {
     let shut = process(
         "shut",
         30,
-        vec![json!({"op": "write", "entity": "Box", "row": {"id": "id"}, "where": {"in": ["OPEN"]},
-                    "to": "SHUT", "on_no_match": "noop", "at": at(30)})],
+        vec![
+            json!({"op": "write", "entity": "Box", "row": {"id": "id"}, "where": {"in": ["OPEN"]},
+                    "to": "SHUT", "on_no_match": "noop", "at": at(30)}),
+        ],
     );
     let promise = box_promise(
         "shut-is-empty",
@@ -5190,10 +5196,15 @@ fn a_related_row_leaves_a_count_only_when_one_is_counted() {
     let done = process(
         "done",
         50,
-        vec![json!({"op": "write", "entity": "Item", "row": {"id": "itemId"}, "where": {"in": ["NEW"]},
-                    "to": "DONE", "on_no_match": "noop", "at": at(50)})],
+        vec![
+            json!({"op": "write", "entity": "Item", "row": {"id": "itemId"}, "where": {"in": ["NEW"]},
+                    "to": "DONE", "on_no_match": "noop", "at": at(50)}),
+        ],
     );
-    let promise = box_promise("not-negative", json!({"cmp": [items(Some(&["NEW"])), ">=", 0]}));
+    let promise = box_promise(
+        "not-negative",
+        json!({"cmp": [items(Some(&["NEW"])), ">=", 0]}),
+    );
     let (report, s) = user_check(&boxes(vec![promise], vec![open_box(2), done]));
     assert_eq!(
         verdict_of(&s, "not-negative"),
@@ -5211,8 +5222,10 @@ fn a_new_row_has_no_related_rows() {
     let shut = process(
         "shut",
         30,
-        vec![json!({"op": "write", "entity": "Box", "row": {"id": "id"}, "where": "any",
-                    "to": "SHUT", "on_no_match": "noop", "at": at(30)})],
+        vec![
+            json!({"op": "write", "entity": "Box", "row": {"id": "id"}, "where": "any",
+                    "to": "SHUT", "on_no_match": "noop", "at": at(30)}),
+        ],
     );
     let promise = box_promise(
         "shut-is-empty",
@@ -5239,11 +5252,16 @@ fn a_pending_take_from_a_count_is_not_followed() {
         vec![tx(
             "read_committed",
             50,
-            vec![json!({"op": "write", "entity": "Item", "row": {"id": "itemId"}, "where": {"in": ["NEW"]},
-                        "to": "DONE", "on_no_match": "noop", "at": at(51)})],
+            vec![
+                json!({"op": "write", "entity": "Item", "row": {"id": "itemId"}, "where": {"in": ["NEW"]},
+                        "to": "DONE", "on_no_match": "noop", "at": at(51)}),
+            ],
         )],
     );
-    let promise = box_promise("not-negative", json!({"cmp": [items(Some(&["NEW"])), ">=", 0]}));
+    let promise = box_promise(
+        "not-negative",
+        json!({"cmp": [items(Some(&["NEW"])), ">=", 0]}),
+    );
     let (report, s) = user_check(&boxes(vec![promise], vec![open_box(2), done]));
     assert_eq!(
         verdict_of(&s, "not-negative"),
@@ -5298,12 +5316,26 @@ fn a_count_no_term_stands_for_is_any_value_each_time() {
         )
         .unwrap_or_else(|e| panic!("{e:?}"))
     };
-    let verdict = |r: &Report| r.promises.iter().map(|p| (p.verdict, p.states)).collect::<Vec<_>>();
+    let verdict = |r: &Report| {
+        r.promises
+            .iter()
+            .map(|p| (p.verdict, p.states))
+            .collect::<Vec<_>>()
+    };
     let report = one_run(Checker::everystate());
     if let Ok(tlc) = Checker::tlc() {
-        assert_eq!(verdict(&one_run(tlc)), verdict(&report), "TLC (left) and everystate (right) disagree");
+        assert_eq!(
+            verdict(&one_run(tlc)),
+            verdict(&report),
+            "TLC (left) and everystate (right) disagree"
+        );
     }
-    assert_eq!(report.promises[0].verdict, Verdict::Violated, "{}", check::report::render(&report));
+    assert_eq!(
+        report.promises[0].verdict,
+        Verdict::Violated,
+        "{}",
+        check::report::render(&report)
+    );
 }
 
 /// A related write that may match no row (`updateMany` of an item by id and

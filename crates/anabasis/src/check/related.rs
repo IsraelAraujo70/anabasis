@@ -25,8 +25,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    CmpOp, Cond, CreateStatus, Entity, Expr, FieldCmp, Ir, Isolation, Loc, NumField, OnNoMatch,
-    Op, RelatedRows, Row, Rule, Term, To, Update, UserPromise, Val, Where,
+    CmpOp, Cond, CreateStatus, Entity, Expr, FieldCmp, Ir, Isolation, Loc, NumField, OnNoMatch, Op,
+    RelatedRows, Row, Rule, Term, To, Update, UserPromise, Val, Where,
 };
 
 /// The IR, entity and promise a related-rows promise's model is built from.
@@ -262,17 +262,7 @@ impl Lowerer<'_, '_> {
                 via,
                 ..
             } if mine(entity) => self.write(
-                entity,
-                row,
-                filter,
-                matches,
-                to,
-                set,
-                bind,
-                at,
-                via,
-                tx,
-                out,
+                entity, row, filter, matches, to, set, bind, at, via, tx, out,
             ),
             // Reads of related rows stay, as reads of an entity the model
             // does not hold: the model knows their binds (and the loop each is
@@ -285,7 +275,9 @@ impl Lowerer<'_, '_> {
                 bind,
                 at,
                 via,
-            } if mine(entity) => self.aggregate(entity, filter, matches, sum, bind, at, via, tx, out),
+            } if mine(entity) => {
+                self.aggregate(entity, filter, matches, sum, bind, at, via, tx, out)
+            }
             Op::Lock {
                 lock: crate::ir::Lock::Row { entity, .. },
                 ..
@@ -526,22 +518,23 @@ impl Lowerer<'_, '_> {
         via: &[Loc],
         out: &mut Vec<Op>,
     ) {
-        let write = |set: BTreeMap<String, Update>, matches: Vec<FieldCmp>, bind: Option<String>| {
-            Op::Write {
-                entity: self.parent.name.clone(),
-                row: row.clone(),
-                filter: Where::Any,
-                matches,
-                to: None,
-                set,
-                sets: Vec::new(),
-                related: Vec::new(),
-                on_no_match: OnNoMatch::Noop,
-                bind,
-                at: at.clone(),
-                via: via.to_vec(),
-            }
-        };
+        let write =
+            |set: BTreeMap<String, Update>, matches: Vec<FieldCmp>, bind: Option<String>| {
+                Op::Write {
+                    entity: self.parent.name.clone(),
+                    row: row.clone(),
+                    filter: Where::Any,
+                    matches,
+                    to: None,
+                    set,
+                    sets: Vec::new(),
+                    related: Vec::new(),
+                    on_no_match: OnNoMatch::Noop,
+                    bind,
+                    at: at.clone(),
+                    via: via.to_vec(),
+                }
+            };
         let mut ops = Vec::new();
         if !sure.is_empty() || bind.is_some() && maybe.is_empty() {
             ops.push(write(sure, matches, bind.clone()));
@@ -603,7 +596,10 @@ impl Lowerer<'_, '_> {
         // The valuations the row may have before, and after, per field.
         let mut before: Valuation = BTreeMap::new();
         if let Some(sf) = &entity.status {
-            before.insert(sf.field.clone(), filter_states(filter, &state_names(entity)));
+            before.insert(
+                sf.field.clone(),
+                filter_states(filter, &state_names(entity)),
+            );
         }
         for f in &entity.fields {
             if f.values.is_empty() {
@@ -744,9 +740,9 @@ impl Lowerer<'_, '_> {
                 _ => plain = false,
             }
         }
-        let found = numbers.iter().find(|n| {
-            n.term.of == *sum && same_rows(n.term, entity, filter, &enums)
-        });
+        let found = numbers
+            .iter()
+            .find(|n| n.term.of == *sum && same_rows(n.term, entity, filter, &enums));
         let found = found.map(|n| n.field.clone());
         let mut parent = parent;
         if !matches!(parent, Some(Val::Name(_))) {

@@ -6,8 +6,8 @@
 
 mod guarded;
 pub mod model;
-pub mod report;
 mod related;
+pub mod report;
 pub(crate) mod run;
 pub mod sarif;
 pub(crate) mod tla;
