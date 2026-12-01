@@ -1,0 +1,6 @@
+# Lists and objects handed to project code (#36): known when the code only
+# reads them, unknown when it may change or keep them. Nothing here writes a
+# status in memory, so a status test is opaque only because of the handing on.
+
+[entities.Order]
+terminal = ["DELIVERED", "CANCELLED"]

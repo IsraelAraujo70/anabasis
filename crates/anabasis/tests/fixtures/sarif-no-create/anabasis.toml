@@ -1,0 +1,8 @@
+# Two entities that no process shares: a change to one leaves the other's
+# model as it was (tests/watch.rs, tests/changed.rs).
+
+[entities.Order]
+terminal = ["PAID", "CANCELLED"]
+
+[entities.Invoice]
+terminal = ["VOID"]

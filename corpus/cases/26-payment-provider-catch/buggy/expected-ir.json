@@ -1,0 +1,56 @@
+{
+  "ir": 8,
+  "entities": [
+    { "name": "Payment", "status": {"field": "status", "enum": "PaymentStatus", "at": "prisma/schema.prisma:21:3"},
+      "default": "PENDING", "terminal": ["PAID", "FAILED"], "generated": ["id"],
+      "states": [
+        {"name": "PENDING", "at": "prisma/schema.prisma:11:3"},
+        {"name": "PAID", "at": "prisma/schema.prisma:12:3"},
+        {"name": "FAILED", "at": "prisma/schema.prisma:13:3"}
+      ] }
+  ],
+  "processes": [
+    { "id": "PaymentsController.create", "trigger": {"kind": "http", "route": "POST /payments"},
+      "at": "src/payments/payments.controller.ts:15:3",
+      "body": [
+        { "op": "create", "entity": "Payment", "status": {"default": true},
+          "at": "src/payments/payments.service.ts:13:12", "via": ["src/payments/payments.controller.ts:16:12"] }
+      ] },
+    { "id": "PaymentsController.charge", "trigger": {"kind": "http", "route": "POST /payments/:id/charge"},
+      "at": "src/payments/payments.controller.ts:21:3",
+      "body": [
+        { "op": "read", "entity": "Payment", "row": {"id": "id"}, "where": "any", "bind": "payment",
+          "on_no_match": "throw", "at": "src/payments/payments.service.ts:18:27", "via": ["src/payments/payments.controller.ts:22:12"] },
+        { "op": "if", "cond": {"status": "payment", "not_in": ["PENDING"]}, "at": "src/payments/payments.service.ts:19:5",
+          "via": ["src/payments/payments.controller.ts:22:12"],
+          "then": [
+            { "op": "throw", "at": "src/payments/payments.service.ts:20:7", "via": ["src/payments/payments.controller.ts:22:12"] }
+          ] },
+        { "op": "if", "cond": "opaque", "at": "src/payments/payments.service.ts:24:7", "via": ["src/payments/payments.controller.ts:22:12"],
+          "then": [
+            { "op": "write", "entity": "Payment", "row": {"id": "id"}, "where": "any", "to": "FAILED",
+              "on_no_match": "throw", "at": "src/payments/payments.service.ts:27:13", "via": ["src/payments/payments.controller.ts:22:12"] }
+          ] }
+      ] },
+    { "id": "ProviderWebhookController.handle", "trigger": {"kind": "http", "route": "POST /webhooks/provider"},
+      "at": "src/payments/provider-webhook.controller.ts:16:3",
+      "body": [
+        { "op": "if", "cond": "opaque", "at": "src/payments/provider-webhook.controller.ts:18:7",
+          "then": [
+            { "op": "write", "entity": "Payment", "row": {"providerRef": "event.providerRef"},
+              "where": {"in": ["PENDING"]}, "to": "PAID", "on_no_match": "noop",
+              "at": "src/payments/provider-webhook.controller.ts:19:15" }
+          ],
+          "else": [
+            { "op": "if", "cond": "opaque", "at": "src/payments/provider-webhook.controller.ts:24:7",
+              "then": [
+                { "op": "write", "entity": "Payment", "row": {"providerRef": "event.providerRef"},
+                  "where": {"in": ["PENDING"]}, "to": "FAILED", "on_no_match": "noop",
+                  "at": "src/payments/provider-webhook.controller.ts:25:15" }
+              ] }
+          ] }
+      ] }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

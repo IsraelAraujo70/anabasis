@@ -65,9 +65,31 @@ fn referenced(ops: &[IOp]) -> HashSet<BindId> {
         for op in ops {
             match op {
                 IOp::Create { set, .. } => val_binds(set.iter().map(|(_, v)| v), out),
-                IOp::Write { set, matches, .. } => {
+                IOp::Write {
+                    set,
+                    matches,
+                    same_as,
+                    ..
+                } => {
                     val_binds(set.iter().map(|(_, u)| u.val()), out);
                     val_binds(matches.iter().map(|(_, _, v)| v), out);
+                    out.extend(same_as.iter().copied());
+                }
+                IOp::Read { matches, .. } => {
+                    val_binds(matches.iter().map(|(_, _, v)| v), out);
+                }
+                // A lock on a row named through a read (its parent row,
+                // `seat.showId`) keeps that read.
+                IOp::LockRow {
+                    row:
+                        IRow::Unique {
+                            value: Some(name), ..
+                        },
+                    ..
+                } => {
+                    if let Root::Bind(b) = &name.root {
+                        out.push(*b);
+                    }
                 }
                 IOp::If {
                     cond,
@@ -113,7 +135,13 @@ fn prune(ops: Vec<IOp>, after: bool, in_tx: bool, refs: &HashSet<BindId>) -> (Ve
                     effect = true;
                 }
             }
-            IOp::LockRow { .. } | IOp::LockAdvisory { .. } => out.push(op),
+            IOp::LockRow { .. } | IOp::LockKey { .. } => out.push(op),
+            // An answer nothing tests changes no step.
+            IOp::Ask { bind, .. } => {
+                if refs.contains(&bind) {
+                    out.push(op);
+                }
+            }
             IOp::Throw { .. } => {
                 if after || in_tx {
                     out.push(op);
@@ -312,6 +340,9 @@ impl Render<'_> {
                     self.name_defs(body);
                 }
                 IOp::Tx { body, .. } => self.name_defs(body),
+                IOp::Ask { bind, .. } => {
+                    self.name(*bind);
+                }
                 _ => {}
             }
         }
@@ -357,7 +388,12 @@ impl Render<'_> {
         match v {
             IVal::Int(n) => Val::Int(*n),
             IVal::Name(name) => Val::Name(self.render_name(name)),
+            IVal::Label(label) => Val::Label {
+                label: label.clone(),
+            },
             IVal::Unknown => Val::unknown(),
+            IVal::Now => Val::Now(ir::Now),
+            IVal::Null => Val::Null,
         }
     }
 
@@ -391,6 +427,7 @@ impl Render<'_> {
             ir::Where::Any => ir::Where::Any,
             ir::Where::In(s) => ir::Where::In(self.states(entity, s)),
             ir::Where::NotIn(s) => ir::Where::NotIn(self.states(entity, s)),
+            ir::Where::SameAs(b) => ir::Where::SameAs(b.clone()),
         }
     }
 
@@ -417,6 +454,8 @@ impl Render<'_> {
                 entity,
                 row,
                 filter,
+                matches,
+                exact,
                 bind,
                 on_no_match,
                 site,
@@ -424,6 +463,15 @@ impl Render<'_> {
                 entity: ent(entity),
                 row: self.row(row),
                 filter: self.filter(*entity, filter),
+                matches: matches
+                    .iter()
+                    .map(|(field, op, v)| ir::FieldCmp {
+                        field: field.clone(),
+                        op: *op,
+                        value: self.val(v),
+                    })
+                    .collect(),
+                exact: *exact,
                 bind: self.name(*bind),
                 on_no_match: *on_no_match,
                 at: site.at.clone(),
@@ -448,13 +496,18 @@ impl Render<'_> {
                 matches,
                 to,
                 set,
+                sets,
+                same_as,
                 on_no_match,
                 bind,
                 site,
             } => Op::Write {
                 entity: ent(entity),
                 row: self.row(row),
-                filter: self.filter(*entity, filter),
+                filter: match same_as {
+                    Some(b) => ir::Where::SameAs(self.name(*b)),
+                    None => self.filter(*entity, filter),
+                },
                 matches: matches
                     .iter()
                     .map(|(field, op, v)| ir::FieldCmp {
@@ -475,6 +528,9 @@ impl Render<'_> {
                         (f.clone(), u)
                     })
                     .collect(),
+                // Filtered against the final `set_later` once every process
+                // is read (`extract`).
+                sets: sets.clone(),
                 on_no_match: *on_no_match,
                 bind: self.refs.contains(bind).then(|| self.name(*bind)),
                 at: site.at.clone(),
@@ -488,8 +544,8 @@ impl Render<'_> {
                 at: site.at.clone(),
                 via: site.via.clone(),
             },
-            IOp::LockAdvisory { key, site } => Op::Lock {
-                lock: Lock::Advisory { key: self.key(key) },
+            IOp::LockKey { key, site } => Op::Lock {
+                lock: Lock::Key { key: self.key(key) },
                 at: site.at.clone(),
                 via: site.via.clone(),
             },
@@ -499,7 +555,7 @@ impl Render<'_> {
                 site,
                 body,
             } => Op::Transaction {
-                isolation: isolation.clone(),
+                isolation: *isolation,
                 wrapper: wrapper.clone(),
                 at: site.at.clone(),
                 via: site.via.clone(),
@@ -538,6 +594,18 @@ impl Render<'_> {
             },
             IOp::Havoc { entity, site } => Op::Havoc {
                 entity: ent(entity),
+                at: site.at.clone(),
+                via: site.via.clone(),
+            },
+            IOp::Ask {
+                provider,
+                row,
+                bind,
+                site,
+            } => Op::Ask {
+                provider: provider.clone(),
+                row: self.row(row),
+                bind: self.name(*bind),
                 at: site.at.clone(),
                 via: site.via.clone(),
             },
@@ -605,6 +673,19 @@ impl Render<'_> {
                 }
             }
             ICond::Matched(bind) => Cond::Matched(self.name(*bind)),
+            ICond::Elapsed { stamp, ms } => Cond::Elapsed {
+                stamp: self.render_name(stamp),
+                ms: *ms,
+            },
+            ICond::Outcome {
+                value,
+                negated,
+                outcomes,
+            } => Cond::Outcome {
+                value: self.render_name(value),
+                negated: *negated,
+                outcomes: outcomes.clone(),
+            },
             ICond::Cmp { left, op, right } => Cond::Cmp {
                 left: self.val(left),
                 op: *op,
@@ -630,12 +711,21 @@ fn nnf(cond: ICond, negated: bool) -> ICond {
             negated: n ^ negated,
             states,
         },
+        ICond::Outcome {
+            value,
+            negated: n,
+            outcomes,
+        } => ICond::Outcome {
+            value,
+            negated: n ^ negated,
+            outcomes,
+        },
         ICond::Matched(bind) if negated => ICond::Matched(bind).not(),
         ICond::Matched(bind) => ICond::Matched(bind),
         // A field of a read that found no row makes a comparison and its
         // flip both false, so a negation stays a negation.
-        cmp @ ICond::Cmp { .. } if negated => cmp.not(),
-        cmp @ ICond::Cmp { .. } => cmp,
+        cmp @ (ICond::Cmp { .. } | ICond::Elapsed { .. }) if negated => cmp.not(),
+        cmp @ (ICond::Cmp { .. } | ICond::Elapsed { .. }) => cmp,
         ICond::Not(inner) => nnf(*inner, !negated),
         ICond::And(items) => {
             let items = items.into_iter().map(|c| nnf(c, negated)).collect();

@@ -4,7 +4,8 @@
 //! (`@default`) and what the table and columns are called (`@map`, `@@map`).
 //! Everything else (`generator` options, `datasource`, `view`, `type`) is
 //! skipped, except the client generator's `output`, which tells the project
-//! loader where the generated client lives so it can leave it out.
+//! loader where the generated client lives so it can leave it out, and the
+//! datasource's `provider`, which says which database adapter applies.
 //!
 //! Prisma's own parser lives inside the `prisma-engines` monorepo, and `psl`
 //! on crates.io is the Public Suffix List, hence this small one.
@@ -24,6 +25,8 @@ pub struct Schema {
     pub models: Vec<ModelDef>,
     /// `output` of each `generator` block, as written.
     pub generator_outputs: Vec<String>,
+    /// `provider` of each `datasource` block, with its line.
+    pub datasource_providers: Vec<(String, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +57,15 @@ pub struct FieldDef {
     pub default: Option<String>,
     /// The column name: `@map("...")`, or the field name.
     pub column: String,
+    /// `@relation(fields: [...], references: [...])`: the foreign-key fields
+    /// of this model and the fields of `ty` they reference.
+    pub relation: Option<(Vec<String>, Vec<String>)>,
+    /// For a relation field, the scalar fields of this model it stores in
+    /// (`@relation(fields: [...])`): a write through the relation sets them.
+    pub relation_fields: Vec<String>,
+    /// `@updatedAt`: the client sets it to the clock on every create and
+    /// update that does not set it.
+    pub updated_at: bool,
 }
 
 impl Schema {
@@ -69,6 +81,32 @@ impl Schema {
 impl ModelDef {
     pub fn field(&self, name: &str) -> Option<&FieldDef> {
         self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// Single-field foreign keys, in schema order: the field (its position
+    /// is the foreign-key field's), the model it references and the
+    /// referenced field.
+    pub fn relations(&self) -> Vec<(&FieldDef, &str, &str)> {
+        let mut out = Vec::new();
+        for f in &self.fields {
+            if let Some((fields, refs)) = &f.relation
+                && let ([fk], [target]) = (fields.as_slice(), refs.as_slice())
+                && let Some(fk) = self.field(fk)
+            {
+                out.push((fk, f.ty.as_str(), target.as_str()));
+            }
+        }
+        out.sort_by_key(|(fk, ..)| (fk.at.line, fk.at.column));
+        out
+    }
+
+    /// The relation field (`seat Seat @relation(fields: [seatId], ...)`)
+    /// whose foreign key is `fk`.
+    pub fn relation_field(&self, fk: &str) -> Option<&str> {
+        self.fields.iter().find_map(|f| match &f.relation {
+            Some((fields, _)) if fields.len() == 1 && fields[0] == fk => Some(f.name.as_str()),
+            _ => None,
+        })
     }
 
     /// Fields that identify one row on their own: `@id` first, then `@unique`.
@@ -96,6 +134,7 @@ enum Block {
     Enum(EnumDef),
     Model(ModelDef),
     Generator,
+    Datasource,
     Other,
 }
 
@@ -104,6 +143,7 @@ pub fn parse(text: &str) -> Result<Schema, SchemaError> {
         enums: Vec::new(),
         models: Vec::new(),
         generator_outputs: Vec::new(),
+        datasource_providers: Vec::new(),
     };
     let mut open: Option<(Block, u32)> = None;
     for (index, raw) in text.lines().enumerate() {
@@ -141,6 +181,7 @@ pub fn parse(text: &str) -> Result<Schema, SchemaError> {
                     fields: Vec::new(),
                 }),
                 "generator" => Block::Generator,
+                "datasource" => Block::Datasource,
                 _ => Block::Other,
             };
             open = Some((block, line_no));
@@ -151,7 +192,7 @@ pub fn parse(text: &str) -> Result<Schema, SchemaError> {
                 match block {
                     Block::Enum(e) => schema.enums.push(e),
                     Block::Model(m) => schema.models.push(m),
-                    Block::Generator | Block::Other => {}
+                    Block::Generator | Block::Datasource | Block::Other => {}
                 }
             }
             continue;
@@ -180,6 +221,16 @@ pub fn parse(text: &str) -> Result<Schema, SchemaError> {
                     && let Some(output) = unquote(value.trim())
                 {
                     schema.generator_outputs.push(output);
+                }
+            }
+            Block::Datasource => {
+                let mut kv = trimmed.splitn(2, '=');
+                if let (Some(key), Some(value)) = (kv.next(), kv.next())
+                    && key.trim() == "provider"
+                {
+                    let value = value.trim();
+                    let provider = unquote(value).unwrap_or_else(|| value.to_owned());
+                    schema.datasource_providers.push((provider, line_no));
                 }
             }
             Block::Other => {}
@@ -223,12 +274,20 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
         unique: false,
         default: None,
         column: name.into(),
+        relation: None,
+        relation_fields: Vec::new(),
+        updated_at: false,
     };
     for (attr, args) in attributes(rest) {
         match attr {
             "id" => field.id = true,
             "unique" => field.unique = true,
             "default" => field.default = args.map(|a| a.trim().to_owned()),
+            "relation" => {
+                field.relation = args.and_then(relation_args);
+                field.relation_fields = args.map(relation_fields).unwrap_or_default();
+            }
+            "updatedAt" => field.updated_at = true,
             "map" => {
                 if let Some(column) = args.and_then(|a| unquote(a.trim())) {
                     field.column = column;
@@ -238,6 +297,44 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
         }
     }
     Ok(field)
+}
+
+/// The `fields` and `references` lists of a `@relation(...)`, when it has
+/// both.
+fn relation_args(args: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let list = |key: &str| -> Option<Vec<String>> {
+        let at = args.find(&format!("{key}:"))?;
+        let rest = &args[at + key.len() + 1..];
+        let open = rest.find('[')?;
+        let close = rest.find(']')?;
+        Some(
+            rest[open + 1..close]
+                .split(',')
+                .map(|f| f.trim().to_owned())
+                .filter(|f| !f.is_empty())
+                .collect(),
+        )
+    };
+    Some((list("fields")?, list("references")?))
+}
+
+/// The names in `fields: [a, b]` of a `@relation(...)`'s arguments.
+fn relation_fields(args: &str) -> Vec<String> {
+    let Some(start) = args.find("fields:") else {
+        return Vec::new();
+    };
+    let rest = &args[start + "fields:".len()..];
+    let (Some(open), Some(close)) = (rest.find('['), rest.find(']')) else {
+        return Vec::new();
+    };
+    if close < open {
+        return Vec::new();
+    }
+    rest[open + 1..close]
+        .split(',')
+        .map(|f| f.trim().to_owned())
+        .filter(|f| !f.is_empty())
+        .collect()
 }
 
 /// `@name` or `@name(args)` attributes on a field line, with balanced
@@ -369,6 +466,7 @@ model Order {
     fn reads_enums_models_and_the_attributes_that_matter() {
         let schema = parse(SCHEMA).unwrap();
         assert_eq!(schema.generator_outputs, ["../src/generated/prisma"]);
+        assert_eq!(schema.datasource_providers, [("postgresql".to_owned(), 8)]);
         let status = schema.enum_def("OrderStatus").unwrap();
         let values: Vec<_> = status.values.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(values, ["PENDING", "PAID"]);

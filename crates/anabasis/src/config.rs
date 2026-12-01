@@ -24,6 +24,12 @@ pub struct CheckConfig {
     /// The range of integers user promises' models use, both ends included
     /// (default `[-2, 2]`).
     pub values: Option<[i64; 2]>,
+    /// Rows of the entity in the model of a promise over two rows
+    /// (default 2).
+    pub rows: Option<u32>,
+    /// Let the checker treat the runs of a process, and the rows of a
+    /// model, as interchangeable (default true).
+    pub symmetry: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -41,6 +47,12 @@ pub struct TransactionConfig {
     /// name (`runTransaction`) or as `Class.method`.
     #[serde(default)]
     pub wrappers: Vec<String>,
+    /// Injected clients, by type name (`Db`), that send each call to the
+    /// transaction a wrapper keeps in async-local storage, and to the plain
+    /// client outside one. A wrapper whose callback takes no client is
+    /// ambient: calls through these clients inside it join its transaction.
+    #[serde(default)]
+    pub ambient: Vec<String>,
 }
 
 pub fn parse(text: &str) -> Result<Config, toml::de::Error> {

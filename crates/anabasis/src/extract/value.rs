@@ -16,12 +16,20 @@ use crate::project::FileId;
 pub enum Handle {
     Client,
     Tx(u32),
+    /// A configured ambient client: the transaction an ambient wrapper has
+    /// open where the client is used, else the client. Resolved on each use
+    /// (`Extractor::here`), as the proxy resolves it on each property read.
+    Ambient,
 }
 
 #[derive(Clone)]
 pub enum Value<'a> {
     /// Anything that is not a database handle, as far as the extractor knows.
     Unknown,
+    /// A lookup by a key the table lacks: `undefined`, or a member of
+    /// `Object.prototype` (`constructor`, `toString`), never one of the
+    /// table's values (`lookup`).
+    Missing,
     Undefined,
     Null,
     Bool(bool),
@@ -68,9 +76,116 @@ pub enum Value<'a> {
     Reaching(Rc<Vec<Value<'a>>>),
     /// The `Prisma` namespace of the generated client.
     PrismaNs,
+    /// A function of a known package that makes a random id (`uuid`'s `v7`).
+    IdGenerator,
+    /// What such a function returned: a value no other run can know.
+    RandomId,
     /// A dependency typed by a project interface or abstract class: the
     /// extractor cannot tell which implementation the container injects.
     Unresolved(Rc<Unresolved>),
+    /// An instant or a span of time, in milliseconds (only when a lease
+    /// names a time field).
+    Time(Rc<TimeLin>),
+}
+
+/// `now·clock + stamp·(a time field of a read) + k` milliseconds. `Date`
+/// objects and the numbers `getTime()` gives are the same thing here.
+#[derive(Clone, Debug)]
+pub struct TimeLin {
+    /// The coefficient of the clock.
+    pub now: i64,
+    /// When the clock was read (see `Extractor::clock`): `None` when two
+    /// readings were mixed.
+    pub epoch: Option<u64>,
+    /// A time field of a read and its coefficient.
+    pub stamp: Option<(Name, i64)>,
+    pub k: i64,
+    /// Arithmetic the extractor did not follow went into it.
+    pub lost: bool,
+    /// A `Date` object, not the number it stands for: `+` on it builds a
+    /// string.
+    pub date: bool,
+    /// May be `NaN`: a field that may hold no instant read through `?.`
+    /// with no `?? 0` (`undefined` in arithmetic), every comparison false.
+    pub nan: bool,
+}
+
+impl TimeLin {
+    /// `Date.now()`; `new Date()` is the same, as a `Date`.
+    pub fn clock(epoch: u64) -> TimeLin {
+        TimeLin {
+            now: 1,
+            epoch: Some(epoch),
+            ..TimeLin::constant(0)
+        }
+    }
+
+    /// A time field of a read: a `Date`.
+    pub fn stamp(name: Name) -> TimeLin {
+        TimeLin {
+            stamp: Some((name, 1)),
+            date: true,
+            ..TimeLin::constant(0)
+        }
+    }
+
+    pub fn constant(k: i64) -> TimeLin {
+        TimeLin {
+            now: 0,
+            epoch: None,
+            stamp: None,
+            k,
+            lost: false,
+            date: false,
+            nan: false,
+        }
+    }
+
+    /// The same instant as a number (`getTime()`, unary `+`).
+    pub fn number(&self) -> TimeLin {
+        TimeLin {
+            date: false,
+            ..self.clone()
+        }
+    }
+
+    pub fn lost() -> TimeLin {
+        TimeLin {
+            lost: true,
+            ..TimeLin::constant(0)
+        }
+    }
+
+    /// `self + sign·other`.
+    pub fn plus(&self, other: &TimeLin, sign: i64) -> TimeLin {
+        let epoch = match (self.now, other.now) {
+            (0, _) => other.epoch,
+            (_, 0) => self.epoch,
+            _ if self.epoch == other.epoch => self.epoch,
+            _ => None,
+        };
+        let (stamp, lost) = match (&self.stamp, &other.stamp) {
+            (None, None) => (None, false),
+            (Some(s), None) => (Some(s.clone()), false),
+            (None, Some((n, c))) => (Some((n.clone(), sign * c)), false),
+            (Some((a, ca)), Some((b, cb))) if a == b => {
+                let c = ca + sign * cb;
+                ((c != 0).then(|| (a.clone(), c)), false)
+            }
+            _ => (None, true),
+        };
+        // `+` with a `Date` concatenates strings.
+        let concat = sign == 1 && (self.date || other.date);
+        TimeLin {
+            now: self.now + sign * other.now,
+            epoch,
+            stamp,
+            k: self.k + sign * other.k,
+            lost: lost || concat || self.lost || other.lost,
+            date: false,
+            nan: self.nan || other.nan,
+        }
+    }
 }
 
 pub struct Unresolved {
@@ -195,7 +310,9 @@ impl<'a> Value<'a> {
     /// values of different paths.
     pub fn same(&self, other: &Value<'a>) -> bool {
         match (self, other) {
-            (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
+            (Value::Undefined, Value::Undefined)
+            | (Value::Null, Value::Null)
+            | (Value::Missing, Value::Missing) => true,
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Num(a), Value::Num(b)) => a == b,
             (Value::Str(a), Value::Str(b)) => a == b,

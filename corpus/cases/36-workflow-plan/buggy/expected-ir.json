@@ -1,0 +1,1182 @@
+{
+ "ir": 8,
+ "entities": [
+  {
+   "name": "Step",
+   "status": {
+    "field": "status",
+    "enum": "StepStatus",
+    "at": "prisma/schema.prisma:30:3"
+   },
+   "default": "PENDING",
+   "terminal": [
+    "DONE",
+    "FAILED"
+   ],
+   "generated": [
+    "id"
+   ],
+   "states": [
+    {
+     "name": "PENDING",
+     "at": "prisma/schema.prisma:18:3"
+    },
+    {
+     "name": "RUNNING",
+     "at": "prisma/schema.prisma:19:3"
+    },
+    {
+     "name": "DONE",
+     "at": "prisma/schema.prisma:20:3"
+    },
+    {
+     "name": "FAILED",
+     "at": "prisma/schema.prisma:21:3"
+    }
+   ],
+   "fields": [
+    {
+     "name": "dependentsCreated",
+     "at": "prisma/schema.prisma:35:3"
+    }
+   ]
+  }
+ ],
+ "processes": [
+  {
+   "id": "StepsController.startPlan",
+   "trigger": {
+    "kind": "http",
+    "route": "POST /plans/:planId"
+   },
+   "at": "src/steps/steps.controller.ts:14:3",
+   "body": [
+    {
+     "op": "create",
+     "entity": "Step",
+     "status": {
+      "default": true
+     },
+     "set": {
+      "dependentsCreated": 0
+     },
+     "at": "src/steps/steps.service.ts:12:12",
+     "via": [
+      "src/steps/steps.controller.ts:15:12"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "StepsController.claim",
+   "trigger": {
+    "kind": "http",
+    "route": "POST /steps/:id/claim"
+   },
+   "at": "src/steps/steps.controller.ts:21:3",
+   "body": [
+    {
+     "op": "write",
+     "entity": "Step",
+     "row": {
+      "id": "id"
+     },
+     "where": {
+      "in": [
+       "PENDING"
+      ]
+     },
+     "to": "RUNNING",
+     "on_no_match": "noop",
+     "at": "src/steps/steps.service.ts:16:29",
+     "via": [
+      "src/steps/steps.controller.ts:22:11"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "StepsController.finish",
+   "trigger": {
+    "kind": "http",
+    "route": "POST /steps/:id/finish"
+   },
+   "at": "src/steps/steps.controller.ts:28:3",
+   "body": [
+    {
+     "op": "transaction",
+     "isolation": "read_committed",
+     "at": "src/steps/steps.service.ts:27:12",
+     "via": [
+      "src/steps/steps.controller.ts:29:11"
+     ],
+     "body": [
+      {
+       "op": "if",
+       "cond": "opaque",
+       "at": "src/steps/steps.service.ts:29:22",
+       "via": [
+        "src/steps/steps.controller.ts:29:11"
+       ],
+       "then": [
+        {
+         "op": "if",
+         "cond": "opaque",
+         "at": "src/steps/steps.service.ts:32:20",
+         "via": [
+          "src/steps/steps.controller.ts:29:11"
+         ],
+         "then": [
+          {
+           "op": "write",
+           "entity": "Step",
+           "row": {
+            "id": "id"
+           },
+           "where": {
+            "in": [
+             "RUNNING"
+            ]
+           },
+           "set": {
+            "dependentsCreated": 1
+           },
+           "on_no_match": "noop",
+           "bind": "count",
+           "at": "src/steps/steps.service.ts:33:31",
+           "via": [
+            "src/steps/steps.controller.ts:29:11"
+           ],
+           "to": "DONE"
+          },
+          {
+           "op": "if",
+           "cond": {
+            "not": {
+             "matched": "count"
+            }
+           },
+           "at": "src/steps/steps.service.ts:37:7",
+           "via": [
+            "src/steps/steps.controller.ts:29:11"
+           ],
+           "then": [
+            {
+             "op": "throw",
+             "at": "src/steps/steps.service.ts:38:9",
+             "via": [
+              "src/steps/steps.controller.ts:29:11"
+             ]
+            }
+           ]
+          },
+          {
+           "op": "create",
+           "entity": "Step",
+           "status": {
+            "default": true
+           },
+           "set": {
+            "dependentsCreated": 0
+           },
+           "at": "src/steps/steps.service.ts:41:15",
+           "via": [
+            "src/steps/steps.controller.ts:29:11"
+           ]
+          }
+         ],
+         "else": [
+          {
+           "op": "if",
+           "cond": "opaque",
+           "at": "src/steps/steps.service.ts:32:20",
+           "via": [
+            "src/steps/steps.controller.ts:29:11"
+           ],
+           "then": [
+            {
+             "op": "write",
+             "entity": "Step",
+             "row": {
+              "id": "id"
+             },
+             "where": {
+              "in": [
+               "RUNNING"
+              ]
+             },
+             "set": {
+              "dependentsCreated": 2
+             },
+             "on_no_match": "noop",
+             "bind": "count#2",
+             "at": "src/steps/steps.service.ts:33:31",
+             "via": [
+              "src/steps/steps.controller.ts:29:11"
+             ],
+             "to": "DONE"
+            },
+            {
+             "op": "if",
+             "cond": {
+              "not": {
+               "matched": "count#2"
+              }
+             },
+             "at": "src/steps/steps.service.ts:37:7",
+             "via": [
+              "src/steps/steps.controller.ts:29:11"
+             ],
+             "then": [
+              {
+               "op": "throw",
+               "at": "src/steps/steps.service.ts:38:9",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ]
+              }
+             ]
+            },
+            {
+             "op": "create",
+             "entity": "Step",
+             "status": {
+              "default": true
+             },
+             "set": {
+              "dependentsCreated": 0
+             },
+             "at": "src/steps/steps.service.ts:41:15",
+             "via": [
+              "src/steps/steps.controller.ts:29:11"
+             ]
+            },
+            {
+             "op": "create",
+             "entity": "Step",
+             "status": {
+              "default": true
+             },
+             "set": {
+              "dependentsCreated": 0
+             },
+             "at": "src/steps/steps.service.ts:41:15",
+             "via": [
+              "src/steps/steps.controller.ts:29:11"
+             ]
+            }
+           ],
+           "else": [
+            {
+             "op": "if",
+             "cond": "opaque",
+             "at": "src/steps/steps.service.ts:32:20",
+             "via": [
+              "src/steps/steps.controller.ts:29:11"
+             ],
+             "then": [
+              {
+               "op": "write",
+               "entity": "Step",
+               "row": {
+                "id": "id"
+               },
+               "where": {
+                "in": [
+                 "RUNNING"
+                ]
+               },
+               "set": {
+                "dependentsCreated": 0
+               },
+               "on_no_match": "noop",
+               "bind": "count#3",
+               "at": "src/steps/steps.service.ts:33:31",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ],
+               "to": "DONE"
+              },
+              {
+               "op": "if",
+               "cond": {
+                "not": {
+                 "matched": "count#3"
+                }
+               },
+               "at": "src/steps/steps.service.ts:37:7",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ],
+               "then": [
+                {
+                 "op": "throw",
+                 "at": "src/steps/steps.service.ts:38:9",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ]
+                }
+               ]
+              }
+             ],
+             "else": [
+              {
+               "op": "write",
+               "entity": "Step",
+               "row": {
+                "id": "id"
+               },
+               "where": {
+                "in": [
+                 "RUNNING"
+                ]
+               },
+               "set": {
+                "dependentsCreated": 0
+               },
+               "on_no_match": "noop",
+               "bind": "count#4",
+               "at": "src/steps/steps.service.ts:33:31",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ],
+               "to": "DONE"
+              },
+              {
+               "op": "if",
+               "cond": {
+                "not": {
+                 "matched": "count#4"
+                }
+               },
+               "at": "src/steps/steps.service.ts:37:7",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ],
+               "then": [
+                {
+                 "op": "throw",
+                 "at": "src/steps/steps.service.ts:38:9",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ]
+                }
+               ]
+              }
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ],
+       "else": [
+        {
+         "op": "if",
+         "cond": "opaque",
+         "at": "src/steps/steps.service.ts:29:22",
+         "via": [
+          "src/steps/steps.controller.ts:29:11"
+         ],
+         "then": [
+          {
+           "op": "if",
+           "cond": "opaque",
+           "at": "src/steps/steps.service.ts:32:20",
+           "via": [
+            "src/steps/steps.controller.ts:29:11"
+           ],
+           "then": [
+            {
+             "op": "write",
+             "entity": "Step",
+             "row": {
+              "id": "id"
+             },
+             "where": {
+              "in": [
+               "RUNNING"
+              ]
+             },
+             "set": {
+              "dependentsCreated": 1
+             },
+             "on_no_match": "noop",
+             "bind": "count#5",
+             "at": "src/steps/steps.service.ts:33:31",
+             "via": [
+              "src/steps/steps.controller.ts:29:11"
+             ],
+             "to": "FAILED"
+            },
+            {
+             "op": "if",
+             "cond": {
+              "not": {
+               "matched": "count#5"
+              }
+             },
+             "at": "src/steps/steps.service.ts:37:7",
+             "via": [
+              "src/steps/steps.controller.ts:29:11"
+             ],
+             "then": [
+              {
+               "op": "throw",
+               "at": "src/steps/steps.service.ts:38:9",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ]
+              }
+             ]
+            },
+            {
+             "op": "create",
+             "entity": "Step",
+             "status": {
+              "default": true
+             },
+             "set": {
+              "dependentsCreated": 0
+             },
+             "at": "src/steps/steps.service.ts:41:15",
+             "via": [
+              "src/steps/steps.controller.ts:29:11"
+             ]
+            }
+           ],
+           "else": [
+            {
+             "op": "if",
+             "cond": "opaque",
+             "at": "src/steps/steps.service.ts:32:20",
+             "via": [
+              "src/steps/steps.controller.ts:29:11"
+             ],
+             "then": [
+              {
+               "op": "write",
+               "entity": "Step",
+               "row": {
+                "id": "id"
+               },
+               "where": {
+                "in": [
+                 "RUNNING"
+                ]
+               },
+               "set": {
+                "dependentsCreated": 2
+               },
+               "on_no_match": "noop",
+               "bind": "count#6",
+               "at": "src/steps/steps.service.ts:33:31",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ],
+               "to": "FAILED"
+              },
+              {
+               "op": "if",
+               "cond": {
+                "not": {
+                 "matched": "count#6"
+                }
+               },
+               "at": "src/steps/steps.service.ts:37:7",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ],
+               "then": [
+                {
+                 "op": "throw",
+                 "at": "src/steps/steps.service.ts:38:9",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ]
+                }
+               ]
+              },
+              {
+               "op": "create",
+               "entity": "Step",
+               "status": {
+                "default": true
+               },
+               "set": {
+                "dependentsCreated": 0
+               },
+               "at": "src/steps/steps.service.ts:41:15",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ]
+              },
+              {
+               "op": "create",
+               "entity": "Step",
+               "status": {
+                "default": true
+               },
+               "set": {
+                "dependentsCreated": 0
+               },
+               "at": "src/steps/steps.service.ts:41:15",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ]
+              }
+             ],
+             "else": [
+              {
+               "op": "if",
+               "cond": "opaque",
+               "at": "src/steps/steps.service.ts:32:20",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ],
+               "then": [
+                {
+                 "op": "write",
+                 "entity": "Step",
+                 "row": {
+                  "id": "id"
+                 },
+                 "where": {
+                  "in": [
+                   "RUNNING"
+                  ]
+                 },
+                 "set": {
+                  "dependentsCreated": 0
+                 },
+                 "on_no_match": "noop",
+                 "bind": "count#7",
+                 "at": "src/steps/steps.service.ts:33:31",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ],
+                 "to": "FAILED"
+                },
+                {
+                 "op": "if",
+                 "cond": {
+                  "not": {
+                   "matched": "count#7"
+                  }
+                 },
+                 "at": "src/steps/steps.service.ts:37:7",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ],
+                 "then": [
+                  {
+                   "op": "throw",
+                   "at": "src/steps/steps.service.ts:38:9",
+                   "via": [
+                    "src/steps/steps.controller.ts:29:11"
+                   ]
+                  }
+                 ]
+                }
+               ],
+               "else": [
+                {
+                 "op": "write",
+                 "entity": "Step",
+                 "row": {
+                  "id": "id"
+                 },
+                 "where": {
+                  "in": [
+                   "RUNNING"
+                  ]
+                 },
+                 "set": {
+                  "dependentsCreated": 0
+                 },
+                 "on_no_match": "noop",
+                 "bind": "count#8",
+                 "at": "src/steps/steps.service.ts:33:31",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ],
+                 "to": "FAILED"
+                },
+                {
+                 "op": "if",
+                 "cond": {
+                  "not": {
+                   "matched": "count#8"
+                  }
+                 },
+                 "at": "src/steps/steps.service.ts:37:7",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ],
+                 "then": [
+                  {
+                   "op": "throw",
+                   "at": "src/steps/steps.service.ts:38:9",
+                   "via": [
+                    "src/steps/steps.controller.ts:29:11"
+                   ]
+                  }
+                 ]
+                }
+               ]
+              }
+             ]
+            }
+           ]
+          }
+         ],
+         "else": [
+          {
+           "op": "if",
+           "cond": "opaque",
+           "at": "src/steps/steps.service.ts:29:22",
+           "via": [
+            "src/steps/steps.controller.ts:29:11"
+           ],
+           "then": [
+            {
+             "op": "if",
+             "cond": "opaque",
+             "at": "src/steps/steps.service.ts:32:20",
+             "via": [
+              "src/steps/steps.controller.ts:29:11"
+             ],
+             "then": [
+              {
+               "op": "write",
+               "entity": "Step",
+               "row": {
+                "id": "id"
+               },
+               "where": {
+                "in": [
+                 "RUNNING"
+                ]
+               },
+               "set": {
+                "dependentsCreated": 1
+               },
+               "on_no_match": "noop",
+               "bind": "count#9",
+               "at": "src/steps/steps.service.ts:33:31",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ],
+               "to": "PENDING"
+              },
+              {
+               "op": "if",
+               "cond": {
+                "not": {
+                 "matched": "count#9"
+                }
+               },
+               "at": "src/steps/steps.service.ts:37:7",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ],
+               "then": [
+                {
+                 "op": "throw",
+                 "at": "src/steps/steps.service.ts:38:9",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ]
+                }
+               ]
+              },
+              {
+               "op": "create",
+               "entity": "Step",
+               "status": {
+                "default": true
+               },
+               "set": {
+                "dependentsCreated": 0
+               },
+               "at": "src/steps/steps.service.ts:41:15",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ]
+              }
+             ],
+             "else": [
+              {
+               "op": "if",
+               "cond": "opaque",
+               "at": "src/steps/steps.service.ts:32:20",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ],
+               "then": [
+                {
+                 "op": "write",
+                 "entity": "Step",
+                 "row": {
+                  "id": "id"
+                 },
+                 "where": {
+                  "in": [
+                   "RUNNING"
+                  ]
+                 },
+                 "set": {
+                  "dependentsCreated": 2
+                 },
+                 "on_no_match": "noop",
+                 "bind": "count#10",
+                 "at": "src/steps/steps.service.ts:33:31",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ],
+                 "to": "PENDING"
+                },
+                {
+                 "op": "if",
+                 "cond": {
+                  "not": {
+                   "matched": "count#10"
+                  }
+                 },
+                 "at": "src/steps/steps.service.ts:37:7",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ],
+                 "then": [
+                  {
+                   "op": "throw",
+                   "at": "src/steps/steps.service.ts:38:9",
+                   "via": [
+                    "src/steps/steps.controller.ts:29:11"
+                   ]
+                  }
+                 ]
+                },
+                {
+                 "op": "create",
+                 "entity": "Step",
+                 "status": {
+                  "default": true
+                 },
+                 "set": {
+                  "dependentsCreated": 0
+                 },
+                 "at": "src/steps/steps.service.ts:41:15",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ]
+                },
+                {
+                 "op": "create",
+                 "entity": "Step",
+                 "status": {
+                  "default": true
+                 },
+                 "set": {
+                  "dependentsCreated": 0
+                 },
+                 "at": "src/steps/steps.service.ts:41:15",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ]
+                }
+               ],
+               "else": [
+                {
+                 "op": "if",
+                 "cond": "opaque",
+                 "at": "src/steps/steps.service.ts:32:20",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ],
+                 "then": [
+                  {
+                   "op": "write",
+                   "entity": "Step",
+                   "row": {
+                    "id": "id"
+                   },
+                   "where": {
+                    "in": [
+                     "RUNNING"
+                    ]
+                   },
+                   "set": {
+                    "dependentsCreated": 0
+                   },
+                   "on_no_match": "noop",
+                   "bind": "count#11",
+                   "at": "src/steps/steps.service.ts:33:31",
+                   "via": [
+                    "src/steps/steps.controller.ts:29:11"
+                   ],
+                   "to": "PENDING"
+                  },
+                  {
+                   "op": "if",
+                   "cond": {
+                    "not": {
+                     "matched": "count#11"
+                    }
+                   },
+                   "at": "src/steps/steps.service.ts:37:7",
+                   "via": [
+                    "src/steps/steps.controller.ts:29:11"
+                   ],
+                   "then": [
+                    {
+                     "op": "throw",
+                     "at": "src/steps/steps.service.ts:38:9",
+                     "via": [
+                      "src/steps/steps.controller.ts:29:11"
+                     ]
+                    }
+                   ]
+                  }
+                 ],
+                 "else": [
+                  {
+                   "op": "write",
+                   "entity": "Step",
+                   "row": {
+                    "id": "id"
+                   },
+                   "where": {
+                    "in": [
+                     "RUNNING"
+                    ]
+                   },
+                   "set": {
+                    "dependentsCreated": 0
+                   },
+                   "on_no_match": "noop",
+                   "bind": "count#12",
+                   "at": "src/steps/steps.service.ts:33:31",
+                   "via": [
+                    "src/steps/steps.controller.ts:29:11"
+                   ],
+                   "to": "PENDING"
+                  },
+                  {
+                   "op": "if",
+                   "cond": {
+                    "not": {
+                     "matched": "count#12"
+                    }
+                   },
+                   "at": "src/steps/steps.service.ts:37:7",
+                   "via": [
+                    "src/steps/steps.controller.ts:29:11"
+                   ],
+                   "then": [
+                    {
+                     "op": "throw",
+                     "at": "src/steps/steps.service.ts:38:9",
+                     "via": [
+                      "src/steps/steps.controller.ts:29:11"
+                     ]
+                    }
+                   ]
+                  }
+                 ]
+                }
+               ]
+              }
+             ]
+            }
+           ],
+           "else": [
+            {
+             "op": "if",
+             "cond": "opaque",
+             "at": "src/steps/steps.service.ts:32:20",
+             "via": [
+              "src/steps/steps.controller.ts:29:11"
+             ],
+             "then": [
+              {
+               "op": "write",
+               "entity": "Step",
+               "row": {
+                "id": "id"
+               },
+               "where": {
+                "in": [
+                 "RUNNING"
+                ]
+               },
+               "set": {
+                "dependentsCreated": 1
+               },
+               "on_no_match": "noop",
+               "bind": "count#13",
+               "at": "src/steps/steps.service.ts:33:31",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ]
+              },
+              {
+               "op": "if",
+               "cond": {
+                "not": {
+                 "matched": "count#13"
+                }
+               },
+               "at": "src/steps/steps.service.ts:37:7",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ],
+               "then": [
+                {
+                 "op": "throw",
+                 "at": "src/steps/steps.service.ts:38:9",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ]
+                }
+               ]
+              },
+              {
+               "op": "create",
+               "entity": "Step",
+               "status": {
+                "default": true
+               },
+               "set": {
+                "dependentsCreated": 0
+               },
+               "at": "src/steps/steps.service.ts:41:15",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ]
+              }
+             ],
+             "else": [
+              {
+               "op": "if",
+               "cond": "opaque",
+               "at": "src/steps/steps.service.ts:32:20",
+               "via": [
+                "src/steps/steps.controller.ts:29:11"
+               ],
+               "then": [
+                {
+                 "op": "write",
+                 "entity": "Step",
+                 "row": {
+                  "id": "id"
+                 },
+                 "where": {
+                  "in": [
+                   "RUNNING"
+                  ]
+                 },
+                 "set": {
+                  "dependentsCreated": 2
+                 },
+                 "on_no_match": "noop",
+                 "bind": "count#14",
+                 "at": "src/steps/steps.service.ts:33:31",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ]
+                },
+                {
+                 "op": "if",
+                 "cond": {
+                  "not": {
+                   "matched": "count#14"
+                  }
+                 },
+                 "at": "src/steps/steps.service.ts:37:7",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ],
+                 "then": [
+                  {
+                   "op": "throw",
+                   "at": "src/steps/steps.service.ts:38:9",
+                   "via": [
+                    "src/steps/steps.controller.ts:29:11"
+                   ]
+                  }
+                 ]
+                },
+                {
+                 "op": "create",
+                 "entity": "Step",
+                 "status": {
+                  "default": true
+                 },
+                 "set": {
+                  "dependentsCreated": 0
+                 },
+                 "at": "src/steps/steps.service.ts:41:15",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ]
+                },
+                {
+                 "op": "create",
+                 "entity": "Step",
+                 "status": {
+                  "default": true
+                 },
+                 "set": {
+                  "dependentsCreated": 0
+                 },
+                 "at": "src/steps/steps.service.ts:41:15",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ]
+                }
+               ],
+               "else": [
+                {
+                 "op": "if",
+                 "cond": "opaque",
+                 "at": "src/steps/steps.service.ts:32:20",
+                 "via": [
+                  "src/steps/steps.controller.ts:29:11"
+                 ],
+                 "then": [
+                  {
+                   "op": "write",
+                   "entity": "Step",
+                   "row": {
+                    "id": "id"
+                   },
+                   "where": {
+                    "in": [
+                     "RUNNING"
+                    ]
+                   },
+                   "set": {
+                    "dependentsCreated": 0
+                   },
+                   "on_no_match": "noop",
+                   "bind": "count#15",
+                   "at": "src/steps/steps.service.ts:33:31",
+                   "via": [
+                    "src/steps/steps.controller.ts:29:11"
+                   ]
+                  },
+                  {
+                   "op": "if",
+                   "cond": {
+                    "not": {
+                     "matched": "count#15"
+                    }
+                   },
+                   "at": "src/steps/steps.service.ts:37:7",
+                   "via": [
+                    "src/steps/steps.controller.ts:29:11"
+                   ],
+                   "then": [
+                    {
+                     "op": "throw",
+                     "at": "src/steps/steps.service.ts:38:9",
+                     "via": [
+                      "src/steps/steps.controller.ts:29:11"
+                     ]
+                    }
+                   ]
+                  }
+                 ],
+                 "else": [
+                  {
+                   "op": "write",
+                   "entity": "Step",
+                   "row": {
+                    "id": "id"
+                   },
+                   "where": {
+                    "in": [
+                     "RUNNING"
+                    ]
+                   },
+                   "set": {
+                    "dependentsCreated": 0
+                   },
+                   "on_no_match": "noop",
+                   "bind": "count#16",
+                   "at": "src/steps/steps.service.ts:33:31",
+                   "via": [
+                    "src/steps/steps.controller.ts:29:11"
+                   ]
+                  },
+                  {
+                   "op": "if",
+                   "cond": {
+                    "not": {
+                     "matched": "count#16"
+                    }
+                   },
+                   "at": "src/steps/steps.service.ts:37:7",
+                   "via": [
+                    "src/steps/steps.controller.ts:29:11"
+                   ],
+                   "then": [
+                    {
+                     "op": "throw",
+                     "at": "src/steps/steps.service.ts:38:9",
+                     "via": [
+                      "src/steps/steps.controller.ts:29:11"
+                     ]
+                    }
+                   ]
+                  }
+                 ]
+                }
+               ]
+              }
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "transition_tables": [],
+ "promises": [
+  {
+   "name": "no-dependents-before-done",
+   "entity": "Step",
+   "at": "anabasis.promises.ts:8:1",
+   "holds": {
+    "or": [
+     {
+      "cmp": [
+       {
+        "field": "status"
+       },
+       "=",
+       "DONE"
+      ]
+     },
+     {
+      "cmp": [
+       {
+        "field": "dependentsCreated"
+       },
+       "=",
+       0
+      ]
+     }
+    ]
+   }
+  }
+ ],
+ "uncovered": []
+}

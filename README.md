@@ -95,6 +95,7 @@ anabasis check examples/quickstart
 <!-- quickstart: output -->
 ```text
 Invoice (4 processes, 2 concurrent runs each; 5 states, 6 everystate runs, 0.2 s)
+  states: 1 row(s), 2 runs each, symmetry on; local states per run, largest first: InvoicesController.issue (16), InvoicesController.pay (16), InvoicesController.void (16)
   terminal-is-final         violated
     src/invoices/invoices.service.ts:27:24  VOID -> PAID
       how VOID -> PAID happens:
@@ -135,6 +136,7 @@ anabasis check examples/quickstart
 <!-- quickstart: output -->
 ```text
 Invoice (4 processes, 2 concurrent runs each; 5 states, 5 everystate runs, 0.1 s)
+  states: 1 row(s), 2 runs each, symmetry on; local states per run, largest first: InvoicesController.issue (16), InvoicesController.pay (16), InvoicesController.void (16)
   terminal-is-final         holds
   transition-is-guarded     holds
   no-stale-transition       holds
@@ -189,11 +191,25 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
   not, names the step, the statement's file:line and what the model allowed
   there ([how, and what it cannot see](docs/model.md#trace-conformance)).
   Every corpus scenario's trace conforms to its own twin's models in CI.
+- **v1.0, stable formats and SARIF**: done. Every JSON document carries its
+  format's version, with a written rule for when it goes up
+  ([`docs/formats.md`](docs/formats.md)) and a [`CHANGELOG.md`](CHANGELOG.md);
+  `check --format sarif` puts each violation on its TypeScript line in
+  GitHub code scanning, counterexample included.
 - **v1.0, distribution**: in review. Prebuilt binaries per platform on
   GitHub Releases, `cargo install anabasis`, an npm package that brings the
   binary and a pinned everystate, and a GitHub Action
   ([what ends it](docs/roadmap.md#distribution-and-the-action-15-16-17)).
   Nothing is published yet.
+- **v0.6, first contact with real code**: in review. On four public NestJS +
+  Prisma backends ([the field report](docs/field-report.md)) extraction
+  takes under 0.1 s, but no entity's check finishes in 120 s: 93% of the
+  processes in the slices are code the extractor does not follow (havoc).
+  A diagnostic without those processes finds real bugs at 39 writes (mostly
+  check-then-act races); 27.8% of the writes it flags are false alarms, one
+  of them made by the abstraction, the rest code doing on purpose (or
+  harmlessly) what a built-in promise forbids. What to fix first is in the
+  report's issues.
 
 What comes after is in [`docs/roadmap.md`](docs/roadmap.md).
 
@@ -230,10 +246,13 @@ jobs:
 anabasis init path/to/project                       # anabasis.d.ts, anabasis.trace.ts and a starter anabasis.promises.ts
 anabasis check path/to/project                      # every promise, with counterexamples
 anabasis check path/to/project --format json        # the same, every counterexample included
+anabasis check path/to/project --format sarif       # SARIF 2.1.0, for GitHub code scanning
 anabasis check path/to/project --out models/        # keep the generated .tla and .cfg
 anabasis check path/to/project --checker tlc        # TLC instead of everystate
 anabasis check path/to/project --changed origin/main # only entities this branch changed
 anabasis check path/to/project --changed HEAD        # only entities uncommitted edits changed
+anabasis check path/to/project --entity Order       # only this entity (repeat for more)
+anabasis check path/to/project --update-baseline     # accept today's findings: CI fails only on new ones
 anabasis watch path/to/project                      # check, then again on every save
 anabasis conform path/to/project trace.jsonl        # every run a test recorded is a behaviour of the models
 anabasis extract path/to/project                    # the IR, as JSON
@@ -241,7 +260,7 @@ anabasis extract path/to/project --format mermaid   # a state diagram per entity
 ```
 
 The project directory holds `prisma/schema.prisma` and `anabasis.toml`
-(terminal statuses, transaction wrappers, `[check] instances`, `[check]
+(terminal statuses, transaction wrappers and ambient clients, `[check] instances`, `[check]
 values`; see any corpus project), and optionally `anabasis.promises.ts`:
 
 ```ts
@@ -255,6 +274,25 @@ promise<Wallet>('closed-wallet-is-empty', (w) => w.status !== WalletStatus.CLOSE
 
 A promise compares the row's status and `Int` fields with each other or with
 literals, joined by `&&`, `||` and `!`; anything else is an error at its line.
+`lease<Job>('job-lease', (j) => j.leasedAt, LEASE_MS)` declares a lease on a
+`DateTime` field: a run that writes the clock there takes the row over only
+once the lease another run holds ran out (`job-lease/after-expiry`), and a
+run whose lease was taken over writes the row no more (`job-lease/fenced`),
+checked on an abstract clock ([how](docs/model.md#leases)).
+
+
+A provider, a queue or a webhook has no code to read, so by default what it
+says can be anything, any number of times. The same file can declare one,
+what the code hears from it, and what it can be trusted to say
+([how it is modeled](docs/model.md#providers-and-declared-assumptions)):
+
+```ts
+const gateway = provider<Payment, 'PAID' | 'FAILED'>('gateway', ['PAID', 'FAILED']);
+answers(gateway, GatewayClient.prototype.charge, (paymentId) => ({ id: paymentId }));
+callback(gateway, GatewayWebhookController.prototype.handle, (e) => ({ row: { id: e.paymentId }, outcome: e.status }));
+assume(gateway, 'honest'); // it says only what it did: FAILED only for a card it never charges
+promise<Payment>('no-credit-back-for-a-charged-card', (p) => gateway(p) !== 'PAID' || p.creditReturned === 0);
+```
 Include the file and `anabasis.d.ts` (from `anabasis init`) in your
 `tsconfig`, so a renamed field fails `tsc`. `check` exits 0 when every promise holds and 1 when one is violated;
 with `--changed` that is about the entities it checked (the branch's changes
@@ -262,6 +300,12 @@ against where it left `origin/main`, uncommitted ones included), so CI needs
 that commit in its clone (`fetch-depth: 0`). On `main` itself, after a merge,
 `--changed origin/main` compares a commit with itself and checks nothing: run
 the full `check` there.
+A project adopting anabasis with findings it cannot fix at once accepts them
+with `--update-baseline`, which writes `anabasis.baseline.toml`: from then
+on `check` exits 1 only on a finding the file does not list, and the report
+marks each finding known or new. Entries name a finding without its line
+(promise, entity, file, function, transition), so moving code keeps it
+known ([format](docs/formats.md#the-baseline-of-known-findings)).
 It needs [everystate](https://github.com/mattzcarey/everystate)
 (`npm install -g everystate@0.4.4`, or `ANABASIS_EVERYSTATE`); `--checker tlc`
 needs Java and `ANABASIS_TLC_JAR` pointing at `tla2tools.jar`.
@@ -330,7 +374,10 @@ corpus/           the acceptance corpus (TypeScript, pnpm workspace)
 examples/         the sample backend the quickstart runs on
 docs/plan.md      scope, stack, milestones, risks, decisions
 docs/roadmap.md   the phases after M4, in order, with what ends each one
+docs/field-report.md  anabasis on four public backends, every finding triaged (docs/field-test/ reruns it)
 docs/ir.md        the intermediate representation
+docs/formats.md   the output formats, their versions, and the SARIF mapping
+CHANGELOG.md      what changed, milestone by milestone
 docs/model.md     the TLA+ model built from it, and why it keeps the contract
 ```
 
