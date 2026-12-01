@@ -311,13 +311,33 @@ pub fn render(report: &Report, root: &Root) -> Value {
     // Two violations of one name (two writes in one function) get the
     // fingerprint of their name and their rank in source order, so code
     // scanning never folds a new alert into a known one.
+    // The order is by line and column as numbers, as the baseline's: the
+    // report orders writes by their `file:line:column` text, where 100
+    // comes before 99.
+    let mut order: Vec<(String, String, u64, u64, usize)> = results
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| {
+            let name = r["partialFingerprints"][FINGERPRINT].as_str()?.to_owned();
+            let place = &r["locations"][0]["physicalLocation"];
+            Some((
+                name,
+                place["artifactLocation"]["uri"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+                place["region"]["startLine"].as_u64().unwrap_or(0),
+                place["region"]["startColumn"].as_u64().unwrap_or(0),
+                i,
+            ))
+        })
+        .collect();
+    order.sort();
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for r in &mut results {
-        if let Some(Value::String(name)) = r["partialFingerprints"].get_mut(FINGERPRINT) {
-            let n = seen.entry(name.clone()).or_default();
-            *n += 1;
-            let _ = write!(name, ":{n}");
-        }
+    for (name, .., i) in order {
+        let n = seen.entry(name.clone()).or_default();
+        *n += 1;
+        results[i]["partialFingerprints"][FINGERPRINT] = json!(format!("{name}:{n}"));
     }
     for u in &report.uncovered {
         results.push(json!({

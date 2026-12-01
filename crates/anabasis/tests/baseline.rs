@@ -709,3 +709,55 @@ fn nested_functions_are_named_by_the_chain() {
         .collect();
     assert_eq!(entries(&baseline), renamed);
 }
+
+/// SARIF ranks two results of one name by line and column as numbers: a
+/// new write past column 99 does not take the known one's fingerprint (by
+/// text, `21:108` sorts before `21:29`).
+#[test]
+fn sarif_ranks_by_position_as_numbers() {
+    let (_dir, app) = twin("rank", "02-order-ship-cancel", "buggy");
+    let write = "tx.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } })";
+    // The known write at column 29, alone first, then a twin at column 108.
+    edit(
+        &app.join(SERVICE),
+        &format!("      return {write};"),
+        &format!("      return id.length > 0 ? {write} : null;"),
+    );
+    update(&app);
+    let known_fingerprints = |app: &Path| -> Vec<String> {
+        let out = anabasis(app, &["--format", "sarif"]);
+        let log: Value = serde_json::from_slice(&out.stdout).expect("SARIF is JSON");
+        let mut f: Vec<String> = log["runs"][0]["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .filter(|r| r["baselineState"] == "unchanged")
+            .map(|r| {
+                r["partialFingerprints"]["anabasisFinding/v1"]
+                    .as_str()
+                    .expect("a fingerprint")
+                    .to_owned()
+            })
+            .collect();
+        f.sort();
+        f
+    };
+    let before = known_fingerprints(&app);
+    edit(
+        &app.join(SERVICE),
+        &format!("      return id.length > 0 ? {write} : null;"),
+        &format!("      return id.length > 0 ? {write} : {write};"),
+    );
+    let (json, code) = report(&app, &[]);
+    assert_eq!(code, 1);
+    let fresh = new(&json);
+    assert!(
+        fresh.iter().any(|m| m.contains("terminal-is-final")),
+        "the twin breaks terminal-is-final too: {fresh:?}"
+    );
+    assert!(
+        fresh.iter().all(|m| m.contains(&format!("{SERVICE}:21:1"))),
+        "only the write at column 1xx is new: {fresh:?}"
+    );
+    assert_eq!(known_fingerprints(&app), before);
+}
