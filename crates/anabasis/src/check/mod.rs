@@ -10,6 +10,7 @@ mod related;
 pub mod report;
 pub(crate) mod run;
 pub mod sarif;
+mod scope;
 pub(crate) mod tla;
 mod value;
 
@@ -23,6 +24,7 @@ use miette::{Report as Error, miette};
 
 pub use report::{EntityReport, Finding, Promise, Report, UserReport, Verdict};
 pub use run::Checker;
+pub use scope::{Pattern, Scope, TriggerKind};
 
 use crate::ir::{Entity, Ir, Key, KeyPart, Lock, Op, UserPromise};
 use model::Target;
@@ -92,6 +94,8 @@ pub struct Options {
     /// interchangeable.
     pub symmetry: bool,
     pub budget: Budget,
+    /// The entry points the check is about (`[scope]` in `anabasis.toml`).
+    pub scope: Scope,
     /// Where to keep the generated `.tla` and `.cfg`; a temporary directory
     /// that is removed afterwards when `None`.
     pub out: Option<PathBuf>,
@@ -145,6 +149,9 @@ pub struct Slice {
     /// The budget's limits (seconds, total, states): a model over one budget
     /// may fit another, or a pass under one may be over another.
     budget: (u64, u64, u64),
+    /// With a declared scope: the processes it left out that this slice
+    /// would otherwise keep, which the report names. `None` with no scope.
+    excluded: Option<Vec<report::Excluded>>,
 }
 
 impl Slice {
@@ -197,24 +204,38 @@ impl Slice {
     pub fn rows(&self) -> u32 {
         self.rows
     }
+
+    /// With a declared scope: the processes out of it that the slice would
+    /// otherwise keep. `None` with no scope.
+    pub fn excluded(&self) -> Option<&[report::Excluded]> {
+        self.excluded.as_deref()
+    }
 }
 
 /// The slice of every entity with a status (in the IR's order), then of
 /// every user promise (in the promises file's order), with the default
 /// row bound and symmetry.
 pub fn slices(ir: &Ir, instances: u32, values: (i64, i64)) -> Vec<Slice> {
-    slices_with(ir, instances, values, DEFAULT_ROWS, DEFAULT_SYMMETRY)
+    slices_with(
+        ir,
+        instances,
+        values,
+        DEFAULT_ROWS,
+        DEFAULT_SYMMETRY,
+        &Scope::default(),
+    )
 }
 
-/// [`slices`] with a row bound and a choice of symmetry.
+/// [`slices`] with a row bound, a choice of symmetry and a scope.
 pub fn slices_with(
     ir: &Ir,
     instances: u32,
     values: (i64, i64),
     rows: u32,
     symmetry: bool,
+    scope: &Scope,
 ) -> Vec<Slice> {
-    slices_of(ir, instances, values, rows, symmetry, &|_| true)
+    slices_of(ir, instances, values, rows, symmetry, scope, &|_| true)
 }
 
 /// The entity and [`Slice::key`] of every slice of `ir`, in [`slices`]'
@@ -234,8 +255,50 @@ pub(crate) fn slice_keys(ir: &Ir) -> Vec<(&str, String)> {
 }
 
 /// [`slices_with`], only for the entities `keep` selects: the others are
-/// never compiled.
+/// never compiled. With a scope, the slices of the processes in it, each
+/// with the processes out of it that the slice of every process keeps.
 fn slices_of(
+    ir: &Ir,
+    instances: u32,
+    values: (i64, i64),
+    rows: u32,
+    symmetry: bool,
+    scope: &Scope,
+    keep: &dyn Fn(&str) -> bool,
+) -> Vec<Slice> {
+    let all = unscoped_slices(ir, instances, values, rows, symmetry, keep);
+    if scope.is_empty() {
+        return all;
+    }
+    let scoped = unscoped_slices(&scope.apply(ir), instances, values, rows, symmetry, keep);
+    // The same entities and promises, in the same order: which slices
+    // there are depends on them alone, never on the processes.
+    scoped
+        .into_iter()
+        .zip(all)
+        .map(|(mut slice, whole)| {
+            let entities: Vec<&str> = whole.ir.entities.iter().map(|e| e.name.as_str()).collect();
+            slice.excluded = Some(
+                whole
+                    .ir
+                    .processes
+                    .iter()
+                    .filter(|p| !scope.admits(p))
+                    .map(|p| report::Excluded {
+                        process: p.id.clone(),
+                        trigger: p.trigger.clone(),
+                        at: p.at.clone(),
+                        writes: entities.iter().any(|e| writes(&p.body, e)),
+                    })
+                    .collect(),
+            );
+            slice
+        })
+        .collect()
+}
+
+/// The slices of every process of `ir`.
+fn unscoped_slices(
     ir: &Ir,
     instances: u32,
     values: (i64, i64),
@@ -286,6 +349,7 @@ fn slices_of(
                 rows: 1,
                 symmetry,
                 budget: (0, 0, 0),
+                excluded: None,
             }
         })
         .collect();
@@ -388,6 +452,7 @@ fn slices_of(
             rows: model.rows,
             symmetry,
             budget: (0, 0, 0),
+            excluded: None,
         });
     }
     out
@@ -403,6 +468,21 @@ fn changes(ops: &[Op], entity: &str) -> bool {
         } => changes(then, entity) || changes(otherwise, entity),
         _ => false,
     })
+}
+
+/// Whether some statement in `ops` creates, writes, marks or may change rows
+/// of `entity`, or makes a call a promise counts.
+fn writes(ops: &[Op], entity: &str) -> bool {
+    changes(ops, entity)
+        || ops.iter().any(|op| match op {
+            Op::Create { entity: e, .. } | Op::Claim { entity: e, .. } => e == entity,
+            Op::Call { .. } => true,
+            Op::Transaction { body, .. } | Op::ForEach { body, .. } => writes(body, entity),
+            Op::If {
+                then, otherwise, ..
+            } => writes(then, entity) || writes(otherwise, entity),
+            _ => false,
+        })
 }
 
 /// The providers declared for `entity`: what a callback or an answer about
@@ -513,12 +593,28 @@ pub(crate) fn check_since_of(
     let mut unchanged = Vec::new();
     let mut checked = Vec::new();
     let mut baseline = Baseline::default();
+    opts.scope.validate(ir).map_err(|e| miette!("{e}"))?;
+    let mut notes = Vec::new();
+    if !opts.scope.is_empty() {
+        let scoped = opts.scope.apply(ir);
+        for (e, s) in ir.entities.iter().zip(&scoped.entities) {
+            if e.set_later != s.set_later {
+                notes.push(format!(
+                    "the scope leaves out entry points that write {}: lookups by {} may find a row before any write in scope set it",
+                    e.name,
+                    e.set_later.join(", ")
+                ));
+            }
+        }
+    }
+    let in_scope = ir.processes.iter().filter(|p| opts.scope.admits(p)).count();
     let all: Vec<Slice> = slices_of(
         ir,
         opts.instances,
         opts.values,
         opts.rows,
         opts.symmetry,
+        &opts.scope,
         keep,
     )
     .into_iter()
@@ -536,13 +632,25 @@ pub(crate) fn check_since_of(
                 fresh.next()
             }
         };
+        // The counts are not part of the slice: the scope over the project
+        // as it is now.
+        let scope = slice.excluded.as_ref().map(|excluded| report::ScopeReport {
+            in_scope,
+            out_of_scope: ir.processes.len() - in_scope,
+            excluded: excluded.clone(),
+        });
         match &report {
-            Some(SliceReport::Entity(r)) => entities.push(r.clone()),
+            Some(SliceReport::Entity(r)) => {
+                let mut r = r.clone();
+                r.scope = scope;
+                entities.push(r);
+            }
             Some(SliceReport::Promise(r)) => {
                 let mut r = r.clone();
                 // Not part of the slice: what the slice left out of the
                 // project as it is now.
                 r.slice.left_out = ir.processes.len() - slice.processes().len();
+                r.scope = scope;
                 promises.push(r);
             }
             None => unchanged.push(key.clone()),
@@ -558,7 +666,7 @@ pub(crate) fn check_since_of(
             unchanged,
             not_selected: Vec::new(),
             since: None,
-            notes: Vec::new(),
+            notes,
             uncovered: ir.uncovered.clone(),
             baseline: None,
             over_budget_exit: opts.budget.exit,

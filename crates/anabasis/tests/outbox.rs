@@ -28,6 +28,7 @@ fn run(ir: &Ir) -> Report {
             rows: check::DEFAULT_ROWS,
             symmetry: check::DEFAULT_SYMMETRY,
             budget: check::Budget::HOUR,
+            scope: check::Scope::default(),
             out: None,
         },
     )

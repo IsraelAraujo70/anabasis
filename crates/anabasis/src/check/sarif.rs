@@ -12,7 +12,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::report::{Finding, Mark, Promise, Report, Step};
+use super::report::{Finding, Mark, Promise, Report, ScopeReport, Step};
 use crate::baseline::TOP_LEVEL;
 use crate::ir::Loc;
 
@@ -152,7 +152,7 @@ pub fn render(report: &Report, root: &Root) -> Value {
                 "{} on {} is violated: this step can leave the row breaking the promise ({}).",
                 p.promise, p.entity, p.at
             );
-            push_notes(&mut text, &p.notes);
+            push_notes(&mut text, &caveats(&p.notes, p.scope.as_ref()));
             text.push_str("\n\nHow it happens:");
             push_trace(&mut text, &f.trace);
             results.push(json!({
@@ -198,7 +198,7 @@ pub fn render(report: &Report, root: &Root) -> Value {
                             .map(|t| format!("{} -> {}", t.from, t.to))
                             .collect();
                         let _ = write!(text, "this write can make {}.", list.join(", "));
-                        push_notes(&mut text, &e.notes);
+                        push_notes(&mut text, &caveats(&e.notes, e.scope.as_ref()));
                         for t in transitions {
                             let _ = write!(text, "\n\nHow {} -> {} happens:", t.from, t.to);
                             push_trace(&mut text, &t.trace);
@@ -219,7 +219,7 @@ pub fn render(report: &Report, root: &Root) -> Value {
                     }
                     Finding::Unguarded { at, .. } => {
                         text.push_str("this write constrains no status, and no lock taken before a tested read guards it.");
-                        push_notes(&mut text, &e.notes);
+                        push_notes(&mut text, &caveats(&e.notes, e.scope.as_ref()));
                         (at, vec![], json!({}))
                     }
                     Finding::State {
@@ -234,7 +234,7 @@ pub fn render(report: &Report, root: &Root) -> Value {
                             "no transition leaves it"
                         };
                         let _ = write!(text, "the status {state}: {why}.");
-                        push_notes(&mut text, &e.notes);
+                        push_notes(&mut text, &caveats(&e.notes, e.scope.as_ref()));
                         (
                             at,
                             vec![],
@@ -352,24 +352,26 @@ pub fn render(report: &Report, root: &Root) -> Value {
     // One caveat per promise or entity, its notes together: code scanning
     // folds results with the same rule on the same line into one alert.
     for p in &report.promises {
-        if !p.notes.is_empty() {
+        let notes = caveats(&p.notes, p.scope.as_ref());
+        if !notes.is_empty() {
             results.push(json!({
                 "ruleId": CAVEAT,
                 "ruleIndex": index(CAVEAT),
                 "level": "note",
-                "message": { "text": format!("{} on {} ({}):\n{}", p.promise, p.entity, p.verdict, p.notes.join("\n")) },
+                "message": { "text": format!("{} on {} ({}):\n{}", p.promise, p.entity, p.verdict, notes.join("\n")) },
                 "locations": [location(root, &p.at, None)],
                 "properties": { "entity": p.entity, "promise": p.promise },
             }));
         }
     }
     for e in &report.entities {
-        if let (Some(at), false) = (&e.at, e.notes.is_empty()) {
+        let notes = caveats(&e.notes, e.scope.as_ref());
+        if let (Some(at), false) = (&e.at, notes.is_empty()) {
             results.push(json!({
                 "ruleId": CAVEAT,
                 "ruleIndex": index(CAVEAT),
                 "level": "note",
-                "message": { "text": format!("{}:\n{}", e.entity, e.notes.join("\n")) },
+                "message": { "text": format!("{}:\n{}", e.entity, notes.join("\n")) },
                 "locations": [location(root, at, None)],
                 "properties": { "entity": e.entity },
             }));
@@ -463,6 +465,13 @@ fn mark(
             "justification": format!("accepted in {}", b.file),
         }]);
     }
+}
+
+/// The notes of a model, then what a declared scope says about its verdicts.
+fn caveats(notes: &[String], scope: Option<&ScopeReport>) -> Vec<String> {
+    let mut out = notes.to_vec();
+    out.extend(scope.map(super::report::scope_text).unwrap_or_default());
+    out
 }
 
 fn push_notes(text: &mut String, notes: &[String]) {
