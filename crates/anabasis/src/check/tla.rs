@@ -21,6 +21,9 @@ use super::model::{
 use crate::ir::{CmpOp, Expr, Term};
 
 pub const INVARIANT: &str = "NoEvent";
+/// The `from` of a `promise` event that only an uncommitted value outside the
+/// range raised: the model stopped there and assumed the run commits it.
+pub const UNCOMMITTED: &str = "uncommitted";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EventKind {
@@ -502,6 +505,16 @@ fn spec_with(model: &Model, observe: bool) -> String {
             int(model.values.1)
         );
     }
+    if has_vals(model) {
+        // Inputs and unknown values are chosen in `Values`; a computed value
+        // is followed as long as it stays in `Followed`.
+        let _ = writeln!(
+            out,
+            "Followed == {}..{}",
+            int(model.follow.0),
+            int(model.follow.1)
+        );
+    }
     for (i, table) in model.tables.iter().enumerate() {
         let arms: Vec<String> = model
             .states
@@ -631,16 +644,24 @@ fn spec_with(model: &Model, observe: bool) -> String {
             let in_range = if multi {
                 let nums: Vec<&String> = model.nums.iter().collect();
                 format!(
-                    "InRange(v) == \\A x \\in Slots : \\A f \\in {} : v[x][f] \\in Values",
+                    "InRange(v) == \\A x \\in Slots : \\A f \\in {} : v[x][f] \\in Followed",
                     set(&nums)
                 )
             } else {
-                "InRange(v) == \\A f \\in DOMAIN v : v[f] \\in Values".to_owned()
+                "InRange(v) == \\A f \\in DOMAIN v : v[f] \\in Followed".to_owned()
             };
             let _ = writeln!(
                 out,
-                "\\* A value computed outside the range: reported, and not followed further.\nBoundEv(n, at) == IF n \\in Values THEN {{}} ELSE New(Ev(\"bound\", at, \"-\", \"-\"))\n{in_range}"
+                "\\* A value computed outside the range: reported, and not followed further.\nBoundEv(n, at) == IF n \\in Followed THEN {{}} ELSE New(Ev(\"bound\", at, \"-\", \"-\"))\n{in_range}"
             );
+            if model.has_tx {
+                // Kept apart from `promise` events with `from` = `uncommitted`:
+                // a refinement may follow the run to what it does next.
+                let _ = writeln!(
+                    out,
+                    "\\* An uncommitted value outside the range that breaks the promise: the run may commit it as it is.\nUncommittedEv({before}, {after}, at) == IF {h0} /\\ ~{h1} THEN New(Ev(\"promise\", at, \"{UNCOMMITTED}\", \"-\")) ELSE {{}}"
+                );
+            }
         }
     }
     out.push('\n');
@@ -1336,7 +1357,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
             s.ev = s.bind(
                 "ev",
                 format!(
-                    "{ev} \\cup (IF InRange({vs}) THEN {{}} ELSE PromEv({before}, {after}, {at}))",
+                    "{ev} \\cup (IF InRange({vs}) THEN {{}} ELSE UncommittedEv({before}, {after}, {at}))",
                     ev = s.ev,
                     vs = s.vals,
                     after = row_args(model, &s.st, &s.vals, "did"),

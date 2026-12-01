@@ -16,9 +16,9 @@ a change to a format's version is always listed here, under **Formats**.
   `create` and a write set relations in `set`; a `read` carries `match`
   and `exact`; a promise over two rows carries `rows`, and its field terms
   `row`. See [`ir.md`](docs/ir.md#what-changed-from-v5-and-why).
-- Check report **v3**: every entity and user promise report gains `growth`
-  (row bound, symmetry, local states per run of each process).
-- Watch line **v2**: it holds a check report v3.
+- Check report **v4** (was 3, from #24): every entity and user promise
+  report gains `growth` (row bound, symmetry, local states per run of each
+  process). A watch line keeps `watch`: **1**; its report says `check`: **4**.
 
 **Added**
 
@@ -31,6 +31,28 @@ a change to a format's version is always listed here, under **Formats**.
   `28-booking-seats` goes from 1,060,410 to 20,592 states with 3 rows.
 - The report says where the states grew.
 - Corpus case `28-booking-seats`.
+
+### v1.x, refinement (#24)
+
+**Formats**
+
+- check report **v3** (was 2, from #47): a user promise's report may carry
+  `refinements`, each round of a refinement its verdict came from (`from` and
+  `to`, the range computed values were followed in before and after, and
+  `at`, the statements that asked for it: a violation only an uncommitted
+  value outside the range raised, in the first round; where the previous
+  round stopped at a value, in the next ones). Each round is also a
+  note. A watch line, which holds a check report, keeps `watch`: **1**: its
+  report says `check`: **3**.
+
+**Added**
+
+- Refinement of a user promise's model: a violation that only an
+  uncommitted value outside the range raised is checked again with
+  computed values followed further, at most three times, and the refined
+  verdict is kept only from a model that follows every run to its end
+  ([`model.md`](docs/model.md#refinement)). Corpus case
+  `42-cegar-voucher-top-up` was a false alarm and now passes.
 
 ### v1.x, baseline of known findings (#47)
 

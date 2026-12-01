@@ -190,7 +190,7 @@ struct Output {
 
 /// The version of a line of `watch --format json`, in its `watch` field.
 /// `docs/formats.md` says when it goes up.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 1;
 
 #[derive(Serialize)]
 struct JsonCycle<'a> {
