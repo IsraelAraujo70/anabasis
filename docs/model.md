@@ -1176,7 +1176,9 @@ names (#101); the others are listed as not selected without being
 compiled. On the synthetic project plus K routes that each call a stored
 procedure through raw SQL (K havoc-only processes that reach every entity,
 the shape #101 met on a real monorepo), `check --entity Payment`, release
-builds, 5 runs per side interleaved, 8 vCPU sandbox (load 1 to 5):
+builds, 5 runs per side interleaved, 8 vCPU sandbox (load 1 to 5). Both
+sides were measured before #91 (one checker run per model, models side by
+side) reached main; #91 changes the times, which were not measured again:
 
 | K | Before (main): time, peak memory, verdicts | After: time, peak memory, verdicts |
 |---|---|---|
