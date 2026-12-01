@@ -17,7 +17,7 @@ fn corpus() -> Vec<Project> {
 fn the_corpus_stays_small() {
     let cases: BTreeSet<_> = corpus().into_iter().map(|p| p.case).collect();
     assert!(
-        (5..=12).contains(&cases.len()),
+        (5..=40).contains(&cases.len()),
         "{} cases: {cases:?}",
         cases.len()
     );
@@ -179,20 +179,6 @@ fn check_location(project: &Project, label: &str, location: &Location) {
     );
 }
 
-/// The rest of each line after a `promise<M>(` or `step<M>(` that ends there:
-/// the name is on the next line.
-fn names_on_the_next_line(text: &str) -> Vec<&str> {
-    let lines: Vec<&str> = text.lines().collect();
-    lines
-        .windows(2)
-        .filter(|w| {
-            let l = w[0].trim();
-            (l.starts_with("promise<") || l.starts_with("step<")) && l.ends_with(">(")
-        })
-        .map(|w| w[1])
-        .collect()
-}
-
 /// `expected.toml` gives a verdict for exactly the promises the project's
 /// `anabasis.promises.ts` declares, and both twins declare the same ones: the
 /// fix must not need different promises.
@@ -202,22 +188,30 @@ fn user_promises_in_expected_toml_are_the_ones_the_project_declares() {
     for project in &projects {
         let file = project.dir.join("anabasis.promises.ts");
         let text = fs::read_to_string(&file).unwrap_or_default();
-        let declared: BTreeSet<String> = text
+        // `promise<M>('name', ...)` and `step<M>('name', ...)` declare `name`
+        // (written on the next line when the call is split); `lease<M>('name',
+        // ...)` declares the two promises of a lease.
+        let joined = text.replace(">(\n", ">(");
+        let declared: BTreeSet<String> = joined
             .lines()
-            .filter_map(|l| {
-                let l = l.trim_start();
-                let rest = l
+            .flat_map(|l| {
+                let line = l.trim_start();
+                let (rest, suffixes): (_, &[&str]) = match line
                     .strip_prefix("promise<")
-                    .or_else(|| l.strip_prefix("step<"))?;
-                let (_, rest) = rest.split_once(">(")?;
-                Some(rest)
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .chain(names_on_the_next_line(&text))
-            .filter_map(|rest| {
-                let rest = rest.trim_start().strip_prefix('\'')?;
-                Some(rest.split_once('\'')?.0.to_owned())
+                    .or_else(|| line.strip_prefix("step<"))
+                {
+                    Some(rest) => (Some(rest), &[""]),
+                    None => (line.strip_prefix("lease<"), &["/after-expiry", "/fenced"]),
+                };
+                let name = rest
+                    .and_then(|r| r.split_once(">("))
+                    .and_then(|(_, r)| r.trim_start().strip_prefix('\''))
+                    .and_then(|r| r.split_once('\''))
+                    .map(|(name, _)| name);
+                suffixes
+                    .iter()
+                    .filter_map(move |s| name.map(|n| format!("{n}{s}")))
+                    .collect::<Vec<_>>()
             })
             .collect();
         let expected: BTreeSet<String> = project.expected.user.keys().cloned().collect();

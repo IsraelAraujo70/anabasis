@@ -141,6 +141,15 @@ fn the_ir_carries_its_version() {
         0,
     );
     let jobs = opens_with_version(&jobs, "ir");
+    // 40: a time field, the clock, a wait and a lease.
+    let lease = run(
+        &[
+            "extract".as_ref(),
+            corpus("40-job-lease", "fixed").as_os_str(),
+        ],
+        0,
+    );
+    let lease = opens_with_version(&lease, "ir");
     // 39: a provider, a callback, a call that asks it, tests of what it said.
     let provider = run(
         &[
@@ -150,7 +159,7 @@ fn the_ir_carries_its_version() {
         0,
     );
     let provider = opens_with_version(&provider, "ir");
-    same_shape("ir", &[ir, wallet, keys, provider, jobs]);
+    same_shape("ir", &[ir, wallet, keys, lease, provider, jobs]);
 }
 
 #[test]

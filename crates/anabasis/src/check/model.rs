@@ -14,8 +14,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    Callback, CmpOp, Cond, CreateStatus, Entity, Expr, Ir, Isolation, Key, KeyPart, Loc, Lock,
-    OnNoMatch, Op, PromiseKind, Provider, Row, To, Update, UserPromise, Val, Where,
+    Callback, CmpOp, Cond, CreateStatus, Entity, Expr, Ir, Isolation, Key, KeyPart, LeaseKind, Loc,
+    Lock, OnNoMatch, Op, PromiseKind, Provider, Row, Rule, To, Update, UserPromise, Val, Where,
 };
 
 /// The status of a row that does not exist (yet, or any more).
@@ -50,7 +50,8 @@ pub enum Target<'p> {
 pub struct PromiseModel {
     pub name: String,
     pub kind: PromiseKind,
-    pub holds: Expr,
+    /// `None` for a lease, which is checked on steps (see [`LeaseModel`]).
+    pub holds: Option<Expr>,
     /// Each `ever` of `holds` (what it asks about), inner ones first: the
     /// model keeps one boolean per entry, per row, in `hist`.
     pub evers: Vec<Expr>,
@@ -58,10 +59,53 @@ pub struct PromiseModel {
     pub status_field: Option<String>,
 }
 
+/// The lease a model checks. Its time field holds a level, not an
+/// instant: how many of `thresholds` (the waits the code and the lease
+/// compare with, in milliseconds, ascending) have passed since the instant
+/// the row holds. The clock only moves forward, so a level only grows,
+/// until a write stamps the row again.
+#[derive(Debug, Clone)]
+pub struct LeaseModel {
+    pub kind: LeaseKind,
+    /// The time field, by index in [`Model::nums`].
+    pub field: usize,
+    pub thresholds: Vec<i64>,
+    /// The level of a stamp the clock just gave: the waits of zero or less
+    /// have passed.
+    pub now: i64,
+    /// The level of no stamp (`null`): long ago, every wait has passed.
+    pub max: i64,
+    /// The level from which the lease has run out.
+    pub need: i64,
+}
+
+impl LeaseModel {
+    /// The level from which `ms` milliseconds have passed.
+    pub fn level(&self, ms: i64) -> i64 {
+        self.thresholds
+            .iter()
+            .position(|t| *t == ms)
+            .map_or(self.max, |i| i as i64 + 1)
+    }
+}
+
+/// What a create or write does to the lease's time field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stamp {
+    /// The clock: the run that writes it takes the lease.
+    Now,
+    /// No instant: nobody holds the lease.
+    Null,
+    /// A value the extractor could not read: some other run holds it.
+    Any,
+}
+
 pub struct Model {
     pub entity: String,
     /// `None` for the built-in promises.
     pub promise: Option<PromiseModel>,
+    /// For a lease's promise.
+    pub lease: Option<LeaseModel>,
     /// The numeric fields the model tracks (only for a user promise).
     pub nums: Vec<String>,
     /// Of those, the ones the promise does not name: a filter of a write it
@@ -138,12 +182,16 @@ pub enum FieldKind {
     Num,
     /// An input: a value the run is given, any integer in the range.
     Input,
+    /// Whether the run took the lease (a fenced lease only).
+    Took,
     /// What a provider said: an answer to a call, or the outcome a callback
     /// carries. One of its outcomes, `NOTHING` or `OTHER_OUTCOME`.
     Outcome,
 }
 
 pub const KNOWN: &str = "known";
+/// The local field saying the run took the lease.
+pub const TOOK: &str = "took";
 
 #[derive(Debug, Clone)]
 pub struct Stmt {
@@ -221,6 +269,8 @@ pub enum StmtKind {
         status: Vals,
         /// Per tracked numeric field (index in `Model::nums`), its value.
         set: Vec<(usize, NExpr)>,
+        /// What it puts in the lease's time field.
+        stamp: Option<Stamp>,
     },
     Read {
         field: Option<String>,
@@ -240,6 +290,8 @@ pub enum StmtKind {
         matches: Vec<(usize, CmpOp, NExpr)>,
         to: Vals,
         set: Vec<(usize, NUpdate)>,
+        /// What it puts in the lease's time field, when it writes it.
+        stamp: Option<Stamp>,
         throws: bool,
         bulk: bool,
     },
@@ -366,6 +418,14 @@ pub enum PCond {
         op: CmpOp,
         right: NExpr,
     },
+    /// A stamp a read saw has reached `need` (its wait passed): `hit` is the
+    /// read's field, `level` the local field with the stamp's level. A read
+    /// that found no row counts as long ago.
+    Elapsed {
+        hit: String,
+        level: String,
+        need: i64,
+    },
     /// What a provider said (an `Outcome` field) is in / not in `values`.
     Outcome {
         field: String,
@@ -387,6 +447,10 @@ impl PCond {
             PCond::Cmp { left, right, .. } => {
                 left.fields(out);
                 right.fields(out);
+            }
+            PCond::Elapsed { hit, level, .. } => {
+                out.insert(hit.clone());
+                out.insert(level.clone());
             }
             PCond::Not(c) => c.fields(out),
             PCond::And(cs) | PCond::Or(cs) => cs.iter().for_each(|c| c.fields(out)),
@@ -429,15 +493,20 @@ fn compile_with(
 ) -> Model {
     let status_field = entity.status.as_ref().map(|s| s.field.clone());
     let mut sliced = Vec::new();
-    let (promise, nums) = match target {
-        Target::Status => (None, Vec::new()),
-        Target::Promise(p) => {
+    let (promise, nums, lease) = match target {
+        Target::Status => (None, Vec::new(), None),
+        Target::Promise(UserPromise {
+            name,
+            kind,
+            rule: Rule::Holds(holds),
+            ..
+        }) => {
             let mut own = BTreeSet::new();
-            p.holds.fields(&mut own);
+            holds.fields(&mut own);
             let named = if named_only {
                 own.clone()
             } else {
-                promise_fields(ir, entity, p)
+                promise_fields(ir, entity, holds)
             };
             sliced = entity
                 .fields
@@ -453,15 +522,50 @@ fn compile_with(
                 .collect();
             let status_field = status_field.filter(|f| named.contains(f));
             let mut evers = Vec::new();
-            p.holds.evers(&mut evers);
+            holds.evers(&mut evers);
             let promise = PromiseModel {
-                name: p.name.clone(),
-                kind: p.kind,
-                holds: p.holds.clone(),
+                name: name.clone(),
+                kind: *kind,
+                holds: Some(holds.clone()),
                 evers,
                 status_field,
             };
-            (Some(promise), nums)
+            (Some(promise), nums, None)
+        }
+        // A lease's model keeps the status and every integer field, which
+        // the filters that fence a takeover compare with, and the time
+        // field last.
+        Target::Promise(UserPromise {
+            name,
+            rule: Rule::Lease(l),
+            ..
+        }) => {
+            let mut nums: Vec<String> = entity.fields.iter().map(|f| f.name.clone()).collect();
+            nums.push(l.field.clone());
+            let mut thresholds = vec![l.ms];
+            for p in &ir.processes {
+                waits(&p.body, &l.field, &mut thresholds);
+            }
+            thresholds.sort_unstable();
+            thresholds.dedup();
+            let max = thresholds.len() as i64;
+            let mut lease = LeaseModel {
+                kind: l.kind,
+                field: nums.len() - 1,
+                now: thresholds.iter().filter(|t| **t <= 0).count() as i64,
+                max,
+                need: 0,
+                thresholds,
+            };
+            lease.need = lease.level(l.ms);
+            let promise = PromiseModel {
+                name: name.clone(),
+                kind: PromiseKind::Always,
+                holds: None,
+                evers: Vec::new(),
+                status_field,
+            };
+            (Some(promise), nums, Some(lease))
         }
     };
     let status_tracked = match &promise {
@@ -494,7 +598,9 @@ fn compile_with(
     let read = match target {
         Target::Promise(p) => {
             let mut read = BTreeSet::new();
-            p.holds.providers(&mut read);
+            if let Rule::Holds(holds) = &p.rule {
+                holds.providers(&mut read);
+            }
             read
         }
         Target::Status => BTreeSet::new(),
@@ -503,6 +609,7 @@ fn compile_with(
         promise: promise.is_some(),
         status: status_tracked,
         nums: &nums,
+        lease: lease.as_ref(),
         providers: &providers,
     };
     for (i, process) in ir.processes.iter().enumerate() {
@@ -559,7 +666,13 @@ fn compile_with(
         None => (values, Vec::new()),
         Some(p) => {
             let mut lits = Vec::new();
-            promise_ints(&p.holds, &mut lits);
+            if let Some(holds) = &p.holds {
+                promise_ints(holds, &mut lits);
+            }
+            // Every level of the lease's time field.
+            if let Some(l) = &lease {
+                lits.extend([0, l.max]);
+            }
             for proc in &procs {
                 proc_ints(proc, &mut lits);
             }
@@ -569,6 +682,7 @@ fn compile_with(
     Model {
         entity: entity.name.clone(),
         promise,
+        lease,
         nums,
         sliced,
         values,
@@ -663,6 +777,8 @@ struct Mode<'m> {
     status: bool,
     /// The numeric fields tracked.
     nums: &'m [String],
+    /// The lease, for a lease's promise.
+    lease: Option<&'m LeaseModel>,
     /// The providers declared for the entity.
     providers: &'m [&'m Provider],
 }
@@ -1214,6 +1330,8 @@ impl<'m> ProcCompiler<'m> {
             Val::Int(n) => return NExpr::Lit(*n),
             Val::Name(n) if n == "?" => return NExpr::Any,
             Val::Name(n) => n,
+            // Instants are not integers.
+            Val::Now(_) | Val::Null => return NExpr::Any,
         };
         let root = self
             .binds
@@ -1288,6 +1406,7 @@ impl<'m> ProcCompiler<'m> {
                 Some(field) => PCond::Matched(field),
                 None => PCond::Opaque,
             },
+            Cond::Elapsed { stamp, ms } => self.elapsed(stamp, *ms, assign),
             Cond::Outcome {
                 value,
                 negated,
@@ -1312,6 +1431,44 @@ impl<'m> ProcCompiler<'m> {
             Cond::Not(c) => PCond::Not(Box::new(self.cond(c, assign))),
             Cond::And(cs) => PCond::And(cs.iter().map(|c| self.cond(c, assign)).collect()),
             Cond::Or(cs) => PCond::Or(cs.iter().map(|c| self.cond(c, assign)).collect()),
+        }
+    }
+
+    /// A wait on a stamp a read saw: exact on the lease's time field of a read
+    /// that may be the tracked row; opaque on anything else (another time
+    /// field, a row that is not the tracked one, a model without the lease).
+    fn elapsed(&self, stamp: &str, ms: i64, assign: &Assign) -> PCond {
+        let Some(lease) = self.mode.lease else {
+            return PCond::Opaque;
+        };
+        let field = &self.mode.nums[lease.field];
+        let Some(bind) = stamp.strip_suffix(&format!(".{field}")) else {
+            return PCond::Opaque;
+        };
+        match self.binds.get(bind) {
+            Some(BindInfo {
+                entity,
+                kind: BindKind::Read { .. },
+                ..
+            }) if self.mine(entity) => match self.field_of(bind, assign) {
+                Some(hit) => PCond::Elapsed {
+                    hit,
+                    level: num_field(bind, field),
+                    need: lease.level(ms),
+                },
+                None => PCond::Opaque,
+            },
+            _ => PCond::Opaque,
+        }
+    }
+
+    /// The level and the lease's effect of a value written into the time field.
+    fn stamp(&self, val: Option<&Val>) -> (NExpr, Stamp) {
+        let lease = self.mode.lease.expect("a lease's model");
+        match val {
+            Some(Val::Now(_)) => (NExpr::Lit(lease.now), Stamp::Now),
+            Some(Val::Null) => (NExpr::Lit(lease.max), Stamp::Null),
+            _ => (NExpr::Any, Stamp::Any),
         }
     }
 
@@ -1401,18 +1558,26 @@ impl<'m> ProcCompiler<'m> {
                         CreateStatus::Unknown => Vals::Any,
                     };
                     let nums = self.mode.nums;
+                    let time = self.mode.lease.map(|l| l.field);
+                    let mut stamp = None;
                     let set = nums
                         .iter()
                         .enumerate()
                         .map(|(i, f)| {
-                            let e = match set.get(f) {
-                                Some(v) => self.nexpr(v, assign),
-                                None => NExpr::Any,
+                            let e = if Some(i) == time {
+                                let (e, s) = self.stamp(set.get(f));
+                                stamp = Some(s);
+                                e
+                            } else {
+                                match set.get(f) {
+                                    Some(v) => self.nexpr(v, assign),
+                                    None => NExpr::Any,
+                                }
                             };
                             (i, e)
                         })
                         .collect();
-                    out.push(Self::stmt(StmtKind::Create { status, set }, at, via));
+                    out.push(Self::stmt(StmtKind::Create { status, set, stamp }, at, via));
                 }
                 Op::Read {
                     entity,
@@ -1494,9 +1659,21 @@ impl<'m> ProcCompiler<'m> {
                         _ => None,
                     };
                     let nums = self.mode.nums;
+                    let time = self.mode.lease.map(|l| l.field);
+                    let mut stamp = None;
                     let mut updates = Vec::new();
                     for (i, f) in nums.iter().enumerate() {
                         if let Some(u) = set.get(f) {
+                            if Some(i) == time {
+                                let v = match u {
+                                    Update::Set(v) => Some(v),
+                                    Update::Add(_) | Update::Sub(_) => None,
+                                };
+                                let (e, s) = self.stamp(v);
+                                stamp = Some(s);
+                                updates.push((i, NUpdate::Set(e)));
+                                continue;
+                            }
                             let u = match u {
                                 Update::Set(v) => NUpdate::Set(self.nexpr(v, assign)),
                                 Update::Add(v) => NUpdate::Add(self.nexpr(v, assign)),
@@ -1509,13 +1686,18 @@ impl<'m> ProcCompiler<'m> {
                     // it (for the built-in promises, one that leaves the
                     // status alone: the lock it takes is left out, which only
                     // adds interleavings).
-                    if to.is_none() && updates.is_empty() {
+                    // A fenced lease keeps every write: it asks each whether
+                    // its run lost the lease.
+                    let fenced = self.mode.lease.is_some_and(|l| l.kind == LeaseKind::Fenced);
+                    if to.is_none() && updates.is_empty() && !fenced {
                         continue;
                     }
                     let to = to.unwrap_or(Vals::Keep);
                     let mut atoms = Vec::new();
                     for m in matches {
-                        if let Some(i) = nums.iter().position(|f| *f == m.field) {
+                        if let Some(i) = nums.iter().position(|f| *f == m.field)
+                            && Some(i) != time
+                        {
                             let e = self.nexpr(&m.value, assign);
                             // A filter the model cannot evaluate is dropped:
                             // it only matches more rows.
@@ -1537,6 +1719,7 @@ impl<'m> ProcCompiler<'m> {
                         matches: atoms,
                         to,
                         set: updates,
+                        stamp,
                         throws: *on_no_match == OnNoMatch::Throw && !bulk,
                         bulk,
                     };
@@ -2087,10 +2270,19 @@ impl<'m> ProcCompiler<'m> {
                     field,
                     matches,
                     set,
+                    stamp,
                     ..
                 } => {
                     if !self.mode.promise {
                         uses.insert(KNOWN.into());
+                    }
+                    // A fenced lease asks every write whether its run took
+                    // the lease; a take records it.
+                    if self.mode.lease.is_some_and(|l| l.kind == LeaseKind::Fenced) {
+                        uses.insert(TOOK.into());
+                        if *stamp == Some(Stamp::Now) {
+                            defs.insert(TOOK.into());
+                        }
                     }
                     for (_, _, e) in matches {
                         e.fields(&mut uses);
@@ -2099,6 +2291,11 @@ impl<'m> ProcCompiler<'m> {
                         u.expr().fields(&mut uses);
                     }
                     defs.extend(field.clone());
+                }
+                // Code the extractor cannot follow may write the row, and
+                // take the lease, for the run it is in.
+                StmtKind::Havoc if self.mode.lease.is_some_and(|l| l.kind == LeaseKind::Fenced) => {
+                    uses.insert(TOOK.into());
                 }
                 StmtKind::Create { set, .. } => {
                     for (_, e) in set {
@@ -2308,6 +2505,23 @@ impl<'m> ProcCompiler<'m> {
         // The local record holds only the fields some step reads.
         let mut used = BTreeSet::new();
         let promise = self.mode.promise;
+        // A run of a fenced lease remembers that it took the lease.
+        if self.mode.lease.is_some_and(|l| l.kind == LeaseKind::Fenced)
+            && self.stmts.iter().any(|s| {
+                matches!(
+                    s.kind,
+                    StmtKind::Create {
+                        stamp: Some(Stamp::Now | Stamp::Any),
+                        ..
+                    } | StmtKind::Write {
+                        stamp: Some(Stamp::Now | Stamp::Any),
+                        ..
+                    } | StmtKind::Havoc
+                )
+            })
+        {
+            used.insert(TOOK.to_owned());
+        }
         for (_, _, micro, _) in &steps {
             for m in micro {
                 match m {
@@ -2407,6 +2621,8 @@ impl<'m> ProcCompiler<'m> {
             .map(|name| {
                 let kind = if name == KNOWN {
                     FieldKind::Known
+                } else if name == TOOK {
+                    FieldKind::Took
                 } else if name.starts_with("m_") {
                     FieldKind::Listed
                 } else if self.heard.values().any(|f| *f == name) || name.starts_with("o_") {
@@ -2536,7 +2752,7 @@ fn promise_ints(e: &Expr, out: &mut Vec<i64>) {
 /// of them or the status the promise names, until the set closes. Such a
 /// filter decides what the promise sees; left out, it would only match more
 /// rows, and the model would show changes the code cannot make.
-fn promise_fields(ir: &Ir, entity: &Entity, promise: &UserPromise) -> BTreeSet<String> {
+fn promise_fields(ir: &Ir, entity: &Entity, holds: &Expr) -> BTreeSet<String> {
     fn walk(ops: &[Op], entity: &str, status: Option<&str>, set: &mut BTreeSet<String>) -> bool {
         let mut grew = false;
         for op in ops {
@@ -2571,7 +2787,7 @@ fn promise_fields(ir: &Ir, entity: &Entity, promise: &UserPromise) -> BTreeSet<S
         grew
     }
     let mut set = BTreeSet::new();
-    promise.holds.fields(&mut set);
+    holds.fields(&mut set);
     let status = entity.status.as_ref().map(|s| s.field.as_str());
     while ir.processes.iter().fold(false, |g, p| {
         walk(&p.body, &entity.name, status, &mut set) | g
@@ -2612,6 +2828,34 @@ fn proc_ints(proc: &Proc, out: &mut Vec<i64>) {
             if let Micro::Branch { cond: c, .. } = m {
                 cond(c, &mut push);
             }
+        }
+    }
+}
+
+/// The waits every `elapsed` test on `field` of a read compares with.
+fn waits(ops: &[Op], field: &str, out: &mut Vec<i64>) {
+    fn cond(c: &Cond, field: &str, out: &mut Vec<i64>) {
+        match c {
+            Cond::Elapsed { stamp, ms } if stamp.ends_with(&format!(".{field}")) => out.push(*ms),
+            Cond::Not(c) => cond(c, field, out),
+            Cond::And(cs) | Cond::Or(cs) => cs.iter().for_each(|c| cond(c, field, out)),
+            _ => {}
+        }
+    }
+    for op in ops {
+        match op {
+            Op::If {
+                cond: c,
+                then,
+                otherwise,
+                ..
+            } => {
+                cond(c, field, out);
+                waits(then, field, out);
+                waits(otherwise, field, out);
+            }
+            Op::Transaction { body, .. } | Op::ForEach { body, .. } => waits(body, field, out),
+            _ => {}
         }
     }
 }
@@ -2657,9 +2901,9 @@ fn has_stmt(block: &[SNode]) -> bool {
 /// value depends on something the model does not know.
 pub fn kleene(cond: &PCond, vals: &BTreeMap<&str, &str>) -> Option<bool> {
     match cond {
-        // Numbers and what providers said are not in `vals`: only status
-        // fields are.
-        PCond::Opaque | PCond::Cmp { .. } | PCond::Outcome { .. } => None,
+        // Numbers, time and what providers said are not in `vals`: only
+        // status fields are.
+        PCond::Opaque | PCond::Cmp { .. } | PCond::Elapsed { .. } | PCond::Outcome { .. } => None,
         PCond::Status {
             field,
             negated,

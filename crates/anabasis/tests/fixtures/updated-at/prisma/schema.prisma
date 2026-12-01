@@ -1,0 +1,15 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Slot {
+  id        String   @id @default(uuid())
+  owner     Int      @default(0)
+  note      String?
+  touchedAt DateTime @updatedAt
+}

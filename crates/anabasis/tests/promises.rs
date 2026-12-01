@@ -292,7 +292,7 @@ fn the_subset_is_accepted() {
             {"not": {"ever": {"cmp": [{"field": "status"}, "=", "PAID"]}}}
         ]}})
     );
-    let nested = serde_json::to_value(ir_promise_of(&dir, "d").holds).expect("JSON");
+    let nested = serde_json::to_value(ir_promise_of(&dir, "d")).expect("JSON")["holds"].clone();
     assert_eq!(
         nested,
         serde_json::json!({"not": {"ever": {"and": [
@@ -304,7 +304,7 @@ fn the_subset_is_accepted() {
     let names: Vec<&str> = ir.promises.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["a", "b", "c", "d", "e"]);
     assert_eq!(
-        serde_json::to_value(&ir.promises[0].holds).expect("JSON"),
+        serde_json::to_value(&ir.promises[0]).expect("JSON")["holds"],
         serde_json::json!({"and": [
             {"not": {"cmp": [{"field": "units"}, "<", -1]}},
             {"or": [
