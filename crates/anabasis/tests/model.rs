@@ -5539,6 +5539,8 @@ fn nothing_but_a_cron_has_to_start() {
         (Verdict::Violated, vec![23]),
         "{}",
         check::report::render(&report)
+    );
+}
 
 /// `Doc.move`: in a transaction, lock the doc's folder (a parent row, by
 /// `doc.folderId`), read the doc, refuse one that is not NEW, write DONE.
