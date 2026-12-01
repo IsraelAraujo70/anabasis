@@ -1,0 +1,58 @@
+name: Unsupported pattern
+description: anabasis lists your code as not covered, or misreads it, and it should understand it.
+title: "Unsupported pattern: "
+labels: ["unsupported-pattern", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Code anabasis does not understand is listed as **Not covered** and modelled as "anything may happen" (or left out). That keeps verdicts sound but costs precision. A pattern worth supporting enters with a corpus case first (see CONTRIBUTING.md); this form collects what that case needs.
+
+        Shrink the code to the smallest NestJS + Prisma backend that still shows it, with generic names (orders, payments, bookings). Do not paste code you are not allowed to publish.
+  - type: input
+    id: version
+    attributes:
+      label: anabasis version
+      description: The output of `anabasis --version`, or the commit you built from.
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: The pattern
+      description: The smallest code that shows it, with the Prisma models it touches.
+      render: ts
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: What anabasis says
+      description: The `Not covered` lines of `anabasis check`, the relevant part of `anabasis extract`, or the wrong verdict.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What it should model
+      description: What the code does to the row (reads, writes, locks, transactions), and which promise this matters for.
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind of pattern
+      options:
+        - Prisma call or argument
+        - Transaction or lock
+        - Entry point (controller, consumer, cron, webhook)
+        - Control flow or helper the extractor does not follow
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: frequency
+    attributes:
+      label: How common is it
+      description: Optional. Where you have seen it (public projects, libraries, docs), so we can weigh it.

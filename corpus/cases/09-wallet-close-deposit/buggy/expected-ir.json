@@ -1,5 +1,5 @@
 {
-  "ir": 3,
+  "ir": 13,
   "entities": [
     { "name": "Wallet", "status": {"field": "status", "enum": "WalletStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": ["CLOSED"], "generated": ["id"],
@@ -42,7 +42,7 @@
     { "id": "WalletsController.close", "trigger": {"kind": "http", "route": "POST /wallets/:id/close"},
       "at": "src/wallets/wallets.controller.ts:32:3",
       "body": [
-        { "op": "transaction", "isolation": "ReadCommitted", "at": "src/wallets/wallets.service.ts:43:12", "via": ["src/wallets/wallets.controller.ts:33:12"],
+        { "op": "transaction", "isolation": "read_committed", "at": "src/wallets/wallets.service.ts:43:12", "via": ["src/wallets/wallets.controller.ts:33:12"],
           "body": [
             { "op": "read", "entity": "Wallet", "row": {"id": "id"}, "where": "any", "bind": "wallet",
               "on_no_match": "throw", "at": "src/wallets/wallets.service.ts:44:28", "via": ["src/wallets/wallets.controller.ts:33:12"] },

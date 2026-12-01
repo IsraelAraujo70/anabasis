@@ -1,0 +1,27 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// Money received to be paid out to several recipients.
+model Transfer {
+  id        String   @id @default(uuid())
+  amount    Int
+  payouts   Payout[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// One part of a transfer, credited to a recipient.
+model Payout {
+  id          String   @id @default(uuid())
+  transferId  String
+  transfer    Transfer @relation(fields: [transferId], references: [id])
+  recipientId String
+  amount      Int
+  createdAt   DateTime @default(now())
+}

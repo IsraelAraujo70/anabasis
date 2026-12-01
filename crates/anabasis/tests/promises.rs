@@ -20,7 +20,7 @@ fn project(name: &str, promises: &str) -> TempDir {
 }
 
 const HEADER: &str = "import type { Order, Stock } from './src/generated/prisma/client.js';\n\
-                      import { cut, promise } from './anabasis.js';\n\
+                      import { cut, ever, promise, step } from './anabasis.js';\n\
                       import { StockService } from './src/stock.service.js';\n";
 
 /// Every way out of the subset, the message it gives and where: line 4 is
@@ -58,7 +58,7 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
             "4:1",
             "a promise anabasis checks on its own",
         ),
-        ("const floor = 0;", "4:1", "only imports"),
+        ("const floor = 0;", "4:1", "declare a provider as"),
         (
             "promise<Stock>('a', (s) => s.units ?? 0);",
             "4:28",
@@ -82,7 +82,7 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
         (
             "promise<Order>('a', (o) => o.status < 'PAID');",
             "4:28",
-            "a status is compared with === or !== only",
+            "a status or enum is compared with === or !== only",
         ),
         (
             "promise<Stock>('a', (s) => { return s.units >= 0; });",
@@ -91,13 +91,112 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
         ),
         (
             "promise<Stock>('a', (s) => s.units >= 0.5);",
-            "4:39",
-            "only integers",
+            "4:28",
+            "not a whole number of the field's units",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.price >= 0);",
+            "4:28",
+            "`price` is a Decimal: compare it with its methods",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.price.gte('0.001'));",
+            "4:28",
+            "it counts in 10^-2",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.price.gte('ten'));",
+            "4:40",
+            "not a decimal number",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.units.gte(0));",
+            "4:28",
+            "Decimal.js methods compare a `Decimal` field",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.price.isNegative());",
+            "4:28",
+            "a Decimal compares with .gt, .gte, .lt, .lte or .eq",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.raw.gte(0));",
+            "4:28",
+            "`raw` is a `numeric` with no scale",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.plain.gte('0.0000001'));",
+            "4:28",
+            "it counts in 10^-6",
+        ),
+        (
+            "promise<Stock>('a', (s) => s.price.gte(0) && s.units >= 0);",
+            "4:28",
+            "different decimal places",
         ),
         (
             "promise('a', (s: Stock) => s.units >= 0);",
             "4:1",
             "write the model as the type argument",
+        ),
+        (
+            "step<Order>('a', (o) => o.status === 'OPEN');",
+            "4:18",
+            "the function takes the row before and the row after",
+        ),
+        (
+            "step<Order>('a', (b, a, x) => b.status === 'OPEN');",
+            "4:18",
+            "the function takes the row before and the row after",
+        ),
+        (
+            "promise<Order>('a', (o) => ever((p) => p.status === 'PAID'));",
+            "4:28",
+            "`ever` takes the row and one function of it",
+        ),
+        (
+            "promise<Order>('a', (o) => ever(o, (p) => o.status === 'PAID'));",
+            "4:43",
+            "`o` is not a row parameter here",
+        ),
+        (
+            "promise<Order>('a', (o) => ever(o, o.status === 'PAID'));",
+            "4:36",
+            "`ever` takes the row and one function of it",
+        ),
+        (
+            "promise<Order>('a', (o) => ever(q, (p) => p.status === 'PAID'));",
+            "4:33",
+            "`ever` asks about the row: `ever(o, ...)`",
+        ),
+        // In a step, the history is the one up to the row before.
+        (
+            "step<Order>('a', (b, a) => b.status === a.status || ever(a, (p) => p.status === 'PAID'));",
+            "4:58",
+            "in a step, `ever` asks about the row before",
+        ),
+        // The model of two rows keeps no history.
+        (
+            "promise<Order>('a', (x, y) => x.status !== 'PAID' || !ever(x, (p) => p.status === 'PAID'));",
+            "4:55",
+            "a promise over two rows cannot ask `ever`",
+        ),
+        (
+            "step<Order>('a', (b, a) => b.status === b.status);",
+            "4:28",
+            "compare the status or enum field with one of its values",
+        ),
+        // A step that changes nothing these name (a write of another field)
+        // is not in the model, and either one could be broken by it.
+        (
+            "step<Order>('a', (b, a) => b.status !== 'PAID');",
+            "4:18",
+            "a step promise must hold when the row is the same before and after",
+        ),
+        (
+            "step<Stock>('a', (b, a) => a.units > b.units);",
+            "4:18",
+            "a step promise must hold when the row is the same before and after",
         ),
         ("cut(nothing);", "4:5", "import `nothing`"),
         (
@@ -108,6 +207,100 @@ fn anything_outside_the_subset_is_an_error_at_its_place() {
     ];
     for (i, (line, at, message)) in cases.iter().enumerate() {
         let dir = project(&format!("bad-{i}"), &format!("{HEADER}{line}\n"));
+        let err = match anabasis::extract(&dir.0) {
+            Ok(_) => panic!("`{line}` was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.starts_with(&format!("{FILE}:{at}:")) && err.contains(message),
+            "`{line}`: expected `{FILE}:{at}: ...{message}...`, got `{err}`"
+        );
+    }
+}
+
+/// Every way out of the subset for providers and their links, the message
+/// it gives and where: line 4 is the first after the header.
+#[test]
+fn a_provider_outside_the_subset_is_an_error_at_its_place() {
+    let cases = [
+        (
+            "const g = provider<Stock, 'A'>('g', []);",
+            "4:37",
+            "a provider needs at least one outcome",
+        ),
+        (
+            "const g = provider<Stock, 'A'>('g', ['(other)']);",
+            "4:38",
+            "cannot be an outcome",
+        ),
+        (
+            "const g = provider<Stock, 'A'>('g', ['A', 'A']);",
+            "4:43",
+            "is listed twice",
+        ),
+        (
+            "let g = provider<Stock, 'A'>('g', ['A']);",
+            "4:1",
+            "declare a provider as",
+        ),
+        (
+            "const g = provider<Stok, 'A'>('g', ['A']);",
+            "4:11",
+            "`Stok` is not a model",
+        ),
+        (
+            "const g = provider<Stock, 'A' | 'B'>('g', ['A', 'B']);\nconst h = provider<Stock, 'A'>('g', ['A']);",
+            "5:11",
+            "a provider named `g` is declared above",
+        ),
+        (
+            "assume(h, 'honest');",
+            "4:8",
+            "`h` is not a provider declared above",
+        ),
+        (
+            "const g = provider<Stock, 'A' | 'B'>('g', ['A', 'B']);\nassume(g, 'lazy');",
+            "5:11",
+            "the only assumption is `'honest'`",
+        ),
+        (
+            "const g = provider<Stock, 'A' | 'B'>('g', ['A', 'B']);\npromise<Stock>('a', (s) => g(s) === 'C');",
+            "5:37",
+            "`C` is not an outcome of `g`",
+        ),
+        (
+            "const g = provider<Stock, 'A' | 'B'>('g', ['A', 'B']);\npromise<Stock>('a', (s) => g(s) > 'A');",
+            "5:28",
+            "compare what a provider did with === or !==",
+        ),
+        (
+            "const g = provider<Order, 'A'>('g', ['A']);\npromise<Stock>('a', (s) => g(s) === 'A');",
+            "5:28",
+            "`g` acts on Order, not on Stock",
+        ),
+        (
+            "const g = provider<Stock, 'A' | 'B'>('g', ['A', 'B']);\nanswers(g, StockService.prototype.enough, (id) => ({ units: id }));",
+            "5:54",
+            "`units` is not a unique field of Stock",
+        ),
+        (
+            "const g = provider<Stock, 'A' | 'B'>('g', ['A', 'B']);\nanswers(g, StockService.prototype.enough, (id) => ({ id: other }));",
+            "5:58",
+            "name an argument or a property of one",
+        ),
+        (
+            "const g = provider<Stock, 'A' | 'B'>('g', ['A', 'B']);\ncallback(g, StockService.prototype.enough, (id) => ({ row: { id } }));",
+            "5:53",
+            "give both `row` and `outcome`",
+        ),
+        (
+            "const g = provider<Stock, 'A' | 'B'>('g', ['A', 'B']);\nanswers(g, StockService.prototype.missing, (id) => ({ id }));",
+            "5:1",
+            "`answers` names no function or method",
+        ),
+    ];
+    for (i, (line, at, message)) in cases.iter().enumerate() {
+        let dir = project(&format!("bad-provider-{i}"), &format!("{HEADER}{line}\n"));
         let err = match anabasis::extract(&dir.0) {
             Ok(_) => panic!("`{line}` was accepted"),
             Err(e) => e.to_string(),
@@ -141,14 +334,34 @@ fn the_subset_is_accepted() {
         "good",
         &format!(
             "{HEADER}promise<Stock>('a', (s) => !(s.units < -1) && (s.units <= 100 || 3 > s.units));\n\
-             promise<Order>('b', (o) => o.status !== 'PAID' || o.status === 'OPEN');\n"
+             promise<Order>('b', (o) => o.status !== 'PAID' || o.status === 'OPEN');\n\
+             step<Order>('c', (b, a) => b.status === a.status || !ever(b, (p) => p.status === 'PAID'));\n\
+             promise<Order>('d', (o) => !ever(o, (p) => p.status !== 'OPEN' && ever(p, (q) => q.status === 'OPEN')));\n\
+             step<Order>('e', (b, a) => b.status === 'PAID' || a.status !== 'PAID');\n"
         ),
+    );
+    let step = serde_json::to_value(ir_promise_of(&dir, "c")).expect("JSON");
+    assert_eq!(
+        step,
+        serde_json::json!({"name": "c", "entity": "Order", "kind": "step", "at": "anabasis.promises.ts:6:1",
+        "holds": {"or": [
+            {"cmp": [{"field": "status", "row": "before"}, "=", {"field": "status", "row": "after"}]},
+            {"not": {"ever": {"cmp": [{"field": "status"}, "=", "PAID"]}}}
+        ]}})
+    );
+    let nested = serde_json::to_value(ir_promise_of(&dir, "d")).expect("JSON")["holds"].clone();
+    assert_eq!(
+        nested,
+        serde_json::json!({"not": {"ever": {"and": [
+            {"cmp": [{"field": "status"}, "!=", "OPEN"]},
+            {"ever": {"cmp": [{"field": "status"}, "=", "OPEN"]}}
+        ]}}})
     );
     let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
     let names: Vec<&str> = ir.promises.iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(names, ["a", "b"]);
+    assert_eq!(names, ["a", "b", "c", "d", "e"]);
     assert_eq!(
-        serde_json::to_value(&ir.promises[0].holds).expect("JSON"),
+        serde_json::to_value(&ir.promises[0]).expect("JSON")["holds"],
         serde_json::json!({"and": [
             {"not": {"cmp": [{"field": "units"}, "<", -1]}},
             {"or": [
@@ -157,6 +370,14 @@ fn the_subset_is_accepted() {
             ]}
         ]})
     );
+}
+
+fn ir_promise_of(dir: &TempDir, name: &str) -> anabasis::ir::UserPromise {
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    ir.promises
+        .into_iter()
+        .find(|p| p.name == name)
+        .unwrap_or_else(|| panic!("no promise {name}"))
 }
 
 /// The promises file is read, not run: it is no process and leaves nothing
@@ -361,4 +582,448 @@ fn a_field_written_through_an_alias_or_a_library_is_any_value() {
             "`{bump}`: {json}"
         );
     }
+}
+
+/// A `Decimal` field compares through its Decimal.js methods, against a
+/// number, a decimal string or another field, and the IR keeps the
+/// literal exact with the field's scale.
+#[test]
+fn a_decimal_field_compares_through_its_methods() {
+    let dir = project(
+        "decimal",
+        &format!(
+            "{HEADER}promise<Stock>('priced', (s) => s.price.greaterThanOrEqualTo('0.50') && !s.price.eq(99.9));\n"
+        ),
+    );
+    let ir: Ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let value = serde_json::to_value(&ir).expect("json");
+    assert_eq!(
+        value["promises"][0]["holds"],
+        serde_json::json!({"and": [
+            {"cmp": [{"field": "price"}, ">=", {"dec": "0.5"}]},
+            {"not": {"cmp": [{"field": "price"}, "=", {"dec": "99.9"}]}}
+        ]})
+    );
+    let stock = value["entities"]
+        .as_array()
+        .and_then(|es| es.iter().find(|e| e["name"] == "Stock"))
+        .expect("Stock");
+    assert_eq!(stock["fields"][0]["scale"], 2, "{stock}");
+    // Prisma's default `Decimal` keeps 30 places; the model counts
+    // millionths of it, and `0` and `'0.01'` are whole numbers of those.
+    let dir = project(
+        "decimal-default",
+        &format!("{HEADER}promise<Stock>('plain', (s) => s.plain.gte(0) && s.plain.lt('0.01'));\n"),
+    );
+    let ir: Ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let value = serde_json::to_value(&ir).expect("json");
+    let stock = value["entities"]
+        .as_array()
+        .and_then(|es| es.iter().find(|e| e["name"] == "Stock"))
+        .expect("Stock");
+    assert_eq!(stock["fields"][0]["scale"], 30, "{stock}");
+}
+
+/// A callback on a method no entry point is made from hears nothing: the
+/// report says so instead of dropping the link.
+#[test]
+fn a_callback_that_is_not_an_entry_point_is_not_covered() {
+    let dir = project(
+        "callback-unused",
+        &format!(
+            "{HEADER}import {{ callback }} from './anabasis.js';\n\
+             const g = provider<Stock, 'A'>('g', ['A']);\n\
+             callback(g, StockService.prototype.enough, (id, units) => ({{ row: {{ id }}, outcome: units }}));\n"
+        ),
+    );
+    let ir: Ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        ir.uncovered.iter().any(|u| u.at.line == 6
+            && u.why
+                .contains("`callback` names a method that is not an entry point")),
+        "{:?}",
+        ir.uncovered
+    );
+    assert_eq!(ir.providers.len(), 1);
+    assert!(ir.processes.iter().all(|p| p.callback.is_none()));
+}
+
+/// In a step, two fields compare only as one field before and after: the
+/// status against another enum field (a string against an index in the
+/// model) is an error at its place, and so is a field against itself on the
+/// same row.
+#[test]
+fn a_step_compares_two_fields_only_as_one_field_before_and_after() {
+    let with_kind = |name: &str, line: &str| {
+        let dir = project(name, &format!("{HEADER}{line}\n"));
+        let schema = dir.0.join("prisma/schema.prisma");
+        let text = fs::read_to_string(&schema)
+            .expect("the schema")
+            .replace(
+                "enum OrderStatus {",
+                "enum OrderKind {\n  RETAIL\n  BULK\n}\n\nenum OrderStatus {",
+            )
+            .replace(
+                "  status OrderStatus @default(OPEN)\n",
+                "  status OrderStatus @default(OPEN)\n  kind   OrderKind   @default(RETAIL)\n",
+            );
+        fs::write(&schema, text).expect("write the schema");
+        dir
+    };
+
+    let dir = with_kind(
+        "step-same-field",
+        "step<Order>('a', (b, a) => b.kind === a.kind || a.kind !== 'BULK');",
+    );
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        serde_json::to_value(&ir.promises[0]).expect("JSON")["holds"],
+        serde_json::json!({"or": [
+            {"cmp": [{"field": "kind", "row": "before"}, "=", {"field": "kind", "row": "after"}]},
+            {"cmp": [{"field": "kind", "row": "after"}, "!=", "BULK"]}
+        ]})
+    );
+
+    for (i, line) in [
+        "step<Order>('a', (b, a) => b.status === a.kind || a.status === 'OPEN');",
+        "step<Order>('a', (b, a) => b.kind === b.kind || a.kind === 'BULK');",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = with_kind(&format!("step-two-fields-{i}"), line);
+        let err = match anabasis::extract(&dir.0) {
+            Ok(_) => panic!("`{line}` was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.starts_with(&format!("{FILE}:4:28:"))
+                && err.contains("compare the status or enum field with one of its values"),
+            "`{line}`: got `{err}`"
+        );
+    }
+}
+
+/// Only the model of two rows holds foreign keys: a promise over one row, a
+/// step or an `ever` that names one is an error at the field (it would read
+/// as nothing the model tracks), and a promise over two rows may compare
+/// them, and the statuses of its two rows.
+#[test]
+fn a_foreign_key_is_named_only_by_a_promise_over_two_rows() {
+    let with_key = |name: &str, line: &str| {
+        let dir = project(name, &format!("{HEADER}{line}\n"));
+        let schema = dir.0.join("prisma/schema.prisma");
+        let text = fs::read_to_string(&schema)
+            .expect("the schema")
+            .replace(
+                "  status OrderStatus @default(OPEN)\n}",
+                "  status  OrderStatus @default(OPEN)\n  stockId String\n  stock   Stock       @relation(fields: [stockId], references: [id])\n}",
+            )
+            .replace(
+                "  units Int    @default(0)\n}",
+                "  units  Int     @default(0)\n  orders Order[]\n}",
+            );
+        assert!(text.contains("stockId String"), "{text}");
+        fs::write(&schema, text).expect("write the schema");
+        dir
+    };
+
+    for (i, (line, at)) in [
+        (
+            "promise<Order>('a', (o) => o.stockId !== o.stockId || o.status === 'OPEN');",
+            "4:28",
+        ),
+        ("step<Order>('a', (b, a) => b.stockId === a.stockId);", "4:28"),
+        (
+            "promise<Order>('a', (o) => o.status !== 'PAID' || !ever(o, (p) => p.stockId === p.stockId));",
+            "4:67",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = with_key(&format!("fk-refused-{i}"), line);
+        let err = match anabasis::extract(&dir.0) {
+            Ok(_) => panic!("`{line}` was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.starts_with(&format!("{FILE}:{at}:"))
+                && err.contains("is a foreign key: only a promise over two rows may name one"),
+            "`{line}`: got `{err}`"
+        );
+    }
+
+    let dir = with_key(
+        "fk-two-rows",
+        "promise<Order>('a', (x, y) => x.stockId !== y.stockId || x.status !== 'PAID' || y.status !== 'PAID');\n\
+         promise<Order>('b', (x, y) => x.status === y.status || x.status !== 'PAID');",
+    );
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let names: Vec<&str> = ir.promises.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(
+        serde_json::to_value(&ir.promises[1]).expect("JSON")["holds"]["or"][0],
+        serde_json::json!({"cmp": [{"field": "status", "row": "x"}, "=", {"field": "status", "row": "y"}]})
+    );
+}
+
+/// With no decimal field tracked, the models have no NaN, so a Decimal.js
+/// test (which NaN fails both ways) is opaque; once a promise tracks a
+/// decimal field, it is a comparison and NaN is in every model.
+#[test]
+fn decimal_tests_are_opaque_until_a_decimal_field_is_tracked() {
+    let code = "import { Body, Controller, Param, Post } from '@nestjs/common';\n\
+                import { Prisma } from './generated/prisma/client.js';\n\
+                import { PrismaService } from './prisma.service.js';\n\
+                @Controller('lots')\n\
+                export class LotsController {\n\
+                  constructor(private readonly prisma: PrismaService) {}\n\
+                  @Post(':id/fill')\n\
+                  async fill(@Param('id') id: string, @Body() body: { qty: string }) {\n\
+                    const qty = new Prisma.Decimal(body.qty);\n\
+                    if (!qty.isFinite()) {\n\
+                      await this.prisma.stock.update({ where: { id }, data: { units: { decrement: 1 } } });\n\
+                    }\n\
+                  }\n\
+                }\n";
+    let conds = |promises: &str| {
+        let dir = project(
+            &format!("nan-{}", promises.len()),
+            &format!("{HEADER}{promises}\n"),
+        );
+        fs::write(dir.0.join("src/lots.controller.ts"), code).expect("write");
+        let ir: Ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+        let fill = ir
+            .processes
+            .iter()
+            .find(|p| p.id == "LotsController.fill")
+            .expect("fill");
+        serde_json::to_value(&fill.body[0]).expect("json")["cond"].clone()
+    };
+    assert_eq!(conds("promise<Stock>('u', (s) => s.units >= 0);"), "opaque");
+    assert_eq!(
+        conds(
+            "promise<Stock>('u', (s) => s.units >= 0);\npromise<Stock>('p', (s) => s.price.gte(0));"
+        ),
+        serde_json::json!({"not": {"cmp": ["body.qty", "=", "body.qty"]}})
+    );
+}
+
+/// A copy of corpus case 29 (Payment, and LedgerEntry rows tied to it by
+/// `paymentId`) whose promises file is `promises`.
+fn ledger(name: &str, promises: &str) -> TempDir {
+    let dir = TempDir::new(&format!("promises-{name}"));
+    let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../corpus/cases/29-ledger-double-post/buggy");
+    common::copy_project(&from, &dir.0);
+    fs::write(dir.0.join(FILE), promises).expect("write the promises file");
+    dir
+}
+
+const LEDGER: &str = "import type { LedgerEntry, Payment } from './src/generated/prisma/client.js';\n\
+                      import { EntryKind } from './src/generated/prisma/enums.js';\n\
+                      import { promise, rows } from './anabasis.js';\n";
+
+/// Every way out of the subset of promises over related rows (#40), the
+/// message it gives and where: line 4 is the first after the header.
+#[test]
+fn related_rows_outside_the_subset_are_an_error_at_their_place() {
+    let cases = [
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.kind === EntryKind.DEBIT).count() <= 1);",
+            "4:55",
+            "the filter must tie the rows to the promise's row",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id && p.id === e.paymentId).count() <= 1);",
+            "4:79",
+            "ties the rows to the promise's row twice",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.id === p.id).count() <= 1);",
+            "4:55",
+            "`LedgerEntry.id` is not a foreign key",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId !== p.id).count() <= 1);",
+            "4:55",
+            "tied to the promise's row with ===",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.amount).count() <= 1);",
+            "4:55",
+            "names a Payment by its `id`, not a Payment by its `amount`",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id && e.amount > 0).count() <= 1);",
+            "4:79",
+            "`amount` is not an enum field",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind === p.status).count() <= 1);",
+            "4:90",
+            "`p` is not a row parameter here or a Prisma enum",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).sum((e) => e.kind) <= p.amount);",
+            "4:88",
+            "`kind` is a EntryKind: `sum` totals a required `Int` field",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).filter((e) => e.kind === EntryKind.DEBIT));",
+            "4:30",
+            "`filter` is not supported on `rows(...)`",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).every((e) => e.kind === EntryKind.DEBIT) === true);",
+            "4:30",
+            "is true or false: use it on its own",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).count());",
+            "4:30",
+            "is a number: compare it",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id && rows<LedgerEntry>((x) => x.paymentId === p.id).count() > 0).count() <= 1);",
+            "4:79",
+            "cannot be inside another `rows(...)`",
+        ),
+        (
+            "promise<Payment>('a', (p, q) => rows<LedgerEntry>((e) => e.paymentId === p.id).count() <= 1);",
+            "4:33",
+            "a promise over two rows cannot use `rows(...)`",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).count() <= p.status);",
+            "4:88",
+            "compare a count or a sum with an integer or an `Int` field",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<Payment>((e) => e.id === p.id).count() <= 1);",
+            "4:30",
+            "rows of the promise's own model are not supported",
+        ),
+        (
+            "promise<Payment>('a', (p) => rows<Paymnt>((e) => e.id === p.id).count() <= 1);",
+            "4:30",
+            "`Paymnt` is not a model",
+        ),
+    ];
+    for (i, (line, at, message)) in cases.iter().enumerate() {
+        let dir = ledger(&format!("rows-bad-{i}"), &format!("{LEDGER}{line}\n"));
+        let err = match anabasis::extract(&dir.0) {
+            Ok(_) => panic!("`{line}` was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.starts_with(&format!("{FILE}:{at}:")) && err.contains(message),
+            "`{line}`: expected `{FILE}:{at}: ...{message}...`, got `{err}`"
+        );
+    }
+}
+
+/// `every` is a count of the rows failing its test that is 0, `some` one of
+/// the rows passing it above 0, each joined to the filter; the related
+/// model's foreign key and the fields a term reads are in the IR.
+#[test]
+fn every_and_some_are_counts() {
+    let dir = ledger(
+        "rows-good",
+        &format!(
+            "{LEDGER}promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id && e.kind !== EntryKind.DEBIT).every((e) => e.kind === EntryKind.REVERSAL));\n\
+             promise<Payment>('b', (p) => rows<LedgerEntry>((e) => p.id === e.paymentId).some((e) => e.kind === EntryKind.DEBIT));\n"
+        ),
+    );
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let holds = |i: usize| serde_json::to_value(&ir.promises[i]).expect("JSON")["holds"].clone();
+    let kind = |op: &str, v: &str| serde_json::json!({"cmp": [{"field": "kind"}, op, v]});
+    assert_eq!(
+        holds(0),
+        serde_json::json!({"cmp": [
+            {"count": {"entity": "LedgerEntry", "field": "paymentId", "where": {"and": [
+                kind("!=", "DEBIT"),
+                {"not": kind("=", "REVERSAL")}
+            ]}}},
+            "=", 0
+        ]})
+    );
+    assert_eq!(
+        holds(1),
+        serde_json::json!({"cmp": [
+            {"count": {"entity": "LedgerEntry", "field": "paymentId", "where": kind("=", "DEBIT")}},
+            ">", 0
+        ]})
+    );
+    let entry = ir
+        .entities
+        .iter()
+        .find(|e| e.name == "LedgerEntry")
+        .expect("an entity");
+    assert_eq!(
+        entry
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        ["kind"]
+    );
+    assert_eq!(
+        entry
+            .relations
+            .iter()
+            .map(|r| r.field.as_str())
+            .collect::<Vec<_>>(),
+        ["paymentId"]
+    );
+}
+
+/// The terms of one promise over rows of one model tie them by one foreign
+/// key: the model counts them on the row that key names (review of #40: a
+/// second key would have been counted on the first key's row).
+#[test]
+fn one_promise_ties_the_rows_of_a_model_by_one_key() {
+    let dir = ledger(
+        "rows-two-keys",
+        &format!(
+            "{LEDGER}promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).count() <= 1 && rows<LedgerEntry>((e) => e.otherId === p.id).count() <= 1);\n"
+        ),
+    );
+    common::edit(
+        &dir.0.join("prisma/schema.prisma"),
+        "  kind      EntryKind\n",
+        "  kind      EntryKind\n  otherId   String\n  other     Payment   @relation(\"other\", fields: [otherId], references: [id])\n",
+    );
+    let err = match anabasis::extract(&dir.0) {
+        Ok(_) => panic!("two keys were accepted"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.starts_with(&format!("{FILE}:4:1:")) && err.contains("by `paymentId` and by `otherId`"),
+        "{err}"
+    );
+}
+
+/// `_sum` is null over no rows: the IR names the total only through
+/// `?? 0`; tested as it is, it is a value nobody knows (review of #40).
+#[test]
+fn a_sum_is_a_number_only_through_a_zero_fallback() {
+    let dir = ledger(
+        "rows-sum-null",
+        &format!(
+            "{LEDGER}promise<Payment>('a', (p) => rows<LedgerEntry>((e) => e.paymentId === p.id).sum((e) => e.amount) <= p.amount);\n"
+        ),
+    );
+    common::edit(
+        &dir.0.join("src/payments/payments.service.ts"),
+        "  settle(id: string) {\n    return this.prisma.payment.updateMany({",
+        "  async settle(id: string) {\n    const s = await this.prisma.ledgerEntry.aggregate({ where: { paymentId: id }, _sum: { amount: true } });\n    if (s._sum.amount === 0) return;\n    const t = await this.prisma.ledgerEntry.aggregate({ where: { paymentId: id }, _sum: { amount: true } });\n    if ((t._sum.amount ?? 0) > 5) return;\n    return this.prisma.payment.updateMany({",
+    );
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let text = serde_json::to_string(&ir).expect("JSON");
+    // The first test is opaque, the second compares the named total.
+    assert!(text.contains(r#""cond":"opaque""#), "{text}");
+    assert!(text.contains(r#"{"cmp":["t",">",5]}"#), "{text}");
+    assert!(!text.contains(r#"["s","=",0]"#), "{text}");
 }

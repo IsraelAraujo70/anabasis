@@ -1,0 +1,35 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts; a violation lists every
+# step that can leave the row breaking it.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "n/a"
+why = "No model has a status enum."
+
+[promises.transition-is-guarded]
+verdict = "n/a"
+why = "No model has a status enum."
+
+[promises.no-stale-transition]
+verdict = "n/a"
+why = "No model has a status enum."
+
+[promises.no-dead-state]
+verdict = "n/a"
+why = "No model has a status enum."
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No model has a status enum."
+
+[user.payouts-within-amount]
+verdict = "violated"
+why = """
+A payout credits itself, then sums the payouts of the transfer and rolls back when the total passes the amount. In a READ COMMITTED transaction that locks nothing, the sum sees its own payout but not another one not yet committed: two payouts both sum before either commits, both pass, and their commits, at the end of each transaction (after its last statement, the sum), pay out more than the transfer."""
+[[user.payouts-within-amount.at]]
+file = "src/transfers/transfers.service.ts"
+line = 25
+snippet = "const paid = await tx.payout.aggregate({ where: { transferId }, _sum: { amount: true } });"

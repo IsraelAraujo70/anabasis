@@ -47,7 +47,11 @@ impl TraceState {
             self.vars
                 .get("step")
                 .and_then(|s| s.field(f))
-                .and_then(Value::as_int)
+                .and_then(|v| match v {
+                    // A run of a model with symmetry is a model value.
+                    Value::Str(s) => super::tla::run_number(s).map(|n| n as i64),
+                    other => other.as_int(),
+                })
                 .unwrap_or(0) as usize
         };
         (get("p"), get("k"), get("a"))
@@ -99,7 +103,7 @@ pub fn explore(model: &Model, dir: &Path, checker: &Checker) -> Result<Explorati
         fs::write(dir.join(&file), text).map_err(|e| RunError(format!("{file}: {e}")))
     };
     write(format!("{name}.tla"), tla::spec(model))?;
-    write(format!("{name}.cfg"), tla::cfg())?;
+    write(format!("{name}.cfg"), tla::cfg(model))?;
     let mut seen: Vec<Event> = Vec::new();
     let mut known: BTreeSet<Event> = BTreeSet::new();
     let mut result = Exploration::default();

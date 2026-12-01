@@ -1,0 +1,27 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum JobStatus {
+  QUEUED
+  RUNNING
+  RETRY
+  DONE
+  FAILED
+}
+
+/// Geocodes one address with a provider that bills every call.
+model Job {
+  id        String    @id @default(uuid())
+  address   String
+  status    JobStatus @default(QUEUED)
+  /// Failed attempts so far; the attempt under way has this number.
+  attempts  Int       @default(0)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+}

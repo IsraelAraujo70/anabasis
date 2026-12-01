@@ -2,3 +2,6 @@
 node_modules/
 corpus/cases/*/*/src/generated/
 corpus/traces/
+examples/*/src/generated/
+__pycache__/
+*.pyc

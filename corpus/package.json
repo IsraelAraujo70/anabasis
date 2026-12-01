@@ -12,6 +12,7 @@
     "test": "pnpm run generate && vitest run"
   },
   "devDependencies": {
+    "@nestjs/bullmq": "12.0.2",
     "@nestjs/common": "12.6.3",
     "@nestjs/core": "12.6.3",
     "@nestjs/testing": "12.6.3",

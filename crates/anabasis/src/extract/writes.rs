@@ -32,6 +32,9 @@ pub(crate) struct WriteSet {
     any_field: bool,
     /// Some write whose property the extractor cannot name.
     dynamic: bool,
+    /// A `Date` may be changed in place somewhere (`setTime`, `setHours`, a
+    /// method named so taken as a value, a computed member).
+    pub date_setters: bool,
 }
 
 impl WriteSet {
@@ -46,6 +49,12 @@ impl WriteSet {
     /// Whether a property with this name may be written somewhere.
     pub fn writes(&self, prop: &str) -> bool {
         self.dynamic || self.props.contains(prop)
+    }
+
+    /// Some write whose property the extractor cannot name: a `Date`
+    /// method among them.
+    pub fn writes_dynamic(&self) -> bool {
+        self.dynamic
     }
 
     /// Whether a class field with this name may be written somewhere,
@@ -206,6 +215,24 @@ impl<'a> Visit<'a> for Finder {
                     ));
             if writer {
                 self.0.dynamic = true;
+            }
+            let date_setter = matches!(
+                name.strip_prefix("setUTC")
+                    .or_else(|| name.strip_prefix("set")),
+                Some(
+                    "Time"
+                        | "FullYear"
+                        | "Year"
+                        | "Month"
+                        | "Date"
+                        | "Hours"
+                        | "Minutes"
+                        | "Seconds"
+                        | "Milliseconds"
+                )
+            );
+            if date_setter {
+                self.0.date_setters = true;
             }
         }
         walk::walk_member_expression(self, it);

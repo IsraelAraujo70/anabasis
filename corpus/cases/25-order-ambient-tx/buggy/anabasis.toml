@@ -1,0 +1,11 @@
+# What anabasis needs to know that the schema and the code do not say.
+# No model has a status: only the promise in anabasis.promises.ts applies.
+
+[transactions]
+# Functions that run their callback inside prisma.$transaction. `runInTx`
+# passes the callback no client: it keeps the transaction client in
+# async-local storage while the callback runs.
+wrappers = ["runInTx"]
+# Injected clients that send each call to the transaction a wrapper keeps in
+# async-local storage, and to the plain client outside one.
+ambient = ["Db"]

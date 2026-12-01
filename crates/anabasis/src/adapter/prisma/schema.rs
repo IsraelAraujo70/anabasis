@@ -1,0 +1,530 @@
+//! A reader for the part of the Prisma schema language anabasis needs:
+//! `enum` and `model` blocks, their fields, and the attributes that say how a
+//! row is identified (`@id`, `@unique`), what a field defaults to
+//! (`@default`) and what the table and columns are called (`@map`, `@@map`).
+//! Everything else (`generator` options, `datasource`, `view`, `type`) is
+//! skipped, except the client generator's `output`, which tells the project
+//! loader where the generated client lives so it can leave it out, and the
+//! datasource's `provider`, which says which database adapter applies.
+//!
+//! Prisma's own parser lives inside the `prisma-engines` monorepo, and `psl`
+//! on crates.io is the Public Suffix List, hence this small one.
+
+use std::fmt;
+
+/// 1-based line and column (in characters).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pos {
+    pub line: u32,
+    pub column: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schema {
+    pub enums: Vec<EnumDef>,
+    pub models: Vec<ModelDef>,
+    /// `output` of each `generator` block, as written.
+    pub generator_outputs: Vec<String>,
+    /// `provider` of each `datasource` block, with its line.
+    pub datasource_providers: Vec<(String, u32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumDef {
+    pub name: String,
+    pub values: Vec<(String, Pos)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelDef {
+    pub name: String,
+    /// The table name: `@@map("...")`, or the model name.
+    pub table: String,
+    pub fields: Vec<FieldDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDef {
+    pub name: String,
+    pub at: Pos,
+    /// The type name without `?` or `[]`.
+    pub ty: String,
+    pub optional: bool,
+    pub list: bool,
+    pub id: bool,
+    pub unique: bool,
+    /// The argument of `@default(...)`, as written.
+    pub default: Option<String>,
+    /// The column name: `@map("...")`, or the field name.
+    pub column: String,
+    /// For a `Decimal`, the number of decimal places the column keeps:
+    /// `@db.Decimal(p, s)` says `s`, `@db.Money` 2, and Prisma's default
+    /// on Postgres is `Decimal(65, 30)`. `None` for any other type, and for
+    /// `@db.Decimal` with no arguments: a `numeric` that keeps every place.
+    pub scale: Option<u32>,
+    /// `@relation(fields: [...], references: [...])`: the foreign-key fields
+    /// of this model and the fields of `ty` they reference.
+    pub relation: Option<(Vec<String>, Vec<String>)>,
+    /// For a relation field, the scalar fields of this model it stores in
+    /// (`@relation(fields: [...])`): a write through the relation sets them.
+    pub relation_fields: Vec<String>,
+    /// `@updatedAt`: the client sets it to the clock on every create and
+    /// update that does not set it.
+    pub updated_at: bool,
+}
+
+impl Schema {
+    pub fn model(&self, name: &str) -> Option<&ModelDef> {
+        self.models.iter().find(|m| m.name == name)
+    }
+
+    pub fn enum_def(&self, name: &str) -> Option<&EnumDef> {
+        self.enums.iter().find(|e| e.name == name)
+    }
+}
+
+impl ModelDef {
+    pub fn field(&self, name: &str) -> Option<&FieldDef> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// Single-field foreign keys, in schema order: the field (its position
+    /// is the foreign-key field's), the model it references and the
+    /// referenced field.
+    pub fn relations(&self) -> Vec<(&FieldDef, &str, &str)> {
+        let mut out = Vec::new();
+        for f in &self.fields {
+            if let Some((fields, refs)) = &f.relation
+                && let ([fk], [target]) = (fields.as_slice(), refs.as_slice())
+                && let Some(fk) = self.field(fk)
+            {
+                out.push((fk, f.ty.as_str(), target.as_str()));
+            }
+        }
+        out.sort_by_key(|(fk, ..)| (fk.at.line, fk.at.column));
+        out
+    }
+
+    /// The relation field (`seat Seat @relation(fields: [seatId], ...)`)
+    /// whose foreign key is `fk`.
+    pub fn relation_field(&self, fk: &str) -> Option<&str> {
+        self.fields.iter().find_map(|f| match &f.relation {
+            Some((fields, _)) if fields.len() == 1 && fields[0] == fk => Some(f.name.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Fields that identify one row on their own: `@id` first, then `@unique`.
+    pub fn unique_fields(&self) -> impl Iterator<Item = &FieldDef> {
+        let ids = self.fields.iter().filter(|f| f.id);
+        ids.chain(self.fields.iter().filter(|f| f.unique && !f.id))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaError {
+    pub line: u32,
+    pub message: String,
+}
+
+impl fmt::Display for SchemaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line {}: {}", self.line, self.message)
+    }
+}
+
+impl std::error::Error for SchemaError {}
+
+enum Block {
+    Enum(EnumDef),
+    Model(ModelDef),
+    Generator,
+    Datasource,
+    Other,
+}
+
+pub fn parse(text: &str) -> Result<Schema, SchemaError> {
+    let mut schema = Schema {
+        enums: Vec::new(),
+        models: Vec::new(),
+        generator_outputs: Vec::new(),
+        datasource_providers: Vec::new(),
+    };
+    let mut open: Option<(Block, u32)> = None;
+    for (index, raw) in text.lines().enumerate() {
+        let line_no = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        let line = strip_comment(raw);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((block, _)) = &mut open else {
+            let Some(header) = trimmed.strip_suffix('{') else {
+                return Err(SchemaError {
+                    line: line_no,
+                    message: format!(
+                        "expected a block header like `model Name {{`, found `{trimmed}`"
+                    ),
+                });
+            };
+            let mut words = header.split_whitespace();
+            let (keyword, name) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+            if name.is_empty() || words.next().is_some() {
+                return Err(SchemaError {
+                    line: line_no,
+                    message: format!("expected `<keyword> <Name> {{`, found `{trimmed}`"),
+                });
+            }
+            let block = match keyword {
+                "enum" => Block::Enum(EnumDef {
+                    name: name.into(),
+                    values: Vec::new(),
+                }),
+                "model" => Block::Model(ModelDef {
+                    name: name.into(),
+                    table: name.into(),
+                    fields: Vec::new(),
+                }),
+                "generator" => Block::Generator,
+                "datasource" => Block::Datasource,
+                _ => Block::Other,
+            };
+            open = Some((block, line_no));
+            continue;
+        };
+        if trimmed == "}" {
+            if let Some((block, _)) = open.take() {
+                match block {
+                    Block::Enum(e) => schema.enums.push(e),
+                    Block::Model(m) => schema.models.push(m),
+                    Block::Generator | Block::Datasource | Block::Other => {}
+                }
+            }
+            continue;
+        }
+        match block {
+            Block::Enum(e) => {
+                if trimmed.starts_with("@@") {
+                    continue;
+                }
+                let name = first_word(trimmed);
+                e.values.push((name.into(), pos_of(raw, name, line_no)));
+            }
+            Block::Model(m) => {
+                if let Some(attr) = trimmed.strip_prefix("@@") {
+                    if let Some(table) = attr.strip_prefix("map").and_then(string_arg) {
+                        m.table = table;
+                    }
+                    continue;
+                }
+                m.fields.push(parse_field(raw, trimmed, line_no)?);
+            }
+            Block::Generator => {
+                let mut kv = trimmed.splitn(2, '=');
+                if let (Some(key), Some(value)) = (kv.next(), kv.next())
+                    && key.trim() == "output"
+                    && let Some(output) = unquote(value.trim())
+                {
+                    schema.generator_outputs.push(output);
+                }
+            }
+            Block::Datasource => {
+                let mut kv = trimmed.splitn(2, '=');
+                if let (Some(key), Some(value)) = (kv.next(), kv.next())
+                    && key.trim() == "provider"
+                {
+                    let value = value.trim();
+                    let provider = unquote(value).unwrap_or_else(|| value.to_owned());
+                    schema.datasource_providers.push((provider, line_no));
+                }
+            }
+            Block::Other => {}
+        }
+    }
+    if let Some((_, line)) = open {
+        return Err(SchemaError {
+            line,
+            message: "block is never closed".into(),
+        });
+    }
+    Ok(schema)
+}
+
+fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaError> {
+    let mut rest = trimmed;
+    let name = first_word(rest);
+    rest = rest[name.len()..].trim_start();
+    let ty_word = first_word(rest);
+    if ty_word.is_empty() {
+        return Err(SchemaError {
+            line,
+            message: format!("field `{name}` has no type"),
+        });
+    }
+    rest = rest[ty_word.len()..].trim_start();
+    let (ty, optional, list) = if let Some(t) = ty_word.strip_suffix('?') {
+        (t, true, false)
+    } else if let Some(t) = ty_word.strip_suffix("[]") {
+        (t, false, true)
+    } else {
+        (ty_word, false, false)
+    };
+    let mut field = FieldDef {
+        name: name.into(),
+        at: pos_of(raw, name, line),
+        ty: ty.into(),
+        optional,
+        list,
+        id: false,
+        unique: false,
+        default: None,
+        column: name.into(),
+        scale: (ty == "Decimal").then_some(30),
+        relation: None,
+        relation_fields: Vec::new(),
+        updated_at: false,
+    };
+    for (attr, args) in attributes(rest) {
+        match attr {
+            "id" => field.id = true,
+            "unique" => field.unique = true,
+            "default" => field.default = args.map(|a| a.trim().to_owned()),
+            "relation" => {
+                field.relation = args.and_then(relation_args);
+                field.relation_fields = args.map(relation_fields).unwrap_or_default();
+            }
+            "updatedAt" => field.updated_at = true,
+            "map" => {
+                if let Some(column) = args.and_then(|a| unquote(a.trim())) {
+                    field.column = column;
+                }
+            }
+            "db.Decimal" if field.scale.is_some() => {
+                // `Decimal(p)` is `Decimal(p, 0)`; no arguments, a `numeric`
+                // that keeps every place (`None`).
+                field.scale = args.map(str::trim).filter(|a| !a.is_empty()).map(|a| {
+                    a.split(',')
+                        .nth(1)
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(0)
+                });
+            }
+            "db.Money" if field.scale.is_some() => field.scale = Some(2),
+            _ => {}
+        }
+    }
+    Ok(field)
+}
+
+/// The `fields` and `references` lists of a `@relation(...)`, when it has
+/// both.
+fn relation_args(args: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let list = |key: &str| -> Option<Vec<String>> {
+        let at = args.find(&format!("{key}:"))?;
+        let rest = &args[at + key.len() + 1..];
+        let open = rest.find('[')?;
+        let close = rest.find(']')?;
+        Some(
+            rest[open + 1..close]
+                .split(',')
+                .map(|f| f.trim().to_owned())
+                .filter(|f| !f.is_empty())
+                .collect(),
+        )
+    };
+    Some((list("fields")?, list("references")?))
+}
+
+/// The names in `fields: [a, b]` of a `@relation(...)`'s arguments.
+fn relation_fields(args: &str) -> Vec<String> {
+    let Some(start) = args.find("fields:") else {
+        return Vec::new();
+    };
+    let rest = &args[start + "fields:".len()..];
+    let (Some(open), Some(close)) = (rest.find('['), rest.find(']')) else {
+        return Vec::new();
+    };
+    if close < open {
+        return Vec::new();
+    }
+    rest[open + 1..close]
+        .split(',')
+        .map(|f| f.trim().to_owned())
+        .filter(|f| !f.is_empty())
+        .collect()
+}
+
+/// `@name` or `@name(args)` attributes on a field line, with balanced
+/// parentheses and string literals inside the arguments.
+fn attributes(mut rest: &str) -> Vec<(&str, Option<&str>)> {
+    let mut out = Vec::new();
+    while let Some(start) = rest.find('@') {
+        rest = &rest[start + 1..];
+        let name_len = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+            .unwrap_or(rest.len());
+        let name = &rest[..name_len];
+        rest = &rest[name_len..];
+        if rest.starts_with('(') {
+            let close = matching_paren(rest).unwrap_or(rest.len() - 1);
+            out.push((name, Some(&rest[1..close])));
+            rest = &rest[(close + 1).min(rest.len())..];
+        } else {
+            out.push((name, None));
+        }
+    }
+    out
+}
+
+fn matching_paren(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `("x")` → `x`.
+fn string_arg(text: &str) -> Option<String> {
+    let inner = text.trim().strip_prefix('(')?.strip_suffix(')')?;
+    let first = inner.split(',').next()?.trim();
+    let first = first.strip_prefix("name:").map_or(first, str::trim);
+    unquote(first)
+}
+
+fn unquote(text: &str) -> Option<String> {
+    text.strip_prefix('"')?.strip_suffix('"').map(str::to_owned)
+}
+
+fn first_word(text: &str) -> &str {
+    let end = text
+        .find(|c: char| c.is_whitespace() || c == '@')
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+/// Drops a `//` comment that is not inside a string literal.
+fn strip_comment(line: &str) -> &str {
+    let mut in_string = false;
+    let mut prev = '\0';
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' if prev != '\\' => in_string = !in_string,
+            '/' if !in_string && prev == '/' => return &line[..i - 1],
+            _ => {}
+        }
+        prev = c;
+    }
+    line
+}
+
+fn pos_of(raw: &str, word: &str, line: u32) -> Pos {
+    let byte = raw.find(word).unwrap_or(0);
+    let column = raw[..byte].chars().count() + 1;
+    Pos {
+        line,
+        column: u32::try_from(column).unwrap_or(u32::MAX),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCHEMA: &str = r#"
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma" // generated code
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// Where an order is.
+enum OrderStatus {
+  PENDING
+  PAID   @map("paid")
+  @@map("order_status")
+}
+
+model Order {
+  id         String      @id @default(uuid())
+  ref        String      @unique @map("order_ref")
+  status     OrderStatus @default(PENDING)
+  note       String?     @default("a // b")
+  items      Item[]
+  @@map("orders")
+}
+"#;
+
+    #[test]
+    fn reads_enums_models_and_the_attributes_that_matter() {
+        let schema = parse(SCHEMA).unwrap();
+        assert_eq!(schema.generator_outputs, ["../src/generated/prisma"]);
+        assert_eq!(schema.datasource_providers, [("postgresql".to_owned(), 8)]);
+        let status = schema.enum_def("OrderStatus").unwrap();
+        let values: Vec<_> = status.values.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(values, ["PENDING", "PAID"]);
+        assert_eq!(
+            status.values[1].1,
+            Pos {
+                line: 14,
+                column: 3
+            }
+        );
+
+        let order = schema.model("Order").unwrap();
+        assert_eq!(order.table, "orders");
+        let field = order.field("status").unwrap();
+        assert_eq!(
+            (field.ty.as_str(), field.default.as_deref()),
+            ("OrderStatus", Some("PENDING"))
+        );
+        assert_eq!(
+            field.at,
+            Pos {
+                line: 21,
+                column: 3
+            }
+        );
+        let ref_field = order.field("ref").unwrap();
+        assert!(ref_field.unique && !ref_field.id);
+        assert_eq!(ref_field.column, "order_ref");
+        assert_eq!(
+            order.field("note").unwrap().default.as_deref(),
+            Some("\"a // b\"")
+        );
+        assert!(order.field("note").unwrap().optional);
+        assert!(order.field("items").unwrap().list);
+        let unique: Vec<_> = order.unique_fields().map(|f| f.name.as_str()).collect();
+        assert_eq!(unique, ["id", "ref"]);
+    }
+
+    #[test]
+    fn an_unclosed_block_is_an_error_at_its_header() {
+        let err = parse("model A {\n  id String @id\n").unwrap_err();
+        assert_eq!(err.line, 1);
+    }
+}

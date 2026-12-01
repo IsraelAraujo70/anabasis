@@ -1,0 +1,40 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `[user.*]` are the promises of anabasis.promises.ts: `lease<Job>('job-lease', ...)`
+# declares `job-lease/after-expiry` and `job-lease/fenced`.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
+
+[user."job-lease/after-expiry"]
+verdict = "violated"
+why = """
+A redelivery of a RUNNING job takes it over at once: `take` never compares `leasedAt` with the clock, so a second worker takes the job while the first one's lease still runs."""
+[[user."job-lease/after-expiry".at]]
+file = "src/jobs/jobs.service.ts"
+line = 26
+snippet = "return this.prisma.job.update({"
+
+[user."job-lease/fenced"]
+verdict = "violated"
+why = """
+The first worker's lease runs out and a redelivery takes the job over; the first worker then comes back and `finish` writes DONE: its `where` asks only for a RUNNING job, never for the lease the worker took."""
+[[user."job-lease/fenced".at]]
+file = "src/jobs/jobs.service.ts"
+line = 33
+snippet = "return this.prisma.job.update({"
