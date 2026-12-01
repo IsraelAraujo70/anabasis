@@ -12,7 +12,7 @@ use oxc_span::Span;
 
 use crate::adapter;
 use crate::extract::interp::lower_first;
-use crate::extract::ops::{BindId, Filter, ICond, IOp, IRelated, IRow, IUpdate, IVal};
+use crate::extract::ops::{BindId, Filter, ICond, IOp, IRelated, IRow, IUpdate, IVal, Name};
 use crate::extract::value::{Handle, Obj, RowVal, Value, name_of};
 use crate::extract::{BindKind, Extractor};
 use crate::ir::{CmpOp, CreateStatus, Isolation, OnNoMatch, To, Where};
@@ -528,7 +528,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         entity: usize,
         method: &str,
         arg: &Value<'a>,
-        site: super::ops::Site,
+        site: crate::extract::ops::Site,
     ) -> Value<'a> {
         let opts = match arg {
             Value::Object(o) if !o.opaque => o.clone(),
