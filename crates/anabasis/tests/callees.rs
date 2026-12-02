@@ -75,8 +75,8 @@ fn a_fallback_replaces_the_nullish_alternatives_of_its_left_side() {
 }
 
 /// A factory with no `default`: a kind it lacks returns `undefined`, and the
-/// call on it throws (the create after it does not run) instead of being
-/// any code.
+/// call on it throws instead of being any code. An optional call earlier in
+/// a chain could skip it, so the IR keeps the path that goes on too.
 #[test]
 fn a_factory_returns_every_value_it_may_return_and_undefined_throws() {
     let call = "src/jobs.controller.ts:33:11";
@@ -89,7 +89,12 @@ fn a_factory_returns_every_value_it_may_return_and_undefined_throws() {
                 vec![alternatives(
                     call,
                     vec![finish("FAILED", FAIL_WORKER, call)],
-                    vec![json!({"op": "throw", "at": call})],
+                    // It throws at once; or nothing runs (an optional chain may skip
+                    // it); or the arguments (none here) run and it throws.
+                    vec![json!({"op": "if", "cond": "opaque", "at": call,
+                                "then": [{"op": "throw", "at": call}],
+                                "else": [{"op": "if", "cond": "opaque", "at": call,
+                                          "then": [{"op": "throw", "at": call}]}]})],
                 )],
             ),
             create("src/jobs.controller.ts:34:11"),
@@ -155,7 +160,10 @@ fn a_nullish_callee_throws_after_its_arguments_run() {
             vec![alternatives(
                 call,
                 vec![started.clone(), runner("FAILED", FAIL_WORKER, 66)],
-                vec![started],
+                // Nothing runs (an optional chain skips it), or `start`
+                // runs and the call throws (pruned: the run's last step).
+                vec![json!({"op": "if", "cond": "opaque", "at": call,
+                            "then": [{"op": "if", "cond": "opaque", "at": call, "then": [started]}]})],
             )],
         )])
     );
@@ -216,4 +224,86 @@ fn the_report_counts_calls_by_how_many_targets_they_reach() {
         .unwrap_or_else(|e| panic!("{e:?}"));
     let calls = serde_json::to_value(report.calls).expect("serializes");
     assert_eq!(calls, json!({"one": 8, "several": 7, "havoc": 0}));
+}
+
+/// Whether some path through `ops` reaches an operation `hit` accepts
+/// before a `throw` ends it.
+fn reaches(ops: &[Value], hit: &dyn Fn(&Value) -> bool) -> bool {
+    // The paths through `ops` from `i` on.
+    fn go(ops: &[Value], i: usize, hit: &dyn Fn(&Value) -> bool) -> bool {
+        let Some(op) = ops.get(i) else { return false };
+        if hit(op) {
+            return true;
+        }
+        match op["op"].as_str() {
+            Some("throw") => false,
+            Some("if") => {
+                let branch = |key: &str| {
+                    let mut path: Vec<Value> = op[key].as_array().cloned().unwrap_or_default();
+                    path.extend(ops[i + 1..].iter().cloned());
+                    go(&path, 0, hit)
+                };
+                branch("then") || branch("else")
+            }
+            Some("transaction" | "block") => {
+                let mut path: Vec<Value> = op["body"].as_array().cloned().unwrap_or_default();
+                path.extend(ops[i + 1..].iter().cloned());
+                go(&path, 0, hit)
+            }
+            _ => go(ops, i + 1, hit),
+        }
+    }
+    go(ops, 0, hit)
+}
+
+/// Each entry point of `tests/fixtures/callees-review` reaches its write
+/// (or a havoc, where the callee is not followed) on some path that throws
+/// nowhere before it: in JS the write runs. Each was a false pass of the
+/// first review round (#66): an optional chain, a default parameter, a set
+/// nested in an object something changes, a `return` in a loop the
+/// extractor does not model, a method `Object.prototype` gives, a table
+/// with a `__proto__`, an `@Optional()` dependency.
+#[test]
+fn every_review_shape_reaches_the_write_that_runs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/callees-review");
+    let ir = anabasis::extract(&root).unwrap_or_else(|e| panic!("{e:?}"));
+    let ir = serde_json::to_value(ir).expect("the IR serializes");
+    let write = |at: &'static str| {
+        move |op: &Value| op["op"] == "havoc" || (op["op"] == "write" && op["at"] == at)
+    };
+    let start = "src/review.controller.ts:150:12";
+    let shapes = [
+        ("chain", start),
+        ("withDefault", start),
+        ("nested", start),
+        ("loop", start),
+        ("protoMethod", start),
+        ("protoTable", "src/review.controller.ts:57:12"),
+        ("optional", start),
+    ];
+    let mut failures = Vec::new();
+    for (method, at) in shapes {
+        let id = format!("ReviewController.{method}");
+        let process = ir["processes"]
+            .as_array()
+            .expect("processes")
+            .iter()
+            .find(|p| p["id"] == id.as_str())
+            .unwrap_or_else(|| panic!("no process {id}"));
+        let body = process["body"].as_array().cloned().unwrap_or_default();
+        if !reaches(&body, &write(at)) {
+            failures.push(format!(
+                "{id}: {}",
+                serde_json::to_string(&body).unwrap_or_default()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    // The default replaces the `undefined` the caller passed: `guard()`
+    // never calls `undefined`.
+    let text = serde_json::to_string(&ir).expect("serializes");
+    assert!(
+        !text.contains(r#"{"op":"throw","at":"src/review.controller.ts:25:3""#),
+        "runGuard calls an `undefined` guard: {text}"
+    );
 }

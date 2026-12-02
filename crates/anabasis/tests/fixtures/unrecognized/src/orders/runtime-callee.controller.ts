@@ -57,6 +57,13 @@ export function rewire() {
   holder.run();
 }
 
+/** Module code that runs a write while it loads: a default in a destructuring of a literal (#66 review). */
+const loadDb = new PrismaService();
+function shipAtLoad(id: string) {
+  return loadDb.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } }); // uncovered: only
+}
+const { shippedAtLoad = shipAtLoad('a') } = {}; // uncovered: only
+
 /** More targets than the budget follows. */
 function nine(n: number) {
   switch (n) {

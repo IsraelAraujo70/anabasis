@@ -233,6 +233,22 @@ pub enum TPart<'a> {
     Value(Value<'a>),
 }
 
+/// The members of `Object.prototype`, which a literal has without saying.
+const OBJECT_PROTOTYPE: [&str; 12] = [
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+    "__proto__",
+    "constructor",
+    "hasOwnProperty",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "toLocaleString",
+    "toString",
+    "valueOf",
+];
+
 /// An object literal. Later properties win; `opaque` means a spread of
 /// something unknown came after the properties it may override.
 #[derive(Clone, Default)]
@@ -250,6 +266,8 @@ impl<'a> Obj<'a> {
         match self.props.iter().rev().find(|(k, _)| k == key) {
             Some((_, v)) => v.clone(),
             None if self.opaque && !self.absent.iter().any(|a| a == key) => Value::Unknown,
+            // Every object literal inherits these (#66 review).
+            None if OBJECT_PROTOTYPE.contains(&key) => Value::Missing,
             None => Value::Undefined,
         }
     }

@@ -1,0 +1,5 @@
+# Shapes the first review round of #66 found the IR stopping where the code
+# goes on (tests/callees.rs).
+
+[entities.Job]
+terminal = ["DONE", "FAILED"]

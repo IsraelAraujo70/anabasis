@@ -825,7 +825,6 @@ fn declares_table(stmt: &Statement<'_>) -> bool {
             | Expression::NullLiteral(_)
             | Expression::ArrowFunctionExpression(_)
             | Expression::FunctionExpression(_) => true,
-            Expression::StaticMemberExpression(m) => matches!(m.object, Expression::Identifier(_)),
             Expression::TSAsExpression(t) => inert(&t.expression),
             Expression::TSSatisfiesExpression(t) => inert(&t.expression),
             Expression::ObjectExpression(o) => o.properties.iter().all(|p| match p {
@@ -833,7 +832,8 @@ fn declares_table(stmt: &Statement<'_>) -> bool {
                     p.key.static_name().is_some() && inert(&p.value)
                 }
                 oxc_ast::ast::ObjectPropertyKind::MethodProperty(m) => {
-                    m.key.static_name().is_some()
+                    m.kind == oxc_ast::ast::ObjectMethodKind::Method
+                        && m.key.static_name().is_some()
                 }
                 oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_) => false,
             }),
@@ -850,8 +850,9 @@ fn declares_table(stmt: &Statement<'_>) -> bool {
     };
     decl.kind == oxc_ast::ast::VariableDeclarationKind::Const
         && decl.declarations.iter().all(|d| {
-            d.init
-                .as_ref()
-                .is_some_and(|init| matches!(init, Expression::ObjectExpression(_)) && inert(init))
+            matches!(d.id, oxc_ast::ast::BindingPattern::BindingIdentifier(_))
+                && d.init.as_ref().is_some_and(|init| {
+                    matches!(init, Expression::ObjectExpression(_)) && inert(init)
+                })
         })
 }

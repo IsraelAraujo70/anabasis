@@ -202,6 +202,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if self.stmt_reaches_db(stmt, true) {
             self.havoc_all(stmt.span(), why);
         }
+        // A `return` in it returns some value the run did not see (#66
+        // review): the function's result is not only what the rest returns.
+        if returns_in(stmt) {
+            self.frame_mut().returns.push(Value::Unknown);
+        }
     }
 
     fn exec_var_decl(&mut self, decl: &'a VariableDeclaration<'a>) {
@@ -331,6 +336,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 // unknown value already stands for any other value.
                 match maybe {
                     Value::Missing => self.merge(taken, Value::Missing),
+                    // Each `undefined` among several values takes the default.
+                    Value::OneOf(alts) => {
+                        let alts: Vec<Value<'a>> = alts
+                            .iter()
+                            .map(|a| match a {
+                                Value::Undefined => taken.clone(),
+                                other => other.clone(),
+                            })
+                            .collect();
+                        let mut alts = alts.into_iter();
+                        let first = alts.next().unwrap_or(Value::Unknown);
+                        alts.fold(first, |acc, v| self.merge(acc, v))
+                    }
                     other if self.value_reaches_db(&taken) => self.merge(taken, other),
                     other => other,
                 }
@@ -408,11 +426,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// property it holds, or the status, is written in memory somewhere.
     fn object_may_change(&self, value: &Value<'a>) -> bool {
         fn keys<'v>(v: &'v Value<'_>, out: &mut Vec<&'v str>) {
-            if let Value::Object(o) = v {
-                for (k, v) in &o.props {
-                    out.push(k);
-                    keys(v, out);
+            match v {
+                Value::Object(o) => {
+                    for (k, v) in &o.props {
+                        out.push(k);
+                        keys(v, out);
+                    }
                 }
+                Value::OneOf(alts) => alts.iter().for_each(|a| keys(a, out)),
+                _ => {}
             }
         }
         let mut found = Vec::new();
@@ -1026,7 +1048,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }),
                     };
                     let value = self.eval(&p.value);
+                    // `__proto__: p` sets the prototype: a key the literal
+                    // lacks may be found on `p` (#66 review).
+                    let proto = !p.shorthand
+                        && matches!(
+                            p.key,
+                            PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
+                        )
+                        && key.as_deref() == Some("__proto__");
                     match key {
+                        _ if proto => {
+                            obj.opaque = true;
+                        }
                         Some(key) => obj.props.push((key, value)),
                         None => {
                             obj.props.clear();
@@ -2113,7 +2146,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         if inst.fields.is_none()
                             && let Some(ty) = &prop.type_annotation
                         {
-                            return self.injected(
+                            let v = self.injected(
                                 c.file,
                                 &prop.decorators,
                                 Some(ty),
@@ -2121,6 +2154,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 inst.container.then_some(inst.class),
                                 true,
                             );
+                            return maybe_absent(v, prop.optional || optional(&prop.decorators));
                         }
                         let v = match &prop.value {
                             Some(init) => {
@@ -2163,7 +2197,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         };
                     }
                     if is_property && named {
-                        return self.injected(
+                        let v = self.injected(
                             c.file,
                             &param.decorators,
                             param.type_annotation.as_deref(),
@@ -2171,6 +2205,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             inst.container.then_some(inst.class),
                             false,
                         );
+                        return maybe_absent(v, param.optional || optional(&param.decorators));
                     }
                 }
             }
@@ -2862,7 +2897,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::OneOf(alts) => {
                 let alts = alts.clone();
                 self.alternatives(call.span, &alts, |x, alt| match alt {
-                    Value::Undefined | Value::Null => x.nullish_call(call, true),
+                    Value::Undefined | Value::Null => x.nullish_call(call),
                     alt => x.call_method(call, alt, object_expr, prop),
                 })
             }
@@ -3120,7 +3155,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match f {
             Value::Reaching(alts) => self.reaching_call(call, &alts),
             Value::OneOf(alts) => self.alternatives(call.span, &alts, |x, alt| match alt {
-                Value::Undefined | Value::Null => x.nullish_call(call, false),
+                Value::Undefined | Value::Null => x.nullish_call(call),
                 alt => x.call_value(call, alt),
             }),
             Value::DbDynamic(_, model) => {
@@ -3198,27 +3233,30 @@ impl<'p, 'a> Extractor<'p, 'a> {
         values.fold(first, |acc, v| self.merge(acc, v))
     }
 
-    /// The alternative of a `OneOf` callee (or `receiver`) that is
-    /// `undefined` or `null`: an optional call gives `undefined`; any other
-    /// throws a `TypeError`, for a receiver when its method is read (before
-    /// the arguments run), for a callee once the arguments ran.
-    fn nullish_call(&mut self, call: &'a CallExpression<'a>, receiver: bool) -> Value<'a> {
-        // `obj?.m()` asks whether the receiver is nullish, `f?.()` the callee.
-        let optional = if receiver {
-            strip_parens(&call.callee)
-                .as_member_expression()
-                .is_some_and(|m| m.optional())
-        } else {
-            call.optional
-        };
-        if optional {
-            return Value::Undefined;
-        }
-        if !receiver {
-            self.eval_args(&call.arguments);
-        }
+    /// The alternative of a `OneOf` callee (or receiver) that is `undefined`
+    /// or `null`. Reading a method of it throws before the arguments run,
+    /// calling it throws after; an optional call anywhere earlier in its
+    /// chain (`get?.().run()`) skips it all. The IR takes each: it throws
+    /// at once, or nothing runs, or the arguments run and then it throws
+    /// (#66 review). Its value, where the run goes on, is `undefined`.
+    fn nullish_call(&mut self, call: &'a CallExpression<'a>) -> Value<'a> {
         let site = self.site(call.span);
-        self.emit(IOp::Throw { site });
+        let args = self.capture(|x| {
+            x.eval_args(&call.arguments);
+        });
+        let mut after_args = args;
+        after_args.push(IOp::Throw { site: site.clone() });
+        self.emit(IOp::If {
+            cond: ICond::Opaque,
+            site: site.clone(),
+            then: vec![IOp::Throw { site: site.clone() }],
+            otherwise: vec![IOp::If {
+                cond: ICond::Opaque,
+                site,
+                then: after_args,
+                otherwise: Vec::new(),
+            }],
+        });
         Value::Undefined
     }
 
@@ -4515,6 +4553,40 @@ fn ends_with_exit(stmts: &[Statement<'_>]) -> bool {
     )
 }
 
+/// An injected dependency the container may leave out (`@Optional()`, or a
+/// `?` on the parameter or field): it may also be `undefined` (#66 review).
+fn maybe_absent(v: Value<'_>, optional: bool) -> Value<'_> {
+    if !optional {
+        return v;
+    }
+    callee_set(&[v.clone(), Value::Undefined]).unwrap_or(v)
+}
+
+/// Whether `decorators` hold `@Optional()`.
+fn optional(decorators: &[oxc_ast::ast::Decorator<'_>]) -> bool {
+    decorators.iter().any(|d| match &d.expression {
+        Expression::CallExpression(c) => c.callee.is_specific_id("Optional"),
+        _ => false,
+    })
+}
+
+/// Whether `stmt` holds a `return` of the function it is in.
+fn returns_in(stmt: &Statement<'_>) -> bool {
+    use oxc_ast_visit::Visit;
+    struct Find(bool);
+    impl<'a> Visit<'a> for Find {
+        fn visit_return_statement(&mut self, _: &oxc_ast::ast::ReturnStatement<'a>) {
+            self.0 = true;
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_semantic::ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+        fn visit_class(&mut self, _: &oxc_ast::ast::Class<'a>) {}
+    }
+    let mut find = Find(false);
+    find.visit_statement(stmt);
+    find.0
+}
+
 /// `left || right` or `left ?? right` as the set of values it may give:
 /// each alternative of `left` that is surely nullish gives way to `right`,
 /// each surely an object or function stays. `None` when an alternative may
@@ -4655,6 +4727,7 @@ fn nesting(v: &Value<'_>) -> u32 {
     match v {
         Value::Object(o) => 1 + o.props.iter().map(|(_, v)| nesting(v)).max().unwrap_or(0),
         Value::Array(items) => 1 + items.iter().map(nesting).max().unwrap_or(0),
+        Value::OneOf(alts) => alts.iter().map(nesting).max().unwrap_or(0),
         _ => 0,
     }
 }
