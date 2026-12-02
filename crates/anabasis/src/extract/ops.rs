@@ -304,8 +304,11 @@ pub enum IOp {
     Throw {
         site: Site,
     },
+    /// With `fields`, a write summary: only these fields of rows that
+    /// exist (`ir::Op::Havoc`).
     Havoc {
         entity: usize,
+        fields: Option<Vec<String>>,
         site: Site,
     },
     /// A call that asks a provider about a row; `bind` is its answer.
@@ -659,12 +662,31 @@ fn route(
             _ => false,
         })
     }
-    fn havocked(ops: &[IOp], out: &mut BTreeSet<usize>, sites: &mut Vec<(usize, Site)>) {
+    /// One havoc per entity, at the first place: of every field when one
+    /// of them is, else of the fields the summaries name.
+    fn havocked(ops: &[IOp], out: &mut BTreeSet<usize>, sites: &mut Vec<IOp>) {
         for op in ops {
             match op {
-                IOp::Havoc { entity, site } => {
+                IOp::Havoc { entity, fields, .. } => {
                     if out.insert(*entity) {
-                        sites.push((*entity, site.clone()));
+                        sites.push(op.clone());
+                    } else if let Some(IOp::Havoc { fields: seen, .. }) = sites
+                        .iter_mut()
+                        .find(|h| matches!(h, IOp::Havoc { entity: e, .. } if e == entity))
+                    {
+                        *seen = match (seen.take(), fields) {
+                            (Some(mut a), Some(b)) => {
+                                a.extend(
+                                    b.iter()
+                                        .filter(|f| !a.contains(f))
+                                        .cloned()
+                                        .collect::<Vec<_>>(),
+                                );
+                                a.sort();
+                                Some(a)
+                            }
+                            _ => None,
+                        };
                     }
                 }
                 IOp::If {
@@ -726,10 +748,7 @@ fn route(
             let mut entities = BTreeSet::new();
             let mut sites = Vec::new();
             havocked(body, &mut entities, &mut sites);
-            let mut ops: Vec<IOp> = sites
-                .into_iter()
-                .map(|(entity, site)| IOp::Havoc { entity, site })
-                .collect();
+            let mut ops = sites;
             ops.extend(self.take());
             IOp::If {
                 cond: ICond::Opaque,
@@ -976,6 +995,7 @@ mod tests {
     fn havoc(entity: usize) -> IOp {
         IOp::Havoc {
             entity,
+            fields: None,
             site: site(),
         }
     }

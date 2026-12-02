@@ -870,6 +870,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 self.binary(b.operator, &left, &right)
             }
+            Expression::UnaryExpression(u)
+                if u.operator == UnaryOperator::Void
+                    && let Expression::CallExpression(call) = strip_parens(&u.argument) =>
+            {
+                self.eval_void_call(call);
+                Value::Undefined
+            }
             Expression::UnaryExpression(u) => {
                 let v = self.eval(&u.argument);
                 match u.operator {
@@ -1792,6 +1799,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if self.pure > 0 && !matches!(callee, Value::Class(_)) {
             return Value::Unknown;
         }
+        if !matches!(callee, Value::Class(_) | Value::DecimalCtor) {
+            self.note_lost_callee(&n.callee);
+        }
         if matches!(callee, Value::DecimalCtor) {
             return self.decimal_of(&n.arguments);
         }
@@ -2641,7 +2651,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     // ----- calls ------------------------------------------------------------
 
-    fn eval_call(&mut self, call: &'a CallExpression<'a>, awaited: bool) -> Value<'a> {
+    pub(crate) fn eval_call(&mut self, call: &'a CallExpression<'a>, awaited: bool) -> Value<'a> {
         if self.pure > 0 {
             return Value::Unknown;
         }
@@ -2654,7 +2664,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Statements started by a call whose promise is not awaited where it
     /// starts may run after whatever follows: their place in the order is
     /// not known.
-    fn detach_unawaited(&mut self, start: usize, awaited: bool, span: Span) {
+    pub(crate) fn detach_unawaited(&mut self, start: usize, awaited: bool, span: Span) {
         // Statements an argument awaited ran before the call started.
         let start = start.max(self.settled.min(self.block.len()));
         if awaited || self.block.len() <= start {
@@ -2671,7 +2681,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         );
     }
 
-    fn eval_call_inner(&mut self, call: &'a CallExpression<'a>) -> Value<'a> {
+    pub(crate) fn eval_call_inner(&mut self, call: &'a CallExpression<'a>) -> Value<'a> {
         let callee = strip_parens(&call.callee);
         if let Some(member) = callee.as_member_expression()
             && let Some(prop) = prop_name(member)
@@ -3610,6 +3620,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let has_queue = store.queue_key.is_some();
         let saved = self.ambient_pending.replace((work.clone(), false));
+        let saved_depth = self.ambient_body_depth.replace(self.frames.len() + 1);
         let saved_store = self.ambient_store.replace(store);
         let saved_opened = self.ambient_opened.take();
         let mut value = Value::Unknown;
@@ -3617,6 +3628,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let opened = self.ambient_pending.as_ref().is_some_and(|(_, o)| *o);
         let tx = std::mem::replace(&mut self.ambient_opened, saved_opened);
         self.ambient_pending = saved;
+        self.ambient_body_depth = saved_depth;
         self.ambient_store = saved_store;
         if !opened {
             self.block.append(&mut body);
@@ -3709,6 +3721,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.ambient_ctx.take(),
             self.ambient_store.take(),
             self.ambient_pending.take(),
+            self.ambient_body_depth.take(),
             std::mem::take(&mut self.txs),
         );
         let ops = self.capture(|x| {
@@ -3719,6 +3732,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.ambient_ctx,
             self.ambient_store,
             self.ambient_pending,
+            self.ambient_body_depth,
             self.txs,
         ) = saved;
         ops
@@ -3786,6 +3800,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
         args: Vec<Value<'a>>,
         span: Span,
     ) -> Value<'a> {
+        // `void <call>`: the method's write summary stands for the call.
+        if self.summarize_at == Some((self.file(), span))
+            && let Some(summary) = self.detached_summary(func, &args, span)
+        {
+            let joined = self.summarized.get_or_insert_default();
+            for (entity, fields) in summary {
+                super::summary::join(joined, entity, fields);
+            }
+            return Value::Unknown;
+        }
         let key = func.key();
         if self.frames.iter().any(|f| f.func == key) {
             if self.value_reaches_db(&Value::Func(func.clone())) {
@@ -3963,6 +3987,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Some((object, _)) => object,
             None => &call.callee,
         };
+        self.note_lost_callee(&call.callee);
         let reaches = args.iter().any(|a| self.value_reaches_db(a))
             || self.expr_reaches_db(callee_expr, false);
         for arg in &args {

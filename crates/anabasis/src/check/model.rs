@@ -901,6 +901,9 @@ fn compile_with(
     collapse: bool,
     bound: Option<Budget>,
 ) -> Result<Model, Over> {
+    // Write summaries: dropped where they set nothing the model reads.
+    let resolved = resolve_summaries(ir, entity, target);
+    let ir: &Ir = &resolved;
     // A promise over related rows: its model is the one of the IR rewritten
     // so that the related rows are numbers on the promise's row.
     let lowered;
@@ -1433,6 +1436,174 @@ fn exact_read_fields(ops: &[Op], entity: &str, out: &mut BTreeSet<String>) {
             _ => {}
         }
     }
+}
+
+/// `ir` with each write summary (`Op::Havoc` with `fields`) resolved for
+/// the model of `entity` for `target`: left out when none of its fields is
+/// one the model may read, else a havoc of the whole entity, as code the
+/// extractor cannot follow is. `docs/model.md`, "Write summaries", says why
+/// that keeps every behaviour.
+fn resolve_summaries<'i>(
+    ir: &'i Ir,
+    entity: &Entity,
+    target: Target<'_>,
+) -> std::borrow::Cow<'i, Ir> {
+    fn has_summary(ops: &[Op]) -> bool {
+        ops.iter().any(|op| match op {
+            Op::Havoc { fields, .. } => fields.is_some(),
+            Op::If {
+                then, otherwise, ..
+            } => has_summary(then) || has_summary(otherwise),
+            Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
+                has_summary(body)
+            }
+            _ => false,
+        })
+    }
+    fn resolve(ops: &[Op], reads: &dyn Fn(&str, &[String]) -> bool) -> Vec<Op> {
+        let mut out = Vec::with_capacity(ops.len());
+        for op in ops {
+            let op = match op {
+                Op::Havoc {
+                    entity,
+                    fields: Some(fields),
+                    at,
+                    via,
+                } => {
+                    if !reads(entity, fields) {
+                        continue;
+                    }
+                    Op::Havoc {
+                        entity: entity.clone(),
+                        fields: None,
+                        at: at.clone(),
+                        via: via.clone(),
+                    }
+                }
+                Op::If {
+                    cond,
+                    at,
+                    via,
+                    then,
+                    otherwise,
+                } => Op::If {
+                    cond: cond.clone(),
+                    at: at.clone(),
+                    via: via.clone(),
+                    then: resolve(then, reads),
+                    otherwise: resolve(otherwise, reads),
+                },
+                Op::Transaction {
+                    isolation,
+                    wrapper,
+                    at,
+                    via,
+                    body,
+                } => Op::Transaction {
+                    isolation: *isolation,
+                    wrapper: wrapper.clone(),
+                    at: at.clone(),
+                    via: via.clone(),
+                    body: resolve(body, reads),
+                },
+                Op::ForEach {
+                    source,
+                    bind,
+                    at,
+                    via,
+                    body,
+                } => Op::ForEach {
+                    source: source.clone(),
+                    bind: bind.clone(),
+                    at: at.clone(),
+                    via: via.clone(),
+                    body: resolve(body, reads),
+                },
+                Op::Block {
+                    label,
+                    at,
+                    via,
+                    body,
+                } => Op::Block {
+                    label: *label,
+                    at: at.clone(),
+                    via: via.clone(),
+                    body: resolve(body, reads),
+                },
+                other => other.clone(),
+            };
+            out.push(op);
+        }
+        out
+    }
+    if !ir.processes.iter().any(|p| has_summary(&p.body)) {
+        return std::borrow::Cow::Borrowed(ir);
+    }
+    // The fields of the promise's own entity its model may read besides its
+    // relations, `set_later` and time fields: the status, for the built-in
+    // promises; for a user promise, those it names or a filter of a write
+    // it depends on brings in, and the status when it counts or rewrites
+    // related rows (its model keeps the status then). A lease's model
+    // reads every field.
+    let status = entity.status.as_ref().map(|s| s.field.clone());
+    let own: Option<BTreeSet<String>> = match target {
+        Target::Status => Some(status.into_iter().collect()),
+        Target::Promise(
+            p @ UserPromise {
+                rule: Rule::Holds(holds),
+                ..
+            },
+        ) => {
+            let mut own = promise_fields(ir, entity, holds);
+            let mut counts = Vec::new();
+            holds.counts(&mut counts);
+            if !counts.is_empty() || p.rewrites_related() {
+                own.extend(status);
+            }
+            Some(own)
+        }
+        Target::Promise(_) => None,
+    };
+    // Of any other entity the model may read every field the IR lists; of
+    // an entity the IR does not hold, anything, as before. A summary of
+    // the lease model's own row is a write even when it sets nothing
+    // tracked (a fenced lease asks every write of its row), and so is one
+    // of an outbox a consumer is fed by (a filter on a text field the IR
+    // does not track may start matching): such a summary is always read.
+    let reads = |name: &str, fields: &[String]| -> bool {
+        let Some(e) = ir.entities.iter().find(|e| e.name == name) else {
+            return true;
+        };
+        let outbox = ir
+            .processes
+            .iter()
+            .any(|p| p.delivery.as_ref().is_some_and(|d| d.entity == name));
+        if outbox || name == entity.name && own.is_none() {
+            return true;
+        }
+        fields.iter().any(|field| {
+            let structural = e.relations.iter().any(|r| r.field == *field)
+                || e.set_later.contains(field)
+                || e.times.iter().any(|f| f.name == *field);
+            let listed = e.status.as_ref().is_some_and(|s| s.field == *field)
+                || e.fields.iter().any(|f| f.name == *field);
+            match (&own, name == entity.name) {
+                (Some(own), true) => structural || own.contains(field),
+                _ => structural || listed,
+            }
+        })
+    };
+    std::borrow::Cow::Owned(Ir {
+        processes: ir
+            .processes
+            .iter()
+            .map(|p| crate::ir::Process {
+                body: resolve(&p.body, &reads),
+                ..p.clone()
+            })
+            .collect(),
+        ..ir.clone()
+    })
 }
 
 /// Every (entity, field) some write may change, and `(entity, "*")` for an
@@ -3060,7 +3231,9 @@ impl<'m> ProcCompiler<'m> {
                     let named = self.related_named(row);
                     out.extend(self.on_parent(&named, assign, node, at));
                 }
-                Op::Havoc { entity, at, via } if self.is_parent(entity) => {
+                Op::Havoc {
+                    entity, at, via, ..
+                } if self.is_parent(entity) => {
                     out.push(Self::parent_stmt(StmtKind::Havoc, at, via));
                 }
                 Op::Create {
@@ -3558,7 +3731,9 @@ impl<'m> ProcCompiler<'m> {
                         });
                     }
                 }
-                Op::Havoc { entity, at, via } if self.mine(entity) => {
+                Op::Havoc {
+                    entity, at, via, ..
+                } if self.mine(entity) => {
                     out.push(Self::stmt(StmtKind::Havoc, at, via));
                 }
                 Op::Create {
@@ -3636,7 +3811,9 @@ impl<'m> ProcCompiler<'m> {
                         out.push(Self::stmt(kind, at, via));
                     }
                 }
-                Op::Havoc { entity, at, via } => {
+                Op::Havoc {
+                    entity, at, via, ..
+                } => {
                     for (counter, ..) in self.mode.children.iter().filter(|(_, e, ..)| e == entity)
                     {
                         let kind = StmtKind::CountHavoc { counter: *counter };

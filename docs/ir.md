@@ -1,4 +1,4 @@
-# IR, version 15
+# IR, version 16
 
 The version is the `ir` field; when it goes up is in
 [`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
@@ -85,6 +85,29 @@ part each adapter supplies.
    recognized.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
+
+## What changed from v15, and why
+
+Work started with `void` and never awaited has a write summary (#125).
+This is an addition: every v15 IR is a v16 IR with the version changed.
+
+1. **`havoc` with `fields`**: code that only updates rows of the entity
+   that exist, and only these fields of them (to any value, any number of
+   times), and creates and deletes none. `fields` names only fields the IR
+   tracks, and may be empty: work that writes the entity, but nothing of it
+   the IR holds. Without `fields`, a `havoc` is what it was. A model that
+   reads none of the fields leaves such a havoc out; one that reads one of
+   them takes it as a plain `havoc` of the entity
+   ([model.md](model.md#write-summaries)).
+2. `void this.service.method(...)` outside every transaction is that
+   method's write summary at the call, one `havoc` per entity its reachable
+   statements may change: with `fields` when they only write existing rows
+   (the fields their writes set, the status included when they set one,
+   and `set_later` fields they give a value), without when they may create
+   or delete rows of it or run code the extractor does not follow. Before,
+   any statement under a `void` was a havoc of every entity, and real
+   after-commit hooks (an outbox, a notification, a retry that starts the
+   delivery again) broke every promise of the project.
 
 ## What changed from v14, and why
 
@@ -648,7 +671,7 @@ tables below give the details.
 | `block` | `label`, `body` | its body; a `leave` of its label goes on after it. `at` is where the code that joins is: the function, the `try`, the loop or the labeled block | where two paths join after a `return` or a catch |
 | `leave` | `label` | goes on after the block around it with this label; never out of a loop or a transaction. `at` is its block's | `return`, `break`, `continue`, a catch taken |
 | `aggregate` | `entity`, `where`, optional `match`, optional `sum`, `bind` | reads how many rows match, or the total of `sum` over them | Prisma `count`, `aggregate({ _sum })` |
-| `havoc` | `entity` | anything may happen to rows of the entity | what the extractor cannot follow |
+| `havoc` | `entity`, `fields` (optional) | anything may happen to rows of the entity; with `fields`, only those fields of rows that exist may change, to any value, any number of times (a write summary) | what the extractor cannot follow; work started with `void` |
 | `ask` | `provider`, `row`, `bind` | asks a provider about one row; `bind` is its answer, or nothing. Not a statement | a call of a function `answers` links |
 | `claim` | `entity` (any model), `key`, `bind` | inserts one row unless its unique `key` exists; `bind` says whether it inserted | `createMany({ data: [{ key }], skipDuplicates: true })` |
 | `call` | `target`, `args` | a call some promise counts, with the argument fields it reads. Not a statement | a call of a function `calls` names |
@@ -859,7 +882,8 @@ cannot map, and another adapter lists its own.
 | a class field the code assigns anywhere (`this.step = ...`, `this.step++`), instance or static, or any field once `this` is handed to a call (`set(this, 'step', 1)`) or a writer like `Object.assign` is taken as a value | not its initial value: unknown (a database handle it starts with is kept) |
 | a value chosen at run time (a `?:`, a `??` fallback, a reassignment) that may be the client, a delegate or a function that reaches the database | `havoc` of every entity when called |
 | a `$transaction` started inside another one (it runs on its own connection) | `havoc` of every entity |
-| database work whose promise is not awaited where it starts (`const p = prisma.order.update(...)`, no `await`) | `havoc` of every entity |
+| database work whose promise is not awaited where it starts (`const p = prisma.order.update(...)`, no `await`), but for the `void` of a method below | `havoc` of every entity |
+| `void this.service.method(args)` outside every transaction, the method a class method called on an injected instance with plain data as arguments (no function, instance or class) | its write summary, at the call: per entity its reachable statements change, a `havoc` with the tracked `fields` its writes set, or a plain `havoc` when they may create or delete rows or run code the extractor does not follow; computed once per method, with every argument any value, and anything when the method calls code it loses track of whose callee comes from its own values (a parameter, a local, `this`, a computed key); listed as not covered when it names a field (when the work runs is not modeled). A `void` inside a transaction, of a closure, or with a callback that reaches the database stays the row above |
 | a lock the extractor cannot read, or taken outside any transaction | nothing (`uncovered` only) |
 | a Prisma client extension | modeled as plain queries (`uncovered` only) |
 | a method or function field with a decorator v1 does not read (`@OnEvent`, `@Interval`, `@Process`, ...), a lifecycle hook, or module-level code (including callbacks it hands to `setInterval` and the like), that reaches the database | nothing (`uncovered` only, at the method) |
@@ -1043,7 +1067,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 15,
+  "ir": 16,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -1150,7 +1174,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 15,
+  "ir": 16,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],

@@ -7,6 +7,23 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Write summaries for work started with `void` (#125)
+
+**Formats**
+
+- IR **v16**: `havoc` takes an optional `fields`, a write summary: only
+  these tracked fields of rows of the entity that exist may change. Every
+  v15 IR is a v16 IR; no corpus IR changed but its version.
+
+**Fixed**
+
+- `void this.service.method()` outside a transaction (an after-commit hook
+  that notifies, an outbox, a retry that starts the delivery again) is the
+  method's write summary instead of a havoc of every entity: a promise on
+  fields the work does not write is no longer broken there. Corpus case
+  `125-order-after-commit-notify`, whose fixed twin was violated at the
+  hook.
+
 ### `extract` on try blocks nested across calls (#115)
 
 **Formats**

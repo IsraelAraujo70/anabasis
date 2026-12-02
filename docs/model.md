@@ -263,6 +263,95 @@ of havoc-only processes and that each is reported at its place, with a
 trace ending in it, on everystate and TLC (seen failing without the
 collapse: 54 states with 2 such processes, 4,374 with 6).
 
+## Write summaries
+
+`void this.notifications.orderChanged(id)` in a hook queued to run after a
+commit starts work nobody waits for (#125). Following that work statement by
+statement pulls whole subsystems into the slice, and a havoc of every
+entity breaks every promise of the project. So the IR gives it a write
+summary ([ir.md](ir.md#what-changed-from-v15-and-why)): one `havoc` per
+entity the work may change, with `fields` when it only updates rows that
+exist, naming the tracked fields it may set (none, when it writes nothing
+the IR holds).
+
+**In the model** (`resolve_summaries`). Before the model of an entity or a
+promise is built, each summary becomes a plain `havoc` of its entity when
+one of its fields is one the model may read, and is left out otherwise.
+The fields a model may read: of the promise's own entity, its relations,
+`set_later` and time fields, and the status for the built-in promises; for
+a user promise, the fields it names and those a filter of a write it
+depends on brings in (`promise_fields`), and the status when it counts or
+rewrites related rows; every field for a lease. Of any other entity, every
+field the IR lists. A summary of a lease's own row, or of an outbox a
+consumer is fed by, is always read, even one that names no field: a fenced
+lease asks every write of its row (the extractor keeps such a write even
+when it sets nothing tracked), and a write of a text field the IR does not
+track may make an outbox row match a consumer's filter. A summary of an
+entity not in the slice's IR is a havoc, as before. `transition-is-guarded`, which reads the IR, takes only
+a summary that names the status (or has no `fields`) as a status write.
+
+**Why it keeps every behaviour.** Two parts, the summary and its use.
+
+- *The summary covers what the work can do.* It is computed once per method,
+  by running the method with every argument an unknown value, on a stack of
+  its own, outside every transaction. The extractor follows an unknown
+  value as it follows a process input, as any value: a test on it is
+  opaque (both ways), a write built from it writes any value or is a
+  havoc. A call's real arguments are some of those values, so each
+  statement the call can run has an operation in that run, and the
+  summary is the union of what those operations change: a `write` its
+  status (when it sets one), the tracked fields in its `set` (the
+  extractor puts every tracked field a write changes there) and its
+  `sets`; a `create`, a `delete` or anything the extractor does not follow
+  is a havoc of the whole entity; a `claim` or a counted `call` is a havoc
+  of every entity, as the `void` was before. Reads, provider asks and
+  throws change nothing, and a lock left out only adds interleavings. The
+  rule is used only where that holds. An argument may still choose the
+  code that runs (a handler picked from a table, a class or callback
+  picked by a test on it), which the extractor, with the argument any
+  value, loses track of: so a call or `new` the extractor does not follow
+  in the run, whose callee comes from the method's own values (a
+  parameter, a local, `this`, a computed key, the result of a call)
+  rather than a global or a module's binding, makes the summary anything,
+  as the `void` was before (the ambient wrapper's own body, whose shape
+  is checked, is not such a call). The summary stands for a call only for
+  a class method (it reads no
+  caller's locals, so its own stack runs the same body), unbound, on an
+  instance whose dependencies come from the constructor's types (the same
+  at every call), with arguments that are plain data (strings, numbers,
+  booleans, values of inputs and reads, and objects and arrays of them:
+  no function, instance or class, which a run with unknown arguments
+  would not call), and outside
+  every transaction (an ambient client would send the work into the
+  caller's open transaction). A method that starts another with `void`
+  takes that one's summary; methods that start each other need one pass,
+  because with unknown arguments a method started again runs the same
+  body, so its writes are already the summary's; a method computed while
+  another was still open lacks that one's writes and is not kept.
+- *Leaving out a summary the model does not read loses nothing.* What it
+  stands for changes, on rows that exist, only fields the model holds no
+  variable for: no status, number, relation, `set_later` field or time
+  field it tracks, of any entity it holds; no row is created or deleted, so
+  `born`, counts and messages do not move; no lock is taken. A step of the
+  code that does only that leaves every variable of the model as it was:
+  in the model it is a stutter, and the rest of the behaviour is one of
+  the model without it. A summary the model does read is a havoc of the
+  entity, which covers any change of it.
+
+The timing is what it was: a summary the model reads is a havoc at the
+`void`, and when the work runs relative to the steps after it is not
+followed, which the report lists as not covered. A summary that names no
+tracked field adds no `uncovered` entry: nothing the model reads is left
+out. `tests/model.rs` checks both directions on hand-written IR (a summary
+of the status breaks `terminal-is-final` where it is, one of an untracked
+field holds; one of one tracked field leaves a promise on another field
+alone), and `tests/summaries.rs` what the extractor makes of each shape;
+each was seen failing with the rule mutated. Corpus case
+`125-order-after-commit-notify` is the shape from real code: hooks that
+start the customer's message with `void`, a retry that starts the delivery
+again from its own hook, writes of models no promise reads. Its fixed twin
+was violated before at the hook and holds now.
+
 ## Loops
 
 A `for_each` runs its body any number of times. When it walks a `read_many` of

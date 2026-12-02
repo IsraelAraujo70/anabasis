@@ -18,6 +18,7 @@ pub(crate) mod interp;
 mod lookup;
 pub(crate) mod ops;
 mod sql;
+mod summary;
 mod taint;
 pub(crate) mod value;
 mod writes;
@@ -167,7 +168,7 @@ pub(crate) struct Extractor<'p, 'a> {
     /// have changed in memory: names through them are unknown.
     pub dirty: HashSet<ops::Root>,
     /// Above zero while evaluating module-level initializers: no calls run.
-    pure: u32,
+    pub(crate) pure: u32,
     /// Some entity has tracked numeric fields: comparisons of integers are
     /// conditions.
     pub track_nums: bool,
@@ -210,6 +211,8 @@ pub(crate) struct Extractor<'p, 'a> {
     /// The callback of the ambient wrapper whose body is being inlined, and
     /// whether that body opened its transaction yet.
     pub ambient_pending: Option<(Rc<value::Func<'a>>, bool)>,
+    /// The depth of the frame that runs that wrapper's body.
+    pub ambient_body_depth: Option<usize>,
     /// The store of the ambient wrapper whose body is being inlined.
     pub ambient_store: Option<interp::AmbientStore>,
     /// The store of the open ambient transaction, with its id: inside it,
@@ -251,6 +254,18 @@ pub(crate) struct Extractor<'p, 'a> {
     pub(crate) choices: lookup::Choices,
     /// The labels of the loop or switch about to run (`a: b: for ...`).
     pub labels: Vec<String>,
+    /// The span of the `void` call whose method a write summary may stand
+    /// for, and the summary `call_func` used for it (`summary`).
+    pub summarize_at: Option<(FileId, Span)>,
+    pub summarized: Option<summary::Summary>,
+    /// Write summaries of methods, once computed; those being computed,
+    /// outermost first; and the outermost of those the current computation
+    /// read.
+    pub summaries: HashMap<summary::SummaryKey, summary::Summary>,
+    pub summarizing: Vec<summary::SummaryKey>,
+    pub summary_read: usize,
+    /// The summary being computed called code it lost track of.
+    pub summary_lost: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -631,6 +646,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             txs: Vec::new(),
             ambient: None,
             ambient_pending: None,
+            ambient_body_depth: None,
             ambient_store: None,
             ambient_ctx: None,
             ambient_opened: None,
@@ -645,6 +661,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             awaited: false,
             choices: lookup::Choices::default(),
             labels: Vec::new(),
+            summarize_at: None,
+            summarized: None,
+            summaries: HashMap::new(),
+            summarizing: Vec::new(),
+            summary_read: usize::MAX,
+            summary_lost: false,
             settled: 0,
             moved_keys: BTreeSet::new(),
             parent_locks: HashMap::new(),
@@ -887,6 +909,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.txs.clear();
         self.ambient = None;
         self.ambient_pending = None;
+        self.ambient_body_depth = None;
         self.ambient_store = None;
         self.ambient_ctx = None;
         self.ambient_opened = None;
@@ -1178,7 +1201,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.answers.get(&key)
     }
 
-    fn fresh_id(&mut self) -> u32 {
+    pub(crate) fn fresh_id(&mut self) -> u32 {
         self.next_id += 1;
         self.next_id
     }
@@ -1248,7 +1271,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.ents[entity].set_later.clear();
         self.moved_keys.insert((entity, None));
         let site = self.site(span);
-        self.emit(IOp::Havoc { entity, site });
+        self.emit(IOp::Havoc {
+            entity,
+            fields: None,
+            site,
+        });
         self.uncover(span, why);
     }
 
@@ -1261,6 +1288,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.moved_keys.insert((entity, None));
             self.emit(IOp::Havoc {
                 entity,
+                fields: None,
                 site: site.clone(),
             });
         }

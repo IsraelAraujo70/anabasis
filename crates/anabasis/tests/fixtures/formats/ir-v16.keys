@@ -301,6 +301,7 @@
 .processes[].body[].else[].where
 .processes[].body[].else[].where.in
 .processes[].body[].entity
+.processes[].body[].fields
 .processes[].body[].isolation
 .processes[].body[].label
 .processes[].body[].match

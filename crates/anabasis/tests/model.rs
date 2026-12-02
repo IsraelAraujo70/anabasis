@@ -336,6 +336,67 @@ fn havoc_may_break_every_transition_promise_where_it_is() {
     assert_eq!(report.verdict(Promise::NoDeadState), Verdict::Holds);
 }
 
+/// A write summary (`void` work, `docs/model.md`, "Write summaries") is a
+/// havoc of the entity in a model that reads one of its fields, and nothing
+/// in one that reads none. Seen failing with every summary left out: the
+/// summary of `status` held all three promises.
+#[test]
+fn a_write_summary_breaks_only_the_promises_on_what_it_writes() {
+    let with = |fields: &[&str]| {
+        ir(
+            &["id"],
+            vec![
+                process("Doc.create", 1, vec![create(2)]),
+                process(
+                    "Doc.close",
+                    5,
+                    vec![write(
+                        by_id("id"),
+                        json!({"in": ["NEW", "OPEN"]}),
+                        "DONE",
+                        6,
+                    )],
+                ),
+                process(
+                    "Doc.notify",
+                    10,
+                    vec![json!({"op": "havoc", "entity": "Doc", "fields": fields, "at": at(11)})],
+                ),
+            ],
+        )
+    };
+    // A field the IR does not track, or none: the status model reads neither.
+    for fields in [&["notifiedAt"][..], &[]] {
+        let report = check(&with(fields));
+        for promise in [
+            Promise::TerminalIsFinal,
+            Promise::TransitionIsGuarded,
+            Promise::NoStaleTransition,
+        ] {
+            assert_eq!(
+                report.verdict(promise),
+                Verdict::Holds,
+                "{fields:?} {promise}"
+            );
+        }
+    }
+    let report = check(&with(&["status"]));
+    for promise in [
+        Promise::TerminalIsFinal,
+        Promise::TransitionIsGuarded,
+        Promise::NoStaleTransition,
+    ] {
+        assert_eq!(report.verdict(promise), Verdict::Violated, "{promise}");
+        assert!(
+            offending(&report, promise)
+                .iter()
+                .all(|(line, _)| *line == 11),
+            "{promise}: {:?}",
+            offending(&report, promise)
+        );
+    }
+}
+
 /// `n` processes that only run code the extractor cannot follow on `Doc`,
 /// at lines 100, 110, ..., next to a create and a guarded close.
 fn havoc_only_ir(n: u32) -> Ir {
@@ -1070,6 +1131,64 @@ fn verdict_of(summary: &[(String, Verdict, Vec<u32>)], name: &str) -> (Verdict, 
         .find(|(n, ..)| n == name)
         .unwrap_or_else(|| panic!("no report for {name}"));
     (*v, lines.clone())
+}
+
+/// A write summary of one tracked field leaves a promise on another field
+/// of the same row alone, and breaks the promise on its own field. Seen
+/// failing with every summary left out (`held-not-negative` held) and with
+/// every summary kept as a havoc (`bal-not-negative` broke at line 21).
+#[test]
+fn a_write_summary_of_one_field_leaves_the_others_alone() {
+    let value = json!({
+        "ir": 16,
+        "entities": [{
+            "name": "Acct",
+            "status": {"field": "status", "enum": "AcctStatus", "at": "prisma/schema.prisma:20:3"},
+            "default": "OPEN",
+            "terminal": ["SHUT"],
+            "generated": ["id"],
+            "states": [
+                {"name": "OPEN", "at": "prisma/schema.prisma:2:3"},
+                {"name": "SHUT", "at": "prisma/schema.prisma:3:3"},
+            ],
+            "fields": [
+                {"name": "bal", "at": "prisma/schema.prisma:21:3"},
+                {"name": "held", "at": "prisma/schema.prisma:22:3"},
+            ],
+        }],
+        "processes": [
+            process("Acct.open", 1, vec![json!({"op": "create", "entity": "Acct",
+                "status": {"default": true}, "set": {"bal": 0, "held": 0}, "at": at(2)})]),
+            process("Acct.hold", 5, vec![
+                acct_read("a", 6),
+                throw_if(cmp(json!("a.held"), ">=", json!(1)), 7),
+                json!({"op": "write", "entity": "Acct", "row": {"id": "id"}, "where": "any",
+                       "match": [{"field": "held", "op": "<", "value": 1}],
+                       "set": {"held": {"add": 1}}, "on_no_match": "noop", "at": at(9)}),
+            ]),
+            process("Acct.notify", 20, vec![
+                json!({"op": "havoc", "entity": "Acct", "fields": ["held"], "at": at(21)}),
+            ]),
+        ],
+        "transition_tables": [],
+        "promises": [
+            {"name": "bal-not-negative", "entity": "Acct", "at": "anabasis.promises.ts:1:1",
+             "holds": {"cmp": [{"field": "bal"}, ">=", 0]}},
+            {"name": "held-not-negative", "entity": "Acct", "at": "anabasis.promises.ts:2:1",
+             "holds": {"cmp": [{"field": "held"}, ">=", 0]}},
+        ],
+        "uncovered": [],
+    });
+    let ir: Ir = serde_json::from_value(value).expect("IR");
+    let (_, summary) = user_check(&ir);
+    assert_eq!(
+        verdict_of(&summary, "bal-not-negative"),
+        (Verdict::Holds, vec![])
+    );
+    assert_eq!(
+        verdict_of(&summary, "held-not-negative"),
+        (Verdict::Violated, vec![21])
+    );
 }
 
 /// A debit that tests the balance it read and writes in another statement
@@ -3207,6 +3326,26 @@ fn a_write_of_nothing_tracked_after_losing_the_lease_is_not_fenced() {
     );
 }
 
+/// A write summary of a leased row is read by the lease's models even when
+/// it names no field (a fenced lease asks every write of its row): it is a
+/// havoc of the row there, which may take the lease. Seen failing with such
+/// a summary left out (the violation only at line 11).
+#[test]
+fn a_write_summary_of_a_leased_row_naming_no_field_is_a_write() {
+    let summary = process(
+        "Job.notify",
+        40,
+        vec![json!({"op": "havoc", "entity": "Job", "fields": [], "at": at(41)})],
+    );
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), summary]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![11, 41]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
 // #36, the precision pack. Each test pairs the new form with the form the
 // IR had before it, so it fails when the rule is mutated back.
 
@@ -5031,6 +5170,34 @@ fn a_marker_on_the_message_id_lets_one_delivery_through() {
     assert_eq!(
         verdict_of(&s, "p"),
         (Verdict::Holds, vec![]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
+/// A write summary of the outbox is read even when it names no field: a
+/// write of a text field the IR does not track may make a row match a
+/// consumer's filter, a message the marker has not seen. Seen failing with
+/// such a summary left out (the promise held).
+#[test]
+fn a_write_summary_of_the_outbox_naming_no_field_is_read() {
+    let republish = process(
+        "Msg.republish",
+        30,
+        vec![json!({"op": "havoc", "entity": "Msg", "fields": [], "at": at(31)})],
+    );
+    let (report, s) = user_check(&ord_ir(
+        boxes_at_most(1),
+        vec![
+            ord_create_proc(),
+            pay_ord(false),
+            ship(true, true, false),
+            republish,
+        ],
+    ));
+    assert_eq!(
+        verdict_of(&s, "p").0,
+        Verdict::Violated,
         "{}",
         check::report::render(&report)
     );
