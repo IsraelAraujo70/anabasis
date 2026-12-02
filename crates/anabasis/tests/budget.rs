@@ -285,9 +285,17 @@ fn many_rows_in_a_loop(rows: usize) -> Ir {
 #[test]
 fn a_loop_with_more_cases_than_states_is_too_large() {
     require_everystate();
-    let small = check(&many_rows_in_a_loop(2), Checker::everystate(), Budget::default());
+    let small = check(
+        &many_rows_in_a_loop(2),
+        Checker::everystate(),
+        Budget::default(),
+    );
     assert!(!small.too_large(), "{:?}", verdicts(&small));
-    let report = check(&many_rows_in_a_loop(40), Checker::everystate(), Budget::default());
+    let report = check(
+        &many_rows_in_a_loop(40),
+        Checker::everystate(),
+        Budget::default(),
+    );
     assert_too_large(&report, "everystate", "starts in 1099511627776 cases");
 }
 
