@@ -99,18 +99,18 @@ median of 7 interleaved runs per side, range in brackets.
 
 | Model | Distinct states | anabasis tla | TLC 1.7.4 | Peak memory (median) |
 |---|---:|---:|---:|---:|
-| `DieHard/DieHard.cfg` (violation) | 14 | 0.00 s [0.00-0.01] | 0.63 s [0.61-1.67] | 8 MB vs 92 MB |
-| `Disruptor/MCDisruptor_MPMC.cfg` | 112,929 | 1.78 s [1.59-2.75] | 3.17 s [2.95-7.15] | 19 MB vs 682 MB |
-| `lamport_mutex/MCLamportMutex.cfg` | 724,274 | 9.07 s [8.14-10.66] | 12.54 s [10.94-15.52] | 113 MB vs 1,563 MB |
+| `DieHard/DieHard.cfg` (violation) | 14 | 0.00 s [0.00-0.00] | 0.70 s [0.67-0.96] | 8 MB vs 92 MB |
+| `Disruptor/MCDisruptor_MPMC.cfg` | 112,929 | 1.96 s [1.77-2.60] | 3.66 s [3.15-4.80] | 19 MB vs 686 MB |
+| `lamport_mutex/MCLamportMutex.cfg` | 724,274 | 9.25 s [8.74-10.46] | 12.88 s [11.44-14.08] | 112 MB vs 1,563 MB |
 
-- What limits it: `anabasis tla` searches on one core (99% CPU in every
-  run); TLC with one worker used 150-190% CPU (its JIT and garbage
+- What limits it: `anabasis tla` searches on one core (99-100% CPU on
+  the two larger models); TLC with one worker used 126-192% CPU (its JIT and garbage
   collector threads) and starts a JVM, which is the whole of its time on
   the small spec.
 - Machine: Boat `large` sandbox, 8 vCPU, 16 GB, shared: its load average
-  was 2.1 (1 min) and 12.8 (15 min) at the start, so the sides ran
+  was 2.6 (1 min) and 11.1 (15 min) at the start, so the sides ran
   alternately, run by run, to see the same noise. Release build of this
-  branch; TLC with `-XX:+UseParallelGC` and its default heap, on OpenJDK 11
+  branch at 2579783; TLC with `-XX:+UseParallelGC` and its default heap, on OpenJDK 11
   (CI's own jobs use Java 21, not measured).
 - Errors: none; every one of the 42 runs gave the expected exit status and
   distinct states.
