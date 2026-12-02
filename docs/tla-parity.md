@@ -54,12 +54,15 @@ What the 48 refusals name (a model can name several):
 | the module Functions | 8 |
 | the configuration keyword ALIAS | 7 |
 | the module NaturalsInduction | 6 |
+| TLCGet("level") | 5 |
 | the module SequencesExt | 5 |
 | the module FiniteSetsExt | 4 |
 | the module SVG | 3 |
 | the module SequenceTheorems | 3 |
 | the operator RandomElement | 3 |
 | the module UndirectedGraphs | 3 |
+| TLCGet("config") | 2 |
+| TLCGet("-Dtlc2.tool.impl.Tool.cdot") | 2 |
 | the module Bitwise | 2 |
 | the module IOUtils | 2 |
 | the module FunctionTheorems | 2 |
@@ -67,6 +70,10 @@ What the 48 refusals name (a model can name several):
 | the module Randomization | 1 |
 | the module Relation | 1 |
 | the module WellFoundedInduction | 1 |
+| TLCSet("exit") | 1 |
+| the module TLCExt | 1 |
+| TLCGet with a key that is not a literal | 1 |
+| TLCGet("stats") | 1 |
 | the configuration keyword POSTCONDITION | 1 |
 | the module VectorClocks | 1 |
 | the module BagsExt | 1 |
@@ -213,11 +220,11 @@ median of 7 interleaved runs per side, range in brackets.
 | Model | Refused for | TLC 1.7.4 exit |
 |---|---|---:|
 | `Bakery-Boulangerie/MCBakery.cfg` | the module TLAPS | 150 |
-| `DieHard/MCDieHardest.cfg` | the module FiniteSetsExt, from the TLA+ CommunityModules; the module Functions, from the TLA+ CommunityModules | 150 |
-| `DiningPhilosophers/DiningPhilosophers_anim.cfg` | the configuration keyword ALIAS; the module SVG, from the TLA+ CommunityModules | 255 |
-| `FiniteMonotonic/MCCRDT.cfg` | the module FiniteSetsExt, from the TLA+ CommunityModules | 150 |
+| `DieHard/MCDieHardest.cfg` | TLCGet("config"); TLCGet("level"); the module FiniteSetsExt, from the TLA+ CommunityModules; the module Functions, from the TLA+ CommunityModules | 150 |
+| `DiningPhilosophers/DiningPhilosophers_anim.cfg` | TLCGet("level"); the configuration keyword ALIAS; the module SVG, from the TLA+ CommunityModules | 255 |
+| `FiniteMonotonic/MCCRDT.cfg` | TLCGet("-Dtlc2.tool.impl.Tool.cdot"); the module FiniteSetsExt, from the TLA+ CommunityModules | 150 |
 | `FiniteMonotonic/MCDistributedReplicatedLog.cfg` | the module FiniteSetsExt, from the TLA+ CommunityModules; the module SequencesExt, from the TLA+ CommunityModules | 150 |
-| `FiniteMonotonic/MCReplicatedLog.cfg` | the module FiniteSetsExt, from the TLA+ CommunityModules | 150 |
+| `FiniteMonotonic/MCReplicatedLog.cfg` | TLCGet("-Dtlc2.tool.impl.Tool.cdot"); the module FiniteSetsExt, from the TLA+ CommunityModules | 150 |
 | `LearnProofs/MCFindHighest.cfg` | the module TLAPS | 150 |
 | `LoopInvariance/MCBinarySearch.cfg` | the module TLAPS | 150 |
 | `LoopInvariance/MCQuicksort.cfg` | the module FiniteSetTheorems; the module SequenceTheorems; the module TLAPS | 150 |
@@ -231,7 +238,7 @@ median of 7 interleaved runs per side, range in brackets.
 | `PaxosHowToWinATuringAward/MCVoting.cfg` | the module FiniteSetTheorems; the module TLAPS | 150 |
 | `SDP_Verification/SDP_Attack_New_Solution_Spec/MC.cfg` | the module Bitwise, from the TLA+ CommunityModules; the module Functions, from the TLA+ CommunityModules | 150 |
 | `SDP_Verification/SDP_Attack_Spec/MC.cfg` | the module Bitwise, from the TLA+ CommunityModules; the module Functions, from the TLA+ CommunityModules | 150 |
-| `SlidingPuzzles/SlidingPuzzles_anim.cfg` | the configuration keyword ALIAS; the module SVG, from the TLA+ CommunityModules; the module SequencesExt, from the TLA+ CommunityModules | 150 |
+| `SlidingPuzzles/SlidingPuzzles_anim.cfg` | TLCGet("level"); the configuration keyword ALIAS; the module SVG, from the TLA+ CommunityModules; the module SequencesExt, from the TLA+ CommunityModules | 150 |
 | `SpanningTree/SpanTreeRandom.cfg` | the operator RandomElement | 0 |
 | `SpanningTree/SpanTreeTest4Nodes.cfg` | the module Randomization | 0 |
 | `TLC/TestGraphs.cfg` | the module IOUtils, from the TLA+ CommunityModules | 150 |
@@ -250,13 +257,13 @@ median of 7 interleaved runs per side, range in brackets.
 | `byzpaxos/VoteProof.cfg` | the module FiniteSetTheorems; the module NaturalsInduction; the module TLAPS; the module WellFoundedInduction | 150 |
 | `ewd426/TokenRing.cfg` | the configuration keyword ALIAS | 151 |
 | `ewd840/EWD840.cfg` | the module TLAPS | 150 |
-| `ewd840/EWD840_json.cfg` | the module Json, from the TLA+ CommunityModules; the module TLAPS | 150 |
+| `ewd840/EWD840_json.cfg` | TLCSet("exit"); the module Json, from the TLA+ CommunityModules; the module TLAPS; the module TLCExt | 150 |
 | `ewd998/EWD998ChanID.cfg` | the module Functions, from the TLA+ CommunityModules; the module SequencesExt, from the TLA+ CommunityModules; the module TLAPS | 150 |
-| `ewd998/EWD998ChanTrace.cfg` | the configuration keyword ALIAS; the configuration keyword POSTCONDITION; the module Functions, from the TLA+ CommunityModules; the module IOUtils, from the TLA+ CommunityModules; the module Json, from the TLA+ CommunityModules; the module SequencesExt, from the TLA+ CommunityModules; the module TLAPS; the module VectorClocks, from the TLA+ CommunityModules | 150 |
+| `ewd998/EWD998ChanTrace.cfg` | TLCGet("..."); TLCGet("config"); TLCGet("level"); TLCGet("stats"); the configuration keyword ALIAS; the configuration keyword POSTCONDITION; the module Functions, from the TLA+ CommunityModules; the module IOUtils, from the TLA+ CommunityModules; the module Json, from the TLA+ CommunityModules; the module SequencesExt, from the TLA+ CommunityModules; the module TLAPS; the module VectorClocks, from the TLA+ CommunityModules | 150 |
 | `ewd998/EWD998PCal.cfg` | the configuration keyword ALIAS; the module BagsExt, from the TLA+ CommunityModules; the module Functions, from the TLA+ CommunityModules; the module TLAPS | 150 |
 | `locks_auxiliary_vars/Lock.cfg` | the module TLAPS | 150 |
 | `locks_auxiliary_vars/LockHS.cfg` | the module NaturalsInduction; the module TLAPS | 150 |
 | `locks_auxiliary_vars/Peterson.cfg` | the module TLAPS | 150 |
 | `sums_even/MC_sums_even.cfg` | the module TLAPS | 150 |
 | `tcp/MCtcp.cfg` | the module SequencesExt, from the TLA+ CommunityModules | 150 |
-| `tower_of_hanoi/Hanoi_anim.cfg` | the configuration keyword ALIAS; the module SVG, from the TLA+ CommunityModules | 255 |
+| `tower_of_hanoi/Hanoi_anim.cfg` | TLCGet("level"); the configuration keyword ALIAS; the module SVG, from the TLA+ CommunityModules | 255 |

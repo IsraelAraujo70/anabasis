@@ -41,7 +41,7 @@ def outcome(code, stdout, seconds):
         "exit": code,
         "distinct": int(distinct[-1].replace(",", "")) if distinct else None,
         "trace": max(states) if states else 0,
-        "unsupported": "unsupported:" in stdout,
+        "unsupported": code == 255 and any(l.startswith("Error: unsupported: ") for l in stdout.splitlines()),
         "seconds": round(seconds, 2),
     }
 
@@ -74,10 +74,14 @@ def check(case, args):
         )
     theirs = outcome(code, out, secs)
     keys = ("exit", "distinct", "trace")
-    agree = all(mine[k] == theirs[k] for k in keys)
+    # a run that timed out (no exit status) agrees with nothing, and a
+    # refusal is never an agreement, even when TLC also fails
+    agree = (
+        mine["exit"] is not None
+        and not mine["unsupported"]
+        and all(mine[k] == theirs[k] for k in keys)
+    )
     result = {"id": case["id"], "flags": flags, "anabasis": mine, "tlc": theirs, "agree": agree}
-    if mine["unsupported"]:
-        agree = False  # a refusal is never an agreement, even when TLC also fails
     if not agree and not mine["unsupported"]:
         result["anabasis_tail"] = mine_text[-1500:]
         result["tlc_tail"] = out[-1500:]

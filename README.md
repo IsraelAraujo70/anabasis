@@ -373,19 +373,29 @@ states found`, and on a violation the counterexample as `State 1: ...`.
 The exit status is TLC 1.7.4's: 0 success, 10 a false assumption,
 11 deadlock, 12 a safety violation, 13 a liveness violation, 150 a spec
 that does not parse, 151 a configuration that names what the spec does not
-define, 255 any other error (a configuration that does not parse among
-them). A job that checks TLC's status needs no change.
+define, 255 a configuration that cannot be read or parsed. A job that
+checks TLC's status needs no change. Other errors (an expression TLC cannot
+evaluate, say) exit non-zero, but not always with the status TLC uses.
 
 On the [pinned public specs](docs/tla-parity.md) and on every model the
 corpus generates it gives the same verdict, the same number of distinct
 states and the same counterexample length as TLC. What it cannot promise
 that for, it refuses by name with status 255 before checking, never with a
-verdict: a TLC option other than the ones above (and those without effect:
-`-cleanup`, `-nowarning`, `-noTE`, `-metadir`, `-fp`, `-fpmem`,
-`-checkpoint`), `RandomElement`, `JavaTime` and `Randomization` (TLC
-draws them at random, so its counts change between runs), a module of the
-TLA+ CommunityModules (`SequencesExt`, `Functions`, ...), and a module that
-is neither standard nor a `.tla` file next to the spec (`TLAPS` among them).
+verdict:
+
+- a TLC option other than the ones above (and those without effect:
+  `-cleanup`, `-nowarning`, `-noTE`, `-noTEBin`, `-noGenerateSpecTE`,
+  `-metadir`);
+- what TLC 1.7.4 does not run and the checker does: `TLCExt`, `Reals`,
+  Unicode operators, the configuration keywords `ALIAS`, `POSTCONDITION`,
+  `_PERIODIC`, `_POSSIBLE` and `_RL_REWARD`;
+- what changes TLC's answer from run to run: `RandomElement`, `JavaTime`,
+  `Randomization`, and `TLCGet` with a key other than `"distinct"` or an
+  integer register;
+- a module of the TLA+ CommunityModules (`SequencesExt`, `Functions`, ...),
+  whose operators the checker replaces with code not compared with TLC, and
+  any module that is neither standard nor a `.tla` file next to the spec
+  (`TLAPS` among them).
 
 ```text
 $ anabasis tla Spec.tla -config Spec.cfg

@@ -321,3 +321,95 @@ fn the_configuration_refusals_read_is_the_one_the_checker_reads() {
         "{stdout}"
     );
 }
+
+/// `anabasis tla` refuses `spec` with 255 and a line containing `why`; when
+/// `tlc_fails`, TLC 1.7.4 gives no verdict on it either.
+fn refused(spec: &str, flags: &[&str], why: &str, tlc_fails: bool) {
+    let (mine, stdout) = anabasis(spec, flags);
+    assert_eq!(mine.exit, 255, "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.starts_with("Error: unsupported: ") && l.contains(why)),
+        "{stdout}"
+    );
+    if tlc_fails && let Some(theirs) = tlc(spec, flags) {
+        assert!(
+            !matches!(theirs.exit, 0 | 10..=13),
+            "TLC 1.7.4 gives a verdict on {spec}: {theirs:?}"
+        );
+    }
+}
+
+#[test]
+fn what_tlc_1_7_4_does_not_run_is_refused() {
+    refused(
+        "Ext",
+        &[],
+        "the module TLCExt (Ext.tla:3): TLC 1.7.4 does not have it",
+        true,
+    );
+    refused("Uni", &[], "Unicode operators or names (Uni.tla)", true);
+    refused("Real", &[], "the module Reals (Real.tla:3)", true);
+}
+
+#[test]
+fn tlcget_runs_only_with_the_keys_compared_with_tlc() {
+    refused("Level", &[], "TLCGet(\"level\") (Level.tla:7)", false);
+    ends("Registers", &[], 12, Some(4), 4);
+}
+
+#[test]
+fn a_module_file_is_scanned_even_when_the_spec_declares_one_of_its_name() {
+    refused(
+        "Shadow",
+        &[],
+        "the module SequencesExt (Helper.tla:3)",
+        false,
+    );
+}
+
+#[test]
+fn a_refused_operator_substituted_in_the_configuration_is_refused() {
+    refused(
+        "Picked",
+        &[],
+        "the operator RandomElement (Picked.cfg:1)",
+        false,
+    );
+}
+
+#[test]
+fn the_last_config_is_the_one_scanned_as_the_checker_reads_the_last() {
+    // `-config Holds.cfg -config Aliased.cfg Holds.tla`
+    refused(
+        "Holds",
+        &["-config", "Aliased.cfg"],
+        "the configuration keyword ALIAS (Aliased.cfg:4)",
+        false,
+    );
+}
+
+/// A configuration that exists and cannot be read stops the run with 255,
+/// as TLC, instead of being read as empty.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_configuration_exits_255() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("tla-unreadable");
+    for f in ["Unreadable.tla", "Unreadable.cfg"] {
+        let from = if f.ends_with(".cfg") { "Holds.cfg" } else { f };
+        fs::copy(fixtures().join(from), dir.0.join(f)).expect("a fixture copies");
+    }
+    let cfg = dir.0.join("Unreadable.cfg");
+    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o000)).expect("chmod");
+    if fs::read(&cfg).is_ok() {
+        eprintln!("skipped: this user reads files without permission (root)");
+        return;
+    }
+    let (mine, stdout) = anabasis_in(&dir.0, "Unreadable", &[]);
+    assert_eq!(mine.exit, 255, "{stdout}");
+    if let Some(tlc) = tlc_checker() {
+        assert_eq!(tlc_in(&tlc, &dir.0, "Unreadable", &[]).exit, 255);
+    }
+}

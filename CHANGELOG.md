@@ -17,15 +17,17 @@ a change to a format's version is always listed here, under **Formats**.
   CI"). The same verdict, distinct states and counterexample length as TLC
   on every corpus model and on 101 public specs from tlaplus/Examples
   ([`docs/tla-parity.md`](docs/tla-parity.md)); what it cannot promise
-  that for (CommunityModules, TLAPS, random values, configuration keywords
-  TLC 1.7.4 does not read, other TLC options) it refuses by name with
-  status 255, never with a verdict.
+  that for (CommunityModules, TLAPS, what TLC 1.7.4 does not run such as
+  `TLCExt`, `Reals`, Unicode and `ALIAS`, values that change between TLC
+  runs, other TLC options) it refuses by name with status 255, never with a
+  verdict.
 
 **Changed**
 
 - The checker exits 255, as TLC 1.7.4, for a configuration file that is
   missing or does not parse (was 151, which TLC gives for a configuration
-  that names what the spec does not define).
+  that names what the spec does not define), and for one it cannot read
+  (was read as empty, and the run reported no error).
 
 ### The model checker in the repository (#134)
 

@@ -35,13 +35,14 @@ the verdict, the distinct states, and the counterexample on a violation.
   -workers N|auto   search with N threads (auto: one per core); same result
 
 Accepted and without effect, as in TLC: -cleanup, -nowarning, -noTE,
--noTEBin, -noGenerateSpecTE, -metadir DIR, -fp N, -fpmem N, -checkpoint N.
-Any other TLC option is refused as unsupported.
+-noTEBin, -noGenerateSpecTE, -metadir DIR. Any other TLC option is refused
+as unsupported.
 
 Exit status, as TLC 1.7.4's: 0 success, 10 assumption, 11 deadlock,
 12 safety, 13 liveness, 150 a spec that does not parse, 151 a configuration
-that names what the spec does not define, 1 usage, 255 any other error (a
-configuration that does not parse among them) and anything unsupported.
+that names what the spec does not define, 1 usage, 255 a configuration
+that cannot be read or parsed, and anything unsupported. Other errors exit
+non-zero, not always with TLC's status.
 ";
 
 /// Options TLC takes that change nothing `tla` reports: the first take no
@@ -53,7 +54,7 @@ const NO_EFFECT: &[&str] = &[
     "-noTEBin",
     "-noGenerateSpecTE",
 ];
-const NO_EFFECT_WITH_VALUE: &[&str] = &["-metadir", "-fp", "-fpmem", "-checkpoint"];
+const NO_EFFECT_WITH_VALUE: &[&str] = &["-metadir"];
 
 /// The command line `everystate::cli::run_cli` gets, or the exit status to
 /// stop with and what to print.
@@ -123,9 +124,10 @@ pub fn run(args: &[String]) -> u8 {
         }
     };
     let spec = Path::new(argv.last().expect("parse names the spec last"));
+    // The checker, as TLC, reads the last `-config`.
     let config = argv
         .iter()
-        .position(|a| a == "-config")
+        .rposition(|a| a == "-config")
         .map(|i| argv[i + 1].as_str());
     let mut refused = unsupported(spec);
     refused.extend(unsupported_config(spec, config));
@@ -145,13 +147,27 @@ pub fn run(args: &[String]) -> u8 {
 const BUILT_IN: &[&str] = &[
     "Naturals",
     "Integers",
-    "Reals",
     "Sequences",
     "FiniteSets",
     "TLC",
-    "TLCExt",
     "Bags",
 ];
+
+/// Standard modules the checker implements and TLC 1.7.4 does not run:
+/// with them it would give a verdict where TLC stops with an error.
+const NOT_IN_TLC: &[(&str, &str)] = &[
+    ("TLCExt", "TLC 1.7.4 does not have it"),
+    (
+        "Reals",
+        "TLC 1.7.4 does not evaluate real numbers (the checker does)",
+    ),
+    ("Randomization", "TLC picks its subsets at random"),
+];
+
+/// The keys of `TLCGet` whose value has been compared with TLC's (the
+/// models the corpus generates read it); integer keys are registers, which
+/// `TLCSet` writes.
+const TLCGET_KEYS: &[&str] = &["distinct"];
 
 /// Modules whose operators the checker replaces with native code when a
 /// spec loads them (the TLA+ CommunityModules): that code has not been
@@ -229,48 +245,112 @@ fn unsupported_config(spec: &Path, config: Option<&str>) -> Vec<String> {
         return Vec::new();
     };
     let mut refused = Vec::new();
-    for (i, line) in strip_comments(&text).lines().enumerate() {
-        for word in line.split_whitespace() {
-            if NEWER_CONFIG.contains(&word) {
-                refused.push(format!(
-                    "the configuration keyword {word} ({}:{}): TLC 1.7.4, which tla answers as, does not read it",
-                    file.display(),
-                    i + 1
-                ));
-            }
+    for (line, word) in config_words(&text) {
+        let at = format!("{}:{line}", file.display());
+        if NEWER_CONFIG.contains(&word.as_str()) {
+            refused.push(format!(
+                "the configuration keyword {word} ({at}): TLC 1.7.4, which tla answers as, does not read it"
+            ));
+        } else if let Some((_, why)) = RANDOM.iter().find(|(r, _)| *r == word) {
+            refused.push(format!("the operator {word} ({at}): {why}"));
         }
     }
     refused
 }
 
-/// `text` with its `\*` and `(* *)` comments blanked, lines kept.
-fn strip_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut depth = 0usize;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match (c, chars.peek()) {
-            ('(', Some('*')) => {
-                chars.next();
-                depth += 1;
-                out.push_str("  ");
+/// The words of a configuration with their lines: runs of letters, digits
+/// and `_`, outside `\*` and nested `(* *)` comments and strings (as
+/// everystate's `cfg.rs` reads them), so `{1}ALIAS` is two words.
+fn config_words(text: &str) -> Vec<(usize, String)> {
+    let c: Vec<char> = text.chars().collect();
+    let at = |i: usize| c.get(i).copied().unwrap_or('\0');
+    let (mut i, mut line) = (0, 1);
+    let mut words = Vec::new();
+    while i < c.len() {
+        match (c[i], at(i + 1)) {
+            ('\n', _) => {
+                line += 1;
+                i += 1;
             }
-            ('*', Some(')')) if depth > 0 => {
-                chars.next();
-                depth -= 1;
-                out.push_str("  ");
-            }
-            ('\\', Some('*')) if depth == 0 => {
-                while chars.peek().is_some_and(|c| *c != '\n') {
-                    chars.next();
+            ('\\', '*') => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
                 }
             }
-            ('\n', _) => out.push('\n'),
-            _ if depth > 0 => out.push(' '),
-            _ => out.push(c),
+            ('(', '*') => {
+                let mut depth = 0;
+                while i < c.len() {
+                    match (c[i], at(i + 1)) {
+                        ('(', '*') => {
+                            depth += 1;
+                            i += 2;
+                        }
+                        ('*', ')') => {
+                            depth -= 1;
+                            i += 2;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        ('\n', _) => {
+                            line += 1;
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            ('"', _) => {
+                i += 1;
+                while i < c.len() && c[i] != '"' {
+                    if c[i] == '\\' {
+                        i += 1;
+                    }
+                    if at(i) == '\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            (ch, _) if ch.is_alphanumeric() || ch == '_' => {
+                let start = i;
+                while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') {
+                    i += 1;
+                }
+                words.push((line, c[start..i].iter().collect()));
+            }
+            _ => i += 1,
         }
     }
-    out
+    words
+}
+
+/// The tokens of `text`, strings aside, with every character outside ASCII
+/// replaced by a space: when they differ from the tokens of `text`, an
+/// operator or a name is written in Unicode, which TLC 1.7.4 does not lex.
+fn uses_unicode(text: &str, toks: &[Tok]) -> bool {
+    if text.is_ascii() {
+        return false;
+    }
+    let ascii: String = text
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { ' ' })
+        .collect();
+    let key = |t: &Tok| {
+        (
+            t.t,
+            if t.t == T::Str {
+                "".into()
+            } else {
+                t.v.clone()
+            },
+        )
+    };
+    match lex(&ascii, "", false) {
+        Ok(other) => !toks.iter().map(key).eq(other.iter().map(key)),
+        Err(_) => true,
+    }
 }
 
 /// What `tla` refuses in `spec` and the modules it loads from its
@@ -289,14 +369,24 @@ fn unsupported(spec: &Path) -> Vec<String> {
             continue;
         };
         let at = |t: &Tok| format!("{}:{}", file.display(), t.line);
-        // Modules declared in this file (an inner module may be extended).
+        if uses_unicode(&text, &toks) {
+            refused.push(format!(
+                "Unicode operators or names ({}): TLC 1.7.4 reads only ASCII",
+                file.display()
+            ));
+        }
+        // Modules this file declares (`---- MODULE Name ----` past the
+        // first): one may be extended when no file of that name exists.
         let inner: BTreeSet<&str> = toks
-            .windows(2)
-            .filter(|w| w[0].t == T::Kw && &*w[0].v == "MODULE" && w[1].t == T::Id)
-            .map(|w| &*w[1].v)
+            .windows(3)
+            .filter(|w| {
+                w[0].t == T::Sep && w[1].t == T::Kw && &*w[1].v == "MODULE" && w[2].t == T::Id
+            })
+            .map(|w| &*w[2].v)
             .collect();
         let mut used: Vec<&Tok> = Vec::new();
         for (i, t) in toks.iter().enumerate() {
+            let next = |k: usize| toks.get(i + k);
             match (t.t, &*t.v) {
                 (T::Kw, "EXTENDS") => {
                     let mut j = i + 1;
@@ -308,7 +398,31 @@ fn unsupported(spec: &Path) -> Vec<String> {
                         }
                     }
                 }
-                (T::Kw, "INSTANCE") => used.extend(toks.get(i + 1).filter(|m| m.t == T::Id)),
+                (T::Kw, "INSTANCE") => used.extend(next(1).filter(|m| m.t == T::Id)),
+                (T::Id, "TLCGet" | "TLCSet") => {
+                    // TLCGet(1), TLCSet(1, ...), TLCGet("distinct")
+                    let key = next(1).filter(|p| &*p.v == "(").and_then(|_| next(2));
+                    let closed =
+                        next(3).is_some_and(|c| &*c.v == if &*t.v == "TLCGet" { ")" } else { "," });
+                    let ok = closed
+                        && key.is_some_and(|k| {
+                            k.t == T::Num
+                                || (&*t.v == "TLCGet"
+                                    && k.t == T::Str
+                                    && TLCGET_KEYS.contains(&&*k.v))
+                        });
+                    if !ok {
+                        let shown = key.map_or(String::new(), |k| match k.t {
+                            T::Str => format!("(\"{}\")", k.v),
+                            _ => format!("({}...)", k.v),
+                        });
+                        refused.push(format!(
+                            "{}{shown} ({}): only TLCGet(\"distinct\") and the integer registers have been compared with TLC 1.7.4",
+                            t.v,
+                            at(t)
+                        ));
+                    }
+                }
                 (T::Id, op) => {
                     if let Some((_, why)) = RANDOM.iter().find(|(r, _)| *r == op) {
                         refused.push(format!("the operator {op} ({}): {why}", at(t)));
@@ -319,27 +433,26 @@ fn unsupported(spec: &Path) -> Vec<String> {
         }
         for m in used {
             let name = &*m.v;
-            if name == "Randomization" {
-                refused.push(format!(
-                    "the module Randomization ({}): TLC picks its subsets at random",
-                    at(m)
-                ));
+            let path = dir.join(format!("{name}.tla"));
+            if let Some((_, why)) = NOT_IN_TLC.iter().find(|(n, _)| *n == name) {
+                refused.push(format!("the module {name} ({}): {why}", at(m)));
             } else if NATIVE_COMMUNITY.contains(&name) {
                 refused.push(format!(
                     "the module {name} ({}), from the TLA+ CommunityModules: the checker replaces its operators with code not compared with TLC",
                     at(m)
                 ));
-            } else if BUILT_IN.contains(&name) || inner.contains(name) {
-            } else if seen.insert(name.to_string()) {
-                let path = dir.join(format!("{name}.tla"));
-                if path.is_file() {
+            } else if BUILT_IN.contains(&name) {
+            } else if path.is_file() {
+                // Read even when the file also declares a module of this
+                // name: what it loads is refused too.
+                if seen.insert(name.to_string()) {
                     queue.push(path);
-                } else {
-                    refused.push(format!(
-                        "the module {name} ({}): it is not a standard module the checker implements, and there is no {name}.tla next to the spec",
-                        at(m)
-                    ));
                 }
+            } else if !inner.contains(name) && seen.insert(name.to_string()) {
+                refused.push(format!(
+                    "the module {name} ({}): it is not a standard module the checker implements, and there is no {name}.tla next to the spec",
+                    at(m)
+                ));
             }
         }
     }
@@ -363,7 +476,7 @@ mod tests {
     fn passes_the_supported_options_and_names_the_spec_with_its_extension() {
         assert_eq!(
             parse(&args(
-                "Spec -config M.cfg -deadlock -workers 4 -cleanup -fp 7"
+                "Spec -config M.cfg -deadlock -workers 4 -cleanup -metadir m"
             )),
             Ok(args("-config M.cfg -deadlock -workers 4 Spec.tla"))
         );
@@ -371,7 +484,15 @@ mod tests {
 
     #[test]
     fn refuses_any_other_option_by_name() {
-        for opt in ["-simulate", "-continue", "-dfid", "-view", "-tool", "-dump"] {
+        for opt in [
+            "-simulate",
+            "-continue",
+            "-dfid",
+            "-view",
+            "-tool",
+            "-dump",
+            "-fp",
+        ] {
             let (code, text) = parse(&args(&format!("Spec.tla {opt}"))).unwrap_err();
             assert_eq!(code, exit::ERROR, "{opt}");
             assert!(
@@ -397,14 +518,44 @@ mod tests {
                 "{module} has native overrides and is not refused"
             );
         }
+        // stdlib.rs's own list is private: read its source.
+        let stdlib = include_str!("../../everystate/src/stdlib.rs");
+        for push in stdlib.split("v.push((\"").skip(1) {
+            let module = push.split('"').next().unwrap_or_default();
+            assert!(
+                NATIVE_COMMUNITY.contains(&module),
+                "{module} has native overrides in stdlib.rs and is not refused"
+            );
+        }
     }
 
     #[test]
-    fn comments_in_a_configuration_are_not_keywords() {
-        assert_eq!(
-            strip_comments("INIT Init \\* ALIAS A\n(* ALIAS\n B *) NEXT Next\nALIAS A"),
-            "INIT Init \n        \n      NEXT Next\nALIAS A"
+    fn configuration_words_skip_comments_and_strings_and_split_at_symbols() {
+        let words = config_words(
+            "INIT Init \\* ALIAS A\n(* ALIAS (* x *)\n B *) CONSTANT S = \"(* ALIAS\"\nC = {1}ALIAS A",
         );
+        let words: Vec<(usize, &str)> = words.iter().map(|(l, w)| (*l, w.as_str())).collect();
+        assert_eq!(
+            words,
+            [
+                (1, "INIT"),
+                (1, "Init"),
+                (3, "CONSTANT"),
+                (3, "S"),
+                (4, "C"),
+                (4, "1"),
+                (4, "ALIAS"),
+                (4, "A")
+            ]
+        );
+    }
+
+    #[test]
+    fn unicode_counts_in_tokens_only() {
+        let uses = |src: &str| uses_unicode(src, &lex(src, "", false).expect("lexes"));
+        assert!(!uses("---- MODULE M ----\n\\* café\nX == \"ü\"\n===="));
+        assert!(uses("---- MODULE M ----\nX ≜ 1\n===="));
+        assert!(uses("---- MODULE M ----\nX == 1 ∧ 2\n===="));
     }
 
     #[test]

@@ -689,7 +689,16 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             cfg_unread.set(true);
             return err("config", format!("TLC encountered the following error reading the configuration file {}:\nFile not found.", cfg_path));
         }
-        let text = String::from_utf8_lossy(&host.read_file(&cfg_path).unwrap_or_default()).into_owned();
+        // anabasis: a configuration that cannot be read stops the run, as in TLC, instead of being
+        // read as empty.
+        let bytes = match host.read_file(&cfg_path) {
+            Ok(b) => b,
+            Err(e) => {
+                cfg_unread.set(true);
+                return err("config", format!("TLC encountered the following error reading the configuration file {}:\n{}", cfg_path, e));
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         let cfg = parse_config(&text).map_err(|e| {
             cfg_unread.set(true);
             e

@@ -56,7 +56,9 @@ Each change is marked with an `anabasis:` comment.
 - `src/cli.rs`: a configuration file that is missing or does not parse
   exits 255, as in TLC 1.7.4, where it is a `ConfigFileException`; upstream
   exited 151, which TLC 1.7.4 gives only for a configuration that parses and
-  names something the spec does not define (#145,
+  names something the spec does not define. A configuration file that
+  exists and cannot be read (no permission) stops the run the same way;
+  upstream read it as empty and reported no error (#145,
   `a_configuration_that_does_not_parse_exits_255` in anabasis's
   `tests/tla.rs`).
 
