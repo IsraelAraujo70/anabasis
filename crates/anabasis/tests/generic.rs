@@ -215,31 +215,41 @@ fn nestjs_entry_points_keep_their_triggers_in_generic_mode() {
     );
 }
 
-/// Every shape of exported code in `fixtures/generic-shapes`: a line marked
-/// `// entry: <id>` opens exactly the entry points there are, a line marked
-/// `// uncovered` is exactly what is listed as reached by none, and one
-/// marked `// unread` an exported class expression generic mode does not
-/// read.
+/// Every shape of exported code in `fixtures/generic-shapes`, each line
+/// marked with what it must give: `// entry: <id>` opens exactly the entry
+/// points there are; `// uncovered` is a write no entry point reaches;
+/// `// unread` exported code generic mode does not read; `// havoc` a call
+/// through a value it cannot pin down; `// unrecognized` a decorated method
+/// it leaves to the framework. Each is listed in `uncovered`, never silent.
 #[test]
 fn generic_mode_takes_exactly_the_exported_code_that_reaches_the_database() {
     let tmp = TempDir::new("generic-shapes");
     common::copy_fixture("generic-shapes", &tmp.0);
     let ir = extract(&tmp.0);
 
+    let markers = [
+        ("// uncovered", "no recognized entry point reaches it"),
+        ("// unread", "generic mode does not take as an entry point"),
+        ("// havoc", "cannot pin down"),
+        ("// unrecognized", "does not treat it as an entry point"),
+    ];
     let mut want_entries = BTreeSet::new();
-    let mut want_uncovered = BTreeSet::new();
-    let mut want_unread = BTreeSet::new();
-    for file in ["src/jobs.ts", "src/runner.ts", "src/more.ts"] {
+    let mut want: Vec<BTreeSet<(String, usize)>> = vec![BTreeSet::new(); markers.len()];
+    for file in [
+        "src/jobs.ts",
+        "src/runner.ts",
+        "src/more.ts",
+        "src/round2.ts",
+    ] {
         let text = fs::read_to_string(tmp.0.join(file)).expect("source");
         for (i, line) in text.lines().enumerate() {
             if let Some((_, id)) = line.split_once("// entry: ") {
                 want_entries.insert((id.trim().to_owned(), file.to_owned(), i + 1));
             }
-            if line.ends_with("// uncovered") {
-                want_uncovered.insert((file.to_owned(), i + 1));
-            }
-            if line.ends_with("// unread") {
-                want_unread.insert((file.to_owned(), i + 1));
+            for (k, (marker, _)) in markers.iter().enumerate() {
+                if line.ends_with(marker) {
+                    want[k].insert((file.to_owned(), i + 1));
+                }
             }
         }
     }
@@ -253,19 +263,23 @@ fn generic_mode_takes_exactly_the_exported_code_that_reaches_the_database() {
         .collect();
     assert_eq!(got_entries, want_entries);
 
-    let got_uncovered: BTreeSet<(String, usize)> = ir
-        .uncovered
-        .iter()
-        .filter(|u| u.why.contains("no recognized entry point reaches it"))
-        .map(|u| (u.at.file.clone(), u.at.line as usize))
-        .collect();
-    assert_eq!(got_uncovered, want_uncovered, "{:#?}", ir.uncovered);
+    for (k, (marker, why)) in markers.iter().enumerate() {
+        let got: BTreeSet<(String, usize)> = ir
+            .uncovered
+            .iter()
+            .filter(|u| u.why.contains(why))
+            .map(|u| (u.at.file.clone(), u.at.line as usize))
+            .filter(|(file, _)| file.starts_with("src/"))
+            .collect();
+        assert_eq!(got, want[k], "{marker}: {:#?}", ir.uncovered);
+    }
 
-    let got_unread: BTreeSet<(String, usize)> = ir
-        .uncovered
+    // A data class parameter is an input: its default does not fold the
+    // test away, so the write stays in the run.
+    let cancel = ir
+        .processes
         .iter()
-        .filter(|u| u.why.contains("exported class expression"))
-        .map(|u| (u.at.file.clone(), u.at.line as usize))
-        .collect();
-    assert_eq!(got_unread, want_unread, "{:#?}", ir.uncovered);
+        .find(|p| p.id == "cancelWith")
+        .expect("cancelWith");
+    assert!(!cancel.body.is_empty(), "{:#?}", cancel.body);
 }

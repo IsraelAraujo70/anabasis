@@ -65,7 +65,9 @@ its own model checker.
   written inline in `router.post(...)`, a timer at the top of a file) is no
   entry point; its writes are listed as not covered when no entry point
   reaches them, and what it adds by calling them differently is not in the
-  model.
+  model. Exported shapes it does not read (a method shorthand, a function
+  handed to a wrapper, a class expression) are listed as not covered;
+  winning them back is [#150][#150].
 - In flight: a slice of call resolution through dependency injection and
   function values (from [#66][#66], which sits in the Spec creator
   milestone).
@@ -282,3 +284,4 @@ request.
 [#145]: https://github.com/IsraelAraujo70/anabasis/issues/145
 [#146]: https://github.com/IsraelAraujo70/anabasis/issues/146
 [#147]: https://github.com/IsraelAraujo70/anabasis/issues/147
+[#150]: https://github.com/IsraelAraujo70/anabasis/issues/150

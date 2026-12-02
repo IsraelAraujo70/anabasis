@@ -32,7 +32,7 @@ use oxc_ast::ast::{
     TSAccessibility, TSType,
 };
 use oxc_semantic::SymbolId;
-use oxc_span::Span;
+use oxc_span::{GetSpan, Span};
 
 use crate::adapter::generic::Generic;
 use crate::adapter::nestjs::NestJs;
@@ -378,15 +378,19 @@ fn extract_once(
         }
         if let Some(trigger) = ex.framework.exported_trigger() {
             let (functions, unread) = exported_functions(project, file);
-            for (id, kind, start) in functions {
-                let process =
-                    ex.generic_entry(file, None, Value::Unknown, kind, id, start, trigger.clone());
+            for (id, kind, start, member) in functions {
+                // A method of an object may reach anything through `this`.
+                let this = match kind {
+                    FuncKind::Function(_) if member => Value::Reaching(Rc::new(Vec::new())),
+                    _ => Value::Unknown,
+                };
+                let process = ex.generic_entry(file, None, this, kind, id, start, trigger.clone());
                 processes.extend(process);
             }
             for start in unread {
                 ex.uncovered.insert(Uncovered {
                     at: project.loc(file, start),
-                    why: "an exported class expression: generic mode does not take its methods as entry points, so what they reach is in the model only where an entry point calls them".to_owned(),
+                    why: UNREAD.to_owned(),
                 });
             }
         }
@@ -420,6 +424,18 @@ fn extract_once(
         uncovered: ex.uncovered.into_iter().collect(),
     };
     Ok((ir, ex.wanted))
+}
+
+/// Whether generic mode keeps an entry point: its code reaches the database
+/// by the syntactic scan, or its run did something (the scan may miss what
+/// a value the run resolves reaches, so it never decides alone).
+fn keep_generic(
+    reaches: bool,
+    process: ir::Process,
+    uncovered_before: usize,
+    uncovered_after: usize,
+) -> Option<ir::Process> {
+    (reaches || !process.body.is_empty() || uncovered_after > uncovered_before).then_some(process)
 }
 
 /// What `this` is in a method of an instance of `class` the entry point
@@ -460,14 +476,19 @@ fn is_exported(project: &Project<'_>, class: ClassRef<'_>) -> bool {
 }
 
 /// A function generic mode may take as an entry point: its id, its code,
-/// and where it starts.
-type GenericFn<'a> = (String, FuncKind<'a>, u32);
+/// where it starts, and whether it is a member of an object (its `this` is
+/// that object).
+type GenericFn<'a> = (String, FuncKind<'a>, u32, bool);
+
+/// What `uncovered` says of exported code generic mode does not read.
+const UNREAD: &str = "exported code generic mode does not take as an entry point: what it does is in the model only where an entry point calls it";
 
 /// The exported top-level functions of a file: declarations, `const`
 /// bindings of a function or arrow (or of another such function of the
 /// file), the function members of an exported object literal (`obj.key`),
-/// and the default export. An exported class expression is not read: its
-/// start, for `uncovered`, is in the second list.
+/// and the default export. Any other exported value holding code (a class
+/// expression, a method shorthand, a nested object, a function handed to a
+/// call) is not read: its start, for `uncovered`, is in the second list.
 fn exported_functions<'a>(project: &Project<'a>, file: FileId) -> (Vec<GenericFn<'a>>, Vec<u32>) {
     let exported = exported_symbols(project, file);
     let is_exported = |id: &oxc_ast::ast::BindingIdentifier<'_>| {
@@ -482,7 +503,7 @@ fn exported_functions<'a>(project: &Project<'a>, file: FileId) -> (Vec<GenericFn
                 match &e.declaration {
                     ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
                         let name = f.id.as_ref().map_or("default", |id| id.name.as_str());
-                        out.push((name.to_owned(), FuncKind::Function(f), f.span.start));
+                        out.push((name.to_owned(), FuncKind::Function(f), f.span.start, false));
                     }
                     other => {
                         if let Some(e) = other.as_expression() {
@@ -501,11 +522,17 @@ fn exported_functions<'a>(project: &Project<'a>, file: FileId) -> (Vec<GenericFn
         match decl {
             Declaration::FunctionDeclaration(f) => {
                 if let Some(id) = f.id.as_ref().filter(|id| is_exported(id)) {
-                    out.push((
-                        id.name.as_str().to_owned(),
-                        FuncKind::Function(f),
-                        f.span.start,
-                    ));
+                    match &f.body {
+                        Some(_) => out.push((
+                            id.name.as_str().to_owned(),
+                            FuncKind::Function(f),
+                            f.span.start,
+                            false,
+                        )),
+                        // An overload signature: the implementation comes
+                        // as a declaration of its own.
+                        None => {}
+                    }
                 }
             }
             Declaration::VariableDeclaration(v) => {
@@ -536,43 +563,115 @@ fn generic_value<'a>(
 ) {
     match interp::strip_parens(e) {
         Expression::ArrowFunctionExpression(f) => {
-            out.push((name.to_owned(), FuncKind::Arrow(f), f.span.start));
+            out.push((name.to_owned(), FuncKind::Arrow(f), f.span.start, false));
         }
         Expression::FunctionExpression(f) => {
-            out.push((name.to_owned(), FuncKind::Function(f), f.span.start));
+            out.push((name.to_owned(), FuncKind::Function(f), f.span.start, false));
         }
-        Expression::ClassExpression(c) => unread.push(c.span.start),
-        Expression::Identifier(id) => {
-            if let Some(kind) = local_function(project, file, id) {
-                out.push((name.to_owned(), kind, id.span.start));
-            }
-        }
+        Expression::Identifier(id) => match local_function(project, file, id) {
+            Some(kind) => out.push((name.to_owned(), kind, id.span.start, false)),
+            None if names_code(project, file, id) => unread.push(id.span.start),
+            None => {}
+        },
         Expression::ObjectExpression(o) => {
             for prop in &o.properties {
                 let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                    if prop_has_code(prop) {
+                        unread.push(prop.span().start);
+                    }
                     continue;
                 };
-                let Some(key) = interp::key_name(&p.key) else {
-                    continue;
-                };
-                let member = format!("{name}.{key}");
-                match interp::strip_parens(&p.value) {
-                    Expression::ArrowFunctionExpression(f) => {
-                        out.push((member, FuncKind::Arrow(f), p.span.start));
+                let key = interp::key_name(&p.key);
+                let read = key.and_then(|key| {
+                    let member = format!("{name}.{key}");
+                    match interp::strip_parens(&p.value) {
+                        Expression::ArrowFunctionExpression(f) => {
+                            Some((member, FuncKind::Arrow(f), p.span.start, true))
+                        }
+                        Expression::FunctionExpression(f) => {
+                            Some((member, FuncKind::Function(f), p.span.start, true))
+                        }
+                        Expression::Identifier(id) => local_function(project, file, id)
+                            .map(|kind| (member, kind, p.span.start, true)),
+                        _ => None,
                     }
-                    Expression::FunctionExpression(f) => {
-                        out.push((member, FuncKind::Function(f), p.span.start));
-                    }
-                    Expression::Identifier(id) => {
-                        if let Some(kind) = local_function(project, file, id) {
-                            out.push((member, kind, p.span.start));
+                });
+                match read {
+                    Some(entry) => out.push(entry),
+                    None => {
+                        let value_names_code = match interp::strip_parens(&p.value) {
+                            Expression::Identifier(id) => names_code(project, file, id),
+                            _ => false,
+                        };
+                        if value_names_code || has_code(&p.value) {
+                            unread.push(p.span.start);
                         }
                     }
-                    _ => {}
                 }
             }
         }
-        _ => {}
+        other => {
+            if has_code(other) {
+                unread.push(other.span().start);
+            }
+        }
+    }
+}
+
+/// Finds code (a function, an arrow or a class) anywhere in a node.
+#[derive(Default)]
+struct CodeFinder(bool);
+
+impl<'a> oxc_ast_visit::Visit<'a> for CodeFinder {
+    fn visit_function(&mut self, _: &oxc_ast::ast::Function<'a>, _: oxc_semantic::ScopeFlags) {
+        self.0 = true;
+    }
+    fn visit_arrow_function_expression(&mut self, _: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
+        self.0 = true;
+    }
+    fn visit_class(&mut self, _: &oxc_ast::ast::Class<'a>) {
+        self.0 = true;
+    }
+}
+
+/// Whether an expression holds code anywhere inside it.
+fn has_code(e: &Expression<'_>) -> bool {
+    use oxc_ast_visit::Visit;
+    let mut f = CodeFinder::default();
+    f.visit_expression(e);
+    f.0
+}
+
+/// Whether a member of an object literal holds code (a method shorthand,
+/// a getter, a spread of an object holding methods).
+fn prop_has_code(p: &ObjectPropertyKind<'_>) -> bool {
+    use oxc_ast_visit::Visit;
+    let mut f = CodeFinder::default();
+    f.visit_object_property_kind(p);
+    f.0
+}
+
+/// Whether a top-level identifier of `file` that is no function generic
+/// mode reads names code anyway: a function overload signature, or a
+/// `const` whose value holds code (a class expression, an object of
+/// methods).
+fn names_code<'a>(
+    project: &Project<'a>,
+    file: FileId,
+    id: &oxc_ast::ast::IdentifierReference<'a>,
+) -> bool {
+    let sem = &project.files[file].semantic;
+    let Some(symbol) = id
+        .reference_id
+        .get()
+        .and_then(|r| sem.scoping().get_reference(r).symbol_id())
+    else {
+        return false;
+    };
+    match sem.symbol_declaration(symbol).kind() {
+        oxc_ast::AstKind::Function(_) => true,
+        oxc_ast::AstKind::VariableDeclarator(d) => d.init.as_ref().is_some_and(|e| has_code(e)),
+        _ => false,
     }
 }
 
@@ -589,7 +688,7 @@ fn local_function<'a>(
         .get_reference(id.reference_id.get()?)
         .symbol_id()?;
     match sem.symbol_declaration(symbol).kind() {
-        oxc_ast::AstKind::Function(f) => Some(FuncKind::Function(f)),
+        oxc_ast::AstKind::Function(f) if f.body.is_some() => Some(FuncKind::Function(f)),
         oxc_ast::AstKind::VariableDeclarator(d) => {
             match d.init.as_ref().map(interp::strip_parens)? {
                 Expression::ArrowFunctionExpression(f) => Some(FuncKind::Arrow(f)),
@@ -1059,6 +1158,28 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let kind = match prop.value.as_ref().map(interp::strip_parens) {
                         Some(Expression::ArrowFunctionExpression(f)) => FuncKind::Arrow(f),
                         Some(Expression::FunctionExpression(f)) => FuncKind::Function(f),
+                        // A public field that may hold a function generic
+                        // mode does not read (`cancel = doCancel`).
+                        Some(value)
+                            if prop.accessibility != Some(TSAccessibility::Private)
+                                && !prop.key.is_private_identifier()
+                                && (has_code(value)
+                                    || matches!(
+                                        value,
+                                        Expression::Identifier(_)
+                                            | Expression::StaticMemberExpression(_)
+                                            | Expression::ComputedMemberExpression(_)
+                                            | Expression::CallExpression(_)
+                                            | Expression::ConditionalExpression(_)
+                                            | Expression::LogicalExpression(_)
+                                    )) =>
+                        {
+                            self.uncovered.insert(Uncovered {
+                                at: self.p.loc(declaring.file, prop.span.start),
+                                why: UNREAD.to_owned(),
+                            });
+                            continue;
+                        }
                         _ => continue,
                     };
                     let Some(name) = interp::key_name(&prop.key) else {
@@ -1091,7 +1212,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     );
                     if let Some(process) = entry {
                         processes.push(process);
-                        processed.insert((declaring.key(), name));
+                        if !prop.r#static {
+                            processed.insert((declaring.key(), name));
+                        }
                     }
                     continue;
                 }
@@ -1120,27 +1243,39 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     self.framework
                         .trigger(&class_decorators, &name, &method_decorators)
                 };
-                let trigger = framework.or_else(|| {
-                    let trigger = exported.clone()?;
-                    // A private method runs only inside the others.
-                    let private = method.key.is_private_identifier()
-                        || method.accessibility == Some(TSAccessibility::Private);
-                    let f = Rc::new(Func {
-                        file: declaring.file,
-                        kind: FuncKind::Function(&method.value),
-                        this: this_of(class, method),
-                        lexical_via: None,
-                        name: None,
-                        home: Some(declaring),
-                        bound: Vec::new(),
-                    });
-                    let typed = self.typed_params(declaring.file, &method.value.params);
-                    (!private && self.generic_reaches_db(&f, &typed)).then_some(trigger)
-                });
-                if let Some(trigger) = trigger {
+                if let Some(trigger) = framework {
                     let process = self.run_process(class, declaring, method, &name, trigger);
                     processes.push(process);
                     processed.insert((declaring.key(), name.clone()));
+                    continue;
+                }
+                // A private method runs only inside the others.
+                let private = method.key.is_private_identifier()
+                    || method.accessibility == Some(TSAccessibility::Private);
+                let Some(trigger) = exported.clone().filter(|_| !private) else {
+                    continue;
+                };
+                let f = Rc::new(Func {
+                    file: declaring.file,
+                    kind: FuncKind::Function(&method.value),
+                    this: this_of(class, method),
+                    lexical_via: None,
+                    name: None,
+                    home: Some(declaring),
+                    bound: Vec::new(),
+                });
+                let typed = self.typed_params(declaring.file, &method.value.params);
+                let reaches = self.generic_reaches_db(&f, &typed);
+                let before = self.uncovered.len();
+                let process = self.run_process(class, declaring, method, &name, trigger);
+                if let Some(process) = keep_generic(reaches, process, before, self.uncovered.len())
+                {
+                    processes.push(process);
+                    // A static method does not stand for an instance method
+                    // of its name, which the framework may still recognize.
+                    if !method.r#static {
+                        processed.insert((declaring.key(), name.clone()));
+                    }
                 }
             }
             home = self.super_class(declaring);
@@ -1228,10 +1363,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
         )
     }
 
-    /// The parameters of an entry point of generic mode that its declared
-    /// type says hold database access: an instance of a project class, the
-    /// client, an interface or abstract class some project class
-    /// implements. The others (data) stay inputs.
+    /// The parameters of an entry point of generic mode, by what their
+    /// declared types say. One that holds database access (an instance of a
+    /// project class that reaches it, the client, an interface some project
+    /// class implements) is that value, as an injected dependency is. Plain
+    /// data stays an input. Anything else (no type, `any`, a union holding
+    /// a class, a destructured object of such) is a value that may reach the
+    /// database: a call through it is a havoc, never silence.
     fn typed_params(
         &mut self,
         file: FileId,
@@ -1239,27 +1377,110 @@ impl<'p, 'a> Extractor<'p, 'a> {
     ) -> HashMap<SymbolId, Value<'a>> {
         let mut out = HashMap::new();
         for param in &params.items {
-            let Some(id) = param.pattern.get_binding_identifier() else {
-                continue;
-            };
-            let (Some(symbol), Some(ty)) = (id.symbol_id.get(), param.type_annotation.as_deref())
-            else {
-                continue;
-            };
-            let v = self.value_of_type(file, ty);
-            let holds = match &v {
-                Value::Instance(_) | Value::Db(_) => true,
-                Value::Unresolved(dep) => {
-                    let dep = dep.clone();
-                    !self.implementations(&dep).is_empty()
+            let ty = param.type_annotation.as_deref();
+            let ids = param.pattern.get_binding_identifiers();
+            let single = param.pattern.get_binding_identifier();
+            if let (Some(id), Some(ty)) = (single, ty)
+                && let Some(symbol) = id.symbol_id.get()
+            {
+                let v = self.value_of_type(file, ty);
+                let holds = match &v {
+                    Value::Db(_) => true,
+                    Value::Instance(_) => self.value_reaches_db(&v),
+                    Value::Unresolved(dep) => {
+                        let dep = dep.clone();
+                        !self.implementations(&dep).is_empty()
+                    }
+                    _ => false,
+                };
+                if holds {
+                    if !self.is_mutated(file, symbol) {
+                        out.insert(symbol, v);
+                    } else {
+                        out.insert(symbol, Value::Reaching(Rc::new(Vec::new())));
+                    }
+                    continue;
                 }
-                _ => false,
+            }
+            let plain = match ty {
+                Some(ty) => self.plain_data(file, &ty.type_annotation, 0),
+                // `now = new Date()`: what the default makes.
+                None => param.initializer.is_some(),
             };
-            if holds && !self.is_mutated(file, symbol) {
-                out.insert(symbol, v);
+            if !plain {
+                for id in ids {
+                    if let Some(symbol) = id.symbol_id.get() {
+                        out.insert(symbol, Value::Reaching(Rc::new(Vec::new())));
+                    }
+                }
             }
         }
         out
+    }
+
+    /// Whether a declared type holds only data: primitives, literals,
+    /// `Date`, arrays and object types of those, and project interfaces,
+    /// type aliases and classes that do not reach the database.
+    fn plain_data(&mut self, file: FileId, ty: &'a TSType<'a>, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match ty {
+            TSType::TSStringKeyword(_)
+            | TSType::TSNumberKeyword(_)
+            | TSType::TSBooleanKeyword(_)
+            | TSType::TSBigIntKeyword(_)
+            | TSType::TSNullKeyword(_)
+            | TSType::TSUndefinedKeyword(_)
+            | TSType::TSVoidKeyword(_)
+            | TSType::TSLiteralType(_)
+            | TSType::TSTemplateLiteralType(_) => true,
+            TSType::TSArrayType(a) => self.plain_data(file, &a.element_type, depth + 1),
+            TSType::TSUnionType(u) => u.types.iter().all(|t| self.plain_data(file, t, depth + 1)),
+            TSType::TSTypeLiteral(l) => l.members.iter().all(|m| match m {
+                oxc_ast::ast::TSSignature::TSPropertySignature(p) => p
+                    .type_annotation
+                    .as_ref()
+                    .is_some_and(|t| self.plain_data(file, &t.type_annotation, depth + 1)),
+                _ => false,
+            }),
+            TSType::TSTypeReference(r) => {
+                let oxc_ast::ast::TSTypeName::IdentifierReference(id) = &r.type_name else {
+                    return false;
+                };
+                if matches!(
+                    id.name.as_str(),
+                    "Date" | "Array" | "ReadonlyArray" | "Record" | "Partial" | "Readonly"
+                ) {
+                    return r.type_arguments.as_ref().is_none_or(|args| {
+                        args.params
+                            .iter()
+                            .all(|t| self.plain_data(file, t, depth + 1))
+                    });
+                }
+                let Some((f, symbol)) = self.declaration(file, id) else {
+                    return false;
+                };
+                match self.p.files[f].semantic.symbol_declaration(symbol).kind() {
+                    oxc_ast::AstKind::TSInterfaceDeclaration(_)
+                    | oxc_ast::AstKind::TSTypeAliasDeclaration(_)
+                    | oxc_ast::AstKind::TSEnumDeclaration(_) => {
+                        let dep = value::Unresolved {
+                            name: id.name.as_str().to_owned(),
+                            file: f,
+                            symbol,
+                        };
+                        self.implementations(&dep).is_empty()
+                    }
+                    oxc_ast::AstKind::Class(_) => {
+                        let v = self.lookup_in(file, id);
+                        !self.value_reaches_db(&v)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     /// Whether the code of an entry point of generic mode reaches the
@@ -1304,9 +1525,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             home,
             bound: Vec::new(),
         });
-        if !self.generic_reaches_db(&f, &typed) {
-            return None;
-        }
+        let reaches = self.generic_reaches_db(&f, &typed);
         let entry = Entry {
             file,
             home,
@@ -1319,7 +1538,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             start,
             typed,
         };
-        Some(self.run_entry(&entry, id, trigger, &|_, _| None, &|_| None))
+        let before = self.uncovered.len();
+        let process = self.run_entry(&entry, id, trigger, &|_, _| None, &|_| None);
+        keep_generic(reaches, process, before, self.uncovered.len())
     }
 
     fn run_entry(

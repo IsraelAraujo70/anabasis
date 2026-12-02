@@ -353,14 +353,49 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             return true;
                         }
                     }
+                    // Generic mode: a function field, or any initializer,
+                    // is code of the class too.
+                    if self.framework.exported_trigger().is_some()
+                        && let Some(value) = &p.value
+                    {
+                        self.frames.push(Frame {
+                            file: class.file,
+                            locals: HashMap::new(),
+                            this: instance.clone(),
+                            via: Rc::new(Vec::new()),
+                            exit: 0,
+                            returns: Vec::new(),
+                            func: 0,
+                            breakables: Vec::new(),
+                            home: Some(class),
+                        });
+                        let mut scan = Scan {
+                            ex: self,
+                            found: false,
+                            mark: false,
+                            skip_functions: false,
+                        };
+                        scan.visit_expression(value);
+                        let found = scan.found;
+                        self.frames.pop();
+                        if found {
+                            return true;
+                        }
+                    }
                 }
                 ClassElement::MethodDefinition(m) => {
+                    // Generic mode: `this` in a static method is the class.
+                    let this = if m.r#static && self.framework.exported_trigger().is_some() {
+                        Value::Class(class)
+                    } else {
+                        instance.clone()
+                    };
                     let f = Rc::new(Func {
                         home: Some(class),
                         bound: Vec::new(),
                         file: class.file,
                         kind: FuncKind::Function(&m.value),
-                        this: instance.clone(),
+                        this,
                         lexical_via: None,
                         name: None,
                     });

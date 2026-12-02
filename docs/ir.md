@@ -954,31 +954,52 @@ that races. No new per-framework or per-ORM adapter is planned
 
 ### Generic entry points
 
-With `[entry_points] mode = "generic"`, no framework adapter is needed: an
-exported function (`export function`, `export const f = () => ...`,
-`export default`, `export { f }`) or a public method of an exported
-concrete class (its own or inherited, static or not; `this` is the class
-in a static one) is an entry point with the `exported` trigger when its
-reachable code touches the database. A function field of such a class
-(`cancel = async (id) => ...`) is one too, and so are the function members
-of an exported object literal, and an exported `const` bound to another
-function of the file. The parameters whose declared type holds database
-access (a project class, the client, an interface some project class
-implements) are that value, as an injected dependency is; the others are
-inputs. Private
+With `[entry_points] mode = "generic"`, no framework adapter is needed.
+These are the shapes generic mode reads, each an entry point with the
+`exported` trigger:
+
+- an exported function (`export function`, `export const f = () => ...`,
+  `export default`, `export { f }`, an exported `const` bound to another
+  function of the file);
+- a public method of an exported concrete class, its own or inherited,
+  static or not (`this` is the class in a static one), and a public
+  function field of one (`cancel = async (id) => ...`);
+- a function member (`key: () => ...`, `key: function () {...}`) of an
+  exported object literal; `this` in a `function` member may be anything
+  that reaches the database.
+
+Each one is run; it is kept when its code reaches the database by the
+syntactic scan, or when its run did something (a statement, a `havoc`, an
+`uncovered` entry): the scan never drops one alone. A parameter is what
+its declared type says. One that holds database access (an instance of a
+project class that reaches it, the client, an interface some project
+class implements) is that value, as an injected dependency is. Plain data
+(primitives, literals, `Date`, arrays and object types of those, project
+interfaces, aliases and classes that do not reach the database) is an
+input. Anything else (no type and no default, `any`, a union holding a
+class, an object type holding one, destructured or not) may reach the
+database: a call through it is a `havoc`, listed in `uncovered`.
+
+Exported code holding functions in any other shape (a method shorthand
+`{ async go() {} }`, a nested object, a function handed to a call such as
+`export const h = wrap(async () => ...)`, a class expression, an alias of
+an overloaded function, a public class field that may hold a function
+such as `cancel = doCancel`) is not read: it is listed in `uncovered`, and
+what it does is in the model only where an entry point calls it. Private
 methods (`private`, `#name`) and abstract classes are left out: their code
-runs only inside the entry points that call it. The NestJS adapter stays a
-precision layer underneath: a method it recognizes keeps its route, topic
-or schedule, and its dependency injection still resolves what an instance
-holds; elsewhere a constructor parameter is an instance of its declared
-class. An exported class expression (`export const S = class {...}`) is not
-read: it is listed in `uncovered`. Code that reaches the database from nowhere exported (a handler
-written inline in `router.post(...)`, a `setInterval` at the top of a
-file) is no entry point. The last safety net lists its writes in
-`uncovered` when no entry point reaches them; when one does, only the runs
-of that entry point are in the model, so what the unexported code adds by
-calling the same write differently (other arguments, an untyped parameter
-holding the database) is not.
+runs only inside the entry points that call it.
+
+The NestJS adapter stays a precision layer underneath: a method it
+recognizes keeps its route, topic or schedule, and its dependency
+injection still resolves what an instance holds; elsewhere a constructor
+parameter is an instance of its declared class.
+
+Code that reaches the database from nowhere exported (a handler written
+inline in `router.post(...)`, a `setInterval` at the top of a file) is no
+entry point. The last safety net lists its writes in `uncovered` when no
+entry point reaches them; when one does, only the runs of that entry point
+are in the model, so what the unexported code adds by calling the same
+write differently is not.
 
 ### Framework: NestJS
 
