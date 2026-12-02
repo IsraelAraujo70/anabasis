@@ -949,8 +949,8 @@ be recorded as `repeatable_read`, which the model runs like
 stack with no adapter is refused, not approximated: a Prisma schema whose
 datasource is not Postgres is an error naming the provider, because another
 database's isolation and locks checked with Postgres' rules could pass code
-that races. A new adapter enters like any new pattern, with corpus cases on
-the real stack (the roadmap's v2 phases).
+that races. No new per-framework or per-ORM adapter is planned
+([roadmap](roadmap.md#no-per-framework-adapters)).
 
 ### Generic entry points
 
@@ -978,8 +978,7 @@ file) is no entry point. The last safety net lists its writes in
 `uncovered` when no entry point reaches them; when one does, only the runs
 of that entry point are in the model, so what the unexported code adds by
 calling the same write differently (other arguments, an untyped parameter
-holding the database) is not. Reading routes and timers as triggers (the
-v2.0 Express adapter) closes that.
+holding the database) is not.
 
 ### Framework: NestJS
 

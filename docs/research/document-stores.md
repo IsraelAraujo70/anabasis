@@ -1,7 +1,8 @@
 # Research note: MongoDB and DynamoDB in the model
 
 Issue [#32](https://github.com/IsraelAraujo70/anabasis/issues/32), for the
-v2.x phase of the [roadmap](../roadmap.md#v2-adapters-beyond-nestjs-prisma-and-postgres).
+v2.x phase, since closed ([roadmap](../roadmap.md#no-per-framework-adapters));
+the note stays as research.
 This note maps the semantics of two databases onto the model anabasis
 generates ([`ir.md`](../ir.md), [`model.md`](../model.md)): MongoDB
 (single-document atomicity, conditional updates, multi-document transactions,
