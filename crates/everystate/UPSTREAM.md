@@ -14,9 +14,10 @@ running the `everystate` binary.
 - `test/` (upstream's test corpus, in TypeScript; part of it, such as
   `test/community/official`, carries other licenses), `bench/`, `scripts/`,
   `wasm/`, `examples/`, `skills/`, `docs/`, `bin/` and the npm package files.
-- `lib/`: the TLA+ CommunityModules and TLAPS library modules upstream embeds
-  in `src/bundled.rs`. anabasis's models extend only standard modules, which
-  everystate implements natively.
+- `lib/`: upstream's copies of the TLA+ CommunityModules and of the TLAPS
+  library, which it embeds in `src/bundled.rs`. anabasis's models extend only
+  standard modules, which everystate implements natively; the modules
+  `anabasis tla` runs are embedded from the releases below instead.
 - `src/main.rs`, the command-line binary, and its `mimalloc` allocator.
 - The `cdylib` crate type (for WebAssembly) and the optional `sqlite` feature.
 
@@ -26,7 +27,8 @@ Each change is marked with an `anabasis:` comment.
 
 - `src/lib.rs`: every module is `#[rustfmt::skip]`, so that `cargo fmt --all`
   in this workspace leaves the code as upstream formats it.
-- `src/bundled.rs`: the list of embedded modules is empty (see above).
+- `src/bundled.rs`: the embedded modules are the ones in `lib/` (see "Library
+  modules" below), not upstream's.
 - `src/intern.rs`, `src/par.rs`: the string table is per check instead of per
   process. String ids decide the order of values; with one table for the whole
   process, the order a run sees, and so which of several counterexamples of
@@ -66,6 +68,28 @@ Each change is marked with an `anabasis:` comment.
   for a sequence, as in TLC 1.7.4; upstream clamped them and went on (#145,
   `a_substring_out_of_bounds_is_an_error_as_in_tlc` in anabasis's
   `tests/tla.rs`).
+
+## Library modules
+
+`lib/` holds the TLA+ modules `anabasis tla` loads when a spec extends them
+and has no file of that name next to it, byte for byte from the releases its
+answers were compared with TLC on (`docs/tla-parity.md`):
+
+- From the library of the TLA+ Proof System,
+  [tlapm](https://github.com/tlaplus/tlapm) at commit
+  `0678a13845af0c866b123b5ae706bccb641a84ac`, BSD 2-Clause license, copyright
+  (c) 2008 INRIA and Microsoft Corporation, (c) 2023 Linux Foundation
+  (`lib/LICENSE-tlapm`): `TLAPS`, `NaturalsInduction`,
+  `WellFoundedInduction`, `FiniteSetTheorems`, `SequenceTheorems`.
+- From the [TLA+ CommunityModules](https://github.com/tlaplus/CommunityModules)
+  release `202612012002` (`CommunityModules-deps.jar`, sha256
+  `8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d`), MIT
+  license, copyright (c) 2019 TLA+ (`lib/LICENSE-CommunityModules`):
+  `Functions`, `Folds`, `FiniteSetsExt`, `SequencesExt`, `UndirectedGraphs`,
+  `Bitwise`, `BagsExt`, `Relation`, `FunctionTheorems`.
+
+To move to another release, replace the files, update the versions here and
+in `.github/scripts/tla-parity-refs.sh`, and run the parity again.
 
 ## Updating
 

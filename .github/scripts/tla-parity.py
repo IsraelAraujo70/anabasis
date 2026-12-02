@@ -72,7 +72,7 @@ def check(case, args):
         meta = os.path.join(tmp, "meta")
         code, out, secs = run(
             # each TLC unpacks the standard modules into its own temporary directory
-            [args.java, f"-Djava.io.tmpdir={tmp}", f"-Xmx{args.heap}", "-XX:+UseParallelGC", "-jar", args.jar, "-metadir", meta, *tail],
+            [args.java, f"-Djava.io.tmpdir={tmp}", f"-Xmx{args.heap}", "-XX:+UseParallelGC", *args.tlc, "-metadir", meta, *tail],
             copy,
             args.timeout,
         )
@@ -134,6 +134,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--anabasis", required=True)
     ap.add_argument("--jar", required=True)
+    ap.add_argument("--classpath", action="append", default=[], help="what TLC also loads modules from, after its jar: the CommunityModules jar, the TLAPS library directory")
     ap.add_argument("--java", default="java")
     ap.add_argument("--heap", default="2g")
     ap.add_argument("--timeout", type=float, default=300)
@@ -148,6 +149,13 @@ def main():
     ap.add_argument("--only", action="append", default=[], help="keep the cases whose id contains this")
     args = ap.parse_args()
     args.anabasis = os.path.abspath(args.anabasis)
+    # TLC runs from a copy of the spec's directory
+    jar = os.path.abspath(args.jar)
+    if args.classpath:
+        path = os.pathsep.join([jar, *(os.path.abspath(c) for c in args.classpath)])
+        args.tlc = ["-cp", path, "tlc2.TLC"]
+    else:
+        args.tlc = ["-jar", jar]
 
     if args.examples:
         cases = examples(os.path.abspath(args.examples), args.max_runtime)
