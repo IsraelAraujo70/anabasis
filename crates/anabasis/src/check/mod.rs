@@ -614,14 +614,20 @@ fn unscoped_slices(
 }
 
 /// The indices in the IR of the processes `model` keeps, those it runs as
-/// another one included.
+/// another one or leaves to its havoc step included.
 fn kept(model: &model::Model) -> BTreeSet<usize> {
     let collapsed = model.collapsed.iter().map(|(pid, _)| *pid);
+    let dropped = model
+        .havoc
+        .iter()
+        .flat_map(|h| &h.dropped)
+        .map(|(pid, _)| *pid);
     model
         .procs
         .iter()
         .map(|p| p.pid)
         .chain(collapsed)
+        .chain(dropped)
         .map(|pid| pid - 1)
         .collect()
 }
