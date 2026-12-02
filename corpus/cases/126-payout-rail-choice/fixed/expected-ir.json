@@ -1,0 +1,655 @@
+{
+  "ir": 16,
+  "entities": [
+    {
+      "name": "Payout",
+      "status": {
+        "field": "status",
+        "enum": "PayoutStatus",
+        "at": "prisma/schema.prisma:30:3"
+      },
+      "states": [
+        {
+          "name": "PENDING",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "SENT",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "SETTLED",
+          "at": "prisma/schema.prisma:13:3"
+        },
+        {
+          "name": "RETURNED",
+          "at": "prisma/schema.prisma:14:3"
+        },
+        {
+          "name": "CANCELLED",
+          "at": "prisma/schema.prisma:15:3"
+        }
+      ],
+      "default": "PENDING",
+      "terminal": [
+        "SETTLED",
+        "RETURNED",
+        "CANCELLED"
+      ],
+      "generated": [
+        "id"
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "PayoutsController.create",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /payouts"
+      },
+      "at": "src/payouts/payouts.controller.ts:16:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Payout",
+          "status": {
+            "default": true
+          },
+          "at": "src/payouts/payouts.service.ts:27:12",
+          "via": [
+            "src/payouts/payouts.controller.ts:17:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "PayoutsController.send",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /payouts/:id/send"
+      },
+      "at": "src/payouts/payouts.controller.ts:21:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Payout",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "PENDING"
+            ]
+          },
+          "to": "SENT",
+          "on_no_match": "noop",
+          "at": "src/payouts/payouts.service.ts:32:25",
+          "via": [
+            "src/payouts/payouts.controller.ts:22:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "PayoutsController.cancel",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /payouts/:id/cancel"
+      },
+      "at": "src/payouts/payouts.controller.ts:26:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Payout",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "PENDING"
+            ]
+          },
+          "to": "CANCELLED",
+          "on_no_match": "noop",
+          "at": "src/payouts/payouts.service.ts:44:25",
+          "via": [
+            "src/payouts/payouts.controller.ts:27:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "PayoutsController.arrived",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /payouts/:id/arrived"
+      },
+      "at": "src/payouts/payouts.controller.ts:32:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/payouts/payouts.service.ts:102:20",
+          "via": [
+            "src/payouts/payouts.controller.ts:33:12",
+            "src/payouts/payouts.service.ts:68:12"
+          ],
+          "body": [
+            {
+              "op": "read",
+              "entity": "Payout",
+              "row": {
+                "id": "id"
+              },
+              "where": "any",
+              "bind": "payout",
+              "on_no_match": "throw",
+              "at": "src/payouts/payouts.service.ts:69:28",
+              "via": [
+                "src/payouts/payouts.controller.ts:33:12"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": {
+                "or": [
+                  {
+                    "status": "payout",
+                    "not_in": [
+                      "SENT"
+                    ]
+                  },
+                  "opaque"
+                ]
+              },
+              "at": "src/payouts/payouts.service.ts:70:7",
+              "via": [
+                "src/payouts/payouts.controller.ts:33:12"
+              ],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/payouts/payouts.service.ts:71:9",
+                  "via": [
+                    "src/payouts/payouts.controller.ts:33:12"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "if",
+              "cond": "opaque",
+              "at": "src/payouts/payouts.service.ts:74:13",
+              "via": [
+                "src/payouts/payouts.controller.ts:33:12"
+              ],
+              "then": [
+                {
+                  "op": "write",
+                  "entity": "Payout",
+                  "row": {
+                    "id": "id"
+                  },
+                  "where": {
+                    "in": [
+                      "SENT"
+                    ]
+                  },
+                  "to": "SETTLED",
+                  "on_no_match": "noop",
+                  "bind": "moved",
+                  "at": "src/rails/bank.rail.ts:9:25",
+                  "via": [
+                    "src/payouts/payouts.controller.ts:33:12",
+                    "src/payouts/payouts.service.ts:74:13"
+                  ]
+                },
+                {
+                  "op": "if",
+                  "cond": {
+                    "not": {
+                      "matched": "moved"
+                    }
+                  },
+                  "at": "src/rails/bank.rail.ts:13:5",
+                  "via": [
+                    "src/payouts/payouts.controller.ts:33:12",
+                    "src/payouts/payouts.service.ts:74:13"
+                  ],
+                  "then": [
+                    {
+                      "op": "throw",
+                      "at": "src/rails/bank.rail.ts:14:7",
+                      "via": [
+                        "src/payouts/payouts.controller.ts:33:12",
+                        "src/payouts/payouts.service.ts:74:13"
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "else": [
+                {
+                  "op": "write",
+                  "entity": "Payout",
+                  "row": {
+                    "id": "id"
+                  },
+                  "where": {
+                    "in": [
+                      "SENT"
+                    ]
+                  },
+                  "to": "SETTLED",
+                  "on_no_match": "noop",
+                  "bind": "moved#2",
+                  "at": "src/rails/instant.rail.ts:10:25",
+                  "via": [
+                    "src/payouts/payouts.controller.ts:33:12",
+                    "src/payouts/payouts.service.ts:74:13"
+                  ]
+                },
+                {
+                  "op": "if",
+                  "cond": {
+                    "not": {
+                      "matched": "moved#2"
+                    }
+                  },
+                  "at": "src/rails/instant.rail.ts:14:5",
+                  "via": [
+                    "src/payouts/payouts.controller.ts:33:12",
+                    "src/payouts/payouts.service.ts:74:13"
+                  ],
+                  "then": [
+                    {
+                      "op": "throw",
+                      "at": "src/rails/instant.rail.ts:15:7",
+                      "via": [
+                        "src/payouts/payouts.controller.ts:33:12",
+                        "src/payouts/payouts.service.ts:74:13"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "RailWebhooksController.settled",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /webhooks/payouts/settled"
+      },
+      "at": "src/payouts/rail-webhooks.controller.ts:15:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/payouts/payouts.service.ts:102:20",
+          "via": [
+            "src/payouts/rail-webhooks.controller.ts:16:11",
+            "src/payouts/payouts.service.ts:56:12"
+          ],
+          "body": [
+            {
+              "op": "read",
+              "entity": "Payout",
+              "row": {
+                "id": "event.payoutId"
+              },
+              "where": "any",
+              "bind": "payout",
+              "on_no_match": "throw",
+              "at": "src/payouts/payouts.service.ts:57:28",
+              "via": [
+                "src/payouts/rail-webhooks.controller.ts:16:11"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": {
+                "status": "payout",
+                "not_in": [
+                  "SENT"
+                ]
+              },
+              "at": "src/payouts/payouts.service.ts:58:7",
+              "via": [
+                "src/payouts/rail-webhooks.controller.ts:16:11"
+              ],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/payouts/payouts.service.ts:59:9",
+                  "via": [
+                    "src/payouts/rail-webhooks.controller.ts:16:11"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "if",
+              "cond": "opaque",
+              "at": "src/rails/rail-registry.ts:19:7",
+              "via": [
+                "src/payouts/rail-webhooks.controller.ts:16:11",
+                "src/payouts/payouts.service.ts:61:13"
+              ],
+              "then": [
+                {
+                  "op": "if",
+                  "cond": "opaque",
+                  "at": "src/rails/rail-registry.ts:21:7",
+                  "via": [
+                    "src/payouts/rail-webhooks.controller.ts:16:11",
+                    "src/payouts/payouts.service.ts:61:13"
+                  ],
+                  "then": [
+                    {
+                      "op": "if",
+                      "cond": "opaque",
+                      "at": "src/rails/rail-registry.ts:23:7",
+                      "via": [
+                        "src/payouts/rail-webhooks.controller.ts:16:11",
+                        "src/payouts/payouts.service.ts:61:13"
+                      ],
+                      "then": [
+                        {
+                          "op": "throw",
+                          "at": "src/rails/rail-registry.ts:26:5",
+                          "via": [
+                            "src/payouts/rail-webhooks.controller.ts:16:11",
+                            "src/payouts/payouts.service.ts:61:13"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "if",
+              "cond": "opaque",
+              "at": "src/payouts/payouts.service.ts:61:13",
+              "via": [
+                "src/payouts/rail-webhooks.controller.ts:16:11"
+              ],
+              "then": [
+                {
+                  "op": "write",
+                  "entity": "Payout",
+                  "row": {
+                    "id": "event.payoutId"
+                  },
+                  "where": {
+                    "in": [
+                      "SENT"
+                    ]
+                  },
+                  "to": "SETTLED",
+                  "on_no_match": "noop",
+                  "bind": "moved",
+                  "at": "src/rails/bank.rail.ts:9:25",
+                  "via": [
+                    "src/payouts/rail-webhooks.controller.ts:16:11",
+                    "src/payouts/payouts.service.ts:61:13"
+                  ]
+                },
+                {
+                  "op": "if",
+                  "cond": {
+                    "not": {
+                      "matched": "moved"
+                    }
+                  },
+                  "at": "src/rails/bank.rail.ts:13:5",
+                  "via": [
+                    "src/payouts/rail-webhooks.controller.ts:16:11",
+                    "src/payouts/payouts.service.ts:61:13"
+                  ],
+                  "then": [
+                    {
+                      "op": "throw",
+                      "at": "src/rails/bank.rail.ts:14:7",
+                      "via": [
+                        "src/payouts/rail-webhooks.controller.ts:16:11",
+                        "src/payouts/payouts.service.ts:61:13"
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "else": [
+                {
+                  "op": "if",
+                  "cond": "opaque",
+                  "at": "src/payouts/payouts.service.ts:61:13",
+                  "via": [
+                    "src/payouts/rail-webhooks.controller.ts:16:11"
+                  ],
+                  "then": [
+                    {
+                      "op": "write",
+                      "entity": "Payout",
+                      "row": {
+                        "id": "event.payoutId"
+                      },
+                      "where": {
+                        "in": [
+                          "SENT"
+                        ]
+                      },
+                      "to": "SETTLED",
+                      "on_no_match": "noop",
+                      "bind": "moved#2",
+                      "at": "src/rails/wallet.rail.ts:9:25",
+                      "via": [
+                        "src/payouts/rail-webhooks.controller.ts:16:11",
+                        "src/payouts/payouts.service.ts:61:13"
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "cond": {
+                        "not": {
+                          "matched": "moved#2"
+                        }
+                      },
+                      "at": "src/rails/wallet.rail.ts:13:5",
+                      "via": [
+                        "src/payouts/rail-webhooks.controller.ts:16:11",
+                        "src/payouts/payouts.service.ts:61:13"
+                      ],
+                      "then": [
+                        {
+                          "op": "throw",
+                          "at": "src/rails/wallet.rail.ts:14:7",
+                          "via": [
+                            "src/payouts/rail-webhooks.controller.ts:16:11",
+                            "src/payouts/payouts.service.ts:61:13"
+                          ]
+                        }
+                      ]
+                    }
+                  ],
+                  "else": [
+                    {
+                      "op": "write",
+                      "entity": "Payout",
+                      "row": {
+                        "id": "event.payoutId"
+                      },
+                      "where": {
+                        "in": [
+                          "SENT"
+                        ]
+                      },
+                      "to": "SETTLED",
+                      "on_no_match": "noop",
+                      "bind": "moved#3",
+                      "at": "src/rails/instant.rail.ts:10:25",
+                      "via": [
+                        "src/payouts/rail-webhooks.controller.ts:16:11",
+                        "src/payouts/payouts.service.ts:61:13"
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "cond": {
+                        "not": {
+                          "matched": "moved#3"
+                        }
+                      },
+                      "at": "src/rails/instant.rail.ts:14:5",
+                      "via": [
+                        "src/payouts/rail-webhooks.controller.ts:16:11",
+                        "src/payouts/payouts.service.ts:61:13"
+                      ],
+                      "then": [
+                        {
+                          "op": "throw",
+                          "at": "src/rails/instant.rail.ts:15:7",
+                          "via": [
+                            "src/payouts/rail-webhooks.controller.ts:16:11",
+                            "src/payouts/payouts.service.ts:61:13"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "RailWebhooksController.returned",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /webhooks/payouts/returned"
+      },
+      "at": "src/payouts/rail-webhooks.controller.ts:22:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/payouts/payouts.service.ts:102:20",
+          "via": [
+            "src/payouts/rail-webhooks.controller.ts:23:11",
+            "src/payouts/payouts.service.ts:81:12"
+          ],
+          "body": [
+            {
+              "op": "if",
+              "cond": "opaque",
+              "at": "src/payouts/payouts.service.ts:83:13",
+              "via": [
+                "src/payouts/rail-webhooks.controller.ts:23:11"
+              ],
+              "then": [
+                {
+                  "op": "write",
+                  "entity": "Payout",
+                  "row": {
+                    "id": "event.payoutId"
+                  },
+                  "where": {
+                    "in": [
+                      "SENT"
+                    ]
+                  },
+                  "to": "RETURNED",
+                  "on_no_match": "noop",
+                  "bind": "moved",
+                  "at": "src/rails/bank.rail.ts:19:25",
+                  "via": [
+                    "src/payouts/rail-webhooks.controller.ts:23:11",
+                    "src/payouts/payouts.service.ts:83:13"
+                  ]
+                },
+                {
+                  "op": "if",
+                  "cond": {
+                    "not": {
+                      "matched": "moved"
+                    }
+                  },
+                  "at": "src/rails/bank.rail.ts:23:5",
+                  "via": [
+                    "src/payouts/rail-webhooks.controller.ts:23:11",
+                    "src/payouts/payouts.service.ts:83:13"
+                  ],
+                  "then": [
+                    {
+                      "op": "throw",
+                      "at": "src/rails/bank.rail.ts:24:7",
+                      "via": [
+                        "src/payouts/rail-webhooks.controller.ts:23:11",
+                        "src/payouts/payouts.service.ts:83:13"
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "else": [
+                {
+                  "op": "write",
+                  "entity": "Payout",
+                  "row": {
+                    "id": "event.payoutId"
+                  },
+                  "where": {
+                    "in": [
+                      "SENT"
+                    ]
+                  },
+                  "to": "RETURNED",
+                  "on_no_match": "noop",
+                  "bind": "moved#2",
+                  "at": "src/rails/wallet.rail.ts:19:25",
+                  "via": [
+                    "src/payouts/rail-webhooks.controller.ts:23:11",
+                    "src/payouts/payouts.service.ts:83:13"
+                  ]
+                },
+                {
+                  "op": "if",
+                  "cond": {
+                    "not": {
+                      "matched": "moved#2"
+                    }
+                  },
+                  "at": "src/rails/wallet.rail.ts:23:5",
+                  "via": [
+                    "src/payouts/rail-webhooks.controller.ts:23:11",
+                    "src/payouts/payouts.service.ts:83:13"
+                  ],
+                  "then": [
+                    {
+                      "op": "throw",
+                      "at": "src/rails/wallet.rail.ts:24:7",
+                      "via": [
+                        "src/payouts/rail-webhooks.controller.ts:23:11",
+                        "src/payouts/payouts.service.ts:83:13"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

@@ -56,11 +56,13 @@ fn check_all(
 ) -> Result<check::Report, Report> {
     let Loaded {
         ir,
+        calls,
         config,
         functions,
         ..
     } = load(dir)?;
     let mut report = check::check(&ir, &options(checker, &config, out)?)?;
+    report.calls = calls;
     functions.annotate(&mut report);
     Ok(report)
 }
@@ -113,6 +115,7 @@ pub fn check_entities(
     let known_findings = baseline::read(dir)?;
     let Loaded {
         ir,
+        calls,
         config,
         functions,
         ..
@@ -137,6 +140,7 @@ pub fn check_entities(
         .filter(|(e, _)| !selected(e))
         .map(|(_, key)| key)
         .collect();
+    report.calls = calls;
     functions.annotate(&mut report);
     if let Some(entries) = known_findings {
         baseline::apply(&mut report, &entries);
@@ -157,6 +161,7 @@ pub fn check_changed(
     let known = baseline::read(dir)?;
     let Loaded {
         ir,
+        calls,
         config,
         functions,
         ..
@@ -191,6 +196,7 @@ pub fn check_changed(
     let mut report = check::check_since(&ir, &opts, &baseline)?.report;
     report.since = Some(base.commit.clone());
     report.notes.extend(notes);
+    report.calls = calls;
     functions.annotate(&mut report);
     if let Some(entries) = known {
         baseline::apply(&mut report, &entries);
@@ -320,6 +326,7 @@ fn instances(config: &config::Config) -> Result<u32, Report> {
 /// its named functions.
 struct Loaded {
     ir: ir::Ir,
+    calls: check::report::CallCounts,
     config: config::Config,
     database: &'static dyn adapter::Database,
     functions: baseline::Functions,
@@ -330,10 +337,11 @@ fn load(dir: &Path) -> Result<Loaded, Report> {
     let project = project::Project::load(&allocator, dir)?;
     check_config(&project)?;
     let promises = promises::read(&project)?;
-    let ir = extract::extract(&project, &promises)?;
+    let (ir, calls) = extract::extract(&project, &promises)?;
     let functions = baseline::Functions::of(&project);
     Ok(Loaded {
         ir,
+        calls,
         functions,
         database: project.database,
         config: project.config,

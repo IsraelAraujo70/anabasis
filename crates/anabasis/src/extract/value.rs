@@ -400,6 +400,8 @@ impl<'a> Value<'a> {
                     && a.container == b.container
                     && a.class.key() == b.class.key()
             }
+            (Value::Func(a), Value::Func(b)) => Rc::ptr_eq(a, b),
+            (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),
             (Value::Namespace, Value::Namespace) => true,
             (Value::DecimalCtor, Value::DecimalCtor) => true,
             (Value::Decimal(a), Value::Decimal(b)) => a.same(b),

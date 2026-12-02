@@ -367,6 +367,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             return Value::Unknown;
         }
+        // One of several values, some an object something may change: as
+        // such an object.
+        if let Value::OneOf(alts) = &value
+            && alts.iter().any(|a| {
+                matches!(a, Value::Object(_) | Value::Array(_))
+                    && (self.escapes(file, symbol, nesting(a)) || self.object_may_change(a))
+            })
+        {
+            return if self.value_reaches_db(&value) {
+                Value::Reaching(Rc::new(vec![value]))
+            } else {
+                Value::Unknown
+            };
+        }
         match &value {
             Value::Object(_) | Value::Array(_) if self.escapes(file, symbol, nesting(&value)) => {
                 if self.value_reaches_db(&value) {
@@ -1138,6 +1152,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 dynamic: true,
             }));
         }
+        // Both sides code known exactly (`cond ? this.card : this.bank`):
+        // exactly one of them, each followed as an alternative (#66).
+        if let Some(alts) = callee_set(&[a.clone(), b.clone()]) {
+            return alts;
+        }
         if self.value_reaches_db(&a) || self.value_reaches_db(&b) {
             Value::Reaching(Rc::new(vec![a, b]))
         } else {
@@ -1149,7 +1168,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let left = self.eval(&l.left);
         let mut right = Value::Unknown;
         let ops = self.capture(|x| right = x.eval_forward(&l.right, awaited));
-        // As a value, `a || b` is one of its operands.
+        // As a value, `a || b` is one of its operands: exactly which ones
+        // when each is code known exactly (`this.override ?? this.bank`, #66).
+        let chosen = match l.operator {
+            LogicalOperator::And => None,
+            _ => fallback_set(&left, &right),
+        };
         let reaching = (self.value_reaches_db(&left) || self.value_reaches_db(&right))
             .then(|| Value::Reaching(Rc::new(vec![left.clone(), right.clone()])));
         let lc = self.to_cond(&left);
@@ -1178,6 +1202,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         then: ops,
                         otherwise: Vec::new(),
                     });
+                }
+                if let Some(chosen) = chosen {
+                    return chosen;
                 }
                 if let Some(reaching) = reaching {
                     return reaching;
@@ -1234,6 +1261,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     | Value::Enum(_)
                     | Value::Db(_)
                     | Value::Delegate(..) => left,
+                    // Some of several known values: each nullish one
+                    // gives way to the right side.
+                    Value::OneOf(_) if chosen.is_some() => chosen.unwrap_or(Value::Unknown),
                     // A read finds no row, a property is missing: either side.
                     other => self.merge(other, right),
                 }
@@ -2831,8 +2861,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Value::OneOf(alts) => {
                 let alts = alts.clone();
-                self.alternatives(call.span, &alts, |x, alt| {
-                    x.call_method(call, alt, object_expr, prop)
+                self.alternatives(call.span, &alts, |x, alt| match alt {
+                    Value::Undefined | Value::Null => x.nullish_call(call, true),
+                    alt => x.call_method(call, alt, object_expr, prop),
                 })
             }
             Value::Namespace => {
@@ -2924,6 +2955,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let dep = dep.clone();
                 self.eval_args(&call.arguments);
                 if self.value_reaches_db(&object) {
+                    self.call_havoc(call.span);
                     self.mark_implementations(&dep);
                     self.havoc_all(
                         call.span,
@@ -2934,6 +2966,33 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         ),
                     );
                 }
+                Value::Unknown
+            }
+            // `HANDLERS[key].handle()` by a key the table lacks (#66): the
+            // receiver is `undefined` or a member of `Object.prototype`,
+            // and neither has a method of a name no built-in has. It throws:
+            // reading the method of `undefined` before the arguments run,
+            // calling the `undefined` a built-in function lacks after.
+            Value::Missing
+                if !BUILTIN_MEMBERS.contains(&prop)
+                    && !call.optional
+                    && !strip_parens(&call.callee)
+                        .as_member_expression()
+                        .is_some_and(|m| m.optional()) =>
+            {
+                let site = self.site(call.span);
+                let args = self.capture(|x| {
+                    x.eval_args(&call.arguments);
+                });
+                if !args.is_empty() {
+                    self.emit(IOp::If {
+                        cond: ICond::Opaque,
+                        site: site.clone(),
+                        then: args,
+                        otherwise: Vec::new(),
+                    });
+                }
+                self.emit(IOp::Throw { site });
                 Value::Unknown
             }
             Value::Instance(_) | Value::Class(_) | Value::Object(_) => {
@@ -3060,9 +3119,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn call_value(&mut self, call: &'a CallExpression<'a>, f: Value<'a>) -> Value<'a> {
         match f {
             Value::Reaching(alts) => self.reaching_call(call, &alts),
-            Value::OneOf(alts) => {
-                self.alternatives(call.span, &alts, |x, alt| x.call_value(call, alt))
-            }
+            Value::OneOf(alts) => self.alternatives(call.span, &alts, |x, alt| match alt {
+                Value::Undefined | Value::Null => x.nullish_call(call, false),
+                alt => x.call_value(call, alt),
+            }),
             Value::DbDynamic(_, model) => {
                 let data = self.p.data;
                 data.dynamic_call(self, call, model)
@@ -3072,6 +3132,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::RandomId
             }
             Value::Func(func) => {
+                self.call_resolved(call.span, func.key());
                 if let Some(wrapper) = self.wrapper_name(func.name.as_deref()) {
                     return self.wrapper_call(call, func, wrapper);
                 }
@@ -3135,6 +3196,30 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let mut values = values.into_iter();
         let first = values.next().unwrap_or(Value::Unknown);
         values.fold(first, |acc, v| self.merge(acc, v))
+    }
+
+    /// The alternative of a `OneOf` callee (or `receiver`) that is
+    /// `undefined` or `null`: an optional call gives `undefined`; any other
+    /// throws a `TypeError`, for a receiver when its method is read (before
+    /// the arguments run), for a callee once the arguments ran.
+    fn nullish_call(&mut self, call: &'a CallExpression<'a>, receiver: bool) -> Value<'a> {
+        // `obj?.m()` asks whether the receiver is nullish, `f?.()` the callee.
+        let optional = if receiver {
+            strip_parens(&call.callee)
+                .as_member_expression()
+                .is_some_and(|m| m.optional())
+        } else {
+            call.optional
+        };
+        if optional {
+            return Value::Undefined;
+        }
+        if !receiver {
+            self.eval_args(&call.arguments);
+        }
+        let site = self.site(call.span);
+        self.emit(IOp::Throw { site });
+        Value::Undefined
     }
 
     /// Some value of a `OneOf`, unknown which, where the interpreter cannot
@@ -4115,6 +4200,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let fragment = args.iter().any(contains_sql);
         if reaches {
+            self.call_havoc(call.span);
             let callee = self.p.span_text(self.file(), call.callee.span()).to_owned();
             self.mark_sites(callee_expr);
             for arg in &call.arguments {
@@ -4190,6 +4276,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// A call on a value chosen at run time that may reach the database.
     fn reaching_call(&mut self, call: &'a CallExpression<'a>, alts: &[Value<'a>]) -> Value<'a> {
         self.eval_args(&call.arguments);
+        self.call_havoc(call.span);
         self.mark_sites(&call.callee);
         for alt in alts {
             self.mark_value_sites(alt);
@@ -4426,6 +4513,124 @@ fn ends_with_exit(stmts: &[Statement<'_>]) -> bool {
         stmts.last(),
         Some(Statement::ReturnStatement(_) | Statement::ThrowStatement(_))
     )
+}
+
+/// `left || right` or `left ?? right` as the set of values it may give:
+/// each alternative of `left` that is surely nullish gives way to `right`,
+/// each surely an object or function stays. `None` when an alternative may
+/// be either, or the result is not a [`callee_set`].
+fn fallback_set<'a>(left: &Value<'a>, right: &Value<'a>) -> Option<Value<'a>> {
+    let alts: Vec<Value<'a>> = match left {
+        Value::OneOf(alts) => alts.to_vec(),
+        other => vec![other.clone()],
+    };
+    let mut out = Vec::new();
+    for alt in alts {
+        match alt {
+            Value::Undefined | Value::Null => out.push(right.clone()),
+            Value::Func(_) | Value::Instance(_) | Value::Class(_) | Value::Object(_) => {
+                out.push(alt)
+            }
+            _ => return None,
+        }
+    }
+    callee_set(&out)
+}
+
+/// What a key missing from a table may still find: the members of
+/// `Object.prototype`, and those of the functions among them (`constructor`
+/// is `Object`, with its static methods; the others have
+/// `Function.prototype`'s).
+const BUILTIN_MEMBERS: [&str; 43] = [
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+    "__proto__",
+    "constructor",
+    "hasOwnProperty",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "toLocaleString",
+    "toString",
+    "valueOf",
+    "apply",
+    "arguments",
+    "bind",
+    "call",
+    "caller",
+    "length",
+    "name",
+    "prototype",
+    "assign",
+    "create",
+    "defineProperties",
+    "defineProperty",
+    "entries",
+    "freeze",
+    "fromEntries",
+    "getOwnPropertyDescriptor",
+    "getOwnPropertyDescriptors",
+    "getOwnPropertyNames",
+    "getOwnPropertySymbols",
+    "getPrototypeOf",
+    "groupBy",
+    "hasOwn",
+    "is",
+    "isExtensible",
+    "isFrozen",
+    "isSealed",
+    "keys",
+    "preventExtensions",
+    "seal",
+    "setPrototypeOf",
+    "values",
+];
+
+/// Alternatives in a [`callee_set`] past this many are too many to follow:
+/// the value stays one the code chose at run time (havoc when called).
+const MAX_CALLEES: usize = 8;
+
+/// The values a run-time choice among `values` may give, as one value: a
+/// `OneOf` of every candidate, when each is exactly known (a project
+/// function, instance, class or object literal, or a nullish value a
+/// fallback replaces) and there are at most [`MAX_CALLEES`] of them. `None`
+/// when one candidate is anything else: the set would leave out a target.
+pub(crate) fn callee_set<'a>(values: &[Value<'a>]) -> Option<Value<'a>> {
+    fn flatten<'a>(v: &Value<'a>, out: &mut Vec<Value<'a>>) -> bool {
+        match v {
+            Value::OneOf(alts) => alts.iter().all(|a| flatten(a, out)),
+            Value::Func(_)
+            | Value::Instance(_)
+            | Value::Class(_)
+            | Value::Object(_)
+            | Value::Undefined
+            | Value::Null => {
+                out.push(v.clone());
+                true
+            }
+            _ => false,
+        }
+    }
+    let mut flat = Vec::new();
+    if !values.iter().all(|v| flatten(v, &mut flat)) {
+        return None;
+    }
+    // Code to run: a function, an instance, a class, a strategy object.
+    // A choice among data stays what it was.
+    let code = |v: &Value<'_>| match v {
+        Value::Func(_) | Value::Instance(_) | Value::Class(_) => true,
+        Value::Object(o) => o.props.iter().any(|(_, v)| matches!(v, Value::Func(_))),
+        _ => false,
+    };
+    if !flat.iter().any(code) {
+        return None;
+    }
+    let set = one_of(flat);
+    match &set {
+        Value::OneOf(alts) if alts.len() > MAX_CALLEES => None,
+        _ => Some(set),
+    }
 }
 
 /// One of `values`: the value itself when there is one, else a `OneOf`.

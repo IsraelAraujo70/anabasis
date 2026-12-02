@@ -1,0 +1,45 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+#
+# `capture` picks its strategy from `CAPTURE_STRATEGIES[payment.method]`, a
+# constant map of strategy objects. The card and transfer strategies write
+# CAPTURED only from AUTHORIZED; the wallet's writes by id alone. Before #66
+# the call on the strategy was "anything may happen" on both twins.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+A void commits between the capture's read and the wallet strategy's write: a voided payment is captured."""
+[[promises.terminal-is-final.at]]
+file = "src/payments/capture/wallet.capture.ts"
+line = 7
+snippet = "await tx.payment.update({"
+transitions = ["VOIDED -> CAPTURED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "The write's `where` names only the id, and the transaction took no lock before the read it depends on."
+[[promises.transition-is-guarded.at]]
+file = "src/payments/capture/wallet.capture.ts"
+line = 7
+snippet = "await tx.payment.update({"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = "The status the caller tested can change before the write lands."
+[[promises.no-stale-transition.at]]
+file = "src/payments/capture/wallet.capture.ts"
+line = 7
+snippet = "await tx.payment.update({"
+transitions = ["VOIDED -> CAPTURED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

@@ -454,6 +454,17 @@ neutral domain.
     and TLC, the corpus verdicts do not change, each resolution rule has a
     test seen failing with the rule mutated, and `tests/unrecognized.rs`
     has a line for each case that must stay `havoc`.
+  - *PR 2a, function values (in review).* A callee the code picks at run
+    time among values it names: a ternary, `??` and `||` fallbacks, a
+    factory that returns one of several implementations, and a constant
+    map of strategy objects looked up by a key. The call runs every
+    target as an alternative ("A or B"); a choice that may be anything
+    else (request data, a map filled at run time, a package's function,
+    more than 8 targets) stays `havoc`. Corpus cases
+    44-payment-strategy-map and 126-payout-rail-choice; the check report
+    counts call sites by targets (`calls`, check report v8). NestJS
+    tokens (case 43) and callbacks passed as arguments (case 45) are left
+    for PR 2b.
 - Liveness promises (#26): answered, they are `promise`s on the committed
   row until repairs can be certain ([why](model.md#promises-about-what-happens-later));
   corpus case `41-payment-failed-refunded` kills a run between two
