@@ -354,9 +354,17 @@ fn what_tlc_1_7_4_does_not_run_is_refused() {
 }
 
 #[test]
-fn tlcget_runs_only_with_the_keys_compared_with_tlc() {
-    refused("Level", &[], "TLCGet(\"level\") (Level.tla:7)", false);
-    ends("Registers", &[], 12, Some(4), 4);
+fn tlcget_runs_only_as_a_bound_listed_as_an_invariant() {
+    ends("Bound", &[], 12, Some(3), 3);
+    refused(
+        "BoundInAction",
+        &[],
+        "TLCGet(\"distinct\") (BoundInAction.tla:6)",
+        false,
+    );
+    refused("Level", &[], "TLCGet (Level.tla:7)", false);
+    // TLC 1.7.4 fails to rebuild the counterexample of a spec with a register
+    refused("Registers", &[], "a TLC register (Registers.tla:5)", true);
 }
 
 #[test]
@@ -411,5 +419,97 @@ fn an_unreadable_configuration_exits_255() {
     assert_eq!(mine.exit, 255, "{stdout}");
     if let Some(tlc) = tlc_checker() {
         assert_eq!(tlc_in(&tlc, &dir.0, "Unreadable", &[]).exit, 255);
+    }
+}
+
+#[test]
+fn numbers_tlc_1_7_4_does_not_take_are_refused() {
+    refused("Big", &[], "the number 3000000000 (Big.tla:6)", true);
+    refused(
+        "Big",
+        &[],
+        "the number 1.5 (Big.tla:6): TLC 1.7.4 does not handle real numbers",
+        true,
+    );
+    refused("Big", &[], "the number 3000000000 (Big.cfg:1)", true);
+}
+
+#[test]
+fn a_module_after_the_end_of_the_first_is_refused() {
+    refused(
+        "Sibling",
+        &[],
+        "a module after the end of the first (Sibling.tla:8)",
+        true,
+    );
+}
+
+#[test]
+fn tlcget_substituted_in_the_configuration_is_refused() {
+    refused(
+        "CfgGet",
+        &[],
+        "TLCGet named in the configuration (CfgGet.cfg:1)",
+        false,
+    );
+}
+
+/// The checker clamped the bounds of a substring; TLC stops with an error.
+#[test]
+fn a_substring_out_of_bounds_is_an_error_as_in_tlc() {
+    let (mine, stdout) = anabasis("Substring", &[]);
+    assert!(!matches!(mine.exit, 0 | 10..=13), "{stdout}");
+    assert!(
+        stdout.contains("The third argument of SubSeq must be in the domain of its first argument"),
+        "{stdout}"
+    );
+    if let Some(theirs) = tlc("Substring", &[]) {
+        assert!(!matches!(theirs.exit, 0 | 10..=13), "{theirs:?}");
+    }
+    ends("SubstringIn", &[], 0, Some(1), 0);
+}
+
+#[test]
+fn a_file_that_is_not_utf8_is_refused() {
+    let dir = TempDir::new("tla-latin1");
+    let mut spec = b"\\* caf\xe9\n".to_vec();
+    spec.extend_from_slice(&fs::read(fixtures().join("Real.tla")).expect("Real.tla"));
+    fs::write(dir.0.join("Real.tla"), spec).expect("writes");
+    fs::copy(fixtures().join("Real.cfg"), dir.0.join("Real.cfg")).expect("copies");
+    let (mine, stdout) = anabasis_in(&dir.0, "Real", &[]);
+    assert_eq!(mine.exit, 255, "{stdout}");
+    assert!(
+        stdout.contains("Error: unsupported: Real.tla is not UTF-8"),
+        "{stdout}"
+    );
+}
+
+/// `EVERYSTATE_PAR_MIN=1` starts the workers on the first level, so the
+/// parallel search runs even on a small spec.
+#[test]
+fn the_parallel_search_gives_tlcs_one_worker_answer() {
+    for (spec, exit, distinct, trace) in [("Wide", 12, 896, 51), ("Holds", 0, 3, 0)] {
+        let out = Command::new(BIN)
+            .arg("tla")
+            .args(args(spec, &["-workers", "4"]))
+            .env("EVERYSTATE_PAR_MIN", "1")
+            .current_dir(fixtures())
+            .output()
+            .expect("anabasis runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("with 4 workers"), "{stdout}");
+        let want = Outcome {
+            exit,
+            distinct: Some(distinct),
+            trace,
+        };
+        assert_eq!(
+            outcome(out.status.code(), &stdout),
+            want,
+            "{spec}:\n{stdout}"
+        );
+        if let Some(theirs) = tlc(spec, &[]) {
+            assert_eq!(theirs, want, "TLC with one worker on {spec}");
+        }
     }
 }

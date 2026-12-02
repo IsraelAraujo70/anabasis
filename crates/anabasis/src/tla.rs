@@ -129,7 +129,17 @@ pub fn run(args: &[String]) -> u8 {
         .iter()
         .rposition(|a| a == "-config")
         .map(|i| argv[i + 1].as_str());
-    let mut refused = unsupported(spec);
+    let cfg = std::fs::read_to_string(config_file(spec, config))
+        .ok()
+        .and_then(|text| everystate::cfg::parse_config(&text).ok());
+    let roles = Roles {
+        invariants: cfg.iter().flat_map(|c| c.invariants.clone()).collect(),
+        action_constraints: cfg
+            .iter()
+            .flat_map(|c| c.action_constraints.clone())
+            .collect(),
+    };
+    let mut refused = unsupported(spec, &roles);
     refused.extend(unsupported_config(spec, config));
     if !refused.is_empty() {
         for r in refused {
@@ -162,12 +172,8 @@ const NOT_IN_TLC: &[(&str, &str)] = &[
         "TLC 1.7.4 does not evaluate real numbers (the checker does)",
     ),
     ("Randomization", "TLC picks its subsets at random"),
+    ("_Possible", "TLC 1.7.4 does not have it"),
 ];
-
-/// The keys of `TLCGet` whose value has been compared with TLC's (the
-/// models the corpus generates read it); integer keys are registers, which
-/// `TLCSet` writes.
-const TLCGET_KEYS: &[&str] = &["distinct"];
 
 /// Modules whose operators the checker replaces with native code when a
 /// spec loads them (the TLA+ CommunityModules): that code has not been
@@ -236,15 +242,52 @@ fn config_file(spec: &Path, config: Option<&str>) -> PathBuf {
     }
 }
 
-/// The configuration keywords of [`NEWER_CONFIG`] the run's configuration
-/// ([`config_file`]) uses. A configuration that cannot be read is left to
-/// the checker.
+/// The largest integer TLC 1.7.4 handles; a larger literal stops it.
+const TLC_MAX_INT: u64 = 2_147_483_647;
+
+/// The text of `file`, `None` when it cannot be read (left to the
+/// checker), or a refusal when it is not UTF-8: the checker reads such a
+/// file with replacement characters, so what it runs is not what was
+/// scanned.
+fn read(file: &Path, refused: &mut Vec<String>) -> Option<String> {
+    let bytes = std::fs::read(file).ok()?;
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            refused.push(format!(
+                "{} is not UTF-8: tla checks only what it can read as the checker does",
+                file.display()
+            ));
+            None
+        }
+    }
+}
+
+/// Why TLC 1.7.4 does not take a number: a decimal, or an integer past
+/// [`TLC_MAX_INT`].
+fn bad_number(word: &str) -> Option<&'static str> {
+    if word.contains('.') {
+        Some("TLC 1.7.4 does not handle real numbers")
+    } else if !word.bytes().all(|b| b.is_ascii_digit()) {
+        None
+    } else if word.parse::<u64>().map_or(true, |n| n > TLC_MAX_INT) {
+        Some("TLC 1.7.4 does not handle integers past 2^31 - 1")
+    } else {
+        None
+    }
+}
+
+/// What the run's configuration ([`config_file`]) uses that `tla` refuses:
+/// the keywords of [`NEWER_CONFIG`], numbers TLC does not take, and the
+/// operators and modules refused in a spec (a configuration can substitute
+/// one for a constant). A configuration that cannot be read is left to the
+/// checker.
 fn unsupported_config(spec: &Path, config: Option<&str>) -> Vec<String> {
     let file = config_file(spec, config);
-    let Ok(text) = std::fs::read_to_string(&file) else {
-        return Vec::new();
-    };
     let mut refused = Vec::new();
+    let Some(text) = read(&file, &mut refused) else {
+        return refused;
+    };
     for (line, word) in config_words(&text) {
         let at = format!("{}:{line}", file.display());
         if NEWER_CONFIG.contains(&word.as_str()) {
@@ -253,6 +296,16 @@ fn unsupported_config(spec: &Path, config: Option<&str>) -> Vec<String> {
             ));
         } else if let Some((_, why)) = RANDOM.iter().find(|(r, _)| *r == word) {
             refused.push(format!("the operator {word} ({at}): {why}"));
+        } else if word == "TLCGet" || word == "TLCSet" {
+            refused.push(format!(
+                "{word} named in the configuration ({at}): only TLCGet(\"distinct\") and the integer registers written in the spec have been compared with TLC 1.7.4"
+            ));
+        } else if let Some((_, why)) = NOT_IN_TLC.iter().find(|(n, _)| *n == word) {
+            refused.push(format!("the module {word} ({at}): {why}"));
+        } else if word.starts_with(|c: char| c.is_ascii_digit())
+            && let Some(why) = bad_number(&word)
+        {
+            refused.push(format!("the number {word} ({at}): {why}"));
         }
     }
     refused
@@ -315,7 +368,12 @@ fn config_words(text: &str) -> Vec<(usize, String)> {
             }
             (ch, _) if ch.is_alphanumeric() || ch == '_' => {
                 let start = i;
-                while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') {
+                // a decimal (`1.5`) is one word
+                while i < c.len()
+                    && (c[i].is_alphanumeric()
+                        || c[i] == '_'
+                        || (c[i] == '.' && c[i - 1].is_ascii_digit() && at(i + 1).is_ascii_digit()))
+                {
                     i += 1;
                 }
                 words.push((line, c[start..i].iter().collect()));
@@ -353,21 +411,68 @@ fn uses_unicode(text: &str, toks: &[Tok]) -> bool {
     }
 }
 
+/// The definitions the configuration names as invariants and as action
+/// constraints.
+struct Roles {
+    invariants: BTreeSet<String>,
+    action_constraints: BTreeSet<String>,
+}
+
+/// Where `TLCGet` and `TLCSet` run as on TLC 1.7.4: TLC rebuilds a
+/// counterexample by evaluating the actions again from the initial state,
+/// where `TLCGet` or `TLCSet` can give another value (TLC then fails:
+/// "Failed to recover the initial state from its fingerprint"), so they may
+/// not reach an action. The models `check` generates use the two forms
+/// allowed, which the corpus compares with TLC: `TLCGet("distinct")` in a
+/// definition that is an INVARIANT, and integer registers (`TLCGet(1)`,
+/// `TLCSet(1, ...)`) in an ASSUME or in a definition that is an
+/// ACTION_CONSTRAINT; either definition used nowhere else.
+#[derive(Clone, Copy, PartialEq)]
+enum Use {
+    Distinct,
+    Register,
+}
+
 /// What `tla` refuses in `spec` and the modules it loads from its
 /// directory, each with where it is. A file that does not lex is left to
 /// the checker, which reports the parse error as TLC does.
-fn unsupported(spec: &Path) -> Vec<String> {
+fn unsupported(spec: &Path, roles: &Roles) -> Vec<String> {
     let dir = spec.parent().unwrap_or(Path::new(""));
     let mut refused = Vec::new();
+    // (use, the definition it is in or "ASSUME", where) of each TLCGet and
+    // TLCSet ([`Use`]), and how many times each name is written in all the
+    // files read
+    let mut uses: Vec<(Use, String, String)> = Vec::new();
+    let mut written: std::collections::BTreeMap<String, usize> = Default::default();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut queue: Vec<PathBuf> = vec![spec.to_path_buf()];
     while let Some(file) = queue.pop() {
-        let Ok(text) = std::fs::read_to_string(&file) else {
+        let Some(text) = read(&file, &mut refused) else {
             continue;
         };
         let Ok(toks) = lex(&text, "", false) else {
             continue;
         };
+        // TLC 1.7.4 reads the first module of a file and ignores what
+        // follows its end; the checker also loads a module written after.
+        let mut depth = 0usize;
+        let mut ended = false;
+        for w in toks.windows(2) {
+            if w[0].t == T::Sep && w[1].t == T::Kw && &*w[1].v == "MODULE" {
+                if ended {
+                    refused.push(format!(
+                        "a module after the end of the first ({}:{}): TLC 1.7.4 ignores what follows the first module's ====",
+                        file.display(),
+                        w[0].line
+                    ));
+                    break;
+                }
+                depth += 1;
+            } else if w[0].t == T::End {
+                depth = depth.saturating_sub(1);
+                ended |= depth == 0;
+            }
+        }
         let at = |t: &Tok| format!("{}:{}", file.display(), t.line);
         if uses_unicode(&text, &toks) {
             refused.push(format!(
@@ -385,8 +490,28 @@ fn unsupported(spec: &Path) -> Vec<String> {
             .map(|w| &*w[2].v)
             .collect();
         let mut used: Vec<&Tok> = Vec::new();
+        let mut def = String::new();
         for (i, t) in toks.iter().enumerate() {
             let next = |k: usize| toks.get(i + k);
+            if t.t == T::Id {
+                *written.entry(t.v.to_string()).or_default() += 1;
+            }
+            // the definition (or ASSUME) the token is in: a top-level
+            // definition starts at column 1 with `Name ==` or `Name(...) ==`
+            if t.col == 1 {
+                if t.t == T::Kw && matches!(&*t.v, "ASSUME" | "ASSUMPTION") {
+                    def = "ASSUME".into();
+                } else if t.t == T::Id
+                    && toks[i + 1..]
+                        .iter()
+                        .take_while(|n| n.line == t.line || n.col > 1)
+                        .any(|n| &*n.v == "==")
+                {
+                    def = t.v.to_string();
+                } else {
+                    def = String::new();
+                }
+            }
             match (t.t, &*t.v) {
                 (T::Kw, "EXTENDS") => {
                     let mut j = i + 1;
@@ -400,32 +525,35 @@ fn unsupported(spec: &Path) -> Vec<String> {
                 }
                 (T::Kw, "INSTANCE") => used.extend(next(1).filter(|m| m.t == T::Id)),
                 (T::Id, "TLCGet" | "TLCSet") => {
-                    // TLCGet(1), TLCSet(1, ...), TLCGet("distinct")
                     let key = next(1).filter(|p| &*p.v == "(").and_then(|_| next(2));
-                    let closed =
-                        next(3).is_some_and(|c| &*c.v == if &*t.v == "TLCGet" { ")" } else { "," });
-                    let ok = closed
-                        && key.is_some_and(|k| {
-                            k.t == T::Num
-                                || (&*t.v == "TLCGet"
-                                    && k.t == T::Str
-                                    && TLCGET_KEYS.contains(&&*k.v))
-                        });
-                    if !ok {
-                        let shown = key.map_or(String::new(), |k| match k.t {
-                            T::Str => format!("(\"{}\")", k.v),
-                            _ => format!("({}...)", k.v),
-                        });
-                        refused.push(format!(
-                            "{}{shown} ({}): only TLCGet(\"distinct\") and the integer registers have been compared with TLC 1.7.4",
+                    let close = if &*t.v == "TLCGet" { ")" } else { "," };
+                    let kind = match key {
+                        Some(k) if next(3).is_some_and(|c| &*c.v == close) => match k.t {
+                            T::Num => Some(Use::Register),
+                            T::Str if &*k.v == "distinct" && &*t.v == "TLCGet" => {
+                                Some(Use::Distinct)
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    match kind {
+                        Some(kind) => uses.push((kind, def.clone(), at(t))),
+                        None => refused.push(format!(
+                            "{} ({}): only TLCGet(\"distinct\") and integer registers have been compared with TLC 1.7.4",
                             t.v,
                             at(t)
-                        ));
+                        )),
                     }
                 }
                 (T::Id, op) => {
                     if let Some((_, why)) = RANDOM.iter().find(|(r, _)| *r == op) {
                         refused.push(format!("the operator {op} ({}): {why}", at(t)));
+                    }
+                }
+                (T::Num, n) => {
+                    if let Some(why) = bad_number(n) {
+                        refused.push(format!("the number {n} ({}): {why}", at(t)));
                     }
                 }
                 _ => {}
@@ -454,6 +582,28 @@ fn unsupported(spec: &Path) -> Vec<String> {
                     at(m)
                 ));
             }
+        }
+    }
+    for (kind, def, at) in uses {
+        let alone = written.get(&def) == Some(&1);
+        let ok = match kind {
+            Use::Distinct => alone && roles.invariants.contains(&def),
+            Use::Register => def == "ASSUME" || (alone && roles.action_constraints.contains(&def)),
+        };
+        if !ok {
+            let (what, place) = match kind {
+                Use::Distinct => (
+                    "TLCGet(\"distinct\")",
+                    "in a definition that is an INVARIANT",
+                ),
+                Use::Register => (
+                    "a TLC register",
+                    "in an ASSUME or a definition that is an ACTION_CONSTRAINT",
+                ),
+            };
+            refused.push(format!(
+                "{what} ({at}): it runs as on TLC 1.7.4 only {place}, used nowhere else; TLC evaluates actions again to rebuild a counterexample"
+            ));
         }
     }
     refused
@@ -520,6 +670,15 @@ mod tests {
         }
         // stdlib.rs's own list is private: read its source.
         let stdlib = include_str!("../../everystate/src/stdlib.rs");
+        for new in stdlib.split("MB::new(\"").skip(1) {
+            let module = new.split('"').next().unwrap_or_default();
+            assert!(
+                module == "<builtin>"
+                    || BUILT_IN.contains(&module)
+                    || NOT_IN_TLC.iter().any(|(n, _)| *n == module),
+                "the checker implements the module {module}, which tla neither runs nor refuses"
+            );
+        }
         for push in stdlib.split("v.push((\"").skip(1) {
             let module = push.split('"').next().unwrap_or_default();
             assert!(
@@ -548,6 +707,9 @@ mod tests {
                 (4, "A")
             ]
         );
+        let words = config_words("N = 1.5 M = {1}");
+        let words: Vec<&str> = words.iter().map(|(_, w)| w.as_str()).collect();
+        assert_eq!(words, ["N", "1.5", "M", "1"]);
     }
 
     #[test]

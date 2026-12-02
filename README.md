@@ -387,11 +387,14 @@ verdict:
   `-cleanup`, `-nowarning`, `-noTE`, `-noTEBin`, `-noGenerateSpecTE`,
   `-metadir`);
 - what TLC 1.7.4 does not run and the checker does: `TLCExt`, `Reals`,
-  Unicode operators, the configuration keywords `ALIAS`, `POSTCONDITION`,
-  `_PERIODIC`, `_POSSIBLE` and `_RL_REWARD`;
-- what changes TLC's answer from run to run: `RandomElement`, `JavaTime`,
-  `Randomization`, and `TLCGet` with a key other than `"distinct"` or an
-  integer register;
+  decimals and integers past 2^31 - 1, Unicode operators, a module written
+  after the first one's `====`, a file that is not UTF-8, the configuration
+  keywords `ALIAS`, `POSTCONDITION`, `_PERIODIC`, `_POSSIBLE` and
+  `_RL_REWARD`;
+- what changes TLC's answer from run to run, or the counterexample it can
+  rebuild: `RandomElement`, `JavaTime`, `Randomization`, and `TLCGet` or
+  `TLCSet` anywhere but `TLCGet("distinct")` in an invariant and integer
+  registers in an `ASSUME` or an action constraint;
 - a module of the TLA+ CommunityModules (`SequencesExt`, `Functions`, ...),
   whose operators the checker replaces with code not compared with TLC, and
   any module that is neither standard nor a `.tla` file next to the spec

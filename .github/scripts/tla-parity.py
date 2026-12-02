@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs TLA+ specs on `anabasis tla` and on TLC and compares what a CI job
-reads: the exit status, the distinct states and the length of the
-counterexample (#145).
+reads: the exit status, the distinct states, the length of the
+counterexample and the invariant it violates (#145).
 
 Cases come from one of:
   --examples ROOT [--max-runtime S]  the exhaustive-search models a
@@ -32,6 +32,9 @@ import time
 
 DISTINCT = re.compile(r"states generated, ([\d,]+) distinct states found")
 STATE = re.compile(r"^State (\d+):", re.M)
+# the invariant a violation names (an action property is named by TLC 1.7.4
+# by its place in the source and by the checker by its name: not compared)
+VIOLATED = re.compile(r"^Error: Invariant (\S+) is violated", re.M)
 
 
 def outcome(code, stdout, seconds):
@@ -41,6 +44,7 @@ def outcome(code, stdout, seconds):
         "exit": code,
         "distinct": int(distinct[-1].replace(",", "")) if distinct else None,
         "trace": max(states) if states else 0,
+        "violated": VIOLATED.findall(stdout)[-1:] or None,
         "unsupported": code == 255 and any(l.startswith("Error: unsupported: ") for l in stdout.splitlines()),
         "seconds": round(seconds, 2),
     }
@@ -73,7 +77,7 @@ def check(case, args):
             args.timeout,
         )
     theirs = outcome(code, out, secs)
-    keys = ("exit", "distinct", "trace")
+    keys = ("exit", "distinct", "trace", "violated")
     # a run that timed out (no exit status) agrees with nothing, and a
     # refusal is never an agreement, even when TLC also fails
     agree = (
@@ -171,7 +175,8 @@ def main():
             else:
                 disagree += 1
     print(json.dumps({"cases": len(cases), "agree": agree, "unsupported": unsupported, "disagree": disagree}))
-    sys.exit(1 if disagree else 0)
+    # no case at all is a wrong path or filter, not a pass
+    sys.exit(1 if disagree or not cases else 0)
 
 
 if __name__ == "__main__":

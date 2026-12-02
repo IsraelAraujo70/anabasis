@@ -28,6 +28,8 @@ a change to a format's version is always listed here, under **Formats**.
   missing or does not parse (was 151, which TLC gives for a configuration
   that names what the spec does not define), and for one it cannot read
   (was read as empty, and the run reported no error).
+- `SubSeq` of a string with bounds outside it is an error, as in TLC
+  (was clamped).
 
 ### The model checker in the repository (#134)
 
