@@ -521,18 +521,17 @@ fn exported_functions<'a>(project: &Project<'a>, file: FileId) -> (Vec<GenericFn
         };
         match decl {
             Declaration::FunctionDeclaration(f) => {
-                if let Some(id) = f.id.as_ref().filter(|id| is_exported(id)) {
-                    match &f.body {
-                        Some(_) => out.push((
-                            id.name.as_str().to_owned(),
-                            FuncKind::Function(f),
-                            f.span.start,
-                            false,
-                        )),
-                        // An overload signature: the implementation comes
-                        // as a declaration of its own.
-                        None => {}
-                    }
+                // An overload signature has no body: the implementation
+                // comes as a declaration of its own.
+                if let Some(id) = f.id.as_ref().filter(|id| is_exported(id))
+                    && f.body.is_some()
+                {
+                    out.push((
+                        id.name.as_str().to_owned(),
+                        FuncKind::Function(f),
+                        f.span.start,
+                        false,
+                    ));
                 }
             }
             Declaration::VariableDeclaration(v) => {
