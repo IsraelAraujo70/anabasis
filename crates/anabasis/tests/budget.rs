@@ -192,6 +192,160 @@ fn a_model_out_of_time_is_too_large_never_a_pass() {
     }
 }
 
+/// Building a model is inside its budget too (#116): one that cannot be
+/// built in its time is too large, never a hang before any checker runs.
+#[test]
+fn a_model_that_cannot_be_built_in_time_is_too_large() {
+    for checker in checkers() {
+        let name = checker.name();
+        let report = check(
+            &ir("fixed"),
+            checker,
+            Budget {
+                seconds: 0,
+                ..Budget::default()
+            },
+        );
+        assert_too_large(&report, name, "while the model was being built");
+    }
+}
+
+/// `Doc` (OPEN, DONE) and one entry point that reads `rows` rows of it,
+/// each by an id of its own, and closes the last: its model starts in one
+/// case per choice of which of those rows are the tracked one, 2^rows.
+fn many_rows(rows: usize) -> Ir {
+    let at = |line: usize| format!("src/app.ts:{line}:1");
+    let mut body: Vec<Value> = (0..rows)
+        .map(|i| {
+            serde_json::json!({
+                "op": "read", "entity": "Doc", "row": {"id": format!("id{i}")}, "where": "any",
+                "bind": format!("doc{i}"), "on_no_match": "throw", "at": at(i + 2),
+            })
+        })
+        .collect();
+    body.push(serde_json::json!({
+        "op": "write", "entity": "Doc", "row": {"id": format!("id{}", rows - 1)},
+        "where": {"in": ["OPEN"]}, "to": "DONE", "on_no_match": "noop", "at": at(rows + 2),
+    }));
+    let value = serde_json::json!({
+        "ir": 14,
+        "entities": [{
+            "name": "Doc",
+            "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:1:3"},
+            "default": "OPEN", "terminal": ["DONE"], "generated": [],
+            "states": [
+                {"name": "OPEN", "at": "prisma/schema.prisma:2:3"},
+                {"name": "DONE", "at": "prisma/schema.prisma:3:3"},
+            ],
+        }],
+        "processes": [{
+            "id": "DocsController.sweep",
+            "trigger": {"kind": "http", "route": "POST /docs/sweep"},
+            "at": at(1),
+            "body": body,
+        }],
+        "transition_tables": [],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+/// `Doc`, and one entry point that lists the open docs and, for each, reads
+/// `rows` rows of it by ids the element holds: the cases are chosen in
+/// the loop, per element.
+fn many_rows_in_a_loop(rows: usize) -> Ir {
+    let mut ir = many_rows(1);
+    let at = |line: usize| format!("src/app.ts:{line}:1");
+    let mut body: Vec<Value> = (0..rows)
+        .map(|i| {
+            serde_json::json!({
+                "op": "read", "entity": "Doc", "row": {"id": format!("due[].ref{i}")},
+                "where": "any", "bind": format!("doc{i}"), "on_no_match": "throw", "at": at(i + 3),
+            })
+        })
+        .collect();
+    body.push(serde_json::json!({
+        "op": "write", "entity": "Doc", "row": {"id": "due[].id"}, "where": {"in": ["OPEN"]},
+        "to": "DONE", "on_no_match": "noop", "at": at(rows + 3),
+    }));
+    let process = serde_json::json!({
+        "id": "DocsController.sweep",
+        "trigger": {"kind": "http", "route": "POST /docs/sweep"},
+        "at": at(1),
+        "body": [
+            {"op": "read_many", "entity": "Doc", "where": {"in": ["OPEN"]}, "bind": "due", "at": at(2)},
+            {"op": "for_each", "source": "due", "bind": "due[]", "at": at(2), "body": body},
+        ],
+    });
+    ir.processes = vec![serde_json::from_value(process).unwrap_or_else(|e| panic!("not IR: {e}"))];
+    ir
+}
+
+/// The same bound holds for the cases a loop chooses per element.
+#[test]
+fn a_loop_with_more_cases_than_states_is_too_large() {
+    require_everystate();
+    let small = check(
+        &many_rows_in_a_loop(2),
+        Checker::everystate(),
+        Budget::default(),
+    );
+    assert!(!small.too_large(), "{:?}", verdicts(&small));
+    let report = check(
+        &many_rows_in_a_loop(40),
+        Checker::everystate(),
+        Budget::default(),
+    );
+    assert_too_large(&report, "everystate", "starts in 1099511627776 cases");
+}
+
+/// A slice whose model could not be built is never unchanged: it keeps only
+/// the processes on the entity, so `check --changed` against a base with the
+/// same slice still reports it too large (#116, review round 2).
+#[test]
+fn a_model_that_cannot_be_built_is_never_unchanged() {
+    require_everystate();
+    let ir = many_rows(40);
+    let budget = Budget::default();
+    let base = check::Baseline::unchecked(check::slices_budgeted(
+        &ir,
+        check::DEFAULT_INSTANCES,
+        check::DEFAULT_VALUES,
+        check::DEFAULT_ROWS,
+        check::DEFAULT_SYMMETRY,
+        &check::Scope::default(),
+        &budget,
+    ));
+    let opts = Options {
+        checker: Checker::everystate(),
+        instances: check::DEFAULT_INSTANCES,
+        values: check::DEFAULT_VALUES,
+        rows: check::DEFAULT_ROWS,
+        symmetry: check::DEFAULT_SYMMETRY,
+        budget,
+        scope: check::Scope::default(),
+        out: None,
+    };
+    let again = check::check_since(&ir, &opts, &base).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        again.report.unchanged.is_empty(),
+        "{:?}",
+        again.report.unchanged
+    );
+    assert_too_large(&again.report, "everystate", "cases");
+}
+
+/// A process that starts in more cases than a run has states is too large
+/// before its model is built: 2^40 cases would never finish building.
+#[test]
+fn a_process_with_more_cases_than_states_is_too_large() {
+    require_everystate();
+    let small = check(&many_rows(2), Checker::everystate(), Budget::default());
+    assert!(!small.too_large(), "{:?}", verdicts(&small));
+    let report = check(&many_rows(40), Checker::everystate(), Budget::default());
+    assert_too_large(&report, "everystate", "starts in 1099511627776 cases");
+}
+
 /// The fixed twin of case 09 with `[check.budget]` appended to its
 /// `anabasis.toml`.
 fn project(test: &str, budget: &str) -> (TempDir, std::path::PathBuf) {

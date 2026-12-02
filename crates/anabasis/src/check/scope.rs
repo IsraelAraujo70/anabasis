@@ -161,20 +161,37 @@ impl Scope {
     /// adds behaviours. Otherwise a lookup whose setters are out of scope
     /// (or need the field themselves) would never find a row, and its
     /// promises would hold on no run.
+    /// Only the processes in scope are copied: on a large project the
+    /// others are most of the IR.
     pub(crate) fn apply(&self, ir: &Ir) -> Ir {
-        let (processes, out): (Vec<Process>, Vec<Process>) =
-            ir.processes.iter().cloned().partition(|p| self.admits(p));
         let mut entities = ir.entities.clone();
         for e in &mut entities {
-            if out.iter().any(|p| modifies(&p.body, &e.name)) {
+            if self.leaves_out_a_writer_of(ir, &e.name) {
                 e.set_later.clear();
             }
         }
         Ir {
+            ir: ir.ir,
             entities,
-            processes,
-            ..ir.clone()
+            processes: ir
+                .processes
+                .iter()
+                .filter(|p| self.admits(p))
+                .cloned()
+                .collect(),
+            transition_tables: ir.transition_tables.clone(),
+            promises: ir.promises.clone(),
+            providers: ir.providers.clone(),
+            uncovered: ir.uncovered.clone(),
         }
+    }
+
+    /// Whether a process out of scope creates, writes or may change rows of
+    /// `entity`.
+    pub(crate) fn leaves_out_a_writer_of(&self, ir: &Ir, entity: &str) -> bool {
+        ir.processes
+            .iter()
+            .any(|p| !self.admits(p) && modifies(&p.body, entity))
     }
 }
 
