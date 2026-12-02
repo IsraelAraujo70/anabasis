@@ -1480,30 +1480,38 @@ IR's size. What still grows past linear: about twice what follows per such
 enough for `check` to finish, 9728cb3 and #111 give the same verdicts; from
 four such methods on one entity both are `too-large` (#113).
 
-#137 runs the havocs of a model as one step ("Havoc subsumption"). The
-`performance` job, release builds, 5 rounds interleaved (base, head) on 4
-CPUs (`taskset`) of an 8 vCPU Boat sandbox shared with other work (load 4
-to 9; every side saw it), base `origin/main` at aa5d0d0:
+#137 runs the havocs of a model as one step ("Havoc subsumption"). Release
+builds on 4 CPUs (`taskset`) of an 8 vCPU Boat sandbox, base `origin/main`
+at c427903 (with #135), head c40c4b0 (the PR merged with it), sides
+interleaved:
 
-| Part of the job | Before | After |
+| Measure | Before | After |
 |---|---|---|
-| synthetic project, `check` | median 12.9 s (12.1–18.6) | median 14.2 s (12.5–14.6) |
-| large IR, `check --entity Payment` | 20.5 s (20.5–20.6), 6 of 7 verdicts `too-large`, peak 250 MB | 16.3 s (16.2–17.6), all 7 verdicts, peak 406 MB |
+| large IR, `check --entity Payment`, 7 rounds (load 2.6 to 5.7) | median 20.53 s (20.45–20.64), 6 of 7 verdicts `too-large` in every round | median 16.35 s (15.08–20.57), all 7 verdicts in every round (5 violated, 1 holds, 1 n/a) |
+| its peak RSS, per process | `anabasis` 250 MB, `everystate` 125–131 MB | `anabasis` 406 MB, `everystate` 19–24 MB |
+| the job's synthetic project, 5 rounds (load 4 to 9) | median 12.9 s (12.1–18.6) | median 14.2 s (12.5–14.6) |
 
-Every run passed the job. The synthetic project: no measurable difference,
-as expected, since none of its models has a havoc (the ranges overlap; the
-slow ones are the promises over two rows, which keep a step per havoc
-anyway). The large IR: before, the status model and `payment-done-is-empty`
-stopped at the 20 s budget; after, its three models take 0.1 to 1.2 s (54,
-10 and 270 states), and the 15 s left are `anabasis` itself on one core
-(wall 15.2 s, user 17.0 s): the IR of 654 processes and its slices
-("What still grows with the routes", above), not the checker. The peak
-rose by 156 MB to 406 MB, under the job's 512 MB; not explained yet (one
-guess: the models that stopped at the budget were not all built). On the
-same project with 2 such routes of 2 calls, where the base finishes, the
-verdicts and places of Payment are identical: 57.5 s before
-(`payment-done-is-empty` 1,620 states), 1.0 s after (270 states), one run
-each.
+Every run passed the job. The synthetic project: no measurable difference
+(the ranges overlap), as expected: none of its models has a havoc, and the
+slow ones are promises over two rows, which keep a step per havoc. The
+large IR: before, the status model and `payment-done-is-empty` stopped at
+the 20 s budget; after, its three models check in 0.1 to 1.2 s (54, 10
+and 270 states). What is left, the time and the peak, is the report: every
+event of the havoc step becomes a transition at each of the 3,440 havoc
+places, each with its own trace, an 80 MB JSON of 17,200 findings, 96,320
+transitions and 199,520 trace steps. Measured with a diagnostic build that
+expands the step's events to one place only: 1.2 MB of JSON, peak 220 MB,
+1.9 to 2.7 s. So `report::at_places`, `translate` and serialization take
+the extra 186 MB and about 14 s (#143). The collapse of #101 reported the
+same through `Expand`; it only shows now because the models finish. With
+#134's checkers in `anabasis` (#142's head with this change on it, the job
+run once, plus 3 sampled runs), the peak is 433 to 436 MB, below #142
+alone (464 to 470 MB, the checkers exploring to the budget): under the
+job's 512 MB together. On the same project with 2 routes of 2 calls,
+where the base finishes, the verdicts and places of Payment are identical:
+57.5 s before (`payment-done-is-empty` 1,620 states), 1.0 s after (270
+states), one run each. All 86 corpus reports are identical before and
+after (timings aside), on the merged head.
 
 #111's form still copied what follows a `try` with a `return` into the runs
 that take its catch and the ones that do not: twice per such `try` in a
