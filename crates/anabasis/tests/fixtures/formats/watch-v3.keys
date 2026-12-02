@@ -1,6 +1,10 @@
 .changed
 .checked
 .report
+.report.calls
+.report.calls.havoc
+.report.calls.one
+.report.calls.several
 .report.check
 .report.checker
 .report.entities

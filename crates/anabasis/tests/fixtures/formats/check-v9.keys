@@ -12,6 +12,10 @@
 .baseline.stale[].reason
 .baseline.stale[].state
 .baseline.stale[].transition
+.calls
+.calls.havoc
+.calls.one
+.calls.several
 .check
 .checker
 .entities

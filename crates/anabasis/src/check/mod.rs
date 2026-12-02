@@ -858,6 +858,7 @@ pub(crate) fn check_since_of(
                 })
                 .collect(),
             uncovered: ir.uncovered.clone(),
+            calls: report::CallCounts::default(),
             baseline: None,
             over_budget_exit: opts.budget.exit,
         },

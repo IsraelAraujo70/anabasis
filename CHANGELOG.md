@@ -13,8 +13,10 @@ a change to a format's version is always listed here, under **Formats**.
 
 - IR **v17**: a trigger kind `exported`, for an entry point generic mode
   found. Every v16 IR is a v17 IR; no corpus IR changed but its version.
-- Check report **v8**: `entry_points`, every entry point with its trigger,
+- check report **v9**: `entry_points`, every entry point with its trigger,
   location and `found_by` (`framework` or `generic`).
+- watch line **v3**: its `report` is a check report v9, with
+  `entry_points`.
 
 **Added**
 
@@ -23,6 +25,27 @@ a change to a format's version is always listed here, under **Formats**.
   database is an entry point, with no framework adapter; NestJS stays a
   precision layer. A `[scope]` pattern `{ trigger = "exported" }` matches
   them. Corpus case 136, a plain Express app.
+
+### Callees chosen at run time (#66, function values)
+
+**Formats**
+
+- check report **v8**: a top-level `calls` counts the call sites the
+  extractor went through by what they ran: `one` project function, one of
+  `several` chosen at run time (each followed as an alternative), or
+  `havoc`. The text report prints the same line.
+- watch line **v2**: its `report` is a check report v8, with `calls`.
+
+**Added**
+
+- A call on a value the code picks at run time among values it names
+  (`cond ? this.a : this.b`, `this.x ?? this.y`, `a || b`, a factory's
+  several `return`s, `STRATEGIES[key]` on a constant map of strategy
+  objects) runs each target as an alternative of the IR instead of
+  "anything may happen". A factory that may fall off its end gives
+  `undefined`, and the call on it throws; a method call on a key the map
+  lacks throws too. Corpus cases `44-payment-strategy-map` and
+  `126-payout-rail-choice`, whose fixed twins were false alarms.
 
 ### The model checker in the repository (#134)
 

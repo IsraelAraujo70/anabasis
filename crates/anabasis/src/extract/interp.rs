@@ -202,6 +202,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if self.stmt_reaches_db(stmt, true) {
             self.havoc_all(stmt.span(), why);
         }
+        // A `return` in it returns some value the run did not see (#66
+        // review): the function's result is not only what the rest returns.
+        if returns_in(stmt) {
+            self.frame_mut().returns.push(Value::Unknown);
+        }
     }
 
     fn exec_var_decl(&mut self, decl: &'a VariableDeclaration<'a>) {
@@ -331,6 +336,30 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 // unknown value already stands for any other value.
                 match maybe {
                     Value::Missing => self.merge(taken, Value::Missing),
+                    // Each `undefined` among several values takes the default.
+                    Value::OneOf(alts) => {
+                        let alts: Vec<Value<'a>> = alts
+                            .iter()
+                            .map(|a| match a {
+                                Value::Undefined => taken.clone(),
+                                other => other.clone(),
+                            })
+                            .collect();
+                        match callee_set(&alts) {
+                            Some(set) => set,
+                            // Some alternative may be anything, `undefined`
+                            // too (#66 review round 2): the default may run.
+                            None => {
+                                let mut alts = alts;
+                                alts.push(taken);
+                                if alts.iter().any(|a| self.value_reaches_db(a)) {
+                                    Value::Reaching(Rc::new(alts))
+                                } else {
+                                    Value::Unknown
+                                }
+                            }
+                        }
+                    }
                     other if self.value_reaches_db(&taken) => self.merge(taken, other),
                     other => other,
                 }
@@ -367,6 +396,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             return Value::Unknown;
         }
+        // One of several values, some an object something may change: as
+        // such an object.
+        if let Value::OneOf(alts) = &value
+            && alts.iter().any(|a| {
+                matches!(a, Value::Object(_) | Value::Array(_))
+                    && (self.escapes(file, symbol, nesting(a)) || self.object_may_change(a))
+            })
+        {
+            return if self.value_reaches_db(&value) {
+                Value::Reaching(Rc::new(vec![value]))
+            } else {
+                Value::Unknown
+            };
+        }
         match &value {
             Value::Object(_) | Value::Array(_) if self.escapes(file, symbol, nesting(&value)) => {
                 if self.value_reaches_db(&value) {
@@ -394,11 +437,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// property it holds, or the status, is written in memory somewhere.
     fn object_may_change(&self, value: &Value<'a>) -> bool {
         fn keys<'v>(v: &'v Value<'_>, out: &mut Vec<&'v str>) {
-            if let Value::Object(o) = v {
-                for (k, v) in &o.props {
-                    out.push(k);
-                    keys(v, out);
+            match v {
+                Value::Object(o) => {
+                    for (k, v) in &o.props {
+                        out.push(k);
+                        keys(v, out);
+                    }
                 }
+                Value::OneOf(alts) => alts.iter().for_each(|a| keys(a, out)),
+                _ => {}
             }
         }
         let mut found = Vec::new();
@@ -1012,7 +1059,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }),
                     };
                     let value = self.eval(&p.value);
+                    // `__proto__: p` sets the prototype: a key the literal
+                    // lacks may be found on `p` (#66 review).
+                    let proto = !p.shorthand
+                        && matches!(
+                            p.key,
+                            PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
+                        )
+                        && key.as_deref() == Some("__proto__");
                     match key {
+                        _ if proto => {
+                            obj.opaque = true;
+                            obj.props.push(("__proto__".into(), value));
+                        }
                         Some(key) => obj.props.push((key, value)),
                         None => {
                             obj.props.clear();
@@ -1138,6 +1197,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 dynamic: true,
             }));
         }
+        // Both sides code known exactly (`cond ? this.card : this.bank`):
+        // exactly one of them, each followed as an alternative (#66).
+        if let Some(alts) = callee_set(&[a.clone(), b.clone()]) {
+            return alts;
+        }
         if self.value_reaches_db(&a) || self.value_reaches_db(&b) {
             Value::Reaching(Rc::new(vec![a, b]))
         } else {
@@ -1149,7 +1213,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let left = self.eval(&l.left);
         let mut right = Value::Unknown;
         let ops = self.capture(|x| right = x.eval_forward(&l.right, awaited));
-        // As a value, `a || b` is one of its operands.
+        // As a value, `a || b` is one of its operands: exactly which ones
+        // when each is code known exactly (`this.override ?? this.bank`, #66).
+        let chosen = match l.operator {
+            LogicalOperator::And => None,
+            _ => fallback_set(&left, &right),
+        };
         let reaching = (self.value_reaches_db(&left) || self.value_reaches_db(&right))
             .then(|| Value::Reaching(Rc::new(vec![left.clone(), right.clone()])));
         let lc = self.to_cond(&left);
@@ -1178,6 +1247,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         then: ops,
                         otherwise: Vec::new(),
                     });
+                }
+                if let Some(chosen) = chosen {
+                    return chosen;
                 }
                 if let Some(reaching) = reaching {
                     return reaching;
@@ -1234,6 +1306,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     | Value::Enum(_)
                     | Value::Db(_)
                     | Value::Delegate(..) => left,
+                    // Some of several known values: each nullish one
+                    // gives way to the right side.
+                    Value::OneOf(_) if chosen.is_some() => chosen.unwrap_or(Value::Unknown),
                     // A read finds no row, a property is missing: either side.
                     other => self.merge(other, right),
                 }
@@ -2078,12 +2153,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             && let Some(ty) = &prop.type_annotation
                             && self.field_written(key, inst.class)
                         {
-                            return self.value_of_type(c.file, ty);
+                            let absent = prop.optional || self.optional(c.file, &prop.decorators);
+                            return maybe_absent(self.value_of_type(c.file, ty), absent);
                         }
                         if inst.fields.is_none()
                             && let Some(ty) = &prop.type_annotation
                         {
-                            return self.injected(
+                            let v = self.injected(
                                 c.file,
                                 &prop.decorators,
                                 Some(ty),
@@ -2091,6 +2167,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 inst.container.then_some(inst.class),
                                 true,
                             );
+                            let absent = prop.optional || self.optional(c.file, &prop.decorators);
+                            return maybe_absent(v, absent);
                         }
                         let v = match &prop.value {
                             Some(init) => {
@@ -2127,13 +2205,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         .get_binding_identifier()
                         .is_some_and(|id| id.name == key);
                     if is_property && named && self.field_written(key, inst.class) {
+                        let absent = param.optional || self.optional(c.file, &param.decorators);
                         return match &param.type_annotation {
-                            Some(ty) => self.value_of_type(c.file, ty),
+                            Some(ty) => maybe_absent(self.value_of_type(c.file, ty), absent),
                             None => Value::Unknown,
                         };
                     }
                     if is_property && named {
-                        return self.injected(
+                        let v = self.injected(
                             c.file,
                             &param.decorators,
                             param.type_annotation.as_deref(),
@@ -2141,6 +2220,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             inst.container.then_some(inst.class),
                             false,
                         );
+                        let absent = param.optional || self.optional(c.file, &param.decorators);
+                        return maybe_absent(v, absent);
                     }
                 }
             }
@@ -2831,8 +2912,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Value::OneOf(alts) => {
                 let alts = alts.clone();
-                self.alternatives(call.span, &alts, |x, alt| {
-                    x.call_method(call, alt, object_expr, prop)
+                self.alternatives(call.span, &alts, |x, alt| match alt {
+                    Value::Undefined | Value::Null => x.nullish_call(call),
+                    alt => x.call_method(call, alt, object_expr, prop),
                 })
             }
             Value::Namespace => {
@@ -2924,6 +3006,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let dep = dep.clone();
                 self.eval_args(&call.arguments);
                 if self.value_reaches_db(&object) {
+                    self.call_havoc(call.span);
                     self.mark_implementations(&dep);
                     self.havoc_all(
                         call.span,
@@ -2934,6 +3017,33 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         ),
                     );
                 }
+                Value::Unknown
+            }
+            // `HANDLERS[key].handle()` by a key the table lacks (#66): the
+            // receiver is `undefined` or a member of `Object.prototype`,
+            // and neither has a method of a name no built-in has. It throws:
+            // reading the method of `undefined` before the arguments run,
+            // calling the `undefined` a built-in function lacks after.
+            Value::Missing
+                if !BUILTIN_MEMBERS.contains(&prop)
+                    && !call.optional
+                    && !strip_parens(&call.callee)
+                        .as_member_expression()
+                        .is_some_and(|m| m.optional()) =>
+            {
+                let site = self.site(call.span);
+                let args = self.capture(|x| {
+                    x.eval_args(&call.arguments);
+                });
+                if !args.is_empty() {
+                    self.emit(IOp::If {
+                        cond: ICond::Opaque,
+                        site: site.clone(),
+                        then: args,
+                        otherwise: Vec::new(),
+                    });
+                }
+                self.emit(IOp::Throw { site });
                 Value::Unknown
             }
             Value::Instance(_) | Value::Class(_) | Value::Object(_) => {
@@ -3060,9 +3170,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn call_value(&mut self, call: &'a CallExpression<'a>, f: Value<'a>) -> Value<'a> {
         match f {
             Value::Reaching(alts) => self.reaching_call(call, &alts),
-            Value::OneOf(alts) => {
-                self.alternatives(call.span, &alts, |x, alt| x.call_value(call, alt))
-            }
+            Value::OneOf(alts) => self.alternatives(call.span, &alts, |x, alt| match alt {
+                Value::Undefined | Value::Null => x.nullish_call(call),
+                alt => x.call_value(call, alt),
+            }),
             Value::DbDynamic(_, model) => {
                 let data = self.p.data;
                 data.dynamic_call(self, call, model)
@@ -3072,6 +3183,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::RandomId
             }
             Value::Func(func) => {
+                self.call_resolved(call.span, func.key());
                 if let Some(wrapper) = self.wrapper_name(func.name.as_deref()) {
                     return self.wrapper_call(call, func, wrapper);
                 }
@@ -3135,6 +3247,51 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let mut values = values.into_iter();
         let first = values.next().unwrap_or(Value::Unknown);
         values.fold(first, |acc, v| self.merge(acc, v))
+    }
+
+    /// The alternative of a `OneOf` callee (or receiver) that is `undefined`
+    /// or `null`. Reading a method of it throws before the arguments run,
+    /// calling it throws after; an optional call anywhere earlier in its
+    /// chain (`get?.().run()`) skips it all. The IR takes each: it throws
+    /// at once, or nothing runs, or the arguments run and then it throws
+    /// (#66 review). Its value, where the run goes on, is `undefined`.
+    fn nullish_call(&mut self, call: &'a CallExpression<'a>) -> Value<'a> {
+        let site = self.site(call.span);
+        let args = self.capture(|x| {
+            x.eval_args(&call.arguments);
+        });
+        let mut after_args = args;
+        after_args.push(IOp::Throw { site: site.clone() });
+        self.emit(IOp::If {
+            cond: ICond::Opaque,
+            site: site.clone(),
+            then: vec![IOp::Throw { site: site.clone() }],
+            otherwise: vec![IOp::If {
+                cond: ICond::Opaque,
+                site,
+                then: after_args,
+                otherwise: Vec::new(),
+            }],
+        });
+        Value::Undefined
+    }
+
+    /// Whether `decorators` hold `@Optional()`, under any local name or
+    /// through a namespace (`@common.Optional()`, review round 2).
+    fn optional(&self, file: FileId, decorators: &[oxc_ast::ast::Decorator<'a>]) -> bool {
+        decorators.iter().any(|d| {
+            let Expression::CallExpression(c) = &d.expression else {
+                return false;
+            };
+            match strip_parens(&c.callee) {
+                Expression::Identifier(id) => {
+                    id.name == "Optional"
+                        || self.imported_name(file, id).as_deref() == Some("Optional")
+                }
+                Expression::StaticMemberExpression(m) => m.property.name == "Optional",
+                _ => false,
+            }
+        })
     }
 
     /// Some value of a `OneOf`, unknown which, where the interpreter cannot
@@ -4115,6 +4272,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let fragment = args.iter().any(contains_sql);
         if reaches {
+            self.call_havoc(call.span);
             let callee = self.p.span_text(self.file(), call.callee.span()).to_owned();
             self.mark_sites(callee_expr);
             for arg in &call.arguments {
@@ -4190,6 +4348,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// A call on a value chosen at run time that may reach the database.
     fn reaching_call(&mut self, call: &'a CallExpression<'a>, alts: &[Value<'a>]) -> Value<'a> {
         self.eval_args(&call.arguments);
+        self.call_havoc(call.span);
         self.mark_sites(&call.callee);
         for alt in alts {
             self.mark_value_sites(alt);
@@ -4428,10 +4587,166 @@ fn ends_with_exit(stmts: &[Statement<'_>]) -> bool {
     )
 }
 
+/// An injected dependency the container may leave out (`@Optional()`, or a
+/// `?` on the parameter or field): it may also be `undefined` (#66 review).
+fn maybe_absent(v: Value<'_>, optional: bool) -> Value<'_> {
+    if !optional {
+        return v;
+    }
+    match callee_set(&[v.clone(), Value::Undefined]) {
+        Some(set) => set,
+        // Too many providers to add `undefined` to: no set (review round 2).
+        None if matches!(v, Value::OneOf(_)) => Value::Unknown,
+        None => v,
+    }
+}
+
+/// Whether `stmt` holds a `return` of the function it is in.
+fn returns_in(stmt: &Statement<'_>) -> bool {
+    use oxc_ast_visit::Visit;
+    struct Find(bool);
+    impl<'a> Visit<'a> for Find {
+        fn visit_return_statement(&mut self, _: &oxc_ast::ast::ReturnStatement<'a>) {
+            self.0 = true;
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_semantic::ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+        fn visit_class(&mut self, _: &oxc_ast::ast::Class<'a>) {}
+    }
+    let mut find = Find(false);
+    find.visit_statement(stmt);
+    find.0
+}
+
+/// `left || right` or `left ?? right` as the set of values it may give:
+/// each alternative of `left` that is surely nullish gives way to `right`,
+/// each surely an object or function stays. `None` when an alternative may
+/// be either, or the result is not a [`callee_set`].
+fn fallback_set<'a>(left: &Value<'a>, right: &Value<'a>) -> Option<Value<'a>> {
+    let alts: Vec<Value<'a>> = match left {
+        Value::OneOf(alts) => alts.to_vec(),
+        other => vec![other.clone()],
+    };
+    let mut out = Vec::new();
+    for alt in alts {
+        match alt {
+            Value::Undefined | Value::Null => out.push(right.clone()),
+            // An instance only the declared type gives (a field the code
+            // writes, a dependency of an instance the container was not seen
+            // building) may be `undefined` too: the fallback may run (#66
+            // review round 2).
+            Value::Instance(ref i) if i.fields.is_none() && !i.container => return None,
+            Value::Func(_) | Value::Instance(_) | Value::Class(_) => out.push(alt),
+            _ => return None,
+        }
+    }
+    callee_set(&out)
+}
+
+/// What a key missing from a table may still find: the members of
+/// `Object.prototype`, and those of the functions among them (`constructor`
+/// is `Object`, with its static methods; the others have
+/// `Function.prototype`'s).
+const BUILTIN_MEMBERS: [&str; 43] = [
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+    "__proto__",
+    "constructor",
+    "hasOwnProperty",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "toLocaleString",
+    "toString",
+    "valueOf",
+    "apply",
+    "arguments",
+    "bind",
+    "call",
+    "caller",
+    "length",
+    "name",
+    "prototype",
+    "assign",
+    "create",
+    "defineProperties",
+    "defineProperty",
+    "entries",
+    "freeze",
+    "fromEntries",
+    "getOwnPropertyDescriptor",
+    "getOwnPropertyDescriptors",
+    "getOwnPropertyNames",
+    "getOwnPropertySymbols",
+    "getPrototypeOf",
+    "groupBy",
+    "hasOwn",
+    "is",
+    "isExtensible",
+    "isFrozen",
+    "isSealed",
+    "keys",
+    "preventExtensions",
+    "seal",
+    "setPrototypeOf",
+    "values",
+];
+
+/// Alternatives in a [`callee_set`] past this many are too many to follow:
+/// the value stays one the code chose at run time (havoc when called).
+const MAX_CALLEES: usize = 8;
+
+/// The values a run-time choice among `values` may give, as one value: a
+/// `OneOf` of every candidate, when each is exactly known (a project
+/// function, instance, class or object literal, or a nullish value a
+/// fallback replaces) and there are at most [`MAX_CALLEES`] of them. `None`
+/// when one candidate is anything else: the set would leave out a target.
+pub(crate) fn callee_set<'a>(values: &[Value<'a>]) -> Option<Value<'a>> {
+    fn flatten<'a>(v: &Value<'a>, out: &mut Vec<Value<'a>>) -> bool {
+        match v {
+            Value::OneOf(alts) => alts.iter().all(|a| flatten(a, out)),
+            // Not an object literal: a method of one is called with `this`
+            // unknown (#66 review round 2); a table of them is split instead.
+            Value::Func(_)
+            | Value::Instance(_)
+            | Value::Class(_)
+            | Value::Undefined
+            | Value::Null => {
+                out.push(v.clone());
+                true
+            }
+            _ => false,
+        }
+    }
+    let mut flat = Vec::new();
+    if !values.iter().all(|v| flatten(v, &mut flat)) {
+        return None;
+    }
+    // Code to run: a function, an instance, a class, a strategy object.
+    // A choice among data stays what it was.
+    let code = |v: &Value<'_>| matches!(v, Value::Func(_) | Value::Instance(_) | Value::Class(_));
+    if !flat.iter().any(code) {
+        return None;
+    }
+    let set = one_of(flat);
+    match &set {
+        Value::OneOf(alts) if alts.len() > MAX_CALLEES => None,
+        _ => Some(set),
+    }
+}
+
 /// One of `values`: the value itself when there is one, else a `OneOf`.
 fn one_of(mut values: Vec<Value<'_>>) -> Value<'_> {
     let mut distinct: Vec<Value<'_>> = Vec::new();
+    let mut flat = Vec::new();
     for v in values.drain(..) {
+        match v {
+            Value::OneOf(alts) => flat.extend(alts.iter().cloned()),
+            v => flat.push(v),
+        }
+    }
+    for v in flat {
         if !distinct.iter().any(|d| d.same(&v)) {
             distinct.push(v);
         }
@@ -4450,6 +4765,7 @@ fn nesting(v: &Value<'_>) -> u32 {
     match v {
         Value::Object(o) => 1 + o.props.iter().map(|(_, v)| nesting(v)).max().unwrap_or(0),
         Value::Array(items) => 1 + items.iter().map(nesting).max().unwrap_or(0),
+        Value::OneOf(alts) => alts.iter().map(nesting).max().unwrap_or(0),
         _ => 0,
     }
 }
