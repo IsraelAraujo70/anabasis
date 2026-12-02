@@ -58,18 +58,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
         std::mem::replace(&mut self.block, saved)
     }
     pub(super) fn exec(&mut self, stmt: &'a Statement<'a>) {
-        self.exec_statement(stmt);
-        // A statement that holds others ends with the last of them.
-        if !matches!(
-            stmt,
-            Statement::BlockStatement(_)
-                | Statement::IfStatement(_)
-                | Statement::SwitchStatement(_)
-        ) {
-            self.may_have_run();
-        }
-    }
-    fn exec_statement(&mut self, stmt: &'a Statement<'a>) {
         match stmt {
             Statement::ExpressionStatement(s) => {
                 self.eval(&s.expression);
@@ -131,14 +119,24 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Statement::ForOfStatement(s) => self.exec_for_of(s),
             Statement::BreakStatement(b) => {
                 let label = b.label.as_ref().map(|l| l.name.as_str());
-                let target = self.frame().breakables.iter().rev().find(|t| t.takes_break(label));
+                let target = self
+                    .frame()
+                    .breakables
+                    .iter()
+                    .rev()
+                    .find(|t| t.takes_break(label));
                 if let Some(exit) = target.map(|t| t.exit) {
                     self.emit(IOp::Exit(exit));
                 }
             }
             Statement::ContinueStatement(c) => {
                 let label = c.label.as_ref().map(|l| l.name.as_str());
-                let target = self.frame().breakables.iter().rev().find(|t| t.takes_continue(label));
+                let target = self
+                    .frame()
+                    .breakables
+                    .iter()
+                    .rev()
+                    .find(|t| t.takes_continue(label));
                 if let Some(exit) = target.map(|t| t.exit) {
                     self.emit(IOp::Exit(exit));
                 }
@@ -194,6 +192,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 stmt,
                 "a statement the extractor does not model: anything may happen to tracked rows here",
             ),
+        }
+        // A statement that holds others ends with the last of them.
+        if !matches!(
+            stmt,
+            Statement::BlockStatement(_)
+                | Statement::IfStatement(_)
+                | Statement::SwitchStatement(_)
+        ) {
+            self.may_have_run();
         }
     }
     pub(super) fn unsupported_stmt(&mut self, stmt: &'a Statement<'a>, why: &str) {
