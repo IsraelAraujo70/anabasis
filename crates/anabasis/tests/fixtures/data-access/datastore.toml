@@ -1,0 +1,72 @@
+# The data-access table of `datastore`, a made-up library unlike Prisma in
+# every name: `db.Order.changeAll({ filter, values })`, `db.atomically(fn, {
+# level })`. adapter/fakes.rs runs a backend written against it with no Rust
+# of its own.
+
+format = 1
+name = "datastore"
+
+[client]
+classes = ["DataStore"]
+accessor = "name"
+
+[client.methods]
+atomically = "transaction"
+exec = "raw_template"
+
+[transaction]
+isolation = "level"
+levels = [["strict", "serializable"], ["default", "read_committed"]]
+
+[args]
+where = "filter"
+data = "values"
+create = "ifMissing"
+update = "ifFound"
+skip_duplicates = "skipTaken"
+select = "pick"
+omit = "hide"
+sum = "total"
+plain = ["filter", "pick", "hide"]
+
+[filter]
+equals = "eq"
+not = "ne"
+in = "oneOf"
+not_in = "noneOf"
+lt = "below"
+lte = "atMost"
+gt = "above"
+gte = "atLeast"
+and = "all"
+or = "any"
+negate = "none"
+is = "has"
+is_not = "hasNot"
+
+[write]
+set = "to"
+increment = "add"
+decrement = "sub"
+connect = "link"
+disconnect = "unlink"
+connect_by = "id"
+
+[results]
+count = "moved"
+
+[nested]
+writes = ["make", "change"]
+rekeys = ["change"]
+payloads = [{ key = "make" }]
+
+[model]
+get = { effect = "read", unique_where = true }
+getOrFail = { effect = "read", throws = true, unique_where = true }
+list = { effect = "read_many" }
+tally = { effect = "count" }
+insert = { effect = "create" }
+change = { effect = "update", throws = true, unique_where = true }
+changeAll = { effect = "update" }
+save = { effect = "upsert", unique_where = true }
+remove = { effect = "delete", unique_where = true }

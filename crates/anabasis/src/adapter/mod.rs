@@ -10,7 +10,7 @@
 //! | Kind | Question | Trait | v1 |
 //! |---|---|---|---|
 //! | framework | where are the entry points, what starts each one, and which providers the container injects for a token | [`Framework`] | [`nestjs`], [`generic`] |
-//! | data access | which records and fields exist, which values are its client, and what each call reads, writes, locks or opens | [`DataAccess`] | [`prisma`] |
+//! | data access | which records and fields exist, which values are its client, and what each call reads, writes, locks or opens | [`DataAccess`] | [`table`], with Prisma's table |
 //! | database | what a statement, an isolation level and a lock mean under concurrency | [`Database`] | [`postgres`] |
 //!
 //! An adapter must keep the contract: what it cannot translate becomes
@@ -23,6 +23,7 @@ pub mod generic;
 pub mod nestjs;
 pub mod postgres;
 pub mod prisma;
+pub mod table;
 
 use oxc_ast::ast::{Argument, CallExpression, Expression};
 use oxc_span::Span;
@@ -278,6 +279,13 @@ pub(crate) trait DataAccess: Sync + std::fmt::Debug {
     /// Whether the schema's default `default` (a field's `@default(...)`)
     /// draws a value nobody can know before the row exists.
     fn generated_default(&self, default: &str) -> bool;
+
+    /// The key under which an aggregate's result holds its sum
+    /// (`paid.<key>.amount`).
+    fn sum_key(&self) -> &str;
+
+    /// The key of a bulk write's result holding how many rows it changed.
+    fn count_key(&self) -> &str;
 }
 
 /// What a call is by its shape ([`DataAccess::call_shape`]).

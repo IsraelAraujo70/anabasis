@@ -919,7 +919,7 @@ each in a module of its own under `crates/anabasis/src/adapter/`:
 | Kind | Question it answers | v1 | In the code |
 |---|---|---|---|
 | framework | where the entry points are, what starts each one, and which providers the container injects for a token into a class | NestJS | `adapter/nestjs.rs`, behind the `Framework` trait |
-| data access | which records, state fields and unique fields exist; which values are its client; which calls read, write, lock or open a transaction; which database the project uses | Prisma | `adapter/prisma/` (the schema reader, the datasource, and the call layer, behind the `DataAccess` trait) |
+| data access | which records, state fields and unique fields exist; which values are its client; which calls read, write, lock or open a transaction; which database the project uses | Prisma | `adapter/prisma/` (the schema reader, the datasource, and `table.toml`, the data-access table), read by the generic `adapter/table/` behind the `DataAccess` trait: a library's calls are data, in the format of [the data-access table](data-access-table.md) |
 | database | what a raw statement, an isolation level and a failed statement mean under concurrency | Postgres | `adapter/postgres.rs`, behind the `Database` trait |
 
 The generator and the checker read only the IR, so they know no adapter; the
