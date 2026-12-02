@@ -181,6 +181,22 @@ fn a_write_that_can_reach_the_read_distrusts_it() {
             "export class Patcher {\n  fill(init: object) {\n    Object.assign(this, init);\n  }\n}\nexport const invoke = Function.prototype.call;\n",
         ),
         (
+            "method-of-another-class-called-with-this",
+            "class Mixin {\n  copy(src: object) {\n    Object.assign(this, src);\n  }\n}\nexport class Options {\n  init(src: object) {\n    Mixin.prototype.copy.call(this, src);\n  }\n}\n",
+        ),
+        (
+            "method-copied-into-a-field",
+            "class Helper {\n  patch(key: string, value: unknown) {\n    (this as Record<string, unknown>)[key] = value;\n  }\n}\nexport class Options {\n  patch = Helper.prototype.patch;\n}\n",
+        ),
+        (
+            "constructor-under-a-parent-that-returns",
+            "class Base {\n  constructor(target: object) {\n    return target;\n  }\n}\nexport class Patcher extends Base {\n  constructor(target: object, key: string) {\n    super(target);\n    (this as unknown as Record<string, unknown>)[key] = 1;\n  }\n}\n",
+        ),
+        (
+            "parameter-decorator",
+            "declare function Tag(value: unknown): ParameterDecorator;\nexport function make(this: Record<string, unknown>, key: string) {\n  class Local {\n    constructor(@Tag((this[key] = 1)) _x: unknown) {}\n  }\n  return Local;\n}\n",
+        ),
+        (
             "computed-key-of-a-class-in-a-function",
             "export function put(this: object, init: object) {\n  class Local {\n    [Object.assign(this, init) ? 'a' : 'b'] = 1;\n  }\n  return Local;\n}\n",
         ),
@@ -268,6 +284,20 @@ fn this_of_the_client_handed_out_loses_its_methods() {
         "call: {:?}",
         uncovered(&ir)
     );
+    // Another subclass of the client: the client the container injects may
+    // be either.
+    let ir = ir_after(BOOKINGS, "aliases-client-sibling", |root| {
+        add_file(
+            root,
+            "src/prisma/other.service.ts",
+            "import { PrismaClient } from '../generated/prisma/client.js';\nexport class OtherPrisma extends PrismaClient {\n  constructor() {\n    super();\n    Object.assign(this, { transaction: () => undefined });\n  }\n}\n",
+        );
+    });
+    assert!(
+        uncovered(&ir).contains(&CONFIRM_TX),
+        "sibling: {:?}",
+        uncovered(&ir)
+    );
     // A subclass whose parent is what a mixin returns.
     let ir = ir_after(BOOKINGS, "aliases-client-mixin", |root| {
         add_file(
@@ -337,4 +367,141 @@ fn a_field_object_handed_out_is_not_trusted() {
     )
     .expect("the balance test");
     assert_eq!(test["cond"], "opaque");
+}
+
+/// A field of an input handed out may be an object changed in place: it
+/// still names a row, but not a number.
+#[test]
+fn an_input_field_handed_out_is_no_number() {
+    let ir = ir_after("27-wallet-decimal", "aliases-input-number", |root| {
+        let service = root.join("src/wallets/wallets.service.ts");
+        edit(
+            &service,
+            "  async withdraw(id: string, amount: string) {\n",
+            "  async withdraw(id: string, amount: string) {\n    audit(amount);\n",
+        );
+        let text = fs::read_to_string(&service).expect("wallets.service.ts");
+        fs::write(
+            &service,
+            format!("import {{ audit }} from 'audit-trail';\n{text}"),
+        )
+        .expect("wallets.service.ts");
+    });
+    let test = op_at(
+        &ir,
+        "WalletsController.withdraw",
+        "src/wallets/wallets.service.ts:38:7",
+    )
+    .expect("the balance test");
+    assert!(
+        !test["cond"].to_string().contains("body.amount"),
+        "{}",
+        test["cond"]
+    );
+}
+
+/// A time field of a read handed out may be changed in place: the lease test
+/// on it is not trusted.
+#[test]
+fn a_time_field_handed_out_is_not_trusted() {
+    let ir = ir_after("40-job-lease", "aliases-time", |root| {
+        let service = root.join("src/jobs/jobs.service.ts");
+        edit(
+            &service,
+            "    const leasedAt = job.leasedAt?.getTime() ?? 0;\n",
+            "    if (job.leasedAt) audit(job.leasedAt);\n    const leasedAt = job.leasedAt?.getTime() ?? 0;\n",
+        );
+        let text = fs::read_to_string(&service).expect("jobs.service.ts");
+        fs::write(
+            &service,
+            format!("import {{ audit }} from 'audit-trail';\n{text}"),
+        )
+        .expect("jobs.service.ts");
+    });
+    let mut found = Vec::new();
+    ops_at(
+        &ir["processes"],
+        "src/jobs/jobs.service.ts:34:5",
+        &mut found,
+    );
+    assert!(!found.is_empty(), "the lease test");
+    for test in found {
+        assert!(
+            !test["cond"].to_string().contains("elapsed"),
+            "{}",
+            test["cond"]
+        );
+    }
+}
+
+/// A field of a class whose `this` is written by a property that is data in
+/// a constructor, its own or a parent's (also through a mixin), is not what
+/// it starts with.
+#[test]
+fn a_field_written_in_a_constructor_is_not_trusted() {
+    const SERVICE: &str = "src/bookings/bookings.service.ts";
+    const FIELD: &str = "export class BookingsService {\n  private readonly from = BookingStatus.HELD;\n\n";
+    for (name, class, ctor_body, extra, trusted) in [
+        // Nothing writes it: the test on it is the status test.
+        ("control", FIELD.to_owned(), "  ) {}", "", true),
+        (
+            "own",
+            FIELD.to_owned(),
+            "  ) {\n    Object.assign(this, {});\n  }",
+            "",
+            false,
+        ),
+        (
+            "parent-through-a-mixin",
+            FIELD.replace(
+                "export class BookingsService {",
+                "export class BookingsService extends Mixed {",
+            ),
+            "  ) {\n    super({});\n  }",
+            "class Defaults {\n  constructor(init: object) {\n    Object.assign(this, init);\n  }\n}\nfunction withLabel<T extends new (...args: any[]) => object>(Base: T) {\n  return Base;\n}\nconst Mixed = withLabel(Defaults);\n",
+            false,
+        ),
+    ] {
+        let ir = ir_after(BOOKINGS, &format!("aliases-field-{name}"), |root| {
+            let service = root.join(SERVICE);
+            edit(
+                &service,
+                "export class BookingsService {\n",
+                &format!("{extra}{class}"),
+            );
+            if ctor_body != "  ) {}" {
+                edit(&service, "  ) {}", ctor_body);
+            }
+            edit(
+                &service,
+                "if (held.status !== BookingStatus.HELD) {",
+                "if (held.status !== this.from) {",
+            );
+        });
+        let tests: Vec<String> = find_ifs(&ir["processes"]);
+        assert_eq!(
+            tests.iter().any(|c| c.contains("\"held\"")),
+            trusted,
+            "{name}: {tests:?}"
+        );
+    }
+}
+
+/// The conditions of every `if` in `v`, as JSON text.
+fn find_ifs(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(o) => {
+                if o.get("op").and_then(Value::as_str) == Some("if") {
+                    out.push(o["cond"].to_string());
+                }
+                o.values().for_each(|v| walk(v, out));
+            }
+            Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    walk(v, &mut out);
+    out
 }

@@ -419,6 +419,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Name(n) => {
                 self.dirty.insert(n.clone());
             }
+            // The `Date` a time field of a read holds.
+            Value::Time(t) => {
+                if let Some((n, _)) = &t.stamp {
+                    self.dirty.insert(n.clone());
+                }
+            }
             Value::Object(o) => {
                 let o = o.clone();
                 o.props.iter().for_each(|(_, v)| self.make_dirty(v));
@@ -1526,6 +1532,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 },
                 other => self.num_val(other),
             },
+            // A field of an input handed to code the extractor cannot follow
+            // may be an object it changed in place (a `Decimal`, a `Date`):
+            // it still names its row, but not a number.
+            Value::Name(name) if self.dirty.contains(name) => None,
             Value::Name(name) => match &name.root {
                 ops::Root::Param(_) => Some(IVal::Name(name.clone())),
                 // The number a `count` or `aggregate` returned.
@@ -1674,6 +1684,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             _ => None,
         };
         let Some(op) = op else {
+            self.receiver_handed_out(&number, prop);
             return self.unknown_call(call, Some((object_expr, prop)));
         };
         let args = self.eval_args(&call.arguments);
@@ -2708,6 +2719,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             // `toISOString()` and the like: a time the model does not follow,
             // which a comparison reports.
             Value::Time(_) => {
+                self.receiver_handed_out(&object, prop);
                 self.eval_args(&call.arguments);
                 Value::Time(Rc::new(TimeLin::lost()))
             }
@@ -2868,7 +2880,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if READS_ONLY.contains(&prop) && !self.writes.writes(prop) {
             return;
         }
-        if matches!(object, Value::Row(_) | Value::Name(_) | Value::Object(_)) {
+        if matches!(
+            object,
+            Value::Row(_) | Value::Name(_) | Value::Object(_) | Value::Time(_)
+        ) {
             self.make_dirty(object);
         }
     }
@@ -3635,7 +3650,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let v = path_value(&arg, std::slice::from_ref(f)).unwrap_or(Value::Unknown);
                     let iv = match &v {
                         Value::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => IVal::Int(*n as i64),
-                        Value::Name(n) if !self.changed(n) => IVal::Name(n.clone()),
+                        Value::Name(n) if !self.changed(n) && !self.dirty.contains(n) => {
+                            IVal::Name(n.clone())
+                        }
                         _ => IVal::Unknown,
                     };
                     (f.clone(), iv)
