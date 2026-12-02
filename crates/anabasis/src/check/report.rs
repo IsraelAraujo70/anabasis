@@ -433,6 +433,10 @@ fn over_note(over: Over, found: usize) -> String {
     let limit = match over {
         Over::States(n) => format!("a run of the checker reached {n} distinct states"),
         Over::Time => "the time ran out".to_owned(),
+        Over::Building => "the time ran out while the model was being built".to_owned(),
+        Over::Cases(n) => format!(
+            "one entry point starts in {n} cases (one per choice of the rows it names), more than the distinct states of a run"
+        ),
     };
     let lost = if found == 0 {
         String::new()
