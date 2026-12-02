@@ -7,6 +7,26 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Writes and calls that reach only what they touch (#120, #124)
+
+**Fixed**
+
+- A write that names no property (`target[key] = v`, a destructuring swap,
+  `Object.assign`, `Reflect.set`) no longer makes every property of every
+  read untrusted when its target is a local bound once to a new object,
+  array or collection; `this` written so, or handed to a call, in a
+  constructor, field initializer or static block of a class that extends
+  nothing no longer puts in doubt the fields of every class (and every
+  method of the client's subclass), only those of the classes in its line.
+  In any other method it still does (#130).
+- Handing a field of a read or an input to code the extractor cannot follow
+  (`logger.log({ id: event.id })`) no longer drops the names of every other
+  field: only what lies below that field is unknown, and the field itself
+  still names a row but is no longer a number. A field of a read handed out
+  (a `Decimal`, a `Date`), and the object a method the extractor does not
+  follow is called on, are unknown after. Corpus case 99's `onFailure` write
+  now names its row.
+
 ### Write summaries for work started with `void` (#125)
 
 **Formats**

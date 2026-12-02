@@ -1,0 +1,30 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+#
+# `confirm` and `cancel` lock the booking's row before reading it, in a
+# transaction opened by a method of the `PrismaClient` subclass. Unrelated
+# files write in memory in ways that name no property: a destructuring swap
+# on a shuffled copy and a computed key in `groupBy` (both into an array or
+# object made right there), `Object.assign(this, init)` in a query DTO, and
+# `this.flush.bind(this)` in a metrics service. Before #120 any one of them
+# made every status test opaque and the subclass's `transaction` a callee
+# chosen at run time: every promise but no-dead-state was a false alarm, and
+# every statement of both transactions was listed as not covered.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

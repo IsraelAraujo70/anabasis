@@ -1584,6 +1584,58 @@ On a real NestJS + Prisma monorepo anabasis stopped before extracting:
 - A file no tsconfig claims gets no aliases, as in `tsc`: its imports of an
   alias do not resolve and what they reach is not covered.
 
+### Writes and calls that reach only what they touch (#120, #124)
+
+Status: done in the PR that closes #120 and #124.
+
+On large real code a correctly guarded write was not recognized as guarded,
+for two reasons that had nothing to do with it:
+
+- A single write that names no property anywhere in the project (a computed
+  key, a destructuring swap, `Object.assign(this, ...)`), or `this` handed to
+  any call, made every property of every read untrusted and every method of
+  the client's subclass a callee chosen at run time. Now such a write puts in
+  doubt only the object it can reach: `this` in a class is an instance of
+  that class where nothing can make it anything else (a constructor, a
+  field initializer or a static block of a class that extends nothing), so
+  only fields of the classes in its line are in doubt; a
+  local bound once to an object made right there (`{}`, `[]`, `[...items]`,
+  `new Map()`, `Array.from`) is no read and no input. A parameter, a member,
+  an import, a `Proxy`, `new Object(x)`, `this` outside a class or a writer
+  taken as a value still puts every property in doubt, and so does `this`
+  written or handed out in any other method, in a decorator, or under a
+  parent class (review round 2 found methods moving between objects in too
+  many ways to follow: the class collapsed to what #120 found, precision
+  back in #130);
+  `Reflect.set` also writes into its receiver
+  ([ir.md](ir.md), the table of what is not trusted).
+- Handing a field of the input to code the extractor cannot follow
+  (`logger.log({ id: event.id })`) made the whole input changeable, so every
+  row name derived from it became `"?"` and a compare-and-set anchored
+  nothing. Now only what lies below the value handed out is changed:
+  `event.id` keeps its name, `event.id.x` does not; handing out `event`
+  still changes every field. A handed-out field of an input still names a
+  row (the key must be a scalar) but is no longer a number. A field of a read that is an object (a
+  `Decimal`, a `Date`) is unknown once handed out, and a method the
+  extractor does not follow called on a read or an input hands it out as
+  `this`.
+- `120-booking-unrelated-writes`: the fixed twin locks its row before the
+  read, in a transaction a method of the `PrismaClient` subclass opens,
+  with the four writes above in unrelated files. Before, every promise but
+  no-dead-state was a false alarm there and every statement of both
+  transactions was not covered; now it passes, and the buggy twin (no lock
+  before the deposit webhook's read) still fails.
+- `124-payment-logged-cas`: the webhook logs two fields of the event before
+  a compare-and-set. Before, terminal-is-final and follows-transition-table
+  were false alarms on the fixed twin; now it passes, and the buggy twin
+  (a write by id alone) still fails.
+- `tests/aliases.rs` puts back writes and calls that can reach the read (a
+  parameter target, a swap of a parameter, a reassigned or proxied object,
+  `Object.assign` on the client's subclass or on a subclass of it, the whole
+  input logged): each distrusts it again, and each test fails with its rule
+  broken. Case 99's `onFailure` now names its row (`message.orderId`): the
+  order id handed to the carrier is a string.
+
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
 In the order of the goal above. Each adapter needs corpus cases (planted

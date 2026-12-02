@@ -1,0 +1,80 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+#
+# `advance` reads the payment, tests it against the table and writes by `id`
+# alone.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+A void (or another provider event) commits between the read and the write: a voided payment is captured, a captured one goes back."""
+[[promises.terminal-is-final.at]]
+file = "src/payments/payments.service.ts"
+line = 26
+snippet = "const moved = await this.prisma.payment.updateMany({"
+transitions = [
+  "CAPTURED -> AUTHORIZED",
+  "CAPTURED -> FAILED",
+  "CAPTURED -> VOIDED",
+  "FAILED -> AUTHORIZED",
+  "FAILED -> CAPTURED",
+  "FAILED -> VOIDED",
+  "VOIDED -> AUTHORIZED",
+  "VOIDED -> CAPTURED",
+  "VOIDED -> FAILED",
+]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "The write's `where` names only the id, and no lock guards the read it depends on."
+[[promises.transition-is-guarded.at]]
+file = "src/payments/payments.service.ts"
+line = 26
+snippet = "const moved = await this.prisma.payment.updateMany({"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = "The status the table check passed on can change before the write lands."
+[[promises.no-stale-transition.at]]
+file = "src/payments/payments.service.ts"
+line = 26
+snippet = "const moved = await this.prisma.payment.updateMany({"
+transitions = [
+  "AUTHORIZED -> FAILED",
+  "CAPTURED -> AUTHORIZED",
+  "CAPTURED -> FAILED",
+  "CAPTURED -> VOIDED",
+  "FAILED -> AUTHORIZED",
+  "FAILED -> CAPTURED",
+  "FAILED -> VOIDED",
+  "VOIDED -> AUTHORIZED",
+  "VOIDED -> CAPTURED",
+  "VOIDED -> FAILED",
+]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "violated"
+why = "A stale write makes transitions the table forbids."
+[[promises.follows-transition-table.at]]
+file = "src/payments/payments.service.ts"
+line = 26
+snippet = "const moved = await this.prisma.payment.updateMany({"
+transitions = [
+  "AUTHORIZED -> FAILED",
+  "CAPTURED -> AUTHORIZED",
+  "CAPTURED -> FAILED",
+  "CAPTURED -> VOIDED",
+  "FAILED -> AUTHORIZED",
+  "FAILED -> CAPTURED",
+  "FAILED -> VOIDED",
+  "VOIDED -> AUTHORIZED",
+  "VOIDED -> CAPTURED",
+  "VOIDED -> FAILED",
+]

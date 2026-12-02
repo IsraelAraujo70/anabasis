@@ -412,14 +412,36 @@ impl<'p, 'a> Extractor<'p, 'a> {
             })
     }
 
-    /// Code the extractor cannot follow may change this read or input in memory.
+    /// Whether the value at `n` may no longer be what the name says: it lies
+    /// below a value handed to code the extractor cannot follow. A field of
+    /// a read may itself be an object that code changes in place (a
+    /// `Decimal`, a `Date`, JSON): handing it out changes it too. A field of
+    /// an input is a primitive or what lies below it.
+    pub(crate) fn changed(&self, n: &Name) -> bool {
+        self.dirty.iter().any(|d| {
+            let below = match d.root {
+                ops::Root::Bind(_) if !d.path.is_empty() => n.path.len() >= d.path.len(),
+                _ => n.path.len() > d.path.len(),
+            };
+            d.root == n.root && below && n.path.starts_with(&d.path)
+        })
+    }
+
+    /// Code the extractor cannot follow may change what this read or input
+    /// holds in memory.
     pub(crate) fn make_dirty(&mut self, value: &Value<'a>) {
         match value {
             Value::Row(r) => {
-                self.dirty.insert(ops::Root::Bind(r.bind));
+                self.dirty.insert(Name::bind(r.bind));
             }
             Value::Name(n) => {
-                self.dirty.insert(n.root.clone());
+                self.dirty.insert(n.clone());
+            }
+            // The `Date` a time field of a read holds.
+            Value::Time(t) => {
+                if let Some((n, _)) = &t.stamp {
+                    self.dirty.insert(n.clone());
+                }
             }
             Value::Object(o) => {
                 let o = o.clone();
@@ -1552,6 +1574,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 },
                 other => self.num_val(other),
             },
+            // A field of an input handed to code the extractor cannot follow
+            // may be an object it changed in place (a `Decimal`, a `Date`):
+            // it still names its row, but not a number.
+            Value::Name(name) if self.dirty.contains(name) => None,
             Value::Name(name) => match &name.root {
                 ops::Root::Param(_) => Some(IVal::Name(name.clone())),
                 // The number a `count` or `aggregate` returned.
@@ -1700,6 +1726,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             _ => None,
         };
         let Some(op) = op else {
+            self.receiver_handed_out(&number, prop);
             return self.unknown_call(call, Some((object_expr, prop)));
         };
         let args = self.eval_args(&call.arguments);
@@ -1937,13 +1964,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 states: states.clone(),
             },
             Value::Name(n) => {
-                if self.writes.writes(key) || self.dirty.contains(&n.root) {
+                if self.writes.writes(key) || self.changed(&n.child(key)) {
                     return Value::Unknown;
                 }
                 Value::Name(n.child(key))
             }
             Value::Row(r) => {
-                if self.writes.writes(key) || self.dirty.contains(&ops::Root::Bind(r.bind)) {
+                if self.writes.writes(key) || self.changed(&Name::bind(r.bind).child(key)) {
                     return Value::Unknown;
                 }
                 if self.ents[r.entity].status_field.as_deref() == Some(key) {
@@ -2014,7 +2041,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if let Some(fields) = &inst.fields
             && let Some(v) = fields.get(key)
         {
-            return self.unless_assigned(key, v.clone());
+            return self.unless_assigned(key, v.clone(), inst.class);
         }
         let mut class = Some(inst.class);
         while let Some(c) = class {
@@ -2049,7 +2076,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         // the container gave it: the declared type decides.
                         if inst.fields.is_none()
                             && let Some(ty) = &prop.type_annotation
-                            && self.writes.writes_field(key)
+                            && self.field_written(key, inst.class)
                         {
                             return self.value_of_type(c.file, ty);
                         }
@@ -2085,7 +2112,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             }
                             None => Value::Unknown,
                         };
-                        return self.unless_assigned(key, v);
+                        return self.unless_assigned(key, v, inst.class);
                     }
                     _ => {}
                 }
@@ -2099,7 +2126,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         .pattern
                         .get_binding_identifier()
                         .is_some_and(|id| id.name == key);
-                    if is_property && named && self.writes.writes_field(key) {
+                    if is_property && named && self.field_written(key, inst.class) {
                         return match &param.type_annotation {
                             Some(ty) => self.value_of_type(c.file, ty),
                             None => Value::Unknown,
@@ -2122,11 +2149,52 @@ impl<'p, 'a> Extractor<'p, 'a> {
         Value::Unknown
     }
 
+    /// Whether the field `key` of an instance of `class` (or of `class`
+    /// itself, for a static field) may be written somewhere: by name, or by
+    /// code that may write any field of a class in its line.
+    fn field_written(&mut self, key: &str, class: ClassRef<'a>) -> bool {
+        if self.writes.writes_field(key) {
+            return true;
+        }
+        let marked = self.writes.this_any.clone();
+        marked
+            .into_iter()
+            .any(|m| self.descends(class, m) || self.descends(m, class))
+    }
+
+    /// Whether `class` is `ancestor` or extends it, through classes of the
+    /// project. A parent the extractor cannot name (a mixin's result, a
+    /// binding that holds some class) may be anything; a class of a package
+    /// or a global one (`PrismaClient`, `Error`) is none of the project's.
+    fn descends(&mut self, class: ClassRef<'a>, ancestor: ClassRef<'a>) -> bool {
+        let mut at = class;
+        for _ in 0..32 {
+            if at.key() == ancestor.key() {
+                return true;
+            }
+            let Some(heritage) = &at.class.heritage else {
+                return false;
+            };
+            let Expression::Identifier(id) = &heritage.expression else {
+                return true;
+            };
+            match self.super_class(at) {
+                Some(parent) => at = parent,
+                None => {
+                    let outside = self.symbol_of(at.file, id).is_none()
+                        || self.imported_name(at.file, id).is_some();
+                    return !outside;
+                }
+            }
+        }
+        true
+    }
+
     /// The value a class field starts with, unless the code assigns the
     /// field somewhere: then any value (a database handle it starts with is
     /// kept, so its statements are still followed).
-    fn unless_assigned(&mut self, key: &str, v: Value<'a>) -> Value<'a> {
-        if self.writes.writes_field(key) && !self.value_reaches_db(&v) {
+    fn unless_assigned(&mut self, key: &str, v: Value<'a>, class: ClassRef<'a>) -> Value<'a> {
+        if self.field_written(key, class) && !self.value_reaches_db(&v) {
             Value::Unknown
         } else {
             v
@@ -2167,7 +2235,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         other => other,
                     };
-                    return self.unless_assigned(key, v);
+                    return self.unless_assigned(key, v, class);
                 }
                 ClassElement::MethodDefinition(m)
                     if m.r#static
@@ -2753,6 +2821,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             // `toISOString()` and the like: a time the model does not follow,
             // which a comparison reports.
             Value::Time(_) => {
+                self.receiver_handed_out(&object, prop);
                 self.eval_args(&call.arguments);
                 Value::Time(Rc::new(TimeLin::lost()))
             }
@@ -2870,10 +2939,54 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Instance(_) | Value::Class(_) | Value::Object(_) => {
                 match self.member(&object, prop) {
                     f @ Value::Func(_) => self.call_value(call, f),
-                    _ => self.unknown_call(call, Some((object_expr, prop))),
+                    _ => {
+                        self.receiver_handed_out(&object, prop);
+                        self.unknown_call(call, Some((object_expr, prop)))
+                    }
                 }
             }
-            _ => self.unknown_call(call, Some((object_expr, prop))),
+            _ => {
+                self.receiver_handed_out(&object, prop);
+                self.unknown_call(call, Some((object_expr, prop)))
+            }
+        }
+    }
+
+    /// A method the extractor does not follow runs with the object it is
+    /// called on as `this`, and may change it (a method stored on a read:
+    /// `row.patch = ...; row.patch()`), unless it is a built-in one that
+    /// only reads and no code assigns a property of that name.
+    fn receiver_handed_out(&mut self, object: &Value<'a>, prop: &str) {
+        const READS_ONLY: [&str; 20] = [
+            "at",
+            "charAt",
+            "concat",
+            "endsWith",
+            "getTime",
+            "includes",
+            "indexOf",
+            "join",
+            "lastIndexOf",
+            "localeCompare",
+            "padEnd",
+            "padStart",
+            "slice",
+            "split",
+            "startsWith",
+            "toFixed",
+            "toISOString",
+            "toLowerCase",
+            "toString",
+            "toUpperCase",
+        ];
+        if READS_ONLY.contains(&prop) && !self.writes.writes(prop) {
+            return;
+        }
+        if matches!(
+            object,
+            Value::Row(_) | Value::Name(_) | Value::Object(_) | Value::Time(_)
+        ) {
+            self.make_dirty(object);
         }
     }
 
@@ -3502,7 +3615,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// `key` of the project's subclass of the client, when exactly one
     /// class that extends it, or might (a heritage that is no plain name),
     /// declares a member of that name, it is a plain method with a body,
-    /// and no code assigns a property of that name (a prototype patch);
+    /// and no code assigns a property of that name (a prototype patch) or
+    /// may write any field of a class in that class's line;
     /// `this` is the client it is called on. Anything else (a field, an
     /// injected dependency, a getter, an abstract or ambiguous method) is a
     /// value the extractor does not follow that may reach the database.
@@ -3570,7 +3684,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 lost()
             };
         };
-        if m.r#static || m.kind != MethodDefinitionKind::Method || m.value.body.is_none() {
+        if m.r#static
+            || m.kind != MethodDefinitionKind::Method
+            || m.value.body.is_none()
+            || self.field_written(key, *class)
+        {
             return lost();
         }
         Value::Func(Rc::new(Func {
@@ -3831,7 +3949,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let v = path_value(&arg, std::slice::from_ref(f)).unwrap_or(Value::Unknown);
                     let iv = match &v {
                         Value::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => IVal::Int(*n as i64),
-                        Value::Name(n) if !self.dirty.contains(&n.root) => IVal::Name(n.clone()),
+                        Value::Name(n) if !self.changed(n) && !self.dirty.contains(n) => {
+                            IVal::Name(n.clone())
+                        }
                         _ => IVal::Unknown,
                     };
                     (f.clone(), iv)
