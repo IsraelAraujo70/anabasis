@@ -1,40 +1,83 @@
 # `anabasis tla` against TLC
 
-`anabasis tla` (#145) runs a hand-written spec on the checker built into
-anabasis. This page is the evidence that it answers as TLC does: on every
-model below it gives TLC's exit status, the same number of distinct states
-and the same counterexample length, and what it cannot promise that for it
-refuses by name before checking (status 255), never with a verdict.
+`anabasis tla` (#145, #153) runs a hand-written spec on the checker built
+into anabasis. This page is the evidence that it answers as TLC does: on
+every model below it gives TLC's exit status, the same number of distinct
+states, the same violated invariant and the same counterexample length, and
+what it cannot promise that for it refuses by name before checking (status
+255), never with a verdict.
 
-- Reference: TLC 1.7.4 (`tla2tools.jar`, sha256
-  `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`, the
-  jar CI pins), on OpenJDK 11.
+## What it is compared with
+
+- **TLC 1.7.4** (`tla2tools.jar`, sha256
+  `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`), the
+  latest release: the answer for every spec TLC 1.7.4 runs.
+- **TLC 1.8.0 with the library** for what TLC 1.7.4 does not run: the
+  library modules and `ALIAS`. TLC 1.8.0 (`tla2tools.jar` of the `v1.8.0`
+  pre-release of 2026-12-01, sha256
+  `71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7`) with,
+  on its classpath, the TLA+ CommunityModules release `202612012002`
+  (`CommunityModules-deps.jar`, sha256
+  `8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d`) and the
+  library of the TLA+ Proof System (`library/` of
+  [tlapm](https://github.com/tlaplus/tlapm) at commit
+  `0678a13845af0c866b123b5ae706bccb641a84ac`, archive sha256
+  `7aa65360f77cc7cd5c265d68fb07d3154d85dba0a32d79d71f5ec1935f586666`). TLC
+  1.7.4 cannot load that CommunityModules release: with the jar next to its
+  own it fails on every spec (`NoClassDefFoundError:
+  tlc2/value/impl/KSubsetValue`).
 - Specs: [tlaplus/Examples](https://github.com/tlaplus/Examples) at commit
   `984af672f76467c5d43b699b3f0e3290c300e7a0`, MIT license ("All these TLA+
   examples are licensed under the MIT License", `LICENSE.md`); every model
   its manifests list for exhaustive search with a recorded runtime of 30 s
   or less: 149 models. They are run in place, not copied into this
   repository.
-- The corpus: every model `anabasis check` generates for the 86 corpus
-  twins, 130 models, all the same as TLC. The suite checks this on every run
-  with TLC (`every_corpus_model_runs_on_tla_as_on_tlc` in
-  `crates/anabasis/tests/tla.rs`).
+- The corpus: every model `anabasis check` generates for the corpus twins,
+  130 models, all the same as TLC 1.7.4. The suite checks this on every run
+  (`every_corpus_model_runs_on_tla_as_on_tlc` in
+  `crates/anabasis/tests/tla.rs`), and each refusal lifted or added by #153
+  has its own test there, run against TLC 1.7.4 and TLC 1.8.0 with the
+  library (`ANABASIS_TLC_JAR`, `ANABASIS_TLC_LIBRARY`).
 
 Reproduce (on a machine with Java and a release build):
 
 ```sh
-git clone https://github.com/tlaplus/Examples && git -C Examples checkout 984af672f76467c5d43b699b3f0e3290c300e7a0
+.github/scripts/tla-parity-refs.sh refs --examples   # the jars, the TLAPS library, the specs, by sha256
+# against TLC 1.8.0 with the library
 python3 .github/scripts/tla-parity.py --anabasis target/release/anabasis \
-  --jar tla2tools.jar --examples Examples --max-runtime 30
+  --jar refs/library/tla2tools.jar --classpath refs/library/CommunityModules.jar \
+  --classpath refs/library/tlaps --examples refs/Examples --max-runtime 30
+# against TLC 1.7.4 alone
+python3 .github/scripts/tla-parity.py --anabasis target/release/anabasis \
+  --jar refs/tla2tools.jar --examples refs/Examples --max-runtime 30
+# against TLC 1.7.4 with the library modules as TLA+ source only
+mkdir refs/modules && (cd refs/modules && unzip -q ../library/CommunityModules.jar '*.tla')
+python3 .github/scripts/tla-parity.py --anabasis target/release/anabasis \
+  --jar refs/tla2tools.jar --classpath refs/modules --classpath refs/library/tlaps \
+  --examples refs/Examples --max-runtime 30
 ```
 
 ## Results
 
 | | Models |
 |---|---:|
-| Same exit status, distinct states and counterexample length as TLC | 101 |
-| Refused by name (status 255) | 48 |
+| Same exit status, distinct states, violated invariant and counterexample length as TLC | 133 |
+| Refused by name (status 255) | 16 |
 | Different from TLC | 0 |
+
+Of the 133:
+
+- 101 are specs TLC 1.7.4 runs: the same as TLC 1.7.4, and the same as TLC
+  1.8.0.
+- 32 use a library module or `ALIAS`, which TLC 1.7.4 alone does not run (it
+  exits 150 on 31 and 151 on one): the same as TLC 1.8.0 with the library.
+  On 29 of them TLC 1.7.4 gives the same too once it has the library
+  modules as TLA+ source, without the Java code TLC 1.8.0 replaces their
+  operators with; the other 3 it cannot run (two have an `ALIAS`, and
+  `YoYo/YoYoAllGraphs.cfg` needs that Java code: "TLC encountered a
+  non-enumerable quantifier bound", exit 75).
+
+Before #153 the count was 101 the same and 48 refused.
 
 The text can differ where the numbers do not: TLC 1.7.4 names a violated
 action property by its place in the source ("Action property line 28, col
@@ -47,49 +90,93 @@ is TLC's: TLC with several workers stops at a violation after a number of
 distinct states, and with a counterexample, that change from run to run
 (on `DieHard/DieHard.cfg`, five runs with `-workers 4` gave a counterexample
 of 9, 9, 9, 7 and 9 states; the shortest is 7). `anabasis tla -workers N`
-gives what TLC gives with one worker: on the 101 models with a verdict, the same
-numbers as TLC with one worker (and with several, wherever no violation
-stops the search).
+gives what TLC gives with one worker (measured for #145 on the 101 models
+TLC 1.7.4 runs).
 
-What the 48 refusals name (a model can name several):
+## The library modules
+
+The checker embeds these modules, byte for byte from the releases above
+(`crates/everystate/lib`), and loads one when a spec extends or instantiates
+it and has no file of that name next to it:
+
+- from the TLAPS library: `TLAPS`, `NaturalsInduction`,
+  `WellFoundedInduction`, `FiniteSetTheorems`, `SequenceTheorems`;
+- from CommunityModules: `Functions`, `Folds`, `FiniteSetsExt`,
+  `SequencesExt`, `UndirectedGraphs`, `Bitwise`, `BagsExt`, `Relation`,
+  `FunctionTheorems`.
+
+Most of their operators are plain TLA+, which the checker evaluates as it
+evaluates a spec's own definitions. The checker replaces 48 of them with
+native code, and TLC replaces 36 of those with Java, so for these the text
+of the module is not what runs. A spec may reach such an operator only when
+it is one of the 10 compared with TLC: on these models, and value by value
+in the suite (`community_operators_agree_value_by_value_with_tlc`, 65
+values against TLC 1.8.0 with the library on every run). On 31 edge cases
+run once for #153 (an empty set, a wrong type, an index out of range) both
+sides failed or both gave the same value.
+
+| Module | Compared, runs | Not compared, refused by name |
+|---|---|---|
+| `Functions` | `Range`, `AntiFunction`, `FoldFunctionOnSet` | `IsInjective`, `FoldFunction` |
+| `FiniteSetsExt` | `Max`, `Min` | `FoldSet`, `Quantify`, `SumSet`, `ProductSet`, `kSubset` |
+| `SequencesExt` | `IsPrefix` | `SetToSeq`, `SetToSeqs`, `Contains`, `LongestCommonPrefix`, `FoldSeq`, `FoldLeft`, `FoldRight`, `FoldLeftDomain`, `FoldRightDomain`, `ToSet`, `Reverse`, `Cons`, `Front`, `Last`, `IsSuffix`, `RemoveFirst`, `RemoveFirstMatch`, `SelectInSeq`, `SelectInSubSeq`, `SelectLastInSeq`, `SelectLastInSubSeq`, `Suffixes`, `AllSubSeqs`, `ReplaceFirstSubSeq`, `ReplaceAllSubSeqs` |
+| `UndirectedGraphs` | `ConnectedComponents` | `SimplePath`, `AreConnectedIn` |
+| `Bitwise` | `And`, `Or`, `Xor` (so `&`, `\|`, `^^`) | `Not`, `shiftR` |
+| `Folds` | | `MapThenFoldSet` |
+| `BagsExt` | | `FoldBag` |
+
+A plain operator that calls one of these counts as reaching it:
+`IsStronglyConnected` runs (it calls `ConnectedComponents`), `Injection` is
+refused (it calls `IsInjective`). So does naming one through an instance
+(`F!IsInjective`) or in the configuration (`Op <- IsInjective`). A proof,
+and a theorem nothing else names, are not a use: TLC does not evaluate
+them. The list is `LIBRARY` in `crates/anabasis/src/tla.rs`.
+
+A file next to the spec named like an embedded module is what TLC and the
+checker both load. With the same tokens as the embedded one (comments
+aside) it is the library module; otherwise it is the spec's own module when
+the module has no native code (`Relation`, `TLAPS`, the theorem modules),
+and refused when it has: TLC and the checker replace the operators of a
+module by its name, whatever file it came from.
+
+## What stays refused, and what was measured
+
+| Refused | Measured against TLC |
+|---|---|
+| `POSTCONDITION` | TLC 1.8.0 reads it and the checker answers differently: a postcondition without variables is "The post condition Post cannot be a constant." (exit 255) on TLC, 0 or 10 on the checker; with a liveness violation TLC exits 1, the checker 13; one the spec does not define is 255 on TLC, 151 on the checker. |
+| `TLCGet("level")` | TLC 1.7.4 and TLC 1.8.0 disagree: an invariant `TLCGet("level") < 4` is violated after 9 distinct states with 5 in the counterexample on 1.7.4, 7 and 4 on 1.8.0; a constraint `TLCGet("level") < 5` leaves 5 distinct states on 1.7.4, 4 on 1.8.0. The checker gives 1.8.0's. |
+| `TLCGet("config")` | With `-workers 4` TLC reports `worker = 4`; the checker then searches with one worker and reports 1, so an `ASSUME TLCGet("config").worker = 1` is false on TLC (exit 10) and true on the checker. TLC 1.7.4 does not have the key. |
+| a TLC register or `TLCGet("distinct")` in an action | TLC evaluates actions again to rebuild a counterexample and fails ("Failed to recover the initial state from its fingerprint", exit 1) where the checker gave a trace. Before #153 a `TLCGet` in an indented definition was read as part of the definition above it and could pass. |
+| `VIEW` with a `PROPERTY` | TLC rebuilds the counterexample of a temporal property from the view: on a 3-state spec under `VIEW x`, `[]<>(y = 2)` is violated with a lasso of 3 states on TLC 1.7.4 and 1.8.0, 4 on the checker (`FiniteMonotonic/MCDistributedReplicatedLog.cfg`: 6 or 4 on TLC from one run to another, 23 on the checker). New refusal. |
+| a theorem named in the configuration | `THEOREM Small == x < 3` with `INVARIANT Small`: TLC exits 151 (not a definition), the checker took it as one and gave a verdict. New refusal. |
+| a file named like a standard module next to the spec | TLC loads `Sequences.tla` from the spec's directory in place of its own, also for its own trace module; the checker uses the one it implements. New refusal. |
+| `ALIAS` that is not a record written in the spec | Compared: an alias written `[field \|-> ...]`, on a violation, a deadlock and a liveness lasso (primed variables included), one whose evaluation fails, and one the spec does not define (TLC 1.8.0 prints `_ALIASEvalError` and goes on, so does the checker): same numbers and same state text. Fields TLC treats specially (`_format`) were not compared, so an alias that could carry one is refused. |
+| the other CommunityModules modules (`SVG`, `IOUtils`, `Json`, `VectorClocks`, `CSV`, `Graphs`, ...) | Not embedded: they write files, read the environment, or have native code not compared. With the refusals off the three animation models (`SVG`, `ALIAS`) and `TLC/TestGraphs.cfg` (`IOUtils`) gave TLC 1.8.0's numbers. |
+| `RandomElement`, `Randomization` | TLC's counts change from run to run (`SpanningTree/SpanTreeRandom.cfg`: 32,419, 57,254, 141,460 distinct states on three runs). |
+
+What the 16 refusals name (a model can name several):
 
 | Refused for | Models |
 |---|---:|
-| the module TLAPS | 29 |
-| the module FiniteSetTheorems | 12 |
-| the module Functions | 8 |
-| TLCGet | 7 |
-| the configuration keyword ALIAS | 7 |
-| the module NaturalsInduction | 6 |
-| the module SequencesExt | 5 |
-| the module FiniteSetsExt | 4 |
+| TLCGet("level") | 5 |
+| TLCGet | 4 |
+| the ALIAS AnimAlias | 3 |
 | the module SVG | 3 |
-| the module SequenceTheorems | 3 |
 | the operator RandomElement | 3 |
-| the module UndirectedGraphs | 3 |
-| the number 1.3 | 3 |
-| the number 10.1 | 3 |
-| the number 2.3 | 3 |
-| the module Bitwise | 2 |
+| the configuration keyword VIEW with a PROPERTY | 2 |
 | the module IOUtils | 2 |
-| the module FunctionTheorems | 2 |
 | the module Json | 2 |
-| a TLC register | 1 |
-| the module Randomization | 1 |
 | a module after the end of the first | 1 |
-| the module Relation | 1 |
-| the module WellFoundedInduction | 1 |
-| TLCSet | 1 |
-| the module TLCExt | 1 |
+| a TLC register | 1 |
 | the configuration keyword POSTCONDITION | 1 |
+| the module Common | 1 |
+| the module RandomAccessFile | 1 |
+| the module Randomization | 1 |
+| the module TLCExt | 1 |
 | the module VectorClocks | 1 |
-| the number 2.8 | 1 |
-| the module BagsExt | 1 |
-
-Of the 48, TLC 1.7.4 itself cannot run 46: it does not have the TLAPS or
-CommunityModules modules either (150), or it does not read `ALIAS` (255 or
-151). The other 2, `SpanTreeRandom` and `SpanTreeTest4Nodes`, draw values
-at random, so TLC's counts change from run to run.
+| the operator LongestCommonPrefix of the module SequencesExt | 1 |
+| the operator SetToSeq of the module SequencesExt | 1 |
+| TLCSet | 1 |
 
 ## Speed
 
@@ -121,6 +208,7 @@ median of 7 interleaved runs per side, range in brackets.
 
 | Model | Verdict (exit) | Distinct states | Counterexample |
 |---|---|---:|---:|
+| `Bakery-Boulangerie/MCBakery.cfg` | holds (0) | 655,200 | - |
 | `CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC.cfg` | holds (0) | 0 | - |
 | `CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.cfg` | holds (0) | 0 | - |
 | `Chameneos/Chameneos.cfg` | holds (0) | 34,534 | - |
@@ -141,7 +229,10 @@ median of 7 interleaved runs per side, range in brackets.
 | `GermanProtocol/MCGermanCMPWithMutex.cfg` | holds (0) | 1,107 | - |
 | `GermanProtocol/MCGermanControl.cfg` | holds (0) | 735 | - |
 | `GermanProtocol/MCGermanData.cfg` | holds (0) | 852 | - |
+| `LearnProofs/MCFindHighest.cfg` | holds (0) | 742 | - |
 | `LeastCircularSubstring/MCLeastCircularSubstringSmall.cfg` | holds (0) | 8,554 | - |
+| `LoopInvariance/MCBinarySearch.cfg` | holds (0) | 27,953 | - |
+| `LoopInvariance/MCQuicksort.cfg` | holds (0) | 4,548 | - |
 | `Majority/MCMajority.cfg` | holds (0) | 2,733 | - |
 | `MisraReachability/MCParReach.cfg` | holds (0) | 393 | - |
 | `MissionariesAndCannibals/MissionariesAndCannibals.cfg` | safety (12) | 61 | 12 |
@@ -154,12 +245,20 @@ median of 7 interleaved runs per side, range in brackets.
 | `N-Queens/QueensPluscal.toolbox/FourQueens/MC.cfg` | safety (12) | 40 | 5 |
 | `NanoBlockchain/MCNanoMedium.cfg` | holds (0) | 530,587 | - |
 | `NanoBlockchain/MCNanoSmall.cfg` | holds (0) | 3,003 | - |
+| `Paxos/MCConsensus.cfg` | holds (0) | 4 | - |
+| `Paxos/MCPaxos.cfg` | holds (0) | 25 | - |
+| `Paxos/MCVoting.cfg` | holds (0) | 77 | - |
+| `PaxosHowToWinATuringAward/MCConsensus.cfg` | holds (0) | 4 | - |
+| `PaxosHowToWinATuringAward/MCPaxosTiny.cfg` | holds (0) | 3,921 | - |
+| `PaxosHowToWinATuringAward/MCVoting.cfg` | holds (0) | 6,752 | - |
 | `Prisoners/Prisoners.cfg` | holds (0) | 214 | - |
 | `Prisoners_Single_Switch/Prisoner.cfg` | holds (0) | 16 | - |
 | `Prisoners_Single_Switch/PrisonerLightUnknown.cfg` | holds (0) | 62 | - |
 | `Prisoners_Single_Switch/PrisonerSolo.cfg` | holds (0) | 2 | - |
 | `Prisoners_Single_Switch/PrisonerSoloLightUnknown.cfg` | holds (0) | 4 | - |
 | `ReadersWriters/MC.cfg` | holds (0) | 21,527 | - |
+| `SDP_Verification/SDP_Attack_New_Solution_Spec/MC.cfg` | holds (0) | 2,881 | - |
+| `SDP_Verification/SDP_Attack_Spec/MC.cfg` | safety (12) | 526 | 11 |
 | `SimplifiedFastPaxos/FastPaxos.cfg` | holds (0) | 25,617 | - |
 | `SimplifiedFastPaxos/Paxos.cfg` | holds (0) | 1,207 | - |
 | `SingleLaneBridge/MC.cfg` | holds (0) | 3,605 | - |
@@ -190,7 +289,13 @@ median of 7 interleaved runs per side, range in brackets.
 | `StaleViewShrink/StaleShrinkV3Cascade.cfg` | safety (12) | 32,551 | 16 |
 | `StaleViewShrink/StaleShrinkV6TooShort.cfg` | safety (12) | 2,132 | 10 |
 | `Stones/Stones.cfg` | holds (0) | 0 | - |
+| `TeachingConcurrency/Simple.cfg` | holds (0) | 723 | - |
+| `TeachingConcurrency/SimpleRegular.cfg` | holds (0) | 277,726 | - |
 | `TransitiveClosure/TransitiveClosure.cfg` | holds (0) | 0 | - |
+| `TwoPhase/MCTwoPhase.cfg` | holds (0) | 4 | - |
+| `YoYo/MCYoYoNoPruning.cfg` | holds (0) | 60 | - |
+| `YoYo/MCYoYoPruning.cfg` | holds (0) | 102 | - |
+| `YoYo/YoYoAllGraphs.cfg` | holds (0) | 26,731 | - |
 | `acp/ACP_NB_TLC.cfg` | holds (0) | 4,284 | - |
 | `acp/ACP_NB_WRONG_TLC.cfg` | safety (12) | 11,852 | 13 |
 | `acp/ACP_SB_TLC.cfg` | holds (0) | 54,944 | - |
@@ -199,25 +304,39 @@ median of 7 interleaved runs per side, range in brackets.
 | `allocator/SchedulingAllocator.cfg` | holds (0) | 1,690 | - |
 | `allocator/SimpleAllocator.cfg` | holds (0) | 400 | - |
 | `barriers/Barrier.cfg` | holds (0) | 64 | - |
+| `barriers/Barriers.cfg` | holds (0) | 29,279 | - |
+| `bcastByz/bcastByz.cfg` | holds (0) | 14,424 | - |
+| `bcastByz/bcastByzNoBcast.cfg` | holds (0) | 45 | - |
+| `btree/MCbtree.cfg` | holds (0) | 374,727 | - |
 | `btree/kvstore.cfg` | holds (0) | 2,641 | - |
 | `byihive/VoucherCancel.cfg` | holds (0) | 4,199 | - |
 | `byihive/VoucherIssue.cfg` | holds (0) | 4,199 | - |
 | `byihive/VoucherLifeCycle.cfg` | holds (0) | 64 | - |
 | `byihive/VoucherRedeem.cfg` | holds (0) | 4,199 | - |
 | `byihive/VoucherTransfer.cfg` | holds (0) | 4,197 | - |
+| `byzpaxos/Consensus.cfg` | holds (0) | 4 | - |
+| `byzpaxos/VoteProof.cfg` | holds (0) | 6,962 | - |
 | `chang_roberts/MCChangRoberts.cfg` | holds (0) | 137 | - |
 | `dag-consensus/BlockDagTest.cfg` | holds (0) | 0 | - |
 | `dag-consensus/TLCSailfish1.cfg` | holds (0) | 109,604 | - |
 | `echo/MCEcho.cfg` | holds (0) | 75 | - |
+| `ewd426/TokenRing.cfg` | holds (0) | 46,656 | - |
+| `ewd840/EWD840.cfg` | holds (0) | 302 | - |
 | `ewd840/SyncTerminationDetection.cfg` | holds (0) | 129 | - |
 | `ewd998/AsyncTerminationDetection.cfg` | holds (0) | 4,097 | - |
+| `ewd998/EWD998PCal.cfg` | holds (0) | 321,370 | - |
 | `glowingRaccoon/clean.cfg` | holds (0) | 63 | - |
 | `glowingRaccoon/product.cfg` | holds (0) | 305 | - |
 | `glowingRaccoon/stages.cfg` | holds (0) | 83 | - |
 | `lamport_mutex/MCLamportMutex.cfg` | holds (0) | 724,274 | - |
+| `locks_auxiliary_vars/Lock.cfg` | holds (0) | 12 | - |
+| `locks_auxiliary_vars/LockHS.cfg` | holds (0) | 28 | - |
+| `locks_auxiliary_vars/Peterson.cfg` | holds (0) | 42 | - |
 | `nbacc_ray97/nbacc_ray97.cfg` | holds (0) | 3,016 | - |
 | `nbacg_guer01/nbacg_guer01.cfg` | holds (0) | 24,922 | - |
 | `spanning/MC_spanning.cfg` | safety (12) | 5 | 3 |
+| `sums_even/MC_sums_even.cfg` | holds (0) | 0 | - |
+| `tcp/MCtcp.cfg` | holds (0) | 1,182 | - |
 | `tower_of_hanoi/Hanoi.toolbox/Model_1/MC.cfg` | safety (12) | 233 | 32 |
 | `transaction_commit/2PCwithBTM.cfg` | holds (0) | 1,245 | - |
 | `transaction_commit/TCommit.cfg` | holds (0) | 34 | - |
@@ -225,53 +344,21 @@ median of 7 interleaved runs per side, range in brackets.
 
 ## The refused models
 
-| Model | Refused for | TLC 1.7.4 exit |
+| Model | Refused for | TLC 1.8.0 with the library, exit |
 |---|---|---:|
-| `Bakery-Boulangerie/MCBakery.cfg` | the module TLAPS | 150 |
-| `DieHard/MCDieHardest.cfg` | TLCGet; a TLC register; the module FiniteSetsExt, from the TLA+ CommunityModules; the module Functions, from the TLA+ CommunityModules | 150 |
-| `DiningPhilosophers/DiningPhilosophers_anim.cfg` | TLCGet; the configuration keyword ALIAS; the module SVG, from the TLA+ CommunityModules | 255 |
-| `FiniteMonotonic/MCCRDT.cfg` | TLCGet; the module FiniteSetsExt, from the TLA+ CommunityModules | 150 |
-| `FiniteMonotonic/MCDistributedReplicatedLog.cfg` | the module FiniteSetsExt, from the TLA+ CommunityModules; the module SequencesExt, from the TLA+ CommunityModules | 150 |
-| `FiniteMonotonic/MCReplicatedLog.cfg` | TLCGet; the module FiniteSetsExt, from the TLA+ CommunityModules | 150 |
-| `LearnProofs/MCFindHighest.cfg` | the module TLAPS | 150 |
-| `LoopInvariance/MCBinarySearch.cfg` | the module TLAPS | 150 |
-| `LoopInvariance/MCQuicksort.cfg` | the module FiniteSetTheorems; the module SequenceTheorems; the module TLAPS | 150 |
-| `MisraReachability/MCReachabilityTestAllGraphs.cfg` | the module NaturalsInduction; the module TLAPS; the operator RandomElement | 150 |
-| `MisraReachability/MCReachabilityTestRandomGraphs.cfg` | the module NaturalsInduction; the module TLAPS; the operator RandomElement | 150 |
-| `Paxos/MCConsensus.cfg` | the module FiniteSetTheorems; the module TLAPS | 150 |
-| `Paxos/MCPaxos.cfg` | the module FiniteSetTheorems; the module TLAPS | 150 |
-| `Paxos/MCVoting.cfg` | the module FiniteSetTheorems; the module TLAPS | 150 |
-| `PaxosHowToWinATuringAward/MCConsensus.cfg` | the module FiniteSetTheorems; the module TLAPS | 150 |
-| `PaxosHowToWinATuringAward/MCPaxosTiny.cfg` | the module FiniteSetTheorems; the module TLAPS | 150 |
-| `PaxosHowToWinATuringAward/MCVoting.cfg` | the module FiniteSetTheorems; the module TLAPS | 150 |
-| `SDP_Verification/SDP_Attack_New_Solution_Spec/MC.cfg` | the module Bitwise, from the TLA+ CommunityModules; the module Functions, from the TLA+ CommunityModules | 150 |
-| `SDP_Verification/SDP_Attack_Spec/MC.cfg` | the module Bitwise, from the TLA+ CommunityModules; the module Functions, from the TLA+ CommunityModules | 150 |
-| `SlidingPuzzles/SlidingPuzzles_anim.cfg` | TLCGet; the configuration keyword ALIAS; the module SVG, from the TLA+ CommunityModules; the module SequencesExt, from the TLA+ CommunityModules | 150 |
+| `DieHard/MCDieHardest.cfg` | a TLC register; TLCGet; TLCGet("level") | 12 |
+| `DiningPhilosophers/DiningPhilosophers_anim.cfg` | the ALIAS AnimAlias; the module SVG, from the TLA+ CommunityModules; TLCGet("level") | 0 |
+| `FiniteMonotonic/MCCRDT.cfg` | TLCGet | 10 |
+| `FiniteMonotonic/MCDistributedReplicatedLog.cfg` | the configuration keyword VIEW with a PROPERTY; the operator LongestCommonPrefix of the module SequencesExt | 13 |
+| `FiniteMonotonic/MCReplicatedLog.cfg` | TLCGet | 10 |
+| `MisraReachability/MCReachabilityTestAllGraphs.cfg` | the operator RandomElement | 0 |
+| `MisraReachability/MCReachabilityTestRandomGraphs.cfg` | the operator RandomElement | 0 |
+| `SlidingPuzzles/SlidingPuzzles_anim.cfg` | the ALIAS AnimAlias; the module SVG, from the TLA+ CommunityModules; the operator SetToSeq of the module SequencesExt; TLCGet("level") | 12 |
 | `SpanningTree/SpanTreeRandom.cfg` | the operator RandomElement | 0 |
 | `SpanningTree/SpanTreeTest4Nodes.cfg` | the module Randomization | 0 |
-| `TLC/TestGraphs.cfg` | the module IOUtils, from the TLA+ CommunityModules | 150 |
-| `TeachingConcurrency/Simple.cfg` | the module TLAPS | 150 |
-| `TeachingConcurrency/SimpleRegular.cfg` | the module TLAPS | 150 |
-| `TwoPhase/MCTwoPhase.cfg` | the module TLAPS | 150 |
-| `YoYo/MCYoYoNoPruning.cfg` | the module UndirectedGraphs, from the TLA+ CommunityModules | 150 |
-| `YoYo/MCYoYoPruning.cfg` | the module UndirectedGraphs, from the TLA+ CommunityModules | 150 |
-| `YoYo/YoYoAllGraphs.cfg` | the module UndirectedGraphs, from the TLA+ CommunityModules | 150 |
-| `barriers/Barriers.cfg` | the module FiniteSetTheorems; the module TLAPS | 150 |
-| `bcastByz/bcastByz.cfg` | the module FiniteSetTheorems; the module FunctionTheorems; the module Functions, from the TLA+ CommunityModules; the module NaturalsInduction; the module SequenceTheorems; the module TLAPS | 150 |
-| `bcastByz/bcastByzNoBcast.cfg` | the module FiniteSetTheorems; the module FunctionTheorems; the module Functions, from the TLA+ CommunityModules; the module NaturalsInduction; the module SequenceTheorems; the module TLAPS | 150 |
-| `braf/BufferedRandomAccessFile.cfg` | a module after the end of the first; the configuration keyword ALIAS | 255 |
-| `btree/MCbtree.cfg` | the module Relation | 150 |
-| `byzpaxos/Consensus.cfg` | the module FiniteSetTheorems; the module TLAPS | 150 |
-| `byzpaxos/VoteProof.cfg` | the module FiniteSetTheorems; the module NaturalsInduction; the module TLAPS; the module WellFoundedInduction | 150 |
-| `ewd426/TokenRing.cfg` | the configuration keyword ALIAS | 151 |
-| `ewd840/EWD840.cfg` | the module TLAPS | 150 |
-| `ewd840/EWD840_json.cfg` | TLCSet; the module Json, from the TLA+ CommunityModules; the module TLAPS; the module TLCExt | 150 |
-| `ewd998/EWD998ChanID.cfg` | the module Functions, from the TLA+ CommunityModules; the module SequencesExt, from the TLA+ CommunityModules; the module TLAPS; the number 1.3; the number 10.1; the number 2.3 | 150 |
-| `ewd998/EWD998ChanTrace.cfg` | TLCGet; the configuration keyword ALIAS; the configuration keyword POSTCONDITION; the module Functions, from the TLA+ CommunityModules; the module IOUtils, from the TLA+ CommunityModules; the module Json, from the TLA+ CommunityModules; the module SequencesExt, from the TLA+ CommunityModules; the module TLAPS; the module VectorClocks, from the TLA+ CommunityModules; the number 1.3; the number 10.1; the number 2.3; the number 2.8 | 150 |
-| `ewd998/EWD998PCal.cfg` | the configuration keyword ALIAS; the module BagsExt, from the TLA+ CommunityModules; the module Functions, from the TLA+ CommunityModules; the module TLAPS; the number 1.3; the number 10.1; the number 2.3 | 150 |
-| `locks_auxiliary_vars/Lock.cfg` | the module TLAPS | 150 |
-| `locks_auxiliary_vars/LockHS.cfg` | the module NaturalsInduction; the module TLAPS | 150 |
-| `locks_auxiliary_vars/Peterson.cfg` | the module TLAPS | 150 |
-| `sums_even/MC_sums_even.cfg` | the module TLAPS | 150 |
-| `tcp/MCtcp.cfg` | the module SequencesExt, from the TLA+ CommunityModules | 150 |
-| `tower_of_hanoi/Hanoi_anim.cfg` | TLCGet; the configuration keyword ALIAS; the module SVG, from the TLA+ CommunityModules | 255 |
+| `TLC/TestGraphs.cfg` | the module IOUtils, from the TLA+ CommunityModules | 0 |
+| `braf/BufferedRandomAccessFile.cfg` | a module after the end of the first; the module Common; the module RandomAccessFile | 0 |
+| `ewd840/EWD840_json.cfg` | the module Json, from the TLA+ CommunityModules; the module TLCExt; TLCSet | 0 |
+| `ewd998/EWD998ChanID.cfg` | the configuration keyword VIEW with a PROPERTY | 0 |
+| `ewd998/EWD998ChanTrace.cfg` | the configuration keyword POSTCONDITION; the module IOUtils, from the TLA+ CommunityModules; the module Json, from the TLA+ CommunityModules; the module VectorClocks, from the TLA+ CommunityModules; TLCGet; TLCGet("level") | 10 |
+| `tower_of_hanoi/Hanoi_anim.cfg` | the ALIAS AnimAlias; the module SVG, from the TLA+ CommunityModules; TLCGet("level") | 12 |

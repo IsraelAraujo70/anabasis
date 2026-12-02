@@ -40,11 +40,20 @@ same answers as TLC and a faster CI.
   counterexample length as TLC on the corpus and on a pinned set of public
   specs, refuses an unsupported construct by name (never a wrong verdict),
   maps TLC's exit codes, and the README shows how to replace TLC in CI.
-  In review: the same as TLC 1.7.4 on all 130 corpus models and on 101 of
-  149 small tlaplus/Examples models, the other 48 refused by name
-  ([tla-parity.md](tla-parity.md)).
-- [#153][#153]: run what `tla` refuses today (TLAPS, CommunityModules,
-  `ALIAS`), each once a parity run against TLC with it agrees.
+  Merged (PR #154): the same as TLC 1.7.4 on all 130 corpus models and on
+  101 of 149 small tlaplus/Examples models, the other 48 refused by name.
+- [#153][#153]: run what `tla` refused (TLAPS, CommunityModules, `ALIAS`),
+  each once a parity run against TLC with it agrees. In review: 133 of the
+  149 models the same as TLC (was 101), 16 refused, 0 different. The TLAPS
+  library and nine CommunityModules modules are embedded; of the operators
+  the checker replaces with native code, the 10 compared with TLC run and
+  the other 38 are refused by name; `ALIAS` runs as on TLC 1.8.0 when it is
+  a record written in the spec. Kept refused because TLC answers
+  differently: `POSTCONDITION`, `TLCGet("level")` (TLC 1.7.4 and 1.8.0
+  disagree), `TLCGet("config")`. Four answers of #145 that differed from
+  TLC are now refused: a `VIEW` with a `PROPERTY`, a theorem named in the
+  configuration, `TLCGet` in an indented definition, a file named like a
+  standard module next to the spec ([tla-parity.md](tla-parity.md)).
 - [#141][#141]: `watch` leaks each parsed model; a long-running process
   must not.
 - [#143][#143]: havoc-step events repeat a full trace at every havoc place.

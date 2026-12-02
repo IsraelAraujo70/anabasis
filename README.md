@@ -388,11 +388,26 @@ define, 255 a configuration that cannot be read or parsed. A job that
 checks TLC's status needs no change. Other errors (an expression TLC cannot
 evaluate, say) exit non-zero, but not always with the status TLC uses.
 
-On the [pinned public specs](docs/tla-parity.md) and on every model the
-corpus generates it gives the same verdict, the same number of distinct
-states and the same counterexample length as TLC. What it cannot promise
-that for, it refuses by name with status 255 before checking, never with a
-verdict:
+On the [pinned public specs](docs/tla-parity.md) (133 of 149 models, the
+other 16 refused) and on every model the corpus generates it gives the same
+verdict, the same number of distinct states and the same counterexample
+length as TLC. It answers as TLC 1.7.4, and for what TLC 1.7.4 does not run
+(the library modules below, `ALIAS`) as TLC 1.8.0 with the TLA+
+CommunityModules and the TLAPS library on its classpath.
+
+It runs specs that extend the TLAPS library (`TLAPS`, `NaturalsInduction`,
+`WellFoundedInduction`, `FiniteSetTheorems`, `SequenceTheorems`; proofs are
+skipped, as by TLC) and these CommunityModules modules, which it embeds:
+`Functions`, `Folds`, `FiniteSetsExt`, `SequencesExt`, `UndirectedGraphs`,
+`Bitwise`, `BagsExt`, `Relation`, `FunctionTheorems`. Their operators
+written in plain TLA+ all run; of the ones the checker replaces with native
+code, the ones compared with TLC run (`Range`, `Max`, `Min`, `IsPrefix`,
+`&`, `^^`, ...) and the others are refused by name
+([the list](docs/tla-parity.md#the-library-modules)). An `ALIAS` runs when
+it is a record written in the spec.
+
+What it cannot promise TLC's answer for, it refuses by name with status 255
+before checking, never with a verdict:
 
 - a TLC option other than the ones above (and those without effect:
   `-cleanup`, `-nowarning`, `-noTE`, `-noTEBin`, `-noGenerateSpecTE`,
@@ -400,20 +415,26 @@ verdict:
 - what TLC 1.7.4 does not run and the checker does: `TLCExt`, `Reals`,
   decimals and integers past 2^31 - 1, Unicode operators, a module written
   after the first one's `====`, a file that is not UTF-8, the configuration
-  keywords `ALIAS`, `POSTCONDITION`, `_PERIODIC`, `_POSSIBLE` and
-  `_RL_REWARD`;
+  keywords `_PERIODIC`, `_POSSIBLE` and `_RL_REWARD`;
+- what TLC answers differently from the checker, or differently from one
+  version to the next: `POSTCONDITION`, `TLCGet("level")`,
+  `TLCGet("config")`, a `VIEW` together with a `PROPERTY`, a theorem named
+  in the configuration, an `ALIAS` that is not a record written in the
+  spec;
 - what changes TLC's answer from run to run, or the counterexample it can
   rebuild: `RandomElement`, `JavaTime`, `Randomization`, and `TLCGet` or
   `TLCSet` anywhere but `TLCGet("distinct")` in an invariant and integer
   registers in an `ASSUME` or an action constraint;
-- a module of the TLA+ CommunityModules (`SequencesExt`, `Functions`, ...),
-  whose operators the checker replaces with code not compared with TLC, and
-  any module that is neither standard nor a `.tla` file next to the spec
-  (`TLAPS` among them).
+- a library operator the checker replaces with code not compared with TLC
+  (`SetToSeq`, `FoldSet`, `IsInjective`, ...), the CommunityModules modules
+  it does not embed (`SVG`, `IOUtils`, `Json`, ...), a file next to the spec
+  named like a standard module, or like an embedded module with native code
+  when it is not that module, and any module that is neither standard,
+  embedded, nor a `.tla` file next to the spec.
 
 ```text
 $ anabasis tla Spec.tla -config Spec.cfg
-Error: unsupported: the module SequencesExt (Spec.tla:3), from the TLA+ CommunityModules: the checker replaces its operators with code not compared with TLC
+Error: unsupported: the operator SetToSeq of the module SequencesExt (Spec.tla:9): the checker replaces it with code not compared with TLC
 anabasis tla stops here instead of giving a verdict that could differ from TLC's.
 ```
 
@@ -468,7 +489,10 @@ cargo build && cd corpus && docker compose up -d --wait && pnpm install && pnpm 
 ```
 
 With `ANABASIS_TLC_JAR` set, `cargo test` also runs every model on TLC and
-checks that both checkers agree; CI requires it.
+checks that both checkers agree; with `ANABASIS_TLC_LIBRARY` set (the
+classpath of TLC 1.8.0 with the CommunityModules jar and the TLAPS library)
+it also compares what `anabasis tla` runs of those. CI requires both;
+`.github/scripts/tla-parity-refs.sh` downloads them by checksum.
 
 Contributing, the test rules and how a new pattern enters: [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
