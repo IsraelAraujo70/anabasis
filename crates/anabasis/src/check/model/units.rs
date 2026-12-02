@@ -191,21 +191,15 @@ pub(super) fn proc_ints(proc: &Proc, out: &mut Vec<i64>) {
             _ => {}
         }
     }
-    fn cond(c: &PCond, push: &mut dyn FnMut(&NExpr)) {
-        match c {
-            PCond::Cmp { left, right, .. } => {
-                push(left);
-                push(right);
-            }
-            PCond::Not(c) => cond(c, push),
-            PCond::And(cs) | PCond::Or(cs) => cs.iter().for_each(|c| cond(c, push)),
-            _ => {}
-        }
-    }
     for a in &proc.actions {
         for m in &a.micro {
-            if let Micro::Branch { cond: c, .. } = m {
-                cond(c, &mut push);
+            if let Micro::Branch { cond, .. } = m {
+                cond.visit(&mut |c| {
+                    if let PCond::Cmp { left, right, .. } = c {
+                        push(left);
+                        push(right);
+                    }
+                });
             }
         }
     }

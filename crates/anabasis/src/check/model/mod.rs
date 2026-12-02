@@ -753,9 +753,17 @@ pub enum PCond {
 }
 
 impl PCond {
-    pub fn fields(&self, out: &mut BTreeSet<String>) {
+    /// Visits every leaf condition in left-to-right order.
+    pub(super) fn visit(&self, visit: &mut impl FnMut(&PCond)) {
         match self {
-            PCond::Opaque => {}
+            PCond::Not(c) => c.visit(visit),
+            PCond::And(cs) | PCond::Or(cs) => cs.iter().for_each(|c| c.visit(visit)),
+            other => visit(other),
+        }
+    }
+
+    pub fn fields(&self, out: &mut BTreeSet<String>) {
+        self.visit(&mut |c| match c {
             PCond::Status { field, .. } | PCond::Matched(field) | PCond::Outcome { field, .. } => {
                 out.insert(field.clone());
             }
@@ -767,9 +775,8 @@ impl PCond {
                 out.insert(hit.clone());
                 out.insert(level.clone());
             }
-            PCond::Not(c) => c.fields(out),
-            PCond::And(cs) | PCond::Or(cs) => cs.iter().for_each(|c| c.fields(out)),
-        }
+            _ => {}
+        });
     }
 }
 
