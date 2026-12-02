@@ -60,7 +60,7 @@ cannot be told from the syntax and the schema is not mutated.
 |---|---|---|---|
 | `drop-status-guard` | `x.<model>.update` or `updateMany` whose argument is an object literal with `data` and a `where` object literal that has a `status` property | the `status` property is removed from the `where` | `20-order-cas-webhook`, `124-payment-logged-cas` (the same text) |
 | `relax-conditional-update` | the same calls; each `where` property that is a field of the model, is not `status` and is not `@id` or `@unique` (a number tested, a fencing token, a filter on a related row) | that one property is removed from the `where` | `33-job-queue-paused`, `34-job-claim-parent-filter` (the same text); `09-wallet-close-deposit`, `08-stock-oversell` (the same race) |
-| `drop-row-lock` | a statement that is only `await x.$queryRaw` or `$executeRaw` with a template whose text holds `FOR UPDATE` or `pg_advisory_xact_lock` | the statement is removed | `31-transfer-lock-parent` (the same text); `02-order-ship-cancel`, `22-order-uuidv7` (one mutant per lock, the twin drops both) |
+| `drop-row-lock` | a statement that is only `await x.$queryRaw` or `$executeRaw` with a template that is a `SELECT` holding `FOR UPDATE` or `pg_advisory_xact_lock` | the statement is removed | `31-transfer-lock-parent` (the same text); `02-order-ship-cancel`, `22-order-uuidv7` (one mutant per lock, the twin drops both) |
 | `unwrap-transaction` | `client.$transaction(callback)` or `client.$transaction(callback, options)` with the callback written in place (an arrow or a function expression with at most one parameter) | the callback is called at once with the plain client, `(callback)(client)`: its statements commit one by one | `41-payment-failed-refunded` (the same two autocommit writes) |
 
 Rules common to the four:
@@ -80,7 +80,13 @@ Rules common to the four:
   only what follows on that last line. A callee written over several lines
   is not a site (a `return` followed by a line break would return nothing).
 - `drop-row-lock` removes only a whole statement: a lock whose result is
-  used is not a site.
+  used is not a site, and neither is a lock taken inside a statement that
+  also writes (a `WITH ... FOR UPDATE` before an `UPDATE`).
+- Code written without semicolons: a site exists only where the mutant
+  cannot join two statements. An unwrapped call starts with `(`, so what
+  comes before it must be an operator, a bracket, a `;` or a keyword such
+  as `return` or `await`; a lock is removed only when the statement before
+  it ends with `;` or what follows cannot continue an expression.
 - Two operators never give the same mutant: `drop-status-guard` takes only
   `status`, `relax-conditional-update` never takes it.
 
@@ -122,12 +128,12 @@ apart from a change that makes no difference.
 
 | Status | When | Counts as |
 |---|---|---|
-| `killed` | a promise has a finding the original does not have | detected |
+| `killed` | a promise has a finding the original does not have, at code the extractor follows | detected |
 | `survived` | at least one model changed, every changed model was checked, and no finding is new | undetected: a gap in the promises (or a change that makes no difference, which only a person can tell) |
 | `not_covered` | no model changed | undetected: a gap in the mapping, no promise reads this code |
-| `not_modeled` | the mutant has a not-covered entry of the extractor, or a call not followed, that the original does not have | no verdict |
+| `not_modeled` | the mutant has a not-covered entry of the extractor, or a call not followed, that the original does not have; or its only new findings sit at code the extractor does not follow | no verdict |
 | `invalid` | the mutated file does not parse, or the project no longer extracts | no verdict |
-| `unknown` | a changed model went over its budget, the checker gave an error, or the model the mutant may be in was already over its budget on the original | no verdict |
+| `unknown` | a model the mutant changed went over its budget, on the mutant or already on the original; the checker gave an error; or, with `--entity`, the mutant changes the IR but none of the selected models | no verdict |
 
 The order matters, and each rule is there against a wrong `killed`:
 
@@ -139,7 +145,18 @@ The order matters, and each rule is there against a wrong `killed`:
   the parser.
 - A model over its budget has no verdict. It is `unknown`, never
   `survived`, and never a pass, as in `check`.
-- A finding the original already had kills nothing.
+- A finding the original already had kills nothing. Names are counted: a
+  second finding with a name the original has once is new, as for the
+  baseline.
+- A model over its budget on the original takes the verdict of the mutants
+  that change it, and of no other: which models a mutant changed is known
+  exactly, whether or not they were checked.
+- `--entity` builds only the selected models, so it cannot say that no
+  model reads a mutant: one that changes the IR and none of the selected
+  models has no verdict. A survivor there survived the selected models,
+  and the report says so next to the score.
+- A kill, like a finding of `check`, is a kill in the model: it may rest
+  on behaviours only the model has.
 
 ```text
 score          = killed / (killed + survived + not_covered)
@@ -161,7 +178,7 @@ $ anabasis mutate corpus/cases/09-wallet-close-deposit/fixed
 Mutants: 6 (4 killed, 2 survived, 0 not covered; no verdict: 0 not modeled, 0 invalid, 0 unknown)
 Score: 66.7% (4 of 6); of the covered ones 66.7% (4 of 6)
 
-Survived: every promise still holds with the mutation in place
+Survived: every promise checked still holds with the mutation in place
   src/wallets/wallets.service.ts:32:20  drop-status-guard
     removes `status: WalletStatus.ACTIVE` from the `where` of wallet.updateMany
     checked on: Wallet, Wallet: balance-never-negative, Wallet: closed-wallet-is-empty
@@ -184,9 +201,11 @@ Killed
     noticed by: closed-wallet-is-empty (Wallet)
 ```
 
-Sections come in this order, each only when it has a mutant: Survived, Not
-covered, Not modeled, Invalid, Unknown, Killed. Every mutant is in exactly
-one; a mutant with no verdict has a `why:` line, and notes come last. Both
+Notes (`note:`) come right after the score: they say what the score is
+of (`--entity`, `--operator`, a model over its budget). Sections come in
+this order, each only when it has a mutant: Survived, Not covered, Not
+modeled, Invalid, Unknown, Killed. Every mutant is in exactly one; a
+mutant with no verdict has a `why:` line. Both
 survivors here make no difference: a withdrawal of a positive amount never
 matches a closed wallet, which is empty, and `close` is one read and one
 conditional write, which no transaction makes safer
@@ -294,16 +313,22 @@ The 13 survivors, each read by hand:
 - **One is a false pass of `check`**, which this run found
   ([#162][#162]): `34-job-claim-parent-filter`. Without the transaction,
   the write that stamps the queue lets go of the queue's row when its
-  statement ends, and a pause can commit between it and the claim. The
-  model takes that write as a row lock and keeps the lock outside a
+  statement ends, so a pause can mark the queue and list its jobs, not yet
+  committed, while the claim reads the queue as ACTIVE and starts the job.
+  The model takes that write as a row lock and keeps the lock outside a
   transaction, so the promise still holds there. The survivor is real: the
   mutant is a bug, and nothing notices it.
 
 The 8 not covered: six conditions on a date or a foreign key that no
-promise names (`04`, `06`, `07` twice, and the `queueId` next to a unique
-`id` in `33` and `34`, which makes no difference), and in `07` a status
-guard and a transaction around a write that changes only the period's end,
-a field no promise names, so the write is in no model.
+promise names (`04`, `06`, `07` twice, and the `queueId` next to the `id`
+of `finish` in `33` and `34`), and in `07` a status guard and a
+transaction around a write that changes only the period's end, a field no
+promise names, so the write is in no model. Not all are harmless: without
+the `queueId`, `finish` of `33` ends a job of another queue and takes one
+off the count of the queue in the request, which can then pause with a job
+running. That is a gap, in the promise (it speaks of the count, not of the
+jobs) and in the model, which does not read the foreign key; in `34` the
+same removal only accepts the wrong queue in the request.
 
 The 19 not modeled are all `unwrap-transaction`. In 15 the transaction
 took a `FOR UPDATE` or an advisory lock; on the plain client that lock is

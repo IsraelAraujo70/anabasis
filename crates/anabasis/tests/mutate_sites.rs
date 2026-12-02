@@ -668,6 +668,43 @@ fn fixture_lock_inside_a_statement_that_writes_is_not_a_site() {
 }
 
 #[test]
+fn fixture_unwrap_after_a_line_with_no_semicolon_is_not_a_site() {
+    // `findUnique({...})` then `(async ...)(prisma)` would be one call.
+    let (_, mutants) = fixture_mutants_in("src/nosemi.ts", "unwrapAfterALineWithNoSemicolon");
+    assert!(mutants.is_empty(), "{mutants:#?}");
+}
+
+#[test]
+fn fixture_unwrap_after_await_is_a_site_without_semicolons() {
+    let (src, mutants) = fixture_mutants_in("src/nosemi.ts", "unwrapAfterAwaitWithNoSemicolon");
+    assert_eq!(mutants.len(), 1, "{mutants:#?}");
+    assert_eq!(mutants[0].operator, Operator::UnwrapTransaction);
+    let mutated = mutants[0].apply(&src);
+    let one_line = mutated.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        one_line.contains("await (async (tx: TransactionClient) => {"),
+        "{mutated}"
+    );
+}
+
+#[test]
+fn fixture_lock_that_keeps_its_neighbours_apart_is_not_a_site() {
+    // Without the lock's `;`, `findUnique` then `(globalThis ...)` is a call.
+    let (_, mutants) = fixture_mutants_in(
+        "src/nosemi.ts",
+        "lockBetweenALineWithNoSemicolonAndAParenthesis",
+    );
+    assert!(mutants.is_empty(), "{mutants:#?}");
+}
+
+#[test]
+fn fixture_lock_between_lines_with_no_semicolon_is_a_site() {
+    let (_, mutants) = fixture_mutants_in("src/nosemi.ts", "lockBetweenLinesWithNoSemicolon");
+    assert_eq!(mutants.len(), 1, "{mutants:#?}");
+    assert_eq!(mutants[0].operator, Operator::DropRowLock);
+}
+
+#[test]
 fn fixture_unwrap_arrow_transaction() {
     let (src, mutants) = fixture_mutants_in("src/transactions.ts", "unwrapArrowTransaction");
     assert_eq!(mutants.len(), 1, "{mutants:#?}");
@@ -756,6 +793,11 @@ fn fixture_output_order_is_by_file_then_offset_then_operator() {
     files.dedup();
     assert_eq!(
         files,
-        vec!["src/locks.ts", "src/transactions.ts", "src/writes.ts"]
+        vec![
+            "src/locks.ts",
+            "src/nosemi.ts",
+            "src/transactions.ts",
+            "src/writes.ts"
+        ]
     );
 }

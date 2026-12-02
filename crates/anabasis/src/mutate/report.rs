@@ -39,8 +39,9 @@ pub(super) fn score(outcomes: &[Outcome]) -> Score {
     }
 }
 
-/// The report for people: the counts, the score, then every mutant under
-/// its status, the undetected ones first.
+/// The report for people: the counts, the score, the notes that say what
+/// the score is of, then every mutant under its status, the undetected ones
+/// first.
 pub fn render(report: &Report) -> String {
     let mut out = String::new();
     let s = &report.score;
@@ -58,10 +59,15 @@ pub fn render(report: &Report) -> String {
         format_ratio(s.covered_score, s.killed, covered)
     );
 
+    // What the score is of comes with it, not after the list of mutants.
+    for note in &report.notes {
+        let _ = writeln!(out, "note: {note}");
+    }
+
     let sections = [
         (
             Status::Survived,
-            "Survived: every promise still holds with the mutation in place",
+            "Survived: every promise checked still holds with the mutation in place",
         ),
         (
             Status::NotCovered,
@@ -113,13 +119,6 @@ pub fn render(report: &Report) -> String {
                 }
                 Status::NotCovered => {}
             }
-        }
-    }
-
-    if !report.notes.is_empty() {
-        out.push('\n');
-        for note in &report.notes {
-            let _ = writeln!(out, "note: {note}");
         }
     }
 
@@ -219,7 +218,7 @@ mod tests {
 
     #[test]
     fn zero_denominators_give_none_and_na() {
-        let empty = report_of(Vec::new(), vec!["no mutation site was found".into()]);
+        let empty = report_of(Vec::new(), vec!["no mutant to check".into()]);
         assert_eq!(empty.score.score, None);
         assert_eq!(empty.score.covered_score, None);
         let text = render(&empty);
@@ -227,7 +226,7 @@ mod tests {
             text.contains("Score: n/a; of the covered ones n/a"),
             "{text}"
         );
-        assert!(text.contains("note: no mutation site was found"), "{text}");
+        assert!(text.contains("note: no mutant to check"), "{text}");
 
         // Only no-verdict mutants: both denominators are still 0.
         let no_verdict = report_of(
@@ -280,14 +279,15 @@ mod tests {
             "{text}"
         );
 
+        // The note comes with the score, before any mutant.
         let headings = [
+            "\nnote: a final note\n",
             "\nSurvived:",
             "\nNot covered:",
             "\nNot modeled:",
             "\nInvalid:",
             "\nUnknown:",
             "\nKilled\n",
-            "\nnote: a final note\n",
         ];
         let mut prev = 0;
         for h in headings {

@@ -251,6 +251,12 @@ fn find_drop_row_lock(
     if !is_lock_template(&tagged.quasi) {
         return None;
     }
+    // In code written without semicolons the statement may be all that
+    // keeps its neighbours apart.
+    let (start, end) = (stmt.span.start as usize, stmt.span.end as usize);
+    if !neighbours_stay_apart(file.text, start, end, &file.program.comments) {
+        return None;
+    }
 
     let tpl_span = tagged.quasi.span;
     let inner = file
@@ -317,6 +323,11 @@ fn find_unwrap_transaction(
     // by a line break once the callee is blanked.
     let prefix = &file.text[callee_start..open_paren];
     if prefix.contains('\n') || prefix.contains('\r') {
+        return None;
+    }
+    // The mutant starts with `(` where the callee was: after a line with no
+    // semicolon that would call what the line ends with.
+    if !parenthesis_starts_an_expression(file.text, callee_start, &file.program.comments) {
         return None;
     }
 
@@ -429,6 +440,108 @@ fn collapse_ascii_ws(text: &str) -> String {
         }
     }
     out
+}
+
+/// The last byte before `at` that is neither whitespace nor in a comment.
+fn significant_before(source: &str, at: usize, comments: &[Comment]) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut i = at;
+    while i > 0 {
+        let idx = comments.partition_point(|c| (c.span.end as usize) < i);
+        if let Some(c) = comments.get(idx)
+            && (c.span.start as usize) < i
+            && i <= c.span.end as usize
+        {
+            i = c.span.start as usize;
+            continue;
+        }
+        if !bytes[i - 1].is_ascii_whitespace() {
+            return Some(i - 1);
+        }
+        i -= 1;
+    }
+    None
+}
+
+/// The first byte at or after `at` that is neither whitespace nor in a
+/// comment.
+fn significant_after(source: &str, at: usize, comments: &[Comment]) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut i = at;
+    while i < bytes.len() {
+        let idx = comments.partition_point(|c| (c.span.end as usize) <= i);
+        if let Some(c) = comments.get(idx)
+            && (c.span.start as usize) <= i
+        {
+            i = c.span.end as usize;
+            continue;
+        }
+        if !bytes[i].is_ascii_whitespace() {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The identifier or keyword that ends at byte `last`, inclusive.
+fn word_ending_at(source: &str, last: usize) -> &str {
+    let bytes = source.as_bytes();
+    let mut start = last + 1;
+    while start > 0 && (is_ident_byte(bytes[start - 1]) || bytes[start - 1] == b'$') {
+        start -= 1;
+    }
+    &source[start..=last]
+}
+
+/// Whether a `(` written at `at` opens an expression of its own, whatever
+/// the line breaks: what comes before it is an operator, an opening bracket,
+/// a `;`, or a keyword that takes an expression. After anything else (a
+/// name, a `)`, a `}`, a literal) it would be read as a call of it.
+fn parenthesis_starts_an_expression(source: &str, at: usize, comments: &[Comment]) -> bool {
+    let Some(last) = significant_before(source, at, comments) else {
+        return true;
+    };
+    let bytes = source.as_bytes();
+    match bytes[last] {
+        b';' | b'{' | b'(' | b'[' | b',' | b'=' | b':' | b'?' | b'&' | b'|' => true,
+        b'>' => last > 0 && bytes[last - 1] == b'=',
+        b if is_ident_byte(b) => matches!(
+            word_ending_at(source, last),
+            "return" | "await" | "yield" | "void" | "throw" | "case" | "else" | "do" | "typeof"
+        ),
+        _ => false,
+    }
+}
+
+/// Whether the statements around `start..end` stay two statements once it
+/// is blank: the one before ends with `;` (or a block opens there), or what
+/// follows cannot go on with the expression before it.
+fn neighbours_stay_apart(source: &str, start: usize, end: usize, comments: &[Comment]) -> bool {
+    let bytes = source.as_bytes();
+    let closed_before =
+        significant_before(source, start, comments).is_none_or(|i| matches!(bytes[i], b';' | b'{'));
+    if closed_before {
+        return true;
+    }
+    let Some(next) = significant_after(source, end, comments) else {
+        return true;
+    };
+    match bytes[next] {
+        b'}' | b';' | b'\'' | b'"' | b'@' => true,
+        b if b.is_ascii_digit() => true,
+        b if is_ident_byte(b) || b == b'$' => {
+            let mut stop = next;
+            while stop < bytes.len() && (is_ident_byte(bytes[stop]) || bytes[stop] == b'$') {
+                stop += 1;
+            }
+            !matches!(
+                &source[next..stop],
+                "in" | "instanceof" | "as" | "satisfies"
+            )
+        }
+        _ => false,
+    }
 }
 
 /// First occurrence of ASCII byte `needle` in `source[range]` outside any

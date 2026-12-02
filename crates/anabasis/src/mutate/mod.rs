@@ -224,10 +224,18 @@ pub fn generate(dir: &Path) -> Result<Vec<Mutant>, Error> {
 /// on the built-in checker.
 pub fn mutate_project(dir: &Path, options: &Options) -> Result<Report, Error> {
     let mut mutants = generate(dir)?;
+    let sites = mutants.len();
     if !options.operators.is_empty() {
         mutants.retain(|m| options.operators.contains(&m.operator));
     }
-    check_mutants(dir, options, mutants)
+    let left_out = sites - mutants.len();
+    let mut report = check_mutants(dir, options, mutants)?;
+    if left_out > 0 {
+        report.notes.push(format!(
+            "only the selected operators ran (--operator): {left_out} mutant(s) of the others were not made, and the score is of these operators alone"
+        ));
+    }
+    Ok(report)
 }
 
 /// Checks the promises of the project at `dir` on each of `mutants`

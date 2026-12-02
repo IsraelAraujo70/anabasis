@@ -9,23 +9,27 @@ use miette::Report as Error;
 
 use crate::baseline::{self, Entry};
 use crate::check::{self, Verdict};
-use crate::ir::Uncovered;
+use crate::ir::{Ir, Uncovered};
 
 use super::{Edit, Mutant, Original, Outcome, Report, Status, VERSION, report};
 
 /// What the unmutated original project had, against which every mutant is
 /// judged.
 struct OriginalState {
-    findings: BTreeSet<Entry>,
+    /// How many findings it has of each name ([`finding_name`]): a second
+    /// finding with a name it has once is new, as for the baseline.
+    findings: BTreeMap<Entry, usize>,
     too_large: BTreeSet<String>,
     uncovered: BTreeMap<(String, String), usize>,
     havoc_calls: usize,
+    /// Only the models of some entities are checked (`--entity`).
+    scoped: bool,
 }
 
 /// What running `check_since_of` on a mutant produced.
 struct Checked {
-    /// Slices that were checked (`Incremental::checked`).
-    checked: Vec<String>,
+    /// Slices that differ from the original's (`Incremental::changed`).
+    changed: Vec<String>,
     /// Slices that went over their budget in the mutant's report.
     too_large: BTreeSet<String>,
     /// Finding names in the mutant's report (`baseline::entries`).
@@ -41,6 +45,8 @@ enum Observed {
     Extracted {
         uncovered: Vec<Uncovered>,
         havoc_calls: usize,
+        /// The mutant's IR is the original's: no model at all can differ.
+        same_ir: bool,
         check: Option<Result<Checked, String>>,
     },
 }
@@ -69,16 +75,25 @@ pub(super) fn run(dir: &Path, entities: &[String], mutants: Vec<Mutant>) -> Resu
     let orig_entries = baseline::entries(&orig_inc.report, &[]);
     let orig_too_large = too_large_slices(&orig_inc.report);
     let orig_state = OriginalState {
-        findings: orig_entries.iter().map(finding_name).collect(),
+        findings: counted(orig_entries.iter().map(finding_name)),
         too_large: orig_too_large.iter().cloned().collect(),
         uncovered: uncovered_multiset(&original.ir.uncovered),
         havoc_calls: original.calls.havoc,
+        scoped: !entities.is_empty(),
     };
 
     // Mutants run one after the other: each check already uses the cores.
     let mut outcomes = Vec::with_capacity(mutants.len());
     for mutant in mutants {
-        let obs = observe(dir, &mutant, &opts, &orig_state, &orig_inc.baseline, &keep);
+        let obs = observe(
+            dir,
+            &mutant,
+            &opts,
+            &orig_state,
+            &original.ir,
+            &orig_inc.baseline,
+            &keep,
+        );
         let decision = decide(&orig_state, obs);
         outcomes.push(Outcome {
             id: mutant.id(),
@@ -91,14 +106,20 @@ pub(super) fn run(dir: &Path, entities: &[String], mutants: Vec<Mutant>) -> Resu
     }
 
     let mut notes = Vec::new();
+    if !entities.is_empty() {
+        notes.push(format!(
+            "only the models of {} were checked (--entity): a mutant that survives here may be noticed by a model left out, one that changes none of these models has no verdict, and the score is of these models alone",
+            entities.join(", ")
+        ));
+    }
     if !orig_too_large.is_empty() {
         notes.push(format!(
-            "on the original project, {} went over budget (`[check.budget]` in anabasis.toml): a mutant not killed elsewhere has no verdict (unknown); raise the budget or pass `--entity` to leave a model out",
+            "on the original project, {} went over budget (`[check.budget]` in anabasis.toml): a mutant that changes one of these models and is not killed elsewhere has no verdict (unknown); raise the budget, or pass `--entity` to leave a model out",
             orig_too_large.join(", ")
         ));
     }
     if outcomes.is_empty() {
-        notes.push("no mutation site was found: the score says nothing about the promises".into());
+        notes.push("no mutant to check: the score says nothing about the promises".into());
     }
 
     Ok(Report {
@@ -122,6 +143,7 @@ fn observe(
     mutant: &Mutant,
     opts: &check::Options,
     orig: &OriginalState,
+    orig_ir: &Ir,
     orig_baseline: &check::Baseline,
     keep: &dyn Fn(&str) -> bool,
 ) -> Observed {
@@ -144,6 +166,7 @@ fn observe(
         return Observed::Extracted {
             uncovered: loaded.ir.uncovered,
             havoc_calls: loaded.calls.havoc,
+            same_ir: false,
             check: None,
         };
     }
@@ -153,7 +176,7 @@ fn observe(
             let too_large = too_large_slices(&inc.report).into_iter().collect();
             let findings = baseline::entries(&inc.report, &[]);
             Ok(Checked {
-                checked: inc.checked,
+                changed: inc.changed,
                 too_large,
                 findings,
             })
@@ -161,6 +184,7 @@ fn observe(
         Err(e) => Err(e.to_string()),
     };
     Observed::Extracted {
+        same_ir: loaded.ir == *orig_ir,
         uncovered: loaded.ir.uncovered,
         havoc_calls: loaded.calls.havoc,
         check: Some(check),
@@ -170,75 +194,58 @@ fn observe(
 /// Pure status decision for one mutant from what was observed
 /// (`docs/stryker.md`, "Statuses and the score").
 ///
-/// Rule order prevents false `killed`:
-/// 1. load/extract error -> `invalid`
-/// 2. new not-covered entry or more havoc calls -> `not_modeled` (before `killed`)
+/// The order keeps a wrong `killed` out:
+/// 1. load, edit or extraction error -> `invalid`
+/// 2. a new not-covered entry or more calls not followed -> `not_modeled`
 /// 3. checker error -> `unknown`
-/// 4. new finding on a slice that finished on the original -> `killed`
-/// 5. a checked slice over budget (on the mutant or original) -> `unknown`
-/// 6. no slice covered -> `not_covered`
+/// 4. a new finding, in a model that finished on the original, at code the
+///    extractor follows -> `killed`; new findings only at code it does not
+///    follow -> `not_modeled`
+/// 5. a changed model over its budget, on the mutant or on the original ->
+///    `unknown`
+/// 6. no model changed -> `not_covered`; with `--entity`, when the IR
+///    changed, `unknown`: a model left out may read the code
 /// 7. otherwise -> `survived`
 fn decide(orig: &OriginalState, obs: Observed) -> Decision {
-    let (uncovered, havoc_calls, check) = match obs {
-        Observed::LoadErr(err) => {
-            return Decision {
-                status: Status::Invalid,
-                covered_by: Vec::new(),
-                killed_by: Vec::new(),
-                why: Some(first_line(&err)),
-            };
-        }
+    let no_verdict = |status, why: String| Decision {
+        status,
+        covered_by: Vec::new(),
+        killed_by: Vec::new(),
+        why: Some(why),
+    };
+    let (uncovered, havoc_calls, same_ir, check) = match obs {
+        Observed::LoadErr(err) => return no_verdict(Status::Invalid, first_line(&err)),
         Observed::Extracted {
             uncovered,
             havoc_calls,
+            same_ir,
             check,
-        } => (uncovered, havoc_calls, check),
+        } => (uncovered, havoc_calls, same_ir, check),
     };
-
     if let Some(why) = not_modeled_why(orig, &uncovered, havoc_calls) {
-        return Decision {
-            status: Status::NotModeled,
-            covered_by: Vec::new(),
-            killed_by: Vec::new(),
-            why: Some(why),
-        };
+        return no_verdict(Status::NotModeled, why);
     }
-
     let checked = match check {
         Some(Ok(checked)) => checked,
-        Some(Err(err)) => {
-            return Decision {
-                status: Status::Unknown,
-                covered_by: Vec::new(),
-                killed_by: Vec::new(),
-                why: Some(first_line(&err)),
-            };
-        }
-        None => {
-            return Decision {
-                status: Status::Unknown,
-                covered_by: Vec::new(),
-                killed_by: Vec::new(),
-                why: Some("checker did not run".into()),
-            };
-        }
+        Some(Err(err)) => return no_verdict(Status::Unknown, first_line(&err)),
+        None => return no_verdict(Status::Unknown, "checker did not run".into()),
     };
+    let covered_by = checked.changed;
 
-    let covered_by: Vec<String> = checked
-        .checked
-        .iter()
-        .filter(|k| !orig.too_large.contains(*k))
-        .cloned()
-        .collect();
-
-    let killed_by: Vec<Entry> = checked
-        .findings
-        .into_iter()
-        .filter(|e| {
-            !orig.findings.contains(&finding_name(e))
-                && !orig.too_large.contains(&entry_slice_key(e))
-        })
-        .collect();
+    // A finding is new when the original has fewer of its name. One in a
+    // model the original could not finish is not known to be new.
+    let mut left = orig.findings.clone();
+    let mut new = Vec::new();
+    for entry in checked.findings {
+        match left.get_mut(&finding_name(&entry)) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ if orig.too_large.contains(&entry_slice_key(&entry)) => {}
+            _ => new.push(entry),
+        }
+    }
+    // A finding at code the extractor does not follow is the model's
+    // "anything may happen" there, not a promise noticing the mutation.
+    let (opaque, killed_by): (Vec<Entry>, Vec<Entry>) = new.into_iter().partition(|e| e.opaque);
     if !killed_by.is_empty() {
         return Decision {
             status: Status::Killed,
@@ -247,28 +254,52 @@ fn decide(orig: &OriginalState, obs: Observed) -> Decision {
             why: None,
         };
     }
+    if !opaque.is_empty() {
+        let at: BTreeSet<String> = opaque
+            .iter()
+            .map(|e| {
+                format!(
+                    "{} in {}",
+                    e.promise,
+                    e.function.as_deref().unwrap_or(&e.entity)
+                )
+            })
+            .collect();
+        return Decision {
+            status: Status::NotModeled,
+            covered_by,
+            killed_by: Vec::new(),
+            why: Some(format!(
+                "its only new findings are at code the extractor does not follow: {}",
+                at.into_iter().collect::<Vec<_>>().join(", ")
+            )),
+        };
+    }
 
-    let mut over: Vec<String> = checked
-        .checked
+    let over: Vec<&str> = covered_by
         .iter()
         .filter(|k| checked.too_large.contains(*k) || orig.too_large.contains(*k))
-        .cloned()
+        .map(String::as_str)
         .collect();
-    for k in &orig.too_large {
-        if !over.contains(k) {
-            over.push(k.clone());
-        }
-    }
     if !over.is_empty() {
+        let why = format!("over budget: {}", over.join(", "));
         return Decision {
             status: Status::Unknown,
             covered_by,
             killed_by: Vec::new(),
-            why: Some(format!("over budget: {}", over.join(", "))),
+            why: Some(why),
         };
     }
 
     if covered_by.is_empty() {
+        // With `--entity` the models left out were never built: only an
+        // IR that did not change says no model reads the code.
+        if orig.scoped && !same_ir {
+            return no_verdict(
+                Status::Unknown,
+                "it changes no model of the selected entities: a model `--entity` left out may read this code".into(),
+            );
+        }
         return Decision {
             status: Status::NotCovered,
             covered_by,
@@ -283,6 +314,15 @@ fn decide(orig: &OriginalState, obs: Observed) -> Decision {
         killed_by: Vec::new(),
         why: None,
     }
+}
+
+/// How many times each item occurs.
+fn counted<T: Ord>(items: impl Iterator<Item = T>) -> BTreeMap<T, usize> {
+    let mut counts = BTreeMap::new();
+    for item in items {
+        *counts.entry(item).or_insert(0) += 1;
+    }
+    counts
 }
 
 /// Rejects edits that would make `Mutant::apply` panic: out of range,
@@ -318,13 +358,7 @@ fn validate_edits(source: &str, edits: &[Edit]) -> Result<(), String> {
 /// Multiset of `(file, why)` for not-covered entries, ignoring line and column
 /// because a mutation may shift columns.
 fn uncovered_multiset(uncovered: &[Uncovered]) -> BTreeMap<(String, String), usize> {
-    let mut counts = BTreeMap::new();
-    for u in uncovered {
-        *counts
-            .entry((u.at.file.clone(), u.why.clone()))
-            .or_insert(0) += 1;
-    }
-    counts
+    counted(uncovered.iter().map(|u| (u.at.file.clone(), u.why.clone())))
 }
 
 /// Why the mutant is `not_modeled`, if it introduced a not-covered entry or
@@ -429,10 +463,11 @@ mod tests {
 
     fn orig_empty() -> OriginalState {
         OriginalState {
-            findings: BTreeSet::new(),
+            findings: BTreeMap::new(),
             too_large: BTreeSet::new(),
             uncovered: BTreeMap::new(),
             havoc_calls: 0,
+            scoped: false,
         }
     }
 
@@ -461,7 +496,7 @@ mod tests {
             obs: Observed,
             status: Status,
             covered_by: Vec<&'static str>,
-            killed_count: usize,
+            killed_by: Vec<Entry>,
             why_contains: Option<&'static str>,
         }
 
@@ -472,7 +507,7 @@ mod tests {
                 obs: Observed::LoadErr("unexpected token\n  at line 3".into()),
                 status: Status::Invalid,
                 covered_by: vec![],
-                killed_count: 0,
+                killed_by: vec![],
                 why_contains: Some("unexpected token"),
             },
             Case {
@@ -484,11 +519,12 @@ mod tests {
                 obs: Observed::Extracted {
                     uncovered: vec![u_shifted.clone(), u_new.clone()],
                     havoc_calls: 0,
+                    same_ir: false,
                     check: None,
                 },
                 status: Status::NotModeled,
                 covered_by: vec![],
-                killed_count: 0,
+                killed_by: vec![],
                 why_contains: Some("src/a.ts:20:3: dynamic call"),
             },
             Case {
@@ -497,15 +533,16 @@ mod tests {
                 obs: Observed::Extracted {
                     uncovered: vec![u_new.clone()],
                     havoc_calls: 0,
+                    same_ir: false,
                     check: Some(Ok(Checked {
-                        checked: vec!["Order".into()],
+                        changed: vec!["Order".into()],
                         too_large: BTreeSet::new(),
                         findings: vec![f_order.clone()],
                     })),
                 },
                 status: Status::NotModeled,
                 covered_by: vec![],
-                killed_count: 0,
+                killed_by: vec![],
                 why_contains: Some("src/a.ts:20:3: dynamic call"),
             },
             Case {
@@ -517,11 +554,12 @@ mod tests {
                 obs: Observed::Extracted {
                     uncovered: vec![],
                     havoc_calls: 2,
+                    same_ir: false,
                     check: None,
                 },
                 status: Status::NotModeled,
                 covered_by: vec![],
-                killed_count: 0,
+                killed_by: vec![],
                 why_contains: Some("havoc"),
             },
             Case {
@@ -533,15 +571,16 @@ mod tests {
                 obs: Observed::Extracted {
                     uncovered: vec![u_shifted.clone()],
                     havoc_calls: 0,
+                    same_ir: false,
                     check: Some(Ok(Checked {
-                        checked: vec!["Order".into()],
+                        changed: vec!["Order".into()],
                         too_large: BTreeSet::new(),
                         findings: vec![],
                     })),
                 },
                 status: Status::Survived,
                 covered_by: vec!["Order"],
-                killed_count: 0,
+                killed_by: vec![],
                 why_contains: None,
             },
             Case {
@@ -553,11 +592,12 @@ mod tests {
                 obs: Observed::Extracted {
                     uncovered: vec![u_orig.clone(), u_shifted.clone()],
                     havoc_calls: 0,
+                    same_ir: false,
                     check: None,
                 },
                 status: Status::NotModeled,
                 covered_by: vec![],
-                killed_count: 0,
+                killed_by: vec![],
                 why_contains: Some("src/a.ts:10:12: raw SQL"),
             },
             Case {
@@ -566,11 +606,12 @@ mod tests {
                 obs: Observed::Extracted {
                     uncovered: vec![],
                     havoc_calls: 0,
+                    same_ir: false,
                     check: Some(Err("checker failed\ndetail line".into())),
                 },
                 status: Status::Unknown,
                 covered_by: vec![],
-                killed_count: 0,
+                killed_by: vec![],
                 why_contains: Some("checker failed"),
             },
             Case {
@@ -579,15 +620,16 @@ mod tests {
                 obs: Observed::Extracted {
                     uncovered: vec![],
                     havoc_calls: 0,
+                    same_ir: false,
                     check: Some(Ok(Checked {
-                        checked: vec!["Order".into()],
+                        changed: vec!["Order".into()],
                         too_large: BTreeSet::new(),
                         findings: vec![f_order.clone()],
                     })),
                 },
                 status: Status::Killed,
                 covered_by: vec!["Order"],
-                killed_count: 1,
+                killed_by: vec![f_order.clone()],
                 why_contains: None,
             },
             Case {
@@ -596,48 +638,51 @@ mod tests {
                 obs: Observed::Extracted {
                     uncovered: vec![],
                     havoc_calls: 0,
+                    same_ir: false,
                     check: Some(Ok(Checked {
-                        checked: vec!["Order".into(), "Wallet: closed-wallet-is-empty".into()],
+                        changed: vec!["Order".into(), "Wallet: closed-wallet-is-empty".into()],
                         too_large: BTreeSet::from(["Wallet: closed-wallet-is-empty".into()]),
                         findings: vec![f_order.clone()],
                     })),
                 },
                 status: Status::Killed,
                 covered_by: vec!["Order", "Wallet: closed-wallet-is-empty"],
-                killed_count: 1,
+                killed_by: vec![f_order.clone()],
                 why_contains: None,
             },
             Case {
                 name: "finding already in original does not kill",
                 orig: OriginalState {
-                    findings: BTreeSet::from([f_order.clone()]),
+                    findings: BTreeMap::from([(f_order.clone(), 1)]),
                     ..orig_empty()
                 },
                 obs: Observed::Extracted {
                     uncovered: vec![],
                     havoc_calls: 0,
+                    same_ir: false,
                     check: Some(Ok(Checked {
-                        checked: vec!["Order".into()],
+                        changed: vec!["Order".into()],
                         too_large: BTreeSet::new(),
                         findings: vec![f_order.clone()],
                     })),
                 },
                 status: Status::Survived,
                 covered_by: vec!["Order"],
-                killed_count: 0,
+                killed_by: vec![],
                 why_contains: None,
             },
             Case {
                 name: "a finding that differs only by `opaque` is the original's",
                 orig: OriginalState {
-                    findings: BTreeSet::from([f_order.clone()]),
+                    findings: BTreeMap::from([(f_order.clone(), 1)]),
                     ..orig_empty()
                 },
                 obs: Observed::Extracted {
                     uncovered: vec![],
                     havoc_calls: 0,
+                    same_ir: false,
                     check: Some(Ok(Checked {
-                        checked: vec!["Order".into()],
+                        changed: vec!["Order".into()],
                         too_large: BTreeSet::new(),
                         findings: vec![Entry {
                             opaque: true,
@@ -647,7 +692,7 @@ mod tests {
                 },
                 status: Status::Survived,
                 covered_by: vec!["Order"],
-                killed_count: 0,
+                killed_by: vec![],
                 why_contains: None,
             },
             Case {
@@ -659,15 +704,16 @@ mod tests {
                 obs: Observed::Extracted {
                     uncovered: vec![],
                     havoc_calls: 0,
+                    same_ir: false,
                     check: Some(Ok(Checked {
-                        checked: vec!["Wallet".into(), "Wallet: closed-wallet-is-empty".into()],
+                        changed: vec!["Wallet".into(), "Wallet: closed-wallet-is-empty".into()],
                         too_large: BTreeSet::new(),
                         findings: vec![f_wallet.clone()],
                     })),
                 },
                 status: Status::Unknown,
-                covered_by: vec!["Wallet"],
-                killed_count: 0,
+                covered_by: vec!["Wallet", "Wallet: closed-wallet-is-empty"],
+                killed_by: vec![],
                 why_contains: Some("Wallet: closed-wallet-is-empty"),
             },
             Case {
@@ -676,15 +722,16 @@ mod tests {
                 obs: Observed::Extracted {
                     uncovered: vec![],
                     havoc_calls: 0,
+                    same_ir: false,
                     check: Some(Ok(Checked {
-                        checked: vec!["Order".into()],
+                        changed: vec!["Order".into()],
                         too_large: BTreeSet::from(["Order".into()]),
                         findings: vec![],
                     })),
                 },
                 status: Status::Unknown,
                 covered_by: vec!["Order"],
-                killed_count: 0,
+                killed_by: vec![],
                 why_contains: Some("Order"),
             },
             Case {
@@ -693,15 +740,16 @@ mod tests {
                 obs: Observed::Extracted {
                     uncovered: vec![],
                     havoc_calls: 0,
+                    same_ir: false,
                     check: Some(Ok(Checked {
-                        checked: vec![],
+                        changed: vec![],
                         too_large: BTreeSet::new(),
                         findings: vec![],
                     })),
                 },
                 status: Status::NotCovered,
                 covered_by: vec![],
-                killed_count: 0,
+                killed_by: vec![],
                 why_contains: None,
             },
             Case {
@@ -710,15 +758,187 @@ mod tests {
                 obs: Observed::Extracted {
                     uncovered: vec![],
                     havoc_calls: 0,
+                    same_ir: false,
                     check: Some(Ok(Checked {
-                        checked: vec!["Wallet".into(), "Wallet: balance-never-negative".into()],
+                        changed: vec!["Wallet".into(), "Wallet: balance-never-negative".into()],
                         too_large: BTreeSet::new(),
                         findings: vec![],
                     })),
                 },
                 status: Status::Survived,
                 covered_by: vec!["Wallet", "Wallet: balance-never-negative"],
-                killed_count: 0,
+                killed_by: vec![],
+                why_contains: None,
+            },
+            Case {
+                name: "a model too large on the original that the mutant did not change says nothing: survived",
+                orig: OriginalState {
+                    too_large: BTreeSet::from(["Queue: paused-queue-runs-nothing".into()]),
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["Job".into()],
+                        too_large: BTreeSet::from(["Queue: paused-queue-runs-nothing".into()]),
+                        findings: vec![],
+                    })),
+                },
+                status: Status::Survived,
+                covered_by: vec!["Job"],
+                killed_by: vec![],
+                why_contains: None,
+            },
+            Case {
+                name: "a model too large on the original, no model changed -> not_covered",
+                orig: OriginalState {
+                    too_large: BTreeSet::from(["Queue: paused-queue-runs-nothing".into()]),
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    check: Some(Ok(Checked {
+                        changed: vec![],
+                        too_large: BTreeSet::from(["Queue: paused-queue-runs-nothing".into()]),
+                        findings: vec![],
+                    })),
+                },
+                status: Status::NotCovered,
+                covered_by: vec![],
+                killed_by: vec![],
+                why_contains: None,
+            },
+            Case {
+                name: "a changed model that was too large on the original -> unknown",
+                orig: OriginalState {
+                    too_large: BTreeSet::from(["Queue: paused-queue-runs-nothing".into()]),
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["Job".into(), "Queue: paused-queue-runs-nothing".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![],
+                    })),
+                },
+                status: Status::Unknown,
+                covered_by: vec!["Job", "Queue: paused-queue-runs-nothing"],
+                killed_by: vec![],
+                why_contains: Some("Queue: paused-queue-runs-nothing"),
+            },
+            Case {
+                name: "a second finding of a name the original has once is new",
+                orig: OriginalState {
+                    findings: BTreeMap::from([(f_order.clone(), 1)]),
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["Order".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![f_order.clone(), f_order.clone()],
+                    })),
+                },
+                status: Status::Killed,
+                covered_by: vec!["Order"],
+                killed_by: vec![f_order.clone()],
+                why_contains: None,
+            },
+            Case {
+                name: "new findings only at code the extractor does not follow -> not_modeled",
+                orig: orig_empty(),
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["Order".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![Entry {
+                            opaque: true,
+                            ..f_order.clone()
+                        }],
+                    })),
+                },
+                status: Status::NotModeled,
+                covered_by: vec!["Order"],
+                killed_by: vec![],
+                why_contains: Some("does not follow"),
+            },
+            Case {
+                name: "a new finding at followed code kills, the opaque one beside it does not count",
+                orig: orig_empty(),
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["Order".into(), "Wallet: closed-wallet-is-empty".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![
+                            Entry {
+                                opaque: true,
+                                ..f_order.clone()
+                            },
+                            f_wallet.clone(),
+                        ],
+                    })),
+                },
+                status: Status::Killed,
+                covered_by: vec!["Order", "Wallet: closed-wallet-is-empty"],
+                killed_by: vec![f_wallet.clone()],
+                why_contains: None,
+            },
+            Case {
+                name: "--entity: no selected model changed but the IR did -> unknown",
+                orig: OriginalState {
+                    scoped: true,
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    check: Some(Ok(Checked {
+                        changed: vec![],
+                        too_large: BTreeSet::new(),
+                        findings: vec![],
+                    })),
+                },
+                status: Status::Unknown,
+                covered_by: vec![],
+                killed_by: vec![],
+                why_contains: Some("--entity"),
+            },
+            Case {
+                name: "--entity: the IR did not change -> not_covered",
+                orig: OriginalState {
+                    scoped: true,
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: true,
+                    check: Some(Ok(Checked {
+                        changed: vec![],
+                        too_large: BTreeSet::new(),
+                        findings: vec![],
+                    })),
+                },
+                status: Status::NotCovered,
+                covered_by: vec![],
+                killed_by: vec![],
                 why_contains: None,
             },
         ];
@@ -738,12 +958,10 @@ mod tests {
                     c.name, d.covered_by, c.covered_by
                 ));
             }
-            if d.killed_by.len() != c.killed_count {
+            if d.killed_by != c.killed_by {
                 failures.push(format!(
-                    "{}: killed_by len {} != expected {}",
-                    c.name,
-                    d.killed_by.len(),
-                    c.killed_count
+                    "{}: killed_by {:?} != expected {:?}",
+                    c.name, d.killed_by, c.killed_by
                 ));
             }
             match c.why_contains {

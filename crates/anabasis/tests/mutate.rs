@@ -305,6 +305,128 @@ fn same_race_41_payment_failed_refunded_unwrap_transaction_killed() {
     assert_eq!(got, expected);
 }
 
+/// A model over its budget on the original takes the verdict of the mutants
+/// that change it, and of no other: the rest keep their status, so the score
+/// does not rise because a model is large.
+#[test]
+fn a_model_over_its_budget_leaves_only_its_own_mutants_without_a_verdict() {
+    let dir = TempDir::new("mutate-one-model-over-budget");
+    let app = dir.0.join("app");
+    copy_project(&case_twin("33-job-queue-paused", "fixed"), &app);
+    let toml_path = app.join("anabasis.toml");
+    let mut toml = fs::read_to_string(&toml_path).expect("anabasis.toml");
+    toml.push_str("\n[check.budget]\nstates = 5\n");
+    fs::write(&toml_path, toml).expect("write the budget");
+
+    let report = mutate::mutate_project(&app, &Options::default())
+        .unwrap_or_else(|e| panic!("mutate_project: {e:?}"));
+    let over = "Queue: paused-queue-runs-nothing";
+    assert_eq!(
+        report.original.too_large,
+        vec![over],
+        "{:#?}",
+        report.original
+    );
+
+    // Changes no model at all: not covered, as under the default budget.
+    let untouched = report
+        .mutants
+        .iter()
+        .find(|o| o.id == "relax-conditional-update@src/jobs/jobs.service.ts:60:29")
+        .expect("the queueId of finish is a mutant");
+    assert_eq!(untouched.status, Status::NotCovered, "{untouched:#?}");
+
+    let mut without_verdict = 0;
+    for o in &report.mutants {
+        if o.status == Status::Unknown {
+            without_verdict += 1;
+            assert!(
+                !o.covered_by.is_empty(),
+                "a mutant is unknown only for a model it changed: {o:#?}"
+            );
+        }
+        if o.status != Status::Killed && o.covered_by.iter().any(|k| k == over) {
+            assert_eq!(
+                o.status,
+                Status::Unknown,
+                "a mutant that changes the model with no verdict and is not killed elsewhere has none: {o:#?}"
+            );
+        }
+    }
+    assert!(without_verdict > 0, "{:#?}", report.mutants);
+}
+
+/// With `--entity`, a mutant whose code is in a model left out is not said
+/// to be covered by nothing: it has no verdict, and the report says what
+/// the score is of.
+#[test]
+fn entity_selection_gives_no_verdict_to_mutants_of_the_models_left_out() {
+    let fixed = case_twin("33-job-queue-paused", "fixed");
+    let full = mutate::mutate_project(&fixed, &Options::default())
+        .unwrap_or_else(|e| panic!("mutate_project: {e:?}"));
+    let only_job = mutate::mutate_project(
+        &fixed,
+        &Options {
+            entities: vec!["Job".into()],
+            ..Options::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("mutate_project --entity Job: {e:?}"));
+    let status_in = |report: &mutate::Report, id: &str| {
+        report
+            .mutants
+            .iter()
+            .find(|o| o.id == id)
+            .unwrap_or_else(|| panic!("{id} is a mutant"))
+            .clone()
+    };
+
+    // The status guard of `pause` is a write of Queue: killed by Queue's
+    // promises, which `--entity Job` leaves out.
+    let pause = "drop-status-guard@src/jobs/jobs.service.ts:21:29";
+    assert_eq!(status_in(&full, pause).status, Status::Killed);
+    let left_out = status_in(&only_job, pause);
+    assert_eq!(left_out.status, Status::Unknown, "{left_out:#?}");
+    assert!(
+        left_out
+            .why
+            .as_deref()
+            .is_some_and(|w| w.contains("--entity")),
+        "{left_out:#?}"
+    );
+
+    // What no model reads at all is still not covered: the IR did not change.
+    let queue_id = "relax-conditional-update@src/jobs/jobs.service.ts:60:29";
+    assert_eq!(status_in(&full, queue_id).status, Status::NotCovered);
+    assert_eq!(status_in(&only_job, queue_id).status, Status::NotCovered);
+
+    // A kill with fewer models is a kill with all of them.
+    for o in only_job
+        .mutants
+        .iter()
+        .filter(|o| o.status == Status::Killed)
+    {
+        assert_eq!(status_in(&full, &o.id).status, Status::Killed, "{o:#?}");
+    }
+    assert!(
+        only_job
+            .notes
+            .iter()
+            .any(|n| n.contains("only the models of Job were checked")),
+        "{:?}",
+        only_job.notes
+    );
+    let text = mutate::render(&only_job);
+    let note = text
+        .find("note: only the models of Job")
+        .expect("the note is in the text");
+    let first_section = text.find("\n\n").expect("a section follows the score");
+    assert!(
+        note < first_section,
+        "the note comes with the score:\n{text}"
+    );
+}
+
 /// A survivor that is a real bug: without its transaction the claim's stamp
 /// of the queue holds nothing, and `check` still passes (#162). When that
 /// false pass is fixed this mutant is killed, and this test says so.

@@ -747,6 +747,12 @@ pub struct Incremental {
     pub report: Report,
     /// The slices checked now ([`Slice::key`]), in [`slices`]' order.
     pub checked: Vec<String>,
+    /// The slices that differ from the one `since` has, or that it does not
+    /// have, in [`slices`]' order: what changed, whatever was checked (a
+    /// slice too large in `since` is checked again unchanged). A slice
+    /// whose model could not be built counts as changed: it keeps only the
+    /// processes on the entity, so it cannot tell.
+    pub changed: Vec<String>,
     /// The baseline for the next call: every slice of `ir`, with its report.
     pub baseline: Baseline,
 }
@@ -772,6 +778,7 @@ pub(crate) fn check_since_of(
     let mut promises = Vec::new();
     let mut unchanged = Vec::new();
     let mut checked = Vec::new();
+    let mut differing = Vec::new();
     let mut baseline = Baseline::default();
     opts.scope.validate(ir).map_err(|e| miette!("{e}"))?;
     let mut notes = Vec::new();
@@ -805,6 +812,14 @@ pub(crate) fn check_since_of(
         check_slices(&changed, &opts.checker, &dir.path, &opts.budget, end)?.into_iter();
     for slice in all {
         let key = slice.key();
+        if slice.over.is_some()
+            || since
+                .entries
+                .get(&key)
+                .is_none_or(|(earlier, _)| earlier != &slice)
+        {
+            differing.push(key.clone());
+        }
         let report = match since.entries.get(&key) {
             Some((_, report)) if reusable(since, &slice) => report.clone(),
             _ => {
@@ -863,6 +878,7 @@ pub(crate) fn check_since_of(
             over_budget_exit: opts.budget.exit,
         },
         checked,
+        changed: differing,
         baseline,
     })
 }

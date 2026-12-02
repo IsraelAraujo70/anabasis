@@ -431,8 +431,9 @@ fn bad_edits_are_invalid_without_panicking() {
 fn cli_mutate_formats_and_validates_flags() {
     let fixed = case_twin("20-order-cas-webhook", "fixed");
 
-    // JSON format: parses cleanly, has `"mutate": 0`, reports the no-site
-    // note and exits 0: this twin takes no lock.
+    // JSON format: parses cleanly, has `"mutate": 0`, says there is no
+    // mutant and that other operators were left out, and exits 0: this twin
+    // takes no lock.
     let out = Command::new(BIN)
         .args(["mutate", "--format", "json", "--operator", "drop-row-lock"])
         .arg(&fixed)
@@ -450,12 +451,14 @@ fn cli_mutate_formats_and_validates_flags() {
     assert!(json["score"]["score"].is_null());
     assert!(json["score"]["covered_score"].is_null());
     let notes = json["notes"].as_array().expect("notes array");
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.as_str().is_some_and(|s| s.contains("no mutation site"))),
-        "{json}"
-    );
+    for part in ["no mutant to check", "only the selected operators ran"] {
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.as_str().is_some_and(|s| s.contains(part))),
+            "expected a note with {part:?}: {json}"
+        );
+    }
 
     // Default text format.
     let out = Command::new(BIN)
@@ -470,7 +473,11 @@ fn cli_mutate_formats_and_validates_flags() {
         text.contains("Score: n/a; of the covered ones n/a"),
         "{text}"
     );
-    assert!(text.contains("note: no mutation site was found"), "{text}");
+    assert!(text.contains("note: no mutant to check"), "{text}");
+    assert!(
+        text.contains("note: only the selected operators ran (--operator): 1 mutant(s)"),
+        "{text}"
+    );
 
     // Unknown --operator exits 2 and names every valid operator.
     let out = Command::new(BIN)
