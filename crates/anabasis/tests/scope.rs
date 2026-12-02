@@ -31,7 +31,6 @@ fn ir_of(dir: &Path) -> Ir {
 }
 
 fn run(ir: &Ir, scope: Scope) -> Report {
-    common::require_everystate();
     check::check(
         ir,
         &Options {
@@ -561,7 +560,6 @@ fn check_json(dir: &Path, code: i32) -> Value {
 /// entry point is an error, never a scope of nothing.
 #[test]
 fn the_cli_reads_the_scope_from_anabasis_toml() {
-    common::require_everystate();
     let tmp = TempDir::new("scope-cli");
     let app = tmp.0.join("app");
     common::copy_project(&case("52-payment-admin-scope", "fixed"), &app);

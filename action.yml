@@ -26,7 +26,7 @@ inputs:
     default: text
   package:
     description: >-
-      What to `npm install` (anabasis, which brings its pinned everystate).
+      What to `npm install` (anabasis, with the model checker built in).
       Default `anabasis@<the version of this Action>`. Space-separated npm
       specs, so tarballs work too
     default: ''

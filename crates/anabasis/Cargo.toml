@@ -17,6 +17,7 @@ include = ["src/**/*.rs", "src/**/*.toml", "assets/anabasis.trace.ts", "README.m
 
 [dependencies]
 clap.workspace = true
+everystate.workspace = true
 miette = { version = "7.6", features = ["fancy"] }
 oxc_allocator = "0.161"
 oxc_ast = "0.161"

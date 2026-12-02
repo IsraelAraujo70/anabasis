@@ -2,7 +2,7 @@ name: Release
 
 # A `v*` tag pushed to the repository builds every target, tests the npm
 # package on every platform, and then (only then) creates the GitHub Release
-# and publishes the crate and the npm packages.
+# and publishes the crates and the npm packages.
 #
 # Anything else is a dry run: `workflow_dispatch`, and pull requests that
 # touch what this workflow packs. The same builds and tests run, the archives
@@ -21,6 +21,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - crates/anabasis/Cargo.toml
+      - crates/everystate/Cargo.toml
 
 permissions: {}
 
@@ -104,7 +105,7 @@ jobs:
           mkdir -p "dist/bin/$TARGET" "dist/archive/$stem"
           cp "target/$TARGET/release/$name" "dist/bin/$TARGET/"
           (cd "dist/bin/$TARGET" && sha "$name" > "$name.sha256")
-          cp "target/$TARGET/release/$name" LICENSE README.md "dist/archive/$stem/"
+          cp "target/$TARGET/release/$name" LICENSE NOTICE README.md "dist/archive/$stem/"
           cd dist/archive
           if [ "$RUNNER_OS" = Windows ]; then
             7z a -bd "$stem.zip" "$stem" >/dev/null
@@ -149,7 +150,8 @@ jobs:
           if-no-files-found: error
 
   # `cargo install anabasis` builds what `cargo publish` uploads: this packs
-  # the crate and builds it from the package alone.
+  # the crates (anabasis and the model checker it depends on, which is
+  # published with it) and builds them from the packages alone.
   crate:
     needs: version
     runs-on: ubuntu-24.04
@@ -160,8 +162,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - run: cargo package --list --locked -p anabasis
-      - run: cargo publish --dry-run --locked -p anabasis
+      - run: cargo package --list --locked -p anabasis-everystate -p anabasis
+      - run: cargo publish --dry-run --locked -p anabasis-everystate -p anabasis
 
   npm-pack:
     needs: build
@@ -228,7 +230,7 @@ jobs:
           if-no-files-found: error
 
   # On a clean runner of each platform (no Rust toolchain used, no everystate
-  # installed): install the tarballs into an empty directory and check a
+  # installed, the checker being built in): install the tarballs into an empty directory and check a
   # corpus case through `npx`.
   npm-test:
     needs: [version, npm-pack]
@@ -290,13 +292,12 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/clean"
           npx anabasis check "$GITHUB_WORKSPACE/$CASE/fixed"
-      # npx puts node_modules/.bin (with everystate's Node shim) on PATH, which
-      # hides whether the launcher found everystate itself. Run it without.
-      - name: The launcher finds everystate on its own
+      # The model checker is in the binary: the package installs no everystate.
+      - name: No everystate is installed
         run: |
           cd "$RUNNER_TEMP/clean"
+          if [ -e node_modules/everystate ]; then echo "everystate was installed" >&2; exit 1; fi
           if command -v everystate; then echo "everystate is on PATH" >&2; exit 1; fi
-          node node_modules/anabasis/bin/anabasis.js check "$GITHUB_WORKSPACE/$CASE/fixed"
       - name: Without the platform package, the launcher says so
         run: |
           mkdir "$RUNNER_TEMP/no-binary" && cd "$RUNNER_TEMP/no-binary"
@@ -373,21 +374,24 @@ jobs:
       # A version already on crates.io is accepted only if it is this
       # package: same checksum as the .crate packed here (packing is
       # reproducible), so a crate someone else published is never taken.
+      # The model checker first: anabasis depends on it.
       - name: cargo publish (only checked when this version is already on crates.io)
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          published=$(curl -s -A 'anabasis-release (github actions)' \
-            "https://crates.io/api/v1/crates/anabasis/$VERSION" | jq -r '.version.checksum // empty')
-          if [ -z "$published" ]; then
-            cargo publish --locked -p anabasis
-          else
-            cargo package --locked --no-verify -p anabasis
-            local=$(sha256sum "target/package/anabasis-$VERSION.crate" | cut -d' ' -f1)
-            [ "$local" = "$published" ] || { echo "anabasis $VERSION on crates.io ($published) is not this package ($local)" >&2; exit 1; }
-            echo "anabasis $VERSION is already on crates.io, the same package"
-          fi
+          for crate in anabasis-everystate anabasis; do
+            published=$(curl -s -A 'anabasis-release (github actions)' \
+              "https://crates.io/api/v1/crates/$crate/$VERSION" | jq -r '.version.checksum // empty')
+            if [ -z "$published" ]; then
+              cargo publish --locked -p "$crate"
+            else
+              cargo package --locked --no-verify -p "$crate"
+              local=$(sha256sum "target/package/$crate-$VERSION.crate" | cut -d' ' -f1)
+              [ "$local" = "$published" ] || { echo "$crate $VERSION on crates.io ($published) is not this package ($local)" >&2; exit 1; }
+              echo "$crate $VERSION is already on crates.io, the same package"
+            fi
+          done
 
   publish-npm:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

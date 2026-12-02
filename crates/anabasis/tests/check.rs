@@ -5,9 +5,9 @@
 //! with everystate on all of it.
 //!
 //! The models are generated from the hand-written `expected-ir.json` (the
-//! extractor is tested up to the IR, the generator from it). everystate must
-//! be installed (`ANABASIS_EVERYSTATE` or `PATH`); TLC runs when
-//! `ANABASIS_TLC_JAR` is set, and must when `ANABASIS_REQUIRE_TLC` is.
+//! extractor is tested up to the IR, the generator from it). everystate is
+//! built in; TLC runs when `ANABASIS_TLC_JAR` is set, and must when
+//! `ANABASIS_REQUIRE_TLC` is.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -29,18 +29,7 @@ fn ir_of(project: &Project) -> Ir {
 }
 
 fn everystate() -> Checker {
-    let checker = Checker::everystate();
-    if let Checker::Everystate { bin } = &checker {
-        let ok = Command::new(bin)
-            .arg("-version")
-            .output()
-            .is_ok_and(|o| o.status.success());
-        assert!(
-            ok,
-            "everystate is not installed: `npm install -g everystate@0.4.4`, or set ANABASIS_EVERYSTATE"
-        );
-    }
-    checker
+    Checker::everystate()
 }
 
 /// The scope the project's `anabasis.toml` declares.
@@ -340,6 +329,42 @@ fn tlc_agrees_with_everystate_on_every_corpus_project() {
     for (id, a, b) in results {
         assert_eq!(a, b, "{id}: everystate (left) and TLC (right) disagree");
     }
+}
+
+/// `--out` relative to where the command runs: the checker reads the
+/// modules from there.
+#[test]
+fn the_cli_checks_with_a_relative_out_directory() {
+    let project = cases_dir().join("02-order-ship-cancel/buggy");
+    let cwd = std::env::temp_dir().join(format!("anabasis-relative-out-{}", std::process::id()));
+    fs::create_dir_all(&cwd).expect("a directory");
+    let out = Command::new(env!("CARGO_BIN_EXE_anabasis"))
+        .current_dir(&cwd)
+        .arg("check")
+        .arg(&project)
+        .args(["--out", "models"])
+        .output()
+        .expect("the binary runs");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("terminal-is-final         violated"),
+        "{text}"
+    );
+    let kept = fs::read_dir(cwd.join("models"))
+        .expect("the models are kept")
+        .filter(|e| {
+            e.as_ref()
+                .is_ok_and(|e| e.path().extension().is_some_and(|x| x == "tla"))
+        })
+        .count();
+    assert!(kept > 0);
+    let _ = fs::remove_dir_all(&cwd);
 }
 
 #[test]

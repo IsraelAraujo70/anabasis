@@ -13,7 +13,7 @@ use std::process::Command;
 
 use anabasis::check::{self, Checker, Options, Report, Verdict};
 use anabasis::ir::Ir;
-use common::{BIN, TempDir, copy_project, edit, require_everystate};
+use common::{BIN, TempDir, copy_project, edit};
 use serde_json::{Value, json};
 
 fn at(line: u32) -> String {
@@ -446,7 +446,6 @@ const SERVICE: &str = "src/jobs/jobs.service.ts";
 /// The verdict of `promise` after `change` edits a copy of `case`'s fixed
 /// twin.
 fn verdict_after(case_name: &str, promise: &str, name: &str, change: impl FnOnce(&Path)) -> String {
-    require_everystate();
     let dir = TempDir::new(name);
     copy_project(&case(case_name), &dir.0);
     change(&dir.0);

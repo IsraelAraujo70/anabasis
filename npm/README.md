@@ -14,10 +14,10 @@ npx anabasis check .
 This package holds a launcher. The binary comes in the optional dependency
 for your platform (`@israelaraujo70/anabasis-linux-x64`, `-linux-arm64`,
 `-darwin-x64`, `-darwin-arm64` or `-win32-x64`), so do
-not install with `--omit=optional`. The model checker,
-[everystate](https://github.com/mattzcarey/everystate), comes pinned as a
-dependency; `ANABASIS_EVERYSTATE` overrides it, and `ANABASIS_BINARY`
-overrides the anabasis binary.
+not install with `--omit=optional`. `ANABASIS_BINARY` overrides the binary.
+The model checker is built into it: a vendored copy of
+[everystate](https://github.com/mattzcarey/everystate) (MIT, copyright (c)
+2026 Matt Carey; see `NOTICE`).
 
 The contract, usage, the GitHub Action and the design are in the
 [repository](https://github.com/IsraelAraujo70/anabasis).

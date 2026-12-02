@@ -69,7 +69,6 @@ fn find<'o>(ops: &'o [Op], pred: &dyn Fn(&Op) -> bool) -> Option<&'o Op> {
 /// parcel's create, as the buggy twin does.
 #[test]
 fn case_37_fixed_without_its_outbox_link_breaks_the_promise() {
-    common::require_everystate();
     let text = fs::read_to_string(case("37-order-outbox-ship", "fixed").join("expected-ir.json"))
         .expect("the IR");
     let mut ir: Ir = serde_json::from_str(&text).expect("IR");
@@ -94,7 +93,6 @@ fn case_37_fixed_without_its_outbox_link_breaks_the_promise() {
 /// fixed twin then breaks its promise.
 #[test]
 fn a_marker_deleted_elsewhere_is_not_trusted() {
-    common::require_everystate();
     let dir = TempDir::new("outbox-marker-deleted");
     copy_project(&case("37-order-outbox-ship", "fixed"), &dir.0);
     edit(
@@ -134,7 +132,6 @@ fn a_marker_deleted_elsewhere_is_not_trusted() {
 /// fixed twin (the buggy claim), the promise breaks at the call.
 #[test]
 fn case_38_counts_calls_per_attempt() {
-    common::require_everystate();
     let ir =
         anabasis::extract(&case("38-job-paid-call", "fixed")).unwrap_or_else(|e| panic!("{e:?}"));
     let process = &ir.processes[0];
@@ -234,7 +231,6 @@ const CALL: &str = "const result = await this.geocoder.geocode({ jobId: job.id, 
 /// with a not-covered entry, and the promise may break at that place.
 #[test]
 fn a_counted_call_the_extractor_loses_breaks_the_promise_there() {
-    common::require_everystate();
     let variants = [
         (
             "retry",
@@ -269,7 +265,6 @@ fn a_counted_call_the_extractor_loses_breaks_the_promise_there() {
 /// cascade, a nested write): not trusted.
 #[test]
 fn a_related_marker_is_not_trusted() {
-    common::require_everystate();
     let schema = "prisma/schema.prisma";
     let dir = edited(
         "marker-related",
@@ -303,7 +298,6 @@ fn a_related_marker_is_not_trusted() {
 /// a note naming the bound, not the range of values.
 #[test]
 fn more_messages_than_the_bound_is_a_note() {
-    common::require_everystate();
     let create =
         "      await tx.outboxMessage.create({ data: { topic: ORDER_PAID, orderId: id } });\n";
     let dir = edited(
@@ -336,7 +330,6 @@ fn more_messages_than_the_bound_is_a_note() {
 /// case 38's buggy twin still breaks it.
 #[test]
 fn a_count_is_not_scaled_in_a_decimal_project() {
-    common::require_everystate();
     let dir = edited(
         "decimal",
         "38-job-paid-call",

@@ -102,13 +102,9 @@ pub struct Options {
 }
 
 impl Checker {
-    /// `everystate` from `ANABASIS_EVERYSTATE`, else from `PATH`.
+    /// everystate, built into anabasis (`crates/everystate`).
     pub fn everystate() -> Checker {
-        Checker::Everystate {
-            bin: env::var_os("ANABASIS_EVERYSTATE")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| "everystate".into()),
-        }
+        Checker::Everystate
     }
 
     /// TLC from the `tla2tools.jar` in `ANABASIS_TLC_JAR`, run by
