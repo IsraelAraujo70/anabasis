@@ -1,0 +1,23 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum BookingStatus {
+  DRAFT
+  DONE
+  CANCELLED
+}
+
+model Booking {
+  id       String        @id @default(uuid())
+  parentId String?
+  parent   Booking?      @relation("BookingParent", fields: [parentId], references: [id])
+  children Booking[]     @relation("BookingParent")
+  amount   Int           @default(0)
+  status   BookingStatus @default(DRAFT)
+}
