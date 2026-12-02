@@ -118,9 +118,9 @@ fn marks(report: &Value) -> Vec<String> {
         for promise in entity["promises"].as_array().expect("promises") {
             let p = promise["promise"].as_str().expect("a promise");
             for finding in promise["findings"].as_array().into_iter().flatten() {
-                let at = finding["at"].as_str().expect("at");
                 match finding["kind"].as_str().expect("a kind") {
                     "write" => {
+                        let at = finding["at"].as_str().expect("at");
                         for t in finding["transitions"].as_array().expect("transitions") {
                             out.push(format!(
                                 "{p} {name} {at} {} -> {} {}",
@@ -130,13 +130,32 @@ fn marks(report: &Value) -> Vec<String> {
                             ));
                         }
                     }
+                    "havoc" => {
+                        let transitions = finding["transitions"].as_array().expect("transitions");
+                        for place in finding["places"].as_array().expect("places") {
+                            let at = place["at"].as_str().expect("at");
+                            let marks = place["baseline"]
+                                .as_array()
+                                .expect("marks on the havoc place");
+                            assert_eq!(marks.len(), transitions.len());
+                            for (t, m) in transitions.iter().zip(marks) {
+                                out.push(format!(
+                                    "{p} {name} {at} {} -> {} {}",
+                                    t["from"].as_str().expect("from"),
+                                    t["to"].as_str().expect("to"),
+                                    m.as_str().expect("a mark on the transition"),
+                                ));
+                            }
+                        }
+                    }
                     "state" => out.push(format!(
                         "{p} {name} {} {}",
                         finding["state"].as_str().expect("state"),
                         finding["baseline"].as_str().expect("a mark"),
                     )),
                     _ => out.push(format!(
-                        "{p} {name} {at} {}",
+                        "{p} {name} {} {}",
+                        finding["at"].as_str().expect("at"),
                         finding["baseline"].as_str().expect("a mark"),
                     )),
                 }
@@ -147,11 +166,21 @@ fn marks(report: &Value) -> Vec<String> {
         let p = promise["promise"].as_str().expect("a promise");
         let name = promise["entity"].as_str().expect("an entity");
         for finding in promise["findings"].as_array().into_iter().flatten() {
-            out.push(format!(
-                "promise/{p} {name} {} {}",
-                finding["at"].as_str().expect("at"),
-                finding["baseline"].as_str().expect("a mark"),
-            ));
+            if let Some(places) = finding.get("places").and_then(Value::as_array) {
+                for place in places {
+                    out.push(format!(
+                        "promise/{p} {name} {} {}",
+                        place["at"].as_str().expect("at"),
+                        place["baseline"].as_str().expect("a mark"),
+                    ));
+                }
+            } else {
+                out.push(format!(
+                    "promise/{p} {name} {} {}",
+                    finding["at"].as_str().expect("at"),
+                    finding["baseline"].as_str().expect("a mark"),
+                ));
+            }
         }
     }
     out.sort();

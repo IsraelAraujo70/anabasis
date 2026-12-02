@@ -44,7 +44,7 @@ fn verdict(ir: &Ir) -> (Verdict, Vec<u32>) {
         let p = r.promises.first().expect("one user promise");
         (
             p.verdict,
-            p.findings.iter().map(|f| f.at.line).collect::<Vec<_>>(),
+            p.per_place().map(|f| f.at.line).collect::<Vec<_>>(),
             p.states,
         )
     };

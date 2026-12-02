@@ -1,6 +1,7 @@
 //! What `anabasis check` reports: a verdict per promise and entity, where
 //! each violation happens, and a counterexample in the code's words.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::time::Duration;
@@ -76,7 +77,7 @@ impl fmt::Display for Verdict {
 
 /// The version of the JSON report (`check --format json`), in its `check`
 /// field. `docs/formats.md` says when it goes up.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -386,6 +387,12 @@ pub enum Finding {
         function: Option<String>,
         transitions: Vec<TransitionFinding>,
     },
+    /// Transitions the model's single havoc step can make, shared across
+    /// every havoc place that has no event of its own for this promise.
+    Havoc {
+        places: Vec<HavocPlace>,
+        transitions: Vec<HavocTransition>,
+    },
     /// A write that enforces nothing about the status it starts from.
     Unguarded {
         at: Loc,
@@ -402,6 +409,35 @@ pub enum Finding {
         #[serde(skip_serializing_if = "Option::is_none")]
         baseline: Option<Mark>,
     },
+}
+
+fn no_marks(marks: &[Option<Mark>]) -> bool {
+    marks.iter().all(Option::is_none)
+}
+
+/// One havoc place that shares the havoc step's transitions in
+/// [`Finding::Havoc`].
+#[derive(Debug, Clone, Serialize)]
+pub struct HavocPlace {
+    pub process: String,
+    pub at: Loc,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub via: Vec<Loc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+    /// One mark per transition of the group, in their order; absent from JSON
+    /// until a baseline is applied.
+    #[serde(skip_serializing_if = "no_marks")]
+    pub baseline: Vec<Option<Mark>>,
+}
+
+/// One transition of the model's havoc step in [`Finding::Havoc`], with its
+/// counterexample shown at the group's first place.
+#[derive(Debug, Clone, Serialize)]
+pub struct HavocTransition {
+    pub from: String,
+    pub to: String,
+    pub trace: Vec<Step>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -527,13 +563,320 @@ pub fn stopped_at(exploration: &Exploration) -> Vec<Loc> {
 
 /// A step that can leave the row breaking a user promise, and how.
 #[derive(Debug, Clone, Serialize)]
-pub struct UserFinding {
+#[serde(untagged)]
+pub enum UserFinding {
+    /// One step at a single place.
+    Step {
+        at: Loc,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        function: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        baseline: Option<Mark>,
+        trace: Vec<Step>,
+    },
+    /// The model's single havoc step, shared across every havoc place whose
+    /// first breaking event for this promise came from it.
+    Havoc {
+        places: Vec<UserHavocPlace>,
+        trace: Vec<Step>,
+    },
+}
+
+/// One havoc place that shares the havoc step's counterexample in
+/// [`UserFinding::Havoc`].
+#[derive(Debug, Clone, Serialize)]
+pub struct UserHavocPlace {
+    pub process: String,
     pub at: Loc,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub via: Vec<Loc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline: Option<Mark>,
-    pub trace: Vec<Step>,
+}
+
+/// Borrowed coordinates of a havoc place, used to rebind the last step of a
+/// shared trace on demand.
+#[derive(Debug, Clone, Copy)]
+struct PlaceTarget<'a> {
+    process: &'a str,
+    at: &'a Loc,
+    via: &'a [Loc],
+}
+
+fn rebind_trace<'a>(trace: &'a [Step], target: Option<PlaceTarget<'a>>) -> Cow<'a, [Step]> {
+    let Some(target) = target else {
+        return Cow::Borrowed(trace);
+    };
+    let mut steps = trace.to_vec();
+    if let Some(last) = steps.last_mut() {
+        last.process = target.process.to_owned();
+        last.at = target.at.clone();
+        last.via = target.via.to_vec();
+    }
+    Cow::Owned(steps)
+}
+
+/// One transition of a write (or of one place of a [`Finding::Havoc`]) in the
+/// per-place view.
+#[derive(Debug, Clone)]
+pub struct PlaceTransition<'a> {
+    pub from: &'a str,
+    pub to: &'a str,
+    pub baseline: Option<Mark>,
+    trace: &'a [Step],
+    target: Option<PlaceTarget<'a>>,
+}
+
+impl<'a> PlaceTransition<'a> {
+    /// The counterexample trace, with its last step shown at this place when
+    /// it comes from a [`Finding::Havoc`].
+    pub fn trace(&self) -> Cow<'a, [Step]> {
+        rebind_trace(self.trace, self.target)
+    }
+}
+
+/// One finding of a built-in promise in the per-place view (what version 9
+/// stored).
+#[derive(Debug, Clone)]
+pub enum PlaceFinding<'a> {
+    Write {
+        at: &'a Loc,
+        function: Option<&'a str>,
+        transitions: Vec<PlaceTransition<'a>>,
+    },
+    Unguarded {
+        at: &'a Loc,
+        function: Option<&'a str>,
+        baseline: Option<Mark>,
+    },
+    State {
+        state: &'a str,
+        at: &'a Loc,
+        unreachable: bool,
+        baseline: Option<Mark>,
+    },
+}
+
+enum FindingEntry<'a> {
+    Direct(&'a Finding),
+    Havoc(&'a HavocPlace, &'a [HavocTransition]),
+}
+
+impl PromiseReport {
+    /// Every finding in the per-place view: each place of a [`Finding::Havoc`]
+    /// appears as a write finding in `at`-text order alongside ordinary writes,
+    /// without materializing every place's traces up front.
+    pub fn per_place(&self) -> impl Iterator<Item = PlaceFinding<'_>> {
+        let has_havoc = self
+            .findings
+            .iter()
+            .any(|f| matches!(f, Finding::Havoc { .. }));
+        let entries: Vec<FindingEntry<'_>> = if has_havoc {
+            let mut keyed: Vec<(String, FindingEntry<'_>)> = Vec::new();
+            for f in &self.findings {
+                match f {
+                    Finding::Write { at, .. }
+                    | Finding::Unguarded { at, .. }
+                    | Finding::State { at, .. } => {
+                        keyed.push((at.to_string(), FindingEntry::Direct(f)));
+                    }
+                    Finding::Havoc {
+                        places,
+                        transitions,
+                    } => {
+                        for p in places {
+                            keyed.push((p.at.to_string(), FindingEntry::Havoc(p, transitions)));
+                        }
+                    }
+                }
+            }
+            keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
+            keyed.into_iter().map(|(_, e)| e).collect()
+        } else {
+            self.findings.iter().map(FindingEntry::Direct).collect()
+        };
+        entries.into_iter().map(|entry| match entry {
+            FindingEntry::Direct(Finding::Write {
+                at,
+                function,
+                transitions,
+            }) => PlaceFinding::Write {
+                at,
+                function: function.as_deref(),
+                transitions: transitions
+                    .iter()
+                    .map(|t| PlaceTransition {
+                        from: &t.from,
+                        to: &t.to,
+                        baseline: t.baseline,
+                        trace: &t.trace,
+                        target: None,
+                    })
+                    .collect(),
+            },
+            FindingEntry::Direct(Finding::Unguarded {
+                at,
+                function,
+                baseline,
+            }) => PlaceFinding::Unguarded {
+                at,
+                function: function.as_deref(),
+                baseline: *baseline,
+            },
+            FindingEntry::Direct(Finding::State {
+                state,
+                at,
+                unreachable,
+                baseline,
+            }) => PlaceFinding::State {
+                state,
+                at,
+                unreachable: *unreachable,
+                baseline: *baseline,
+            },
+            FindingEntry::Direct(Finding::Havoc { .. }) => {
+                unreachable!("havoc groups expand into FindingEntry::Havoc")
+            }
+            FindingEntry::Havoc(place, transitions) => {
+                let target = Some(PlaceTarget {
+                    process: &place.process,
+                    at: &place.at,
+                    via: &place.via,
+                });
+                PlaceFinding::Write {
+                    at: &place.at,
+                    function: place.function.as_deref(),
+                    transitions: transitions
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| PlaceTransition {
+                            from: &t.from,
+                            to: &t.to,
+                            baseline: place.baseline.get(i).copied().flatten(),
+                            trace: &t.trace,
+                            target,
+                        })
+                        .collect(),
+                }
+            }
+        })
+    }
+}
+
+/// One finding of a user promise in the per-place view (what version 9
+/// stored).
+#[derive(Debug, Clone)]
+pub struct PlaceUserFinding<'a> {
+    pub at: &'a Loc,
+    pub function: Option<&'a str>,
+    pub baseline: Option<Mark>,
+    trace: &'a [Step],
+    target: Option<PlaceTarget<'a>>,
+}
+
+impl<'a> PlaceUserFinding<'a> {
+    /// The counterexample trace, with its last step shown at this place when
+    /// it comes from a [`UserFinding::Havoc`].
+    pub fn trace(&self) -> Cow<'a, [Step]> {
+        rebind_trace(self.trace, self.target)
+    }
+}
+
+enum UserEntry<'a> {
+    Step {
+        at: &'a Loc,
+        function: Option<&'a str>,
+        baseline: Option<Mark>,
+        trace: &'a [Step],
+    },
+    Havoc(&'a UserHavocPlace, &'a [Step]),
+}
+
+impl UserReport {
+    /// Every finding in the per-place view: each place of a
+    /// [`UserFinding::Havoc`] appears in `at`-text order alongside ordinary
+    /// findings, without materializing every place's trace up front.
+    pub fn per_place(&self) -> impl Iterator<Item = PlaceUserFinding<'_>> {
+        let has_havoc = self
+            .findings
+            .iter()
+            .any(|f| matches!(f, UserFinding::Havoc { .. }));
+        let entries: Vec<UserEntry<'_>> = if has_havoc {
+            let mut keyed: Vec<(String, UserEntry<'_>)> = Vec::new();
+            for f in &self.findings {
+                match f {
+                    UserFinding::Step {
+                        at,
+                        function,
+                        baseline,
+                        trace,
+                    } => keyed.push((
+                        at.to_string(),
+                        UserEntry::Step {
+                            at,
+                            function: function.as_deref(),
+                            baseline: *baseline,
+                            trace,
+                        },
+                    )),
+                    UserFinding::Havoc { places, trace } => {
+                        for p in places {
+                            keyed.push((p.at.to_string(), UserEntry::Havoc(p, trace)));
+                        }
+                    }
+                }
+            }
+            keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
+            keyed.into_iter().map(|(_, e)| e).collect()
+        } else {
+            self.findings
+                .iter()
+                .map(|f| match f {
+                    UserFinding::Step {
+                        at,
+                        function,
+                        baseline,
+                        trace,
+                    } => UserEntry::Step {
+                        at,
+                        function: function.as_deref(),
+                        baseline: *baseline,
+                        trace,
+                    },
+                    UserFinding::Havoc { .. } => {
+                        unreachable!("checked above that findings has no Havoc variant")
+                    }
+                })
+                .collect()
+        };
+        entries.into_iter().map(|entry| match entry {
+            UserEntry::Step {
+                at,
+                function,
+                baseline,
+                trace,
+            } => PlaceUserFinding {
+                at,
+                function,
+                baseline,
+                trace,
+                target: None,
+            },
+            UserEntry::Havoc(place, trace) => PlaceUserFinding {
+                at: &place.at,
+                function: place.function.as_deref(),
+                baseline: place.baseline,
+                trace,
+                target: Some(PlaceTarget {
+                    process: &place.process,
+                    at: &place.at,
+                    via: &place.via,
+                }),
+            },
+        })
+    }
 }
 
 /// How big the model of a user promise is, and what it grew through.
@@ -547,38 +890,35 @@ pub struct SliceSize {
     pub left_out: usize,
 }
 
-/// The events found, each one the havoc step raised ([`HAVOC_AT`]) once at
-/// every place of a havoc it stands for: any of them could have taken it
-/// (`docs/model.md`, "Havoc subsumption").
-fn at_places(model: &Model, found: &[Found]) -> Vec<Found> {
-    let Some(havoc) = &model.havoc else {
-        return found.to_vec();
-    };
-    let places: BTreeSet<String> = havoc.places.iter().map(|p| p.at.to_string()).collect();
-    // A statement may be a havoc and something else at once (a nested
-    // write): each event once, with the first trace that raised it.
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::with_capacity(found.len());
-    for f in found {
-        let ats: Vec<&str> = if f.event.at == HAVOC_AT {
-            places.iter().map(String::as_str).collect()
-        } else {
-            vec![f.event.at.as_str()]
-        };
-        for at in ats {
-            let event = super::tla::Event {
-                at: at.to_owned(),
-                ..f.event.clone()
-            };
-            if seen.insert(event.clone()) {
-                out.push(Found {
-                    event,
-                    trace: f.trace.clone(),
-                });
-            }
+/// Distinct havoc places keyed by their `at` text, keeping the first entry of
+/// `HavocStep::places` for each text (what [`translate`] picks).
+fn havoc_places(model: &Model) -> BTreeMap<String, &super::model::Place> {
+    let mut places = BTreeMap::new();
+    if let Some(havoc) = &model.havoc {
+        for p in &havoc.places {
+            places.entry(p.at.to_string()).or_insert(p);
         }
     }
-    out
+    places
+}
+
+/// Earliest event found for each `(from, to)` transition, with its index in
+/// `Exploration::found`.
+type FirstByTrans<'a> = BTreeMap<(&'a str, &'a str), (usize, &'a Found)>;
+
+fn merge_first<'a>(own: &FirstByTrans<'a>, havoc: &FirstByTrans<'a>) -> FirstByTrans<'a> {
+    let mut merged = own.clone();
+    for (&key, &(idx, f)) in havoc {
+        merged
+            .entry(key)
+            .and_modify(|cur| {
+                if idx < cur.0 {
+                    *cur = (idx, f);
+                }
+            })
+            .or_insert((idx, f));
+    }
+    merged
 }
 
 /// What the model ran as another process: havoc-only processes of the same
@@ -656,12 +996,12 @@ pub fn entity_report(
             entity.name
         ));
     }
-    let mut by_kind: BTreeMap<EventKind, BTreeMap<String, Vec<&super::run::Found>>> =
-        BTreeMap::new();
+    let havoc_map = havoc_places(model);
+    let mut own_by_kind: BTreeMap<EventKind, BTreeMap<&str, FirstByTrans<'_>>> = BTreeMap::new();
+    let mut havoc_by_kind: BTreeMap<EventKind, FirstByTrans<'_>> = BTreeMap::new();
     let mut reached = BTreeSet::new();
     let mut exits = BTreeSet::new();
-    let found = at_places(model, &exploration.found);
-    for found in &found {
+    for (idx, found) in exploration.found.iter().enumerate() {
         let e = &found.event;
         match e.kind {
             EventKind::Reach => {
@@ -670,45 +1010,96 @@ pub fn entity_report(
             EventKind::Exit => {
                 exits.insert(e.from.clone());
             }
-            kind => by_kind
-                .entry(kind)
-                .or_default()
-                .entry(e.at.clone())
-                .or_default()
-                .push(found),
+            kind if e.at == HAVOC_AT => {
+                havoc_by_kind
+                    .entry(kind)
+                    .or_default()
+                    .entry((e.from.as_str(), e.to.as_str()))
+                    .or_insert((idx, found));
+            }
+            kind => {
+                own_by_kind
+                    .entry(kind)
+                    .or_default()
+                    .entry(e.at.as_str())
+                    .or_default()
+                    .entry((e.from.as_str(), e.to.as_str()))
+                    .or_insert((idx, found));
+            }
         }
     }
     if !model.starts_absent {
         reached.extend(model.states.iter().cloned());
     }
     let writes = |kind: EventKind| -> Vec<Finding> {
-        let Some(by_at) = by_kind.get(&kind) else {
-            return vec![];
-        };
-        by_at
-            .iter()
-            .map(|(at, founds)| {
-                let mut transitions: Vec<TransitionFinding> = founds
-                    .iter()
-                    .map(|f| TransitionFinding {
+        let own = own_by_kind.get(&kind);
+        let havoc_trans = havoc_by_kind.get(&kind);
+        let mut findings = Vec::new();
+        if let Some(by_at) = own {
+            for (&at, own_trans) in by_at {
+                // A havoc place with events of its own for this promise keeps
+                // an ordinary write finding with both sets of transitions,
+                // earliest event winning per (from, to).
+                let merged;
+                let source = if havoc_map.contains_key(at)
+                    && let Some(havoc_trans) = havoc_trans
+                {
+                    merged = merge_first(own_trans, havoc_trans);
+                    &merged
+                } else {
+                    own_trans
+                };
+                let transitions = source
+                    .values()
+                    .map(|(_, f)| TransitionFinding {
                         from: f.event.from.clone(),
                         to: f.event.to.clone(),
                         baseline: None,
-                        trace: translate(model, &f.trace, &f.event.to, &f.event.at),
+                        trace: translate(model, &f.trace, &f.event.to, at),
                     })
                     .collect();
-                transitions.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
-                Finding::Write {
-                    at: Loc::try_from(at.clone()).unwrap_or(Loc {
-                        file: at.clone(),
-                        line: 0,
-                        column: 0,
-                    }),
+                findings.push(Finding::Write {
+                    at: parse_loc(at),
                     function: None,
                     transitions,
-                }
-            })
-            .collect()
+                });
+            }
+        }
+        if let Some(havoc_trans) = havoc_trans
+            && !havoc_trans.is_empty()
+        {
+            let group_places: Vec<(&str, &super::model::Place)> = havoc_map
+                .iter()
+                .filter(|(at, _)| own.is_none_or(|m| !m.contains_key(at.as_str())))
+                .map(|(at, &p)| (at.as_str(), p))
+                .collect();
+            if let Some((first_at, _)) = group_places.first() {
+                let transitions: Vec<HavocTransition> = havoc_trans
+                    .values()
+                    .map(|(_, f)| HavocTransition {
+                        from: f.event.from.clone(),
+                        to: f.event.to.clone(),
+                        trace: translate(model, &f.trace, &f.event.to, first_at),
+                    })
+                    .collect();
+                let count = transitions.len();
+                let places = group_places
+                    .into_iter()
+                    .map(|(_, p)| HavocPlace {
+                        process: p.process.clone(),
+                        at: p.at.clone(),
+                        via: p.via.clone(),
+                        function: None,
+                        baseline: vec![None; count],
+                    })
+                    .collect();
+                findings.push(Finding::Havoc {
+                    places,
+                    transitions,
+                });
+            }
+        }
+        findings
     };
     let verdict = |findings: &[Finding]| {
         if findings.is_empty() {
@@ -863,28 +1254,75 @@ pub fn promise_report(
                 .join(", ")
         ));
     }
-    let mut findings: BTreeMap<String, UserFinding> = BTreeMap::new();
+    let havoc_map = havoc_places(model);
+    let mut own_first: BTreeMap<&str, (usize, &Found)> = BTreeMap::new();
+    let mut first_havoc: Option<(usize, &Found)> = None;
     let mut bounds = BTreeSet::new();
     let mut messages = BTreeSet::new();
-    for found in &at_places(model, &exploration.found) {
+    for (idx, found) in exploration.found.iter().enumerate() {
         match found.event.kind {
-            EventKind::Promise => {
-                findings
-                    .entry(found.event.at.clone())
-                    .or_insert_with(|| UserFinding {
-                        at: parse_loc(&found.event.at),
-                        function: None,
-                        baseline: None,
-                        trace: translate(model, &found.trace, "-", &found.event.at),
-                    });
+            EventKind::Promise if found.event.at == HAVOC_AT => {
+                if first_havoc.is_none() {
+                    first_havoc = Some((idx, found));
+                }
             }
-            EventKind::Bound if found.event.from == "messages" => {
-                messages.insert(found.event.at.clone());
+            EventKind::Promise => {
+                own_first
+                    .entry(found.event.at.as_str())
+                    .or_insert((idx, found));
             }
             EventKind::Bound => {
-                bounds.insert(found.event.at.clone());
+                let target = if found.event.from == "messages" {
+                    &mut messages
+                } else {
+                    &mut bounds
+                };
+                if found.event.at == HAVOC_AT {
+                    target.extend(havoc_map.keys().cloned());
+                } else {
+                    target.insert(found.event.at.clone());
+                }
             }
             _ => {}
+        }
+    }
+    let mut findings: Vec<UserFinding> = Vec::new();
+    for (&at, &(idx, found)) in &own_first {
+        // A havoc place whose first breaking event was the havoc step's goes
+        // into the group below instead of an ordinary finding.
+        if havoc_map.contains_key(at) && first_havoc.is_some_and(|(h_idx, _)| h_idx < idx) {
+            continue;
+        }
+        findings.push(UserFinding::Step {
+            at: parse_loc(at),
+            function: None,
+            baseline: None,
+            trace: translate(model, &found.trace, "-", at),
+        });
+    }
+    if let Some((h_idx, found)) = first_havoc {
+        let group_places: Vec<(&str, &super::model::Place)> = havoc_map
+            .iter()
+            .filter(|(at, _)| {
+                own_first
+                    .get(at.as_str())
+                    .is_none_or(|&(idx, _)| h_idx < idx)
+            })
+            .map(|(at, &p)| (at.as_str(), p))
+            .collect();
+        if let Some((first_at, _)) = group_places.first() {
+            let trace = translate(model, &found.trace, "-", first_at);
+            let places = group_places
+                .into_iter()
+                .map(|(_, p)| UserHavocPlace {
+                    process: p.process.clone(),
+                    at: p.at.clone(),
+                    via: p.via.clone(),
+                    function: None,
+                    baseline: None,
+                })
+                .collect();
+            findings.push(UserFinding::Havoc { places, trace });
         }
     }
     if !messages.is_empty() {
@@ -927,7 +1365,6 @@ pub fn promise_report(
         .map(|p| (p.id.clone(), statements(p)))
         .collect();
     by_process.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let findings: Vec<UserFinding> = findings.into_values().collect();
     UserReport {
         promise: promise.name.clone(),
         entity: promise.entity.clone(),
@@ -1508,10 +1945,10 @@ pub fn render(report: &Report) -> String {
             let _ = writeln!(out, "  note: {note}");
         }
         let _ = writeln!(out, "  {}", p.verdict);
-        for f in &p.findings {
+        for f in p.per_place() {
             let _ = writeln!(out, "    {}{}", f.at, mark(f.baseline));
             let _ = writeln!(out, "      how it happens:");
-            for (i, s) in f.trace.iter().enumerate() {
+            for (i, s) in f.trace().iter().enumerate() {
                 let who = if s.run == 0 {
                     s.process.clone()
                 } else {
@@ -1548,9 +1985,9 @@ pub fn render(report: &Report) -> String {
                 .map(|w| format!(" ({w})"))
                 .unwrap_or_default();
             let _ = writeln!(out, "  {:<26}{}{why}", p.promise.name(), p.verdict);
-            for f in &p.findings {
+            for f in p.per_place() {
                 match f {
-                    Finding::Write {
+                    PlaceFinding::Write {
                         at, transitions, ..
                     } => {
                         let list: Vec<String> = transitions
@@ -1560,7 +1997,7 @@ pub fn render(report: &Report) -> String {
                         let _ = writeln!(out, "    {at}  {}", list.join(", "));
                         if let Some(t) = transitions.first() {
                             let _ = writeln!(out, "      how {} -> {} happens:", t.from, t.to);
-                            for (i, s) in t.trace.iter().enumerate() {
+                            for (i, s) in t.trace().iter().enumerate() {
                                 let who = if s.run == 0 {
                                     s.process.clone()
                                 } else {
@@ -1573,25 +2010,25 @@ pub fn render(report: &Report) -> String {
                             }
                         }
                     }
-                    Finding::Unguarded { at, baseline, .. } => {
+                    PlaceFinding::Unguarded { at, baseline, .. } => {
                         let _ = writeln!(
                             out,
                             "    {at}  constrains no status, and no lock taken before a tested read guards it{}",
-                            mark(*baseline)
+                            mark(baseline)
                         );
                     }
-                    Finding::State {
+                    PlaceFinding::State {
                         state,
                         at,
                         unreachable,
                         baseline,
                     } => {
-                        let why = if *unreachable {
+                        let why = if unreachable {
                             "no run reaches it"
                         } else {
                             "no transition leaves it"
                         };
-                        let _ = writeln!(out, "    {state} ({at}): {why}{}", mark(*baseline));
+                        let _ = writeln!(out, "    {state} ({at}): {why}{}", mark(baseline));
                     }
                 }
             }
