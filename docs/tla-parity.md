@@ -151,8 +151,42 @@ module by its name, whatever file it came from.
 | a theorem named in the configuration | `THEOREM Small == x < 3` with `INVARIANT Small`: TLC exits 151 (not a definition), the checker took it as one and gave a verdict. New refusal. |
 | a file named like a standard module next to the spec | TLC loads `Sequences.tla` from the spec's directory in place of its own, also for its own trace module; the checker uses the one it implements. New refusal. |
 | `ALIAS` that is not a record written in the spec | Compared: an alias written `[field \|-> ...]`, on a violation, a deadlock and a liveness lasso (primed variables included), one whose evaluation fails, and one the spec does not define (TLC 1.8.0 prints `_ALIASEvalError` and goes on, so does the checker): same numbers and same state text. Fields TLC treats specially (`_format`) were not compared, so an alias that could carry one is refused. |
-| the other CommunityModules modules (`SVG`, `IOUtils`, `Json`, `VectorClocks`, `CSV`, `Graphs`, ...) | Not embedded: they write files, read the environment, or have native code not compared. With the refusals off the three animation models (`SVG`, `ALIAS`) and `TLC/TestGraphs.cfg` (`IOUtils`) gave TLC 1.8.0's numbers. |
+| the other CommunityModules modules (`SVG`, `IOUtils`, `Json`, `VectorClocks`, `CSV`, `Graphs`, ...) | Not embedded: they write files, read the environment, or have native code not compared. With the refusals off the three animation models (`SVG`, `ALIAS`) and `TLC/TestGraphs.cfg` (`IOUtils`) gave TLC 1.8.0's numbers ([#157](https://github.com/IsraelAraujo70/anabasis/issues/157)). |
+| `CBOR`, `GraphViz`, with or without a file of that name next to the spec | TLC with the CommunityModules jar replaces their operators with Java, by the module's name; the checker has no code for them. With a spec's own `CBOR.tla` defining `ToCBOR(v) == <<99>>`, the checker ran that definition (exit 0) and TLC its Java (exit 12). Found by the cross-review. |
 | `RandomElement`, `Randomization` | TLC's counts change from run to run (`SpanningTree/SpanTreeRandom.cfg`: 32,419, 57,254, 141,460 distinct states on three runs). |
+
+Follow-ups: the operators and modules not compared
+([#157](https://github.com/IsraelAraujo70/anabasis/issues/157)),
+`POSTCONDITION` and the `TLCGet` keys
+([#158](https://github.com/IsraelAraujo70/anabasis/issues/158)), the lasso
+under a view ([#159](https://github.com/IsraelAraujo70/anabasis/issues/159)).
+
+## Known differences
+
+Where `anabasis tla` gives a verdict and TLC another answer. None shows on
+the models of this page or of the corpus; all were there before #153 and
+are in the checker, not in what `tla` refuses.
+
+- **The order of strings that are words of a standard module**
+  ([#156](https://github.com/IsraelAraujo70/anabasis/issues/156)). TLC
+  orders strings by when it first read them, and it reads the words of the
+  standard modules (`Nat`, `Int`, `Head`, `a`, `error`, ...) before a spec's
+  strings; the checker reads no text for those modules. `CHOOSE x \in
+  {"zz", "Nat"} : TRUE` is `"Nat"` on TLC and `"zz"` on the checker, and a
+  spec whose states depend on such a choice, or on the order a fold of the
+  CommunityModules visits such strings in, gets other counts (a deadlock
+  after 3 states on TLC 1.7.4 and 1.8.0, after 2 on the checker). About 30
+  of the 133 models above have such a string and all give TLC's answer, so
+  refusing every one would refuse them; the difference needs a spec that
+  picks among them.
+- **What TLC rejects before checking**
+  ([#160](https://github.com/IsraelAraujo70/anabasis/issues/160)): a bound
+  variable named like a declared one ("Multiply-defined symbol", TLC exits
+  150, the checker gives a verdict); an invariant without variables that is
+  false (TLC exits 151, the checker 12); a file next to the spec named like
+  a module TLC has Java for (`TransitiveClosure`, `AnySet`). And one error
+  where TLC gives a verdict: an unbalanced `"` in the text after a module's
+  `====`.
 
 What the 16 refusals name (a model can name several):
 

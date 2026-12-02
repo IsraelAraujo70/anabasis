@@ -37,6 +37,9 @@ a change to a format's version is always listed here, under **Formats**.
   (TLC loads it, the checker does not).
 - `TLCGet("level")` is refused with its own reason: TLC 1.7.4 and TLC 1.8.0
   give different levels.
+- The modules `CBOR` and `GraphViz` are refused also with a file of that
+  name next to the spec: TLC with the CommunityModules jar replaces their
+  operators with Java.
 - The checker goes on, as TLC 1.8.0, when the `ALIAS` of a configuration
   names what the spec does not define, and prints `_ALIASEvalError` with
   each state (it stopped with status 151).

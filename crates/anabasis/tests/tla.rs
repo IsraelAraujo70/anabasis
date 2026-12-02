@@ -763,6 +763,48 @@ fn bitwise_not_is_refused_by_name() {
     );
 }
 
+/// TLC with the CommunityModules jar replaces `ToCBOR` of any module named
+/// `CBOR` with Java, also the spec's own: its `<<99>>` is not what TLC runs.
+#[test]
+fn a_module_tlc_has_java_for_and_the_checker_has_not_is_refused_with_its_file() {
+    let dir = TempDir::new("tla-local-cbor");
+    fs::write(
+        dir.0.join("CBOR.tla"),
+        "---- MODULE CBOR ----\nToCBOR(v) == <<99>>\n====\n",
+    )
+    .expect("writes CBOR.tla");
+    fs::write(
+        dir.0.join("LocalCbor.tla"),
+        "---- MODULE LocalCbor ----\n\
+         EXTENDS Naturals, CBOR, Functions\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = (x + 1) % 2\n\
+         Same == ToCBOR(x) = <<99>>\n\
+         ====\n",
+    )
+    .expect("writes spec");
+    fs::write(
+        dir.0.join("LocalCbor.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Same\n",
+    )
+    .expect("writes cfg");
+
+    let (mine, stdout) = anabasis_in(&dir.0, "LocalCbor", &[]);
+    assert_eq!(mine.exit, 255, "{stdout}");
+    assert!(
+        stdout.contains(
+            "the module CBOR (LocalCbor.tla:2), from the TLA+ CommunityModules: TLC replaces its operators with Java code the checker does not have"
+        ),
+        "{stdout}"
+    );
+    // what the refusal is for: with the jar TLC does not see the invariant hold
+    if let Some(tlc) = library_tlc_checker() {
+        let (theirs, out) = library_tlc_in(&tlc, &dir.0, "LocalCbor", &[]);
+        assert_ne!(theirs.exit, 0, "library TLC on LocalCbor:\n{out}");
+    }
+}
+
 #[test]
 fn theorem_named_in_configuration_is_refused_and_tlc_exits_151() {
     refused(

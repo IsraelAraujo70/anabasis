@@ -279,6 +279,12 @@ const NATIVE_COMMUNITY: &[&str] = &[
     "VectorClocks",
 ];
 
+/// CommunityModules modules the checker has no native code for, and whose
+/// operators the CommunityModules jar replaces with Java: TLC does that by
+/// the module's name, also for a file of that name next to the spec, so
+/// they are refused with or without one.
+const JAVA_COMMUNITY: &[&str] = &["CBOR", "GraphViz"];
+
 /// Operators whose value TLC picks at random or from the clock: the states
 /// TLC explores, and so its counts, change from run to run.
 const RANDOM: &[(&str, &str)] = &[
@@ -922,6 +928,10 @@ impl ModuleState<'_> {
             refused.push(format!(
                 "the module {name} ({where_at}), from the TLA+ CommunityModules: the checker replaces its operators with code not compared with TLC"
             ));
+        } else if JAVA_COMMUNITY.contains(&name) {
+            refused.push(format!(
+                "the module {name} ({where_at}), from the TLA+ CommunityModules: TLC replaces its operators with Java code the checker does not have"
+            ));
         } else if path.is_file() {
             // Read even when the file also declares a module of this
             // name: what it loads is refused too.
@@ -1361,6 +1371,36 @@ mod tests {
                     "TLC Java override ({module}, {op}) is missing from everystate native_overrides()"
                 );
             }
+        }
+
+        // Every module the jar has Java for (the classes its
+        // `tlc2/overrides/TLCOverrides` lists) is embedded or refused by
+        // name: TLC applies them to any module of that name.
+        for module in [
+            "BagsExt",
+            "Bitwise",
+            "CBOR",
+            "CSV",
+            "Combinatorics",
+            "DyadicRationals",
+            "FiniteSetsExt",
+            "Functions",
+            "GraphViz",
+            "Graphs",
+            "IOUtils",
+            "Json",
+            "SVG",
+            "SequencesExt",
+            "Statistics",
+            "UndirectedGraphs",
+            "VectorClocks",
+        ] {
+            assert!(
+                library_mods.contains(module)
+                    || NATIVE_COMMUNITY.contains(&module)
+                    || JAVA_COMMUNITY.contains(&module),
+                "TLC has Java code for the module {module}, which tla neither embeds nor refuses"
+            );
         }
     }
 

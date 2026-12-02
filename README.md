@@ -407,7 +407,10 @@ code, the ones compared with TLC run (`Range`, `Max`, `Min`, `IsPrefix`,
 it is a record written in the spec.
 
 What it cannot promise TLC's answer for, it refuses by name with status 255
-before checking, never with a verdict:
+before checking, never with a verdict (the
+[known differences](docs/tla-parity.md#known-differences) are the
+exceptions found so far: the order of strings that are also words of a
+standard module, and specs TLC rejects before checking):
 
 - a TLC option other than the ones above (and those without effect:
   `-cleanup`, `-nowarning`, `-noTE`, `-noTEBin`, `-noGenerateSpecTE`,
@@ -427,10 +430,10 @@ before checking, never with a verdict:
   registers in an `ASSUME` or an action constraint;
 - a library operator the checker replaces with code not compared with TLC
   (`SetToSeq`, `FoldSet`, `IsInjective`, ...), the CommunityModules modules
-  it does not embed (`SVG`, `IOUtils`, `Json`, ...), a file next to the spec
-  named like a standard module, or like an embedded module with native code
-  when it is not that module, and any module that is neither standard,
-  embedded, nor a `.tla` file next to the spec.
+  it does not embed (`SVG`, `IOUtils`, `Json`, `CBOR`, ...), a file next to
+  the spec named like a standard module, or like an embedded module with
+  native code when it is not that module, and any module that is neither
+  standard, embedded, nor a `.tla` file next to the spec.
 
 ```text
 $ anabasis tla Spec.tla -config Spec.cfg

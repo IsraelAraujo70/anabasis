@@ -54,6 +54,11 @@ same answers as TLC and a faster CI.
   TLC are now refused: a `VIEW` with a `PROPERTY`, a theorem named in the
   configuration, `TLCGet` in an indented definition, a file named like a
   standard module next to the spec ([tla-parity.md](tla-parity.md)).
+  Follow-ups: [#156][#156] (the order of strings that are words of a
+  standard module, a difference the checker has since #145), [#157][#157]
+  (the rest of the CommunityModules), [#158][#158] (`POSTCONDITION` and the
+  `TLCGet` keys), [#159][#159] (the lasso under a view), [#160][#160] (specs
+  TLC rejects before checking).
 - [#141][#141]: `watch` leaks each parsed model; a long-running process
   must not.
 - [#143][#143]: havoc-step events repeat a full trace at every havoc place.
@@ -323,6 +328,11 @@ request.
 [#144]: https://github.com/IsraelAraujo70/anabasis/pull/144
 [#145]: https://github.com/IsraelAraujo70/anabasis/issues/145
 [#153]: https://github.com/IsraelAraujo70/anabasis/issues/153
+[#156]: https://github.com/IsraelAraujo70/anabasis/issues/156
+[#157]: https://github.com/IsraelAraujo70/anabasis/issues/157
+[#158]: https://github.com/IsraelAraujo70/anabasis/issues/158
+[#159]: https://github.com/IsraelAraujo70/anabasis/issues/159
+[#160]: https://github.com/IsraelAraujo70/anabasis/issues/160
 [#146]: https://github.com/IsraelAraujo70/anabasis/issues/146
 [#147]: https://github.com/IsraelAraujo70/anabasis/issues/147
 [#150]: https://github.com/IsraelAraujo70/anabasis/issues/150
