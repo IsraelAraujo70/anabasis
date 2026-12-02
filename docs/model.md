@@ -263,6 +263,104 @@ of havoc-only processes and that each is reported at its place, with a
 trace ending in it, on everystate and TLC (seen failing without the
 collapse: 54 states with 2 such processes, 4,374 with 6).
 
+## Havoc subsumption
+
+The collapse above helps only processes that are nothing but havocs. On
+large real code havocs sit inside processes that also read and write the
+row, and they are 68 to 91% of a model's steps (#137). Each such step
+branches over every status and every tracked value, and each run that goes
+through M havocs has M more places to be: a real model made 400 to 1,050
+next states per state (about 5 in a hand-written one) and did not finish in
+20 minutes. So in a model where it is sound, the havocs of the row run as
+one step of the model instead of a step of each run that reaches them
+(`model::subsume`, `HavocStep`, the action `Havoc` in `tla.rs`):
+
+- no run takes a step at a havoc: it goes past it, as it already could
+  when the code there did nothing ("Paths");
+- one step, enabled whenever no run holds the row lock or is in an atomic
+  step, leaves the row in any status, or absent, with any tracked values,
+  committed at once (and `born`, `hist` as a havoc step left them),
+  and raises the events a havoc step raised at `*havoc`, a token the report
+  reads as every havoc of the row that some run took a step at;
+- a process left with no step but reads changes nothing and leaves the
+  model; its havocs stay among the step's places (the report notes them).
+
+In a trace, the step is shown as the havoc whose place the event is at
+when it is the last step, else as the first havoc of the model: any of them
+could take it.
+
+**When** (`model::subsumable`, checked on the built model; any other model
+keeps a step per havoc, `tests/model.rs` checks a havoc in a transaction
+and one in a loop).
+Each havoc must make one choice, the row's new status and values, and meet
+nothing a run holds:
+
+- one row, no related row (a havoc there picks a row);
+- no lease (a havoc may take it for the run it is in) and no counts or
+  outbox (a havoc of a count is reported at once and not followed);
+- no havoc in a transaction (it may write through the run's connection,
+  which holds the row lock). A havoc outside one meets only the row lock,
+  which it waits to be free, and another run's atomic step, in which it
+  does not run: the havoc step has the same two guards, and writes the
+  committed row too, as such a havoc did. Neither reads or writes key
+  locks or locks by id;
+- no havoc in a loop: the walk past it may come back to the loop's head,
+  which a walk does not enter twice ("an iteration that comes back to the
+  head without running a statement did nothing"), so the iteration the
+  havoc was in, and what its tests narrow or hear, would be lost;
+- what follows a havoc in its step reads nothing shared: no provider's word
+  (an honest answer depends on what the provider did by then) and no
+  transaction end after it. Tests, throws and inputs read only the run's
+  own record.
+
+**Every behaviour of the code is still in the model.** Write M for the
+model with a step per havoc and M' for this one. A havoc step of M, at
+havoc X, reads only shared variables (its guards: the row lock is free, no
+atomic step runs) and the run's place, and writes the row and its
+committed copy, `born`, `hist`, the run's place and its `known`. Take a behaviour of M
+and a run in it that stops before X (a step S1 that runs statement P and
+the path m1 to X) and later takes a havoc step S2 there (X, then the path
+m2 to the next stop B). M has the step S' from P along m1, past X, along
+m2 to B: the walk past a havoc and the steps after it are the same paths
+(outside a loop; inside one, the walk past X stops at the loop's head,
+which is why the condition leaves loops out).
+In M', the run takes S' when M took S1, and the havoc step with the same
+choice when M took S2. S' changes what S1 changed and raises the same
+events (those of P, and a user promise's, on the same change). m2, taken
+earlier, reads only the run's own record, which nothing changes between S1
+and S2 but S2's havoc, and that changes only `known`; inputs chosen in m2
+come from the same sets. The havoc step is enabled whenever S2 was and
+makes the same change, with the same events at X (and at every other
+havoc). `known` is never widened to every status in M', so it is a subset
+of M's at every later write: every stale write M reports, M' reports. A
+step of M that stays at X (a havoc may run again) is one havoc step of M'.
+So every state of the row M reaches, M' reaches, with every event, at the
+same place, with the same from and to. A process M' drops has only reads
+left, none in an atomic step: a read changes no shared variable, raises
+no event and takes no lock (a commit or rollback of a transaction that
+only read changes nothing either).
+
+**What it adds** (where M' may report what M does not; the contract allows
+more behaviours, never fewer). The havoc step may run at a moment no run is
+at a havoc, even before any could reach one (before a create, or before a
+test that guards the havoc holds), and its events
+are raised at every havoc, also one whose run could not be there then, or
+ever (code past a test that never holds). And a run that read the row and
+then went through a havoc still acts on what it read, where M forgot it:
+M already reports such a write as stale through the path that goes past
+the havoc whenever another run can change the row in between, which
+another run of the havoc's own process does. A havoc no run can reach
+still makes every status reachable and left, so `no-dead-state` may hold
+where M found a dead state. On the corpus nothing changes: every report of
+the 86 twins is identical before and after (timings aside).
+
+**What it saves.** The states of a run no longer count the havocs it goes
+through, and each state has one step that branches over the row's values
+instead of one per run at a havoc. `tests/model.rs` builds a process that
+reads the row, goes through M havocs under tests the model cannot read and
+writes it: with a step per havoc it had 207 states with M = 2 and 1,071
+with M = 6; now the same number for both.
+
 ## Write summaries
 
 `void this.notifications.orderChanged(id)` in a hook queued to run after a
@@ -1381,6 +1479,39 @@ IR's size. What still grows past linear: about twice what follows per such
 `try` in a row and three times per level of nesting. On projects small
 enough for `check` to finish, 9728cb3 and #111 give the same verdicts; from
 four such methods on one entity both are `too-large` (#113).
+
+#137 runs the havocs of a model as one step ("Havoc subsumption"). Release
+builds on 4 CPUs (`taskset`) of an 8 vCPU Boat sandbox, base `origin/main`
+at c427903 (with #135), head c40c4b0 (the PR merged with it), sides
+interleaved:
+
+| Measure | Before | After |
+|---|---|---|
+| large IR, `check --entity Payment`, 7 rounds (load 2.6 to 5.7) | median 20.53 s (20.45–20.64), 6 of 7 verdicts `too-large` in every round | median 16.35 s (15.08–20.57), all 7 verdicts in every round (5 violated, 1 holds, 1 n/a) |
+| its peak RSS, per process | `anabasis` 250 MB, `everystate` 125–131 MB | `anabasis` 406 MB, `everystate` 19–24 MB |
+| the job's synthetic project, 5 rounds (load 4 to 9) | median 12.9 s (12.1–18.6) | median 14.2 s (12.5–14.6) |
+
+Every run passed the job. The synthetic project: no measurable difference
+(the ranges overlap), as expected: none of its models has a havoc, and the
+slow ones are promises over two rows, which keep a step per havoc. The
+large IR: before, the status model and `payment-done-is-empty` stopped at
+the 20 s budget; after, its three models check in 0.1 to 1.2 s (54, 10
+and 270 states). What is left, the time and the peak, is the report: every
+event of the havoc step becomes a transition at each of the 3,440 havoc
+places, each with its own trace, an 80 MB JSON of 17,200 findings, 96,320
+transitions and 199,520 trace steps. Measured with a diagnostic build that
+expands the step's events to one place only: 1.2 MB of JSON, peak 220 MB,
+1.9 to 2.7 s. So `report::at_places`, `translate` and serialization take
+the extra 186 MB and about 14 s (#143). The collapse of #101 reported the
+same through `Expand`; it only shows now because the models finish. With
+#134's checkers in `anabasis` (#142's head with this change on it, the job
+run once, plus 3 sampled runs), the peak is 433 to 436 MB, below #142
+alone (464 to 470 MB, the checkers exploring to the budget): under the
+job's 512 MB together. On the same project with 2 routes of 2 calls,
+where the base finishes, the verdicts and places of Payment are identical:
+57.5 s before (`payment-done-is-empty` 1,620 states), 1.0 s after (270
+states), one run each. All 86 corpus reports are identical before and
+after (timings aside), on the merged head.
 
 #111's form still copied what follows a `try` with a `return` into the runs
 that take its catch and the ones that do not: twice per such `try` in a

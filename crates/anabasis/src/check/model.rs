@@ -202,7 +202,31 @@ pub struct Model {
     /// The havoc-only processes the model runs as another one
     /// ([`compile_collapsed`]): pid and name.
     pub collapsed: Vec<(usize, String)>,
+    /// The havocs of the row as one step of the model, when they can be.
+    pub havoc: Option<HavocStep>,
 }
+
+/// Code the extractor cannot follow, as one step of the model instead of a
+/// step of each run that reaches it (`docs/model.md`, "Havoc subsumption"):
+/// at any moment it leaves the row in any status, or absent, with any
+/// tracked values. No run takes a step at a havoc any more: it goes past
+/// it, as it already could when the code there did nothing. Only for a
+/// model where every havoc makes that one choice and meets no lock,
+/// transaction or lease of a run ([`subsumable`]); any other model keeps a
+/// step per havoc.
+#[derive(Debug, Clone)]
+pub struct HavocStep {
+    /// Every havoc of the row some run took a step at, in its process: the
+    /// step raises its events at [`HAVOC_AT`], which stands for all of them.
+    pub places: Vec<Place>,
+    /// The processes it left with no step that changes anything, dropped
+    /// from the model: pid and name.
+    pub dropped: Vec<(usize, String)>,
+}
+
+/// Where the havoc step ([`HavocStep`]) raises its events: every place of
+/// [`HavocStep::places`]. No place is written like it.
+pub const HAVOC_AT: &str = "*havoc";
 
 /// The row a promise reads through a foreign key of the tracked row: the
 /// tracked row's own related row, a row of another entity with its status,
@@ -427,6 +451,9 @@ pub struct Stmt {
     /// On the related row `par` (`Model::parent`), not on a row of the
     /// entity.
     pub parent: bool,
+    /// In the body of a loop: a path past it may come back to the loop's
+    /// head, which a walk does not enter twice (`ProcCompiler::walk`).
+    pub in_loop: bool,
     /// For a statement of a process the model runs for several havoc-only
     /// ones ([`compile_collapsed`]): every place it stands for, its own
     /// first. Empty otherwise.
@@ -1244,7 +1271,17 @@ fn compile_with(
             }
         }
     }
-    let collapsed = collapsing.map_or_else(Vec::new, |c| c.finish(&mut procs));
+    let mut collapsed = collapsing.map_or_else(Vec::new, |c| c.finish(&mut procs));
+    // Like the collapse, only for `check` (a trace of `conform` names every
+    // statement it ran).
+    let havoc = (collapse
+        && lease.is_none()
+        && rows == 1
+        && parent.is_none()
+        && counters.is_empty()
+        && subsumable(&procs))
+    .then(|| subsume(&mut procs, &mut collapsed))
+    .flatten();
     // A provider is in the model when the promise reads what it did, or
     // when a step hears from it honestly about the tracked row. Otherwise
     // what it says is any value, which needs no state.
@@ -1301,8 +1338,9 @@ fn compile_with(
     let has_inputs = procs
         .iter()
         .any(|p| p.fields.iter().any(|f| f.kind == FieldKind::Input));
-    let starts_absent =
-        stmts().any(|s| !s.parent && matches!(s.kind, StmtKind::Create { .. } | StmtKind::Havoc));
+    let starts_absent = havoc.is_some()
+        || stmts()
+            .any(|s| !s.parent && matches!(s.kind, StmtKind::Create { .. } | StmtKind::Havoc));
     let used: BTreeSet<usize> = stmts().filter_map(|s| s.needs_set).collect();
     // Only the fields some statement finds the row by are kept; renumber.
     let renumber: BTreeMap<usize, usize> = used.iter().enumerate().map(|(n, o)| (*o, n)).collect();
@@ -1395,7 +1433,108 @@ fn compile_with(
         marks: marks_or_msgs.0,
         counters,
         collapsed,
+        havoc,
     })
+}
+
+/// Whether every havoc of the row in `procs` can run as one step of the
+/// model ([`HavocStep`]), the model already being of one row, with no lease,
+/// related row or counts. Each havoc then makes one choice, the row's new
+/// status and tracked values: no row among several, no lease holder, no
+/// count, and no connection to write through, since none is in a
+/// transaction. None is in a loop: the walk past a havoc there may come back
+/// to the loop's head, where it stops, so a run would lose the iteration
+/// the havoc was in. The rest of a havoc's step reads nothing shared (no
+/// provider's word, no transaction end after it), so the run may take that
+/// rest earlier, in the step that goes past the havoc. A havoc outside a
+/// transaction meets only what a run holds that the havoc step meets too:
+/// it waits for the row lock to be free and runs in no other run's atomic
+/// step.
+fn subsumable(procs: &[Proc]) -> bool {
+    let plain = procs.iter().flat_map(|p| &p.stmts).all(|s| match s.kind {
+        StmtKind::Havoc => !s.in_tx && !s.parent && !s.in_loop,
+        StmtKind::CountHavoc { .. } | StmtKind::MsgHavoc => false,
+        _ => true,
+    });
+    let shared_after = |p: &Proc, a: &Action| {
+        a.micro
+            .iter()
+            .skip_while(|m| {
+                !matches!(m, Micro::Run { stmt, .. } if matches!(p.stmts[*stmt].kind, StmtKind::Havoc))
+            })
+            .any(|m| match m {
+                Micro::Hear { from, .. } => !matches!(from, Heard::Any { .. }),
+                Micro::TxEnd { .. } | Micro::Pause => true,
+                _ => false,
+            })
+    };
+    plain
+        && procs
+            .iter()
+            .all(|p| !p.actions.iter().any(|a| shared_after(p, a)))
+}
+
+/// Takes every havoc of the row out of the runs ([`HavocStep`]): the steps
+/// that run one, and the steps that stop before one. What is left of each
+/// run are the paths that go past its havocs, which every run already had
+/// (a havoc may do nothing: `ProcCompiler::walk`). A process left with only
+/// reads, none in an atomic step, changes nothing and is dropped, with the
+/// havoc-only processes it ran for. `None` when no run took a step at a havoc.
+fn subsume(procs: &mut Vec<Proc>, collapsed: &mut Vec<(usize, String)>) -> Option<HavocStep> {
+    let is_havoc = |s: &Stmt| matches!(s.kind, StmtKind::Havoc);
+    let mut places = Vec::new();
+    let mut dropped = Vec::new();
+    procs.retain_mut(|proc| {
+        let ran: BTreeSet<usize> = proc
+            .actions
+            .iter()
+            .map(|a| a.stmt)
+            .filter(|i| is_havoc(&proc.stmts[*i]))
+            .collect();
+        if ran.is_empty() {
+            return true;
+        }
+        for &i in &ran {
+            let s = &proc.stmts[i];
+            if s.places.is_empty() {
+                places.push(Place {
+                    process: proc.id.clone(),
+                    at: s.at.clone(),
+                    via: s.via.clone(),
+                });
+            } else {
+                places.extend(s.places.iter().cloned());
+            }
+        }
+        // A step from a node runs that node's statement: the nodes before
+        // a havoc are the `from` of the steps that run one.
+        let before: BTreeSet<usize> = proc
+            .actions
+            .iter()
+            .filter(|a| ran.contains(&a.stmt))
+            .filter_map(|a| a.from)
+            .collect();
+        let stmts = &proc.stmts;
+        proc.actions
+            .retain(|a| !is_havoc(&stmts[a.stmt]) && a.to.is_none_or(|t| !before.contains(&t)));
+        // A read holds no lock; one in a `Serializable` transaction stops
+        // every other run.
+        let changes = proc.actions.iter().any(|a| {
+            let s = &stmts[a.stmt];
+            s.atomic || !matches!(s.kind, StmtKind::Read { .. } | StmtKind::ReadMany { .. })
+        });
+        if !changes {
+            dropped.push((proc.pid, proc.id.clone()));
+        }
+        changes
+    });
+    if places.is_empty() {
+        return None;
+    }
+    // A havoc-only process ran for others; all of them are dropped with it.
+    dropped.append(collapsed);
+    dropped.sort();
+    Some(HavocStep { places, dropped })
 }
 
 static EMPTY: BTreeSet<Loc> = BTreeSet::new();
@@ -3025,6 +3164,7 @@ impl<'m> ProcCompiler<'m> {
             needs_born: false,
             needs_set: None,
             parent: false,
+            in_loop: false,
             places: Vec::new(),
         })
     }
@@ -4069,6 +4209,7 @@ impl<'m> ProcCompiler<'m> {
                             needs_born: false,
                             needs_set: None,
                             parent: false,
+                            in_loop: false,
                             places: Vec::new(),
                         });
                         let stmt = self.stmts.len() - 1;
@@ -4142,7 +4283,11 @@ impl<'m> ProcCompiler<'m> {
         });
         let mut iterate = Vec::new();
         for body in bodies {
+            let first = self.stmts.len();
             let next = self.flatten(&body.nodes, head, tx);
+            self.stmts[first..]
+                .iter_mut()
+                .for_each(|s| s.in_loop = true);
             iterate.push(self.add(G::IterStart {
                 resets: resets.to_vec(),
                 choose: choose.to_vec(),
