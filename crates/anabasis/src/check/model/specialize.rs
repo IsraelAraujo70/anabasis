@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use super::graph::has_stmt;
+use super::graph::any_stmt;
 use super::names::{bind_field, listed_field, num_field, outcome_field, related_bind};
 use super::proc::{Assign, BindInfo, BindKind, Body, Class, Named, ProcCompiler, SNode};
 use super::{
@@ -1302,7 +1302,7 @@ impl<'m> ProcCompiler<'m> {
                     self.tx_iso.push(*isolation);
                     let body = self.specialize(body, assign);
                     self.tx_iso.pop();
-                    if has_stmt(&body) {
+                    if any_stmt(&body, &|_| true) {
                         out.push(SNode::Tx {
                             atomic: *isolation == Isolation::Serializable,
                             body,

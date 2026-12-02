@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::graph::has_stmt;
+use super::graph::any_stmt;
 use super::names::{outcome_field, pend_field};
 use super::proc::{Assign, Class, END, G, ProcCompiler, RawStep, SNode};
 use super::{
@@ -42,7 +42,7 @@ impl<'m> ProcCompiler<'m> {
             if let Some(over) = self.over.take() {
                 return Err(over);
             }
-            if has_stmt(&block) {
+            if any_stmt(&block, &|_| true) {
                 // A callback's outcome is what the provider says when the
                 // run starts.
                 if let Some(cb) = self.callback {

@@ -84,7 +84,19 @@ impl<'m> ProcCompiler<'m> {
                     // step: the database aborts one of two that conflict.)
                     // A call is seen at once, before the commit, so the same
                     // holds for a transaction that makes one.
-                    if creates(body) || calls(body) || (!*atomic && writes_related(body)) {
+                    if any_stmt(body, &|s| {
+                        matches!(
+                            s.kind,
+                            StmtKind::Create { .. } | StmtKind::Havoc | StmtKind::Event { .. }
+                        ) || (!*atomic
+                            && matches!(
+                                s.kind,
+                                StmtKind::Write {
+                                    rewritten: true,
+                                    ..
+                                }
+                            ))
+                    }) {
                         self.stmts.push(Stmt {
                             kind: StmtKind::Commit {
                                 serializable: *atomic,
@@ -670,81 +682,20 @@ impl<'m> ProcCompiler<'m> {
     }
 }
 
-/// Whether a block creates the row (directly, not in a nested transaction).
-fn creates(block: &[SNode]) -> bool {
+/// Whether any statement in `block` satisfies `pred`.
+pub(super) fn any_stmt(block: &[SNode], pred: &impl Fn(&Stmt) -> bool) -> bool {
     block.iter().any(|n| match n {
-        SNode::Stmt(s) => matches!(s.kind, StmtKind::Create { .. } | StmtKind::Havoc),
+        SNode::Stmt(s) => pred(s),
         SNode::If {
             then, otherwise, ..
-        } => creates(then) || creates(otherwise),
+        } => any_stmt(then, pred) || any_stmt(otherwise, pred),
         SNode::Loop {
             untracked, tracked, ..
         } => untracked
             .iter()
             .chain(tracked.iter().flat_map(|(_, _, b)| b))
-            .any(|b| creates(&b.nodes)),
-        SNode::Tx { body, .. } | SNode::Block { body, .. } => creates(body),
-        SNode::Throw | SNode::Hear { .. } | SNode::Leave(_) => false,
-    })
-}
-
-/// Some statement in `block` stands for a statement on related rows.
-fn writes_related(block: &[SNode]) -> bool {
-    block.iter().any(|n| match n {
-        SNode::Stmt(s) => matches!(
-            s.kind,
-            StmtKind::Write {
-                rewritten: true,
-                ..
-            }
-        ),
-        SNode::If {
-            then, otherwise, ..
-        } => writes_related(then) || writes_related(otherwise),
-        SNode::Tx { body, .. } | SNode::Block { body, .. } => writes_related(body),
-        SNode::Loop {
-            untracked, tracked, ..
-        } => untracked
-            .iter()
-            .chain(tracked.iter().flat_map(|(_, _, b)| b))
-            .any(|b| writes_related(&b.nodes)),
-        SNode::Throw | SNode::Hear { .. } | SNode::Leave(_) => false,
-    })
-}
-
-/// Whether a block makes a call a promise counts.
-fn calls(block: &[SNode]) -> bool {
-    block.iter().any(|n| match n {
-        SNode::Stmt(s) => matches!(s.kind, StmtKind::Event { .. }),
-        SNode::If {
-            then, otherwise, ..
-        } => calls(then) || calls(otherwise),
-        SNode::Loop {
-            untracked, tracked, ..
-        } => untracked
-            .iter()
-            .chain(tracked.iter().flat_map(|(_, _, b)| b))
-            .any(|b| calls(&b.nodes)),
-        SNode::Tx { body, .. } | SNode::Block { body, .. } => calls(body),
-        SNode::Throw | SNode::Hear { .. } | SNode::Leave(_) => false,
-    })
-}
-
-pub(super) fn has_stmt(block: &[SNode]) -> bool {
-    block.iter().any(|n| match n {
-        SNode::Stmt(_) => true,
-        SNode::If {
-            then, otherwise, ..
-        } => has_stmt(then) || has_stmt(otherwise),
-        SNode::Loop {
-            untracked, tracked, ..
-        } => {
-            untracked.iter().any(|b| has_stmt(&b.nodes))
-                || tracked
-                    .as_ref()
-                    .is_some_and(|(_, _, bs)| bs.iter().any(|b| has_stmt(&b.nodes)))
-        }
-        SNode::Tx { body, .. } | SNode::Block { body, .. } => has_stmt(body),
+            .any(|b| any_stmt(&b.nodes, pred)),
+        SNode::Tx { body, .. } | SNode::Block { body, .. } => any_stmt(body, pred),
         SNode::Throw | SNode::Hear { .. } | SNode::Leave(_) => false,
     })
 }
