@@ -15,9 +15,9 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use super::model::{
-    ABSENT, Action, DELIVERED, FOUND, FieldKind, Heard, KNOWN, Micro, Model, NExpr, NO_ROW,
-    NO_SLOT, NOT_YET, NOTHING, NUpdate, OTHER_OUTCOME, Outcome, PCond, PRESENT, Proc, Stamp,
-    StmtKind, TOOK, UNKNOWN, Vals, delta_field,
+    ABSENT, Action, DELIVERED, FOUND, FieldKind, HAVOC_AT, Heard, KNOWN, Micro, Model, NExpr,
+    NO_ROW, NO_SLOT, NOT_YET, NOTHING, NUpdate, OTHER_OUTCOME, Outcome, PCond, PRESENT, Proc,
+    Stamp, StmtKind, TOOK, UNKNOWN, Vals, delta_field,
 };
 use crate::ir::{AFTER, BEFORE, CmpOp, Expr, LeaseKind, PromiseKind, Term};
 
@@ -1409,6 +1409,11 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
             out.push('\n');
             acts.push(provider_name(i));
         }
+        if model.havoc.is_some() {
+            out.push_str(&havoc_text(model));
+            out.push('\n');
+            acts.push(HAVOC_ACTION.into());
+        }
     }
     let mut next = Vec::new();
     if symmetry {
@@ -1511,6 +1516,88 @@ fn provider_text(model: &Model, i: usize, provider: &super::model::ModelProvider
     out.push_str(&bullets(&conj, 8, "/\\"));
     out.push('\n');
     out
+}
+
+/// The action of the havoc step ([`super::model::HavocStep`]); its `step`
+/// is `[p |-> 0, k |-> 0, a |-> 0]`, which no other step has.
+const HAVOC_ACTION: &str = "Havoc";
+
+/// Every havoc of the row at once ([`super::model::HavocStep`]): at any
+/// moment, the row takes any status, or none, and any tracked values, as a
+/// havoc step of a run did (`run`, `StmtKind::Havoc` outside a transaction,
+/// one row, no lease, no count), with the events of such a step at
+/// [`HAVOC_AT`].
+fn havoc_text(model: &Model) -> String {
+    let mut exists = vec![format!("t \\in States \\cup {{{}}}", string(ABSENT))];
+    let mut lets = Vec::new();
+    let mut conj = vec!["status' = t".to_owned()];
+    let mut set = vec!["status", "event"];
+    let nv = if has_vals(model) {
+        let fs: Vec<String> = model
+            .nums
+            .iter()
+            .map(|f| format!("{f} : {}", nums_set(model)))
+            .chain(model.refs.iter().map(|f| format!("{f} : Ids")))
+            .collect();
+        exists.push(format!("nv \\in [{}]", fs.join(", ")));
+        conj.push("vals' = nv".into());
+        set.push("vals");
+        "nv"
+    } else {
+        "vals"
+    };
+    if model.has_born {
+        conj.push(format!("born' = (born \\/ t # {})", string(ABSENT)));
+        set.push("born");
+    }
+    let at = string(HAVOC_AT);
+    let event = match &model.promise {
+        None => format!("TransEv(status, t, {at}, TRUE) \\cup ReachEv(t)"),
+        Some(p) if p.holds.is_some() => {
+            let h = if has_hist(model) {
+                lets.push(format!(
+                    "h == {}",
+                    hist_after(model, "hist", "t", nv, "cnt")
+                ));
+                conj.push("hist' = h".into());
+                set.push("hist");
+                "h"
+            } else {
+                ""
+            };
+            // Values chosen in `Values` are in `Followed`: never a halt.
+            format!(
+                "PromEv({}, {}, {at})",
+                row_args(model, "status", "vals", "did", "hist", "cnt"),
+                row_args(model, "t", nv, "did", h, "cnt")
+            )
+        }
+        Some(_) => unreachable!("a lease's model keeps a step per havoc"),
+    };
+    conj.push(format!("event' = {event}"));
+    conj.push("step' = [p |-> 0, k |-> 0, a |-> 0]".into());
+    let mut unchanged: Vec<String> = shared_vars(model)
+        .into_iter()
+        .filter(|v| !set.contains(v))
+        .map(str::to_owned)
+        .collect();
+    unchanged.extend(model.procs.iter().map(proc_var));
+    if !unchanged.is_empty() {
+        conj.push(format!("UNCHANGED <<{}>>", unchanged.join(", ")));
+    }
+    let body = if lets.is_empty() {
+        bullets(&conj, 8, "/\\")
+    } else {
+        format!(
+            "        LET {}\n        IN  {}",
+            lets.join("\n            "),
+            bullets(&conj, 12, "/\\").trim_start()
+        )
+    };
+    format!(
+        "\\* Code anabasis cannot follow, at every havoc of the row (docs/model.md, \"Havoc subsumption\").\n{HAVOC_ACTION} ==\n    \\E {} :\n{body}\n",
+        exists.join(", ")
+    )
 }
 
 /// The values an action rebinds as it goes.

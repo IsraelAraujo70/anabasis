@@ -263,6 +263,89 @@ of havoc-only processes and that each is reported at its place, with a
 trace ending in it, on everystate and TLC (seen failing without the
 collapse: 54 states with 2 such processes, 4,374 with 6).
 
+## Havoc subsumption
+
+The collapse above helps only processes that are nothing but havocs. On
+large real code havocs sit inside processes that also read and write the
+row, and they are 68 to 91% of a model's steps (#137). Each such step
+branches over every status and every tracked value, and each run that goes
+through M havocs has M more places to be: a real model made 400 to 1,050
+next states per state (about 5 in a hand-written one) and did not finish in
+20 minutes. So in a model where it is sound, the havocs of the row run as
+one step of the model instead of a step of each run that reaches them
+(`model::subsume`, `HavocStep`, the action `Havoc` in `tla.rs`):
+
+- no run takes a step at a havoc: it goes past it, as it already could
+  when the code there did nothing ("Paths");
+- one step, enabled at any moment, leaves the row in any status, or absent,
+  with any tracked values (and `born`, `hist` as a havoc step left them),
+  and raises the events a havoc step raised at `*havoc`, a token the report
+  reads as every havoc of the row that some run took a step at;
+- a process left with no step but reads changes nothing and leaves the
+  model; its havocs stay among the step's places (the report notes them).
+
+In a trace, the step is shown as the havoc whose place the event is at
+when it is the last step, else as the first havoc of the model: any of them
+could take it.
+
+**When** (`model::subsumable`, checked on the built model; any other model
+keeps a step per havoc, `tests/model.rs` checks one with a transaction).
+Each havoc must make one choice, the row's new status and values, and meet
+nothing a run holds:
+
+- one row, no related row (a havoc there picks a row);
+- no lease (a havoc may take it for the run it is in) and no counts or
+  outbox (a havoc of a count is reported at once and not followed);
+- no transaction anywhere in the model: then there is no row lock,
+  committed copy, key lock, lock by id or atomic step, which a havoc waits
+  for or writes through;
+- what follows a havoc in its step reads nothing shared: no provider's word
+  after it (an honest answer depends on what the provider did by then).
+  Tests, throws, loop starts and inputs read only the run's own record.
+
+**Every behaviour of the code is still in the model.** Write M for the
+model with a step per havoc and M' for this one. A havoc step of M, at
+havoc X, reads only shared variables (no guard but `born`, for a havoc
+that names the row by a generated id) and the run's place, and writes the
+row, `born`, `hist`, the run's place and its `known`. Take a behaviour of M
+and a run in it that stops before X (a step S1 that runs statement P and
+the path m1 to X) and later takes a havoc step S2 there (X, then the path
+m2 to the next stop B). M has the step S' from P along m1, past X, along
+m2 to B: the walk past a havoc and the steps after it are the same paths.
+In M', the run takes S' when M took S1, and the havoc step with the same
+choice when M took S2. S' changes what S1 changed and raises the same
+events (those of P, and a user promise's, on the same change). m2, taken
+earlier, reads only the run's own record, which nothing changes between S1
+and S2 but S2's havoc, and that changes only `known`; inputs chosen in m2
+come from the same sets. The havoc step is enabled whenever S2 was and
+makes the same change, with the same events at X (and at every other
+havoc). `known` is never widened to every status in M', so it is a subset
+of M's at every later write: every stale write M reports, M' reports. A
+step of M that stays at X (a havoc may run again) is one havoc step of M'.
+So every state of the row M reaches, M' reaches, with every event, at the
+same place, with the same from and to. A process M' drops has only reads
+left, which change no shared variable, raise no event and, with no
+transaction, take no lock.
+
+**What it adds** (where M' may report what M does not; the contract allows
+more behaviours, never fewer). The havoc step may run at a moment no run is
+at a havoc, even before any could reach one (before a create, for a havoc
+by a generated id, or before a test that guards it holds), and its events
+are raised at every havoc, also one whose run could not be there then, or
+ever (code past a test that never holds). And a run that read the row and
+then went through a havoc still acts on what it read, where M forgot it:
+M already reports such a write as stale through the path that goes past
+the havoc whenever another run can change the row in between, which
+another run of the havoc's own process does. On the corpus nothing
+changes: no case has a havoc of a tracked row the subsumption takes.
+
+**What it saves.** The states of a run no longer count the havocs it goes
+through, and each state has one step that branches over the row's values
+instead of one per run at a havoc. `tests/model.rs` builds a process that
+reads the row, goes through M havocs under tests the model cannot read and
+writes it: with a step per havoc it had 207 states with M = 2 and 1,071
+with M = 6; now the same number for both.
+
 ## Write summaries
 
 `void this.notifications.orderChanged(id)` in a hook queued to run after a

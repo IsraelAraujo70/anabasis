@@ -586,6 +586,130 @@ fn havoc_only_processes_do_not_grow_the_model() {
     }
 }
 
+/// `Doc.settle` reads the row, goes through `havocs` calls the extractor
+/// cannot follow (`opaque_steps`, from line 41) and closes the row; in a
+/// transaction with `in_tx`. Next to a create and an open.
+fn settle_ir(havocs: u32, in_tx: bool) -> Ir {
+    let mut body = vec![read("doc", "id", 31), guard_throw("doc", &["OPEN"], 32)];
+    body.extend(opaque_steps(40, havocs));
+    body.push(write(by_id("id"), json!("any"), "DONE", 90));
+    let body = if in_tx {
+        vec![tx("read_committed", 30, body)]
+    } else {
+        body
+    };
+    ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Doc.open",
+                10,
+                vec![write(by_id("id"), json!({"in": ["NEW"]}), "OPEN", 11)],
+            ),
+            process("Doc.settle", 29, body),
+        ],
+    )
+}
+
+/// The model of `ir`'s entity as `check` builds and runs it: its states,
+/// and whether its module has the havoc step.
+fn states_and_havoc_step(ir: &Ir, name: &str) -> (u64, bool) {
+    let dir = std::env::temp_dir().join(format!("anabasis-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let report = check::check(
+        ir,
+        &Options {
+            checker: Checker::everystate(),
+            instances: check::DEFAULT_INSTANCES,
+            values: check::DEFAULT_VALUES,
+            rows: check::DEFAULT_ROWS,
+            symmetry: check::DEFAULT_SYMMETRY,
+            budget: check::Budget::HOUR,
+            scope: check::Scope::default(),
+            out: Some(dir.clone()),
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let module = std::fs::read_to_string(dir.join("Anabasis_Doc.tla")).expect("the module");
+    let _ = std::fs::remove_dir_all(&dir);
+    (report.entities[0].states, module.contains("\nHavoc =="))
+}
+
+/// The havocs of a model with no transaction run as one step of the model
+/// (`docs/model.md`, "Havoc subsumption"): the states no longer grow with the
+/// havocs a run goes through, and each havoc is still reported where it is,
+/// with a trace that ends there. Seen failing with a step per havoc:
+#[test]
+fn havoc_steps_do_not_grow_the_model() {
+    let (two, step) = states_and_havoc_step(&settle_ir(2, false), "settle-2");
+    let (six, _) = states_and_havoc_step(&settle_ir(6, false), "settle-6");
+    assert_eq!(two, six, "states with 2 havocs, and with 6");
+    assert!(step, "the module has the havoc step");
+
+    let report = check(&settle_ir(3, false));
+    let havocs = BTreeSet::from([42, 45, 48]);
+    for promise in [Promise::TerminalIsFinal, Promise::NoStaleTransition] {
+        let lines: BTreeSet<u32> = offending(&report, promise)
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect();
+        assert!(
+            havocs.is_subset(&lines),
+            "{promise}: {lines:?}\n{}",
+            check::report::render(&report)
+        );
+    }
+    // The close still acts on a row it read OPEN, which may have changed.
+    assert!(
+        offending(&report, Promise::NoStaleTransition)
+            .iter()
+            .any(|(line, _)| *line == 90),
+        "{}",
+        check::report::render(&report)
+    );
+    for p in &report.entities[0].promises {
+        for f in &p.findings {
+            if let Finding::Write {
+                at, transitions, ..
+            } = f
+                && havocs.contains(&at.line)
+            {
+                for t in transitions {
+                    let last = t.trace.last().expect("a step");
+                    assert_eq!(
+                        (last.at.line, last.process.as_str()),
+                        (at.line, "Doc.settle"),
+                        "{}",
+                        check::report::render(&report)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A model with a transaction keeps a step per havoc: a havoc there may
+/// write through the run's connection, and waits for row locks. Its states
+/// still grow with the havocs, and the module has no havoc step.
+#[test]
+fn a_model_with_a_transaction_keeps_a_step_per_havoc() {
+    let (two, step) = states_and_havoc_step(&settle_ir(2, true), "settle-tx-2");
+    let (four, _) = states_and_havoc_step(&settle_ir(4, true), "settle-tx-4");
+    assert!(!step, "no havoc step in a model with a transaction");
+    assert!(two < four, "{two} states with 2 havocs, {four} with 4");
+    let report = check(&settle_ir(2, true));
+    let lines: BTreeSet<u32> = offending(&report, Promise::TerminalIsFinal)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect();
+    assert!(
+        BTreeSet::from([42, 45]).is_subset(&lines),
+        "{lines:?}\n{}",
+        check::report::render(&report)
+    );
+}
+
 /// The same for a user promise: every havoc-only process breaks it where
 /// it is.
 #[test]
@@ -606,7 +730,9 @@ fn havoc_only_processes_each_break_a_user_promise() {
         "{}",
         check::report::render(&report)
     );
-    assert_eq!(report.promises[0].slice.by_process.len(), 2);
+    // Only the create is a process of the model: the havoc step stands for
+    // the others (`docs/model.md`, "Havoc subsumption").
+    assert_eq!(report.promises[0].slice.by_process.len(), 1);
 }
 
 /// A lock on a row that does not exist yet locks nothing. With an id made at

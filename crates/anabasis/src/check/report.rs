@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use super::model::{Micro, Model, Outcome, StmtKind};
-use super::run::{Exploration, Over, TraceState};
+use super::model::{HAVOC_AT, Micro, Model, Outcome, StmtKind};
+use super::run::{Exploration, Found, Over, TraceState};
 use super::tla::EventKind;
 use super::value::Value;
 use crate::ir::{Entity, Loc, Trigger, Uncovered, UserPromise};
@@ -521,30 +521,79 @@ pub struct SliceSize {
     pub left_out: usize,
 }
 
-/// What the model ran as another process: havoc-only processes of the same
-/// shape (`docs/model.md`, "Havoc-only processes").
-fn collapsed_note(model: &Model) -> Vec<String> {
-    if model.collapsed.is_empty() {
-        return Vec::new();
-    }
-    const SHOWN: usize = 5;
-    let shown: Vec<&str> = model
-        .collapsed
-        .iter()
-        .take(SHOWN)
-        .map(|(_, id)| id.as_str())
-        .collect();
-    let mut names = shown.join(", ");
-    if model.collapsed.len() > SHOWN {
-        names.push_str(&format!(" and {} more", model.collapsed.len() - SHOWN));
-    }
-    let (n, them) = match model.collapsed.len() {
-        1 => ("1 process".to_owned(), "runs"),
-        n => (format!("{n} processes"), "run"),
+/// The events found, each one the havoc step raised ([`HAVOC_AT`]) once at
+/// every place of a havoc it stands for: any of them could have taken it
+/// (`docs/model.md`, "Havoc subsumption").
+fn at_places(model: &Model, found: &[Found]) -> Vec<Found> {
+    let Some(havoc) = &model.havoc else {
+        return found.to_vec();
     };
-    vec![format!(
-        "{n} whose statements are all havocs (code anabasis cannot follow, or rows tied to this one that it cannot count) {them} as another of the same shape, which takes every step any of them can: {names}"
-    )]
+    let places: BTreeSet<String> = havoc.places.iter().map(|p| p.at.to_string()).collect();
+    let mut out = Vec::with_capacity(found.len());
+    for f in found {
+        if f.event.at == HAVOC_AT {
+            out.extend(places.iter().map(|at| Found {
+                event: super::tla::Event {
+                    at: at.clone(),
+                    ..f.event.clone()
+                },
+                trace: f.trace.clone(),
+            }));
+        } else {
+            out.push(f.clone());
+        }
+    }
+    out
+}
+
+/// What the model ran as another process: havoc-only processes of the same
+/// shape (`docs/model.md`, "Havoc-only processes"), and the processes the
+/// havoc step left with nothing to do ("Havoc subsumption").
+fn collapsed_note(model: &Model) -> Vec<String> {
+    const SHOWN: usize = 5;
+    let names = |procs: &[(usize, String)]| {
+        let shown: Vec<&str> = procs
+            .iter()
+            .take(SHOWN)
+            .map(|(_, id)| id.as_str())
+            .collect();
+        let mut names = shown.join(", ");
+        if procs.len() > SHOWN {
+            names.push_str(&format!(" and {} more", procs.len() - SHOWN));
+        }
+        names
+    };
+    let mut notes = Vec::new();
+    if !model.collapsed.is_empty() {
+        let (n, them) = match model.collapsed.len() {
+            1 => ("1 process".to_owned(), "runs"),
+            n => (format!("{n} processes"), "run"),
+        };
+        notes.push(format!(
+            "{n} whose statements are all havocs (code anabasis cannot follow, or rows tied to this one that it cannot count) {them} as another of the same shape, which takes every step any of them can: {}",
+            names(&model.collapsed)
+        ));
+    }
+    if let Some(havoc) = &model.havoc {
+        let n = match havoc.places.len() {
+            1 => "the havoc".to_owned(),
+            n => format!("the {n} havocs"),
+        };
+        notes.push(format!(
+            "{n} of the row (code anabasis cannot follow) run as one step of the model, which may change the row at any moment"
+        ));
+        if !havoc.dropped.is_empty() {
+            let (n, does) = match havoc.dropped.len() {
+                1 => ("1 process".to_owned(), "does"),
+                n => (format!("{n} processes"), "do"),
+            };
+            notes.push(format!(
+                "{n} that {does} nothing else to the row are left to that step: {}",
+                names(&havoc.dropped)
+            ));
+        }
+    }
+    notes
 }
 
 /// One step of a counterexample.
@@ -576,7 +625,8 @@ pub fn entity_report(
         BTreeMap::new();
     let mut reached = BTreeSet::new();
     let mut exits = BTreeSet::new();
-    for found in &exploration.found {
+    let found = at_places(model, &exploration.found);
+    for found in &found {
         let e = &found.event;
         match e.kind {
             EventKind::Reach => {
@@ -781,7 +831,7 @@ pub fn promise_report(
     let mut findings: BTreeMap<String, UserFinding> = BTreeMap::new();
     let mut bounds = BTreeSet::new();
     let mut messages = BTreeSet::new();
-    for found in &exploration.found {
+    for found in &at_places(model, &exploration.found) {
         match found.event.kind {
             EventKind::Promise => {
                 findings
@@ -1123,6 +1173,37 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str, last_at: &s
     for (i, pair) in trace.windows(2).enumerate() {
         let (before, after) = (&pair[0], &pair[1]);
         let (pid, k, aid) = after.step();
+        // The havoc step: shown as the havoc whose place the event is at,
+        // when it raised it, else as the first (any of them could take it).
+        if (pid, aid) == (0, 0)
+            && let Some(havoc) = &model.havoc
+        {
+            let last = i + 1 == steps_total;
+            let place = havoc
+                .places
+                .iter()
+                .find(|p| last && p.at.to_string() == last_at)
+                .unwrap_or(&havoc.places[0]);
+            let what = if model.promise.is_some() {
+                format!(
+                    "runs code anabasis cannot follow, which leaves the row as {}",
+                    row_text(model, after, (0, 0))
+                )
+            } else {
+                format!(
+                    "runs code anabasis cannot follow, which leaves the row {}",
+                    status_of(after, "status")
+                )
+            };
+            steps.push(Step {
+                process: place.process.clone(),
+                run: 0,
+                at: place.at.clone(),
+                via: place.via.clone(),
+                what,
+            });
+            continue;
+        }
         if pid == 0
             && let Some(provider) = aid.checked_sub(1).and_then(|i| model.providers.get(i))
         {
