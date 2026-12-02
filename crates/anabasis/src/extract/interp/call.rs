@@ -13,7 +13,7 @@ use oxc_span::{GetSpan, Span};
 use super::super::ops::{self, ICond, IOp, IVal, Name};
 use super::super::value::{Func, FuncKind, Handle, RowVal, Sql, TimeLin, Value};
 use super::super::{BindId, BindKind, Extractor, Frame};
-use super::bind::{forget_random, path_value};
+use super::bind::{forget_random, path_value, value_contains};
 use super::compare::predicate_states;
 use super::{prop_name, strip_parens};
 use crate::ir::Isolation;
@@ -693,7 +693,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         for arg in &args {
             self.make_dirty(arg);
         }
-        let fragment = args.iter().any(contains_sql);
+        let fragment = args
+            .iter()
+            .any(|v| value_contains(v, &|v| matches!(v, Value::Sql(_))));
         if reaches {
             self.call_havoc(call.span);
             let callee = self.p.span_text(self.file(), call.callee.span()).to_owned();
@@ -997,15 +999,6 @@ pub(super) fn one_of(mut values: Vec<Value<'_>>) -> Value<'_> {
         0 => Value::Unknown,
         1 => distinct.pop().unwrap_or(Value::Unknown),
         _ => Value::OneOf(Rc::new(distinct)),
-    }
-}
-
-fn contains_sql(v: &Value<'_>) -> bool {
-    match v {
-        Value::Sql(_) => true,
-        Value::Object(o) => o.props.iter().any(|(_, v)| contains_sql(v)),
-        Value::Array(items) => items.iter().any(contains_sql),
-        _ => false,
     }
 }
 

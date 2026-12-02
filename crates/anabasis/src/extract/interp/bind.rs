@@ -357,9 +357,10 @@ pub(super) fn name_hint(pattern: &BindingPattern<'_>) -> Option<String> {
 /// `v` with every random id it holds (`uuidv7()`) made an ordinary unknown
 /// value: one the code may hand on before a create writes it.
 pub(super) fn forget_random(v: Value<'_>) -> Value<'_> {
+    let is_random = |v: &Value<'_>| matches!(v, Value::RandomId);
     match v {
         Value::RandomId => Value::Unknown,
-        Value::Object(o) if o.props.iter().any(|(_, v)| holds_random(v)) => {
+        Value::Object(o) if o.props.iter().any(|(_, v)| value_contains(v, &is_random)) => {
             let mut o = (*o).clone();
             o.props = o
                 .props
@@ -368,20 +369,21 @@ pub(super) fn forget_random(v: Value<'_>) -> Value<'_> {
                 .collect();
             Value::Object(Rc::new(o))
         }
-        Value::Array(items) if items.iter().any(holds_random) => {
+        Value::Array(items) if items.iter().any(|v| value_contains(v, &is_random)) => {
             Value::Array(Rc::new(items.iter().cloned().map(forget_random).collect()))
         }
         other => other,
     }
 }
 
-fn holds_random(v: &Value<'_>) -> bool {
-    match v {
-        Value::RandomId => true,
-        Value::Object(o) => o.props.iter().any(|(_, v)| holds_random(v)),
-        Value::Array(items) => items.iter().any(holds_random),
-        _ => false,
-    }
+/// Whether `v`, or any value nested in its objects and arrays, satisfies `pred`.
+pub(super) fn value_contains(v: &Value<'_>, pred: &impl Fn(&Value<'_>) -> bool) -> bool {
+    pred(v)
+        || match v {
+            Value::Object(o) => o.props.iter().any(|(_, v)| value_contains(v, pred)),
+            Value::Array(items) => items.iter().any(|v| value_contains(v, pred)),
+            _ => false,
+        }
 }
 
 /// The value at a property path inside `v`, when the extractor can follow it.
