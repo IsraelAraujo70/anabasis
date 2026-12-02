@@ -1531,7 +1531,8 @@ for two reasons that had nothing to do with it:
   taken as a value still puts every property in doubt, and so does `this`
   written or handed out in any other method, in a decorator, or under a
   parent class (review round 2 found methods moving between objects in too
-  many ways to follow: the class collapsed to what #120 found);
+  many ways to follow: the class collapsed to what #120 found, precision
+  back in #130);
   `Reflect.set` also writes into its receiver
   ([ir.md](ir.md), the table of what is not trusted).
 - Handing a field of the input to code the extractor cannot follow
