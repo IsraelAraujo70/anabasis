@@ -101,7 +101,7 @@ What it does say:
   `follows-transition-table` are findings of the full model too. The
   processes it keeps compile the same; what changes is the initial row:
   with no create and no havoc left, the row starts in any status
-  (`check/model.rs`, `starts_absent`), where the full model starts it
+  (`check/model/compile.rs`, `starts_absent`), where the full model starts it
   absent. That adds no violation the full model lacks, because there a
   havoc can make the row exist in any status first. `transition-is-guarded`
   is decided write by write on the code, the same in both.

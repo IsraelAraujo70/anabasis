@@ -20,9 +20,6 @@ use crate::adapter::{
 };
 use crate::project::FileId;
 
-/// How many `useExisting` hops a token may take.
-const MAX_ALIASES: u32 = 8;
-
 impl<'p, 'a> Extractor<'p, 'a> {
     /// The value the container injects into a parameter or field of the
     /// class `into`, with these decorators and this declared type.
@@ -85,7 +82,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             None => ty.and_then(|ty| self.type_token(file, ty)),
         };
         if let Some(token) = token
-            && let Some(v) = self.provided(&token, &class_token(into), 0)
+            && let Some(v) = self.provided(&token, &class_token(into))
         {
             return v;
         }
@@ -113,10 +110,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// What the container injects for `token` into `into`, when the adapter
     /// says and every provider is one the extractor can build.
-    fn provided(&mut self, token: &Token, into: &Token, depth: u32) -> Option<Value<'a>> {
-        if depth > MAX_ALIASES {
-            return None;
-        }
+    fn provided(&mut self, token: &Token, into: &Token) -> Option<Value<'a>> {
         let graph = self.module_graph();
         let Providers::Set(provides) = self.framework.providers(&graph, token, Some(into)) else {
             return None;

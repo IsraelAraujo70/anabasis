@@ -9,7 +9,7 @@ supporting another ORM is writing its table. Prisma's is
 a test runs a backend written against a made-up library from
 [its table](../crates/anabasis/tests/fixtures/data-access/datastore.toml)
 alone and gets the same IR as the same backend in Prisma
-(`adapter/fakes.rs`, `a_library_is_its_table_and_needs_no_code`).
+(`adapter/tests.rs`, `a_library_is_its_table_and_needs_no_code`).
 
 The table says what calls *do*. The schema (which records, fields, unique
 keys and relations exist) is still read from `prisma/schema.prisma`, and

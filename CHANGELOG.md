@@ -40,6 +40,25 @@ a change to a format's version is always listed here, under **Formats**.
 - The checker goes on, as TLC 1.8.0, when the `ALIAS` of a configuration
   names what the spec does not define, and prints `_ALIASEvalError` with
   each state (it stopped with status 151).
+### Cleanup before Stryker (#146)
+
+No behaviour changes: every IR, generated model, verdict, trace, state
+count and report is what it was, on everystate and on TLC.
+
+**Changed**
+
+- `extract/interp.rs` and `check/model.rs`, past 5,000 lines each, are the
+  directories `extract/interp/` and `check/model/`, split along their
+  seams; one-caller wrappers and duplicated walkers in them are collapsed.
+- The `Framework` trait, its generic-mode wrapper and the `DataAccess`
+  trait are gone: each had one implementation, and no per-framework adapter
+  is planned. `adapter/framework.rs` holds one `Framework` whose NestJS
+  names are a table, with generic entry points as a flag;
+  `adapter/table/`'s `TableAccess` is what the extractor calls.
+- For a user of the Rust library (the command line is unchanged):
+  `anabasis::adapter::nestjs` is `anabasis::adapter::framework`,
+  `adapter::Framework` is a struct, not a trait, and `ir::CmpOp::holds` and
+  `ir::CmpOp::symbol`, which nothing used, are gone.
 
 ### Entry points without a framework adapter (#136)
 

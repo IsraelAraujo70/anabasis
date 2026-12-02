@@ -1,9 +1,8 @@
-//! The table-driven data-access adapter: [`TableAccess`] implements
-//! [`DataAccess`] for any library a [`Table`] describes, and [`calls`] is its
-//! call layer. Nothing here names a library: what each call reads, writes,
-//! locks or opens comes from the table (`docs/data-access-table.md`), so
-//! supporting another library is writing its table. Prisma's is
-//! `adapter/prisma/table.toml`.
+//! The table-driven data-access layer: [`TableAccess`] interprets calls for
+//! any library a [`Table`] describes, and [`calls`] is its call layer. Nothing
+//! here names a library: what each call reads, writes, locks or opens comes
+//! from the table (`docs/data-access-table.md`), so supporting another library
+//! is writing its table. Prisma's is `adapter/prisma/table.toml`.
 
 mod calls;
 
@@ -14,7 +13,7 @@ use oxc_ast::ast::{CallExpression, Expression};
 use oxc_span::Span;
 use serde::Deserialize;
 
-use crate::adapter::{CallShape, DataAccess, Schema};
+use crate::adapter::{CallShape, Schema};
 use crate::extract::Extractor;
 use crate::extract::interp::{lower_first, prop_name, strip_parens};
 use crate::extract::value::{Handle, Obj, Sql, Value};
@@ -492,15 +491,16 @@ impl TableAccess {
     pub fn parse(text: &str) -> Result<TableAccess, String> {
         Table::parse(text).map(|table| TableAccess { table })
     }
-}
 
-impl DataAccess for TableAccess {
-    fn is_client_class(&self, name: &str) -> bool {
+    /// Whether a class imported from a package under `name` is the client
+    /// (a class extending it is one too).
+    pub(crate) fn is_client_class(&self, name: &str) -> bool {
         self.table.client.classes.iter().any(|c| c == name)
     }
 
-    /// The schema's enums, and the namespace and enum objects.
-    fn package_import<'a>(&self, schema: &Schema, name: &str) -> Value<'a> {
+    /// What a name imported from a package means: an enum of the schema,
+    /// the library's namespace object, or nothing the extractor follows.
+    pub(crate) fn package_import<'a>(&self, schema: &Schema, name: &str) -> Value<'a> {
         if schema.enum_def(name).is_some() {
             return Value::Enum(name.to_owned());
         }
@@ -522,7 +522,8 @@ impl DataAccess for TableAccess {
         Value::Unknown
     }
 
-    fn model_accessor(&self, schema: &Schema, key: &str) -> Option<usize> {
+    /// The model `client.<key>` gives access to.
+    pub(crate) fn model_accessor(&self, schema: &Schema, key: &str) -> Option<usize> {
         schema
             .models
             .iter()
@@ -532,7 +533,8 @@ impl DataAccess for TableAccess {
             })
     }
 
-    fn namespace_member<'a>(&self, schema: &Schema, key: &str) -> Value<'a> {
+    /// `<namespace>.<key>`.
+    pub(crate) fn namespace_member<'a>(&self, schema: &Schema, key: &str) -> Value<'a> {
         let ns = &self.table.namespace;
         if ns.decimal.as_deref() == Some(key) {
             return Value::DecimalCtor;
@@ -559,7 +561,9 @@ impl DataAccess for TableAccess {
         Value::Unknown
     }
 
-    fn namespace_call<'a>(
+    /// `<namespace>.<method>(...)`; `None` when it is not one the table
+    /// knows (the interpreter then treats it as an unknown call).
+    pub(crate) fn namespace_call<'a>(
         &self,
         ex: &mut Extractor<'_, 'a>,
         call: &'a CallExpression<'a>,
@@ -576,7 +580,8 @@ impl DataAccess for TableAccess {
         Some(Table::empty_fragment())
     }
 
-    fn client_call<'a>(
+    /// `<client>.<method>(...)`, on the client or a transaction's client.
+    pub(crate) fn client_call<'a>(
         &self,
         ex: &mut Extractor<'_, 'a>,
         call: &'a CallExpression<'a>,
@@ -586,7 +591,8 @@ impl DataAccess for TableAccess {
         ex.client_call(&self.table, call, handle, method)
     }
 
-    fn model_call<'a>(
+    /// `<client>.<model accessor>.<method>(...)`.
+    pub(crate) fn model_call<'a>(
         &self,
         ex: &mut Extractor<'_, 'a>,
         call: &'a CallExpression<'a>,
@@ -597,7 +603,9 @@ impl DataAccess for TableAccess {
         ex.model_call(&self.table, call, handle, model, method)
     }
 
-    fn dynamic_call<'a>(
+    /// A call on a model, or on a method, chosen at run time
+    /// (`client[name]...`); `model` when the model is known.
+    pub(crate) fn dynamic_call<'a>(
         &self,
         ex: &mut Extractor<'_, 'a>,
         call: &'a CallExpression<'a>,
@@ -606,7 +614,10 @@ impl DataAccess for TableAccess {
         ex.dynamic_model_call(&self.table, call, model)
     }
 
-    fn lost_call<'a>(
+    /// A call that looks like one of the library's on a receiver the
+    /// interpreter lost track of (`something.order.update(...)`): `Some`
+    /// when taken (made `havoc`), `None` when it is not one.
+    pub(crate) fn lost_call<'a>(
         &self,
         ex: &mut Extractor<'_, 'a>,
         call: &'a CallExpression<'a>,
@@ -620,7 +631,11 @@ impl DataAccess for TableAccess {
         ex.lost_call(&self.table, call, model, method)
     }
 
-    fn tagged<'a>(
+    /// A tagged template: raw statements on the client, or a statement
+    /// fragment. `text` has the template's parts joined by `$1`, `$2`, ...
+    /// standing for `params`; `dynamic` when some part is itself a fragment.
+    /// `None` when the tag is not one of the library's.
+    pub(crate) fn tagged<'a>(
         &self,
         ex: &mut Extractor<'_, 'a>,
         tag: &'a Expression<'a>,
@@ -632,8 +647,9 @@ impl DataAccess for TableAccess {
         ex.tagged(&self.table, tag, span, text, params, dynamic)
     }
 
-    /// A tagged template, a fragment call or the empty fragment.
-    fn is_fragment(&self, e: &Expression<'_>) -> bool {
+    /// Whether an expression builds a statement fragment rather than a value
+    /// (a tagged template, a fragment call or the empty fragment).
+    pub(crate) fn is_fragment(&self, e: &Expression<'_>) -> bool {
         let ns = &self.table.namespace;
         match strip_parens(e) {
             Expression::TaggedTemplateExpression(_) => true,
@@ -648,9 +664,14 @@ impl DataAccess for TableAccess {
         }
     }
 
-    /// `<x>.<accessor>.<method>(...)` or `<x>.<client method>(...)` that runs
-    /// statements, whatever `<x>` is.
-    fn call_shape(&self, schema: &Schema, call: &CallExpression<'_>) -> Option<CallShape> {
+    /// What a call is, read from its shape alone, whatever its receiver is
+    /// (`<x>.<accessor>.<method>(...)` or `<x>.<client method>(...)`): the
+    /// safety nets use it for code the interpreter does not run.
+    pub(crate) fn call_shape(
+        &self,
+        schema: &Schema,
+        call: &CallExpression<'_>,
+    ) -> Option<CallShape> {
         let member = strip_parens(&call.callee).as_member_expression()?;
         let method = prop_name(member)?;
         match self.table.client_effect(method) {
@@ -668,36 +689,47 @@ impl DataAccess for TableAccess {
         })
     }
 
-    /// Reserved members, listed methods and model accessors.
-    fn client_member(&self, schema: &Schema, key: &str) -> bool {
+    /// Whether `client.<key>` is the library's own member (reserved members,
+    /// listed methods and model accessors): a method of a project subclass of
+    /// the client with that name is never taken for it.
+    pub(crate) fn client_member(&self, schema: &Schema, key: &str) -> bool {
         self.table.reserved(key)
             || self.table.client.methods.contains_key(key)
             || self.model_accessor(schema, key).is_some()
     }
 
-    fn opens_transaction(&self, method: &str) -> bool {
+    /// Whether `client.<method>(callback, options?)` runs `callback` with a
+    /// transaction client inside a new transaction (an ambient wrapper's
+    /// body opens one this way).
+    pub(crate) fn opens_transaction(&self, method: &str) -> bool {
         self.table.client_effect(method) == Some(ClientEffect::Transaction)
     }
 
-    fn is_raw_tag(&self, tag: &Expression<'_>) -> bool {
+    /// Whether a tag of a tagged template runs a raw statement.
+    pub(crate) fn is_raw_tag(&self, tag: &Expression<'_>) -> bool {
         strip_parens(tag)
             .as_member_expression()
             .and_then(prop_name)
             .is_some_and(|p| self.table.client_effect(p) == Some(ClientEffect::RawTemplate))
     }
 
-    fn generated_default(&self, default: &str) -> bool {
+    /// Whether the schema's default `default` (a field's `@default(...)`)
+    /// draws a value nobody can know before the row exists.
+    pub(crate) fn generated_default(&self, default: &str) -> bool {
         self.table
             .generated_defaults
             .iter()
             .any(|f| default.starts_with(&format!("{f}(")))
     }
 
-    fn sum_key(&self) -> &str {
+    /// The key under which an aggregate's result holds its sum
+    /// (`paid.<key>.amount`).
+    pub(crate) fn sum_key(&self) -> &str {
         &self.table.args.sum
     }
 
-    fn count_key(&self) -> &str {
+    /// The key of a bulk write's result holding how many rows it changed.
+    pub(crate) fn count_key(&self) -> &str {
         &self.table.results.count
     }
 }
