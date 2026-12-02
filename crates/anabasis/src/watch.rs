@@ -78,12 +78,14 @@ fn cycle(root: &Path, checker: &Checker, baseline: &mut Baseline) -> Outcome {
     let run = || -> Result<check::Incremental, Error> {
         let crate::Loaded {
             ir,
+            calls,
             config,
             functions,
             ..
         } = crate::load(root)?;
         let opts = crate::options(checker.clone(), &config, None)?;
         let mut result = check::check_since(&ir, &opts, baseline)?;
+        result.report.calls = calls;
         functions.annotate(&mut result.report);
         Ok(result)
     };
@@ -190,7 +192,7 @@ struct Output {
 
 /// The version of a line of `watch --format json`, in its `watch` field.
 /// `docs/formats.md` says when it goes up.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Serialize)]
 struct JsonCycle<'a> {

@@ -1,0 +1,339 @@
+{
+  "ir": 16,
+  "entities": [
+    {
+      "name": "Payment",
+      "status": {
+        "field": "status",
+        "enum": "PaymentStatus",
+        "at": "prisma/schema.prisma:29:3"
+      },
+      "states": [
+        {
+          "name": "PENDING",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "AUTHORIZED",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "CAPTURED",
+          "at": "prisma/schema.prisma:13:3"
+        },
+        {
+          "name": "VOIDED",
+          "at": "prisma/schema.prisma:14:3"
+        },
+        {
+          "name": "FAILED",
+          "at": "prisma/schema.prisma:15:3"
+        }
+      ],
+      "default": "PENDING",
+      "terminal": [
+        "CAPTURED",
+        "VOIDED",
+        "FAILED"
+      ],
+      "generated": [
+        "id"
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "PaymentsController.create",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /payments"
+      },
+      "at": "src/payments/payments.controller.ts:16:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Payment",
+          "status": {
+            "default": true
+          },
+          "at": "src/payments/payments.service.ts:14:12",
+          "via": [
+            "src/payments/payments.controller.ts:17:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "PaymentsController.capture",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /payments/:id/capture"
+      },
+      "at": "src/payments/payments.controller.ts:22:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/payments/payments.service.ts:63:20",
+          "via": [
+            "src/payments/payments.controller.ts:23:12",
+            "src/payments/payments.service.ts:38:12"
+          ],
+          "body": [
+            {
+              "op": "read",
+              "entity": "Payment",
+              "row": {
+                "id": "id"
+              },
+              "where": "any",
+              "bind": "payment",
+              "on_no_match": "throw",
+              "at": "src/payments/payments.service.ts:39:29",
+              "via": [
+                "src/payments/payments.controller.ts:23:12"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": {
+                "status": "payment",
+                "not_in": [
+                  "AUTHORIZED"
+                ]
+              },
+              "at": "src/payments/payments.service.ts:40:7",
+              "via": [
+                "src/payments/payments.controller.ts:23:12"
+              ],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/payments/payments.service.ts:41:9",
+                  "via": [
+                    "src/payments/payments.controller.ts:23:12"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "if",
+              "cond": "opaque",
+              "at": "src/payments/payments.service.ts:43:24",
+              "via": [
+                "src/payments/payments.controller.ts:23:12"
+              ],
+              "then": [
+                {
+                  "op": "write",
+                  "entity": "Payment",
+                  "row": {
+                    "id": "id"
+                  },
+                  "where": {
+                    "in": [
+                      "AUTHORIZED"
+                    ]
+                  },
+                  "to": "CAPTURED",
+                  "on_no_match": "noop",
+                  "bind": "moved",
+                  "at": "src/payments/capture/card.capture.ts:8:25",
+                  "via": [
+                    "src/payments/payments.controller.ts:23:12",
+                    "src/payments/payments.service.ts:44:13"
+                  ]
+                },
+                {
+                  "op": "if",
+                  "cond": {
+                    "not": {
+                      "matched": "moved"
+                    }
+                  },
+                  "at": "src/payments/capture/card.capture.ts:12:5",
+                  "via": [
+                    "src/payments/payments.controller.ts:23:12",
+                    "src/payments/payments.service.ts:44:13"
+                  ],
+                  "then": [
+                    {
+                      "op": "throw",
+                      "at": "src/payments/capture/card.capture.ts:13:7",
+                      "via": [
+                        "src/payments/payments.controller.ts:23:12",
+                        "src/payments/payments.service.ts:44:13"
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "else": [
+                {
+                  "op": "if",
+                  "cond": "opaque",
+                  "at": "src/payments/payments.service.ts:43:24",
+                  "via": [
+                    "src/payments/payments.controller.ts:23:12"
+                  ],
+                  "then": [
+                    {
+                      "op": "write",
+                      "entity": "Payment",
+                      "row": {
+                        "id": "id"
+                      },
+                      "where": {
+                        "in": [
+                          "AUTHORIZED"
+                        ]
+                      },
+                      "to": "CAPTURED",
+                      "on_no_match": "noop",
+                      "bind": "moved#2",
+                      "at": "src/payments/capture/transfer.capture.ts:8:25",
+                      "via": [
+                        "src/payments/payments.controller.ts:23:12",
+                        "src/payments/payments.service.ts:44:13"
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "cond": {
+                        "not": {
+                          "matched": "moved#2"
+                        }
+                      },
+                      "at": "src/payments/capture/transfer.capture.ts:12:5",
+                      "via": [
+                        "src/payments/payments.controller.ts:23:12",
+                        "src/payments/payments.service.ts:44:13"
+                      ],
+                      "then": [
+                        {
+                          "op": "throw",
+                          "at": "src/payments/capture/transfer.capture.ts:13:7",
+                          "via": [
+                            "src/payments/payments.controller.ts:23:12",
+                            "src/payments/payments.service.ts:44:13"
+                          ]
+                        }
+                      ]
+                    }
+                  ],
+                  "else": [
+                    {
+                      "op": "write",
+                      "entity": "Payment",
+                      "row": {
+                        "id": "id"
+                      },
+                      "where": "any",
+                      "to": "CAPTURED",
+                      "on_no_match": "throw",
+                      "at": "src/payments/capture/wallet.capture.ts:7:11",
+                      "via": [
+                        "src/payments/payments.controller.ts:23:12",
+                        "src/payments/payments.service.ts:44:13"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "PaymentsController.void",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /payments/:id/void"
+      },
+      "at": "src/payments/payments.controller.ts:27:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Payment",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "AUTHORIZED"
+            ]
+          },
+          "to": "VOIDED",
+          "on_no_match": "noop",
+          "at": "src/payments/payments.service.ts:51:25",
+          "via": [
+            "src/payments/payments.controller.ts:28:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ProviderWebhookController.authorization",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /webhooks/payments/authorization"
+      },
+      "at": "src/payments/provider-webhook.controller.ts:16:3",
+      "body": [
+        {
+          "op": "if",
+          "cond": "opaque",
+          "at": "src/payments/payments.service.ts:19:5",
+          "via": [
+            "src/payments/provider-webhook.controller.ts:17:11"
+          ],
+          "then": [
+            {
+              "op": "write",
+              "entity": "Payment",
+              "row": {
+                "id": "event.paymentId"
+              },
+              "where": {
+                "in": [
+                  "PENDING"
+                ]
+              },
+              "to": "AUTHORIZED",
+              "on_no_match": "noop",
+              "at": "src/payments/payments.service.ts:26:25",
+              "via": [
+                "src/payments/provider-webhook.controller.ts:17:11",
+                "src/payments/payments.service.ts:20:14"
+              ]
+            }
+          ],
+          "else": [
+            {
+              "op": "write",
+              "entity": "Payment",
+              "row": {
+                "id": "event.paymentId"
+              },
+              "where": {
+                "in": [
+                  "PENDING"
+                ]
+              },
+              "to": "FAILED",
+              "on_no_match": "noop",
+              "at": "src/payments/payments.service.ts:26:25",
+              "via": [
+                "src/payments/provider-webhook.controller.ts:17:11",
+                "src/payments/payments.service.ts:22:12"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

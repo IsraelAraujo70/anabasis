@@ -85,6 +85,22 @@ milestone: unsupported patterns from the field test ([#57][#57] to
 [#65][#65]), state explosion ([#61][#61], [#93][#93], [#110][#110],
 [#113][#113]) and the follow-ups of shipped work.
 
+Calls resolved through dependency injection and function values
+([#66][#66]):
+
+- *Function values (in review).* A callee the code picks at run time among
+  values it names (a ternary, `??` and `||` fallbacks, a factory that
+  returns one of several implementations, a constant map of strategy
+  objects looked up by a key) runs every target as an alternative ("A or
+  B"); a choice that may be anything else (request data, a map filled at
+  run time, a package's function, more than 8 targets) stays `havoc` and
+  `uncovered`. Corpus cases 44-payment-strategy-map and
+  126-payout-rail-choice; the check report counts call sites by targets
+  (`calls`, check report v8).
+- *Next:* NestJS custom tokens and the module graph (corpus case
+  43-order-di-tokens) and callbacks passed as arguments (case
+  45-job-callback).
+
 The [Later][m5] milestone holds what needs its own plan first: refinement
 against a small spec of intent ([#25][#25]), MySQL semantics ([#31][#31]),
 and liveness promises that credit repairs ([#86][#86],

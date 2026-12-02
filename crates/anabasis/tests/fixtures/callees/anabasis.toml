@@ -1,0 +1,5 @@
+# One entry point per rule that resolves a callee chosen at run time to the
+# set of its targets (tests/callees.rs, #66).
+
+[entities.Job]
+terminal = ["DONE", "FAILED"]
