@@ -307,13 +307,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 }
 
-pub(super) fn ends_with_exit(stmts: &[Statement<'_>]) -> bool {
-    matches!(
-        stmts.last(),
-        Some(Statement::ReturnStatement(_) | Statement::ThrowStatement(_))
-    )
-}
-
 /// Whether `stmt` holds a `return` of the function it is in.
 pub(super) fn returns_in(stmt: &Statement<'_>) -> bool {
     use oxc_ast_visit::Visit;

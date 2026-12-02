@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, ArrowFunctionExpression, CallExpression, ClassElement, Expression,
-    MethodDefinitionKind,
+    MethodDefinitionKind, Statement,
 };
 use oxc_span::{GetSpan, Span};
 
@@ -15,7 +15,6 @@ use super::super::value::{Func, FuncKind, Handle, RowVal, Sql, TimeLin, Value};
 use super::super::{BindId, BindKind, Extractor, Frame};
 use super::bind::{forget_random, path_value};
 use super::compare::predicate_states;
-use super::control::ends_with_exit;
 use super::{prop_name, strip_parens};
 use crate::ir::Isolation;
 
@@ -592,7 +591,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if let Some(rest) = &params.rest {
             self.bind_pattern(&rest.rest.argument, Value::Unknown);
         }
-        let ops = self.capture(|x| x.run_body(func.kind));
+        let ops = self.capture(|x| match func.kind {
+            FuncKind::Function(f) => {
+                if let Some(body) = &f.body {
+                    x.exec_func_body(&body.statements);
+                }
+            }
+            FuncKind::Arrow(a) => x.run_arrow(a),
+        });
         let frame = self.frames.pop().expect("frame pushed above");
         let site = self.site(span);
         self.block.extend(ops::eliminate_exits(ops, exit, &site));
@@ -639,27 +645,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         value
     }
-    fn run_body(&mut self, kind: FuncKind<'a>) {
-        match kind {
-            FuncKind::Function(f) => {
-                if let Some(body) = &f.body {
-                    self.exec_block(&body.statements);
-                    if !ends_with_exit(&body.statements) {
-                        self.frame_mut().returns.push(Value::Undefined);
-                    }
-                }
-            }
-            FuncKind::Arrow(a) => self.run_arrow(a),
+    fn exec_func_body(&mut self, stmts: &'a [Statement<'a>]) {
+        self.exec_block(stmts);
+        if !matches!(
+            stmts.last(),
+            Some(Statement::ReturnStatement(_) | Statement::ThrowStatement(_))
+        ) {
+            self.frame_mut().returns.push(Value::Undefined);
         }
     }
     pub(crate) fn run_arrow(&mut self, a: &'a ArrowFunctionExpression<'a>) {
         match &a.body {
-            ArrowFunctionBody::FunctionBody(body) => {
-                self.exec_block(&body.statements);
-                if !ends_with_exit(&body.statements) {
-                    self.frame_mut().returns.push(Value::Undefined);
-                }
-            }
+            ArrowFunctionBody::FunctionBody(body) => self.exec_func_body(&body.statements),
             other => {
                 let v = other.as_expression().map_or(Value::Unknown, |e| {
                     self.awaited = true;
