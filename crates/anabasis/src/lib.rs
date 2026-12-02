@@ -19,6 +19,7 @@ pub mod ir;
 pub mod mermaid;
 mod project;
 pub mod promises;
+pub mod tla;
 pub mod watch;
 
 use std::path::{Path, PathBuf};

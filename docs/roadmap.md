@@ -40,6 +40,10 @@ same answers as TLC and a faster CI.
   counterexample length as TLC on the corpus and on a pinned set of public
   specs, refuses an unsupported construct by name (never a wrong verdict),
   maps TLC's exit codes, and the README shows how to replace TLC in CI.
+  In review: the same as TLC 1.7.4 on all 130 corpus models and on 101 of
+  149 small tlaplus/Examples models, the other 48 refused by name
+  ([tla-parity.md](tla-parity.md)). Next for this line: compare with TLC
+  plus the CommunityModules and TLAPS libraries, which most refusals name.
 - [#141][#141]: `watch` leaks each parsed model; a long-running process
   must not.
 - [#143][#143]: havoc-step events repeat a full trace at every havoc place.

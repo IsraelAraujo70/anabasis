@@ -7,6 +7,26 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Hand-written TLA+ specs on the built-in checker (#145)
+
+**Added**
+
+- `anabasis tla Spec.tla -config Spec.cfg [-deadlock] [-workers N]` runs a
+  hand-written spec on the built-in checker with TLC's output and TLC
+  1.7.4's exit statuses, a drop-in for TLC in CI (README, "Replacing TLC in
+  CI"). The same verdict, distinct states and counterexample length as TLC
+  on every corpus model and on 101 public specs from tlaplus/Examples
+  ([`docs/tla-parity.md`](docs/tla-parity.md)); what it cannot promise
+  that for (CommunityModules, TLAPS, random values, configuration keywords
+  TLC 1.7.4 does not read, other TLC options) it refuses by name with
+  status 255, never with a verdict.
+
+**Changed**
+
+- The checker exits 255, as TLC 1.7.4, for a configuration file that is
+  missing or does not parse (was 151, which TLC gives for a configuration
+  that names what the spec does not define).
+
 ### The model checker in the repository (#134)
 
 **Changed**

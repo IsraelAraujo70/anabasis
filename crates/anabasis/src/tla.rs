@@ -1,0 +1,404 @@
+//! `anabasis tla`: runs a hand-written TLA+ spec on the built-in checker
+//! (everystate) with TLC's command line, output and exit codes, so a CI job
+//! that runs TLC can run this instead (README, "Replacing TLC in CI").
+//!
+//! Only the options whose result has been compared with TLC's are accepted;
+//! any other is refused as unsupported, by name, instead of being ignored
+//! with a warning as everystate's own command line does: a refused run can
+//! never be read as a verdict.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use everystate::host::NativeHost;
+use everystate::lexer::{T, Tok, lex};
+
+/// The exit statuses `tla` sets itself; every other one is the checker's,
+/// which are TLC 1.7.4's (`USAGE`).
+mod exit {
+    pub const SUCCESS: u8 = 0;
+    /// A bad command line, as TLC.
+    pub const USAGE: u8 = 1;
+    /// TLC's general error; here also every "unsupported" refusal.
+    pub const ERROR: u8 = 255;
+}
+
+const USAGE: &str = "\
+Usage: anabasis tla SPEC[.tla] [-config FILE] [-deadlock] [-workers N|auto]
+
+Runs a TLA+ spec on the checker built into anabasis and reports like TLC:
+the verdict, the distinct states, and the counterexample on a violation.
+
+  -config FILE      the configuration (default: SPEC.cfg next to the spec)
+  -deadlock         do not check for deadlock
+  -workers N|auto   search with N threads (auto: one per core); same result
+
+Accepted and without effect, as in TLC: -cleanup, -nowarning, -noTE,
+-noTEBin, -noGenerateSpecTE, -metadir DIR, -fp N, -fpmem N, -checkpoint N.
+Any other TLC option is refused as unsupported.
+
+Exit status, as TLC 1.7.4's: 0 success, 10 assumption, 11 deadlock,
+12 safety, 13 liveness, 150 a spec that does not parse, 151 a configuration
+that names what the spec does not define, 1 usage, 255 any other error (a
+configuration that does not parse among them) and anything unsupported.
+";
+
+/// Options TLC takes that change nothing `tla` reports: the first take no
+/// value, the second one value.
+const NO_EFFECT: &[&str] = &[
+    "-cleanup",
+    "-nowarning",
+    "-noTE",
+    "-noTEBin",
+    "-noGenerateSpecTE",
+];
+const NO_EFFECT_WITH_VALUE: &[&str] = &["-metadir", "-fp", "-fpmem", "-checkpoint"];
+
+/// The command line `everystate::cli::run_cli` gets, or the exit status to
+/// stop with and what to print.
+fn parse(args: &[String]) -> Result<Vec<String>, (u8, String)> {
+    let usage = |msg: String| (exit::USAGE, format!("Error: {msg}\n{USAGE}"));
+    let mut out: Vec<String> = Vec::new();
+    let mut spec: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let value = |i: usize| -> Result<String, (u8, String)> {
+            args.get(i + 1)
+                .cloned()
+                .ok_or_else(|| usage(format!("{a} needs a value")))
+        };
+        match a {
+            "-h" | "-help" | "--help" => return Err((exit::SUCCESS, USAGE.to_string())),
+            "-config" | "-workers" => {
+                out.push(a.to_string());
+                out.push(value(i)?);
+                i += 1;
+            }
+            "-deadlock" => out.push(a.to_string()),
+            _ if NO_EFFECT.contains(&a) => {}
+            _ if NO_EFFECT_WITH_VALUE.contains(&a) => {
+                value(i)?;
+                i += 1;
+            }
+            _ if a.starts_with('-') => {
+                return Err((
+                    exit::ERROR,
+                    format!(
+                        "Error: unsupported: the TLC option {a} is not supported by anabasis tla (see anabasis tla -help).\n"
+                    ),
+                ));
+            }
+            _ => {
+                if let Some(s) = &spec {
+                    return Err(usage(format!("more than one spec: {s} and {a}")));
+                }
+                spec = Some(a.to_string());
+            }
+        }
+        i += 1;
+    }
+    let Some(spec) = spec else {
+        return Err(usage("missing the TLA+ spec".into()));
+    };
+    // With `.tla`, everystate never reads the spec as one of its own
+    // subcommands (`conform`, `pcal`).
+    out.push(if spec.ends_with(".tla") {
+        spec
+    } else {
+        format!("{spec}.tla")
+    });
+    Ok(out)
+}
+
+/// Runs `anabasis tla` with `args` (what follows `tla`) and returns its exit
+/// status.
+pub fn run(args: &[String]) -> u8 {
+    let argv = match parse(args) {
+        Ok(argv) => argv,
+        Err((code, text)) => {
+            print!("{text}");
+            return code;
+        }
+    };
+    let spec = Path::new(argv.last().expect("parse names the spec last"));
+    let config = argv
+        .iter()
+        .position(|a| a == "-config")
+        .map(|i| argv[i + 1].as_str());
+    let mut refused = unsupported(spec);
+    refused.extend(unsupported_config(spec, config));
+    if !refused.is_empty() {
+        for r in refused {
+            println!("Error: unsupported: {r}");
+        }
+        println!(
+            "anabasis tla stops here instead of giving a verdict that could differ from TLC's."
+        );
+        return exit::ERROR;
+    }
+    status(everystate::cli::run_cli(&argv, Rc::new(NativeHost), &[]))
+}
+
+/// The standard modules the checker implements itself.
+const BUILT_IN: &[&str] = &[
+    "Naturals",
+    "Integers",
+    "Reals",
+    "Sequences",
+    "FiniteSets",
+    "TLC",
+    "TLCExt",
+    "Bags",
+];
+
+/// Modules whose operators the checker replaces with native code when a
+/// spec loads them (the TLA+ CommunityModules): that code has not been
+/// compared with TLC's Java overrides, so a spec using them is refused even
+/// with the module's file next to it.
+const NATIVE_COMMUNITY: &[&str] = &[
+    "BagsExt",
+    "Bitwise",
+    "CSV",
+    "Combinatorics",
+    "DyadicRationals",
+    "FiniteSetsExt",
+    "Folds",
+    "Functions",
+    "Graphs",
+    "IOUtils",
+    "Json",
+    "SVG",
+    "SequencesExt",
+    "Statistics",
+    "UndirectedGraphs",
+    "VectorClocks",
+];
+
+/// Operators whose value TLC picks at random or from the clock: the states
+/// TLC explores, and so its counts, change from run to run.
+const RANDOM: &[(&str, &str)] = &[
+    ("RandomElement", "TLC picks its element at random"),
+    ("JavaTime", "its value is the time of the run"),
+];
+
+/// Configuration keywords TLC 1.7.4 does not read (it stops with an
+/// exception), which the checker does: a spec using them would get a
+/// verdict where TLC gives none.
+const NEWER_CONFIG: &[&str] = &[
+    "ALIAS",
+    "POSTCONDITION",
+    "POSTCONDITIONS",
+    "_PERIODIC",
+    "_POSSIBLE",
+    "_RL_REWARD",
+];
+
+/// The configuration keywords of [`NEWER_CONFIG`] the run's configuration
+/// uses, found where the checker looks for it: as given, then next to the
+/// spec, with `.cfg` added when missing. A configuration not found is left
+/// to the checker.
+fn unsupported_config(spec: &Path, config: Option<&str>) -> Vec<String> {
+    let dir = spec.parent().unwrap_or(Path::new(""));
+    let name = match config {
+        Some(c) => c.to_string(),
+        None => format!(
+            "{}.cfg",
+            spec.file_stem().unwrap_or_default().to_string_lossy()
+        ),
+    };
+    let with_ext = format!("{name}.cfg");
+    let Some((file, text)) = [&name, &with_ext]
+        .into_iter()
+        .flat_map(|n| [PathBuf::from(n), dir.join(n)])
+        .find_map(|f| Some((f.clone(), std::fs::read_to_string(&f).ok()?)))
+    else {
+        return Vec::new();
+    };
+    let mut refused = Vec::new();
+    for (i, line) in strip_comments(&text).lines().enumerate() {
+        for word in line.split_whitespace() {
+            if NEWER_CONFIG.contains(&word) {
+                refused.push(format!(
+                    "the configuration keyword {word} ({}:{}): TLC 1.7.4, which tla answers as, does not read it",
+                    file.display(),
+                    i + 1
+                ));
+            }
+        }
+    }
+    refused
+}
+
+/// `text` with its `\*` and `(* *)` comments blanked, lines kept.
+fn strip_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut depth = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('(', Some('*')) => {
+                chars.next();
+                depth += 1;
+                out.push_str("  ");
+            }
+            ('*', Some(')')) if depth > 0 => {
+                chars.next();
+                depth -= 1;
+                out.push_str("  ");
+            }
+            ('\\', Some('*')) if depth == 0 => {
+                while chars.peek().is_some_and(|c| *c != '\n') {
+                    chars.next();
+                }
+            }
+            ('\n', _) => out.push('\n'),
+            _ if depth > 0 => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// What `tla` refuses in `spec` and the modules it loads from its
+/// directory, each with where it is. A file that does not lex is left to
+/// the checker, which reports the parse error as TLC does.
+fn unsupported(spec: &Path) -> Vec<String> {
+    let dir = spec.parent().unwrap_or(Path::new(""));
+    let mut refused = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut queue: Vec<PathBuf> = vec![spec.to_path_buf()];
+    while let Some(file) = queue.pop() {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(toks) = lex(&text, "", false) else {
+            continue;
+        };
+        let at = |t: &Tok| format!("{}:{}", file.display(), t.line);
+        // Modules declared in this file (an inner module may be extended).
+        let inner: BTreeSet<&str> = toks
+            .windows(2)
+            .filter(|w| w[0].t == T::Kw && &*w[0].v == "MODULE" && w[1].t == T::Id)
+            .map(|w| &*w[1].v)
+            .collect();
+        let mut used: Vec<&Tok> = Vec::new();
+        for (i, t) in toks.iter().enumerate() {
+            match (t.t, &*t.v) {
+                (T::Kw, "EXTENDS") => {
+                    let mut j = i + 1;
+                    while let Some(m) = toks.get(j).filter(|m| m.t == T::Id) {
+                        used.push(m);
+                        match toks.get(j + 1) {
+                            Some(c) if &*c.v == "," => j += 2,
+                            _ => break,
+                        }
+                    }
+                }
+                (T::Kw, "INSTANCE") => used.extend(toks.get(i + 1).filter(|m| m.t == T::Id)),
+                (T::Id, op) => {
+                    if let Some((_, why)) = RANDOM.iter().find(|(r, _)| *r == op) {
+                        refused.push(format!("the operator {op} ({}): {why}", at(t)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for m in used {
+            let name = &*m.v;
+            if name == "Randomization" {
+                refused.push(format!(
+                    "the module Randomization ({}): TLC picks its subsets at random",
+                    at(m)
+                ));
+            } else if NATIVE_COMMUNITY.contains(&name) {
+                refused.push(format!(
+                    "the module {name} ({}), from the TLA+ CommunityModules: the checker replaces its operators with code not compared with TLC",
+                    at(m)
+                ));
+            } else if BUILT_IN.contains(&name) || inner.contains(name) {
+            } else if seen.insert(name.to_string()) {
+                let path = dir.join(format!("{name}.tla"));
+                if path.is_file() {
+                    queue.push(path);
+                } else {
+                    refused.push(format!(
+                        "the module {name} ({}): it is not a standard module the checker implements, and there is no {name}.tla next to the spec",
+                        at(m)
+                    ));
+                }
+            }
+        }
+    }
+    refused
+}
+
+/// everystate's exit status as a process's; none is outside 0..=255.
+fn status(code: i32) -> u8 {
+    u8::try_from(code).unwrap_or(exit::ERROR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn passes_the_supported_options_and_names_the_spec_with_its_extension() {
+        assert_eq!(
+            parse(&args(
+                "Spec -config M.cfg -deadlock -workers 4 -cleanup -fp 7"
+            )),
+            Ok(args("-config M.cfg -deadlock -workers 4 Spec.tla"))
+        );
+    }
+
+    #[test]
+    fn refuses_any_other_option_by_name() {
+        for opt in ["-simulate", "-continue", "-dfid", "-view", "-tool", "-dump"] {
+            let (code, text) = parse(&args(&format!("Spec.tla {opt}"))).unwrap_err();
+            assert_eq!(code, exit::ERROR, "{opt}");
+            assert!(
+                text.contains(&format!("unsupported: the TLC option {opt} ")),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_spec_named_like_a_subcommand_is_still_a_spec() {
+        assert_eq!(
+            parse(&args("conform -deadlock")),
+            Ok(args("-deadlock conform.tla"))
+        );
+    }
+
+    #[test]
+    fn every_module_the_checker_overrides_natively_is_refused() {
+        for (module, ..) in everystate::community::overrides() {
+            assert!(
+                NATIVE_COMMUNITY.contains(&module),
+                "{module} has native overrides and is not refused"
+            );
+        }
+    }
+
+    #[test]
+    fn comments_in_a_configuration_are_not_keywords() {
+        assert_eq!(
+            strip_comments("INIT Init \\* ALIAS A\n(* ALIAS\n B *) NEXT Next\nALIAS A"),
+            "INIT Init \n        \n      NEXT Next\nALIAS A"
+        );
+    }
+
+    #[test]
+    fn a_missing_spec_or_value_is_a_usage_error() {
+        assert_eq!(parse(&args("-deadlock")).unwrap_err().0, exit::USAGE);
+        assert_eq!(parse(&args("Spec -config")).unwrap_err().0, exit::USAGE);
+        assert_eq!(parse(&args("A B")).unwrap_err().0, exit::USAGE);
+    }
+}
