@@ -1391,6 +1391,48 @@ Done when:
 Left open: the plain catch form (case 99) takes no catch before a test the
 `try` starts with (#117, on main before this too); `check` on larger such
 projects stays `too-large` (#113).
+
+### Write summaries for work started after a commit (#125)
+
+Status: done in the PR that closes #125.
+
+On real code, with everything else fixed by hand, what still failed the
+fixed side of a pair was work a hook queued after the commit starts with
+`void svc.x()` (an outbox, a notification, a retry that starts the
+delivery again from its own hook): any statement under a `void` was a
+havoc of every entity, so every promise broke at the hook. Following the
+work line by line pulls whole subsystems into the slice.
+
+Done when:
+- A corpus case with an after-commit hook that writes models no promise
+  reads, with a retry that recurses through the hook, passes its fixed twin
+  (`125-order-after-commit-notify`; violated at the hook before), and its
+  buggy twin breaks at its planted bug.
+- A summary of the promised field still breaks the promise, at the `void`
+  (`tests/model.rs`, seen failing with every summary left out), and one of
+  another tracked field leaves it alone (seen failing with every summary
+  kept as a havoc).
+- The extractor's summaries are those of `tests/summaries.rs`: a field, an
+  untracked write, a create, another entity, recursion and two methods
+  that start each other; a callback that reaches the database, a `void` in
+  a transaction and a closure stay a havoc of every entity, and so do a
+  receiver chosen at run time, a function whose `.bind` fixes a service
+  that writes, a class with a static method that writes, and a local
+  table of handlers picked by an argument (review round 1); after review
+  round 2 the classes are closed whole: only plain data as arguments, and
+  a summary whose method calls code it lost track of through its own
+  values is anything. A summary of a lease's own row, or of an outbox, that
+  names no field is still read. Each seen failing with its rule mutated.
+- The soundness argument is in [model.md](model.md#write-summaries);
+  verdicts and traces equal on everystate and TLC.
+
+Left open: hooks that call code the extractor loses track of through
+their own values (an HTTP answer parsed with `res.json()`, a library
+logger) keep the old havoc of every entity (#131); when the summarized
+work runs relative to later steps is still not followed (a havoc at the `void`, listed as not covered when it names a
+tracked field); `.then()`/`.catch()` chains and unawaited calls without
+`void` keep the havoc of every entity.
+
 ### Declared scope: check only some entry points, labelled in the report (#102)
 
 Status: done in the PR that closes #102.

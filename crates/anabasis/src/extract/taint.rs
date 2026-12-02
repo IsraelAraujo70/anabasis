@@ -159,7 +159,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         scan.visit_expression(e);
     }
 
-    fn func_reaches_db(&mut self, f: &Rc<Func<'a>>) -> bool {
+    pub(crate) fn func_reaches_db(&mut self, f: &Rc<Func<'a>>) -> bool {
         // A function a promise counts the calls of changes model state (a
         // count) as much as a query does: where the extractor loses it (a
         // callback it cannot follow, a recursion), the count is havoc.

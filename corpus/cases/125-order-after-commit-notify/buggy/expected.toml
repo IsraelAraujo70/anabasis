@@ -1,0 +1,42 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+`cancel` reads the order and tests PENDING or PAID without taking the row lock first: a `ship` that commits between that read and the write is overwritten, and a shipped order is cancelled. The hooks that tell the customer after each commit write nothing the model tracks: their write summaries are empty, so they are not what breaks the promise."""
+[[promises.terminal-is-final.at]]
+file = "src/orders/orders.repo.ts"
+line = 23
+snippet = "return this.db.order.update({ where: { id }, data: { status } });"
+transitions = ["SHIPPED -> CANCELLED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = """
+The cancel's write has no status in its `where`, and no lock was taken before the read it depends on."""
+[[promises.transition-is-guarded.at]]
+file = "src/orders/orders.repo.ts"
+line = 23
+snippet = "return this.db.order.update({ where: { id }, data: { status } });"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = """
+`cancel` tested PENDING or PAID; by the time it writes, a `ship` may have taken the order to SHIPPED."""
+[[promises.no-stale-transition.at]]
+file = "src/orders/orders.repo.ts"
+line = 23
+snippet = "return this.db.order.update({ where: { id }, data: { status } });"
+transitions = ["SHIPPED -> CANCELLED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

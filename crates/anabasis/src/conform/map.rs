@@ -146,7 +146,9 @@ impl Index {
                     via,
                     ..
                 } => (SiteKind::LockKey { key: key.clone() }, None, at, via),
-                Op::Havoc { entity, at, via } => (SiteKind::Havoc, Some(entity), at, via),
+                Op::Havoc {
+                    entity, at, via, ..
+                } => (SiteKind::Havoc, Some(entity), at, via),
                 Op::Transaction { at, body, .. } => {
                     let mut made = BTreeSet::new();
                     creates(body, &mut made);
