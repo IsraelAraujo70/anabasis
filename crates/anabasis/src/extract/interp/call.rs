@@ -15,6 +15,7 @@ use super::super::value::{Func, FuncKind, Handle, RowVal, Sql, TimeLin, Value};
 use super::super::{BindId, BindKind, Extractor, Frame};
 use super::bind::{forget_random, path_value, value_contains};
 use super::compare::predicate_states;
+use super::member::class_method;
 use super::{prop_name, strip_parens};
 use crate::ir::Isolation;
 
@@ -833,15 +834,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     && m.kind == MethodDefinitionKind::Method
                     && m.key.is_specific_static_name(prop)
                 {
-                    let f = Value::Func(Rc::new(Func {
-                        file: c.file,
-                        kind: FuncKind::Function(&m.value),
-                        this,
-                        lexical_via: None,
-                        name: Some(format!("{}.{prop}", c.name())),
-                        home: Some(c),
-                        bound: Vec::new(),
-                    }));
+                    let f = class_method(c, &m.value, this, Some(prop));
                     return self.call_value(call, f);
                 }
             }

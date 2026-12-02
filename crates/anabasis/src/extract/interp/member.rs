@@ -169,15 +169,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             && m.kind == MethodDefinitionKind::Method
                             && m.key.is_specific_static_name(key) =>
                     {
-                        return Value::Func(Rc::new(Func {
-                            bound: Vec::new(),
-                            file: c.file,
-                            kind: FuncKind::Function(&m.value),
-                            this: Value::Instance(inst.clone()),
-                            lexical_via: None,
-                            name: Some(format!("{}.{key}", c.name())),
-                            home: Some(c),
-                        }));
+                        return class_method(c, &m.value, Value::Instance(inst.clone()), Some(key));
                     }
                     ClassElement::MethodDefinition(m)
                         if !m.r#static
@@ -317,15 +309,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 ClassElement::MethodDefinition(m)
                     if m.r#static && m.key.is_specific_static_name(key) =>
                 {
-                    return Value::Func(Rc::new(Func {
-                        bound: Vec::new(),
-                        file: class.file,
-                        kind: FuncKind::Function(&m.value),
-                        this: Value::Class(class),
-                        lexical_via: None,
-                        name: Some(format!("{}.{key}", class.name())),
-                        home: Some(class),
-                    }));
+                    return class_method(class, &m.value, Value::Class(class), Some(key));
                 }
                 ClassElement::PropertyDefinition(p)
                     if p.r#static && p.key.is_specific_static_name(key) =>
@@ -375,15 +359,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 return v;
             }
         }
-        let getter = Value::Func(Rc::new(Func {
-            file: class.file,
-            kind: FuncKind::Function(f),
-            this,
-            lexical_via: None,
-            name: None,
-            home: Some(class),
-            bound: Vec::new(),
-        }));
+        let getter = class_method(class, f, this, None);
         self.reaching_or_unknown(getter)
     }
     pub(crate) fn super_class(&mut self, class: ClassRef<'a>) -> Option<ClassRef<'a>> {
@@ -573,16 +549,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
         {
             return lost();
         }
-        Value::Func(Rc::new(Func {
-            bound: Vec::new(),
-            file: class.file,
-            kind: FuncKind::Function(&m.value),
-            this: Value::Db(h),
-            lexical_via: None,
-            name: Some(format!("{}.{key}", class.name())),
-            home: Some(*class),
-        }))
+        class_method(*class, &m.value, Value::Db(h), Some(key))
     }
+}
+
+/// Builds a `Value::Func` for a method or getter declared on `class`.
+pub(super) fn class_method<'a>(
+    class: ClassRef<'a>,
+    f: &'a Function<'a>,
+    this: Value<'a>,
+    name: Option<&str>,
+) -> Value<'a> {
+    Value::Func(Rc::new(Func {
+        bound: Vec::new(),
+        file: class.file,
+        kind: FuncKind::Function(f),
+        this,
+        lexical_via: None,
+        name: name.map(|key| format!("{}.{key}", class.name())),
+        home: Some(class),
+    }))
 }
 
 /// An injected dependency the container may leave out (`@Optional()`, or a
