@@ -204,9 +204,23 @@ jobs:
       - run: node npm/scripts/pack.mjs --binaries dist/bin --out npm-dist
       # Run the publish command itself on every tarball, without uploading,
       # so a path npm misreads fails here and not after a release exists.
+      # On a tag every tarball goes through it. Elsewhere (a pull request, a
+      # manual run) the version in the tree is often the one already on npm,
+      # which npm refuses to publish over even in a dry run: a tarball whose
+      # name and version are on the registry is skipped there, and the rest
+      # still go through.
       - name: npm publish --dry-run on every tarball
+        env:
+          TAGGED: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
         run: |
           for tgz in npm-dist/*.tgz; do
+            if [ "$TAGGED" != true ]; then
+              spec=$(tar -xzOf "$tgz" package/package.json | node -e 'const p = JSON.parse(require("fs").readFileSync(0, "utf8")); console.log(`${p.name}@${p.version}`)')
+              if [ -n "$(npm view "$spec" version 2>/dev/null)" ]; then
+                echo "$spec is already on npm: dry run skipped outside a tag"
+                continue
+              fi
+            fi
             npm publish --dry-run --access public "./$tgz"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

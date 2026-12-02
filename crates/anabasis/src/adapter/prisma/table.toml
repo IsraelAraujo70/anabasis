@@ -1,0 +1,137 @@
+# The Prisma data-access table: what each call of the Prisma client reads,
+# writes, locks or opens, as the table-driven adapter (`adapter::table`)
+# reads it. The format is in docs/data-access-table.md; a change here changes
+# what anabasis extracts from every Prisma project.
+
+format = 1
+name = "Prisma"
+# `@default(uuid())` and the like draw a value nobody can know before the row
+# exists; `autoincrement()` and `sequence()` do not (the next one can be guessed).
+generated_defaults = ["uuid", "cuid", "nanoid", "ulid"]
+
+[client]
+# `new PrismaClient()`, a class extending it, or one injected by that type.
+classes = ["PrismaClient"]
+# The model `OrderItem` is `prisma.orderItem`.
+accessor = "lower_first"
+# Every client member starting with `$` is Prisma's: a project subclass
+# method with that name is never taken for it, and one the table does not
+# list is havoc.
+reserved_prefix = "$"
+
+[client.methods]
+"$transaction" = "transaction"
+"$executeRaw" = "raw_template"
+"$queryRaw" = "raw_template"
+"$executeRawUnsafe" = "raw_text"
+"$queryRawUnsafe" = "raw_text"
+"$extends" = "extension"
+"$connect" = "inert"
+"$disconnect" = "inert"
+"$on" = "inert"
+
+[transaction]
+# `$transaction(fn, { isolationLevel })`.
+isolation = "isolationLevel"
+# Prisma's names for the levels (`Prisma.TransactionIsolationLevel.X` or 'X');
+# any other name is `unknown`.
+levels = [
+  ["ReadUncommitted", "read_uncommitted"],
+  ["ReadCommitted", "read_committed"],
+  ["RepeatableRead", "repeatable_read"],
+  ["Snapshot", "snapshot"],
+  ["Serializable", "serializable"],
+]
+
+[namespace]
+# `import { Prisma, $Enums } from '@prisma/client'`.
+import = "Prisma"
+enums = "$Enums"
+# `Prisma.Decimal`, the Decimal.js class Prisma re-exports.
+decimal = "Decimal"
+# `Prisma.TransactionIsolationLevel`, an object of the level names.
+isolation_levels = "TransactionIsolationLevel"
+# `Prisma.empty`, `Prisma.raw(...)`, `Prisma.join(...)`, `Prisma.sql`...``
+# and a bare `sql`...``: statement fragments.
+empty_fragment = "empty"
+fragment_calls = ["raw", "join", "sql"]
+fragment_tags = ["sql"]
+
+[args]
+# A model call takes one options object; these are its keys.
+where = "where"
+data = "data"
+create = "create"
+update = "update"
+skip_duplicates = "skipDuplicates"
+select = "select"
+omit = "omit"
+sum = "_sum"
+# Keys of a read that cannot leave out a row its `where` matches (`take`,
+# `skip`, `cursor`, `distinct` can).
+plain = ["where", "select", "include", "omit", "orderBy"]
+
+[filter]
+equals = "equals"
+not = "not"
+in = "in"
+not_in = "notIn"
+lt = "lt"
+lte = "lte"
+gt = "gt"
+gte = "gte"
+and = "AND"
+or = "OR"
+negate = "NOT"
+is = "is"
+is_not = "isNot"
+
+[write]
+set = "set"
+increment = "increment"
+decrement = "decrement"
+connect = "connect"
+disconnect = "disconnect"
+# `seat: { connect: { id } }` names the related row by this field.
+connect_by = "id"
+
+[results]
+# `updateMany` returns `{ count }`, the rows it changed.
+count = "count"
+
+[nested]
+# Keys of a relation input (`items: { create: ... }`) that write the related rows.
+writes = ["create", "createMany", "update", "updateMany", "upsert", "connectOrCreate", "delete", "deleteMany", "set"]
+# Keys that may change a column the related rows' foreign keys reference.
+rekeys = ["update", "updateMany", "upsert"]
+# Where each write carries data for the related model (which may nest
+# further writes): the item itself, or these keys of it.
+payloads = [
+  { key = "create" },
+  { key = "createMany", data = ["data"], list = true },
+  { key = "update", data = ["data"], or_whole = true },
+  { key = "updateMany", data = ["data"] },
+  { key = "upsert", data = ["create", "update"] },
+  { key = "connectOrCreate", data = ["create"] },
+]
+
+# The methods of a model delegate (`prisma.order.update(...)`). A method not
+# listed is `unmodeled`.
+[model]
+findUnique = { effect = "read", unique_where = true }
+findUniqueOrThrow = { effect = "read", throws = true, unique_where = true }
+findFirst = { effect = "read" }
+findFirstOrThrow = { effect = "read", throws = true }
+findMany = { effect = "read_many" }
+count = { effect = "count" }
+aggregate = { effect = "aggregate" }
+groupBy = { effect = "opaque_read" }
+create = { effect = "create" }
+createMany = { effect = "create_many" }
+createManyAndReturn = { effect = "unmodeled" }
+update = { effect = "update", throws = true, unique_where = true }
+updateMany = { effect = "update" }
+updateManyAndReturn = { effect = "update" }
+upsert = { effect = "upsert", unique_where = true }
+delete = { effect = "delete", unique_where = true }
+deleteMany = { effect = "delete" }

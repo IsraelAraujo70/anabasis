@@ -1636,6 +1636,29 @@ for two reasons that had nothing to do with it:
   broken. Case 99's `onFailure` now names its row (`message.orderId`): the
   order id handed to the carrier is a string.
 
+### A declarative data-access table (#135)
+
+Status: done in the PR that closes #135. What each Prisma call reads,
+writes, locks or opens is one data file,
+`crates/anabasis/src/adapter/prisma/table.toml`, read at start by a generic
+adapter (`adapter/table/`) that names no library; the format is in
+[the data-access table](data-access-table.md).
+
+- The Prisma `DataAccess` implementation reads only the table: no Prisma
+  method, argument, operator or result key is left in the adapter or the
+  interpreter (the schema reader and the trace reader of `conform` are not
+  calls and stay Prisma's).
+- Every corpus IR, verdict and trace is unchanged on everystate and TLC:
+  the IR of every project with a schema and the JSON report of every corpus
+  project, built at the base and at the head, are byte for byte the same.
+- `a_library_is_its_table_and_needs_no_code` runs one backend written
+  against a made-up library from its table alone and gets the IR of the
+  same backend in Prisma, op for op.
+- Limit: the format describes a library shaped like Prisma (one options
+  object per model call, `method(callback, options?)` transactions). Query
+  builders and positional arguments (TypeORM, Drizzle, Kysely) need format
+  2 (v2.1).
+
 ### The model checker in the repository (#134)
 
 Status: done in the PR that closes #134.
