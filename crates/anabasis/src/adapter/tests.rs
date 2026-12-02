@@ -224,6 +224,16 @@ fn op_kinds(body: &Json, out: &mut Vec<String>) {
     }
 }
 
+/// Every process of `expected` is in `ir` too, and does nothing there.
+fn assert_no_data_access(ir: &Json, expected: &Json) {
+    let ids =
+        |j: &Json| -> Vec<String> { j.as_object().expect("processes").keys().cloned().collect() };
+    assert_eq!(ids(ir), ids(expected), "{ir:#}");
+    for (id, body) in ir.as_object().expect("processes") {
+        assert_eq!(*body, json!([]), "{id} in {ir:#}");
+    }
+}
+
 #[test]
 fn a_library_is_its_table_and_needs_no_code() {
     let table = fs::read_to_string(
@@ -245,11 +255,9 @@ fn a_library_is_its_table_and_needs_no_code() {
     let mut prisma_project = Project::load(&allocator, prisma_dir.path()).expect("load");
     let mut store_project = Project::load(&allocator, store_dir.path()).expect("load");
 
-    // Under Prisma's table, the datastore backend makes no data access.
+    // Under Prisma's table, the datastore backend makes no data access:
+    // every entry point is there, with nothing in it.
     let unknown = bodies(&store_project);
-    let mut kinds = Vec::new();
-    op_kinds(&unknown, &mut kinds);
-    assert!(kinds.is_empty(), "{unknown:#}");
 
     // Under its own table, the IR is exactly the Prisma backend's, op for op
     // and position for position.
@@ -257,16 +265,15 @@ fn a_library_is_its_table_and_needs_no_code() {
     let prisma = bodies(&prisma_project);
     let store = bodies(&store_project);
     assert_eq!(store, prisma);
+    assert_no_data_access(&unknown, &prisma);
 
-    // Under the datastore table, the Prisma backend makes no data access either.
+    // The other way round: under the datastore's table, the Prisma backend
+    // makes none either. Nothing in the interpreter knows Prisma's names.
     prisma_project.data = datastore;
-    let unknown_prisma = bodies(&prisma_project);
-    let mut kinds = Vec::new();
-    op_kinds(&unknown_prisma, &mut kinds);
-    assert!(kinds.is_empty(), "{unknown_prisma:#}");
+    assert_no_data_access(&bodies(&prisma_project), &prisma);
 
-    // ... and that IR has every kind of op the backend makes (the count
-    // is an `aggregate` only under a promise that counts rows).
+    // The IR both backends give has every kind of op the backend makes (the
+    // count is an `aggregate` only under a promise that counts rows).
     let mut kinds = Vec::new();
     op_kinds(&prisma, &mut kinds);
     for kind in ["create", "transaction", "read", "write", "if", "havoc"] {
