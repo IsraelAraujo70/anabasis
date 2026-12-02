@@ -1,0 +1,24 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum BookingStatus {
+  HELD
+  CONFIRMED
+  CHECKED_IN
+  CANCELLED
+}
+
+model Booking {
+  id        String        @id @default(uuid())
+  status    BookingStatus @default(HELD)
+  roomId    String
+  guestName String
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+}

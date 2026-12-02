@@ -1,0 +1,40 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+`ship` reads the order, tests it and saves it back with no transaction and no lock: a cancel commits between its read and its write."""
+[[promises.terminal-is-final.at]]
+file = "src/orders/orders.repo.ts"
+line = 29
+snippet = "return db.order.update({ where: { id }, data });"
+transitions = ["CANCELLED -> SHIPPED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "`ship`'s save constrains no status, and no lock guards the read it tested."
+[[promises.transition-is-guarded.at]]
+file = "src/orders/orders.repo.ts"
+line = 29
+snippet = "return db.order.update({ where: { id }, data });"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = "The status `ship` tested can change before its save lands."
+[[promises.no-stale-transition.at]]
+file = "src/orders/orders.repo.ts"
+line = 29
+snippet = "return db.order.update({ where: { id }, data });"
+transitions = ["CANCELLED -> SHIPPED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

@@ -1,0 +1,92 @@
+import { Controller, Param, Post } from '@nestjs/common';
+import { PrismaClient } from '../generated/prisma/client.js';
+import { OrderStatus } from '../generated/prisma/enums.js';
+import { AmbientDb } from './ambient.controller.js';
+import {
+  AsyncHelperContext,
+  BaseContext,
+  GoodContext,
+  LeakyContext,
+  NamespacedContext,
+  SwappedContext,
+} from './tx-context/index.js';
+
+const base = new PrismaClient();
+
+function runStaticGood<T>(work: () => Promise<T>): Promise<T> {
+  if (GoodContext.current()) return work();
+  return base.$transaction((tx) => GoodContext.storage.run(tx, work));
+}
+
+function runLeaky<T>(work: () => Promise<T>): Promise<T> {
+  if (LeakyContext.current()) return work();
+  return base.$transaction((tx) => LeakyContext.storage.run(tx, work));
+}
+
+function runSubclassed<T>(work: () => Promise<T>): Promise<T> {
+  if (BaseContext.current()) return work();
+  return base.$transaction((tx) => BaseContext.storage.run(tx, work));
+}
+
+function runSwappedField<T>(work: () => Promise<T>): Promise<T> {
+  if (SwappedContext.current()) return work();
+  return base.$transaction((tx) => SwappedContext.storage.run(tx, work));
+}
+
+function runAsyncHelper<T>(work: () => Promise<T>): Promise<T> {
+  if (AsyncHelperContext.current()) return work();
+  return base.$transaction((tx) => AsyncHelperContext.storage.run(tx, work));
+}
+
+function runNamespaced<T>(work: () => Promise<T>): Promise<T> {
+  if (NamespacedContext.current()) return work();
+  return base.$transaction((tx) => NamespacedContext.storage.run(tx, work));
+}
+
+/** Ambient wrappers whose store is a static field of a helper class (#121). */
+@Controller('static-store')
+export class StaticStoreController {
+  constructor(private readonly db: AmbientDb) {}
+
+  @Post(':id/good')
+  good(@Param('id') id: string) {
+    return runStaticGood(async () => {
+      await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } }); // expect: {"op": "write", "to": "SHIPPED"}
+    });
+  }
+
+  @Post(':id/leaky')
+  leaky(@Param('id') id: string) {
+    return runLeaky(async () => { // uncovered: any
+      await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    });
+  }
+
+  @Post(':id/subclassed')
+  subclassed(@Param('id') id: string) {
+    return runSubclassed(async () => { // uncovered: any
+      await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    });
+  }
+
+  @Post(':id/swapped-field')
+  swappedField(@Param('id') id: string) {
+    return runSwappedField(async () => { // uncovered: any
+      await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    });
+  }
+
+  @Post(':id/async-helper')
+  asyncHelper(@Param('id') id: string) {
+    return runAsyncHelper(async () => { // uncovered: any
+      await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    });
+  }
+
+  @Post(':id/namespaced')
+  namespaced(@Param('id') id: string) {
+    return runNamespaced(async () => { // uncovered: any
+      await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    });
+  }
+}

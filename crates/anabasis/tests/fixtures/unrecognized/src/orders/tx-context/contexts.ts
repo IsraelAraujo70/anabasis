@@ -1,0 +1,52 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+/** The shape modeled (#121): a static store, a helper, nothing else. */
+export class GoodContext {
+  static readonly storage = new AsyncLocalStorage<object>();
+
+  private constructor() {}
+
+  static current(): object | undefined {
+    return GoodContext.storage.getStore();
+  }
+}
+
+/** A second static method enters the store with anything. */
+export class LeakyContext {
+  static readonly storage = new AsyncLocalStorage<object>();
+
+  static current(): object | undefined {
+    return this.storage.getStore();
+  }
+
+  static enter<T>(value: object, work: () => T): T {
+    return this.storage.run(value, work);
+  }
+}
+
+/** A subclass reaches the store as its own static field. */
+export class BaseContext {
+  static readonly storage = new AsyncLocalStorage<object>();
+
+  static current(): object | undefined {
+    return BaseContext.storage.getStore();
+  }
+}
+
+/** Some code puts another store in the field. */
+export class SwappedContext {
+  static storage = new AsyncLocalStorage<object>();
+
+  static current(): object | undefined {
+    return SwappedContext.storage.getStore();
+  }
+}
+
+/** The helper is async: its value is a promise, always truthy. */
+export class AsyncHelperContext {
+  static readonly storage = new AsyncLocalStorage<object>();
+
+  static async current(): Promise<object | undefined> {
+    return AsyncHelperContext.storage.getStore();
+  }
+}

@@ -1,0 +1,14 @@
+# What anabasis needs to know that the schema and the code do not say.
+
+[entities.Booking]
+terminal = ["CHECKED_IN", "CANCELLED"]
+
+[transactions]
+# `DatabaseService.runTransaction` runs its callback inside `$transaction`.
+# The callback takes no client: the transaction client and the after-commit
+# queue sit in `TransactionContext.storage`, a static field of a helper
+# class re-exported by `common/transaction/index.ts`, while it runs.
+wrappers = ["runTransaction"]
+# Injected clients that send each call to the transaction `runTransaction`
+# keeps in that store, and to the plain client outside one.
+ambient = ["Db"]

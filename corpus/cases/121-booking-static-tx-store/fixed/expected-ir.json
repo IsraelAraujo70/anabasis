@@ -1,0 +1,324 @@
+{
+  "ir": 15,
+  "entities": [
+    {
+      "name": "Booking",
+      "status": {
+        "field": "status",
+        "enum": "BookingStatus",
+        "at": "prisma/schema.prisma:19:3"
+      },
+      "states": [
+        {
+          "name": "HELD",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "CONFIRMED",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "CHECKED_IN",
+          "at": "prisma/schema.prisma:13:3"
+        },
+        {
+          "name": "CANCELLED",
+          "at": "prisma/schema.prisma:14:3"
+        }
+      ],
+      "default": "HELD",
+      "terminal": [
+        "CHECKED_IN",
+        "CANCELLED"
+      ],
+      "generated": [
+        "id"
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "BookingsController.hold",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /bookings"
+      },
+      "at": "src/bookings/bookings.controller.ts:14:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Booking",
+          "status": {
+            "default": true
+          },
+          "at": "src/bookings/bookings.repo.ts:10:12",
+          "via": [
+            "src/bookings/bookings.controller.ts:15:12",
+            "src/bookings/bookings.service.ts:16:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BookingsController.confirm",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /bookings/:id/confirm"
+      },
+      "at": "src/bookings/bookings.controller.ts:19:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "wrapper": "runTransaction",
+          "at": "src/bookings/bookings.service.ts:21:12",
+          "via": [
+            "src/bookings/bookings.controller.ts:20:12"
+          ],
+          "body": [
+            {
+              "op": "lock",
+              "kind": "row",
+              "entity": "Booking",
+              "row": {
+                "id": "id"
+              },
+              "at": "src/bookings/bookings.repo.ts:19:11",
+              "via": [
+                "src/bookings/bookings.controller.ts:20:12",
+                "src/bookings/bookings.service.ts:22:13"
+              ]
+            },
+            {
+              "op": "read",
+              "entity": "Booking",
+              "row": {
+                "id": "id"
+              },
+              "where": "any",
+              "bind": "booking",
+              "on_no_match": "throw",
+              "at": "src/bookings/bookings.repo.ts:14:12",
+              "via": [
+                "src/bookings/bookings.controller.ts:20:12",
+                "src/bookings/bookings.service.ts:23:29"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": {
+                "status": "booking",
+                "not_in": [
+                  "HELD"
+                ]
+              },
+              "at": "src/bookings/bookings.service.ts:24:7",
+              "via": [
+                "src/bookings/bookings.controller.ts:20:12"
+              ],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/bookings/bookings.service.ts:25:9",
+                  "via": [
+                    "src/bookings/bookings.controller.ts:20:12"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "write",
+              "entity": "Booking",
+              "row": {
+                "id": "id"
+              },
+              "where": "any",
+              "to": "CONFIRMED",
+              "on_no_match": "throw",
+              "at": "src/bookings/bookings.repo.ts:23:12",
+              "via": [
+                "src/bookings/bookings.controller.ts:20:12",
+                "src/bookings/bookings.service.ts:27:13"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BookingsController.checkIn",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /bookings/:id/check-in"
+      },
+      "at": "src/bookings/bookings.controller.ts:24:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "wrapper": "runTransaction",
+          "at": "src/bookings/bookings.service.ts:33:12",
+          "via": [
+            "src/bookings/bookings.controller.ts:25:12"
+          ],
+          "body": [
+            {
+              "op": "lock",
+              "kind": "row",
+              "entity": "Booking",
+              "row": {
+                "id": "id"
+              },
+              "at": "src/bookings/bookings.repo.ts:19:11",
+              "via": [
+                "src/bookings/bookings.controller.ts:25:12",
+                "src/bookings/bookings.service.ts:34:13"
+              ]
+            },
+            {
+              "op": "read",
+              "entity": "Booking",
+              "row": {
+                "id": "id"
+              },
+              "where": "any",
+              "bind": "booking",
+              "on_no_match": "throw",
+              "at": "src/bookings/bookings.repo.ts:14:12",
+              "via": [
+                "src/bookings/bookings.controller.ts:25:12",
+                "src/bookings/bookings.service.ts:35:29"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": {
+                "status": "booking",
+                "not_in": [
+                  "CONFIRMED"
+                ]
+              },
+              "at": "src/bookings/bookings.service.ts:36:7",
+              "via": [
+                "src/bookings/bookings.controller.ts:25:12"
+              ],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/bookings/bookings.service.ts:37:9",
+                  "via": [
+                    "src/bookings/bookings.controller.ts:25:12"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "write",
+              "entity": "Booking",
+              "row": {
+                "id": "id"
+              },
+              "where": "any",
+              "to": "CHECKED_IN",
+              "on_no_match": "throw",
+              "at": "src/bookings/bookings.repo.ts:23:12",
+              "via": [
+                "src/bookings/bookings.controller.ts:25:12",
+                "src/bookings/bookings.service.ts:39:13"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BookingsController.cancel",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /bookings/:id/cancel"
+      },
+      "at": "src/bookings/bookings.controller.ts:29:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "wrapper": "runTransaction",
+          "at": "src/bookings/bookings.service.ts:45:12",
+          "via": [
+            "src/bookings/bookings.controller.ts:30:12"
+          ],
+          "body": [
+            {
+              "op": "lock",
+              "kind": "row",
+              "entity": "Booking",
+              "row": {
+                "id": "id"
+              },
+              "at": "src/bookings/bookings.repo.ts:19:11",
+              "via": [
+                "src/bookings/bookings.controller.ts:30:12",
+                "src/bookings/bookings.service.ts:46:13"
+              ]
+            },
+            {
+              "op": "read",
+              "entity": "Booking",
+              "row": {
+                "id": "id"
+              },
+              "where": "any",
+              "bind": "booking",
+              "on_no_match": "throw",
+              "at": "src/bookings/bookings.repo.ts:14:12",
+              "via": [
+                "src/bookings/bookings.controller.ts:30:12",
+                "src/bookings/bookings.service.ts:47:29"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": {
+                "status": "booking",
+                "not_in": [
+                  "HELD",
+                  "CONFIRMED"
+                ]
+              },
+              "at": "src/bookings/bookings.service.ts:48:7",
+              "via": [
+                "src/bookings/bookings.controller.ts:30:12"
+              ],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/bookings/bookings.service.ts:49:9",
+                  "via": [
+                    "src/bookings/bookings.controller.ts:30:12"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "write",
+              "entity": "Booking",
+              "row": {
+                "id": "id"
+              },
+              "where": "any",
+              "to": "CANCELLED",
+              "on_no_match": "throw",
+              "at": "src/bookings/bookings.repo.ts:23:12",
+              "via": [
+                "src/bookings/bookings.controller.ts:30:12",
+                "src/bookings/bookings.service.ts:51:13"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}
