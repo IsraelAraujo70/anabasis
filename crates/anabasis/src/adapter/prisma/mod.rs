@@ -1,8 +1,8 @@
-//! The Prisma data-access adapter: the schema ([`schema`]), Prisma's names
-//! for isolation levels and query operations, which database a project uses,
-//! and how the trace instrumentation (`anabasis.trace.ts`, a client
-//! extension) writes a query; and [`Prisma`], the client behind
-//! [`DataAccess`](super::DataAccess), with its call layer in [`calls`].
+//! Prisma: the schema ([`schema`]), the data-access table that says what
+//! each Prisma call does ([`PRISMA`], read from `table.toml` by the generic
+//! [`table`](super::table) adapter), which database a project uses, and how
+//! the trace instrumentation (`anabasis.trace.ts`, a client extension) writes
+//! a query.
 //!
 //! What it maps onto the generic IR:
 //!
@@ -12,50 +12,26 @@
 //! | a `model` a user promise names | an entity (with no state field if it has no status enum) |
 //! | `Int` fields a user promise names | `fields` |
 //! | `@id` / `@unique` fields with `@default(uuid() \| cuid() \| nanoid() \| ulid())` that no create sets | `generated` |
-//! | `create`, the `create` part of `upsert` | `create` |
-//! | `findUnique(OrThrow)`, `findFirst(OrThrow)`; `findMany` a loop walks | `read`; `read_many` |
-//! | `update`, `updateMany`, the `update` part of `upsert` | `write` (`on_no_match` `throw` for `update`, `noop` for `updateMany`) |
-//! | `where.status`: a literal, `equals`, `in`, `notIn`, `not`, `AND`, `OR`, `NOT` | `where` |
-//! | `$transaction(fn, { isolationLevel })`, configured wrappers | `transaction`, with the level mapped below |
-//! | `$queryRaw` / `$executeRaw` (and their `Unsafe` forms) | the statement handed to the database adapter |
-//! | `delete`, `createMany`, nested writes, `$transaction([...])`, client extensions | `havoc` or `uncovered`, as `docs/ir.md` lists |
-//! | `Prisma.TransactionIsolationLevel.X` or `'X'` | `X` in snake case (`ReadCommitted` is `read_committed`); anything else `unknown` |
+//! | the calls in `table.toml`, by their effect | `create`, `read`, `read_many`, `write`, `transaction`, raw statements, `havoc` (`docs/data-access-table.md`) |
 //! | the `datasource` `provider` | which database adapter applies |
 
-mod access;
-mod calls;
 pub mod schema;
 
-pub use access::{PRISMA, Prisma};
+use std::sync::LazyLock;
 
 use serde_json::Value;
 
 use super::Database;
 use super::postgres::POSTGRES;
-use crate::ir::Isolation;
+use super::table::TableAccess;
 use schema::Schema;
 
-/// The members of `Prisma.TransactionIsolationLevel`.
-pub const ISOLATION_LEVELS: [&str; 5] = [
-    "ReadUncommitted",
-    "ReadCommitted",
-    "RepeatableRead",
-    "Snapshot",
-    "Serializable",
-];
-
-/// The level Prisma's name asks for; `Unknown` for a name Prisma does not
-/// have.
-pub fn isolation(level: &str) -> Isolation {
-    match level {
-        "ReadUncommitted" => Isolation::ReadUncommitted,
-        "ReadCommitted" => Isolation::ReadCommitted,
-        "RepeatableRead" => Isolation::RepeatableRead,
-        "Snapshot" => Isolation::Snapshot,
-        "Serializable" => Isolation::Serializable,
-        _ => Isolation::Unknown,
-    }
-}
+/// The Prisma client (`prisma-client` and `prisma-client-js` generators), as
+/// its table describes it.
+pub static PRISMA: LazyLock<TableAccess> = LazyLock::new(|| {
+    TableAccess::parse(include_str!("table.toml"))
+        .unwrap_or_else(|e| panic!("adapter/prisma/table.toml: {e}"))
+});
 
 /// The database adapter for the schema's `datasource`. A database with no
 /// adapter is an error: analysing it with another database's rules could
@@ -163,23 +139,6 @@ pub fn failure_is_modeled(name: &str, code: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn every_prisma_level_has_its_generic_name_and_nothing_else_does() {
-        let mapped: Vec<Isolation> = ISOLATION_LEVELS.iter().map(|l| isolation(l)).collect();
-        assert_eq!(
-            mapped,
-            [
-                Isolation::ReadUncommitted,
-                Isolation::ReadCommitted,
-                Isolation::RepeatableRead,
-                Isolation::Snapshot,
-                Isolation::Serializable,
-            ]
-        );
-        assert_eq!(isolation("serializable"), Isolation::Unknown);
-        assert_eq!(isolation("ReadCommited"), Isolation::Unknown);
-    }
 
     fn schema(datasource: &str) -> Schema {
         schema::parse(&format!("{datasource}\nmodel A {{\n  id String @id\n}}\n")).unwrap()

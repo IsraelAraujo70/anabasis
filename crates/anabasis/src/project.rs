@@ -212,7 +212,7 @@ impl<'a> Project<'a> {
             root,
             schema,
             database,
-            data: &prisma::PRISMA,
+            data: &*prisma::PRISMA,
             schema_rel: SCHEMA_PATH.into(),
             config,
             files,

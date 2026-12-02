@@ -1,8 +1,9 @@
-//! Prisma calls: model delegates (`prisma.order.update(...)`) and the client's
-//! own methods (`$transaction`, raw SQL). The call layer of the Prisma
-//! data-access adapter: it walks the interpreter's values and emits the
-//! generic operations through it. Only [`super::Prisma`], the adapter's
-//! [`DataAccess`](crate::adapter::DataAccess) implementation, calls it.
+//! The call layer of the table-driven data-access adapter: model calls
+//! (`client.order.update(...)`) and the client's own methods (transactions,
+//! raw SQL), read through the [`Table`]. It walks the interpreter's values
+//! and emits the generic operations through it. Only [`super::TableAccess`],
+//! the adapter's [`DataAccess`](crate::adapter::DataAccess) implementation,
+//! calls it.
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -10,67 +11,25 @@ use std::rc::Rc;
 use oxc_ast::ast::{Argument, CallExpression};
 use oxc_span::Span;
 
-use crate::adapter;
+use super::{ClientEffect, Effect, Table};
 use crate::extract::interp::lower_first;
 use crate::extract::ops::{BindId, Filter, ICond, IOp, IRelated, IRow, IUpdate, IVal, Name};
 use crate::extract::value::{Handle, Obj, RowVal, Value, name_of};
 use crate::extract::{BindKind, Extractor};
 use crate::ir::{CmpOp, CreateStatus, Isolation, OnConflict, OnNoMatch, To, Where};
 
-/// Methods of a model delegate.
-pub(super) const MODEL_METHODS: [&str; 17] = [
-    "findUnique",
-    "findUniqueOrThrow",
-    "findFirst",
-    "findFirstOrThrow",
-    "findMany",
-    "create",
-    "createMany",
-    "createManyAndReturn",
-    "update",
-    "updateMany",
-    "updateManyAndReturn",
-    "upsert",
-    "delete",
-    "deleteMany",
-    "count",
-    "aggregate",
-    "groupBy",
-];
-
-/// Model methods that can change a status or create a row.
-pub(super) const WRITE_METHODS: [&str; 9] = [
-    "create",
-    "createMany",
-    "createManyAndReturn",
-    "update",
-    "updateMany",
-    "updateManyAndReturn",
-    "upsert",
-    "delete",
-    "deleteMany",
-];
-
-/// Client methods that run statements.
-pub(super) const CLIENT_DB_METHODS: [&str; 5] = [
-    "$transaction",
-    "$executeRaw",
-    "$queryRaw",
-    "$executeRawUnsafe",
-    "$queryRawUnsafe",
-];
-
 impl<'p, 'a> Extractor<'p, 'a> {
-    /// `prisma.$transaction(...)`, raw SQL and the rest of the client's methods.
+    /// A method of the client itself: a transaction, raw SQL, and the rest.
     pub(super) fn client_call(
         &mut self,
+        t: &Table,
         call: &'a CallExpression<'a>,
         h: Handle,
         method: &str,
     ) -> Value<'a> {
-        match method {
-            "$transaction" => self.transaction(call, h),
-            "$executeRaw" | "$queryRaw" => {
+        match t.client_effect(method) {
+            Some(ClientEffect::Transaction) => self.transaction(t, call, h, method),
+            Some(ClientEffect::RawTemplate) => {
                 self.visited.insert((self.file(), call.span.start));
                 let args = self.eval_args(&call.arguments);
                 match args.first() {
@@ -85,7 +44,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 Value::Unknown
             }
-            "$executeRawUnsafe" | "$queryRawUnsafe" => {
+            Some(ClientEffect::RawText) => {
                 self.visited.insert((self.file(), call.span.start));
                 let args = self.eval_args(&call.arguments);
                 match args.split_first() {
@@ -100,34 +59,49 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 Value::Unknown
             }
-            "$extends" => {
+            Some(ClientEffect::Extension) => {
                 self.eval_args(&call.arguments);
                 self.uncover(
                     call.span,
-                    "a Prisma client extension: queries through it are modeled as plain queries, without the extension's hooks",
+                    format!(
+                        "a {} client extension: queries through it are modeled as plain queries, without the extension's hooks",
+                        t.name
+                    ),
                 );
                 Value::Db(h)
             }
-            "$connect" | "$disconnect" | "$on" => Value::Unknown,
-            other if other.starts_with('$') => {
+            Some(ClientEffect::Inert) => Value::Unknown,
+            None if t.reserved(method) => {
                 self.eval_args(&call.arguments);
                 self.havoc_all(
                     call.span,
-                    format!("the Prisma client method `{other}` is not modeled: anything may happen to tracked rows here"),
+                    format!(
+                        "the {} client method `{method}` is not modeled: anything may happen to tracked rows here",
+                        t.name
+                    ),
                 );
                 Value::Unknown
             }
-            _ => self.unknown_call(call, None),
+            None => self.unknown_call(call, None),
         }
     }
 
-    fn transaction(&mut self, call: &'a CallExpression<'a>, h: Handle) -> Value<'a> {
+    /// `method(callback, options?)`, which opens a transaction.
+    fn transaction(
+        &mut self,
+        t: &Table,
+        call: &'a CallExpression<'a>,
+        h: Handle,
+        method: &str,
+    ) -> Value<'a> {
         let site = self.site(call.span);
         if let Some(Argument::ArrayExpression(_)) = call.arguments.first() {
             self.eval_args(&call.arguments);
             self.havoc_all(
                 call.span,
-                "a batch `$transaction([...])` is not modeled: anything may happen to tracked rows here",
+                format!(
+                    "a batch `{method}([...])` is not modeled: anything may happen to tracked rows here"
+                ),
             );
             return Value::Unknown;
         }
@@ -135,9 +109,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let db = self.p.database;
         let isolation = match args.get(1) {
             None | Some(Value::Undefined) => db.default_isolation(),
-            Some(Value::Object(opts)) => match opts.get("isolationLevel") {
+            Some(Value::Object(opts)) => match opts.get(&t.transaction.isolation) {
                 Value::Undefined => db.default_isolation(),
-                Value::Str(level) => db.provided_isolation(adapter::prisma::isolation(&level)),
+                Value::Str(level) => db.provided_isolation(t.isolation(&level)),
                 _ => Isolation::Unknown,
             },
             Some(_) => Isolation::Unknown,
@@ -150,14 +124,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             self.havoc_all(
                 call.span,
-                "a `$transaction` started inside another transaction runs on its own connection and commits on its own: not modeled, anything may happen to tracked rows here",
+                format!(
+                    "a `{method}` started inside another transaction runs on its own connection and commits on its own: not modeled, anything may happen to tracked rows here"
+                ),
             );
             return Value::Unknown;
         }
         if h != Handle::Client {
             self.havoc_all(
                 call.span,
-                "`$transaction` on a transaction client: anything may happen to tracked rows here",
+                format!(
+                    "`{method}` on a transaction client: anything may happen to tracked rows here"
+                ),
             );
             return Value::Unknown;
         }
@@ -175,16 +153,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
             _ => {
                 self.havoc_all(
                     call.span,
-                    "a `$transaction` callback the extractor cannot follow: anything may happen to tracked rows here",
+                    format!(
+                        "a `{method}` callback the extractor cannot follow: anything may happen to tracked rows here"
+                    ),
                 );
                 Value::Unknown
             }
         }
     }
 
-    /// `prisma.<model>.<method>(args)`.
-    pub(super) fn prisma_call(
+    /// `client.<model>.<method>(args)`.
+    pub(super) fn model_call(
         &mut self,
+        t: &Table,
         call: &'a CallExpression<'a>,
         h: Handle,
         model: usize,
@@ -199,12 +180,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         let get = |key: &str| opts.as_ref().map_or(Value::Unknown, |o| o.get(key));
         let span = call.span;
+        let m = t.model_method(method);
+        let keys = &t.args;
 
         let Some(entity) = self.model_entity[model] else {
             // An untracked model: only writes nested into tracked ones matter,
             // and an insert that skips a duplicate key (an idempotency marker).
-            if method == "createMany"
-                && let Some(op) = self.claim(model, &get("data"), &get("skipDuplicates"), span)
+            if m.effect == Effect::CreateMany
+                && let Some(op) =
+                    self.claim(model, &get(&keys.data), &get(&keys.skip_duplicates), span)
             {
                 let IOp::Claim { bind, .. } = &op else {
                     unreachable!("claim makes a claim")
@@ -213,33 +197,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.emit(op);
                 return Value::WriteResult(bind);
             }
-            if !matches!(
-                method,
-                "findUnique"
-                    | "findUniqueOrThrow"
-                    | "findFirst"
-                    | "findFirstOrThrow"
-                    | "findMany"
-                    | "count"
-                    | "aggregate"
-                    | "groupBy"
-            ) {
+            if !m.effect.reads() {
                 let at = self.loc(span);
                 let name = self.p.schema.models[model].name.clone();
                 self.untracked_writes.push((name, at));
                 // `ON UPDATE CASCADE` carries a new value of a referenced
                 // column into every child's foreign key.
-                let data = match method {
-                    "update" | "updateMany" | "updateManyAndReturn" => Some(get("data")),
-                    "upsert" => Some(get("update")),
+                let data = match m.effect {
+                    Effect::Update => Some(get(&keys.data)),
+                    Effect::Upsert => Some(get(&keys.update)),
                     _ => None,
                 };
                 if let Some(data) = data {
                     self.parent_rekeyed(model, Some(&data));
                 }
             }
-            for key in ["data", "create", "update"] {
-                self.nested_writes(span, model, &get(key));
+            for key in [&keys.data, &keys.create, &keys.update] {
+                self.nested_writes(t, span, model, &get(key));
             }
             return Value::Unknown;
         };
@@ -256,40 +230,39 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let site = self.site(span);
         let name = self.entity_name(entity).to_owned();
-        self.lookups_by_set_later(entity, method, &get("where"));
-        match method {
-            "findUnique" | "findUniqueOrThrow" | "findFirst" | "findFirstOrThrow" => {
-                let (row, filter) = self.analyze_where(entity, &get("where"));
-                let mut matches = self.num_filter(entity, &get("where"));
-                matches.extend(self.rel_filter(entity, &get("where")));
+        let w = get(&keys.r#where);
+        self.lookups_by_set_later(t, entity, m.unique_where, &w);
+        let plain = |arg: &Value<'a>| match arg {
+            Value::Object(o) if !o.opaque => o
+                .props
+                .iter()
+                .all(|(k, _)| keys.plain.iter().any(|p| p == k)),
+            _ => false,
+        };
+        match m.effect {
+            Effect::Read => {
+                let (row, filter) = self.analyze_where(t, entity, &w);
+                let mut matches = self.num_filter(t, entity, &w);
+                matches.extend(self.rel_filter(t, entity, &w));
                 // Only a read of no unique field can find one row among
                 // several: then whether it finds one matters.
                 // `skip`, `cursor`, `take` and anything unknown may make it
                 // return nothing although a row matches.
-                let plain = match &arg {
-                    Value::Object(o) if !o.opaque => o.props.iter().all(|(k, _)| {
-                        matches!(
-                            k.as_str(),
-                            "where" | "select" | "include" | "omit" | "orderBy"
-                        )
-                    }),
-                    _ => false,
-                };
                 let exact = row == IRow::All
-                    && plain
+                    && plain(&arg)
                     && !self.ents[entity].rels.is_empty()
-                    && self.where_exact(entity, &get("where"), &matches);
-                let (has_status, nums) = self.selected(entity, &arg);
+                    && self.where_exact(t, entity, &w, &matches);
+                let (has_status, nums) = self.selected(t, entity, &arg);
                 let base = self
                     .pending_name
                     .take()
                     .unwrap_or_else(|| lower_first(&name));
                 let bind = self.new_bind(BindKind::Read, Some(entity), Some(base), None);
-                self.binds[bind].whole_row = whole_row(&arg);
+                self.binds[bind].whole_row = whole_row(t, &arg);
                 // Only a read that throws when it finds nothing: a missing
                 // row's foreign key is null, and a lock by it locks nothing.
-                self.binds[bind].row = method.ends_with("OrThrow").then(|| row.clone());
-                let on_no_match = if method.ends_with("OrThrow") {
+                self.binds[bind].row = m.throws.then(|| row.clone());
+                let on_no_match = if m.throws {
                     OnNoMatch::Throw
                 } else {
                     OnNoMatch::Noop
@@ -312,32 +285,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     nums,
                 }))
             }
-            "findMany" => {
-                let (_, filter) = self.analyze_where(entity, &get("where"));
-                let mut matches = self.num_filter(entity, &get("where"));
-                matches.extend(self.rel_filter(entity, &get("where")));
+            Effect::ReadMany => {
+                let (_, filter) = self.analyze_where(t, entity, &w);
+                let mut matches = self.num_filter(t, entity, &w);
+                matches.extend(self.rel_filter(t, entity, &w));
                 // `skip`, `cursor`, `take`, `distinct` and anything unknown
                 // may leave out a row that matches.
-                let plain = match &arg {
-                    Value::Object(o) if !o.opaque => o.props.iter().all(|(k, _)| {
-                        matches!(
-                            k.as_str(),
-                            "where" | "select" | "include" | "omit" | "orderBy"
-                        )
-                    }),
-                    Value::Undefined => true,
-                    _ => false,
-                };
-                let exact = plain
+                let exact = (matches!(arg, Value::Undefined) || plain(&arg))
                     && !self.ents[entity].rels.is_empty()
-                    && self.where_exact(entity, &get("where"), &matches);
-                let (has_status, nums) = self.selected(entity, &arg);
+                    && self.where_exact(t, entity, &w, &matches);
+                let (has_status, nums) = self.selected(t, entity, &arg);
                 let base = self
                     .pending_name
                     .take()
                     .unwrap_or_else(|| lower_first(&name));
                 let bind = self.new_bind(BindKind::ReadMany, Some(entity), Some(base), None);
-                self.binds[bind].whole_row = whole_row(&arg);
+                self.binds[bind].whole_row = whole_row(t, &arg);
                 self.emit(IOp::ReadMany {
                     entity,
                     filter,
@@ -353,41 +316,62 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     nums,
                 }
             }
-            "count" | "aggregate" => self.count_rows(entity, method, &arg, site),
-            "groupBy" => Value::Unknown,
-            "create" => {
-                self.create_row(entity, model, &get("data"), OnConflict::Throw, span, site);
+            Effect::Count | Effect::Aggregate => {
+                self.count_rows(t, entity, method, m.effect, &arg, site)
+            }
+            Effect::OpaqueRead => Value::Unknown,
+            Effect::Create => {
+                self.create_row(
+                    t,
+                    entity,
+                    model,
+                    &get(&keys.data),
+                    OnConflict::Throw,
+                    span,
+                    site,
+                );
                 Value::Unknown
             }
-            // Rows written out in the call: one create each, in order (Prisma
-            // inserts them in one statement; no other run sees part of it,
+            // Rows written out in the call: one create each, in order (the
+            // library inserts them in one statement; no other run sees part of it,
             // and a row whose key is taken fails it whole unless skipped).
-            "createMany" => {
-                match (literal_rows(&get("data")), on_conflict(&get("skipDuplicates"))) {
+            Effect::CreateMany => {
+                match (
+                    literal_rows(&get(&keys.data)),
+                    on_conflict(&get(&keys.skip_duplicates)),
+                ) {
                     (Some(rows), Some(on_conflict)) => {
                         for data in rows {
-                            self.create_row(entity, model, &data, on_conflict, span, site.clone());
+                            self.create_row(
+                                t,
+                                entity,
+                                model,
+                                &data,
+                                on_conflict,
+                                span,
+                                site.clone(),
+                            );
                         }
                     }
                     _ => self.havoc(
                         entity,
                         span,
-                        format!("`createMany` on {name} is not modeled: anything may happen to {name} rows here"),
+                        format!("`{method}` on {name} is not modeled: anything may happen to {name} rows here"),
                     ),
                 }
                 Value::Unknown
             }
-            "update" | "updateMany" | "updateManyAndReturn" => {
-                let (row, filter) = self.analyze_where(entity, &get("where"));
-                let same_as = self.compare_and_set(entity, &filter, &get("where"));
-                let matches = self.num_filter(entity, &get("where"));
-                let related = self.related_filters(entity, &get("where"));
-                let data = get("data");
-                self.nested_writes(span, model, &data);
+            Effect::Update => {
+                let (row, filter) = self.analyze_where(t, entity, &w);
+                let same_as = self.compare_and_set(t, entity, &filter, &w);
+                let matches = self.num_filter(t, entity, &w);
+                let related = self.related_filters(t, entity, &w);
+                let data = get(&keys.data);
+                self.nested_writes(t, span, model, &data);
                 self.note_moved_keys(entity, &data);
-                let to = self.data_status(entity, &data, span);
-                let mut set = self.data_nums(entity, &data, span);
-                set.extend(self.data_rels(entity, &data, span));
+                let to = self.data_status(t, entity, &data, span);
+                let mut set = self.data_nums(t, entity, &data, span);
+                set.extend(self.data_rels(t, entity, &data, span));
                 let sets = self.sets_later(entity, &data);
                 // A lease asks every write of its row whose run lost it.
                 if to.is_none()
@@ -405,20 +389,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         && same_as.is_none()
                         && matches.is_empty()
                         && related.is_empty()
-                        && self.where_only_names_row(&get("where"))
-                        && data_surely_sets(call)
+                        && self.where_only_names_row(&w)
+                        && data_surely_sets(t, call)
                     {
                         self.emit(IOp::LockRow {
                             entity,
                             row,
-                            throws: method == "update",
+                            throws: m.throws,
                             site,
                         });
                     }
                     return Value::Unknown;
                 }
                 if to.is_some() || !set.is_empty() {
-                    self.want_filter_fields(entity, &get("where"));
+                    self.want_filter_fields(t, entity, &w);
                 }
                 let filter = if same_as.is_some() {
                     Where::Any
@@ -427,7 +411,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 };
                 let base = self.pending_name.take().unwrap_or_else(|| "result".into());
                 let bind = self.new_bind(BindKind::Write, Some(entity), Some(base), None);
-                let on_no_match = if method == "update" {
+                let on_no_match = if m.throws {
                     OnNoMatch::Throw
                 } else {
                     OnNoMatch::Noop
@@ -448,22 +432,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 });
                 Value::WriteResult(bind)
             }
-            "upsert" => {
-                let (row, filter) = self.analyze_where(entity, &get("where"));
-                let matches = self.num_filter(entity, &get("where"));
-                let create = get("create");
-                let update = get("update");
+            Effect::Upsert => {
+                let (row, filter) = self.analyze_where(t, entity, &w);
+                let matches = self.num_filter(t, entity, &w);
+                let create = get(&keys.create);
+                let update = get(&keys.update);
                 self.created_with(entity, &create);
-                self.nested_writes(span, model, &create);
-                self.nested_writes(span, model, &update);
+                self.nested_writes(t, span, model, &create);
+                self.nested_writes(t, span, model, &update);
                 self.note_moved_keys(entity, &update);
-                let status = match self.data_status(entity, &create, span) {
+                let status = match self.data_status(t, entity, &create, span) {
                     None => CreateStatus::Default,
                     Some(To::State(s)) => CreateStatus::State(s),
                     Some(To::Unknown) => CreateStatus::Unknown,
                 };
-                let mut set = self.create_nums(entity, &create, span);
-                set.extend(self.create_rels(entity, &create, span));
+                let mut set = self.create_nums(t, entity, &create, span);
+                set.extend(self.create_rels(t, entity, &create, span));
                 let tags = self.create_tags(entity, &create);
                 let create_op = IOp::Create {
                     entity,
@@ -475,12 +459,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     on_conflict: OnConflict::Skip,
                     site: site.clone(),
                 };
-                let to = self.data_status(entity, &update, span);
-                let mut set = self.data_nums(entity, &update, span);
+                let to = self.data_status(t, entity, &update, span);
+                let mut set = self.data_nums(t, entity, &update, span);
                 if to.is_some() || !set.is_empty() {
-                    self.want_filter_fields(entity, &get("where"));
+                    self.want_filter_fields(t, entity, &w);
                 }
-                set.extend(self.data_rels(entity, &update, span));
+                set.extend(self.data_rels(t, entity, &update, span));
                 let sets = self.sets_later(entity, &update);
                 let leased = !self.ents[entity].times.is_empty();
                 match (to, set) {
@@ -517,7 +501,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 Value::Unknown
             }
-            "delete" | "deleteMany" => {
+            Effect::Delete => {
                 self.havoc(
                     entity,
                     span,
@@ -525,11 +509,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 );
                 Value::Unknown
             }
-            other => {
+            Effect::Unmodeled => {
                 self.havoc(
                     entity,
                     span,
-                    format!("`{other}` on {name} is not modeled: anything may happen to {name} rows here"),
+                    format!("`{method}` on {name} is not modeled: anything may happen to {name} rows here"),
                 );
                 Value::Unknown
             }
@@ -544,8 +528,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// it opaque.
     fn count_rows(
         &mut self,
+        t: &Table,
         entity: usize,
         method: &str,
+        effect: Effect,
         arg: &Value<'a>,
         site: crate::extract::ops::Site,
     ) -> Value<'a> {
@@ -560,9 +546,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         let mut sum = None;
         for (key, value) in &opts.props {
-            match (method, key.as_str()) {
-                (_, "where") => {}
-                ("aggregate", "_sum") => {
+            match key {
+                k if *k == t.args.r#where => {}
+                k if effect == Effect::Aggregate && *k == t.args.sum => {
                     let Value::Object(fields) = value else {
                         return Value::Unknown;
                     };
@@ -580,14 +566,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 _ => return Value::Unknown,
             }
         }
-        if method == "aggregate" && sum.is_none() {
+        if effect == Effect::Aggregate && sum.is_none() {
             return Value::Unknown;
         }
-        let w = opts.get("where");
-        let (_, filter) = self.analyze_where(entity, &w);
-        let mut matches = self.num_filter(entity, &w);
-        matches.extend(self.rel_filter(entity, &w));
-        if !self.where_exact(entity, &w, &matches) {
+        let w = opts.get(&t.args.r#where);
+        let (_, filter) = self.analyze_where(t, entity, &w);
+        let mut matches = self.num_filter(t, entity, &w);
+        matches.extend(self.rel_filter(t, entity, &w));
+        if !self.where_exact(t, entity, &w, &matches) {
             return Value::Unknown;
         }
         let base = self
@@ -608,10 +594,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
             // `paid._sum.amount` is null over no rows: the number only once
             // `?? 0` turns that into 0 (`interp`), a value nobody knows before.
             Some(field) => {
-                let total = Value::Name(Name::bind(bind).child("_sum").child(&field));
+                let total = Value::Name(Name::bind(bind).child(&t.args.sum).child(&field));
                 Value::Object(Rc::new(Obj {
                     props: vec![(
-                        "_sum".into(),
+                        t.args.sum.clone(),
                         Value::Object(Rc::new(Obj {
                             props: vec![(field, total)],
                             opaque: false,
@@ -626,8 +612,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// One row created with `data`, as `create` or an element of `createMany`.
+    #[allow(clippy::too_many_arguments)]
     fn create_row(
         &mut self,
+        t: &Table,
         entity: usize,
         model: usize,
         data: &Value<'a>,
@@ -636,14 +624,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
         site: crate::extract::ops::Site,
     ) {
         self.created_with(entity, data);
-        self.nested_writes(span, model, data);
-        let status = match self.data_status(entity, data, span) {
+        self.nested_writes(t, span, model, data);
+        let status = match self.data_status(t, entity, data, span) {
             None => CreateStatus::Default,
             Some(To::State(s)) => CreateStatus::State(s),
             Some(To::Unknown) => CreateStatus::Unknown,
         };
-        let mut set = self.create_nums(entity, data, span);
-        set.extend(self.create_rels(entity, data, span));
+        let mut set = self.create_nums(t, entity, data, span);
+        set.extend(self.create_rels(t, entity, data, span));
         let tags = self.create_tags(entity, data);
         self.emit(IOp::Create {
             entity,
@@ -712,7 +700,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// The row a `where` names and what it says about the status.
-    fn analyze_where(&self, entity: usize, w: &Value<'a>) -> (IRow, Where) {
+    fn analyze_where(&self, t: &Table, entity: usize, w: &Value<'a>) -> (IRow, Where) {
         let Value::Object(obj) = w else {
             return (IRow::All, Where::Any);
         };
@@ -720,7 +708,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let mut row = IRow::All;
         for field in model.unique_fields() {
             let value = match obj.get(&field.name) {
-                Value::Object(inner) if inner.has("equals") => inner.get("equals"),
+                Value::Object(inner) if inner.has(&t.filter.equals) => inner.get(&t.filter.equals),
                 other => other,
             };
             match value {
@@ -737,7 +725,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if self.ents[entity].status_field.is_none() {
             return (row, Where::Any);
         }
-        let (filter, _) = self.status_filter(entity, obj);
+        let (filter, _) = self.status_filter(t, entity, obj);
         (row, filter.to_where(&self.ents[entity].states))
     }
 
@@ -750,10 +738,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// What a `where` says about tracked numeric fields: comparisons every
     /// row it matches satisfies. Only its top level and `AND` are read; a
     /// filter left out only matches more rows.
-    fn num_filter(&self, entity: usize, w: &Value<'a>) -> Vec<(String, CmpOp, IVal)> {
+    fn num_filter(&self, t: &Table, entity: usize, w: &Value<'a>) -> Vec<(String, CmpOp, IVal)> {
         let mut out = Vec::new();
         if let Value::Object(obj) = w {
-            self.num_filter_in(entity, obj, &mut out);
+            self.num_filter_in(t, entity, obj, &mut out);
         }
         out
     }
@@ -762,7 +750,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// field: the `Int` fields its `where` tests that are not tracked yet
     /// (top level and `AND`, as `num_filter` reads them) decide what the
     /// promise sees, so the next extraction tracks them.
-    fn want_filter_fields(&mut self, entity: usize, w: &Value<'a>) {
+    fn want_filter_fields(&mut self, t: &Table, entity: usize, w: &Value<'a>) {
         if !self.ents[entity].promised {
             return;
         }
@@ -781,7 +769,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     found.insert(f.name.clone());
                 }
             }
-            match obj.get("AND") {
+            match obj.get(&t.filter.and) {
                 Value::Array(items) => stack.extend(items.iter().cloned()),
                 other => stack.push(other),
             }
@@ -792,7 +780,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
-    fn num_filter_in(&self, entity: usize, obj: &Obj<'a>, out: &mut Vec<(String, CmpOp, IVal)>) {
+    fn num_filter_in(
+        &self,
+        t: &Table,
+        entity: usize,
+        obj: &Obj<'a>,
+        out: &mut Vec<(String, CmpOp, IVal)>,
+    ) {
+        let f = &t.filter;
         for field in &self.ents[entity].nums {
             match obj.get(field) {
                 Value::Undefined => {}
@@ -807,12 +802,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                     for (key, value) in effective {
                         let op = match key {
-                            "equals" => CmpOp::Eq,
-                            "not" => CmpOp::Ne,
-                            "lt" => CmpOp::Lt,
-                            "lte" => CmpOp::Le,
-                            "gt" => CmpOp::Gt,
-                            "gte" => CmpOp::Ge,
+                            k if k == f.equals => CmpOp::Eq,
+                            k if k == f.not => CmpOp::Ne,
+                            k if k == f.lt => CmpOp::Lt,
+                            k if k == f.lte => CmpOp::Le,
+                            k if k == f.gt => CmpOp::Gt,
+                            k if k == f.gte => CmpOp::Ge,
                             _ => continue,
                         };
                         if let Some(v) = self.field_val(entity, field, value) {
@@ -827,12 +822,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
         }
-        match obj.get("AND") {
-            Value::Object(inner) => self.num_filter_in(entity, &inner, out),
+        match obj.get(&f.and) {
+            Value::Object(inner) => self.num_filter_in(t, entity, &inner, out),
             Value::Array(items) => {
                 for item in items.iter() {
                     if let Value::Object(inner) = item {
-                        self.num_filter_in(entity, inner, out);
+                        self.num_filter_in(t, entity, inner, out);
                     }
                 }
             }
@@ -847,7 +842,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// the same `where` (`queueId`), else `"?"`. A filter on a model that is
     /// not an entity, or one it cannot read, is left out: it only matches
     /// more rows.
-    pub(crate) fn related_filters(&self, entity: usize, w: &Value<'a>) -> Vec<IRelated> {
+    fn related_filters(&self, t: &Table, entity: usize, w: &Value<'a>) -> Vec<IRelated> {
+        let f = &t.filter;
         let mut out = Vec::new();
         let Value::Object(obj) = w else {
             return out;
@@ -868,19 +864,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 continue;
             };
             let inner = match obj.get(relation) {
-                Value::Object(o) if !o.opaque && o.props.len() == 1 && o.has("is") => o.get("is"),
-                Value::Object(o) if !o.opaque && !o.has("is") && !o.has("isNot") => {
+                Value::Object(o) if !o.opaque && o.props.len() == 1 && o.has(&f.is) => o.get(&f.is),
+                Value::Object(o) if !o.opaque && !o.has(&f.is) && !o.has(&f.is_not) => {
                     Value::Object(o)
                 }
                 _ => continue,
             };
-            let (_, filter) = self.analyze_where(other, &inner);
-            let matches = self.num_filter(other, &inner);
+            let (_, filter) = self.analyze_where(t, other, &inner);
+            let matches = self.num_filter(t, other, &inner);
             if filter == Where::Any && matches.is_empty() {
                 continue;
             }
             let named = match obj.get(&fk.name) {
-                Value::Object(o) if !o.opaque && o.props.len() == 1 => o.get("equals"),
+                Value::Object(o) if !o.opaque && o.props.len() == 1 => o.get(&f.equals),
                 v => v,
             };
             let row = IRow::Unique {
@@ -900,7 +896,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// What a `where` says about relations: a plain value or `equals`, at
     /// the top level. A filter left out only matches more rows.
-    pub(crate) fn rel_filter(&self, entity: usize, w: &Value<'a>) -> Vec<(String, CmpOp, IVal)> {
+    fn rel_filter(&self, t: &Table, entity: usize, w: &Value<'a>) -> Vec<(String, CmpOp, IVal)> {
         let mut out = Vec::new();
         let Value::Object(obj) = w else {
             return out;
@@ -908,7 +904,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         for (field, _) in &self.ents[entity].rels {
             let value = match obj.get(field) {
                 Value::Object(inner) if !inner.opaque && inner.props.len() == 1 => {
-                    inner.get("equals")
+                    inner.get(&t.filter.equals)
                 }
                 other => other,
             };
@@ -922,7 +918,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Whether `where` says nothing but what `filter` and `matches` keep: its
     /// keys are the status (read exactly), and fields every one of whose
     /// conditions is in `matches`.
-    fn where_exact(&self, entity: usize, w: &Value<'a>, matches: &[(String, CmpOp, IVal)]) -> bool {
+    fn where_exact(
+        &self,
+        t: &Table,
+        entity: usize,
+        w: &Value<'a>,
+        matches: &[(String, CmpOp, IVal)],
+    ) -> bool {
         let Value::Object(obj) = w else {
             return matches!(w, Value::Undefined);
         };
@@ -932,7 +934,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let ent = &self.ents[entity];
         obj.props.iter().all(|(key, value)| {
             if ent.status_field.as_deref() == Some(key.as_str()) {
-                return self.status_atom(entity, value).1;
+                return self.status_atom(t, entity, value).1;
             }
             let kept = matches.iter().filter(|(f, ..)| f == key).count();
             match value {
@@ -973,7 +975,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// relation field (`seat: { connect: { id } }`, the id it connects;
     /// anything else there, `disconnect` or a nested create, is unknown).
     /// `None` when `data` leaves it alone.
-    fn rel_data(&self, entity: usize, field: &str, data: &Value<'a>) -> Option<IVal> {
+    fn rel_data(&self, t: &Table, entity: usize, field: &str, data: &Value<'a>) -> Option<IVal> {
+        let w = &t.write;
         let o = match data {
             Value::Undefined => return None,
             Value::Object(o) if !o.opaque => o,
@@ -985,9 +988,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Undefined => {}
                 Value::Object(r) if !r.opaque && r.props.len() == 1 => {
                     // `connect` by the id the foreign key references.
-                    let id = match r.get("connect") {
+                    let id = match r.get(&w.connect) {
                         Value::Object(c)
-                            if !c.opaque && c.props.len() == 1 && c.props[0].0 == "id" =>
+                            if !c.opaque && c.props.len() == 1 && c.props[0].0 == w.connect_by =>
                         {
                             Some(c.props[0].1.clone())
                         }
@@ -1001,17 +1004,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match o.get(field) {
             Value::Undefined => None,
             Value::Object(inner) if !inner.opaque && inner.props.len() == 1 => {
-                Some(self.rel_val(&inner.get("set")).unwrap_or(IVal::Unknown))
+                Some(self.rel_val(&inner.get(&w.set)).unwrap_or(IVal::Unknown))
             }
             other => Some(self.rel_val(&other).unwrap_or(IVal::Unknown)),
         }
     }
 
     /// The value a create gives each relation: what `data` says.
-    fn create_rels(&mut self, entity: usize, data: &Value<'a>, span: Span) -> Vec<(String, IVal)> {
+    fn create_rels(
+        &mut self,
+        t: &Table,
+        entity: usize,
+        data: &Value<'a>,
+        span: Span,
+    ) -> Vec<(String, IVal)> {
         let mut out = Vec::new();
         for (field, _) in self.ents[entity].rels.clone() {
-            let val = self.rel_data(entity, &field, data).unwrap_or(IVal::Unknown);
+            let val = self
+                .rel_data(t, entity, &field, data)
+                .unwrap_or(IVal::Unknown);
             if val == IVal::Unknown {
                 self.uncover_value(entity, &field, span);
             }
@@ -1021,10 +1032,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// What a write's `data` sets each relation it touches to.
-    fn data_rels(&mut self, entity: usize, data: &Value<'a>, span: Span) -> Vec<(String, IUpdate)> {
+    fn data_rels(
+        &mut self,
+        t: &Table,
+        entity: usize,
+        data: &Value<'a>,
+        span: Span,
+    ) -> Vec<(String, IUpdate)> {
         let mut out = Vec::new();
         for (field, _) in self.ents[entity].rels.clone() {
-            let Some(val) = self.rel_data(entity, &field, data) else {
+            let Some(val) = self.rel_data(t, entity, &field, data) else {
                 continue;
             };
             if val == IVal::Unknown {
@@ -1038,12 +1055,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// The status filter of a `where`, and whether it is exact: an inexact
     /// filter matches at least the rows the real one does, so it must never
     /// be negated.
-    fn status_filter(&self, entity: usize, obj: &Obj<'a>) -> (Filter, bool) {
+    fn status_filter(&self, t: &Table, entity: usize, obj: &Obj<'a>) -> (Filter, bool) {
+        let words = &t.filter;
         let field = self.ents[entity]
             .status_field
             .as_deref()
             .expect("a status filter of an entity with a status");
-        let (mut filter, mut exact) = self.status_atom(entity, &obj.get(field));
+        let (mut filter, mut exact) = self.status_atom(t, entity, &obj.get(field));
         if obj.opaque {
             exact = false;
         }
@@ -1051,16 +1069,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
             *filter = std::mem::replace(filter, Filter::Any).and(f);
             *exact &= e;
         };
-        match obj.get("AND") {
-            Value::Object(inner) => {
-                and(&mut filter, &mut exact, self.status_filter(entity, &inner))
-            }
+        match obj.get(&words.and) {
+            Value::Object(inner) => and(
+                &mut filter,
+                &mut exact,
+                self.status_filter(t, entity, &inner),
+            ),
             Value::Array(items) => {
                 for item in items.iter() {
                     match item {
-                        Value::Object(inner) => {
-                            and(&mut filter, &mut exact, self.status_filter(entity, inner))
-                        }
+                        Value::Object(inner) => and(
+                            &mut filter,
+                            &mut exact,
+                            self.status_filter(t, entity, inner),
+                        ),
                         _ => exact = false,
                     }
                 }
@@ -1068,13 +1090,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Undefined => {}
             _ => exact = false,
         }
-        match obj.get("OR") {
+        match obj.get(&words.or) {
             Value::Array(items) => {
                 let mut any = None::<Filter>;
                 let mut all_exact = true;
                 for item in items.iter() {
                     let (f, e) = match item {
-                        Value::Object(inner) => self.status_filter(entity, inner),
+                        Value::Object(inner) => self.status_filter(t, entity, inner),
                         _ => (Filter::Any, false),
                     };
                     all_exact &= e;
@@ -1090,12 +1112,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Undefined => {}
             _ => exact = false,
         }
-        match obj.get("NOT") {
+        match obj.get(&words.negate) {
             // Negates only an exact filter on the status alone.
             Value::Object(inner)
                 if !inner.opaque && inner.props.iter().all(|(k, _)| k == field) =>
             {
-                let (f, e) = self.status_filter(entity, &inner);
+                let (f, e) = self.status_filter(t, entity, &inner);
                 if e {
                     and(&mut filter, &mut exact, (f.negate(), true));
                 } else {
@@ -1110,7 +1132,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// What one status filter value (`'PAID'`, `{ in: [...] }`, ...) allows,
     /// and whether that is exact.
-    fn status_atom(&self, entity: usize, v: &Value<'a>) -> (Filter, bool) {
+    fn status_atom(&self, t: &Table, entity: usize, v: &Value<'a>) -> (Filter, bool) {
+        let words = &t.filter;
         let states = &self.ents[entity].states;
         let set = |items: &[Value<'a>]| -> Option<BTreeSet<String>> {
             items
@@ -1137,18 +1160,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let mut exact = true;
                 for (key, value) in effective {
                     let (atom, e) = match (key, value) {
-                        ("equals", v) => self.status_atom(entity, v),
-                        ("in", Value::Array(items)) => match set(items) {
+                        (k, v) if k == words.equals => self.status_atom(t, entity, v),
+                        (k, Value::Array(items)) if k == words.r#in => match set(items) {
                             Some(s) => (Filter::In(s), true),
                             None => (Filter::Any, false),
                         },
-                        ("notIn", Value::Array(items)) => match set(items) {
+                        (k, Value::Array(items)) if k == words.not_in => match set(items) {
                             Some(s) => (Filter::NotIn(s), true),
                             None => (Filter::Any, false),
                         },
-                        ("not", Value::Str(s)) => (Filter::NotIn([s.clone()].into()), true),
-                        ("not", inner @ Value::Object(_)) => {
-                            match self.status_atom(entity, inner) {
+                        (k, Value::Str(s)) if k == words.not => {
+                            (Filter::NotIn([s.clone()].into()), true)
+                        }
+                        (k, inner @ Value::Object(_)) if k == words.not => {
+                            match self.status_atom(t, entity, inner) {
                                 (inner, true) => (inner.negate(), true),
                                 (_, false) => (Filter::Any, false),
                             }
@@ -1166,46 +1191,31 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// Whether the rows a read returns carry the status, and which tracked
     /// numeric fields they carry.
-    fn selected(&self, entity: usize, arg: &Value<'a>) -> (bool, Rc<BTreeSet<String>>) {
+    fn selected(&self, t: &Table, entity: usize, arg: &Value<'a>) -> (bool, Rc<BTreeSet<String>>) {
         let ent = &self.ents[entity];
         let status = ent
             .status_field
             .as_deref()
-            .is_some_and(|f| self.selects(arg, f));
+            .is_some_and(|f| selects(t, arg, f));
         let nums = ent
             .nums
             .iter()
             .chain(&ent.times)
-            .filter(|f| self.selects(arg, f))
+            .filter(|f| selects(t, arg, f))
             .cloned()
             .collect();
         (status, Rc::new(nums))
     }
 
-    /// Whether the rows a read returns carry `field`. When unsure, no: then
-    /// tests on it are opaque, which only adds behaviours.
-    fn selects(&self, arg: &Value<'a>, field: &str) -> bool {
-        let opts = match arg {
-            Value::Undefined => return true,
-            Value::Object(o) if !o.opaque => o,
-            // Arguments the extractor cannot see into may leave it out.
-            _ => return false,
-        };
-        match (opts.get("select"), opts.get("omit")) {
-            (Value::Undefined, Value::Undefined) => true,
-            (Value::Undefined, Value::Object(omit)) if !omit.opaque => {
-                matches!(omit.get(field), Value::Undefined | Value::Bool(false))
-            }
-            (Value::Object(select), Value::Undefined) if !select.opaque => {
-                matches!(select.get(field), Value::Bool(true))
-            }
-            _ => false,
-        }
-    }
-
     /// The value a create gives each tracked numeric field: what `data`
     /// says, else the schema's `@default`.
-    fn create_nums(&mut self, entity: usize, data: &Value<'a>, span: Span) -> Vec<(String, IVal)> {
+    fn create_nums(
+        &mut self,
+        t: &Table,
+        entity: usize,
+        data: &Value<'a>,
+        span: Span,
+    ) -> Vec<(String, IVal)> {
         let mut out = Vec::new();
         for field in self.ents[entity].nums.clone() {
             let value = match data {
@@ -1216,7 +1226,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let val = match value {
                 Value::Undefined => {
                     let model = &self.p.schema.models[self.ents[entity].model];
-                    // A missing required value makes Prisma refuse the create:
+                    // A missing required value makes the library refuse the create:
                     // any value covers it.
                     match model.field(&field).and_then(|f| f.default.as_deref()) {
                         Some(d) => match self.ents[entity].enums.get(&field) {
@@ -1259,7 +1269,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         _ => IVal::Unknown,
                     }
                 }
-                other => self.time_val(&other),
+                other => time_val(t, &other),
             };
             if val == IVal::Unknown {
                 self.uncover_time(entity, &field, span);
@@ -1267,21 +1277,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
             out.push((field, val));
         }
         out
-    }
-
-    /// What a value written into a time field is: the clock, no instant, or
-    /// anything else.
-    fn time_val(&self, v: &Value<'a>) -> IVal {
-        match v {
-            Value::Null => IVal::Null,
-            // A clock read: whenever it was taken, the stamp is at most as
-            // old as the write, and the model lets time pass from there.
-            Value::Time(t) if t.now == 1 && t.stamp.is_none() && t.k == 0 && !t.lost => IVal::Now,
-            Value::Object(o) if !o.opaque && o.props.len() == 1 && o.props[0].0 == "set" => {
-                self.time_val(&o.props[0].1)
-            }
-            _ => IVal::Unknown,
-        }
     }
 
     fn uncover_time(&mut self, entity: usize, field: &str, span: Span) {
@@ -1295,7 +1290,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// What a write's `data` does to each tracked numeric field it touches.
-    fn data_nums(&mut self, entity: usize, data: &Value<'a>, span: Span) -> Vec<(String, IUpdate)> {
+    fn data_nums(
+        &mut self,
+        t: &Table,
+        entity: usize,
+        data: &Value<'a>,
+        span: Span,
+    ) -> Vec<(String, IUpdate)> {
+        let w = &t.write;
         let mut out = Vec::new();
         for field in self.ents[entity].nums.clone() {
             let update = match data {
@@ -1304,17 +1306,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Undefined => continue,
                     Value::Object(inner) if !inner.opaque && inner.props.len() == 1 => {
                         let (key, v) = &inner.props[0];
-                        let val = match key.as_str() {
-                            "set" => self.field_val(entity, &field, v),
+                        let val = match key {
+                            k if *k == w.set => self.field_val(entity, &field, v),
                             _ if self.ents[entity].enums.contains_key(&field) => None,
                             _ => self.field_val(entity, &field, v),
                         }
                         .unwrap_or(IVal::Unknown);
-                        match (key.as_str(), val) {
+                        match (key, val) {
                             (_, IVal::Unknown) => IUpdate::Set(IVal::Unknown),
-                            ("set", val) => IUpdate::Set(val),
-                            ("increment", val) => IUpdate::Add(val),
-                            ("decrement", val) => IUpdate::Sub(val),
+                            (k, val) if *k == w.set => IUpdate::Set(val),
+                            (k, val) if *k == w.increment => IUpdate::Add(val),
+                            (k, val) if *k == w.decrement => IUpdate::Sub(val),
                             _ => IUpdate::Set(IVal::Unknown),
                         }
                     }
@@ -1341,7 +1343,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Object(o) => match o.get(&field) {
                     Value::Undefined if updated_at => IVal::Now,
                     Value::Undefined => continue,
-                    other => self.time_val(&other),
+                    other => time_val(t, &other),
                 },
                 _ => IVal::Unknown,
             };
@@ -1355,7 +1357,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// A value of a tracked field of `entity`: for an enum field, one of its
     /// values or a tracked enum field of a read; otherwise a number (a
-    /// `Decimal` field also takes a decimal string, as Prisma does).
+    /// `Decimal` field also takes a decimal string).
     pub(crate) fn field_val(&self, entity: usize, field: &str, v: &Value<'a>) -> Option<IVal> {
         match self.ents[entity].enums.get(field) {
             Some(values) => match v {
@@ -1386,7 +1388,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// The status a `data` sets: `None` when it leaves the status alone.
-    fn data_status(&mut self, entity: usize, data: &Value<'a>, span: Span) -> Option<To> {
+    fn data_status(
+        &mut self,
+        t: &Table,
+        entity: usize,
+        data: &Value<'a>,
+        span: Span,
+    ) -> Option<To> {
         let field = self.ents[entity].status_field.clone()?;
         let name = self.entity_name(entity).to_owned();
         let value = match data {
@@ -1420,7 +1428,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Undefined => return None,
             Value::Str(s) => Some(s.clone()),
             Value::Object(o) if !o.opaque && o.props.len() == 1 => {
-                o.get("set").as_str().map(str::to_owned)
+                o.get(&t.write.set).as_str().map(str::to_owned)
             }
             _ => None,
         };
@@ -1542,19 +1550,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// A filter on a `set_later` field that may match a row with no value
-    /// in it takes the field off the list. Prisma refuses `null` and
+    /// in it takes the field off the list. The library refuses `null` and
     /// `undefined` for a unique field in the methods that take a unique
-    /// `where` (`findUnique`, `update`, `upsert`, ...); elsewhere `null` is
+    /// `where` (`unique`: `findUnique`, `update`, `upsert`, ...); elsewhere `null` is
     /// `IS NULL` (it finds exactly the rows nothing gave a value yet) and
     /// `undefined` drops the filter, and an input may be either.
-    fn lookups_by_set_later(&mut self, entity: usize, method: &str, w: &Value<'a>) {
+    fn lookups_by_set_later(&mut self, t: &Table, entity: usize, unique: bool, w: &Value<'a>) {
         if self.ents[entity].set_later.is_empty() {
             return;
         }
-        if matches!(
-            method,
-            "findUnique" | "findUniqueOrThrow" | "update" | "upsert" | "delete"
-        ) {
+        let words = &t.filter;
+        let combinators = [&words.and, &words.or, &words.negate];
+        if unique {
             // Refused only when it is the one unique field the `where`
             // gives: with another, an `undefined` one is dropped and the
             // other finds the row.
@@ -1571,7 +1578,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let compound = obj.opaque
                     || obj.props.iter().any(|(k, v)| {
                         model.field(k).is_none()
-                            && !matches!(k.as_str(), "AND" | "OR" | "NOT")
+                            && !combinators.contains(&k)
                             && !matches!(v, Value::Undefined)
                     });
                 if given.len() > 1 || (compound && !given.is_empty()) {
@@ -1595,7 +1602,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         // Only the top level is read; a field under `AND`, `OR` or `NOT`
         // counts too, conservatively.
-        let nested = ["AND", "OR", "NOT"]
+        let nested = combinators
             .iter()
             .any(|k| !matches!(obj.get(k), Value::Undefined));
         let named: Vec<String> = self.ents[entity]
@@ -1612,7 +1619,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// The read whose status a write's `where` asks for (`status:
     /// current.status`, or `{ equals: current.status }`), when nothing else
     /// in the filter says anything about the status.
-    fn compare_and_set(&self, entity: usize, filter: &Where, w: &Value<'a>) -> Option<BindId> {
+    fn compare_and_set(
+        &self,
+        t: &Table,
+        entity: usize,
+        filter: &Where,
+        w: &Value<'a>,
+    ) -> Option<BindId> {
         let field = self.ents[entity].status_field.as_deref()?;
         let Value::Object(obj) = w else {
             return None;
@@ -1621,7 +1634,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return None;
         }
         let value = match obj.get(field) {
-            Value::Object(inner) if !inner.opaque && inner.props.len() == 1 => inner.get("equals"),
+            Value::Object(inner) if !inner.opaque && inner.props.len() == 1 => {
+                inner.get(&t.filter.equals)
+            }
             other => other,
         };
         match value {
@@ -1631,13 +1646,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// Writes into tracked models through relation fields of `model`.
-    fn nested_writes(&mut self, span: Span, model: usize, data: &Value<'a>) {
+    fn nested_writes(&mut self, t: &Table, span: Span, model: usize, data: &Value<'a>) {
         let mut seen = BTreeSet::new();
-        self.nested_writes_in(span, model, data, &mut seen, 0);
+        self.nested_writes_in(t, span, model, data, &mut seen, 0);
     }
 
     fn nested_writes_in(
         &mut self,
+        t: &Table,
         span: Span,
         model: usize,
         data: &Value<'a>,
@@ -1697,33 +1713,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     continue;
                 }
             };
-            let writes = [
-                "create",
-                "createMany",
-                "update",
-                "updateMany",
-                "upsert",
-                "connectOrCreate",
-                "delete",
-                "deleteMany",
-                "set",
-            ];
             // From the side without the foreign key, `connect` and
             // `disconnect` change the other rows' foreign keys.
-            let moves = !owns_key && (nested.has("connect") || nested.has("disconnect"));
-            if moves || writes.iter().any(|w| nested.has(w)) {
+            let moves =
+                !owns_key && (nested.has(&t.write.connect) || nested.has(&t.write.disconnect));
+            if moves || t.nested.writes.iter().any(|w| nested.has(w)) {
                 self.havoc_target(span, target, &field, seen);
             }
             // A nested update of a parent may change a column children's
             // foreign keys reference, which cascades into them.
-            if ["update", "updateMany", "upsert"]
-                .iter()
-                .any(|w| nested.has(w))
-            {
+            if t.nested.rekeys.iter().any(|w| nested.has(w)) {
                 self.parent_rekeyed(target, None);
             }
-            for payload in nested_payloads(&nested) {
-                self.nested_writes_in(span, target, &payload, seen, depth + 1);
+            for payload in nested_payloads(t, &nested) {
+                self.nested_writes_in(t, span, target, &payload, seen, depth + 1);
             }
         }
     }
@@ -1787,10 +1790,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 }
 
-/// The data a nested relation write carries to the related model:
-/// `create`, `createMany.data`, `update` (or its `data`), `updateMany.data`,
-/// both halves of `upsert`, `connectOrCreate.create`.
-fn nested_payloads<'a>(nested: &Obj<'a>) -> Vec<Value<'a>> {
+/// The data the nested writes of a relation input carry to the related
+/// model, as the table's payloads say.
+fn nested_payloads<'a>(t: &Table, nested: &Obj<'a>) -> Vec<Value<'a>> {
     let each = |v: Value<'a>| -> Vec<Value<'a>> {
         match v {
             Value::Array(items) => items.to_vec(),
@@ -1798,44 +1800,40 @@ fn nested_payloads<'a>(nested: &Obj<'a>) -> Vec<Value<'a>> {
             other => vec![other],
         }
     };
-    let field = |v: &Value<'a>, key: &str| match v {
-        Value::Object(o) => o.get(key),
-        other => other.clone(),
-    };
     let mut out = Vec::new();
-    out.extend(each(nested.get("create")));
-    for item in each(nested.get("createMany")) {
-        out.extend(each(field(&item, "data")));
-    }
-    for item in each(nested.get("update")) {
-        let data = match &item {
-            Value::Object(o) if o.has("data") => o.get("data"),
-            other => other.clone(),
-        };
-        out.push(data);
-    }
-    for item in each(nested.get("updateMany")) {
-        out.push(field(&item, "data"));
-    }
-    for item in each(nested.get("upsert")) {
-        out.push(field(&item, "create"));
-        out.push(field(&item, "update"));
-    }
-    for item in each(nested.get("connectOrCreate")) {
-        out.push(field(&item, "create"));
+    for payload in &t.nested.payloads {
+        for item in each(nested.get(&payload.key)) {
+            if payload.data.is_empty() {
+                out.push(item.clone());
+            }
+            for key in &payload.data {
+                let data = match &item {
+                    Value::Object(o) if payload.or_whole && !o.has(key) => item.clone(),
+                    Value::Object(o) => o.get(key),
+                    other => other.clone(),
+                };
+                if payload.list {
+                    out.extend(each(data));
+                } else {
+                    out.push(data);
+                }
+            }
+        }
     }
     out
 }
 
 impl<'p, 'a> Extractor<'p, 'a> {
-    /// `prisma[model].update(...)` or `prisma.order[method](...)`.
-    pub(super) fn dynamic_prisma_call(
+    /// `client[model].update(...)` or `client.order[method](...)`.
+    pub(super) fn dynamic_model_call(
         &mut self,
+        t: &Table,
         call: &'a CallExpression<'a>,
         model: Option<usize>,
     ) -> Value<'a> {
         self.visited.insert((self.file(), call.span.start));
         self.eval_args(&call.arguments);
+        let lib = &t.name;
         match model.and_then(|m| self.model_entity[m]) {
             Some(entity) => {
                 let name = self.entity_name(entity).to_owned();
@@ -1843,34 +1841,32 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     entity,
                     call.span,
                     format!(
-                        "a Prisma method chosen at run time on {name}: anything may happen to {name} rows here"
+                        "a {lib} method chosen at run time on {name}: anything may happen to {name} rows here"
                     ),
                 );
             }
             None => self.havoc_all(
                 call.span,
-                "a Prisma model or method chosen at run time: anything may happen to tracked rows here",
+                format!(
+                    "a {lib} model or method chosen at run time: anything may happen to tracked rows here"
+                ),
             ),
         }
         Value::Unknown
     }
 
-    /// `something.order.update(...)` or `something.$transaction(...)` on a
-    /// client the extractor lost track of.
-    pub(super) fn lost_prisma_call(
+    /// `something.order.update(...)` (`model`, when `order` is an accessor)
+    /// or `something.$transaction(...)` on a client the extractor lost track
+    /// of.
+    pub(super) fn lost_call(
         &mut self,
+        t: &Table,
         call: &'a CallExpression<'a>,
-        object: &'a oxc_ast::ast::Expression<'a>,
+        model: Option<usize>,
         prop: &str,
     ) -> Option<Value<'a>> {
-        let data = &super::access::PRISMA;
-        if let Some(model) = object
-            .as_member_expression()
-            .and_then(crate::extract::interp::prop_name)
-            .and_then(|accessor| {
-                crate::adapter::DataAccess::model_accessor(data, &self.p.schema, accessor)
-            })
-            && MODEL_METHODS.contains(&prop)
+        if let Some(model) = model
+            && t.model.contains_key(prop)
         {
             self.visited.insert((self.file(), call.span.start));
             if let Some(entity) = self.model_entity[model] {
@@ -1879,14 +1875,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     entity,
                     call.span,
                     format!(
-                        "looks like a Prisma call on {name}, but the extractor cannot tell which client runs it: anything may happen to {name} rows here"
+                        "looks like a {} call on {name}, but the extractor cannot tell which client runs it: anything may happen to {name} rows here",
+                        t.name
                     ),
                 );
             }
             self.eval_args(&call.arguments);
             return Some(Value::Unknown);
         }
-        if prop.starts_with('$') && CLIENT_DB_METHODS.contains(&prop) {
+        if matches!(
+            t.client_effect(prop),
+            Some(ClientEffect::Transaction | ClientEffect::RawTemplate | ClientEffect::RawText)
+        ) {
             self.visited.insert((self.file(), call.span.start));
             self.havoc_all(
                 call.span,
@@ -1900,10 +1900,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
         None
     }
 
-    /// `prisma.$executeRaw\`...\``, `prisma.$queryRaw\`...\``, and the
-    /// `Prisma.sql` / `sql` fragment tags.
-    pub(super) fn prisma_tagged(
+    /// A raw statement on the client as a tagged template
+    /// (`client.$executeRaw\`...\``), or a fragment tag, bare or as a
+    /// member (`sql\`...\``, `<namespace>.sql\`...\``).
+    pub(super) fn tagged(
         &mut self,
+        t: &Table,
         tag: &'a oxc_ast::ast::Expression<'a>,
         span: Span,
         text: String,
@@ -1911,10 +1913,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
         dynamic: bool,
     ) -> Option<Value<'a>> {
         let tag = crate::extract::interp::strip_parens(tag);
+        let fragment_tag = |name: &str| t.namespace.fragment_tags.iter().any(|f| f == name);
         if let Some(member) = tag.as_member_expression()
             && let Some(prop) = crate::extract::interp::prop_name(member)
         {
-            if prop == "$executeRaw" || prop == "$queryRaw" {
+            if t.client_effect(prop) == Some(ClientEffect::RawTemplate) {
                 let object = self.eval(member.object());
                 match object {
                     Value::Db(_) if dynamic => self.havoc_all(
@@ -1933,7 +1936,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.visited.insert((self.file(), span.start));
                 return Some(Value::Unknown);
             }
-            if prop == "sql" {
+            if fragment_tag(prop) {
                 return Some(Value::Sql(Rc::new(crate::extract::value::Sql {
                     text,
                     params,
@@ -1942,7 +1945,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         if let oxc_ast::ast::Expression::Identifier(id) = tag
-            && id.name == "sql"
+            && fragment_tag(&id.name)
         {
             return Some(Value::Sql(Rc::new(crate::extract::value::Sql {
                 text,
@@ -1954,20 +1957,57 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 }
 
-/// A read with no `select` or `omit`: its rows carry every field.
-fn whole_row(arg: &Value<'_>) -> bool {
-    match arg {
-        Value::Undefined => true,
-        Value::Object(o) if !o.opaque => {
-            matches!(o.get("select"), Value::Undefined) && matches!(o.get("omit"), Value::Undefined)
+/// Whether the rows a read returns carry `field`. When unsure, no: then
+/// tests on it are opaque, which only adds behaviours.
+fn selects(t: &Table, arg: &Value<'_>, field: &str) -> bool {
+    let opts = match arg {
+        Value::Undefined => return true,
+        Value::Object(o) if !o.opaque => o,
+        // Arguments the extractor cannot see into may leave it out.
+        _ => return false,
+    };
+    match (opts.get(&t.args.select), opts.get(&t.args.omit)) {
+        (Value::Undefined, Value::Undefined) => true,
+        (Value::Undefined, Value::Object(omit)) if !omit.opaque => {
+            matches!(omit.get(field), Value::Undefined | Value::Bool(false))
+        }
+        (Value::Object(select), Value::Undefined) if !select.opaque => {
+            matches!(select.get(field), Value::Bool(true))
         }
         _ => false,
     }
 }
 
-/// A Prisma argument with every `Missing` value as `undefined`: Prisma omits
-/// a field set to `undefined`, and rejects one set to a function or object,
-/// which fails the statement (a failure the model already has).
+/// What a value written into a time field is: the clock, no instant, or
+/// anything else.
+fn time_val(t: &Table, v: &Value<'_>) -> IVal {
+    match v {
+        Value::Null => IVal::Null,
+        // A clock read: whenever it was taken, the stamp is at most as
+        // old as the write, and the model lets time pass from there.
+        Value::Time(c) if c.now == 1 && c.stamp.is_none() && c.k == 0 && !c.lost => IVal::Now,
+        Value::Object(o) if !o.opaque && o.props.len() == 1 && o.props[0].0 == t.write.set => {
+            time_val(t, &o.props[0].1)
+        }
+        _ => IVal::Unknown,
+    }
+}
+
+/// A read with no `select` or `omit`: its rows carry every field.
+fn whole_row(t: &Table, arg: &Value<'_>) -> bool {
+    match arg {
+        Value::Undefined => true,
+        Value::Object(o) if !o.opaque => {
+            matches!(o.get(&t.args.select), Value::Undefined)
+                && matches!(o.get(&t.args.omit), Value::Undefined)
+        }
+        _ => false,
+    }
+}
+
+/// A call's argument with every `Missing` value as `undefined`: the library
+/// omits a field set to `undefined`, and rejects one set to a function or
+/// object, which fails the statement (a failure the model already has).
 fn omit_missing<'a>(v: &Value<'a>) -> Value<'a> {
     fn has_missing(v: &Value<'_>) -> bool {
         match v {
@@ -1998,11 +2038,11 @@ fn omit_missing<'a>(v: &Value<'a>) -> Value<'a> {
 
 /// Whether the call's `data` surely sets a column: an inline object with a
 /// property whose value cannot be `undefined` (a literal, `new X()` or a
-/// template). Prisma sends no `UPDATE`, and takes no lock, when every value
-/// it is given is `undefined` or there is none; an object value may be an
+/// template). The library sends no `UPDATE`, and takes no lock, when every
+/// value it is given is `undefined` or there is none; an object value may be an
 /// operator on `undefined` (`{ set: undefined }`) or a nested write that
 /// leaves this row alone (`tags: { connect }`).
-fn data_surely_sets(call: &CallExpression<'_>) -> bool {
+fn data_surely_sets(t: &Table, call: &CallExpression<'_>) -> bool {
     use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
     let defined = |e: &Expression<'_>| {
         matches!(
@@ -2020,7 +2060,7 @@ fn data_surely_sets(call: &CallExpression<'_>) -> bool {
     };
     arg.properties.iter().any(|p| match p {
         ObjectPropertyKind::ObjectProperty(p)
-            if matches!(&p.key, PropertyKey::StaticIdentifier(k) if k.name == "data") =>
+            if matches!(&p.key, PropertyKey::StaticIdentifier(k) if k.name.as_str() == t.args.data) =>
         {
             match &p.value {
                 Expression::ObjectExpression(data) => data.properties.iter().any(|d| match d {
