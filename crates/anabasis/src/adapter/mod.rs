@@ -107,13 +107,6 @@ pub struct Decorator<'a> {
     pub source: &'a str,
 }
 
-/// Temporary bridge for the two `&dyn crate::adapter::DataAccess` parameters
-/// in `extract/interp.rs` (outside this slice's write set). Every data-access
-/// method lives directly on [`table::TableAccess`].
-pub(crate) trait DataAccess: Sync + std::fmt::Debug {
-    fn opens_transaction(&self, method: &str) -> bool;
-}
-
 /// What a call is by its shape ([`table::TableAccess::call_shape`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CallShape {

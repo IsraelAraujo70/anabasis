@@ -15,6 +15,7 @@ use super::super::value::{Func, FuncKind, Handle, Value};
 use super::super::{BindKind, Extractor};
 use super::call::func_params;
 use super::{chain_opaque, key_name, prop_name, strip_parens};
+use crate::adapter::table::TableAccess;
 use crate::ir::Isolation;
 use crate::project::{Export, FileId, ImportName};
 
@@ -789,7 +790,7 @@ pub(crate) struct AmbientStore {
 fn ambient_shape<'b, 'a>(
     func: &'b Func<'a>,
     work_at: usize,
-    data: &dyn crate::adapter::DataAccess,
+    data: &TableAccess,
 ) -> Option<Shape<'b, 'a>> {
     let (params, body) = match func.kind {
         FuncKind::Function(f) => (&f.params, Body::Stmts(&f.body.as_ref()?.statements)),
@@ -1097,7 +1098,7 @@ fn store_transaction<'b, 'a>(
     e: &'b Expression<'a>,
     work: &str,
     queue: Option<&str>,
-    data: &dyn crate::adapter::DataAccess,
+    data: &TableAccess,
 ) -> Option<(StoreExpr<'b, 'a>, Option<(String, String)>)> {
     let Expression::CallExpression(call) = unwrap_await(e) else {
         return None;

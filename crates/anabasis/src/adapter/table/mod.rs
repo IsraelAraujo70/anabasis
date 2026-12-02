@@ -13,7 +13,7 @@ use oxc_ast::ast::{CallExpression, Expression};
 use oxc_span::Span;
 use serde::Deserialize;
 
-use crate::adapter::{CallShape, DataAccess, Schema};
+use crate::adapter::{CallShape, Schema};
 use crate::extract::Extractor;
 use crate::extract::interp::{lower_first, prop_name, strip_parens};
 use crate::extract::value::{Handle, Obj, Sql, Value};
@@ -731,12 +731,6 @@ impl TableAccess {
     /// The key of a bulk write's result holding how many rows it changed.
     pub(crate) fn count_key(&self) -> &str {
         &self.table.results.count
-    }
-}
-
-impl DataAccess for TableAccess {
-    fn opens_transaction(&self, method: &str) -> bool {
-        TableAccess::opens_transaction(self, method)
     }
 }
 
