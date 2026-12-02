@@ -14,12 +14,18 @@
 //! guarantees the key (a required enum field of a read, or a status, whose
 //! every value the table has), one more branch is the key missing from the
 //! table, where every lookup by it is `undefined`.
+//!
+//! A `case` or a `===` on a string narrows an input (#123): in the branch
+//! where the test holds, the input is that string, so a lookup by it is that
+//! key's value and a write of it writes that status. Outside such a branch
+//! the input stays what it was.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use oxc_ast::ast::{
-    ArrayExpressionElement, ComputedMemberExpression, Expression, ObjectPropertyKind, Statement,
+    ArrayExpressionElement, BinaryOperator, ComputedMemberExpression, Expression,
+    ObjectPropertyKind, Statement,
 };
 
 use super::Extractor;
@@ -39,6 +45,9 @@ pub(crate) enum Choice {
     Key(String),
     /// None of these keys.
     Miss(Rc<Vec<String>>),
+    /// Not a split: a `case` or a `===` on a string took this branch, so the
+    /// value is that string here (`narrowing`).
+    Is(String),
 }
 
 /// Splits are nested at most this deep, on tables of at most this many keys;
@@ -151,7 +160,62 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Missing
             }
             Choice::Miss(_) => Value::Unknown,
+            // A narrowed key evaluates to its string (`narrowed`), so this
+            // is a lookup of that string, as a literal key would be.
+            Choice::Is(k) => obj.get(k),
         })
+    }
+
+    /// Runs `f` with the value of `narrowing` known, as in the branch of a
+    /// test that gave it.
+    pub(crate) fn with_narrowing<T>(
+        &mut self,
+        narrowing: Option<(ChoiceKey, Choice)>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let Some((key, choice)) = narrowing else {
+            return f(self);
+        };
+        let before = self.choices.chosen.insert(key.clone(), choice);
+        let out = f(self);
+        match before {
+            Some(c) => self.choices.chosen.insert(key, c),
+            None => self.choices.chosen.remove(&key),
+        };
+        out
+    }
+
+    /// `v`, or the string a test narrowed it to.
+    pub(crate) fn narrowed(&self, v: Value<'a>) -> Value<'a> {
+        if let Value::Name(n) = &v
+            && !self.choices.chosen.is_empty()
+            && let Some(Choice::Is(s)) = self.choices.chosen.get(&ChoiceKey::Name(n.clone()))
+        {
+            return Value::Str(s.clone());
+        }
+        v
+    }
+
+    /// What `if (test)` narrows in each branch: `x === 'A'` its consequent,
+    /// `x !== 'A'` its alternate.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn test_narrowing(
+        &mut self,
+        test: &'a Expression<'a>,
+    ) -> (Option<(ChoiceKey, Choice)>, Option<(ChoiceKey, Choice)>) {
+        let Expression::BinaryExpression(b) = test.without_parentheses() else {
+            return (None, None);
+        };
+        if !pure_shape(&b.left) || !pure_shape(&b.right) {
+            return (None, None);
+        }
+        let (left, right) = self.silently(|x| (x.eval(&b.left), x.eval(&b.right)));
+        let n = narrowing(&left, &right);
+        match b.operator {
+            BinaryOperator::StrictEquality => (n, None),
+            BinaryOperator::StrictInequality => (None, n),
+            _ => (None, None),
+        }
     }
 
     fn split_of(&mut self, c: &'a ComputedMemberExpression<'a>) -> Option<Split> {
@@ -377,6 +441,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             _ => {}
         }
+    }
+}
+
+/// What a strict equality of `value` and `test` makes known where it holds:
+/// that an input is this string. Only an input, a name off a parameter of the
+/// process: no code writes it in between (a name through a property the
+/// code writes anywhere is no name), and no loop gives it a new value.
+pub(crate) fn narrowing(value: &Value<'_>, test: &Value<'_>) -> Option<(ChoiceKey, Choice)> {
+    match (value, test) {
+        (Value::Name(n), Value::Str(s)) | (Value::Str(s), Value::Name(n))
+            if matches!(n.root, Root::Param(_)) =>
+        {
+            Some((ChoiceKey::Name(n.clone()), Choice::Is(s.clone())))
+        }
+        _ => None,
     }
 }
 

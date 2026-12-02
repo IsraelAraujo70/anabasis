@@ -613,9 +613,12 @@ first parameter `param` (see "What changed from v10").
 **Transition table**: a module-level `const` whose name ends in `_PREDECESSORS`,
 mapping each status to the statuses it may come from (a TypeScript
 convention, not a library's). `entity` comes from its
-`Record<XStatus, XStatus[]>` type (or from the keys); `predecessors` lists the
-statuses in enum order. A table the extractor cannot read is listed in
-`uncovered`.
+`Record<XStatus, XStatus[]>` type (or `Partial<...>` of it) when `XStatus` is
+a database enum, and otherwise from the keys (an enum of the code that
+mirrors the database's, with keys written `[XState.PAID]`); `predecessors`
+lists the statuses in enum order, and a status the table has no entry for
+(a `Partial` one, read with `?? []`) has none. A table the extractor cannot
+read is listed in `uncovered`.
 
 **Uncovered**: `{ "at": "file:line:col", "why": "..." }`.
 
@@ -774,6 +777,16 @@ with no `select` or `omit`, whose every value the table has. A default
 either the default or not; on any value that may be `undefined` (an input
 too), what evaluating the default runs is under an opaque `if`. A binding that outlives the split block (a
 `var`) is afterwards any of the values the branches left it.
+
+An input tested by a `case` or a `===` on a string (`switch (body.status) {
+case ReservationState.CANCELLED: ... }`, `if (event.state === 'CANCELLED')`,
+or the `else` of a `!==`) is that string inside the branch where the test
+holds, however deep in the calls it makes: a lookup by it is that key's value,
+as with a literal key, and a write of it writes that status. Outside the
+branch, and after it, it is the input it was; a loose `==` narrows nothing.
+Only an input narrows (a name off a parameter of the process, through no
+property the code writes anywhere): a field of a read may be read again in a
+loop.
 
 On the way, an equality of two constants (`"DONE" === "DONE"`, `undefined
 === "DONE"`) is decided, and an `if` or `?:` on it runs one side only; a

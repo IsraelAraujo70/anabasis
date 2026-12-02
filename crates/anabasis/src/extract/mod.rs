@@ -1473,21 +1473,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if obj.opaque {
             return None;
         }
-        // The entity: from the annotation `Record<XStatus, XStatus[]>`, or
-        // the one entity whose states cover the keys.
+        // The entity: from the annotation `Record<XStatus, XStatus[]>` (or
+        // `Partial<...>` of it) when it names a database enum, or else the
+        // one entity whose states cover the keys (an enum of the code that
+        // mirrors the database's, or no annotation).
         let annotated = decl
             .type_annotation
             .as_ref()
-            .and_then(|t| match &t.type_annotation {
-                TSType::TSTypeReference(r) => r.type_arguments.as_ref().and_then(|args| match args
-                    .params
-                    .first()?
-                {
-                    TSType::TSTypeReference(k) => Some(k.type_name.to_string()),
-                    _ => None,
-                }),
-                _ => None,
-            });
+            .and_then(|t| record_key(&t.type_annotation))
+            .filter(|name| self.p.schema.enum_def(name).is_some());
         let entity = match annotated {
             Some(enum_name) => self.ents.iter().position(|e| {
                 e.status_field.as_ref().is_some_and(|field| {
@@ -1626,5 +1620,21 @@ fn keep_set_later(ops: &mut [ir::Op], ents: &[EntityInfo]) {
             | ir::Op::Block { body, .. } => keep_set_later(body, ents),
             _ => {}
         }
+    }
+}
+
+/// The key type's name of `Record<K, V>`, through `Partial<...>` and
+/// `Readonly<...>`.
+fn record_key(t: &TSType<'_>) -> Option<String> {
+    let TSType::TSTypeReference(r) = t else {
+        return None;
+    };
+    let first = r.type_arguments.as_ref()?.params.first()?;
+    match r.type_name.to_string().as_str() {
+        "Partial" | "Readonly" => record_key(first),
+        _ => match first {
+            TSType::TSTypeReference(k) => Some(k.type_name.to_string()),
+            _ => None,
+        },
     }
 }

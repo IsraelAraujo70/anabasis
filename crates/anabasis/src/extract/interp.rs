@@ -79,10 +79,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     return;
                 }
                 let cond = self.to_cond(&test);
-                let then = self.capture(|x| x.exec(&s.consequent));
+                let (on_then, on_else) = self.test_narrowing(&s.test);
+                let then = self.capture(|x| x.with_narrowing(on_then, |x| x.exec(&s.consequent)));
                 let otherwise = self.capture(|x| {
                     if let Some(alt) = &s.alternate {
-                        x.exec(alt);
+                        x.with_narrowing(on_else, |x| x.exec(alt));
                     }
                 });
                 if !then.is_empty() || !otherwise.is_empty() {
@@ -455,15 +456,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let mut arms = Vec::new();
         for i in 0..s.cases.len() {
             let case = &s.cases[i];
+            let mut narrowing = None;
             let cond = case.test.as_ref().map(|t| {
                 let test = self.eval(t);
+                narrowing = super::lookup::narrowing(&disc, &test);
                 self.equality(&disc, &test, true)
             });
             let body = self.capture(|x| {
-                // Fall through into the following cases until a break.
-                for next in &s.cases[i..] {
-                    x.exec_block(&next.consequent);
-                }
+                x.with_narrowing(narrowing, |x| {
+                    // Fall through into the following cases until a break.
+                    for next in &s.cases[i..] {
+                        x.exec_block(&next.consequent);
+                    }
+                })
             });
             let site = self.site(case.span);
             let body = ops::eliminate_exits(body, exit, &site);
@@ -731,6 +736,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
     // ----- expressions ------------------------------------------------------
 
     pub(crate) fn eval(&mut self, e: &'a Expression<'a>) -> Value<'a> {
+        let v = self.eval_unnarrowed(e);
+        self.narrowed(v)
+    }
+
+    fn eval_unnarrowed(&mut self, e: &'a Expression<'a>) -> Value<'a> {
         // Whether the value of `e` is awaited where it is produced; only the
         // expression that produces it consumes the flag.
         let awaited = std::mem::replace(&mut self.awaited, false);

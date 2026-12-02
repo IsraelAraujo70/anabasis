@@ -1419,6 +1419,32 @@ endpoint that legitimately writes a status failed the promise forever.
   entity an excluded entry point writes loses its `set_later` fields in the
   scoped check (sound, less precise: #107).
 
+### Tables keyed by a mirror enum, and inputs narrowed per branch (#123)
+
+Status: done in the PR that closes #123.
+
+On a large real backend, a correctly guarded write went unrecognized: the
+code mirrors the database enum in its own `enum`, keys a transition table
+by it (`[ReservationState.CONFIRMED]: [...]`), types it
+`Partial<Record<...>>`, reads it with `?? []`, and calls the guarded write
+with the input from a `switch` arm. The table was "cannot read" and the
+write's status was any status, so the fixed code failed.
+
+Done when:
+- `123-reservation-mirror-table` (that shape, in a hotel domain) gives the
+  same verdicts as with a plain literal `Record` table: the buggy twin's own
+  cancel guard breaks `terminal-is-final` (NO_SHOW -> CANCELLED) and
+  `follows-transition-table`, and every promise holds on the fixed twin.
+  Everystate and TLC agree; the scenario reproduces it on Postgres and the
+  traces conform (M5).
+- An input is a string only in the branch of a `case` or `===` on that
+  string (the `else` of a `!==`); in a `default`, after the `switch`, under
+  a loose `==` or once the code writes the property, it stays unknown
+  (`tests/fixtures/unrecognized/src/orders/narrowing.controller.ts`).
+
+Left open: an early exit (`if (x !== A) throw ...;`) narrows nothing after
+it, and neither does a `case` on a field of a read.
+
 ### The loader on a real monorepo: doc comments and `paths` aliases (#96, #97)
 
 Status: done in the PR that closes #96 and #97.
