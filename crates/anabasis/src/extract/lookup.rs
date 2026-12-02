@@ -10,6 +10,10 @@
 //! So two lookups by the same key, and a later test of what they returned,
 //! stay tied to each other instead of each being "any value".
 //!
+//! A table may also map keys to code (#66): strategy objects, functions,
+//! instances. In each branch the lookup is that key's strategy, so a call
+//! on it runs that one, and the strategies are alternatives of the IR.
+//!
 //! A TypeScript type is no promise at run time: unless the database
 //! guarantees the key (a required enum field of a read, or a status, whose
 //! every value the table has), one more branch is the key missing from the
@@ -316,7 +320,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let Value::Object(obj) = &table else {
             return None;
         };
-        if obj.opaque || obj.props.is_empty() || !obj.props.iter().all(|(_, v)| plain(v)) {
+        if obj.opaque || obj.props.is_empty() || !obj.props.iter().all(|(_, v)| entry(v)) {
             return None;
         }
         let mut keys: Vec<String> = Vec::new();
@@ -559,6 +563,16 @@ fn plain(v: &Value<'_>) -> bool {
         Value::Object(o) => !o.opaque && o.props.iter().all(|(_, v)| plain(v)),
         _ => false,
     }
+}
+
+/// What a table may map a key to: data, or code the run follows once the
+/// key is chosen (a strategy object, a function, an instance: #66).
+fn entry(v: &Value<'_>) -> bool {
+    plain(v)
+        || matches!(
+            v,
+            Value::Func(_) | Value::Instance(_) | Value::Class(_) | Value::Object(_)
+        )
 }
 
 /// An expression whose evaluation runs nothing: literals, names, property

@@ -64,70 +64,7 @@ impl<'a> Extractor<'_, 'a> {
     /// exposes what it holds. Importers of an exported binding count as
     /// references.
     pub(crate) fn escapes(&self, file: FileId, symbol: SymbolId, nest: u32) -> bool {
-        // A direct `eval` reaches every binding in scope without naming it.
-        if calls_eval(self.p, file) {
-            return true;
-        }
-        let semantic = &self.p.files[file].semantic;
-        let here = semantic
-            .scoping()
-            .get_resolved_references(symbol)
-            .any(|r| r.is_write() || value_escapes(self.p, semantic, r.node_id(), nest, 0));
-        if here {
-            return true;
-        }
-        let scoping = semantic.scoping();
-        if scoping.symbol_scope_id(symbol) != scoping.root_scope_id() {
-            return false;
-        }
-        let names: Vec<&String> = self.p.files[file]
-            .exports
-            .iter()
-            .filter(|(_, e)| matches!(e, Export::Local(s) if *s == symbol))
-            .map(|(n, _)| n)
-            .collect();
-        if names.is_empty() {
-            return false;
-        }
-        for (other, source) in self.p.files.iter().enumerate() {
-            for (local, import) in &source.imports {
-                if self.p.resolve(other, &import.specifier) != Some(file) {
-                    continue;
-                }
-                let imported = match &import.name {
-                    ImportName::Named(n) => n.as_str(),
-                    ImportName::Default => "default",
-                    // `import * as m` exposes everything.
-                    ImportName::Namespace => return true,
-                };
-                if !names.iter().any(|n| n.as_str() == imported) {
-                    continue;
-                }
-                // A direct `eval` in the importer reaches the import too.
-                if calls_eval(self.p, other) {
-                    return true;
-                }
-                let sem = &source.semantic;
-                if sem
-                    .scoping()
-                    .get_resolved_references(*local)
-                    .any(|r| r.is_write() || value_escapes(self.p, sem, r.node_id(), nest, 0))
-                {
-                    return true;
-                }
-            }
-            // Re-exports hand it to modules this check does not follow.
-            let reexported = source.exports.values().any(|e| {
-                matches!(e, Export::From { specifier, .. } if self.p.resolve(other, specifier) == Some(file))
-            }) || source
-                .star_exports
-                .iter()
-                .any(|s| self.p.resolve(other, s) == Some(file));
-            if reexported {
-                return true;
-            }
-        }
-        false
+        binding_escapes(self.p, file, symbol, nest, Some((nest, file, symbol)), 0)
     }
 
     /// Something writes into the value bound to `symbol` through a property
@@ -142,9 +79,92 @@ impl<'a> Extractor<'_, 'a> {
     }
 }
 
+/// [`Extractor::escapes`]: the object or array bound to `symbol` in `file`
+/// may be changed or aliased, importers included.
+fn binding_escapes(
+    p: &Project<'_>,
+    file: FileId,
+    symbol: SymbolId,
+    nest: u32,
+    own: Own,
+    depth: u32,
+) -> bool {
+    // A direct `eval` reaches every binding in scope without naming it.
+    if calls_eval(p, file) {
+        return true;
+    }
+    let semantic = &p.files[file].semantic;
+    let here = semantic
+        .scoping()
+        .get_resolved_references(symbol)
+        .any(|r| r.is_write() || value_escapes(p, semantic, r.node_id(), nest, own, depth));
+    if here {
+        return true;
+    }
+    let scoping = semantic.scoping();
+    if scoping.symbol_scope_id(symbol) != scoping.root_scope_id() {
+        return false;
+    }
+    let names: Vec<&String> = p.files[file]
+        .exports
+        .iter()
+        .filter(|(_, e)| matches!(e, Export::Local(s) if *s == symbol))
+        .map(|(n, _)| n)
+        .collect();
+    if names.is_empty() {
+        return false;
+    }
+    for (other, source) in p.files.iter().enumerate() {
+        for (local, import) in &source.imports {
+            if p.resolve(other, &import.specifier) != Some(file) {
+                continue;
+            }
+            let imported = match &import.name {
+                ImportName::Named(n) => n.as_str(),
+                ImportName::Default => "default",
+                // `import * as m` exposes everything.
+                ImportName::Namespace => return true,
+            };
+            if !names.iter().any(|n| n.as_str() == imported) {
+                continue;
+            }
+            // A direct `eval` in the importer reaches the import too.
+            if calls_eval(p, other) {
+                return true;
+            }
+            let sem = &source.semantic;
+            if sem
+                .scoping()
+                .get_resolved_references(*local)
+                .any(|r| r.is_write() || value_escapes(p, sem, r.node_id(), nest, own, depth))
+            {
+                return true;
+            }
+        }
+        // Re-exports hand it to modules this check does not follow.
+        let reexported = source.exports.values().any(|e| {
+            matches!(e, Export::From { specifier, .. } if p.resolve(other, specifier) == Some(file))
+        }) || source
+            .star_exports
+            .iter()
+            .any(|s| p.resolve(other, s) == Some(file));
+        if reexported {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether the value produced at `node` can be changed or aliased by what
 /// uses it.
-fn value_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, nest: u32, depth: u32) -> bool {
+fn value_escapes(
+    p: &Project<'_>,
+    sem: &Semantic<'_>,
+    node: NodeId,
+    nest: u32,
+    own: Own,
+    depth: u32,
+) -> bool {
     if depth > 32 {
         return true;
     }
@@ -167,31 +187,31 @@ fn value_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, nest: u32, d
         | AstKind::TSTypeAssertion(_)
         | AstKind::AwaitExpression(_)
         | AstKind::ChainExpression(_)
-        | AstKind::LogicalExpression(_) => value_escapes(p, sem, parent, nest, depth + 1),
+        | AstKind::LogicalExpression(_) => value_escapes(p, sem, parent, nest, own, depth + 1),
         AstKind::ConditionalExpression(c) => {
-            c.test.span() != span && value_escapes(p, sem, parent, nest, depth + 1)
+            c.test.span() != span && value_escapes(p, sem, parent, nest, own, depth + 1)
         }
         AstKind::SequenceExpression(s) => {
             s.expressions.last().is_some_and(|e| e.span() == span)
-                && value_escapes(p, sem, parent, nest, depth + 1)
+                && value_escapes(p, sem, parent, nest, own, depth + 1)
         }
         AstKind::StaticMemberExpression(m) => {
-            m.object.span() == span && member_escapes(p, sem, parent, nest, depth + 1)
+            m.object.span() == span && member_escapes(p, sem, parent, nest, own, depth + 1)
         }
         AstKind::ComputedMemberExpression(m) => {
-            m.object.span() == span && member_escapes(p, sem, parent, nest, depth + 1)
+            m.object.span() == span && member_escapes(p, sem, parent, nest, own, depth + 1)
         }
-        AstKind::PrivateFieldExpression(_) => member_escapes(p, sem, parent, nest, depth + 1),
+        AstKind::PrivateFieldExpression(_) => member_escapes(p, sem, parent, nest, own, depth + 1),
         AstKind::CallExpression(c) => {
             c.callee.span() != span
                 && !safe_call(p, c)
-                && !kept_by_callee(p, sem, c, span, nest, depth)
+                && !kept_by_callee(p, sem, c, span, nest, own, depth)
         }
         AstKind::ObjectProperty(prop) => {
             prop.value.span() == span
-                && container_escapes(p, sem, nodes.parent_id(parent), depth + 1)
+                && container_escapes(p, sem, nodes.parent_id(parent), nest + 1, own, depth + 1)
         }
-        AstKind::ArrayExpression(_) => container_escapes(p, sem, parent, depth + 1),
+        AstKind::ArrayExpression(_) => container_escapes(p, sem, parent, nest + 1, own, depth + 1),
         AstKind::SpreadElement(_) => {
             // A spread into a literal copies the top level only; a spread into
             // a call passes the items.
@@ -236,9 +256,9 @@ fn value_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, nest: u32, d
                 // exported: importers are not followed from here.
                 None => true,
                 Some(alias) if scoping.symbol_scope_id(alias) == scoping.root_scope_id() => true,
-                Some(alias) => scoping
-                    .get_resolved_references(alias)
-                    .any(|r| r.is_write() || value_escapes(p, sem, r.node_id(), nest, depth + 1)),
+                Some(alias) => scoping.get_resolved_references(alias).any(|r| {
+                    r.is_write() || value_escapes(p, sem, r.node_id(), nest, own, depth + 1)
+                }),
             })
         }
         AstKind::TemplateLiteral(_) => matches!(
@@ -267,6 +287,7 @@ fn member_escapes(
     sem: &Semantic<'_>,
     node: NodeId,
     nest: u32,
+    own: Own,
     depth: u32,
 ) -> bool {
     if member_written(sem, node, depth) {
@@ -298,17 +319,20 @@ fn member_escapes(
                 }
                 _ => (true, false),
             };
-            hands_to_callback || !reads_only && !callee_ignores_this(p, sem, c)
+            hands_to_callback
+                || !reads_only
+                    && !callee_ignores_this(p, sem, c)
+                    && !own_method_ignores_this(p, sem, node, nest, own)
         }
         AstKind::StaticMemberExpression(m) if m.object.span() == span => {
-            member_escapes(p, sem, parent, nest.saturating_sub(1), depth + 1)
+            member_escapes(p, sem, parent, nest.saturating_sub(1), own, depth + 1)
         }
         AstKind::ComputedMemberExpression(m) if m.object.span() == span => {
-            member_escapes(p, sem, parent, nest.saturating_sub(1), depth + 1)
+            member_escapes(p, sem, parent, nest.saturating_sub(1), own, depth + 1)
         }
         // A nested object handed on can be changed through the alias; the
         // property read is one level down.
-        _ => value_escapes(p, sem, node, nest.saturating_sub(1), depth + 1),
+        _ => value_escapes(p, sem, node, nest.saturating_sub(1), own, depth + 1),
     }
 }
 
@@ -363,9 +387,18 @@ fn member_written(sem: &Semantic<'_>, node: NodeId, depth: u32) -> bool {
     }
 }
 
-/// An object or array literal holding the value: it escapes unless the
-/// literal goes straight into a call of the data-access library.
-fn container_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, depth: u32) -> bool {
+/// An object or array literal holding the value (`nest` levels deep, the
+/// value's levels included): it escapes unless the literal goes straight
+/// into a call of the data-access library, or is the value of a binding
+/// whose own references keep it (`const STRATEGIES = { CARD: card }`, #66).
+fn container_escapes(
+    p: &Project<'_>,
+    sem: &Semantic<'_>,
+    node: NodeId,
+    nest: u32,
+    own: Own,
+    depth: u32,
+) -> bool {
     if depth > 32 {
         return true;
     }
@@ -377,13 +410,26 @@ fn container_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, depth: u
     }
     match nodes.kind(parent) {
         AstKind::ObjectProperty(prop) if prop.value.span() == span => {
-            container_escapes(p, sem, nodes.parent_id(parent), depth + 1)
+            container_escapes(p, sem, nodes.parent_id(parent), nest + 1, own, depth + 1)
         }
-        AstKind::ArrayExpression(_)
-        | AstKind::ParenthesizedExpression(_)
+        AstKind::ArrayExpression(_) => container_escapes(p, sem, parent, nest + 1, own, depth + 1),
+        AstKind::ParenthesizedExpression(_)
         | AstKind::TSAsExpression(_)
-        | AstKind::TSSatisfiesExpression(_) => container_escapes(p, sem, parent, depth + 1),
+        | AstKind::TSSatisfiesExpression(_) => {
+            container_escapes(p, sem, parent, nest, own, depth + 1)
+        }
         AstKind::CallExpression(c) => c.callee.span() == span || !safe_call(p, c),
+        AstKind::VariableDeclarator(d) if d.init.as_ref().is_some_and(|i| i.span() == span) => {
+            let alias = match &d.id {
+                BindingPattern::BindingIdentifier(id) => id.symbol_id.get(),
+                _ => None,
+            };
+            let file = p.files.iter().position(|f| std::ptr::eq(&f.semantic, sem));
+            match (alias, file) {
+                (Some(alias), Some(file)) => binding_escapes(p, file, alias, nest, own, depth + 1),
+                _ => true,
+            }
+        }
         _ => true,
     }
 }
@@ -745,6 +791,7 @@ fn kept_by_callee(
     call: &CallExpression<'_>,
     span: oxc_span::Span,
     nest: u32,
+    own: Own,
     depth: u32,
 ) -> bool {
     let Some(file) = file_of(p, sem) else {
@@ -777,7 +824,88 @@ fn kept_by_callee(
     !callee_sem
         .scoping()
         .get_resolved_references(param)
-        .any(|r| r.is_write() || value_escapes(p, callee_sem, r.node_id(), nest, depth + 1))
+        .any(|r| r.is_write() || value_escapes(p, callee_sem, r.node_id(), nest, own, depth + 1))
+}
+
+/// The binding an escape check started from, with its level of nesting: a
+/// value met at that level along its references is that object (or one
+/// beside it in a container, which the check is not about).
+type Own = Option<(u32, FileId, SymbolId)>;
+
+/// `<value>.m()` where the value, at the level the check started from, is
+/// the object literal the checked binding holds and `m` one of its own
+/// methods that never reads `this` (a strategy, #66): the call runs that
+/// method, which is not handed the object.
+fn own_method_ignores_this(
+    p: &Project<'_>,
+    sem: &Semantic<'_>,
+    member: NodeId,
+    nest: u32,
+    own: Own,
+) -> bool {
+    let Some((level, file, symbol)) = own else {
+        return false;
+    };
+    let AstKind::StaticMemberExpression(m) = sem.nodes().kind(member) else {
+        return false;
+    };
+    let Some(below) = level.checked_sub(nest) else {
+        return false;
+    };
+    let mut receivers = Vec::new();
+    receivers_at(p, file, symbol, below, &mut receivers)
+        && receivers.into_iter().all(|(file, symbol)| {
+            member_function(p, file, symbol, m.property.name.as_str()).is_some_and(|c| !c.uses_this)
+        })
+}
+
+/// The bindings the object literal bound to `symbol` holds `below` levels
+/// down (itself at 0), when every value on the way is a name (`{ CARD:
+/// card }`); for `const s = TABLE[key]`, what `TABLE` holds one level
+/// further. False for anything else.
+fn receivers_at(
+    p: &Project<'_>,
+    file: FileId,
+    symbol: SymbolId,
+    below: u32,
+    out: &mut Vec<(FileId, SymbolId)>,
+) -> bool {
+    let sem = &p.files[file].semantic;
+    let AstKind::VariableDeclarator(d) = sem.symbol_declaration(symbol).kind() else {
+        return false;
+    };
+    let init = d.init.as_ref().map(super::interp::strip_parens);
+    // `const strategy = TABLE[key]`: one of the table's entries.
+    if let Some(Expression::ComputedMemberExpression(m)) = init
+        && let Expression::Identifier(table) = super::interp::strip_parens(&m.object)
+    {
+        return table
+            .reference_id
+            .get()
+            .and_then(|r| symbol_of(p, file, r))
+            .and_then(|s| declared(p, file, s, 0))
+            .is_some_and(|(file, table)| receivers_at(p, file, table, below + 1, out));
+    }
+    if below == 0 {
+        out.push((file, symbol));
+        return true;
+    }
+    let Some(Expression::ObjectExpression(o)) = init else {
+        return false;
+    };
+    o.properties.iter().all(|prop| {
+        let ObjectPropertyKind::ObjectProperty(prop) = prop else {
+            return false;
+        };
+        let Expression::Identifier(id) = super::interp::strip_parens(&prop.value) else {
+            return false;
+        };
+        id.reference_id
+            .get()
+            .and_then(|r| symbol_of(p, file, r))
+            .and_then(|s| declared(p, file, s, 0))
+            .is_some_and(|(file, symbol)| receivers_at(p, file, symbol, below - 1, out))
+    })
 }
 
 /// A method call on the value runs a project function that never reads

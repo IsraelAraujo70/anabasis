@@ -1,0 +1,26 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum JobStatus {
+  QUEUED
+  RUNNING
+  DONE
+  FAILED
+}
+
+enum JobKind {
+  EMAIL
+  EXPORT
+}
+
+model Job {
+  id     String    @id @default(uuid())
+  kind   JobKind
+  status JobStatus @default(QUEUED)
+}

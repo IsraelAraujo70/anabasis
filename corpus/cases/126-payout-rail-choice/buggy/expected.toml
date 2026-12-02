@@ -1,0 +1,46 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+#
+# Three calls pick their rail at run time: `settle` through the registry's
+# switch on the payout's rail (a factory), `settleFromStatement` with a
+# ternary on the amount, `giveBack` with `returnsRail(rail) ?? this.bank`.
+# The bank and wallet rails write only from SENT; the instant rail's `settle`
+# writes by id alone.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+A return commits between the settle's read and the instant rail's write: a returned payout is settled."""
+[[promises.terminal-is-final.at]]
+file = "src/rails/instant.rail.ts"
+line = 10
+snippet = "await tx.payout.update({"
+transitions = ["RETURNED -> SETTLED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "The write's `where` names only the id, and the transaction took no lock before the read it depends on."
+[[promises.transition-is-guarded.at]]
+file = "src/rails/instant.rail.ts"
+line = 10
+snippet = "await tx.payout.update({"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = "The status the caller tested can change before the write lands."
+[[promises.no-stale-transition.at]]
+file = "src/rails/instant.rail.ts"
+line = 10
+snippet = "await tx.payout.update({"
+transitions = ["RETURNED -> SETTLED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

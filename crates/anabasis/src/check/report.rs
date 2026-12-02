@@ -76,7 +76,7 @@ impl fmt::Display for Verdict {
 
 /// The version of the JSON report (`check --format json`), in its `check`
 /// field. `docs/formats.md` says when it goes up.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -101,6 +101,8 @@ pub struct Report {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
     pub uncovered: Vec<Uncovered>,
+    /// How the call sites the extractor went through were resolved.
+    pub calls: CallCounts,
     /// What the project's baseline of known findings (`anabasis.baseline.toml`)
     /// says about the findings; absent when it has none.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -109,6 +111,17 @@ pub struct Report {
     /// fails ([`Report::exit_code`]).
     #[serde(skip)]
     pub over_budget_exit: u8,
+}
+
+/// Call sites by what they ran (#66): one project function, one of several
+/// chosen at run time (each followed as an alternative), or havoc (a callee
+/// the extractor cannot follow, given database access; each one is listed in
+/// `uncovered`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct CallCounts {
+    pub one: usize,
+    pub several: usize,
+    pub havoc: usize,
 }
 
 /// How the findings compare with the baseline.
@@ -1589,6 +1602,14 @@ pub fn render(report: &Report) -> String {
             out,
             "Not selected with --entity, not checked: {}\n",
             report.not_selected.join(", ")
+        );
+    }
+    let c = report.calls;
+    if c.one + c.several + c.havoc > 0 {
+        let _ = writeln!(
+            out,
+            "Calls: {} to one function, {} to one of several chosen at run time, {} not followed (havoc)\n",
+            c.one, c.several, c.havoc
         );
     }
     if !report.uncovered.is_empty() {

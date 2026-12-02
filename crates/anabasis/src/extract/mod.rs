@@ -11,6 +11,7 @@
 //! (`havoc`, or a write of any status) with an `uncovered` entry, or, for
 //! code no entry point reaches, an `uncovered` entry alone.
 
+mod callees;
 mod escape;
 mod finalize;
 mod inject;
@@ -35,6 +36,7 @@ use oxc_span::Span;
 
 use crate::adapter::nestjs::NestJs;
 use crate::adapter::{self, Framework};
+use crate::check::report::CallCounts;
 use crate::ir::{self, Ir, Loc, Trigger, Uncovered};
 use crate::project::{FileId, ImportName, Project};
 use crate::promises::{ArgPath, CallsDecl, Cut, CutTarget, DeliveryDecl, Link, Promises};
@@ -154,6 +156,8 @@ pub(crate) struct Extractor<'p, 'a> {
     pub uncovered: BTreeSet<Uncovered>,
     /// Database call sites the interpreter went through: (file, span start).
     pub visited: HashSet<(FileId, u32)>,
+    /// What each call site ran: one target, several, or havoc.
+    pub callees: callees::Callees,
     module_values: HashMap<(FileId, SymbolId), Value<'a>>,
     module_pending: HashSet<(FileId, SymbolId)>,
     fn_taint: HashMap<(usize, usize), Option<bool>>,
@@ -300,17 +304,30 @@ impl Breakable {
     }
 }
 
-pub fn extract(project: &Project<'_>, promises: &Promises) -> Result<Ir, miette::Report> {
+/// The IR of the project, and how its call sites were resolved.
+pub fn extract(
+    project: &Project<'_>,
+    promises: &Promises,
+) -> Result<(Ir, CallCounts), miette::Report> {
     let framework = Box::new(NestJs::new(project.files.iter().map(|f| f.text)));
-    extract_with(project, promises, framework)
+    extract_with_counts(project, promises, framework)
 }
 
 /// [`extract`] with another framework adapter.
+#[cfg(test)]
 pub(crate) fn extract_with(
     project: &Project<'_>,
     promises: &Promises,
     framework: Box<dyn Framework>,
 ) -> Result<Ir, miette::Report> {
+    extract_with_counts(project, promises, framework).map(|(ir, _)| ir)
+}
+
+fn extract_with_counts(
+    project: &Project<'_>,
+    promises: &Promises,
+    framework: Box<dyn Framework>,
+) -> Result<(Ir, CallCounts), miette::Report> {
     let framework: Rc<dyn Framework> = Rc::from(framework);
     // An `Int` field a promise does not name, but that the filter of a write
     // changing what it names tests, decides that write: it is tracked too,
@@ -318,7 +335,7 @@ pub(crate) fn extract_with(
     // Extraction is cheap, so it runs again with the wider set.
     let mut extra: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     loop {
-        let (ir, wanted) = extract_once(project, promises, &extra, framework.clone())?;
+        let (ir, wanted, counts) = extract_once(project, promises, &extra, framework.clone())?;
         let mut grew = false;
         for (entity, fields) in wanted {
             let set = extra.entry(entity).or_default();
@@ -327,7 +344,7 @@ pub(crate) fn extract_with(
             }
         }
         if !grew {
-            return Ok(ir);
+            return Ok((ir, counts));
         }
     }
 }
@@ -339,7 +356,7 @@ fn extract_once(
     promises: &Promises,
     extra: &Wanted,
     framework: Rc<dyn Framework>,
-) -> Result<(Ir, Wanted), miette::Report> {
+) -> Result<(Ir, Wanted, CallCounts), miette::Report> {
     let mut ex = Extractor::new(project, promises, extra);
     ex.framework = framework;
     ex.resolve_cuts(&promises.cuts)?;
@@ -379,7 +396,7 @@ fn extract_once(
         providers: promises.providers.clone(),
         uncovered: ex.uncovered.into_iter().collect(),
     };
-    Ok((ir, ex.wanted))
+    Ok((ir, ex.wanted, ex.callees.counts()))
 }
 
 pub(crate) fn top_level_classes<'a>(project: &Project<'a>, file: FileId) -> Vec<&'a Class<'a>> {
@@ -621,6 +638,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             model_entity,
             uncovered: BTreeSet::new(),
             visited: HashSet::new(),
+            callees: callees::Callees::default(),
             module_values: HashMap::new(),
             module_pending: HashSet::new(),
             fn_taint: HashMap::new(),

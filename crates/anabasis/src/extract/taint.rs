@@ -517,7 +517,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         | Statement::TryStatement(_)
                         | Statement::BlockStatement(_)
                 );
-                if !runs {
+                if !runs || declares_table(stmt) {
                     continue;
                 }
                 let mut scan = Scan {
@@ -810,4 +810,49 @@ pub(crate) fn leaves_early(stmts: &[Statement<'_>]) -> bool {
         exits.visit_statement(stmt);
     }
     exits.0
+}
+
+/// `const T = { A: a, B: b }` (exported or not): a table of names and
+/// functions. Building it runs nothing, whatever its values do when called
+/// (a map of strategies, #66).
+fn declares_table(stmt: &Statement<'_>) -> bool {
+    fn inert(e: &Expression<'_>) -> bool {
+        match e {
+            Expression::Identifier(_)
+            | Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::ArrowFunctionExpression(_)
+            | Expression::FunctionExpression(_) => true,
+            Expression::TSAsExpression(t) => inert(&t.expression),
+            Expression::TSSatisfiesExpression(t) => inert(&t.expression),
+            Expression::ObjectExpression(o) => o.properties.iter().all(|p| match p {
+                oxc_ast::ast::ObjectPropertyKind::ObjectProperty(p) => {
+                    p.key.static_name().is_some() && inert(&p.value)
+                }
+                oxc_ast::ast::ObjectPropertyKind::MethodProperty(m) => {
+                    m.kind == oxc_ast::ast::ObjectMethodKind::Method
+                        && m.key.static_name().is_some()
+                }
+                oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_) => false,
+            }),
+            _ => false,
+        }
+    }
+    let decl = match stmt {
+        Statement::VariableDeclaration(d) => &**d,
+        Statement::ExportDeclaration(e) => match &e.declaration {
+            oxc_ast::ast::Declaration::VariableDeclaration(d) => &**d,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    decl.kind == oxc_ast::ast::VariableDeclarationKind::Const
+        && decl.declarations.iter().all(|d| {
+            matches!(d.id, oxc_ast::ast::BindingPattern::BindingIdentifier(_))
+                && d.init.as_ref().is_some_and(|init| {
+                    matches!(init, Expression::ObjectExpression(_)) && inert(init)
+                })
+        })
 }

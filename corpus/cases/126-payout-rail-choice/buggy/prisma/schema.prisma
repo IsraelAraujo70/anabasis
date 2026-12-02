@@ -1,0 +1,33 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum PayoutStatus {
+  PENDING
+  SENT
+  SETTLED
+  RETURNED
+  CANCELLED
+}
+
+/// How the money leaves: a bank transfer, a wallet top-up, or an instant transfer.
+enum PayoutRail {
+  BANK
+  WALLET
+  INSTANT
+}
+
+model Payout {
+  id          String       @id @default(uuid())
+  accountRef  String
+  amountCents Int
+  rail        PayoutRail
+  status      PayoutStatus @default(PENDING)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+}
