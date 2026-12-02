@@ -1480,6 +1480,31 @@ IR's size. What still grows past linear: about twice what follows per such
 enough for `check` to finish, 9728cb3 and #111 give the same verdicts; from
 four such methods on one entity both are `too-large` (#113).
 
+#137 runs the havocs of a model as one step ("Havoc subsumption"). The
+`performance` job, release builds, 5 rounds interleaved (base, head) on 4
+CPUs (`taskset`) of an 8 vCPU Boat sandbox shared with other work (load 4
+to 9; every side saw it), base `origin/main` at aa5d0d0:
+
+| Part of the job | Before | After |
+|---|---|---|
+| synthetic project, `check` | median 12.9 s (12.1–18.6) | median 14.2 s (12.5–14.6) |
+| large IR, `check --entity Payment` | 20.5 s (20.5–20.6), 6 of 7 verdicts `too-large`, peak 250 MB | 16.3 s (16.2–17.6), all 7 verdicts, peak 406 MB |
+
+Every run passed the job. The synthetic project: no measurable difference,
+as expected, since none of its models has a havoc (the ranges overlap; the
+slow ones are the promises over two rows, which keep a step per havoc
+anyway). The large IR: before, the status model and `payment-done-is-empty`
+stopped at the 20 s budget; after, its three models take 0.1 to 1.2 s (54,
+10 and 270 states), and the 15 s left are `anabasis` itself on one core
+(wall 15.2 s, user 17.0 s): the IR of 654 processes and its slices
+("What still grows with the routes", above), not the checker. The peak
+rose by 156 MB to 406 MB, under the job's 512 MB; not explained yet (one
+guess: the models that stopped at the budget were not all built). On the
+same project with 2 such routes of 2 calls, where the base finishes, the
+verdicts and places of Payment are identical: 57.5 s before
+(`payment-done-is-empty` 1,620 states), 1.0 s after (270 states), one run
+each.
+
 #111's form still copied what follows a `try` with a `return` into the runs
 that take its catch and the ones that do not: twice per such `try` in a
 row, multiplied through every callee inlined in a `try` (#115). IR v15
