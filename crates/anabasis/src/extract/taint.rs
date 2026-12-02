@@ -35,7 +35,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 None => self.class_reaches_db(inst.class, inst.class, inst.container),
             },
-            Value::Func(f) => self.func_reaches_db(f),
+            // Arguments fixed by `.bind` are passed to it when it runs.
+            Value::Func(f) => {
+                let f = f.clone();
+                self.func_reaches_db(&f) || f.bound.iter().any(|v| self.value_reaches_db(v))
+            }
+            // Its static methods, or what `new` builds from it.
+            Value::Class(c) => self.class_reaches_db(*c, *c, false),
             // Code that gets the queue may queue anything on it, which runs
             // after the commit: the queue is lost (`ambient_wrapper_call`).
             Value::AfterCommit(tx) => {

@@ -43,6 +43,33 @@ export class SideService {
     void this.loopA(id);
   }
 
+  async ping(id: string) {
+    await this.prisma.acct.update({ where: { id }, data: { bal: { increment: 1 } } });
+  }
+
+  async runTask(id: string, task: (id: string) => Promise<void>) {
+    await this.prisma.audit.create({ data: { acctId: id, text: 'task' } });
+    await task(id);
+  }
+
+  async runWith(id: string, helper: { shut(id: string): Promise<void> }) {
+    await this.prisma.audit.create({ data: { acctId: id, text: 'helper' } });
+    await helper.shut(id);
+  }
+
+  async dispatch(id: string, action: 'note' | 'shut') {
+    const handlers = {
+      note: async () => {
+        await this.prisma.audit.create({ data: { acctId: id, text: 'note' } });
+      },
+      shut: async () => {
+        await this.prisma.acct.update({ where: { id }, data: { status: AcctStatus.SHUT } });
+      },
+    };
+    const handler = handlers[action];
+    await handler();
+  }
+
   async run(id: string, work: () => Promise<unknown>) {
     await work();
     await this.prisma.audit.create({ data: { acctId: id, text: 'ran' } });

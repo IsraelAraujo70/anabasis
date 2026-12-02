@@ -1,5 +1,6 @@
 import { Controller, Param, Post } from '@nestjs/common';
 import { AcctStatus } from './generated/prisma/enums.js';
+import { LoudService, pingWith, Shutter } from './loud.service.js';
 import { PrismaService } from './prisma.service.js';
 import { SideService } from './side.service.js';
 
@@ -8,7 +9,29 @@ export class AcctsController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly side: SideService,
+    private readonly loud: LoudService,
   ) {}
+
+  @Post(':id/either')
+  either(@Param('id') id: string) {
+    const target = id.startsWith('x') ? this.side : this.loud;
+    void target.ping(id); // case: one-of
+  }
+
+  @Post(':id/bound')
+  bound(@Param('id') id: string) {
+    void this.side.runTask(id, pingWith.bind(null, this.loud)); // case: bound
+  }
+
+  @Post(':id/class')
+  klass(@Param('id') id: string) {
+    void this.side.runWith(id, Shutter); // case: class
+  }
+
+  @Post(':id/dispatch')
+  dispatch(@Param('id') id: string) {
+    void this.side.dispatch(id, 'note'); // case: computed-key
+  }
 
   @Post(':id/touch')
   touch(@Param('id') id: string) {

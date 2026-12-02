@@ -254,7 +254,7 @@ pub(crate) struct Extractor<'p, 'a> {
     pub labels: Vec<String>,
     /// The span of the `void` call whose method a write summary may stand
     /// for, and the summary `call_func` used for it (`summary`).
-    pub summarize_at: Option<Span>,
+    pub summarize_at: Option<(FileId, Span)>,
     pub summarized: Option<summary::Summary>,
     /// Write summaries of methods, once computed; those being computed,
     /// outermost first; and the outermost of those the current computation

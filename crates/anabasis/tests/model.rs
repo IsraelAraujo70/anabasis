@@ -3326,6 +3326,26 @@ fn a_write_of_nothing_tracked_after_losing_the_lease_is_not_fenced() {
     );
 }
 
+/// A write summary of a leased row is read by the lease's models even when
+/// it names no field (a fenced lease asks every write of its row): it is a
+/// havoc of the row there, which may take the lease. Seen failing with such
+/// a summary left out (the violation only at line 11).
+#[test]
+fn a_write_summary_of_a_leased_row_naming_no_field_is_a_write() {
+    let summary = process(
+        "Job.notify",
+        40,
+        vec![json!({"op": "havoc", "entity": "Job", "fields": [], "at": at(41)})],
+    );
+    let (report, summary) = user_check(&job(vec![enqueue(), take(), summary]));
+    assert_eq!(
+        verdict_of(&summary, "job-lease/after-expiry"),
+        (Verdict::Violated, vec![11, 41]),
+        "{}",
+        check::report::render(&report)
+    );
+}
+
 // #36, the precision pack. Each test pairs the new form with the form the
 // IR had before it, so it fails when the rule is mutated back.
 

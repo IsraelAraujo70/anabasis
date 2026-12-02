@@ -55,11 +55,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.eval_call(call, false);
             return;
         }
+        // Every alternative of the callee (`a ? x : y`, several providers)
+        // that a summary can stand for joins it; the others run as before,
+        // and a `void` inside one keeps its own.
         let start = self.block.len();
-        self.summarize_at = Some(call.span);
+        let saved = (
+            self.summarize_at.replace((self.file(), call.span)),
+            self.summarized.take(),
+        );
         self.eval_call_inner(call);
-        self.summarize_at = None;
         let summary = self.summarized.take();
+        (self.summarize_at, self.summarized) = saved;
         self.detach_unawaited(start, false, call.span);
         if let Some(summary) = summary {
             self.emit_summary(&summary, call.span);
@@ -147,6 +153,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             std::mem::take(&mut self.loops),
             std::mem::take(&mut self.ambient_loops),
             std::mem::take(&mut self.tries),
+            self.summarize_at.take(),
         );
         let ops = self.capture(|x| {
             x.call_func(func, vec![Value::Unknown; params], span);
@@ -161,6 +168,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.loops,
             self.ambient_loops,
             self.tries,
+            self.summarize_at,
         ) = saved;
         self.frames = frames;
         ops
@@ -270,7 +278,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
 }
 
 /// `None` absorbs: anything on an entity includes every field of it.
-fn join(out: &mut Summary, entity: usize, fields: Option<BTreeSet<String>>) {
+pub(crate) fn join(out: &mut Summary, entity: usize, fields: Option<BTreeSet<String>>) {
     let entry = out.entry(entity).or_insert_with(|| Some(BTreeSet::new()));
     match (entry.as_mut(), fields) {
         (Some(have), Some(more)) => have.extend(more),

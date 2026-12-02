@@ -110,6 +110,17 @@ fn a_void_call_is_the_write_summary_of_its_method() {
             BTreeSet::from([of("Acct", Some(&["bal", "status"]))]),
             true,
         ),
+        // A receiver chosen at run time (`a ? x : y`): what a `void` was
+        // before, every entity, never one alternative's writes alone.
+        ("one-of", every(), true),
+        // A function whose `.bind` fixes a service that writes, a class with a static
+        // method that writes: arguments the database is reached through.
+        ("bound", every(), true),
+        ("class", every(), true),
+        // A local table of handlers picked by an argument: with the
+        // argument any value, any handler may run (one that reaches the
+        // database is code the extractor does not follow there).
+        ("computed-key", every(), true),
         // A callback that reaches the database, a `void` inside a
         // transaction, a closure: what a `void` was before, every entity.
         ("callback", every(), true),

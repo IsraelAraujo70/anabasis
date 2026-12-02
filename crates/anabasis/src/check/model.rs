@@ -1552,11 +1552,17 @@ fn resolve_summaries<'i>(
         Target::Promise(_) => None,
     };
     // Of any other entity the model may read every field the IR lists; of
-    // an entity the IR does not hold, anything, as before.
+    // an entity the IR does not hold, anything, as before. A write of an
+    // entity with a lease is one even when it sets nothing tracked (a
+    // fenced lease asks every write of its row), as is a write of the
+    // lease model's own row: such a summary is always read.
     let reads = |name: &str, fields: &[String]| -> bool {
         let Some(e) = ir.entities.iter().find(|e| e.name == name) else {
             return true;
         };
+        if !e.times.is_empty() || name == entity.name && own.is_none() {
+            return true;
+        }
         fields.iter().any(|field| {
             let structural = e.relations.iter().any(|r| r.field == *field)
                 || e.set_later.contains(field)
@@ -1565,8 +1571,7 @@ fn resolve_summaries<'i>(
                 || e.fields.iter().any(|f| f.name == *field);
             match (&own, name == entity.name) {
                 (Some(own), true) => structural || own.contains(field),
-                (None, true) => true,
-                (_, false) => structural || listed,
+                _ => structural || listed,
             }
         })
     };

@@ -1835,6 +1835,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         {
                             Value::Reaching(items)
                         }
+                        // Some property or member (`handlers[action]`,
+                        // `this[key]`), unknown which.
+                        other if self.value_reaches_db(&other) => {
+                            Value::Reaching(Rc::new(vec![other]))
+                        }
                         _ => Value::Unknown,
                     },
                 }
@@ -3480,12 +3485,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
         span: Span,
     ) -> Value<'a> {
         // `void <call>`: the method's write summary stands for the call.
-        if self.summarize_at == Some(span) {
-            self.summarize_at = None;
-            if let Some(summary) = self.detached_summary(func, &args, span) {
-                self.summarized = Some(summary);
-                return Value::Unknown;
+        if self.summarize_at == Some((self.file(), span))
+            && let Some(summary) = self.detached_summary(func, &args, span)
+        {
+            let joined = self.summarized.get_or_insert_default();
+            for (entity, fields) in summary {
+                super::summary::join(joined, entity, fields);
             }
+            return Value::Unknown;
         }
         let key = func.key();
         if self.frames.iter().any(|f| f.func == key) {
