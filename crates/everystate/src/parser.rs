@@ -37,8 +37,9 @@ fn prefix(op: &str) -> Option<(i32, i32)> {
     Some(match op {
         "~" => (4, 4),
         "[]" | "<>" | "ENABLED" | "UNCHANGED" => (4, 15),
-        "SUBSET" | "UNION" => (8, 8),
-        "DOMAIN" => (9, 9),
+        // anabasis: SANY's ranges (its ConfigConstants), not the book's 8-8 and 9-9: these bind tighter
+        // than `\cup`, `\cap`, `\` and `..` (`UNION S \ T` is `(UNION S) \ T`) and conflict with `+`, `*`, `\X`
+        "SUBSET" | "UNION" | "DOMAIN" => (10, 13),
         "-" => (12, 12),
         _ => return None,
     })
@@ -799,7 +800,7 @@ impl Parser {
                     }
                 }
                 // SANY rejects a prefix operator followed by an infix operator of overlapping precedence
-                // (e.g. `SUBSET S \cup T`, `[]x = 1`): neither grouping is preferred.
+                // (e.g. `SUBSET S \X T`, `[]x = 1`): neither grouping is preferred.
                 let nt = self.peek().clone();
                 if nt.t == T::Op {
                     if let Some((lo2, hi2)) = infix(&nt.v) {

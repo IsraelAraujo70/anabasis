@@ -1717,6 +1717,22 @@ round trip per run. Its Rust source, from tag v0.4.6, is now the crate
   grows by about 0.45 MB per model run (#141). A one-shot `check` is not
   affected.
 
+### Prefix UNION before a set operator (#140)
+
+Status: done in the PR that closes #140.
+
+Hand-written specs write `UNION {...} \ S` inside recursive operators; the
+checker rejected it ("Precedence conflict"), where SANY and TLC read it as
+`(UNION {...}) \ S`. Prefix `UNION`, `SUBSET` and `DOMAIN` now take SANY's
+precedence (a local change to `crates/everystate`, in its `UPSTREAM.md`).
+
+- A spec for each (`UNION {...} \ S`, `SUBSET A \cap SUBSET B`,
+  `DOMAIN f ... S` with `...` defined as `\cup`), with and without the
+  parentheses, gives the same verdict and distinct states on everystate and
+  on TLC; each fails to parse with the old precedence. `DOMAIN f \ S` and
+  `DOMAIN f \cup S` were accepted before and still are.
+- Every corpus report and IR is identical to the one before.
+
 ### Entry points without a framework adapter (#136)
 
 Status: done in the PR that closes #136.
