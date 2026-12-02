@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -468,9 +468,14 @@ pub enum Op {
         via: Vec<Loc>,
     },
     /// Code the extractor could not follow may create, write or delete rows
-    /// of `entity`, any number of times, with any status.
+    /// of `entity`, any number of times, with any status. With `fields`, a
+    /// write summary (work started without waiting for it): it only
+    /// updates rows of `entity` that exist, and only these fields of them,
+    /// to any value, any number of times; it creates and deletes none.
     Havoc {
         entity: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fields: Option<Vec<String>>,
         at: Loc,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         via: Vec<Loc>,

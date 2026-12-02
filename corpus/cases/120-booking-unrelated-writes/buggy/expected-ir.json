@@ -1,5 +1,5 @@
 {
-  "ir": 15,
+  "ir": 16,
   "entities": [
     { "name": "Booking", "status": {"field": "status", "enum": "BookingStatus", "at": "prisma/schema.prisma:21:3"},
       "default": "HELD", "terminal": ["CANCELLED"], "generated": ["id"],

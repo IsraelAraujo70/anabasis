@@ -77,6 +77,13 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
+    fn sets_status(&self, fields: &[String]) -> bool {
+        self.entity
+            .status
+            .as_ref()
+            .is_none_or(|s| fields.contains(&s.field))
+    }
+
     fn index(&mut self, ops: &[Op]) {
         for op in ops {
             match op {
@@ -241,7 +248,10 @@ impl Walk<'_> {
                         self.out.insert(at.clone());
                     }
                 }
-                Op::Havoc { entity, at, .. } if mine(entity) => {
+                // A write summary that sets no status is no transition.
+                Op::Havoc {
+                    entity, fields, at, ..
+                } if mine(entity) && fields.as_ref().is_none_or(|f| self.sets_status(f)) => {
                     self.out.insert(at.clone());
                 }
                 Op::Transaction { body, .. } => {

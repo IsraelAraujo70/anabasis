@@ -212,7 +212,21 @@ fn the_ir_carries_its_version() {
     );
     assert!(blocks.contains("\"leave\""), "{blocks}");
     let blocks = opens_with_version(&blocks, "ir");
-    let mut docs = vec![ir, wallet, keys, decimals, lease, provider, jobs, blocks];
+    // `void` work: write summaries, a havoc with the fields it may set (#125).
+    let summaries = run(
+        &[
+            "extract".as_ref(),
+            repo()
+                .join("crates/anabasis/tests/fixtures/void-summary")
+                .as_os_str(),
+        ],
+        0,
+    );
+    assert!(summaries.contains("\"fields\""), "{summaries}");
+    let summaries = opens_with_version(&summaries, "ir");
+    let mut docs = vec![
+        ir, wallet, keys, decimals, lease, provider, jobs, blocks, summaries,
+    ];
     docs.extend(precise);
     docs.extend(counted);
     same_shape("ir", &docs);

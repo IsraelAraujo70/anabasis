@@ -91,7 +91,7 @@ fn process(id: &str, line: u32, body: Vec<Value>) -> Value {
 /// refund add up to at most its amount.
 fn refunds(keys: Value, processes: Vec<Value>) -> Ir {
     let value = json!({
-        "ir": 15,
+        "ir": 16,
         "entities": [
             {"name": "Refund", "status": null, "states": [], "default": null, "terminal": [],
              "generated": ["id"], "fields": [{"name": "amount", "at": "prisma/schema.prisma:5:3"}]},
@@ -275,7 +275,7 @@ fn a_skip_on_a_key_the_model_does_not_count_may_insert_nothing() {
 #[test]
 fn a_create_that_may_skip_may_count_in_no_counter() {
     let value = json!({
-        "ir": 15,
+        "ir": 16,
         "entities": [
             {"name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:20:3"},
              "default": "PENDING", "terminal": ["SHIPPED"], "generated": ["id"],

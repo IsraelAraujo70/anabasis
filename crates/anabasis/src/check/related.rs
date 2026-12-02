@@ -316,12 +316,15 @@ impl Lowerer<'_, '_> {
                 // A lock on a related row: the model holds no such row. Left
                 // out, which only adds interleavings.
             }
-            Op::Havoc { entity, at, via } if mine(entity) => {
+            Op::Havoc {
+                entity, at, via, ..
+            } if mine(entity) => {
                 // Code the extractor cannot follow may make any number of
                 // related rows: any value of the numbers, which only a havoc
                 // of the parent row covers.
                 out.push(Op::Havoc {
                     entity: self.parent.name.clone(),
+                    fields: None,
                     at: at.clone(),
                     via: via.clone(),
                 });
@@ -781,6 +784,7 @@ impl Lowerer<'_, '_> {
             // follow, for the parent row.
             out.push(Op::Havoc {
                 entity: self.parent.name.clone(),
+                fields: None,
                 at: at.clone(),
                 via: via.to_vec(),
             });

@@ -1,0 +1,36 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum AcctStatus {
+  OPEN
+  SHUT
+}
+
+enum CardStatus {
+  ACTIVE
+  BLOCKED
+}
+
+model Acct {
+  id     String     @id @default(uuid())
+  status AcctStatus @default(OPEN)
+  bal    Int        @default(0)
+  note   String?
+}
+
+model Card {
+  id     String     @id @default(uuid())
+  status CardStatus @default(ACTIVE)
+}
+
+model Audit {
+  id     String @id @default(uuid())
+  acctId String
+  text   String
+}

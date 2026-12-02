@@ -733,8 +733,13 @@ impl Render<'_> {
                 at: site.at.clone(),
                 via: site.via.clone(),
             },
-            IOp::Havoc { entity, site } => Op::Havoc {
+            IOp::Havoc {
+                entity,
+                fields,
+                site,
+            } => Op::Havoc {
                 entity: ent(entity),
+                fields: fields.clone(),
                 at: site.at.clone(),
                 via: site.via.clone(),
             },
@@ -1087,6 +1092,7 @@ mod tests {
                 },
                 IOp::Havoc {
                     entity: 0,
+                    fields: None,
                     site: site(),
                 },
             ],
