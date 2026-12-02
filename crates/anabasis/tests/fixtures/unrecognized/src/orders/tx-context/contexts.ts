@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { replaced } from '@acme/decorators';
 
 /** The shape modeled (#121): a static store, a helper, nothing else. */
 export class GoodContext {
@@ -48,5 +49,15 @@ export class AsyncHelperContext {
 
   static async current(): Promise<object | undefined> {
     return AsyncHelperContext.storage.getStore();
+  }
+}
+
+/** A decorator on the helper may replace it with code that enters the store. */
+export class DecoratedContext {
+  static readonly storage = new AsyncLocalStorage<object>();
+
+  @replaced()
+  static current(): object | undefined {
+    return DecoratedContext.storage.getStore();
   }
 }

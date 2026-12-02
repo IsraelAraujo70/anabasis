@@ -5,6 +5,7 @@ import { AmbientDb } from './ambient.controller.js';
 import {
   AsyncHelperContext,
   BaseContext,
+  DecoratedContext,
   GoodContext,
   LeakyContext,
   NamespacedContext,
@@ -41,6 +42,11 @@ function runAsyncHelper<T>(work: () => Promise<T>): Promise<T> {
 function runNamespaced<T>(work: () => Promise<T>): Promise<T> {
   if (NamespacedContext.current()) return work();
   return base.$transaction((tx) => NamespacedContext.storage.run(tx, work));
+}
+
+function runDecorated<T>(work: () => Promise<T>): Promise<T> {
+  if (DecoratedContext.current()) return work();
+  return base.$transaction((tx) => DecoratedContext.storage.run(tx, work));
 }
 
 /** Ambient wrappers whose store is a static field of a helper class (#121). */
@@ -86,6 +92,13 @@ export class StaticStoreController {
   @Post(':id/namespaced')
   namespaced(@Param('id') id: string) {
     return runNamespaced(async () => { // uncovered: any
+      await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    });
+  }
+
+  @Post(':id/decorated')
+  decorated(@Param('id') id: string) {
+    return runDecorated(async () => { // uncovered: any
       await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
     });
   }

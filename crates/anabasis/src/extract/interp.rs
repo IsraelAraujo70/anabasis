@@ -4394,7 +4394,9 @@ fn helper_field(
     semantic: &oxc_semantic::Semantic<'_>,
     class: SymbolId,
 ) -> Option<String> {
+    // A decorator may replace the method with anything.
     if !m.r#static
+        || !m.decorators.is_empty()
         || m.kind != MethodDefinitionKind::Method
         || m.value.r#async
         || m.value.generator
