@@ -132,14 +132,17 @@ fn start(via: &str) -> Value {
 }
 
 /// A callee that may be `undefined` (a factory of functions with no
-/// `default`): the arguments run, then the call throws.
+/// `default`): the arguments run, then the call throws. The throw is the
+/// run's last step outside a transaction, so it is pruned like any such
+/// throw; what stays is that `start` ran. (The runners close over an
+/// argument of the factory, which the closure no longer names: `"?"`.)
 #[test]
 fn a_nullish_callee_throws_after_its_arguments_run() {
     let call = "src/jobs.controller.ts:47:11";
     let started = start("src/jobs.controller.ts:47:21");
     let runner = |to: &str, worker: &str, line: u32| {
         json!({
-            "op": "write", "entity": "Job", "row": {"id": "id"}, "where": {"in": ["RUNNING"]},
+            "op": "write", "entity": "Job", "row": {"id": "?"}, "where": {"in": ["RUNNING"]},
             "to": to, "on_no_match": "noop", "at": worker,
             "via": ["src/jobs.controller.ts:46:17", format!("src/jobs.controller.ts:{line}:39")]
         })
@@ -152,7 +155,7 @@ fn a_nullish_callee_throws_after_its_arguments_run() {
             vec![alternatives(
                 call,
                 vec![started.clone(), runner("FAILED", FAIL_WORKER, 66)],
-                vec![started, json!({"op": "throw", "at": call})],
+                vec![started],
             )],
         )])
     );
@@ -160,30 +163,32 @@ fn a_nullish_callee_throws_after_its_arguments_run() {
 
 /// A method call on a key the table lacks: when the key finds a built-in
 /// function, its arguments run before the call of the method it lacks
-/// throws; when it finds nothing, reading the method throws first.
+/// throws; when it finds nothing, reading the method throws first. (The
+/// strategies get `start`'s result as the id: `"?"`; the final throw is
+/// pruned as above.)
 #[test]
 fn a_method_call_on_a_missing_key_may_run_its_arguments_then_throws() {
     let lookup = "src/jobs.controller.ts:52:22";
     let call = "src/jobs.controller.ts:53:11";
     let started = start("src/jobs.controller.ts:53:46");
+    let finish_any = |to: &str, at: &str| {
+        json!({
+            "op": "write", "entity": "Job", "row": {"id": "?"}, "where": {"in": ["RUNNING"]},
+            "to": to, "on_no_match": "noop", "at": at, "via": [call]
+        })
+    };
     assert_eq!(
         body("missing"),
         json!([alternatives(
             lookup,
-            vec![
-                started.clone(),
-                finish("DONE", "src/finishers.ts:5:12", call)
-            ],
+            vec![started.clone(), finish_any("DONE", "src/finishers.ts:5:12")],
             vec![alternatives(
                 lookup,
                 vec![
                     started.clone(),
-                    finish("FAILED", "src/finishers.ts:11:12", call)
+                    finish_any("FAILED", "src/finishers.ts:11:12")
                 ],
-                vec![
-                    json!({"op": "if", "cond": "opaque", "at": call, "then": [started]}),
-                    json!({"op": "throw", "at": call}),
-                ],
+                vec![json!({"op": "if", "cond": "opaque", "at": call, "then": [started]})],
             )],
         )])
     );

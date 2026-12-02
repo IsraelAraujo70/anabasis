@@ -110,9 +110,14 @@ fn a_void_call_is_the_write_summary_of_its_method() {
             BTreeSet::from([of("Acct", Some(&["bal", "status"]))]),
             true,
         ),
-        // A receiver chosen at run time (`a ? x : y`): what a `void` was
-        // before, every entity, never one alternative's writes alone.
-        ("one-of", every(), true),
+        // A receiver chosen at run time (`a ? x : y`) between two services
+        // the code names: the union of both summaries (#66), never one
+        // alternative's writes alone.
+        (
+            "one-of",
+            BTreeSet::from([of("Acct", Some(&["bal", "status"]))]),
+            true,
+        ),
         // A function whose `.bind` fixes a service that writes, a class with a static
         // method that writes: arguments the database is reached through.
         ("bound", every(), true),
