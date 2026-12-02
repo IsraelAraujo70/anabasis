@@ -9,7 +9,7 @@
 //!
 //! | Kind | Question | Trait | v1 |
 //! |---|---|---|---|
-//! | framework | where are the entry points, what starts each one, and which providers the container injects for a token | [`Framework`] | [`nestjs`], [`generic`] |
+//! | framework | where are the entry points, what starts each one, and which providers the container injects for a token | [`Framework`] | [`framework`], [`generic`] |
 //! | data access | which records and fields exist, which values are its client, and what each call reads, writes, locks or opens | [`DataAccess`] | [`table`], with Prisma's table |
 //! | database | what a statement, an isolation level and a lock mean under concurrency | [`Database`] | [`postgres`] |
 //!
@@ -19,8 +19,8 @@
 
 #[cfg(test)]
 mod fakes;
+pub mod framework;
 pub mod generic;
-pub mod nestjs;
 pub mod postgres;
 pub mod prisma;
 pub mod table;

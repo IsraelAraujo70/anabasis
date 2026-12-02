@@ -11,7 +11,7 @@ use oxc_ast::ast::{CallExpression, Expression};
 use oxc_span::Span;
 use serde_json::{Value as Json, json};
 
-use crate::adapter::nestjs::NestJs;
+use crate::adapter::framework::NestJs;
 use crate::adapter::table::TableAccess;
 use crate::adapter::{
     CallShape, DataAccess, Decorator, Framework, ModuleDecl, ModuleGraph, Provide, Providers,

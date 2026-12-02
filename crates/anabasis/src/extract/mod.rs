@@ -35,8 +35,8 @@ use oxc_ast::ast::{
 use oxc_semantic::SymbolId;
 use oxc_span::{GetSpan, Span};
 
+use crate::adapter::framework::NestJs;
 use crate::adapter::generic::Generic;
-use crate::adapter::nestjs::NestJs;
 use crate::adapter::{self, Framework};
 use crate::check::report::CallCounts;
 use crate::config::EntryPointMode;
