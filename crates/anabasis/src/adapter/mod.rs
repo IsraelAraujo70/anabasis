@@ -17,13 +17,13 @@
 //! `havoc` or an `uncovered` entry, never nothing, and a meaning it maps to
 //! must allow at least every behaviour of the real stack.
 
-#[cfg(test)]
-mod fakes;
 pub mod framework;
 pub mod generic;
 pub mod postgres;
 pub mod prisma;
 pub mod table;
+#[cfg(test)]
+mod tests;
 
 use oxc_ast::ast::{Argument, CallExpression, Expression};
 use oxc_span::Span;
