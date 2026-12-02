@@ -27,22 +27,28 @@ use oxc_ast::ast::{Argument, ArrayExpressionElement, Expression, ObjectPropertyK
 use oxc_span::GetSpan;
 
 use super::{
-    Decorator, Framework, Injection, Module, ModuleDecl, ModuleGraph, Provide, ProvideDecl,
-    ProviderDecl, Providers, Token,
+    Decorator, Injection, Module, ModuleDecl, ModuleGraph, Provide, ProvideDecl, ProviderDecl,
+    Providers, Token,
 };
+use crate::config::EntryPointMode;
 use crate::ir::Trigger;
 
-#[derive(Debug)]
-pub struct NestJs {
+#[derive(Debug, Clone, Copy)]
+pub struct Framework {
     /// Some file sets up a Kafka microservice: message patterns are topics.
     kafka: bool,
+    /// `[entry_points] mode = "generic"`: exported functions and methods of
+    /// exported classes that reach the database are entry points too.
+    generic: bool,
 }
 
-impl NestJs {
-    /// The adapter for a project whose sources are `texts`.
-    pub fn new<'t>(mut texts: impl Iterator<Item = &'t str>) -> NestJs {
-        NestJs {
+impl Framework {
+    /// The framework layer for a project whose sources are `texts`, with
+    /// generic entry points enabled when `mode` is [`EntryPointMode::Generic`].
+    pub fn new<'t>(mut texts: impl Iterator<Item = &'t str>, mode: EntryPointMode) -> Framework {
+        Framework {
             kafka: texts.any(|t| t.contains("Transport.KAFKA")),
+            generic: mode == EntryPointMode::Generic,
         }
     }
 }
@@ -77,8 +83,15 @@ fn find<'d, 'a>(
         .find(|d| packages.contains(&d.package.as_str()) && d.name == name)
 }
 
-impl Framework for NestJs {
-    fn trigger(&self, class: &[Decorator], name: &str, method: &[Decorator]) -> Option<Trigger> {
+impl Framework {
+    /// The trigger of `method` (named `name`) in a class with the decorators
+    /// `class`, or `None` when it is not an entry point.
+    pub fn trigger(
+        &self,
+        class: &[Decorator],
+        name: &str,
+        method: &[Decorator],
+    ) -> Option<Trigger> {
         let controller =
             find(class, &["@nestjs/common"], "Controller").map(|d| route_prefix(d.args));
         for dec in method {
@@ -139,15 +152,31 @@ impl Framework for NestJs {
         }
     }
 
-    fn lifecycle_hooks(&self) -> &'static [&'static str] {
+    /// The trigger of an exported function, or of a method of an exported
+    /// class, that reaches the database and that [`Framework::trigger`]
+    /// does not recognize; `None` when such code is no entry point of its
+    /// own (it runs only inside the entry points that call it).
+    pub fn exported_trigger(&self) -> Option<Trigger> {
+        self.generic.then_some(Trigger::Exported)
+    }
+
+    /// Undecorated methods the framework calls by name (lifecycle hooks):
+    /// code that runs without being an entry point.
+    pub fn lifecycle_hooks(&self) -> &'static [&'static str] {
         &LIFECYCLE
     }
 
-    fn entry_points(&self) -> &'static str {
-        "controller route, Kafka or BullMQ handler, cron"
+    /// The entry points it recognizes, in words, for `uncovered` entries.
+    pub fn entry_points(&self) -> &'static str {
+        if self.generic {
+            "every exported function or method of an exported class that reaches the database, and what the framework adapter recognizes"
+        } else {
+            "controller route, Kafka or BullMQ handler, cron"
+        }
     }
 
-    fn module<'a>(&self, class: &[Decorator<'a>]) -> Option<ModuleDecl<'a>> {
+    /// The module a class with these decorators declares, if it is one.
+    pub fn module<'a>(&self, class: &[Decorator<'a>]) -> Option<ModuleDecl<'a>> {
         let dec = find(class, &["@nestjs/common"], "Module")?;
         let mut decl = ModuleDecl {
             providers: Vec::new(),
@@ -234,7 +263,11 @@ impl Framework for NestJs {
         Some(decl)
     }
 
-    fn injection_token<'a>(&self, decorators: &[Decorator<'a>]) -> Option<Injection<'a>> {
+    /// How a constructor parameter or field with these decorators is
+    /// injected, when a decorator says (`@Inject(TOKEN)`, `@Inject()`);
+    /// `None` when none does (a constructor parameter is then injected by
+    /// its type, a field not at all).
+    pub fn injection_token<'a>(&self, decorators: &[Decorator<'a>]) -> Option<Injection<'a>> {
         let Some(inject) = find(decorators, &["@nestjs/common"], "Inject") else {
             // Decorators that change how, not what, is injected; any other
             // (`@InjectRepository`, a project's own) may name a token.
@@ -250,11 +283,17 @@ impl Framework for NestJs {
         })
     }
 
-    fn is_metadata_decorator(&self, package: &str, name: &str) -> bool {
+    /// Whether `name`, imported from `package`, is a decorator the container
+    /// reads its graph from (NestJS: `Module`, `Inject`): used other than
+    /// directly as a decorator, it writes metadata the graph does not see.
+    pub fn is_metadata_decorator(&self, package: &str, name: &str) -> bool {
         package == "@nestjs/common" && matches!(name, "Module" | "Inject" | "Global")
     }
 
-    fn writes_container_metadata(&self, package: &str, name: &str, key: Option<&str>) -> bool {
+    /// Whether a call of `name` imported from `package`, with metadata key
+    /// `key` (`None` when not a literal), may write what the container reads
+    /// (NestJS: `SetMetadata('exports', ...)`).
+    pub fn writes_container_metadata(&self, package: &str, name: &str, key: Option<&str>) -> bool {
         if package != "@nestjs/common" || name != "SetMetadata" {
             return false;
         }
@@ -266,11 +305,16 @@ impl Framework for NestJs {
         }
     }
 
-    fn is_lazy_reference(&self, name: &str) -> bool {
+    /// Whether a call of `name` is the framework's lazy reference to a class
+    /// (NestJS: `forwardRef(() => X)`), which its metadata reads through.
+    pub fn is_lazy_reference(&self, name: &str) -> bool {
         name == "forwardRef"
     }
 
-    fn may_declare_module(&self, args: &[Argument<'_>]) -> bool {
+    /// Whether a class decorator with these arguments, which the adapter did
+    /// not read as a module, may still declare one (an alias or re-export of
+    /// the module decorator): then the graph may miss its bindings.
+    pub fn may_declare_module(&self, args: &[Argument<'_>]) -> bool {
         let Some(Argument::ObjectExpression(meta)) = args.first() else {
             return false;
         };
@@ -285,7 +329,9 @@ impl Framework for NestJs {
         })
     }
 
-    fn providers<'a>(
+    /// What the container injects for `token` into an instance of the class
+    /// `into` (its declaration), given the project's modules.
+    pub fn providers<'a>(
         &self,
         graph: &ModuleGraph<'a>,
         token: &Token,
@@ -635,8 +681,11 @@ mod tests {
         }
     }
 
-    fn nest() -> NestJs {
-        NestJs { kafka: false }
+    fn nest() -> Framework {
+        Framework {
+            kafka: false,
+            generic: false,
+        }
     }
 
     #[test]

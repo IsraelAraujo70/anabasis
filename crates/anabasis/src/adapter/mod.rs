@@ -4,21 +4,19 @@
 //!
 //! The core (`crate::ir`, `crate::check`, the model side of
 //! `crate::conform`, and the interpreter in `crate::extract`) knows no
-//! framework, ORM or database. Each kind of adapter answers one question,
-//! behind a trait of its own:
+//! framework, ORM or database.
 //!
-//! | Kind | Question | Trait | v1 |
-//! |---|---|---|---|
-//! | framework | where are the entry points, what starts each one, and which providers the container injects for a token | [`Framework`] | [`framework`], [`generic`] |
-//! | data access | which records and fields exist, which values are its client, and what each call reads, writes, locks or opens | [`DataAccess`] | [`table`], with Prisma's table |
-//! | database | what a statement, an isolation level and a lock mean under concurrency | [`Database`] | [`postgres`] |
+//! | Kind | Question | In the code |
+//! |---|---|---|
+//! | framework | where are the entry points, what starts each one, and which providers the container injects for a token | [`Framework`] ([`framework`]) |
+//! | data access | which records and fields exist, which values are its client, and what each call reads, writes, locks or opens | [`DataAccess`] ([`table`], with Prisma's table) |
+//! | database | what a statement, an isolation level and a lock mean under concurrency | [`Database`] ([`postgres`]) |
 //!
 //! An adapter must keep the contract: what it cannot translate becomes
 //! `havoc` or an `uncovered` entry, never nothing, and a meaning it maps to
 //! must allow at least every behaviour of the real stack.
 
 pub mod framework;
-pub mod generic;
 pub mod postgres;
 pub mod prisma;
 pub mod table;
@@ -30,8 +28,9 @@ use oxc_span::Span;
 
 use crate::extract::Extractor;
 use crate::extract::value::{Handle, Value};
-use crate::ir::{Isolation, Trigger};
+use crate::ir::Isolation;
 use crate::project::FileId;
+pub use framework::Framework;
 pub use prisma::schema::{Pos, Schema};
 
 /// A database: the concurrency semantics behind the IR's statements,
@@ -108,65 +107,6 @@ pub struct Decorator<'a> {
     pub args: &'a [Argument<'a>],
     /// The text of the file it is in (spans index into it).
     pub source: &'a str,
-}
-
-/// A framework: which methods are entry points, and what starts them.
-pub trait Framework {
-    /// The trigger of `method` (named `name`) in a class with the decorators
-    /// `class`, or `None` when it is not an entry point.
-    fn trigger(&self, class: &[Decorator], name: &str, method: &[Decorator]) -> Option<Trigger>;
-
-    /// The trigger of an exported function, or of a method of an exported
-    /// class, that reaches the database and that [`Framework::trigger`]
-    /// does not recognize; `None` when such code is no entry point of its
-    /// own (it runs only inside the entry points that call it).
-    fn exported_trigger(&self) -> Option<Trigger> {
-        None
-    }
-
-    /// Undecorated methods the framework calls by name (lifecycle hooks):
-    /// code that runs without being an entry point.
-    fn lifecycle_hooks(&self) -> &'static [&'static str];
-
-    /// The entry points it recognizes, in words, for `uncovered` entries.
-    fn entry_points(&self) -> &'static str;
-
-    /// The module a class with these decorators declares, if it is one.
-    fn module<'a>(&self, class: &[Decorator<'a>]) -> Option<ModuleDecl<'a>>;
-
-    /// How a constructor parameter or field with these decorators is
-    /// injected, when a decorator says (`@Inject(TOKEN)`, `@Inject()`);
-    /// `None` when none does (a constructor parameter is then injected by
-    /// its type, a field not at all).
-    fn injection_token<'a>(&self, decorators: &[Decorator<'a>]) -> Option<Injection<'a>>;
-
-    /// Whether a class decorator with these arguments, which the adapter did
-    /// not read as a module, may still declare one (an alias or re-export of
-    /// the module decorator): then the graph may miss its bindings.
-    fn may_declare_module(&self, args: &[Argument<'_>]) -> bool;
-
-    /// Whether `name`, imported from `package`, is a decorator the container
-    /// reads its graph from (NestJS: `Module`, `Inject`): used other than
-    /// directly as a decorator, it writes metadata the graph does not see.
-    fn is_metadata_decorator(&self, package: &str, name: &str) -> bool;
-
-    /// Whether a call of `name` imported from `package`, with metadata key
-    /// `key` (`None` when not a literal), may write what the container reads
-    /// (NestJS: `SetMetadata('exports', ...)`).
-    fn writes_container_metadata(&self, package: &str, name: &str, key: Option<&str>) -> bool;
-
-    /// Whether a call of `name` is the framework's lazy reference to a class
-    /// (NestJS: `forwardRef(() => X)`), which its metadata reads through.
-    fn is_lazy_reference(&self, name: &str) -> bool;
-
-    /// What the container injects for `token` into an instance of the class
-    /// `into` (its declaration), given the project's modules.
-    fn providers<'a>(
-        &self,
-        graph: &ModuleGraph<'a>,
-        token: &Token,
-        into: Option<&Token>,
-    ) -> Providers<'a>;
 }
 
 /// A data-access library: which values are its client and its model

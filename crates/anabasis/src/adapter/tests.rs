@@ -11,16 +11,12 @@ use oxc_ast::ast::{CallExpression, Expression};
 use oxc_span::Span;
 use serde_json::{Value as Json, json};
 
-use crate::adapter::framework::NestJs;
 use crate::adapter::table::TableAccess;
-use crate::adapter::{
-    CallShape, DataAccess, Decorator, Framework, ModuleDecl, ModuleGraph, Provide, Providers,
-    Schema, Token,
-};
+use crate::adapter::{CallShape, DataAccess, Schema};
 use crate::extract::ops::{IOp, IRow};
 use crate::extract::value::{Handle, Value, name_of};
-use crate::extract::{BindKind, Extractor, extract_with, top_level_classes};
-use crate::ir::{OnNoMatch, To, Trigger, Where};
+use crate::extract::{BindKind, Extractor, extract};
+use crate::ir::{OnNoMatch, To, Where};
 use crate::project::Project;
 
 const SCHEMA: &str = r#"datasource db {
@@ -67,18 +63,14 @@ impl Drop for Dir {
 }
 
 /// The process bodies of the IR, by process id, as JSON.
-fn bodies(project: &Project<'_>, framework: Box<dyn Framework>) -> Json {
+fn bodies(project: &Project<'_>) -> Json {
     let promises = crate::promises::read(project).expect("promises");
-    let ir = extract_with(project, &promises, framework).expect("extract");
+    let (ir, _) = extract(project, &promises).expect("extract");
     let mut out = serde_json::Map::new();
     for p in ir.processes {
         out.insert(p.id, serde_json::to_value(&p.body).expect("json"));
     }
     Json::Object(out)
-}
-
-fn nest(project: &Project<'_>) -> Box<dyn Framework> {
-    Box::new(NestJs::new(project.files.iter().map(|f| f.text)))
 }
 
 /// A data-access library unlike Prisma: `new StoreClient()`, injected, with
@@ -247,7 +239,7 @@ fn the_interpreter_runs_the_calls_of_the_data_access_adapter_it_is_given() {
     let mut project = Project::load(&allocator, dir.path()).expect("load");
 
     // Prisma: its update is a write; the other library's call is unknown.
-    let prisma = bodies(&project, nest(&project));
+    let prisma = bodies(&project);
     assert_eq!(
         write_to(&prisma["OrdersController.archive"]),
         Some("ARCHIVED"),
@@ -258,7 +250,7 @@ fn the_interpreter_runs_the_calls_of_the_data_access_adapter_it_is_given() {
     // The fake: the other way round. Nothing in the interpreter knows
     // Prisma's `update` once its adapter is not the one in place.
     project.data = &STORE;
-    let store = bodies(&project, nest(&project));
+    let store = bodies(&project);
     assert_eq!(
         write_to(&store["OrdersController.cancel"]),
         Some("CANCELLED"),
@@ -441,7 +433,7 @@ fn a_library_is_its_table_and_needs_no_code() {
     let mut store_project = Project::load(&allocator, store_dir.path()).expect("load");
 
     // Under Prisma's table, the datastore backend makes no data access.
-    let unknown = bodies(&store_project, nest(&store_project));
+    let unknown = bodies(&store_project);
     let mut kinds = Vec::new();
     op_kinds(&unknown, &mut kinds);
     assert!(kinds.is_empty(), "{unknown:#}");
@@ -449,8 +441,8 @@ fn a_library_is_its_table_and_needs_no_code() {
     // Under its own table, the IR is exactly the Prisma backend's, op for op
     // and position for position.
     store_project.data = datastore;
-    let prisma = bodies(&prisma_project, nest(&prisma_project));
-    let store = bodies(&store_project, nest(&store_project));
+    let prisma = bodies(&prisma_project);
+    let store = bodies(&store_project);
     assert_eq!(store, prisma);
 
     // ... and that IR has every kind of op the backend makes (the count
@@ -477,67 +469,6 @@ fn a_library_is_its_table_and_needs_no_code() {
     assert_eq!(tx["isolation"], "serializable", "{tx:#}");
     assert_eq!(tx["body"][0]["on_no_match"], "throw", "{tx:#}");
     assert_eq!(tx["body"][2]["where"]["same_as"], "order", "{tx:#}");
-}
-
-/// A framework unlike NestJS: every method called `run` is a cron, and the
-/// container injects both implementations of the abstract `Repo`.
-struct Container {
-    repo: Token,
-    implementations: Vec<Token>,
-}
-
-impl Framework for Container {
-    fn trigger(&self, _: &[Decorator], name: &str, _: &[Decorator]) -> Option<Trigger> {
-        (name == "run").then(|| Trigger::Cron {
-            schedule: "always".into(),
-        })
-    }
-    fn lifecycle_hooks(&self) -> &'static [&'static str] {
-        &[]
-    }
-    fn entry_points(&self) -> &'static str {
-        "run"
-    }
-    fn may_declare_module(&self, _: &[oxc_ast::ast::Argument<'_>]) -> bool {
-        false
-    }
-    fn is_metadata_decorator(&self, _: &str, _: &str) -> bool {
-        false
-    }
-    fn writes_container_metadata(&self, _: &str, _: &str, _: Option<&str>) -> bool {
-        false
-    }
-    fn is_lazy_reference(&self, _: &str) -> bool {
-        false
-    }
-    fn module<'a>(&self, _: &[Decorator<'a>]) -> Option<ModuleDecl<'a>> {
-        None
-    }
-    fn injection_token<'a>(&self, _: &[Decorator<'a>]) -> Option<crate::adapter::Injection<'a>> {
-        None
-    }
-    fn providers<'a>(
-        &self,
-        _: &ModuleGraph<'a>,
-        token: &Token,
-        _: Option<&Token>,
-    ) -> Providers<'a> {
-        if *token != self.repo || self.implementations.is_empty() {
-            return Providers::Unknown;
-        }
-        Providers::Set(
-            self.implementations
-                .iter()
-                .map(|t| match t {
-                    Token::Class { file, symbol } => Provide::Class {
-                        file: *file,
-                        symbol: *symbol,
-                    },
-                    _ => Provide::Unknown,
-                })
-                .collect(),
-        )
-    }
 }
 
 const REPOS: &str = r#"import { PrismaClient } from '@prisma/client';
@@ -575,35 +506,38 @@ export class Sweeper {
 }
 "#;
 
-fn class_token(project: &Project<'_>, name: &str) -> Token {
-    for file in 0..project.files.len() {
-        for class in top_level_classes(project, file) {
-            if let Some(id) = &class.id
-                && id.name == name
-            {
-                return Token::Class {
-                    file,
-                    symbol: id.symbol_id.get().expect("a symbol"),
-                };
-            }
-        }
-    }
-    panic!("no class {name}")
+fn cron_repos() -> String {
+    REPOS
+        .replace("async run", "@Cron('* * * * *')\n  async run")
+        .replace(
+            "import { PrismaClient } from '@prisma/client';",
+            "import { PrismaClient } from '@prisma/client';\nimport { Cron } from '@nestjs/schedule';",
+        )
 }
 
+const TWO_PROVIDERS: &str = r#"import { Module } from '@nestjs/common';
+import { ArchivingRepo, CancellingRepo, Repo, Sweeper } from './repos.js';
+
+@Module({
+  providers: [
+    Sweeper,
+    { provide: Repo, useClass: CancellingRepo },
+    { provide: Repo, useClass: ArchivingRepo },
+  ],
+})
+export class SweepModule {}
+"#;
+
 #[test]
-fn a_set_of_providers_from_the_framework_adapter_runs_as_alternatives() {
-    let dir = Dir::new("framework", &[("src/repos.ts", REPOS)]);
+fn a_set_of_providers_from_the_container_runs_as_alternatives() {
+    let repos = cron_repos();
+    let dir = Dir::new(
+        "framework",
+        &[("src/repos.ts", &repos), ("src/modules.ts", TWO_PROVIDERS)],
+    );
     let allocator = Allocator::default();
     let project = Project::load(&allocator, dir.path()).expect("load");
-    let container = Container {
-        repo: class_token(&project, "Repo"),
-        implementations: vec![
-            class_token(&project, "CancellingRepo"),
-            class_token(&project, "ArchivingRepo"),
-        ],
-    };
-    let ir = bodies(&project, Box::new(container));
+    let ir = bodies(&project);
     let body = &ir["Sweeper.run"];
     let [alternative] = body.as_array().expect("ops").as_slice() else {
         panic!("one choice expected: {body:#}");
@@ -620,17 +554,16 @@ fn a_set_of_providers_from_the_framework_adapter_runs_as_alternatives() {
     // call through the abstract class.
     assert_eq!(
         alternative["then"][0]["via"],
-        json!(["src/repos.ts:31:11"]),
+        json!(["src/repos.ts:33:11"]),
         "{body:#}"
     );
 
-    // A container that cannot say leaves the abstract class to its type:
-    // a dependency the extractor cannot resolve, as before.
-    let unsure = Container {
-        repo: class_token(&project, "Repo"),
-        implementations: Vec::new(),
-    };
-    let ir = bodies(&project, Box::new(unsure));
+    // A container that cannot say (no module holds Sweeper) leaves the
+    // abstract class to its type: a dependency the extractor cannot resolve.
+    let dir = Dir::new("framework-unsure", &[("src/repos.ts", &repos)]);
+    let allocator = Allocator::default();
+    let project = Project::load(&allocator, dir.path()).expect("load");
+    let ir = bodies(&project);
     let ops = ir["Sweeper.run"].as_array().expect("ops");
     assert!(
         !ops.is_empty() && ops.iter().all(|op| op["op"] == "havoc"),
@@ -657,14 +590,11 @@ export class ArchiveModule {}
 fn nestjs_gives_a_class_the_providers_of_its_own_module() {
     let dir = Dir::new(
         "nest-modules",
-        &[("src/repos.ts", &REPOS.replace("async run", "@Cron('* * * * *')\n  async run").replace(
-            "import { PrismaClient } from '@prisma/client';",
-            "import { PrismaClient } from '@prisma/client';\nimport { Cron } from '@nestjs/schedule';",
-        )), ("src/modules.ts", MODULES)],
+        &[("src/repos.ts", &cron_repos()), ("src/modules.ts", MODULES)],
     );
     let allocator = Allocator::default();
     let project = Project::load(&allocator, dir.path()).expect("load");
-    let ir = bodies(&project, nest(&project));
+    let ir = bodies(&project);
     // Sweeper is in SweepModule, which binds Repo to CancellingRepo; the
     // binding in ArchiveModule, which SweepModule does not import, is not
     // its own.
@@ -691,7 +621,7 @@ fn process_with(name: &str, app: &str, more: &[(&str, &str)], process: &str) -> 
     let dir = Dir::new(name, &files);
     let allocator = Allocator::default();
     let project = Project::load(&allocator, dir.path()).expect("load");
-    let ir = bodies(&project, nest(&project));
+    let ir = bodies(&project);
     ir[process].clone()
 }
 
@@ -1090,7 +1020,7 @@ export class AppModule {}
     let allocator = Allocator::default();
     let project = Project::load(&allocator, dir.path()).expect("load");
     let promises = crate::promises::read(&project).expect("promises");
-    let ir = extract_with(&project, &promises, nest(&project)).expect("extract");
+    let (ir, _) = extract(&project, &promises).expect("extract");
     assert!(
         ir.uncovered.iter().any(|u| u.why.contains("Base.expire")),
         "{:#?}",
@@ -1108,7 +1038,7 @@ fn uncovered_of(name: &str, app: &str) -> Vec<String> {
     let allocator = Allocator::default();
     let project = Project::load(&allocator, dir.path()).expect("load");
     let promises = crate::promises::read(&project).expect("promises");
-    let ir = extract_with(&project, &promises, nest(&project)).expect("extract");
+    let (ir, _) = extract(&project, &promises).expect("extract");
     ir.uncovered.into_iter().map(|u| u.why).collect()
 }
 
@@ -1315,7 +1245,7 @@ fn a_configured_ambient_client_stays_ambient_whatever_the_module_binds() {
     let ir = |dir: &Path| {
         let allocator = Allocator::default();
         let project = Project::load(&allocator, dir).expect("load");
-        serde_json::to_string(&bodies(&project, nest(&project))).expect("json")
+        serde_json::to_string(&bodies(&project)).expect("json")
     };
     let factory = ir(dir.path());
     fs::write(&module, bound).expect("write");
@@ -1406,7 +1336,7 @@ fn an_inherited_handler_that_is_a_counted_call_is_reported() {
     let allocator = Allocator::default();
     let project = Project::load(&allocator, dir.path()).expect("load");
     let promises = crate::promises::read(&project).expect("promises");
-    let ir = extract_with(&project, &promises, nest(&project)).expect("extract");
+    let (ir, _) = extract(&project, &promises).expect("extract");
     assert!(
         ir.uncovered
             .iter()
