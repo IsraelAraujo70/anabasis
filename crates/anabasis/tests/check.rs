@@ -331,6 +331,42 @@ fn tlc_agrees_with_everystate_on_every_corpus_project() {
     }
 }
 
+/// `--out` relative to where the command runs: the checker reads the
+/// modules from there.
+#[test]
+fn the_cli_checks_with_a_relative_out_directory() {
+    let project = cases_dir().join("02-order-ship-cancel/buggy");
+    let cwd = std::env::temp_dir().join(format!("anabasis-relative-out-{}", std::process::id()));
+    fs::create_dir_all(&cwd).expect("a directory");
+    let out = Command::new(env!("CARGO_BIN_EXE_anabasis"))
+        .current_dir(&cwd)
+        .arg("check")
+        .arg(&project)
+        .args(["--out", "models"])
+        .output()
+        .expect("the binary runs");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("terminal-is-final         violated"),
+        "{text}"
+    );
+    let kept = fs::read_dir(cwd.join("models"))
+        .expect("the models are kept")
+        .filter(|e| {
+            e.as_ref()
+                .is_ok_and(|e| e.path().extension().is_some_and(|x| x == "tla"))
+        })
+        .count();
+    assert!(kept > 0);
+    let _ = fs::remove_dir_all(&cwd);
+}
+
 #[test]
 fn the_cli_checks_a_project_and_exits_by_verdict() {
     let bin = env!("CARGO_BIN_EXE_anabasis");

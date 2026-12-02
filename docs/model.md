@@ -1297,6 +1297,8 @@ summary has the time.
 | after #91, GitHub runner | 29.2 s and 35.5 s (one run on each of two pushes) | 168 | `ubuntu-latest`, 4 vCPU |
 | before #91, Boat sandbox on 4 CPUs (`taskset`) | median 54.8 s (5 runs: 53.6 to 55.6) | 368 | 8 vCPU, load 1 to 3 |
 | after #91, same sandbox, runs interleaved with the line above | median 14.7 s (5 runs: 14.4 to 15.4) | 168 | 8 vCPU, load 1 to 3 |
+| before #134 (everystate 0.4.4 binary through npm), Boat sandbox on 4 CPUs (`taskset`) | median 23.9 s (5 runs: 22.7 to 30.3) | 168 | 8 vCPU, load 3 to 11 (shared) |
+| after #134 (everystate in the process), runs interleaved with the line above | median 21.6 s (5 runs: 18.6 to 22.6) | 168 | 8 vCPU, load 3 to 11 (shared) |
 
 Every run gives the planted verdicts (the job fails otherwise). Before
 #91 the check runs on one core (CPU 97%) and its time is the sum of its
@@ -1310,6 +1312,21 @@ cores (49.6 s / 4 = 12.4 s), so 14.7 s is 3.7 times faster, under the
 49.6 s): one run per model instead of one per event. On the GitHub runner
 those four models take about 26 s each when they run together, against 10 s
 in the sandbox.
+
+#134 (everystate called in the process instead of the npm binary) is no
+slower: on the same sandbox, busy with other jobs (hence 22 s instead of
+15), the two binaries interleaved gave medians of 23.9 s and 21.6 s (every
+run after was faster than every run before: rank-sum p ≈ 0.01), with the
+same 168 runs, 3,632 states and planted verdicts; an earlier, quieter
+series on a build without the evaluator's deadline check gave 14.8 s and
+13.0 s. The CPU of the check is about the same (median 79 s and 78 s): the
+work is the same exploration, and the time is still bound by the cores and
+the longest model (about 10 s). The wall-clock gain matches what is gone,
+two process starts per run (the Node launcher, then the checker), not
+measured on its own. The `performance` job's memory bound on the large IR
+now covers the checkers too, which run inside `anabasis`: 470 MB (limit
+512 MB) against 250 MB for the largest single process before; the whole
+process tree before peaked at 610 MB.
 
 `check --entity X` builds only the slices and models of the entities it
 names (#101); the others are listed as not selected without being

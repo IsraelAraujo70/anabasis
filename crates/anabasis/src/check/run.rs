@@ -432,7 +432,9 @@ pub(crate) fn on_everystate<T: Send + 'static>(
     deadline: Option<Instant>,
     f: impl FnOnce(HostRef) -> T + Send + 'static,
 ) -> Result<(T, String), RunError> {
-    let dir = dir.to_path_buf();
+    // everystate resolves the modules against `cwd`, which must be absolute
+    // (`check --out models` hands a relative one).
+    let dir = std::path::absolute(dir).map_err(|e| RunError(format!("{}: {e}", dir.display())))?;
     std::thread::Builder::new()
         .name("everystate".into())
         .stack_size(EVERYSTATE_STACK)
