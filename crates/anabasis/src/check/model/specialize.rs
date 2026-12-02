@@ -73,8 +73,10 @@ impl<'m> ProcCompiler<'m> {
         Self::filter_statuses(self.states, filter)
     }
 
-    /// Whether a read sees the latest committed state (as opposed to an older
-    /// transaction snapshot that may miss rows committed since it began).
+    /// Whether a read sees what is committed when its statement runs. A
+    /// snapshot older than the statement (`repeatable_read`, `snapshot`, or
+    /// a level nobody knows) may miss a row committed since the transaction
+    /// began, even behind a lock.
     fn fresh_snapshot(&self) -> bool {
         self.tx_iso.first().is_none_or(|i| {
             matches!(
@@ -171,6 +173,7 @@ impl<'m> ProcCompiler<'m> {
     /// its index).
     fn nexpr_of(&mut self, val: &Val, field: Option<&str>, assign: &Assign) -> NExpr {
         match val {
+            // The value of a label of enum `field`: its index.
             Val::Label { label } => field
                 .and_then(|f| self.mode.enums.get(f))
                 .and_then(|values| values.iter().position(|v| v == label))
@@ -337,6 +340,8 @@ impl<'m> ProcCompiler<'m> {
                     PCond::Opaque
                 }
                 Some(_) => {
+                    // The field holding what a provider said, by the
+                    // value's name.
                     let field = outcome_field(value);
                     self.heard.insert(value.into(), field.clone());
                     PCond::Outcome {
@@ -442,6 +447,7 @@ impl<'m> ProcCompiler<'m> {
                     _ => {}
                 }
             }
+            // The `set_later` field a class finds its row by, if any.
             stmt.needs_set = match class {
                 Class::Param { field, .. } | Class::LoopParam { field, .. } => {
                     self.mode.set_later.iter().position(|f| f == field)

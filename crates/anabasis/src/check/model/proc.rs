@@ -392,6 +392,7 @@ impl<'m> ProcCompiler<'m> {
                 }
             }
         } else {
+            // Every value a provider's word can be when nothing is trusted.
             let mut values = provider.outcomes.clone();
             values.push(NOTHING.into());
             values.push(OTHER_OUTCOME.into());
