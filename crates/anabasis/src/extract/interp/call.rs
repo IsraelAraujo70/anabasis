@@ -572,10 +572,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             home: func.home,
         });
         let args: Vec<Value<'a>> = func.bound.iter().cloned().chain(args).collect();
-        let params = match func.kind {
-            FuncKind::Function(f) => &f.params,
-            FuncKind::Arrow(a) => &a.params,
-        };
+        let params = func_params(func.kind);
         for (i, param) in params.items.iter().enumerate() {
             let mut value = args.get(i).cloned().unwrap_or(Value::Undefined);
             if let Some(init) = &param.initializer {
@@ -701,11 +698,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.call_havoc(call.span);
             let callee = self.p.span_text(self.file(), call.callee.span()).to_owned();
             self.mark_sites(callee_expr);
-            for arg in &call.arguments {
-                if let Some(e) = arg.as_expression() {
-                    self.mark_sites(e);
-                }
-            }
+            self.mark_arg_sites(&call.arguments);
             self.havoc_all(
                 call.span,
                 format!(
@@ -856,6 +849,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         Value::Unknown
     }
+    pub(super) fn mark_arg_sites(&mut self, args: &'a [Argument<'a>]) {
+        for arg in args {
+            if let Some(e) = arg.as_expression() {
+                self.mark_sites(e);
+            }
+        }
+    }
     pub(crate) fn run_transaction(
         &mut self,
         callback: &Rc<Func<'a>>,
@@ -992,6 +992,14 @@ pub(super) fn one_of(mut values: Vec<Value<'_>>) -> Value<'_> {
         0 => Value::Unknown,
         1 => distinct.pop().unwrap_or(Value::Unknown),
         _ => Value::OneOf(Rc::new(distinct)),
+    }
+}
+
+/// The formal parameters of a function or arrow function.
+pub(super) fn func_params<'a>(kind: FuncKind<'a>) -> &'a oxc_ast::ast::FormalParameters<'a> {
+    match kind {
+        FuncKind::Function(f) => &f.params,
+        FuncKind::Arrow(a) => &a.params,
     }
 }
 

@@ -13,6 +13,7 @@ use oxc_span::{GetSpan, Span};
 use super::super::ops::{self, ICond, IOp};
 use super::super::value::{Func, FuncKind, Handle, Value};
 use super::super::{BindKind, Extractor};
+use super::call::func_params;
 use super::{key_name, prop_name, strip_parens};
 use crate::ir::Isolation;
 use crate::project::{Export, FileId, ImportName};
@@ -41,17 +42,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let args = self.eval_args(&call.arguments);
         if let Some((at, work)) = self.ambient_callback(&args) {
             let Some(store) = self.ambient_shape_ok(&func, func.bound.len() + at) else {
-                for arg in &call.arguments {
-                    if let Some(e) = arg.as_expression() {
-                        self.mark_sites(e);
-                    }
-                }
+                self.mark_arg_sites(&call.arguments);
                 self.mark_value_sites(&Value::Func(func.clone()));
-                let params = match func.kind {
-                    FuncKind::Function(f) => &f.params,
-                    FuncKind::Arrow(a) => &a.params,
-                };
-                for init in params.items.iter().filter_map(|p| p.initializer.as_deref()) {
+                for init in func_params(func.kind)
+                    .items
+                    .iter()
+                    .filter_map(|p| p.initializer.as_deref())
+                {
                     self.mark_sites(init);
                 }
                 self.havoc_all(
@@ -88,10 +85,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         args.iter().enumerate().find_map(|(i, a)| match a {
             Value::Func(f) => {
-                let params = match f.kind {
-                    FuncKind::Function(func) => &func.params,
-                    FuncKind::Arrow(arrow) => &arrow.params,
-                };
+                let params = func_params(f.kind);
                 (params.items.is_empty() && params.rest.is_none()).then(|| (i, f.clone()))
             }
             _ => None,
@@ -518,11 +512,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.ambient_store = saved_store;
         if !opened {
             self.block.append(&mut body);
-            for arg in &call.arguments {
-                if let Some(e) = arg.as_expression() {
-                    self.mark_sites(e);
-                }
-            }
+            self.mark_arg_sites(&call.arguments);
             self.havoc_all(
                 call.span,
                 format!("the ambient wrapper `{wrapper}` opens no transaction the extractor can follow: anything may happen to tracked rows here"),
