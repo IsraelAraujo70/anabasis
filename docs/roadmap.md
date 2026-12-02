@@ -43,8 +43,8 @@ same answers as TLC and a faster CI.
   Merged (PR #154): the same as TLC 1.7.4 on all 130 corpus models and on
   101 of 149 small tlaplus/Examples models, the other 48 refused by name.
 - [#153][#153]: run what `tla` refused (TLAPS, CommunityModules, `ALIAS`),
-  each once a parity run against TLC with it agrees. In review: 133 of the
-  149 models the same as TLC (was 101), 16 refused, 0 different. The TLAPS
+  each once a parity run against TLC with it agrees. In review: 132 of the
+  149 models the same as TLC (was 101), 17 refused, 0 different. The TLAPS
   library and nine CommunityModules modules are embedded; of the operators
   the checker replaces with native code, the 10 compared with TLC run and
   the other 38 are refused by name; `ALIAS` runs as on TLC 1.8.0 when it is
@@ -54,6 +54,10 @@ same answers as TLC and a faster CI.
   TLC are now refused: a `VIEW` with a `PROPERTY`, a theorem named in the
   configuration, `TLCGet` in an indented definition, a file named like a
   standard module next to the spec ([tla-parity.md](tla-parity.md)).
+  Two review rounds found more, now refused too: a module the jar has Java
+  for and the checker has not (`CBOR`, `GraphViz`), a copy of an embedded
+  module with native code next to the spec, a module written inside
+  another, a spec named like a module with code of its own.
   Follow-ups: [#156][#156] (the order of strings that are words of a
   standard module, a difference the checker has since #145), [#157][#157]
   (the rest of the CommunityModules), [#158][#158] (`POSTCONDITION` and the

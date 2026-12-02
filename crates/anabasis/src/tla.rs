@@ -524,15 +524,6 @@ fn uses_unicode(text: &str, toks: &[Tok]) -> bool {
     }
 }
 
-/// Whether two TLA+ sources have the same token stream (comments and layout
-/// do not count).
-fn same_tokens(a: &str, b: &str) -> bool {
-    let (Ok(ta), Ok(tb)) = (lex(a, "", false), lex(b, "", false)) else {
-        return false;
-    };
-    ta.len() == tb.len() && ta.iter().zip(&tb).all(|(x, y)| x.t == y.t && x.v == y.v)
-}
-
 /// The definitions the configuration names in each role.
 #[derive(Default)]
 struct Roles {
@@ -876,6 +867,17 @@ fn alias_is_a_plain_record(alias: &str, files: &[(PathBuf, ModuleNode)]) -> bool
         })
 }
 
+/// Whether the checker or TLC runs code of its own for a module named
+/// `name`, whatever file it was read from: a standard module, or one whose
+/// operators they replace by the module's name.
+fn has_own_code(name: &str, native_modules: &BTreeSet<&'static str>) -> bool {
+    BUILT_IN.contains(&name)
+        || NOT_IN_TLC.iter().any(|(n, _)| *n == name)
+        || native_modules.contains(name)
+        || NATIVE_COMMUNITY.contains(&name)
+        || JAVA_COMMUNITY.contains(&name)
+}
+
 struct ModuleState<'a> {
     dir: &'a Path,
     native_modules: &'a BTreeSet<&'static str>,
@@ -899,30 +901,22 @@ impl ModuleState<'_> {
         } else if BUILT_IN.contains(&name) {
             // the checker's own; a file of that name is refused for the
             // whole directory ([`unsupported`])
-        } else if let Some((_, embedded)) = everystate::bundled::BUNDLED
-            .iter()
-            .find(|(n, _)| *n == name)
-        {
+        } else if LIBRARY.iter().any(|(n, _)| *n == name) {
             if !path.is_file() {
                 if !self.loaded_lib.contains_key(name) {
                     self.loaded_lib
                         .insert(name.to_string(), where_at.to_string());
                     self.lib_queue.push(name.to_string());
                 }
-            } else if let Some(local_text) = read(&path, refused) {
-                if same_tokens(&local_text, embedded) {
-                    if !self.loaded_lib.contains_key(name) {
-                        self.loaded_lib
-                            .insert(name.to_string(), where_at.to_string());
-                        self.lib_queue.push(name.to_string());
-                    }
-                } else if self.native_modules.contains(name) {
-                    refused.push(format!(
-                        "the file {name}.tla next to the spec ({where_at}): it is not the {name} of the CommunityModules release tla was compared with, and the checker and TLC replace operators of a module of that name"
-                    ));
-                } else if self.seen_user.insert(name.to_string()) {
-                    self.user_queue.push(path);
-                }
+            } else if self.native_modules.contains(name) {
+                // Even a copy of the embedded module: TLC 1.7.4 runs the
+                // file as written, the checker and TLC with the
+                // CommunityModules jar their own code for its operators.
+                refused.push(format!(
+                    "the file {name}.tla next to the spec ({where_at}): the checker and TLC with the CommunityModules jar replace operators of a module of that name, and TLC without the jar runs the file as written"
+                ));
+            } else if self.seen_user.insert(name.to_string()) {
+                self.user_queue.push(path);
             }
         } else if NATIVE_COMMUNITY.contains(&name) {
             refused.push(format!(
@@ -1044,6 +1038,29 @@ fn unsupported(
                 })
                 .map(|w| &*w[2].v)
                 .collect();
+            for (n, w) in toks
+                .windows(3)
+                .filter(|w| {
+                    w[0].t == T::Sep && w[1].t == T::Kw && &*w[1].v == "MODULE" && w[2].t == T::Id
+                })
+                .enumerate()
+            {
+                let name = &*w[2].v;
+                if n > 0 {
+                    // The checker looks for a module in the spec's
+                    // directory, then among the ones it embeds, and only
+                    // then inside the files it read; TLC does not.
+                    refused.push(format!(
+                        "the module {name} written inside another ({}): the checker and TLC do not find such a module the same way",
+                        at(&w[2])
+                    ));
+                } else if has_own_code(name, &native_modules) {
+                    refused.push(format!(
+                        "a spec's module named {name} ({}): the checker or TLC has its own code for a module of that name",
+                        at(&w[2])
+                    ));
+                }
+            }
             let mut used_mods: Vec<&Tok> = Vec::new();
             for (i, t) in toks.iter().enumerate() {
                 let next = |k: usize| toks.get(i + k);

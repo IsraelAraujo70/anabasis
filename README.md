@@ -388,8 +388,8 @@ define, 255 a configuration that cannot be read or parsed. A job that
 checks TLC's status needs no change. Other errors (an expression TLC cannot
 evaluate, say) exit non-zero, but not always with the status TLC uses.
 
-On the [pinned public specs](docs/tla-parity.md) (133 of 149 models, the
-other 16 refused) and on every model the corpus generates it gives the same
+On the [pinned public specs](docs/tla-parity.md) (132 of 149 models, the
+other 17 refused) and on every model the corpus generates it gives the same
 verdict, the same number of distinct states and the same counterexample
 length as TLC. It answers as TLC 1.7.4, and for what TLC 1.7.4 does not run
 (the library modules below, `ALIAS`) as TLC 1.8.0 with the TLA+
@@ -410,7 +410,8 @@ What it cannot promise TLC's answer for, it refuses by name with status 255
 before checking, never with a verdict (the
 [known differences](docs/tla-parity.md#known-differences) are the
 exceptions found so far: the order of strings that are also words of a
-standard module, and specs TLC rejects before checking):
+standard module, specs TLC rejects before checking, and TLC registers with
+several workers):
 
 - a TLC option other than the ones above (and those without effect:
   `-cleanup`, `-nowarning`, `-noTE`, `-noTEBin`, `-noGenerateSpecTE`,
@@ -431,9 +432,10 @@ standard module, and specs TLC rejects before checking):
 - a library operator the checker replaces with code not compared with TLC
   (`SetToSeq`, `FoldSet`, `IsInjective`, ...), the CommunityModules modules
   it does not embed (`SVG`, `IOUtils`, `Json`, `CBOR`, ...), a file next to
-  the spec named like a standard module, or like an embedded module with
-  native code when it is not that module, and any module that is neither
-  standard, embedded, nor a `.tla` file next to the spec.
+  the spec named like a standard module or like an embedded module with
+  native code, a spec named like one, a module written inside another, and
+  any module that is neither standard, embedded, nor a `.tla` file next to
+  the spec.
 
 ```text
 $ anabasis tla Spec.tla -config Spec.cfg

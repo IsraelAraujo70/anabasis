@@ -833,42 +833,132 @@ fn not_compared_native_operator_only_in_proof_is_not_refused() {
     ends_as_library_tlc("ProofOnlyOp", &[], 0, Some(3), 0);
 }
 
+/// A fold whose result depends on the order it combines in. With copies of
+/// `Functions.tla` and `Folds.tla` next to the spec TLC 1.7.4 runs their
+/// text and combines one way; TLC with the CommunityModules jar, and the
+/// checker, run their own code and combine the other way.
 #[test]
-fn identical_local_copy_of_embedded_module_runs_as_library() {
-    let dir = TempDir::new("tla-local-folds");
-    let folds = include_str!("../../everystate/lib/Folds.tla");
+fn a_copy_of_an_embedded_module_with_native_code_next_to_the_spec_is_refused() {
+    let dir = TempDir::new("tla-local-copies");
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../everystate/lib");
+    for module in ["Functions.tla", "Folds.tla"] {
+        fs::copy(lib.join(module), dir.0.join(module)).expect("a module copies");
+    }
     fs::write(
-        dir.0.join("Folds.tla"),
-        format!("\\* extra local comment\n\n{folds}"),
-    )
-    .expect("writes Folds.tla");
-    fs::write(
-        dir.0.join("LocalFolds.tla"),
-        "---- MODULE LocalFolds ----\n\
-         EXTENDS Naturals, Folds, Functions\n\
-         VARIABLE s\n\
-         Init == s = Range(<<1, 2, 2>>)\n\
-         Next == UNCHANGED s\n\
+        dir.0.join("LocalCopies.tla"),
+        "---- MODULE LocalCopies ----\n\
+         EXTENDS Naturals, Sequences, Functions\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = (x + 1) % 2\n\
+         Order == FoldFunctionOnSet(LAMBDA a, b : <<a>> \\o b, <<>>, <<1, 2>>, {1, 2}) = <<2, 1>>\n\
          ====\n",
     )
     .expect("writes spec");
-    fs::write(dir.0.join("LocalFolds.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+    fs::write(
+        dir.0.join("LocalCopies.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Order\n",
+    )
+    .expect("writes cfg");
 
-    let (mine, stdout) = anabasis_in(&dir.0, "LocalFolds", &[]);
-    let want = Outcome {
-        exit: 0,
-        distinct: Some(1),
-        trace: 0,
-    };
-    assert_eq!(mine, want, "{stdout}");
-    if let Some(tlc) = library_tlc_checker() {
-        let (theirs, tlc_out) = library_tlc_in(&tlc, &dir.0, "LocalFolds", &[]);
-        assert_eq!(theirs, want, "{tlc_out}");
+    let (mine, stdout) = anabasis_in(&dir.0, "LocalCopies", &[]);
+    assert_eq!(mine.exit, 255, "{stdout}");
+    assert!(
+        stdout.contains(
+            "the file Functions.tla next to the spec (LocalCopies.tla:2): the checker and TLC with the CommunityModules jar replace operators of a module of that name, and TLC without the jar runs the file as written"
+        ),
+        "{stdout}"
+    );
+    // what the refusal is for: the two TLCs answer differently
+    if let (Some(tlc), Some(library)) = (tlc_checker(), library_tlc_checker()) {
+        assert_eq!(tlc_in(&tlc, &dir.0, "LocalCopies", &[]).exit, 12);
+        let (theirs, out) = library_tlc_in(&library, &dir.0, "LocalCopies", &[]);
+        assert_eq!(theirs.exit, 0, "library TLC on LocalCopies:\n{out}");
+    }
+}
+
+/// The checker looks for `Functions` among the modules it embeds before it
+/// looks inside the spec, so the spec's own `Range` was not what it ran.
+#[test]
+fn a_module_written_inside_the_spec_is_refused() {
+    let dir = TempDir::new("tla-nested");
+    fs::write(
+        dir.0.join("Nested.tla"),
+        "---- MODULE Nested ----\n\
+         EXTENDS Naturals\n\
+         ---- MODULE Functions ----\n\
+         Range(f) == {42}\n\
+         ====\n\
+         ---- MODULE Uses ----\n\
+         EXTENDS Functions\n\
+         ====\n\
+         VARIABLE x\n\
+         I == INSTANCE Uses\n\
+         Init == x = 0\n\
+         Next == x' = (x + 1) % 2\n\
+         Mine == I!Range(<<x>>) = {42}\n\
+         ====\n",
+    )
+    .expect("writes spec");
+    fs::write(
+        dir.0.join("Nested.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Mine\n",
+    )
+    .expect("writes cfg");
+
+    let (mine, stdout) = anabasis_in(&dir.0, "Nested", &[]);
+    assert_eq!(mine.exit, 255, "{stdout}");
+    assert!(
+        stdout.contains(
+            "the module Functions written inside another (Nested.tla:3): the checker and TLC do not find such a module the same way"
+        ),
+        "{stdout}"
+    );
+    if let Some(tlc) = tlc_checker() {
+        let theirs = tlc_in(&tlc, &dir.0, "Nested", &[]);
+        assert_eq!((theirs.exit, theirs.distinct), (0, Some(2)), "{theirs:?}");
+    }
+}
+
+/// The checker replaces `Range` of any module named `Functions` with its
+/// own code, also when that module is the spec; TLC 1.7.4 runs the spec's.
+#[test]
+fn a_spec_named_like_a_module_with_native_code_is_refused() {
+    let dir = TempDir::new("tla-root-name");
+    fs::write(
+        dir.0.join("Functions.tla"),
+        "---- MODULE Functions ----\n\
+         EXTENDS Naturals\n\
+         VARIABLE x\n\
+         Range(f) == {42}\n\
+         Init == x = 0\n\
+         Next == x' = (x + 1) % 3\n\
+         Mine == Range(<<x>>) = {42}\n\
+         ====\n",
+    )
+    .expect("writes spec");
+    fs::write(
+        dir.0.join("Functions.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Mine\n",
+    )
+    .expect("writes cfg");
+
+    let (mine, stdout) = anabasis_in(&dir.0, "Functions", &[]);
+    assert_eq!(mine.exit, 255, "{stdout}");
+    assert!(
+        stdout.contains(
+            "a spec's module named Functions (Functions.tla:1): the checker or TLC has its own code for a module of that name"
+        ),
+        "{stdout}"
+    );
+    if let Some(tlc) = tlc_checker() {
+        let theirs = tlc_in(&tlc, &dir.0, "Functions", &[]);
+        assert_eq!((theirs.exit, theirs.distinct), (0, Some(3)), "{theirs:?}");
     }
 }
 
 #[test]
-fn different_local_copy_of_native_embedded_module_is_refused() {
+fn another_module_named_like_an_embedded_one_with_native_code_is_refused() {
     let dir = TempDir::new("tla-local-functions");
     fs::write(
         dir.0.join("Functions.tla"),
@@ -894,7 +984,7 @@ fn different_local_copy_of_native_embedded_module_is_refused() {
     assert_eq!(mine.exit, 255, "{stdout}");
     assert!(
         stdout.contains(
-            "the file Functions.tla next to the spec (LocalFunc.tla:2): it is not the Functions of the CommunityModules release tla was compared with, and the checker and TLC replace operators of a module of that name"
+            "the file Functions.tla next to the spec (LocalFunc.tla:2): the checker and TLC with the CommunityModules jar replace operators of a module of that name, and TLC without the jar runs the file as written"
         ),
         "{stdout}"
     );

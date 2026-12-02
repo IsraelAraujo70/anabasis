@@ -61,21 +61,22 @@ python3 .github/scripts/tla-parity.py --anabasis target/release/anabasis \
 
 | | Models |
 |---|---:|
-| Same exit status, distinct states, violated invariant and counterexample length as TLC | 133 |
-| Refused by name (status 255) | 16 |
+| Same exit status, distinct states, violated invariant and counterexample length as TLC | 132 |
+| Refused by name (status 255) | 17 |
 | Different from TLC | 0 |
 
-Of the 133:
+Of the 132:
 
 - 101 are specs TLC 1.7.4 runs: the same as TLC 1.7.4, and the same as TLC
   1.8.0.
-- 32 use a library module or `ALIAS`, which TLC 1.7.4 alone does not run (it
-  exits 150 on 31 and 151 on one): the same as TLC 1.8.0 with the library.
+- 31 use a library module or `ALIAS`, which TLC 1.7.4 alone does not run (it
+  exits 150 on 30 and 151 on one): the same as TLC 1.8.0 with the library.
   On 29 of them TLC 1.7.4 gives the same too once it has the library
   modules as TLA+ source, without the Java code TLC 1.8.0 replaces their
-  operators with; the other 3 it cannot run (two have an `ALIAS`, and
-  `YoYo/YoYoAllGraphs.cfg` needs that Java code: "TLC encountered a
-  non-enumerable quantifier bound", exit 75).
+  operators with (measured with the refusals off); the other 2 it cannot
+  run (`ewd426/TokenRing.cfg` has an `ALIAS`, and `YoYo/YoYoAllGraphs.cfg`
+  needs that Java code: "TLC encountered a non-enumerable quantifier
+  bound", exit 75).
 
 Before #153 the count was 101 the same and 48 refused.
 
@@ -133,11 +134,11 @@ and a theorem nothing else names, are not a use: TLC does not evaluate
 them. The list is `LIBRARY` in `crates/anabasis/src/tla.rs`.
 
 A file next to the spec named like an embedded module is what TLC and the
-checker both load. With the same tokens as the embedded one (comments
-aside) it is the library module; otherwise it is the spec's own module when
-the module has no native code (`Relation`, `TLAPS`, the theorem modules),
-and refused when it has: TLC and the checker replace the operators of a
-module by its name, whatever file it came from.
+checker both load. It is the spec's own module when the module has no
+native code (`Relation`, `TLAPS`, the theorem modules), and refused when it
+has, even a copy of the embedded one: the checker and TLC with the jar
+replace the operators of a module by its name, whatever file it came from,
+and TLC without the jar runs the file as written.
 
 ## What stays refused, and what was measured
 
@@ -149,6 +150,8 @@ module by its name, whatever file it came from.
 | a TLC register or `TLCGet("distinct")` in an action | TLC evaluates actions again to rebuild a counterexample and fails ("Failed to recover the initial state from its fingerprint", exit 1) where the checker gave a trace. Before #153 a `TLCGet` in an indented definition was read as part of the definition above it and could pass. |
 | `VIEW` with a `PROPERTY` | TLC rebuilds the counterexample of a temporal property from the view: on a 3-state spec under `VIEW x`, `[]<>(y = 2)` is violated with a lasso of 3 states on TLC 1.7.4 and 1.8.0, 4 on the checker (`FiniteMonotonic/MCDistributedReplicatedLog.cfg`: 6 or 4 on TLC from one run to another, 23 on the checker). New refusal. |
 | a theorem named in the configuration | `THEOREM Small == x < 3` with `INVARIANT Small`: TLC exits 151 (not a definition), the checker took it as one and gave a verdict. New refusal. |
+| a file next to the spec named like an embedded module with native code (`Functions.tla`, `Folds.tla`, ...) | With copies of the embedded `Functions.tla` and `Folds.tla` next to the spec, `FoldFunctionOnSet(LAMBDA a, b : <<a>> \o b, <<>>, <<1, 2>>, {1, 2})` is `<<1, 2>>` on TLC 1.7.4, which runs the text, and `<<2, 1>>` on TLC 1.8.0 with the jar and on the checker, which run their own code: an invariant on it is violated (12) on one and holds on the other. Found by the cross-review. `ewd998/EWD998PCal.cfg`, which has a `Folds.tla` next to it, gave TLC 1.8.0's answer before this refusal (321,370 distinct states). |
+| a module written inside another, and a spec named like a module with code of its own | The checker looks for a module in the spec's directory, then among the ones it embeds, then inside the files it read: a `Functions` written inside the spec lost to the embedded one (12 on the checker, 0 on TLC 1.7.4 and 1.8.0), and so did a `Relation`; a commented-out copy of an inner module was loaded in place of the real one; a spec extending a module written inside itself ran where TLC exits 150. And the checker replaces `Range` of a spec named `Functions.tla` (12, TLC 1.7.4: 0). Found by the cross-review; none of the models here has a module inside another. New refusals. |
 | a file named like a standard module next to the spec | TLC loads `Sequences.tla` from the spec's directory in place of its own, also for its own trace module; the checker uses the one it implements. New refusal. |
 | `ALIAS` that is not a record written in the spec | Compared: an alias written `[field \|-> ...]`, on a violation, a deadlock and a liveness lasso (primed variables included), one whose evaluation fails, and one the spec does not define (TLC 1.8.0 prints `_ALIASEvalError` and goes on, so does the checker): same numbers and same state text. Fields TLC treats specially (`_format`) were not compared, so an alias that could carry one is refused. |
 | the other CommunityModules modules (`SVG`, `IOUtils`, `Json`, `VectorClocks`, `CSV`, `Graphs`, ...) | Not embedded: they write files, read the environment, or have native code not compared. With the refusals off the three animation models (`SVG`, `ALIAS`) and `TLC/TestGraphs.cfg` (`IOUtils`) gave TLC 1.8.0's numbers ([#157](https://github.com/IsraelAraujo70/anabasis/issues/157)). |
@@ -176,7 +179,7 @@ are in the checker, not in what `tla` refuses.
   spec whose states depend on such a choice, or on the order a fold of the
   CommunityModules visits such strings in, gets other counts (a deadlock
   after 3 states on TLC 1.7.4 and 1.8.0, after 2 on the checker). About 30
-  of the 133 models above have such a string and all give TLC's answer, so
+  of the 132 models above have such a string and all give TLC's answer, so
   refusing every one would refuse them; the difference needs a spec that
   picks among them.
 - **What TLC rejects before checking**
@@ -187,14 +190,21 @@ are in the checker, not in what `tla` refuses.
   a module TLC has Java for (`TransitiveClosure`, `AnySet`). And one error
   where TLC gives a verdict: an unbalanced `"` in the text after a module's
   `====`.
+- **A TLC register with several workers**
+  ([#158](https://github.com/IsraelAraujo70/anabasis/issues/158)). TLC
+  keeps its registers per worker; `anabasis tla -workers N` gives TLC's
+  one-worker answer. A counter kept in a register by an
+  `ACTION_CONSTRAINT` leaves 5 distinct states on TLC with one worker and
+  on the checker with any number, 16 on TLC with `-workers 4`.
 
-What the 16 refusals name (a model can name several):
+What the 17 refusals name (a model can name several):
 
 | Refused for | Models |
 |---|---:|
 | TLCGet("level") | 5 |
 | TLCGet | 4 |
 | the ALIAS AnimAlias | 3 |
+| the file Folds.tla next to the spec | 3 |
 | the module SVG | 3 |
 | the operator RandomElement | 3 |
 | the configuration keyword VIEW with a PROPERTY | 2 |
@@ -358,7 +368,6 @@ median of 7 interleaved runs per side, range in brackets.
 | `ewd840/EWD840.cfg` | holds (0) | 302 | - |
 | `ewd840/SyncTerminationDetection.cfg` | holds (0) | 129 | - |
 | `ewd998/AsyncTerminationDetection.cfg` | holds (0) | 4,097 | - |
-| `ewd998/EWD998PCal.cfg` | holds (0) | 321,370 | - |
 | `glowingRaccoon/clean.cfg` | holds (0) | 63 | - |
 | `glowingRaccoon/product.cfg` | holds (0) | 305 | - |
 | `glowingRaccoon/stages.cfg` | holds (0) | 83 | - |
@@ -393,6 +402,7 @@ median of 7 interleaved runs per side, range in brackets.
 | `TLC/TestGraphs.cfg` | the module IOUtils, from the TLA+ CommunityModules | 0 |
 | `braf/BufferedRandomAccessFile.cfg` | a module after the end of the first; the module Common; the module RandomAccessFile | 0 |
 | `ewd840/EWD840_json.cfg` | the module Json, from the TLA+ CommunityModules; the module TLCExt; TLCSet | 0 |
-| `ewd998/EWD998ChanID.cfg` | the configuration keyword VIEW with a PROPERTY | 0 |
-| `ewd998/EWD998ChanTrace.cfg` | the configuration keyword POSTCONDITION; the module IOUtils, from the TLA+ CommunityModules; the module Json, from the TLA+ CommunityModules; the module VectorClocks, from the TLA+ CommunityModules; TLCGet; TLCGet("level") | 10 |
+| `ewd998/EWD998ChanID.cfg` | the configuration keyword VIEW with a PROPERTY; the file Folds.tla next to the spec | 0 |
+| `ewd998/EWD998ChanTrace.cfg` | the configuration keyword POSTCONDITION; the file Folds.tla next to the spec; the module IOUtils, from the TLA+ CommunityModules; the module Json, from the TLA+ CommunityModules; the module VectorClocks, from the TLA+ CommunityModules; TLCGet; TLCGet("level") | 10 |
+| `ewd998/EWD998PCal.cfg` | the file Folds.tla next to the spec | 0 |
 | `tower_of_hanoi/Hanoi_anim.cfg` | the ALIAS AnimAlias; the module SVG, from the TLA+ CommunityModules; TLCGet("level") | 12 |

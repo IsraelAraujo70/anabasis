@@ -18,8 +18,8 @@ a change to a format's version is always listed here, under **Formats**.
   `BagsExt`, `Relation`, `FunctionTheorems`), which the checker embeds from
   tlapm 0678a13 and CommunityModules 202612012002. Of the operators the
   checker replaces with native code, the 10 compared with TLC run; reaching
-  one of the other 38 is refused by name. On tlaplus/Examples, 133 of 149
-  models now give TLC's answer (was 101), 16 are refused, none differs
+  one of the other 38 is refused by name. On tlaplus/Examples, 132 of 149
+  models now give TLC's answer (was 101), 17 are refused, none differs
   ([`docs/tla-parity.md`](docs/tla-parity.md)).
 - `ALIAS` runs, as on TLC 1.8.0, when it names a record written in the
   spec.
@@ -28,7 +28,10 @@ a change to a format's version is always listed here, under **Formats**.
 
 **Changed**
 
-- `anabasis tla` refuses four things it gave a verdict on, each measured to
+- `anabasis tla` refuses a module written inside another, and a spec named
+  like a standard module or a module the checker has native code for: the
+  checker did not load or run them as TLC does.
+- `anabasis tla` refuses four more things it gave a verdict on, each measured to
   differ from TLC: a `VIEW` together with a `PROPERTY` (another
   counterexample length), a theorem named in the configuration (TLC exits
   151), a `TLCGet` or `TLCSet` in an indented definition written after an
