@@ -927,8 +927,8 @@ be recorded as `repeatable_read`, which the model runs like
 stack with no adapter is refused, not approximated: a Prisma schema whose
 datasource is not Postgres is an error naming the provider, because another
 database's isolation and locks checked with Postgres' rules could pass code
-that races. A new adapter enters like any new pattern, with corpus cases on
-the real stack (the roadmap's v2 phases).
+that races. No new per-framework or per-ORM adapter is planned
+([roadmap](roadmap.md#no-per-framework-adapters)).
 
 ### Framework: NestJS
 
