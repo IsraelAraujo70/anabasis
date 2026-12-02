@@ -6,9 +6,7 @@ use std::rc::Rc;
 
 use super::names::{delta_field, pend_field};
 use super::proc::{Body, G, Memo, Path, ProcCompiler, SNode};
-use super::{
-    DELIVERED, KNOWN, Micro, NO_ROW, Outcome, PCond, Stamp, Stmt, StmtKind, TOOK, UNKNOWN,
-};
+use super::{KNOWN, Micro, NO_ROW, Outcome, PCond, Stamp, Stmt, StmtKind, TOOK, UNKNOWN};
 use crate::ir::{LeaseKind, Loc};
 
 impl<'m> ProcCompiler<'m> {
@@ -439,82 +437,59 @@ impl<'m> ProcCompiler<'m> {
         let mut uses = BTreeSet::new();
         let mut defs = BTreeSet::new();
         match &self.graph[node] {
-            G::Stmt { stmt, .. } => match &self.stmts[*stmt].kind {
-                StmtKind::Read {
-                    field,
-                    nums,
-                    filter,
-                    throws,
-                    slot,
-                    pick,
-                    matches,
-                    ..
-                } => {
-                    defs.extend(field.clone());
-                    defs.extend(nums.iter().map(|(_, f)| f.clone()));
-                    if *throws && filter.len() < self.states.len() && !self.mode.promise {
-                        uses.insert(KNOWN.into());
-                    }
-                    if *pick {
-                        defs.extend(slot.clone());
-                    } else {
-                        uses.extend(slot.clone());
-                    }
-                    for (_, _, e) in matches {
-                        e.fields(&mut uses);
-                    }
-                    uses.extend(self.read_deltas(&self.stmts[*stmt]));
-                }
-                StmtKind::LockRow { slot, .. } | StmtKind::LockKey { slot, .. } => {
-                    uses.extend(slot.clone());
-                }
-                StmtKind::LockVal { value, .. } => value.fields(&mut uses),
-                StmtKind::ReadMany { field, .. } => defs.extend(field.clone()),
-                StmtKind::Write {
-                    field,
-                    matches,
-                    set,
-                    slot,
-                    same_as,
-                    stamp,
-                    ..
-                } => {
-                    uses.extend(slot.clone());
-                    if !self.mode.promise {
-                        uses.insert(KNOWN.into());
-                    }
-                    uses.extend(same_as.clone());
-                    // A fenced lease asks every write whether its run took
-                    // the lease; a take records it.
-                    if self.mode.lease.is_some_and(|l| l.kind == LeaseKind::Fenced) {
-                        uses.insert(TOOK.into());
-                        if *stamp == Some(Stamp::Now) {
-                            defs.insert(TOOK.into());
+            G::Stmt { stmt, .. } => {
+                let s = &self.stmts[*stmt];
+                s.used_fields(&mut uses);
+                match &s.kind {
+                    StmtKind::Read {
+                        field,
+                        nums,
+                        filter,
+                        throws,
+                        slot,
+                        pick,
+                        ..
+                    } => {
+                        defs.extend(field.clone());
+                        defs.extend(nums.iter().map(|(_, f)| f.clone()));
+                        if *throws && filter.len() < self.states.len() && !self.mode.promise {
+                            uses.insert(KNOWN.into());
                         }
+                        if *pick {
+                            defs.extend(slot.clone());
+                        }
+                        uses.extend(self.read_deltas(s));
                     }
-                    for (_, _, e) in matches {
-                        e.fields(&mut uses);
+                    StmtKind::ReadMany { field, .. } | StmtKind::Claim { field } => {
+                        defs.extend(field.clone());
                     }
-                    for (_, u) in set {
-                        u.expr().fields(&mut uses);
+                    StmtKind::Write { field, stamp, .. } => {
+                        if !self.mode.promise {
+                            uses.insert(KNOWN.into());
+                        }
+                        // A fenced lease asks every write whether its run took
+                        // the lease; a take records it.
+                        if self.mode.lease.is_some_and(|l| l.kind == LeaseKind::Fenced) {
+                            uses.insert(TOOK.into());
+                            if *stamp == Some(Stamp::Now) {
+                                defs.insert(TOOK.into());
+                            }
+                        }
+                        defs.extend(field.clone());
+                        let pending = self.write_deltas(s);
+                        uses.extend(pending.iter().cloned());
+                        defs.extend(pending);
                     }
-                    defs.extend(field.clone());
-                    let pending = self.write_deltas(&self.stmts[*stmt]);
-                    uses.extend(pending.iter().cloned());
-                    defs.extend(pending);
+                    // Code the extractor cannot follow may write the row, and
+                    // take the lease, for the run it is in.
+                    StmtKind::Havoc
+                        if self.mode.lease.is_some_and(|l| l.kind == LeaseKind::Fenced) =>
+                    {
+                        uses.insert(TOOK.into());
+                    }
+                    _ => {}
                 }
-                // Code the extractor cannot follow may write the row, and
-                // take the lease, for the run it is in.
-                StmtKind::Havoc if self.mode.lease.is_some_and(|l| l.kind == LeaseKind::Fenced) => {
-                    uses.insert(TOOK.into());
-                }
-                StmtKind::Create { set, .. } => {
-                    for (_, e) in set {
-                        e.fields(&mut uses);
-                    }
-                }
-                _ => {}
-            },
+            }
             G::Branch { cond, .. } => {
                 cond.fields(&mut uses);
                 if !self.narrows(cond, true).is_empty() || !self.narrows(cond, false).is_empty() {
@@ -549,19 +524,6 @@ impl<'m> ProcCompiler<'m> {
                 defs.extend(all);
             }
             _ => {}
-        }
-        if let G::Stmt { stmt, .. } = &self.graph[node] {
-            match &self.stmts[*stmt].kind {
-                StmtKind::Child { counter } if self.stmts[*stmt].in_tx => {
-                    uses.insert(pend_field(*counter));
-                }
-                StmtKind::Event { key: Some(e), .. } => e.fields(&mut uses),
-                StmtKind::Claim { field } => {
-                    uses.insert(DELIVERED.into());
-                    defs.extend(field.clone());
-                }
-                _ => {}
-            }
         }
         (uses, defs)
     }

@@ -383,6 +383,59 @@ impl Stmt {
         parts.push(self.at.to_string());
         parts.join(" > ")
     }
+
+    /// Local fields the statement reads (besides `known`, `took` and pending
+    /// related-row deltas, which depend on the model and liveness).
+    pub(super) fn used_fields(&self, out: &mut BTreeSet<String>) {
+        match &self.kind {
+            StmtKind::Read {
+                slot,
+                pick,
+                matches,
+                ..
+            } => {
+                if !*pick {
+                    out.extend(slot.clone());
+                }
+                for (_, _, e) in matches {
+                    e.fields(out);
+                }
+            }
+            StmtKind::LockRow { slot, .. } | StmtKind::LockKey { slot, .. } => {
+                out.extend(slot.clone());
+            }
+            StmtKind::LockVal { value, .. } => value.fields(out),
+            StmtKind::Write {
+                matches,
+                set,
+                slot,
+                same_as,
+                ..
+            } => {
+                out.extend(slot.clone());
+                out.extend(same_as.iter().cloned());
+                for (_, _, e) in matches {
+                    e.fields(out);
+                }
+                for (_, u) in set {
+                    u.expr().fields(out);
+                }
+            }
+            StmtKind::Create { set, .. } => {
+                for (_, e) in set {
+                    e.fields(out);
+                }
+            }
+            StmtKind::Child { counter } if self.in_tx => {
+                out.insert(pend_field(*counter));
+            }
+            StmtKind::Event { key: Some(e), .. } => e.fields(out),
+            StmtKind::Claim { .. } => {
+                out.insert(DELIVERED.into());
+            }
+            _ => {}
+        }
+    }
 }
 /// An integer in the model.
 #[derive(Debug, Clone, PartialEq, Eq)]

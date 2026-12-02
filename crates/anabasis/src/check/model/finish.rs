@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::graph::any_stmt;
-use super::names::{outcome_field, pend_field};
+use super::names::outcome_field;
 use super::proc::{Assign, Class, END, G, ProcCompiler, RawStep, SNode};
 use super::{
     Action, DELIVERED, Field, FieldKind, Heard, KNOWN, Micro, Proc, Stamp, StmtKind, TOOK,
@@ -177,63 +177,13 @@ impl<'m> ProcCompiler<'m> {
                             used.insert(KNOWN.to_owned());
                         }
                     }
-                    Micro::Run { stmt, .. } => match &self.stmts[*stmt].kind {
-                        StmtKind::Read {
-                            slot,
-                            pick: false,
-                            matches,
-                            ..
-                        } => {
-                            used.extend(slot.clone());
-                            for (_, _, e) in matches {
-                                e.fields(&mut used);
-                            }
-                        }
-                        StmtKind::Read { matches, .. } => {
-                            for (_, _, e) in matches {
-                                e.fields(&mut used);
-                            }
-                        }
-                        StmtKind::LockRow { slot, .. } | StmtKind::LockKey { slot, .. } => {
-                            used.extend(slot.clone());
-                        }
-                        StmtKind::LockVal { value, .. } => value.fields(&mut used),
-                        StmtKind::Write {
-                            matches,
-                            set,
-                            slot,
-                            same_as,
-                            ..
-                        } => {
-                            used.extend(slot.clone());
-                            used.extend(same_as.iter().cloned());
-                            for (_, _, e) in matches {
-                                e.fields(&mut used);
-                            }
-                            for (_, u) in set {
-                                u.expr().fields(&mut used);
-                            }
-                            if !promise {
-                                used.insert(KNOWN.to_owned());
-                            }
-                        }
-                        StmtKind::Create { set, .. } => {
-                            for (_, e) in set {
-                                e.fields(&mut used);
-                            }
-                        }
-                        StmtKind::Havoc if !promise => {
+                    Micro::Run { stmt, .. } => {
+                        let s = &self.stmts[*stmt];
+                        s.used_fields(&mut used);
+                        if !promise && matches!(s.kind, StmtKind::Write { .. } | StmtKind::Havoc) {
                             used.insert(KNOWN.to_owned());
                         }
-                        StmtKind::Child { counter } if self.stmts[*stmt].in_tx => {
-                            used.insert(pend_field(*counter));
-                        }
-                        StmtKind::Event { key: Some(e), .. } => e.fields(&mut used),
-                        StmtKind::Claim { .. } => {
-                            used.insert(DELIVERED.to_owned());
-                        }
-                        _ => {}
-                    },
+                    }
                     Micro::Hear {
                         from: Heard::Delivered,
                         ..
