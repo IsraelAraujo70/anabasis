@@ -43,6 +43,16 @@ Each change is marked with an `anabasis:` comment.
   while it closes the symmetry group; the one-worker search asks every 1024
   expanded states and stops with the status `cancelled`.
 
+- `src/parser.rs`: prefix `SUBSET`, `UNION` and `DOMAIN` take SANY's
+  precedence range, 10-13 (`tla2sany/configuration/ConfigConstants`), instead
+  of the book's 8-8 and 9-9. Upstream rejected `UNION S \ T` with
+  "Precedence conflict between ops UNION ... and \"; SANY and TLC read it as
+  `(UNION S) \ T`, and likewise `SUBSET S \cup T` and `DOMAIN f .. n`. It now
+  also rejects what SANY rejects and upstream accepted (as `SUBSET (S \X T)`):
+  `SUBSET S \X T`, `DOMAIN f * 2`, `UNION S + 1` (#140,
+  `prefix_set_operators_bind_tighter_than_a_set_operator_after_them` in
+  anabasis's `check/run.rs`).
+
 ## Updating
 
 Copy upstream's `src/` (without `main.rs`) over this one at the new tag, keep
