@@ -124,15 +124,7 @@ pub fn check_entities(
         ..
     } = load(dir)?;
     let opts = options(checker, &config, out)?;
-    let keys = check::slice_keys(&ir);
-    let known: std::collections::BTreeSet<&str> = keys.iter().map(|(e, _)| *e).collect();
-    if let Some(unknown) = names.iter().find(|n| !known.contains(n.as_str())) {
-        let list: Vec<&str> = known.into_iter().collect();
-        return Err(miette!(
-            "--entity {unknown}: not an entity anabasis checks in this project (it checks: {})",
-            list.join(", ")
-        ));
-    }
+    let keys = validate_entities(&ir, names)?;
     // Only the selected entities' slices are built: on a large project the
     // others' models would take the memory and time of the whole check.
     let selected = |entity: &str| names.iter().any(|n| n == entity);
@@ -256,6 +248,26 @@ pub fn conform_project(
             out,
         },
     )
+}
+
+/// Validates `--entity` names against the entities `ir` checks, returning
+/// every `(entity, slice_key)` of `ir`. Empty `names` selects all entities.
+pub(crate) fn validate_entities<'a>(
+    ir: &'a ir::Ir,
+    names: &[String],
+) -> Result<Vec<(&'a str, String)>, Report> {
+    let keys = check::slice_keys(ir);
+    if !names.is_empty() {
+        let known: std::collections::BTreeSet<&str> = keys.iter().map(|(e, _)| *e).collect();
+        if let Some(unknown) = names.iter().find(|n| !known.contains(n.as_str())) {
+            let list: Vec<&str> = known.into_iter().collect();
+            return Err(miette!(
+                "--entity {unknown}: not an entity anabasis checks in this project (it checks: {})",
+                list.join(", ")
+            ));
+        }
+    }
+    Ok(keys)
 }
 
 /// The check options `anabasis.toml` asks for.

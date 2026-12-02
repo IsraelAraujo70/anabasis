@@ -99,6 +99,25 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Plant one small concurrency bug at a time in the code, check the
+    /// project's promises on each mutant with the built-in checker, and report
+    /// the mutants no promise noticed. Exits 0 when every mutant was killed (or
+    /// no mutation site was found), 1 when one survived or is not covered, 2 on
+    /// an error, and otherwise 3 (`[check.budget] exit`) when one has no
+    /// verdict.
+    Mutate {
+        /// Project root: the directory with `prisma/schema.prisma` and `anabasis.toml`.
+        project: PathBuf,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
+        format: ReportFormat,
+        /// Run only this mutation operator. Repeat it for several.
+        #[arg(long, value_name = "NAME")]
+        operator: Vec<String>,
+        /// Check only the models of this entity. Repeat it for several.
+        #[arg(long, value_name = "NAME")]
+        entity: Vec<String>,
+    },
 }
 
 impl CheckerArg {
@@ -278,6 +297,53 @@ fn main() -> ExitCode {
             }
         },
         Command::Tla { args } => ExitCode::from(anabasis::tla::run(&args)),
+        Command::Mutate {
+            project,
+            format,
+            operator,
+            entity,
+        } => {
+            let mut operators = Vec::with_capacity(operator.len());
+            for name in &operator {
+                match anabasis::mutate::Operator::named(name) {
+                    Some(op) => operators.push(op),
+                    None => {
+                        let valid: Vec<&str> = anabasis::mutate::Operator::ALL
+                            .into_iter()
+                            .map(anabasis::mutate::Operator::name)
+                            .collect();
+                        eprintln!(
+                            "--operator {name}: unknown mutation operator (valid: {})",
+                            valid.join(", ")
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let options = anabasis::mutate::Options {
+                operators,
+                entities: entity,
+            };
+            match anabasis::mutate::mutate_project(&project, &options) {
+                Ok(report) => {
+                    match format {
+                        ReportFormat::Text => print!("{}", anabasis::mutate::render(&report)),
+                        ReportFormat::Json => match serde_json::to_string_pretty(&report) {
+                            Ok(json) => println!("{json}"),
+                            Err(e) => {
+                                eprintln!("cannot serialize the report: {e}");
+                                return ExitCode::from(2);
+                            }
+                        },
+                    }
+                    ExitCode::from(report.exit_code())
+                }
+                Err(report) => {
+                    eprintln!("{report:?}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         Command::Watch {
             project,
             checker,
