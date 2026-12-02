@@ -12,6 +12,7 @@ use oxc_span::Span;
 use serde_json::{Value as Json, json};
 
 use crate::adapter::nestjs::NestJs;
+use crate::adapter::table::TableAccess;
 use crate::adapter::{
     CallShape, DataAccess, Decorator, Framework, ModuleDecl, ModuleGraph, Provide, Providers,
     Schema, Token,
@@ -201,6 +202,12 @@ impl DataAccess for Store {
     fn generated_default(&self, _: &str) -> bool {
         false
     }
+    fn sum_key(&self) -> &str {
+        "total"
+    }
+    fn count_key(&self) -> &str {
+        "changed"
+    }
 }
 
 const TWO_CLIENTS: &str = r#"import { Controller, Param, Post } from '@nestjs/common';
@@ -258,6 +265,218 @@ fn the_interpreter_runs_the_calls_of_the_data_access_adapter_it_is_given() {
         "{store:#}"
     );
     assert_eq!(store["OrdersController.archive"], json!([]), "{store:#}");
+}
+
+/// One backend written against Prisma. [`DATASTORE_ORDERS`] is the same
+/// backend, line for line, against `datastore`.
+const PRISMA_ORDERS: &str = r#"import { Controller, Param, Post } from '@nestjs/common';
+import { PrismaClient } from '@prisma/client';
+
+@Controller('orders')
+export class OrdersController {
+  constructor(private readonly db: PrismaClient) {}
+
+  @Post()
+  open() {
+    return this.db.order.create({ data: {} });
+  }
+
+  @Post(':id/cancel')
+  cancel(@Param('id') id: string) {
+    return this.db.$transaction(
+      async (tx) => {
+        const order = await tx.order.findUniqueOrThrow({ where: { id }, select: { status: true } });
+        if (order.status !== 'PENDING') throw new Error('not pending');
+        await tx.order.update({ where: { id, status: { equals: order.status } }, data: { status: 'CANCELLED' } });
+      },
+      { isolationLevel: 'Serializable' },
+    );
+  }
+
+  @Post('archive')
+  archive() {
+    return this.db.order.updateMany({
+      where: { OR: [{ status: 'CANCELLED' }, { status: { in: ['PENDING'] } }], NOT: { status: 'PENDING' } },
+      data: { status: { set: 'ARCHIVED' } },
+    });
+  }
+
+  @Post(':id/touch')
+  touch(@Param('id') id: string) {
+    return this.db.order.upsert({ where: { id }, create: { id, status: 'PENDING' }, update: { status: 'PENDING' } });
+  }
+
+  @Post(':id/raw')
+  raw(@Param('id') id: string) {
+    return this.db.$executeRaw`UPDATE "Order" SET status = 'ARCHIVED' WHERE id = ${id}`;
+  }
+
+  @Post(':id/purge')
+  purge(@Param('id') id: string) {
+    return this.db.order.delete({ where: { id } });
+  }
+
+  @Post(':id/peek')
+  peek(@Param('id') id: string) {
+    return this.db.$transaction(async (tx) => {
+      const seen = await tx.order.findFirst({ where: { id }, select: { id: true } });
+      if (seen.status === 'CANCELLED') throw new Error('gone');
+      await tx.order.update({ where: { id }, data: { status: 'PENDING' } });
+    });
+  }
+
+  @Post('sweep')
+  async sweep() {
+    const n = await this.db.order.count({ where: { status: 'PENDING' } });
+    if (n > 0) {
+      const done = await this.db.order.updateMany({ where: { status: { notIn: ['ARCHIVED'] } }, data: { status: 'CANCELLED' } });
+      if (done.count === 0) throw new Error('raced');
+      await this.db.order.create({ data: {} });
+    }
+  }
+}
+"#;
+
+const DATASTORE_ORDERS: &str = r#"import { Controller, Param, Post } from '@nestjs/common';
+import { DataStore } from 'datastore';
+
+@Controller('orders')
+export class OrdersController {
+  constructor(private readonly db: DataStore) {}
+
+  @Post()
+  open() {
+    return this.db.Order.insert({ values: {} });
+  }
+
+  @Post(':id/cancel')
+  cancel(@Param('id') id: string) {
+    return this.db.atomically(
+      async (tx) => {
+        const order = await tx.Order.getOrFail({ filter: { id }, pick: { status: true } });
+        if (order.status !== 'PENDING') throw new Error('not pending');
+        await tx.Order.change({ filter: { id, status: { eq: order.status } }, values: { status: 'CANCELLED' } });
+      },
+      { level: 'strict' },
+    );
+  }
+
+  @Post('archive')
+  archive() {
+    return this.db.Order.changeAll({
+      filter: { any: [{ status: 'CANCELLED' }, { status: { oneOf: ['PENDING'] } }], none: { status: 'PENDING' } },
+      values: { status: { to: 'ARCHIVED' } },
+    });
+  }
+
+  @Post(':id/touch')
+  touch(@Param('id') id: string) {
+    return this.db.Order.save({ filter: { id }, ifMissing: { id, status: 'PENDING' }, ifFound: { status: 'PENDING' } });
+  }
+
+  @Post(':id/raw')
+  raw(@Param('id') id: string) {
+    return this.db.exec`UPDATE "Order" SET status = 'ARCHIVED' WHERE id = ${id}`;
+  }
+
+  @Post(':id/purge')
+  purge(@Param('id') id: string) {
+    return this.db.Order.remove({ filter: { id } });
+  }
+
+  @Post(':id/peek')
+  peek(@Param('id') id: string) {
+    return this.db.atomically(async (tx) => {
+      const seen = await tx.Order.get({ filter: { id }, pick: { id: true } });
+      if (seen.status === 'CANCELLED') throw new Error('gone');
+      await tx.Order.change({ filter: { id }, values: { status: 'PENDING' } });
+    });
+  }
+
+  @Post('sweep')
+  async sweep() {
+    const n = await this.db.Order.tally({ filter: { status: 'PENDING' } });
+    if (n > 0) {
+      const done = await this.db.Order.changeAll({ filter: { status: { noneOf: ['ARCHIVED'] } }, values: { status: 'CANCELLED' } });
+      if (done.moved === 0) throw new Error('raced');
+      await this.db.Order.insert({ values: {} });
+    }
+  }
+}
+"#;
+
+/// The op kinds of a body, nested ones included, in order.
+fn op_kinds(body: &Json, out: &mut Vec<String>) {
+    match body {
+        Json::Array(items) => items.iter().for_each(|i| op_kinds(i, out)),
+        Json::Object(o) => {
+            if let Some(op) = o.get("op").and_then(Json::as_str) {
+                out.push(op.to_owned());
+            }
+            o.values().for_each(|v| op_kinds(v, out));
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn a_library_is_its_table_and_needs_no_code() {
+    let table = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/data-access/datastore.toml"),
+    )
+    .expect("the datastore table");
+    let datastore: &'static TableAccess =
+        Box::leak(Box::new(TableAccess::parse(&table).expect("a valid table")));
+
+    let prisma_dir = Dir::new(
+        "table-prisma",
+        &[("src/orders.controller.ts", PRISMA_ORDERS)],
+    );
+    let store_dir = Dir::new(
+        "table-datastore",
+        &[("src/orders.controller.ts", DATASTORE_ORDERS)],
+    );
+    let allocator = Allocator::default();
+    let prisma_project = Project::load(&allocator, prisma_dir.path()).expect("load");
+    let mut store_project = Project::load(&allocator, store_dir.path()).expect("load");
+
+    // Under Prisma's table, the datastore backend makes no data access.
+    let unknown = bodies(&store_project, nest(&store_project));
+    let mut kinds = Vec::new();
+    op_kinds(&unknown, &mut kinds);
+    assert!(kinds.is_empty(), "{unknown:#}");
+
+    // Under its own table, the IR is exactly the Prisma backend's, op for op
+    // and position for position.
+    store_project.data = datastore;
+    let prisma = bodies(&prisma_project, nest(&prisma_project));
+    let store = bodies(&store_project, nest(&store_project));
+    assert_eq!(store, prisma);
+
+    // ... and that IR has every kind of op the backend makes (the count
+    // is an `aggregate` only under a promise that counts rows).
+    let mut kinds = Vec::new();
+    op_kinds(&prisma, &mut kinds);
+    for kind in ["create", "transaction", "read", "write", "if", "havoc"] {
+        assert!(kinds.iter().any(|k| k == kind), "no `{kind}` in {prisma:#}");
+    }
+    // The filter, the selection and the write's count each come from the
+    // table: a name it got wrong would change these.
+    let archive = &prisma["OrdersController.archive"][0];
+    assert_eq!(
+        archive["where"],
+        json!({ "in": ["CANCELLED"] }),
+        "{archive:#}"
+    );
+    let peek = &prisma["OrdersController.peek"][0]["body"];
+    assert_eq!(peek[0]["cond"], "opaque", "{peek:#}");
+    let sweep = &prisma["OrdersController.sweep"][0]["then"];
+    assert_eq!(sweep[1]["op"], "if", "{sweep:#}");
+    assert_ne!(sweep[1]["cond"], "opaque", "{sweep:#}");
+    let tx = &prisma["OrdersController.cancel"][0];
+    assert_eq!(tx["isolation"], "serializable", "{tx:#}");
+    assert_eq!(tx["body"][0]["on_no_match"], "throw", "{tx:#}");
+    assert_eq!(tx["body"][2]["where"]["same_as"], "order", "{tx:#}");
 }
 
 /// A framework unlike NestJS: every method called `run` is a cron, and the

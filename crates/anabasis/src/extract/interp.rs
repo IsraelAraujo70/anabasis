@@ -1200,7 +1200,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Name(ref n)
                         if matches!(n.root, ops::Root::Bind(b) if self.binds[b].kind == BindKind::Aggregate)
                             && n.path.len() == 2
-                            && n.path[0] == "_sum"
+                            && n.path[0] == self.p.data.sum_key()
                             && matches!(right, Value::Num(z) if z == 0.0) =>
                     {
                         Value::Name(Name {
@@ -2006,7 +2006,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 Value::Name(Name::bind(r.bind).child(key))
             }
-            Value::WriteResult(bind) if key == "count" => Value::Count(*bind),
+            Value::WriteResult(bind) if key == self.p.data.count_key() => Value::Count(*bind),
             Value::Unresolved(_) | Value::DbDynamic(..) | Value::Reaching(_) => object.clone(),
             Value::OneOf(alts) => {
                 let alts = alts.clone();
