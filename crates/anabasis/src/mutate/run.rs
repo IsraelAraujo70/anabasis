@@ -69,7 +69,7 @@ pub(super) fn run(dir: &Path, entities: &[String], mutants: Vec<Mutant>) -> Resu
     let orig_entries = baseline::entries(&orig_inc.report, &[]);
     let orig_too_large = too_large_slices(&orig_inc.report);
     let orig_state = OriginalState {
-        findings: orig_entries.iter().cloned().collect(),
+        findings: orig_entries.iter().map(finding_name).collect(),
         too_large: orig_too_large.iter().cloned().collect(),
         uncovered: uncovered_multiset(&original.ir.uncovered),
         havoc_calls: original.calls.havoc,
@@ -234,7 +234,10 @@ fn decide(orig: &OriginalState, obs: Observed) -> Decision {
     let killed_by: Vec<Entry> = checked
         .findings
         .into_iter()
-        .filter(|e| !orig.findings.contains(e) && !orig.too_large.contains(&entry_slice_key(e)))
+        .filter(|e| {
+            !orig.findings.contains(&finding_name(e))
+                && !orig.too_large.contains(&entry_slice_key(e))
+        })
         .collect();
     if !killed_by.is_empty() {
         return Decision {
@@ -371,6 +374,17 @@ fn too_large_slices(report: &check::Report) -> Vec<String> {
         .filter(|p| p.verdict == Verdict::TooLarge)
         .map(|p| format!("{}: {}", p.entity, p.promise));
     entities.chain(promises).collect()
+}
+
+/// What a finding is compared by: its baseline name without `opaque`, which
+/// says whether a not-covered entry sits at the finding's line and column,
+/// not what the finding is. A mutant that moves either would otherwise turn
+/// a finding the original has into a new one.
+fn finding_name(entry: &Entry) -> Entry {
+    Entry {
+        opaque: false,
+        ..entry.clone()
+    }
 }
 
 /// Maps a baseline finding entry to the `Slice::key` that owns it: `Entity`
@@ -606,6 +620,29 @@ mod tests {
                         checked: vec!["Order".into()],
                         too_large: BTreeSet::new(),
                         findings: vec![f_order.clone()],
+                    })),
+                },
+                status: Status::Survived,
+                covered_by: vec!["Order"],
+                killed_count: 0,
+                why_contains: None,
+            },
+            Case {
+                name: "a finding that differs only by `opaque` is the original's",
+                orig: OriginalState {
+                    findings: BTreeSet::from([f_order.clone()]),
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    check: Some(Ok(Checked {
+                        checked: vec!["Order".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![Entry {
+                            opaque: true,
+                            ..f_order.clone()
+                        }],
                     })),
                 },
                 status: Status::Survived,

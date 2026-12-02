@@ -232,11 +232,7 @@ pub fn mutate_project(dir: &Path, options: &Options) -> Result<Report, Error> {
 
 /// Checks the promises of the project at `dir` on each of `mutants`
 /// (whatever `options.operators` says), on the built-in checker.
-pub fn check_mutants(
-    dir: &Path,
-    options: &Options,
-    mutants: Vec<Mutant>,
-) -> Result<Report, Error> {
+pub fn check_mutants(dir: &Path, options: &Options, mutants: Vec<Mutant>) -> Result<Report, Error> {
     run::run(dir, &options.entities, mutants)
 }
 
