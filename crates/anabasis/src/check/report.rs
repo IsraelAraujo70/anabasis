@@ -529,18 +529,27 @@ fn at_places(model: &Model, found: &[Found]) -> Vec<Found> {
         return found.to_vec();
     };
     let places: BTreeSet<String> = havoc.places.iter().map(|p| p.at.to_string()).collect();
+    // A statement may be a havoc and something else at once (a nested
+    // write): each event once, with the first trace that raised it.
+    let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(found.len());
     for f in found {
-        if f.event.at == HAVOC_AT {
-            out.extend(places.iter().map(|at| Found {
-                event: super::tla::Event {
-                    at: at.clone(),
-                    ..f.event.clone()
-                },
-                trace: f.trace.clone(),
-            }));
+        let ats: Vec<&str> = if f.event.at == HAVOC_AT {
+            places.iter().map(String::as_str).collect()
         } else {
-            out.push(f.clone());
+            vec![f.event.at.as_str()]
+        };
+        for at in ats {
+            let event = super::tla::Event {
+                at: at.to_owned(),
+                ..f.event.clone()
+            };
+            if seen.insert(event.clone()) {
+                out.push(Found {
+                    event,
+                    trace: f.trace.clone(),
+                });
+            }
         }
     }
     out
@@ -1195,9 +1204,11 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str, last_at: &s
                     status_of(after, "status")
                 )
             };
+            // Run 1: any run of the process could take it (run 0 is no
+            // process's, and shows no place).
             steps.push(Step {
                 process: place.process.clone(),
-                run: 0,
+                run: 1,
                 at: place.at.clone(),
                 via: place.via.clone(),
                 what,

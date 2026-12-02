@@ -1644,19 +1644,23 @@ On large real code a model did not finish because each havoc step of a run
 branched over every value of the status (68 to 91% of the steps, 400 to
 1,050 next states per state); the checker was not the bottleneck.
 
-- In a model of one row with no transaction, lease, counts or related row,
-  where nothing after a havoc in its step hears a provider, the havocs of
-  the row run as one step of the model, enabled at any moment, that writes
-  any status and tracked values and raises the havoc events at every havoc
-  of the row; runs go past their havocs, and a process left with only
-  reads leaves the model. Any other model keeps a step per havoc. The
+- In a model of one row with no lease, counts or related row, where no
+  havoc is in a transaction or a loop and nothing after a havoc in its step
+  hears a provider or ends a transaction, the havocs of the row run as one
+  step of the model, enabled whenever the row lock is free and no atomic
+  step runs, that writes any status and tracked values and raises the havoc
+  events at every havoc of the row; runs go past their havocs, and a
+  process left with only reads leaves the model. Any other model keeps a
+  step per havoc. The
   condition and the soundness argument are in
   [`model.md`](model.md#havoc-subsumption).
 - `tests/model.rs`: a process that reads, goes through M havocs and writes
   has the same number of states for M = 2 and 6 (207 and 1,071 with a step
   per havoc: seen failing), and each havoc is still reported where it is,
   with a trace that ends there, on everystate and TLC; the same process in
-  a transaction keeps a step per havoc.
+  a transaction, and a havoc in a loop (seen failing when subsumed: a stale
+  write lost), keep a step per havoc. Every corpus report is identical
+  before and after.
 - Time on the CI performance project: see
   [`model.md`](model.md#performance).
 

@@ -451,6 +451,9 @@ pub struct Stmt {
     /// On the related row `par` (`Model::parent`), not on a row of the
     /// entity.
     pub parent: bool,
+    /// In the body of a loop: a path past it may come back to the loop's
+    /// head, which a walk does not enter twice (`ProcCompiler::walk`).
+    pub in_loop: bool,
     /// For a statement of a process the model runs for several havoc-only
     /// ones ([`compile_collapsed`]): every place it stands for, its own
     /// first. Empty otherwise.
@@ -1438,38 +1441,45 @@ fn compile_with(
 /// model ([`HavocStep`]), the model already being of one row, with no lease,
 /// related row or counts. Each havoc then makes one choice, the row's new
 /// status and tracked values: no row among several, no lease holder, no
-/// connection to write through, no count; and the rest of its step reads
-/// nothing shared (no provider's word after it), so the run may take that
-/// rest earlier, in the step that goes past the havoc. And no run holds
-/// anything a havoc would meet: with no transaction the model has no row
-/// lock, key lock, lock by id, committed copy or atomic step (each comes
-/// with one).
+/// count, and no connection to write through, since none is in a
+/// transaction. None is in a loop: the walk past a havoc there may come back
+/// to the loop's head, where it stops, so a run would lose the iteration
+/// the havoc was in. The rest of a havoc's step reads nothing shared (no
+/// provider's word, no transaction end after it), so the run may take that
+/// rest earlier, in the step that goes past the havoc. A havoc outside a
+/// transaction meets only what a run holds that the havoc step meets too:
+/// it waits for the row lock to be free and runs in no other run's atomic
+/// step.
 fn subsumable(procs: &[Proc]) -> bool {
-    let plain = procs.iter().flat_map(|p| &p.stmts).all(|s| {
-        !s.in_tx && !s.parent && !matches!(s.kind, StmtKind::CountHavoc { .. } | StmtKind::MsgHavoc)
+    let plain = procs.iter().flat_map(|p| &p.stmts).all(|s| match s.kind {
+        StmtKind::Havoc => !s.in_tx && !s.parent && !s.in_loop,
+        StmtKind::CountHavoc { .. } | StmtKind::MsgHavoc => false,
+        _ => true,
     });
-    let hears_after = |p: &Proc, a: &Action| {
+    let shared_after = |p: &Proc, a: &Action| {
         a.micro
             .iter()
             .skip_while(|m| {
                 !matches!(m, Micro::Run { stmt, .. } if matches!(p.stmts[*stmt].kind, StmtKind::Havoc))
             })
-            .any(|m| {
-                matches!(m, Micro::Hear { from, .. } if !matches!(from, Heard::Any { .. }))
+            .any(|m| match m {
+                Micro::Hear { from, .. } => !matches!(from, Heard::Any { .. }),
+                Micro::TxEnd { .. } | Micro::Pause => true,
+                _ => false,
             })
     };
     plain
         && procs
             .iter()
-            .all(|p| !p.actions.iter().any(|a| hears_after(p, a)))
+            .all(|p| !p.actions.iter().any(|a| shared_after(p, a)))
 }
 
 /// Takes every havoc of the row out of the runs ([`HavocStep`]): the steps
 /// that run one, and the steps that stop before one. What is left of each
 /// run are the paths that go past its havocs, which every run already had
 /// (a havoc may do nothing: `ProcCompiler::walk`). A process left with only
-/// reads changes nothing and is dropped, with the havoc-only processes it
-/// ran for. `None` when no run took a step at a havoc.
+/// reads, none in an atomic step, changes nothing and is dropped, with the
+/// havoc-only processes it ran for. `None` when no run took a step at a havoc.
 fn subsume(procs: &mut Vec<Proc>, collapsed: &mut Vec<(usize, String)>) -> Option<HavocStep> {
     let is_havoc = |s: &Stmt| matches!(s.kind, StmtKind::Havoc);
     let mut places = Vec::new();
@@ -1507,11 +1517,11 @@ fn subsume(procs: &mut Vec<Proc>, collapsed: &mut Vec<(usize, String)>) -> Optio
         let stmts = &proc.stmts;
         proc.actions
             .retain(|a| !is_havoc(&stmts[a.stmt]) && a.to.is_none_or(|t| !before.contains(&t)));
+        // A read holds no lock; one in a `Serializable` transaction stops
+        // every other run.
         let changes = proc.actions.iter().any(|a| {
-            !matches!(
-                stmts[a.stmt].kind,
-                StmtKind::Read { .. } | StmtKind::ReadMany { .. }
-            )
+            let s = &stmts[a.stmt];
+            s.atomic || !matches!(s.kind, StmtKind::Read { .. } | StmtKind::ReadMany { .. })
         });
         if !changes {
             dropped.push((proc.pid, proc.id.clone()));
@@ -3154,6 +3164,7 @@ impl<'m> ProcCompiler<'m> {
             needs_born: false,
             needs_set: None,
             parent: false,
+            in_loop: false,
             places: Vec::new(),
         })
     }
@@ -4198,6 +4209,7 @@ impl<'m> ProcCompiler<'m> {
                             needs_born: false,
                             needs_set: None,
                             parent: false,
+                            in_loop: false,
                             places: Vec::new(),
                         });
                         let stmt = self.stmts.len() - 1;
@@ -4271,7 +4283,11 @@ impl<'m> ProcCompiler<'m> {
         });
         let mut iterate = Vec::new();
         for body in bodies {
+            let first = self.stmts.len();
             let next = self.flatten(&body.nodes, head, tx);
+            self.stmts[first..]
+                .iter_mut()
+                .for_each(|s| s.in_loop = true);
             iterate.push(self.add(G::IterStart {
                 resets: resets.to_vec(),
                 choose: choose.to_vec(),

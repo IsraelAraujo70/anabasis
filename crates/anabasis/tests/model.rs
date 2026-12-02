@@ -588,7 +588,8 @@ fn havoc_only_processes_do_not_grow_the_model() {
 
 /// `Doc.settle` reads the row, goes through `havocs` calls the extractor
 /// cannot follow (`opaque_steps`, from line 41) and closes the row; in a
-/// transaction with `in_tx`. Next to a create and an open.
+/// transaction with `in_tx`. Next to a create, an open, and a void in a
+/// transaction, which holds the row lock.
 fn settle_ir(havocs: u32, in_tx: bool) -> Ir {
     let mut body = vec![read("doc", "id", 31), guard_throw("doc", &["OPEN"], 32)];
     body.extend(opaque_steps(40, havocs));
@@ -608,6 +609,19 @@ fn settle_ir(havocs: u32, in_tx: bool) -> Ir {
                 vec![write(by_id("id"), json!({"in": ["NEW"]}), "OPEN", 11)],
             ),
             process("Doc.settle", 29, body),
+            process(
+                "Doc.void",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![
+                        read("doc", "id", 22),
+                        guard_throw("doc", &["NEW", "OPEN"], 23),
+                        write(by_id("id"), json!("any"), "VOID", 25),
+                    ],
+                )],
+            ),
         ],
     )
 }
@@ -636,7 +650,7 @@ fn states_and_havoc_step(ir: &Ir, name: &str) -> (u64, bool) {
     (report.entities[0].states, module.contains("\nHavoc =="))
 }
 
-/// The havocs of a model with no transaction run as one step of the model
+/// The havocs of a model outside transactions run as one step of the model
 /// (`docs/model.md`, "Havoc subsumption"): the states no longer grow with the
 /// havocs a run goes through, and each havoc is still reported where it is,
 /// with a trace that ends there. Seen failing with a step per havoc:
@@ -689,14 +703,14 @@ fn havoc_steps_do_not_grow_the_model() {
     }
 }
 
-/// A model with a transaction keeps a step per havoc: a havoc there may
-/// write through the run's connection, and waits for row locks. Its states
-/// still grow with the havocs, and the module has no havoc step.
+/// A model with a havoc inside a transaction keeps a step per havoc: such
+/// a havoc may write through the run's connection, which holds the row lock.
+/// Its states still grow with the havocs, and the module has no havoc step.
 #[test]
-fn a_model_with_a_transaction_keeps_a_step_per_havoc() {
+fn a_havoc_in_a_transaction_keeps_a_step_per_havoc() {
     let (two, step) = states_and_havoc_step(&settle_ir(2, true), "settle-tx-2");
     let (four, _) = states_and_havoc_step(&settle_ir(4, true), "settle-tx-4");
-    assert!(!step, "no havoc step in a model with a transaction");
+    assert!(!step, "no havoc step with a havoc in a transaction");
     assert!(two < four, "{two} states with 2 havocs, {four} with 4");
     let report = check(&settle_ir(2, true));
     let lines: BTreeSet<u32> = offending(&report, Promise::TerminalIsFinal)
@@ -708,6 +722,52 @@ fn a_model_with_a_transaction_keeps_a_step_per_havoc() {
         "{lines:?}\n{}",
         check::report::render(&report)
     );
+}
+
+/// A model with a havoc in a loop keeps a step per havoc: the walk past it
+/// may come back to the loop's head, where it stops, which would lose what
+/// the rest of the iteration does. Here the close acts on a row read OPEN
+/// that a havoc in the loop changed, past a test of that read in the same
+/// iteration. Seen failing with such havocs run as one step: no stale write
+/// at line 90.
+#[test]
+fn a_havoc_in_a_loop_keeps_a_step_per_havoc() {
+    let ir = ir(
+        &["id"],
+        vec![
+            process("Doc.create", 1, vec![create(2)]),
+            process(
+                "Doc.open",
+                10,
+                vec![write(by_id("id"), json!({"in": ["NEW"]}), "OPEN", 11)],
+            ),
+            process(
+                "Doc.settle",
+                29,
+                vec![
+                    read("doc", "id", 31),
+                    json!({"op": "read_many", "entity": "Doc", "where": "any", "bind": "all",
+                           "at": at(33)}),
+                    json!({"op": "for_each", "source": "all", "bind": "all[]", "at": at(34),
+                    "body": [
+                        {"op": "havoc", "entity": "Doc", "at": at(35)},
+                        guard_throw("doc", &["OPEN"], 36),
+                    ]}),
+                    write(by_id("id"), json!("any"), "DONE", 90),
+                ],
+            ),
+        ],
+    );
+    let report = check(&ir);
+    assert!(
+        offending(&report, Promise::NoStaleTransition)
+            .iter()
+            .any(|(line, _)| *line == 90),
+        "{}",
+        check::report::render(&report)
+    );
+    let (_, step) = states_and_havoc_step(&ir, "loop");
+    assert!(!step, "no havoc step with a havoc in a loop");
 }
 
 /// The same for a user promise: every havoc-only process breaks it where

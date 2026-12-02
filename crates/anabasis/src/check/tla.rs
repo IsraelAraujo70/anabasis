@@ -652,7 +652,13 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
     let symmetry = model.symmetry && !observe;
     let _ = writeln!(out, "---- MODULE {name} ----");
     let mut extends: Vec<&str> = Vec::new();
-    if model.has_inputs || has_vals(model) || multi || has_cnt(model) || model.msgs > 0 {
+    if model.has_inputs
+        || has_vals(model)
+        || model.decimal
+        || multi
+        || has_cnt(model)
+        || model.msgs > 0
+    {
         extends.push("Integers");
     }
     let budget = budget_module_name(model);
@@ -772,7 +778,7 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
     if model.msgs > 0 {
         let _ = writeln!(out, "MsgSlots == 1..{}", model.msgs);
     }
-    if model.has_inputs || has_vals(model) {
+    if model.has_inputs || has_vals(model) || model.decimal {
         let _ = writeln!(
             out,
             "Values == {}..{}",
@@ -1526,12 +1532,24 @@ const HAVOC_ACTION: &str = "Havoc";
 /// moment, the row takes any status, or none, and any tracked values, as a
 /// havoc step of a run did (`run`, `StmtKind::Havoc` outside a transaction,
 /// one row, no lease, no count), with the events of such a step at
-/// [`HAVOC_AT`].
+/// [`HAVOC_AT`]: it waits for the row lock and for any atomic step, and
+/// commits at once.
 fn havoc_text(model: &Model) -> String {
     let mut exists = vec![format!("t \\in States \\cup {{{}}}", string(ABSENT))];
     let mut lets = Vec::new();
-    let mut conj = vec!["status' = t".to_owned()];
+    let mut conj = vec![];
+    if model.has_tx {
+        conj.push("rowLock = NONE".to_owned());
+    }
+    if model.has_atomic {
+        conj.push("atomic = NONE".to_owned());
+    }
+    conj.push("status' = t".to_owned());
     let mut set = vec!["status", "event"];
+    if model.has_tx {
+        conj.push("committed' = t".to_owned());
+        set.push("committed");
+    }
     let nv = if has_vals(model) {
         let fs: Vec<String> = model
             .nums
@@ -1542,6 +1560,10 @@ fn havoc_text(model: &Model) -> String {
         exists.push(format!("nv \\in [{}]", fs.join(", ")));
         conj.push("vals' = nv".into());
         set.push("vals");
+        if model.has_tx {
+            conj.push("cvals' = nv".into());
+            set.push("cvals");
+        }
         "nv"
     } else {
         "vals"
@@ -1565,10 +1587,16 @@ fn havoc_text(model: &Model) -> String {
             } else {
                 ""
             };
-            // Values chosen in `Values` are in `Followed`: never a halt.
+            // On the committed row. Values chosen in `Values` are in
+            // `Followed`: never a halt, never an uncommitted value outside.
+            let (cs, cv) = if model.has_tx {
+                ("committed", "cvals")
+            } else {
+                ("status", "vals")
+            };
             format!(
                 "PromEv({}, {}, {at})",
-                row_args(model, "status", "vals", "did", "hist", "cnt"),
+                row_args(model, cs, cv, "did", "hist", "cnt"),
                 row_args(model, "t", nv, "did", h, "cnt")
             )
         }

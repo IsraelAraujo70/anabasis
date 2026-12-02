@@ -277,8 +277,9 @@ one step of the model instead of a step of each run that reaches them
 
 - no run takes a step at a havoc: it goes past it, as it already could
   when the code there did nothing ("Paths");
-- one step, enabled at any moment, leaves the row in any status, or absent,
-  with any tracked values (and `born`, `hist` as a havoc step left them),
+- one step, enabled whenever no run holds the row lock or is in an atomic
+  step, leaves the row in any status, or absent, with any tracked values,
+  committed at once (and `born`, `hist` as a havoc step left them),
   and raises the events a havoc step raised at `*havoc`, a token the report
   reads as every havoc of the row that some run took a step at;
 - a process left with no step but reads changes nothing and leaves the
@@ -289,29 +290,40 @@ when it is the last step, else as the first havoc of the model: any of them
 could take it.
 
 **When** (`model::subsumable`, checked on the built model; any other model
-keeps a step per havoc, `tests/model.rs` checks one with a transaction).
+keeps a step per havoc, `tests/model.rs` checks a havoc in a transaction
+and one in a loop).
 Each havoc must make one choice, the row's new status and values, and meet
 nothing a run holds:
 
 - one row, no related row (a havoc there picks a row);
 - no lease (a havoc may take it for the run it is in) and no counts or
   outbox (a havoc of a count is reported at once and not followed);
-- no transaction anywhere in the model: then there is no row lock,
-  committed copy, key lock, lock by id or atomic step, which a havoc waits
-  for or writes through;
+- no havoc in a transaction (it may write through the run's connection,
+  which holds the row lock). A havoc outside one meets only the row lock,
+  which it waits to be free, and another run's atomic step, in which it
+  does not run: the havoc step has the same two guards, and writes the
+  committed row too, as such a havoc did. Neither reads or writes key
+  locks or locks by id;
+- no havoc in a loop: the walk past it may come back to the loop's head,
+  which a walk does not enter twice ("an iteration that comes back to the
+  head without running a statement did nothing"), so the iteration the
+  havoc was in, and what its tests narrow or hear, would be lost;
 - what follows a havoc in its step reads nothing shared: no provider's word
-  after it (an honest answer depends on what the provider did by then).
-  Tests, throws, loop starts and inputs read only the run's own record.
+  (an honest answer depends on what the provider did by then) and no
+  transaction end after it. Tests, throws and inputs read only the run's
+  own record.
 
 **Every behaviour of the code is still in the model.** Write M for the
 model with a step per havoc and M' for this one. A havoc step of M, at
-havoc X, reads only shared variables (no guard but `born`, for a havoc
-that names the row by a generated id) and the run's place, and writes the
-row, `born`, `hist`, the run's place and its `known`. Take a behaviour of M
+havoc X, reads only shared variables (its guards: the row lock is free, no
+atomic step runs) and the run's place, and writes the row and its
+committed copy, `born`, `hist`, the run's place and its `known`. Take a behaviour of M
 and a run in it that stops before X (a step S1 that runs statement P and
 the path m1 to X) and later takes a havoc step S2 there (X, then the path
 m2 to the next stop B). M has the step S' from P along m1, past X, along
-m2 to B: the walk past a havoc and the steps after it are the same paths.
+m2 to B: the walk past a havoc and the steps after it are the same paths
+(outside a loop; inside one, the walk past X stops at the loop's head,
+which is why the condition leaves loops out).
 In M', the run takes S' when M took S1, and the havoc step with the same
 choice when M took S2. S' changes what S1 changed and raises the same
 events (those of P, and a user promise's, on the same change). m2, taken
@@ -324,20 +336,23 @@ of M's at every later write: every stale write M reports, M' reports. A
 step of M that stays at X (a havoc may run again) is one havoc step of M'.
 So every state of the row M reaches, M' reaches, with every event, at the
 same place, with the same from and to. A process M' drops has only reads
-left, which change no shared variable, raise no event and, with no
-transaction, take no lock.
+left, none in an atomic step: a read changes no shared variable, raises
+no event and takes no lock (a commit or rollback of a transaction that
+only read changes nothing either).
 
 **What it adds** (where M' may report what M does not; the contract allows
 more behaviours, never fewer). The havoc step may run at a moment no run is
-at a havoc, even before any could reach one (before a create, for a havoc
-by a generated id, or before a test that guards it holds), and its events
+at a havoc, even before any could reach one (before a create, or before a
+test that guards the havoc holds), and its events
 are raised at every havoc, also one whose run could not be there then, or
 ever (code past a test that never holds). And a run that read the row and
 then went through a havoc still acts on what it read, where M forgot it:
 M already reports such a write as stale through the path that goes past
 the havoc whenever another run can change the row in between, which
-another run of the havoc's own process does. On the corpus nothing
-changes: no case has a havoc of a tracked row the subsumption takes.
+another run of the havoc's own process does. A havoc no run can reach
+still makes every status reachable and left, so `no-dead-state` may hold
+where M found a dead state. On the corpus nothing changes: every report of
+the 86 twins is identical before and after (timings aside).
 
 **What it saves.** The states of a run no longer count the havocs it goes
 through, and each state has one step that branches over the row's values
