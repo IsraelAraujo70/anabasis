@@ -18,6 +18,7 @@ pub(crate) mod interp;
 mod lookup;
 pub(crate) mod ops;
 mod sql;
+mod summary;
 mod taint;
 pub(crate) mod value;
 mod writes;
@@ -167,7 +168,7 @@ pub(crate) struct Extractor<'p, 'a> {
     /// have changed in memory: names through them are unknown.
     pub dirty: HashSet<ops::Root>,
     /// Above zero while evaluating module-level initializers: no calls run.
-    pure: u32,
+    pub(crate) pure: u32,
     /// Some entity has tracked numeric fields: comparisons of integers are
     /// conditions.
     pub track_nums: bool,
@@ -251,6 +252,16 @@ pub(crate) struct Extractor<'p, 'a> {
     pub(crate) choices: lookup::Choices,
     /// The labels of the loop or switch about to run (`a: b: for ...`).
     pub labels: Vec<String>,
+    /// The span of the `void` call whose method a write summary may stand
+    /// for, and the summary `call_func` used for it (`summary`).
+    pub summarize_at: Option<Span>,
+    pub summarized: Option<summary::Summary>,
+    /// Write summaries of methods, once computed; those being computed,
+    /// outermost first; and the outermost of those the current computation
+    /// read.
+    pub summaries: HashMap<summary::SummaryKey, summary::Summary>,
+    pub summarizing: Vec<summary::SummaryKey>,
+    pub summary_read: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -645,6 +656,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             awaited: false,
             choices: lookup::Choices::default(),
             labels: Vec::new(),
+            summarize_at: None,
+            summarized: None,
+            summaries: HashMap::new(),
+            summarizing: Vec::new(),
+            summary_read: usize::MAX,
             settled: 0,
             moved_keys: BTreeSet::new(),
             parent_locks: HashMap::new(),
@@ -1178,7 +1194,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.answers.get(&key)
     }
 
-    fn fresh_id(&mut self) -> u32 {
+    pub(crate) fn fresh_id(&mut self) -> u32 {
         self.next_id += 1;
         self.next_id
     }
@@ -1248,7 +1264,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.ents[entity].set_later.clear();
         self.moved_keys.insert((entity, None));
         let site = self.site(span);
-        self.emit(IOp::Havoc { entity, site });
+        self.emit(IOp::Havoc {
+            entity,
+            fields: None,
+            site,
+        });
         self.uncover(span, why);
     }
 
@@ -1261,6 +1281,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.moved_keys.insert((entity, None));
             self.emit(IOp::Havoc {
                 entity,
+                fields: None,
                 site: site.clone(),
             });
         }

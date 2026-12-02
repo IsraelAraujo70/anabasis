@@ -813,6 +813,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 self.binary(b.operator, &left, &right)
             }
+            Expression::UnaryExpression(u)
+                if u.operator == UnaryOperator::Void
+                    && let Expression::CallExpression(call) = strip_parens(&u.argument) =>
+            {
+                self.eval_void_call(call);
+                Value::Undefined
+            }
             Expression::UnaryExpression(u) => {
                 let v = self.eval(&u.argument);
                 match u.operator {
@@ -2509,7 +2516,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     // ----- calls ------------------------------------------------------------
 
-    fn eval_call(&mut self, call: &'a CallExpression<'a>, awaited: bool) -> Value<'a> {
+    pub(crate) fn eval_call(&mut self, call: &'a CallExpression<'a>, awaited: bool) -> Value<'a> {
         if self.pure > 0 {
             return Value::Unknown;
         }
@@ -2522,7 +2529,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Statements started by a call whose promise is not awaited where it
     /// starts may run after whatever follows: their place in the order is
     /// not known.
-    fn detach_unawaited(&mut self, start: usize, awaited: bool, span: Span) {
+    pub(crate) fn detach_unawaited(&mut self, start: usize, awaited: bool, span: Span) {
         // Statements an argument awaited ran before the call started.
         let start = start.max(self.settled.min(self.block.len()));
         if awaited || self.block.len() <= start {
@@ -2539,7 +2546,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         );
     }
 
-    fn eval_call_inner(&mut self, call: &'a CallExpression<'a>) -> Value<'a> {
+    pub(crate) fn eval_call_inner(&mut self, call: &'a CallExpression<'a>) -> Value<'a> {
         let callee = strip_parens(&call.callee);
         if let Some(member) = callee.as_member_expression()
             && let Some(prop) = prop_name(member)
@@ -3472,6 +3479,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
         args: Vec<Value<'a>>,
         span: Span,
     ) -> Value<'a> {
+        // `void <call>`: the method's write summary stands for the call.
+        if self.summarize_at == Some(span) {
+            self.summarize_at = None;
+            if let Some(summary) = self.detached_summary(func, &args, span) {
+                self.summarized = Some(summary);
+                return Value::Unknown;
+            }
+        }
         let key = func.key();
         if self.frames.iter().any(|f| f.func == key) {
             if self.value_reaches_db(&Value::Func(func.clone())) {
