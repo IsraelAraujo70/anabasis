@@ -3,6 +3,8 @@
 //! fixed twin, exact mutant lists for selected twins, and every rule edge on a
 //! dedicated fixture.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,16 +12,13 @@ use std::path::{Path, PathBuf};
 use anabasis::ir::Loc;
 use anabasis::mutate::{Edit, Mutant, Operator, generate};
 use anabasis_corpus::{Variant, cases_dir, load};
+use common::{case_twin, normalize_source};
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mutate-sites")
-}
-
-fn case_twin(case: &str, variant: &str) -> PathBuf {
-    cases_dir().join(case).join(variant)
 }
 
 /// Parses `source` with oxc and asserts there are no diagnostics.
@@ -32,37 +31,6 @@ fn assert_parses(source: &str, path: &Path, label: &str) {
         "{label}: mutated file did not parse:\n{:?}\n--- source ---\n{source}",
         parsed.diagnostics
     );
-}
-
-/// Strips `//` and `/* */` comments (via oxc comment spans, respecting strings
-/// and template literals) and removes all whitespace.
-fn normalize(source: &str, path: &Path) -> String {
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    assert!(
-        parsed.diagnostics.is_empty(),
-        "failed to parse {} while normalizing",
-        path.display()
-    );
-    let mut out = String::with_capacity(source.len());
-    let mut from = 0usize;
-    for comment in &parsed.program.comments {
-        let start = comment.span.start as usize;
-        let end = comment.span.end as usize;
-        for c in source[from..start].chars() {
-            if !c.is_whitespace() {
-                out.push(c);
-            }
-        }
-        from = end;
-    }
-    for c in source[from..].chars() {
-        if !c.is_whitespace() {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// Byte offsets of every `\n` and `\r` in `source`.
@@ -105,7 +73,7 @@ fn assert_single_twin_match(case: &str, rel_file: &str, operator: Operator) {
     let buggy_path = buggy_dir.join(rel_file);
     let fixed_src = fs::read_to_string(&fixed_path).expect("read fixed file");
     let buggy_src = fs::read_to_string(&buggy_path).expect("read buggy file");
-    let want = normalize(&buggy_src, &buggy_path);
+    let want = normalize_source(&buggy_src, &buggy_path);
 
     let mutants = generate(&fixed_dir).unwrap_or_else(|e| panic!("{case}: {e:?}"));
     let matches: Vec<&Mutant> = mutants
@@ -113,7 +81,7 @@ fn assert_single_twin_match(case: &str, rel_file: &str, operator: Operator) {
         .filter(|m| m.operator == operator && m.at.file == rel_file)
         .filter(|m| {
             let mutated = m.apply(&fixed_src);
-            normalize(&mutated, &fixed_path) == want
+            normalize_source(&mutated, &fixed_path) == want
         })
         .collect();
     assert_eq!(
@@ -138,7 +106,7 @@ fn assert_double_lock_twin_match(case: &str, rel_file: &str) {
     let buggy_path = buggy_dir.join(rel_file);
     let fixed_src = fs::read_to_string(&fixed_path).expect("read fixed file");
     let buggy_src = fs::read_to_string(&buggy_path).expect("read buggy file");
-    let want = normalize(&buggy_src, &buggy_path);
+    let want = normalize_source(&buggy_src, &buggy_path);
 
     let mutants = generate(&fixed_dir).unwrap_or_else(|e| panic!("{case}: {e:?}"));
     let locks: Vec<&Mutant> = mutants
@@ -152,7 +120,7 @@ fn assert_double_lock_twin_match(case: &str, rel_file: &str) {
     );
     let mutated = apply_combined(&fixed_src, &locks);
     assert_eq!(
-        normalize(&mutated, &fixed_path),
+        normalize_source(&mutated, &fixed_path),
         want,
         "{case}: applying both drop-row-lock mutants did not match buggy twin"
     );

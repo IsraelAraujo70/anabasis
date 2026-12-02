@@ -5,19 +5,15 @@
 mod common;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use anabasis::baseline;
 use anabasis::check::Checker;
 use anabasis::ir::Loc;
 use anabasis::mutate::{self, Edit, Mutant, Operator, Options, Status};
-use common::{BIN, TempDir, copy_project};
+use common::{BIN, TempDir, case_twin, copy_project};
 use serde_json::Value;
-
-fn case(name: &str, variant: &str) -> PathBuf {
-    anabasis_corpus::cases_dir().join(name).join(variant)
-}
 
 /// Computes 1-based `(line, column)` of byte offset `offset` in `text`.
 fn line_col(text: &str, offset: usize) -> (u32, u32) {
@@ -86,8 +82,8 @@ fn blank_mutant(
 
 #[test]
 fn killed_mutant_has_the_buggy_twins_findings() {
-    let fixed = case("20-order-cas-webhook", "fixed");
-    let buggy = case("20-order-cas-webhook", "buggy");
+    let fixed = case_twin("20-order-cas-webhook", "fixed");
+    let buggy = case_twin("20-order-cas-webhook", "buggy");
     let mutant = blank_mutant(
         &fixed,
         "src/orders/orders.service.ts",
@@ -126,7 +122,7 @@ fn killed_mutant_has_the_buggy_twins_findings() {
 fn survived_against_weak_spec_killed_by_strong_spec() {
     let dir = TempDir::new("mutate-wallet-spec");
     let app = dir.0.join("app");
-    copy_project(&case("09-wallet-close-deposit", "fixed"), &app);
+    copy_project(&case_twin("09-wallet-close-deposit", "fixed"), &app);
 
     let make_mutant = || {
         blank_mutant(
@@ -192,7 +188,7 @@ fn survived_against_weak_spec_killed_by_strong_spec() {
 
 #[test]
 fn not_covered_when_edit_changes_no_model() {
-    let fixed = case("20-order-cas-webhook", "fixed");
+    let fixed = case_twin("20-order-cas-webhook", "fixed");
     let mutant = replace_mutant(
         &fixed,
         "src/orders/orders.service.ts",
@@ -215,7 +211,7 @@ fn not_covered_when_edit_changes_no_model() {
 
 #[test]
 fn invalid_is_never_killed() {
-    let fixed = case("20-order-cas-webhook", "fixed");
+    let fixed = case_twin("20-order-cas-webhook", "fixed");
     // Drops both `{` (syntax error) and `, status: current.status` (which would
     // otherwise be killed).
     let mutant = replace_mutant(
@@ -241,7 +237,7 @@ fn invalid_is_never_killed() {
 
 #[test]
 fn not_modeled_is_never_killed() {
-    let fixed = case("20-order-cas-webhook", "fixed");
+    let fixed = case_twin("20-order-cas-webhook", "fixed");
     // Adding a spread after `status` makes the extractor model the write as
     // "any status" (uncovered), which violates `follows-transition-table`.
     let mutant = replace_mutant(
@@ -273,7 +269,7 @@ fn not_modeled_is_never_killed() {
 fn unknown_when_original_is_over_budget() {
     let dir = TempDir::new("mutate-budget");
     let app = dir.0.join("app");
-    copy_project(&case("20-order-cas-webhook", "fixed"), &app);
+    copy_project(&case_twin("20-order-cas-webhook", "fixed"), &app);
     let toml_path = app.join("anabasis.toml");
     let mut toml = fs::read_to_string(&toml_path).expect("anabasis.toml");
     toml.push_str("\n[check.budget]\nstates = 3\nexit = 7\n");
@@ -312,7 +308,7 @@ fn unknown_when_original_is_over_budget() {
 
 #[test]
 fn a_finding_the_original_already_has_kills_nothing() {
-    let buggy = case("09-wallet-close-deposit", "buggy");
+    let buggy = case_twin("09-wallet-close-deposit", "buggy");
     let rel = "src/wallets/wallets.service.ts";
     let source = fs::read_to_string(buggy.join(rel)).expect("wallets service");
     // Unwrap `close`'s `$transaction`: changes the model (`Wallet` and
@@ -365,7 +361,7 @@ fn a_finding_the_original_already_has_kills_nothing() {
 
 #[test]
 fn bad_edits_are_invalid_without_panicking() {
-    let fixed = case("20-order-cas-webhook", "fixed");
+    let fixed = case_twin("20-order-cas-webhook", "fixed");
     let rel = "src/orders/orders.service.ts";
     let make = |what: &str, edits: Vec<Edit>| Mutant {
         operator: Operator::DropStatusGuard,
@@ -433,7 +429,7 @@ fn bad_edits_are_invalid_without_panicking() {
 
 #[test]
 fn cli_mutate_formats_and_validates_flags() {
-    let fixed = case("20-order-cas-webhook", "fixed");
+    let fixed = case_twin("20-order-cas-webhook", "fixed");
 
     // JSON format: parses cleanly, has `"mutate": 0`, reports the no-site
     // note and exits 0: this twin takes no lock.
