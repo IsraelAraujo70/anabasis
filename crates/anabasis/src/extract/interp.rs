@@ -381,11 +381,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// Whether the value at `n` may no longer be what the name says: it lies
-    /// below a value handed to code the extractor cannot follow.
+    /// below a value handed to code the extractor cannot follow. A field of
+    /// a read may itself be an object that code changes in place (a
+    /// `Decimal`, a `Date`, JSON): handing it out changes it too. A field of
+    /// an input is a primitive or what lies below it.
     pub(crate) fn changed(&self, n: &Name) -> bool {
-        self.dirty
-            .iter()
-            .any(|d| d.root == n.root && n.path.len() > d.path.len() && n.path.starts_with(&d.path))
+        self.dirty.iter().any(|d| {
+            let below = match d.root {
+                ops::Root::Bind(_) if !d.path.is_empty() => n.path.len() >= d.path.len(),
+                _ => n.path.len() > d.path.len(),
+            };
+            d.root == n.root && below && n.path.starts_with(&d.path)
+        })
     }
 
     /// Code the extractor cannot follow may change what this read or input
@@ -2061,24 +2068,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// Whether `class` is `ancestor` or extends it, through classes of the
-    /// project. A parent the extractor cannot name may be anything.
+    /// project. A parent the extractor cannot name (a mixin's result, a
+    /// binding that holds some class) may be anything; a class of a package
+    /// or a global one (`PrismaClient`, `Error`) is none of the project's.
     fn descends(&mut self, class: ClassRef<'a>, ancestor: ClassRef<'a>) -> bool {
-        let mut at = Some(class);
+        let mut at = class;
         for _ in 0..32 {
-            let Some(c) = at else {
+            if at.key() == ancestor.key() {
+                return true;
+            }
+            let Some(heritage) = &at.class.heritage else {
                 return false;
             };
-            if c.key() == ancestor.key() {
+            let Expression::Identifier(id) = &heritage.expression else {
                 return true;
+            };
+            match self.super_class(at) {
+                Some(parent) => at = parent,
+                None => {
+                    let outside = self.symbol_of(at.file, id).is_none()
+                        || self.imported_name(at.file, id).is_some();
+                    return !outside;
+                }
             }
-            if c.class
-                .heritage
-                .as_ref()
-                .is_some_and(|h| !matches!(h.expression, Expression::Identifier(_)))
-            {
-                return true;
-            }
-            at = self.super_class(c);
         }
         true
     }
@@ -2774,10 +2786,51 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Instance(_) | Value::Class(_) | Value::Object(_) => {
                 match self.member(&object, prop) {
                     f @ Value::Func(_) => self.call_value(call, f),
-                    _ => self.unknown_call(call, Some((object_expr, prop))),
+                    _ => {
+                        self.receiver_handed_out(&object, prop);
+                        self.unknown_call(call, Some((object_expr, prop)))
+                    }
                 }
             }
-            _ => self.unknown_call(call, Some((object_expr, prop))),
+            _ => {
+                self.receiver_handed_out(&object, prop);
+                self.unknown_call(call, Some((object_expr, prop)))
+            }
+        }
+    }
+
+    /// A method the extractor does not follow runs with the object it is
+    /// called on as `this`, and may change it (a method stored on a read:
+    /// `row.patch = ...; row.patch()`), unless it is a built-in one that
+    /// only reads and no code assigns a property of that name.
+    fn receiver_handed_out(&mut self, object: &Value<'a>, prop: &str) {
+        const READS_ONLY: [&str; 20] = [
+            "at",
+            "charAt",
+            "concat",
+            "endsWith",
+            "getTime",
+            "includes",
+            "indexOf",
+            "join",
+            "lastIndexOf",
+            "localeCompare",
+            "padEnd",
+            "padStart",
+            "slice",
+            "split",
+            "startsWith",
+            "toFixed",
+            "toISOString",
+            "toLowerCase",
+            "toString",
+            "toUpperCase",
+        ];
+        if READS_ONLY.contains(&prop) && !self.writes.writes(prop) {
+            return;
+        }
+        if matches!(object, Value::Row(_) | Value::Name(_) | Value::Object(_)) {
+            self.make_dirty(object);
         }
     }
 

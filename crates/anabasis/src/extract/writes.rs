@@ -19,18 +19,28 @@
 //! bound once to an object made right there (`{}`, `[]`, `[...items]`,
 //! `new Map()`), it is no read, no input and no instance. Any other target
 //! may be anything, and puts every property in doubt.
+//!
+//! `this` in a constructor, a field initializer or a static block is the
+//! instance being built (or the class). In any other method it is what the
+//! method is called on, which is in the class's line unless the project
+//! calls a function with another `this` (`m.call(row)`, `m.bind(row)`,
+//! `Reflect.apply(m, row, [])`); then a write into `this` there may reach
+//! anything. A method stored on a read and called through it (`row.m()`)
+//! is code the extractor does not follow, which dirties `row` itself
+//! (`Extractor::call_method`).
 
 use std::collections::HashSet;
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression, Class,
-    ClassBody, Expression, ForInStatement, ForOfStatement, ForStatementLeft, Function,
-    MemberExpression, MethodDefinition, NewExpression, SimpleAssignmentTarget, UnaryExpression,
-    UnaryOperator, UpdateExpression,
+    AccessorProperty, Argument, AssignmentExpression, AssignmentTarget, BindingPattern,
+    CallExpression, Class, Expression, ForInStatement, ForOfStatement, ForStatementLeft, Function,
+    MemberExpression, MethodDefinition, MethodDefinitionKind, NewExpression, PropertyDefinition,
+    SimpleAssignmentTarget, StaticBlock, UnaryExpression, UnaryOperator, UpdateExpression,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ScopeFlags, Semantic};
+use oxc_span::{GetSpan, Span};
 
 use super::value::ClassRef;
 use crate::project::Project;
@@ -59,23 +69,54 @@ pub(crate) struct WriteSet<'a> {
 impl<'a> WriteSet<'a> {
     pub fn of(p: &Project<'a>) -> WriteSet<'a> {
         let mut set = WriteSet::default();
+        let mut marks = Vec::new();
+        let mut rebinds = false;
         for (file, source) in p.files.iter().enumerate() {
             let mut finder = Finder {
                 set: &mut set,
                 sem: &source.semantic,
+                file,
                 class: None,
-                this_class: None,
-                method: 0,
-                classes: HashSet::new(),
+                this_at: None,
+                method: None,
+                marks: &mut marks,
+                rebinds: &mut rebinds,
+                callees: HashSet::new(),
             };
             finder.visit_program(source.program);
-            let classes = finder.classes;
-            for node in source.semantic.nodes().iter() {
-                if let AstKind::Class(class) = node.kind()
-                    && classes.contains(&(std::ptr::from_ref(class) as usize))
-                {
-                    set.this_any.push(ClassRef { file, class });
+        }
+        for mark in marks {
+            let safe = match mark.at {
+                ThisAt::Construction => true,
+                ThisAt::Method => !rebinds,
+            };
+            if !safe {
+                match mark.doubt {
+                    Doubt::Write => set.dynamic = true,
+                    Doubt::Handed => set.any_field = true,
                 }
+                continue;
+            }
+            let found =
+                p.files[mark.file]
+                    .semantic
+                    .nodes()
+                    .iter()
+                    .find_map(|node| match node.kind() {
+                        AstKind::Class(class)
+                            if std::ptr::from_ref(class) as usize == mark.class =>
+                        {
+                            Some(class)
+                        }
+                        _ => None,
+                    });
+            if let Some(class) = found
+                && !set.this_any.iter().any(|c| c.key() == mark.class)
+            {
+                set.this_any.push(ClassRef {
+                    file: mark.file,
+                    class,
+                });
             }
         }
         set
@@ -100,19 +141,53 @@ impl<'a> WriteSet<'a> {
     }
 }
 
+/// Where in a class `this` is read.
+#[derive(Clone, Copy)]
+enum ThisAt {
+    /// A constructor, a field initializer, a static block: the instance
+    /// being built, or the class.
+    Construction,
+    /// Any other method: what it is called on.
+    Method,
+}
+
+/// What was done to `this`.
+#[derive(Clone, Copy)]
+enum Doubt {
+    /// Written through a property that is data.
+    Write,
+    /// Handed to a call.
+    Handed,
+}
+
+/// `this` of a class written or handed out, decided once the whole project
+/// is walked (`ThisAt`).
+struct Mark {
+    file: usize,
+    class: usize,
+    at: ThisAt,
+    doubt: Doubt,
+}
+
 struct Finder<'s, 'w, 'a> {
     set: &'w mut WriteSet<'a>,
     sem: &'s Semantic<'a>,
+    file: usize,
     /// The class being walked.
     class: Option<usize>,
     /// The class `this` is an instance of (or the class itself, in a static
-    /// member) where the walk is; `None` outside any class, or in a function
-    /// that is not a method (its `this` is whatever it is called on).
-    this_class: Option<usize>,
-    /// The function of the method definition being walked.
-    method: usize,
-    /// The classes `this_any` is made of, by address.
-    classes: HashSet<usize>,
+    /// member) where the walk is, and where in it; `None` outside any class
+    /// body, or in a function that is not a method (its `this` is whatever
+    /// it is called on).
+    this_at: Option<(usize, ThisAt)>,
+    /// The function of the method definition being walked, and where its
+    /// `this` is.
+    method: Option<(usize, ThisAt)>,
+    marks: &'w mut Vec<Mark>,
+    /// Some function is called with a `this` the extractor cannot place.
+    rebinds: &'w mut bool,
+    /// Member expressions of this file that are called.
+    callees: HashSet<Span>,
 }
 
 impl Finder<'_, '_, '_> {
@@ -120,19 +195,37 @@ impl Finder<'_, '_, '_> {
     /// class, a new object, or anything.
     fn any_property_of(&mut self, target: &Expression<'_>) {
         match target.get_inner_expression() {
-            Expression::ThisExpression(_) if self.this_class.is_some() => self.this_handed_out(),
+            Expression::ThisExpression(_) => self.this_in_doubt(Doubt::Write),
             e if fresh_value(self.sem, e) || fresh_binding(self.sem, e) => {}
             _ => self.set.dynamic = true,
         }
     }
 
-    /// `this` may get any field written.
-    fn this_handed_out(&mut self) {
-        match self.this_class {
-            Some(class) => {
-                self.classes.insert(class);
-            }
-            None => self.set.any_field = true,
+    /// `this` may get any field written; outside a class, any property of
+    /// anything when written so.
+    fn this_in_doubt(&mut self, doubt: Doubt) {
+        match (self.this_at, doubt) {
+            (Some((class, at)), _) => self.marks.push(Mark {
+                file: self.file,
+                class,
+                at,
+                doubt,
+            }),
+            (None, Doubt::Write) => self.set.dynamic = true,
+            (None, Doubt::Handed) => self.set.any_field = true,
+        }
+    }
+
+    /// Whether `e`, the `this` a function is called with, may be something
+    /// other than an instance of the class it is in: anything but nothing,
+    /// `null`, `undefined` or `this` in a class.
+    fn foreign_this(&self, e: Option<&Argument<'_>>) -> bool {
+        match e.map(|a| a.as_expression().map(Expression::get_inner_expression)) {
+            None => false,
+            Some(Some(Expression::NullLiteral(_))) => false,
+            Some(Some(Expression::Identifier(id))) if id.name == "undefined" => false,
+            Some(Some(Expression::ThisExpression(_))) => self.this_at.is_none(),
+            Some(_) => true,
         }
     }
 
@@ -142,7 +235,7 @@ impl Finder<'_, '_, '_> {
                 MemberExpression::StaticMemberExpression(s) => {
                     self.set.fields.insert(s.property.name.as_str().to_owned());
                 }
-                MemberExpression::ComputedMemberExpression(_) => self.this_handed_out(),
+                MemberExpression::ComputedMemberExpression(c) => self.any_property_of(&c.object),
                 MemberExpression::PrivateFieldExpression(p) => {
                     self.set.fields.insert(format!("#{}", p.field.name));
                 }
@@ -240,42 +333,117 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_> {
         self.class = outer;
     }
 
-    fn visit_class_body(&mut self, it: &ClassBody<'a>) {
-        let outer = std::mem::replace(&mut self.this_class, self.class);
-        walk::walk_class_body(self, it);
-        self.this_class = outer;
+    // A computed key and a decorator run with the `this` around the class;
+    // a field's value, a static block and a method's body with the class's.
+
+    fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
+        for decorator in &it.decorators {
+            self.visit_decorator(decorator);
+        }
+        self.visit_property_key(&it.key);
+        if let Some(value) = &it.value {
+            let outer = std::mem::replace(
+                &mut self.this_at,
+                self.class.map(|c| (c, ThisAt::Construction)),
+            );
+            self.visit_expression(value);
+            self.this_at = outer;
+        }
+    }
+
+    fn visit_accessor_property(&mut self, it: &AccessorProperty<'a>) {
+        for decorator in &it.decorators {
+            self.visit_decorator(decorator);
+        }
+        self.visit_property_key(&it.key);
+        if let Some(value) = &it.value {
+            let outer = std::mem::replace(
+                &mut self.this_at,
+                self.class.map(|c| (c, ThisAt::Construction)),
+            );
+            self.visit_expression(value);
+            self.this_at = outer;
+        }
+    }
+
+    fn visit_static_block(&mut self, it: &StaticBlock<'a>) {
+        let outer = std::mem::replace(
+            &mut self.this_at,
+            self.class.map(|c| (c, ThisAt::Construction)),
+        );
+        walk::walk_static_block(self, it);
+        self.this_at = outer;
     }
 
     fn visit_method_definition(&mut self, it: &MethodDefinition<'a>) {
-        let outer = std::mem::replace(&mut self.method, std::ptr::from_ref(&*it.value) as usize);
+        let at = if it.kind == MethodDefinitionKind::Constructor {
+            ThisAt::Construction
+        } else {
+            ThisAt::Method
+        };
+        let outer = self
+            .method
+            .replace((std::ptr::from_ref(&*it.value) as usize, at));
         walk::walk_method_definition(self, it);
         self.method = outer;
     }
 
     fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
-        let outer = self.this_class;
-        if std::ptr::from_ref(it) as usize != self.method {
-            self.this_class = None;
-        }
+        let at = match self.method {
+            Some((f, at)) if f == std::ptr::from_ref(it) as usize => self.class.map(|c| (c, at)),
+            _ => None,
+        };
+        let outer = std::mem::replace(&mut self.this_at, at);
         walk::walk_function(self, it, flags);
-        self.this_class = outer;
+        self.this_at = outer;
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         // `this` handed to any call (a library's `set`, an aliased
         // `Object.assign`) may get any field written.
         if hands_this(&it.arguments) {
-            self.this_handed_out();
+            self.this_in_doubt(Doubt::Handed);
         }
-        // A writer called directly writes into its first argument only;
-        // taken as a value (`const assign = Object.assign`), it may write
-        // into anything (`visit_member_expression`).
+        if let Some(m) = it.callee.get_inner_expression().as_member_expression() {
+            self.callees.insert(m.span());
+            let name = m.static_property_name().and_then(|n| n.as_str());
+            // `f.call(x)`, `f.apply(x)`, `f.bind(x)`, `Reflect.apply(f, x)`:
+            // `f` runs with `this` = `x`.
+            let this_arg = if is_reflect(m, "apply") {
+                Some(it.arguments.get(1))
+            } else if matches!(name, Some("call" | "apply" | "bind")) {
+                Some(it.arguments.first())
+            } else {
+                None
+            };
+            if let Some(arg) = this_arg
+                && self.foreign_this(arg)
+            {
+                *self.rebinds = true;
+            }
+        }
+        // A writer called directly writes into its first argument only (and
+        // `Reflect.set` into its receiver, the fourth); taken as a value
+        // (`const assign = Object.assign`), it may write into anything
+        // (`visit_member_expression`).
         if let Some(m) = it.callee.get_inner_expression().as_member_expression()
             && writer(m)
         {
-            if let Some(target) = it.arguments.first().and_then(Argument::as_expression) {
-                self.any_property_of(target);
-            } else {
+            let mut targets = vec![it.arguments.first()];
+            if is_reflect(m, "set") && it.arguments.len() > 3 {
+                targets.push(it.arguments.get(3));
+            }
+            for target in targets {
+                match target.and_then(Argument::as_expression) {
+                    Some(target) => self.any_property_of(target),
+                    None => self.set.dynamic = true,
+                }
+            }
+            if it
+                .arguments
+                .iter()
+                .any(|a| matches!(a, Argument::SpreadElement(_)))
+            {
                 self.set.dynamic = true;
             }
             walk::walk_expression(self, m.object());
@@ -289,7 +457,7 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_> {
 
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
         if hands_this(&it.arguments) {
-            self.this_handed_out();
+            self.this_in_doubt(Doubt::Handed);
         }
         walk::walk_new_expression(self, it);
     }
@@ -299,6 +467,15 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_> {
         // `Reflect.set`) taken as a value, also through `globalThis.Object`.
         if writer(it) {
             self.set.dynamic = true;
+        }
+        // `call`, `apply`, `bind` or `Reflect.apply` taken as a value may
+        // run a function with any `this`.
+        let rebinder = matches!(
+            it.static_property_name().and_then(|n| n.as_str()),
+            Some("call" | "apply" | "bind")
+        ) || is_reflect(it, "apply");
+        if rebinder && !self.callees.contains(&it.span()) {
+            *self.rebinds = true;
         }
         if let Some(name) = it.static_property_name().and_then(|n| n.as_str()) {
             let date_setter = matches!(
@@ -328,6 +505,18 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_> {
 fn hands_this(args: &[Argument<'_>]) -> bool {
     args.iter()
         .any(|a| matches!(a.as_expression(), Some(Expression::ThisExpression(_))))
+}
+
+/// `Reflect.<name>`, also through `globalThis.Reflect`.
+fn is_reflect(m: &MemberExpression<'_>, name: &str) -> bool {
+    let object = m.object().get_inner_expression();
+    m.static_property_name().and_then(|n| n.as_str()) == Some(name)
+        && (object.is_specific_id("Reflect")
+            || object
+                .as_member_expression()
+                .and_then(|m| m.static_property_name())
+                .and_then(|n| n.as_str())
+                == Some("Reflect"))
 }
 
 /// `Object.assign`, `Object.defineProperty`, `Reflect.set` and the like:

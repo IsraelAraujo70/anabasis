@@ -23,6 +23,8 @@ const PAYMENTS: &str = "124-payment-logged-cas";
 const CONFIRM_TEST: &str = "src/bookings/bookings.service.ts:36:7";
 /// The call of the client subclass's `transaction` in `confirm`.
 const CONFIRM_TX: &str = "src/bookings/bookings.service.ts:33:27";
+/// The table test of `advance`.
+const ADVANCE_TEST: &str = "src/payments/payments.service.ts:23:5";
 /// The read of `advance`.
 const ADVANCE_READ: &str = "src/payments/payments.service.ts:22:27";
 
@@ -104,9 +106,9 @@ fn the_fixed_twins_read_what_they_test() {
     assert_eq!(advance_row(&ir), "event.paymentId");
 }
 
-/// A write that names no property, into an object that may be the booking
-/// the webhook read, anywhere in the project: the status it tests is not
-/// trusted (the test is opaque, or the transaction is not followed).
+/// A write that names no property, into an object that may be the row the
+/// webhook read, anywhere in the project: the status it tests is not trusted
+/// (the test is opaque, or the transaction around it is not followed).
 #[test]
 fn a_write_that_can_reach_the_read_distrusts_it() {
     for (name, text) in [
@@ -154,11 +156,52 @@ fn a_write_that_can_reach_the_read_distrusts_it() {
             "reflect",
             "export function put(target: object, key: string) {\n  Reflect.set(target, key, 1);\n}\n",
         ),
+        (
+            "reflect-receiver",
+            "export function put(target: object, key: string) {\n  Reflect.set({}, key, 1, target);\n}\n",
+        ),
+        (
+            "this-computed-outside-a-class",
+            "export function put(this: Record<string, unknown>, key: string) {\n  this[key] = 1;\n}\n",
+        ),
+        (
+            "class-method-called-on-another-object",
+            "export class Patcher {\n  set(key: string, value: unknown) {\n    (this as Record<string, unknown>)[key] = value;\n  }\n}\nexport function put(target: object, key: string) {\n  new Patcher().set.call(target, key, 1);\n}\n",
+        ),
+        (
+            "class-method-bound-to-another-object",
+            "export class Patcher {\n  fill(init: object) {\n    Object.assign(this, init);\n  }\n}\nexport function put(target: object) {\n  return new Patcher().fill.bind(target);\n}\n",
+        ),
+        (
+            "class-method-through-reflect-apply",
+            "export class Patcher {\n  fill(init: object) {\n    Object.assign(this, init);\n  }\n}\nexport function put(target: object) {\n  Reflect.apply(new Patcher().fill, target, [{}]);\n}\n",
+        ),
+        (
+            "call-taken-as-a-value",
+            "export class Patcher {\n  fill(init: object) {\n    Object.assign(this, init);\n  }\n}\nexport const invoke = Function.prototype.call;\n",
+        ),
+        (
+            "computed-key-of-a-class-in-a-function",
+            "export function put(this: object, init: object) {\n  class Local {\n    [Object.assign(this, init) ? 'a' : 'b'] = 1;\n  }\n  return Local;\n}\n",
+        ),
     ] {
         let ir = ir_after(BOOKINGS, &format!("aliases-120-{name}"), |root| {
             add_file(root, "src/common/patch.ts", text);
         });
         assert!(!trusted_test(&ir), "{name}");
+        // The same write in a project with no client subclass method on the
+        // way: the status test itself is opaque.
+        let ir = ir_after(PAYMENTS, &format!("aliases-120-on-124-{name}"), |root| {
+            add_file(
+                root,
+                "src/payments/patch.ts",
+                text.replace("./collections.js", "./payments.service.js")
+                    .replace("groupBy", "PaymentsService")
+                    .as_str(),
+            );
+        });
+        let test = op_at(&ir, "WebhooksController.handle", ADVANCE_TEST).expect("the table test");
+        assert_eq!(test["cond"], "opaque", "{name} on {PAYMENTS}");
     }
 }
 
@@ -179,6 +222,10 @@ fn this_of_the_client_handed_out_loses_its_methods() {
         (
             "handed-to-a-call",
             "  register(registry: { add(client: object): void }): void {\n    registry.add(this);\n  }\n\n",
+        ),
+        (
+            "computed-key-of-a-local-class",
+            "  configure(init: object) {\n    class Local {\n      [Object.assign(this, init) ? 'a' : 'b'] = 1;\n    }\n    return Local;\n  }\n\n",
         ),
     ] {
         let ir = ir_after(BOOKINGS, &format!("aliases-client-{name}"), |root| {
@@ -208,6 +255,32 @@ fn this_of_the_client_handed_out_loses_its_methods() {
         "subclass: {:?}",
         uncovered(&ir)
     );
+    // Another class's method run on the client.
+    let ir = ir_after(BOOKINGS, "aliases-client-call", |root| {
+        add_file(
+            root,
+            "src/prisma/bootstrap.ts",
+            "import type { PrismaService } from './prisma.service.js';\nexport class Options {\n  patch(init: object) {\n    Object.assign(this, init);\n  }\n}\nexport function bootstrap(prisma: PrismaService) {\n  new Options().patch.call(prisma, { transaction: () => undefined });\n}\n",
+        );
+    });
+    assert!(
+        uncovered(&ir).contains(&CONFIRM_TX),
+        "call: {:?}",
+        uncovered(&ir)
+    );
+    // A subclass whose parent is what a mixin returns.
+    let ir = ir_after(BOOKINGS, "aliases-client-mixin", |root| {
+        add_file(
+            root,
+            "src/prisma/replica.service.ts",
+            "import { PrismaService } from './prisma.service.js';\nfunction measured<T extends new (...args: any[]) => object>(Base: T) {\n  return class extends Base {};\n}\nconst Measured = measured(PrismaService);\nexport class ReplicaService extends Measured {\n  constructor(init: object) {\n    super();\n    Object.assign(this, init);\n  }\n}\n",
+        );
+    });
+    assert!(
+        uncovered(&ir).contains(&CONFIRM_TX),
+        "mixin: {:?}",
+        uncovered(&ir)
+    );
 }
 
 /// The whole input handed to code the extractor cannot follow: every name
@@ -221,6 +294,11 @@ fn the_whole_input_handed_out_loses_its_names() {
         ),
         ("plain", "this.logger.log(event);"),
         ("array", "this.logger.log([event.type, event]);"),
+        // A method stored on the input runs with it as `this`.
+        (
+            "method-of-the-input",
+            "(event as unknown as { touch(): void }).touch();",
+        ),
     ] {
         let ir = ir_after(PAYMENTS, &format!("aliases-124-{name}"), |root| {
             edit(
@@ -231,4 +309,32 @@ fn the_whole_input_handed_out_loses_its_names() {
         });
         assert_eq!(advance_row(&ir), "?", "{name}");
     }
+}
+
+/// A field of a read that is an object (a `Decimal`) handed to code the
+/// extractor cannot follow may be changed in place: the test on it is not
+/// trusted.
+#[test]
+fn a_field_object_handed_out_is_not_trusted() {
+    let ir = ir_after("27-wallet-decimal", "aliases-decimal", |root| {
+        let service = root.join("src/wallets/wallets.service.ts");
+        edit(
+            &service,
+            "      if (wallet.balance.lt(value)) {",
+            "      audit(wallet.balance);\n      if (wallet.balance.lt(value)) {",
+        );
+        let text = fs::read_to_string(&service).expect("wallets.service.ts");
+        fs::write(
+            &service,
+            format!("import {{ audit }} from 'audit-trail';\n{text}"),
+        )
+        .expect("wallets.service.ts");
+    });
+    let test = op_at(
+        &ir,
+        "WalletsController.withdraw",
+        "src/wallets/wallets.service.ts:38:7",
+    )
+    .expect("the balance test");
+    assert_eq!(test["cond"], "opaque");
 }
