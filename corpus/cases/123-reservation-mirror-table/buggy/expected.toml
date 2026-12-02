@@ -1,0 +1,35 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+The front desk's cancel writes its own guard, "anything but COMPLETED", instead of going through the table: it cancels a reservation already marked NO_SHOW."""
+[[promises.terminal-is-final.at]]
+file = "src/reservations/reservations.repository.ts"
+line = 26
+snippet = "const { count } = await this.prisma.reservation.updateMany({"
+transitions = ["NO_SHOW -> CANCELLED"]
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "violated"
+why = """
+The table allows CANCELLED only from PENDING and CONFIRMED; the cancel's own guard also takes a checked-in or no-show reservation there."""
+[[promises.follows-transition-table.at]]
+file = "src/reservations/reservations.repository.ts"
+line = 26
+snippet = "const { count } = await this.prisma.reservation.updateMany({"
+transitions = ["CHECKED_IN -> CANCELLED", "NO_SHOW -> CANCELLED"]

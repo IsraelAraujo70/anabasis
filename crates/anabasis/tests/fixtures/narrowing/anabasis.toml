@@ -1,0 +1,6 @@
+# Inputs narrowed by a `case` or a `===` (#123): known inside the branch,
+# unknown outside it, and unknown wherever the value may differ from the
+# input that was tested.
+
+[entities.Order]
+terminal = ["DELIVERED", "CANCELLED"]
