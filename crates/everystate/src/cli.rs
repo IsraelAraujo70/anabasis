@@ -680,12 +680,29 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             rep.plain(n);
         }
     }
+    // anabasis: a configuration file that is missing or does not parse is an exception in TLC 1.7.4
+    // (ConfigFileException), which exits 255; 151 is for a configuration that parses and names
+    // something the spec does not define.
+    let cfg_unread = std::cell::Cell::new(false);
     let setup: R<Model> = (|| {
         if !host.exists(&cfg_path) {
+            cfg_unread.set(true);
             return err("config", format!("TLC encountered the following error reading the configuration file {}:\nFile not found.", cfg_path));
         }
-        let text = String::from_utf8_lossy(&host.read_file(&cfg_path).unwrap_or_default()).into_owned();
-        let cfg = parse_config(&text)?;
+        // anabasis: a configuration that cannot be read stops the run, as in TLC, instead of being
+        // read as empty.
+        let bytes = match host.read_file(&cfg_path) {
+            Ok(b) => b,
+            Err(e) => {
+                cfg_unread.set(true);
+                return err("config", format!("TLC encountered the following error reading the configuration file {}:\n{}", cfg_path, e));
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let cfg = parse_config(&text).map_err(|e| {
+            cfg_unread.set(true);
+            e
+        })?;
         *cfg_text.borrow_mut() = text;
         if !json && tool {
             rep.msg(2220, 0, "Starting SANY...");
@@ -725,7 +742,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             return match &*e {
                 Fail::Tla(t) if t.kind == "config" => {
                     rep.msg(1000, 1, &t.msg);
-                    finish(151)
+                    finish(if cfg_unread.get() { 255 } else { 151 })
                 }
                 Fail::Tla(t) => {
                     rep.plain(&t.msg);

@@ -53,6 +53,20 @@ Each change is marked with an `anabasis:` comment.
   `prefix_set_operators_bind_tighter_than_a_set_operator_after_them` in
   anabasis's `check/run.rs`).
 
+- `src/cli.rs`: a configuration file that is missing or does not parse
+  exits 255, as in TLC 1.7.4, where it is a `ConfigFileException`; upstream
+  exited 151, which TLC 1.7.4 gives only for a configuration that parses and
+  names something the spec does not define. A configuration file that
+  exists and cannot be read (no permission) stops the run the same way;
+  upstream read it as empty and reported no error (#145,
+  `a_configuration_that_does_not_parse_exits_255` in anabasis's
+  `tests/tla.rs`).
+
+- `src/stdlib.rs`: `SubSeq` of a string with bounds outside it fails as
+  for a sequence, as in TLC 1.7.4; upstream clamped them and went on (#145,
+  `a_substring_out_of_bounds_is_an_error_as_in_tlc` in anabasis's
+  `tests/tla.rs`).
+
 ## Updating
 
 Copy upstream's `src/` (without `main.rs`) over this one at the new tag, keep
