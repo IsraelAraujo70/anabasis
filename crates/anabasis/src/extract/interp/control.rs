@@ -74,10 +74,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     pub(super) fn exec_for_of(&mut self, s: &'a ForOfStatement<'a>) {
         self.loops += 1;
-        self.exec_for_of_body(s);
-        self.loops -= 1;
-    }
-    fn exec_for_of_body(&mut self, s: &'a ForOfStatement<'a>) {
         let labels = std::mem::take(&mut self.labels);
         let source = self.eval(&s.right);
         // A constant array: one body per element, in order. A `break` or
@@ -122,62 +118,63 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             self.clock += 1;
             self.block.extend(rest);
-            return;
-        }
-        let (source_bind, entity, has_status, nums) = match &source {
-            Value::Rows {
-                bind,
-                entity,
-                has_status,
-                nums,
-            } => (Some(*bind), Some(*entity), *has_status, nums.clone()),
-            _ => (None, None, false, Rc::default()),
-        };
-        let pattern = match &s.left {
-            ForStatementLeft::VariableDeclaration(d) => d.declarations.first().map(|d| &d.id),
-            _ => None,
-        };
-        let base = match pattern {
-            Some(BindingPattern::BindingIdentifier(id)) => Some(id.name.as_str().to_owned()),
-            _ if source_bind.is_none() => Some("each".to_owned()),
-            _ => None,
-        };
-        let bind = self.new_bind(BindKind::Element, entity, base, source_bind);
-        let element = match entity {
-            Some(entity) => Value::Row(Rc::new(RowVal {
-                bind,
-                entity,
-                row: ops::IRow::All,
-                has_status,
-                nums,
-            })),
-            None => Value::Name(Name::bind(bind)),
-        };
-        if let Some(pattern) = pattern {
-            self.bind_pattern(pattern, element);
-        }
-        let exit = self.fresh_id();
-        self.frame_mut().breakables.push(Breakable {
-            exit,
-            kind: BreakKind::Loop,
-            labels,
-        });
-        // A clock read before the loop is older than every iteration but the
-        // first, and one in the body older than what follows the loop.
-        self.clock += 1;
-        let body = self.capture(|x| x.exec(&s.body));
-        self.clock += 1;
-        self.frame_mut().breakables.pop();
-        let site = self.site(s.span);
-        let body = ops::eliminate_exits(body, exit, &site);
-        if !body.is_empty() {
-            self.emit(IOp::ForEach {
-                source: source_bind,
-                bind,
-                site,
-                body,
+        } else {
+            let (source_bind, entity, has_status, nums) = match &source {
+                Value::Rows {
+                    bind,
+                    entity,
+                    has_status,
+                    nums,
+                } => (Some(*bind), Some(*entity), *has_status, nums.clone()),
+                _ => (None, None, false, Rc::default()),
+            };
+            let pattern = match &s.left {
+                ForStatementLeft::VariableDeclaration(d) => d.declarations.first().map(|d| &d.id),
+                _ => None,
+            };
+            let base = match pattern {
+                Some(BindingPattern::BindingIdentifier(id)) => Some(id.name.as_str().to_owned()),
+                _ if source_bind.is_none() => Some("each".to_owned()),
+                _ => None,
+            };
+            let bind = self.new_bind(BindKind::Element, entity, base, source_bind);
+            let element = match entity {
+                Some(entity) => Value::Row(Rc::new(RowVal {
+                    bind,
+                    entity,
+                    row: ops::IRow::All,
+                    has_status,
+                    nums,
+                })),
+                None => Value::Name(Name::bind(bind)),
+            };
+            if let Some(pattern) = pattern {
+                self.bind_pattern(pattern, element);
+            }
+            let exit = self.fresh_id();
+            self.frame_mut().breakables.push(Breakable {
+                exit,
+                kind: BreakKind::Loop,
+                labels,
             });
+            // A clock read before the loop is older than every iteration but the
+            // first, and one in the body older than what follows the loop.
+            self.clock += 1;
+            let body = self.capture(|x| x.exec(&s.body));
+            self.clock += 1;
+            self.frame_mut().breakables.pop();
+            let site = self.site(s.span);
+            let body = ops::eliminate_exits(body, exit, &site);
+            if !body.is_empty() {
+                self.emit(IOp::ForEach {
+                    source: source_bind,
+                    bind,
+                    site,
+                    body,
+                });
+            }
         }
+        self.loops -= 1;
     }
     pub(super) fn exec_try(&mut self, stmt: &'a Statement<'a>, t: &'a TryStatement<'a>) {
         if t.handler
