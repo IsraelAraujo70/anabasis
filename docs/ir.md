@@ -613,9 +613,9 @@ first parameter `param` (see "What changed from v10").
 **Transition table**: a module-level `const` whose name ends in `_PREDECESSORS`,
 mapping each status to the statuses it may come from (a TypeScript
 convention, not a library's). `entity` comes from its
-`Record<XStatus, XStatus[]>` type (or `Partial<...>` of it) when `XStatus` is
-a database enum, and otherwise from the keys (an enum of the code that
-mirrors the database's, with keys written `[XState.PAID]`); `predecessors`
+`Record<XStatus, XStatus[]>` type when `XStatus` is
+a database enum, and otherwise from the keys (`Partial<...>`, an enum of
+the code that mirrors the database's, with keys written `[XState.PAID]`); `predecessors`
 lists the statuses in enum order, and a status the table has no entry for
 (a `Partial` one, read with `?? []`) has none. A table the extractor cannot
 read is listed in `uncovered`.
