@@ -171,6 +171,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
             });
         }
     }
+    /// Masks `value` as unknown, keeping it as `Reaching` if it may reach the database.
+    pub(super) fn reaching_or_unknown(&mut self, value: Value<'a>) -> Value<'a> {
+        if self.value_reaches_db(&value) {
+            Value::Reaching(Rc::new(vec![value]))
+        } else {
+            Value::Unknown
+        }
+    }
     /// What a binding may be trusted to hold: a reassigned binding is opaque
     /// (or `Reaching` if any value it gets reaches the database), and so is
     /// an object or array that something may change.
@@ -186,35 +194,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             return Value::Unknown;
         }
-        // One of several values, some an object something may change: as
-        // such an object.
-        if let Value::OneOf(alts) = &value
-            && alts.iter().any(|a| {
+        // An object or array (or a `OneOf` holding one) that something may change.
+        let unstable = match &value {
+            Value::OneOf(alts) => alts.iter().any(|a| {
                 matches!(a, Value::Object(_) | Value::Array(_))
                     && (self.escapes(file, symbol, nesting(a)) || self.object_may_change(a))
-            })
-        {
-            return if self.value_reaches_db(&value) {
-                Value::Reaching(Rc::new(vec![value]))
-            } else {
-                Value::Unknown
-            };
+            }),
+            Value::Object(_) => {
+                self.escapes(file, symbol, nesting(&value)) || self.object_may_change(&value)
+            }
+            Value::Array(_) => self.escapes(file, symbol, nesting(&value)),
+            _ => false,
+        };
+        if unstable {
+            return self.reaching_or_unknown(value);
         }
         match &value {
-            Value::Object(_) | Value::Array(_) if self.escapes(file, symbol, nesting(&value)) => {
-                if self.value_reaches_db(&value) {
-                    Value::Reaching(Rc::new(vec![value]))
-                } else {
-                    Value::Unknown
-                }
-            }
-            Value::Object(_) if self.object_may_change(&value) => {
-                if self.value_reaches_db(&value) {
-                    Value::Reaching(Rc::new(vec![value]))
-                } else {
-                    Value::Unknown
-                }
-            }
             Value::Name(_) | Value::Row(_) if self.written_through(file, symbol) => {
                 self.make_dirty(&value);
                 Value::Unknown

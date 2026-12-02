@@ -221,11 +221,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 );
                                 match v {
                                     Value::Object(_) | Value::Array(_) => {
-                                        if self.value_reaches_db(&v) {
-                                            Value::Reaching(Rc::new(vec![v]))
-                                        } else {
-                                            Value::Unknown
-                                        }
+                                        self.reaching_or_unknown(v)
                                     }
                                     other => other,
                                 }
@@ -345,13 +341,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     };
                     // Anything may change a shared object or array.
                     let v = match v {
-                        Value::Object(_) | Value::Array(_) => {
-                            if self.value_reaches_db(&v) {
-                                Value::Reaching(Rc::new(vec![v]))
-                            } else {
-                                Value::Unknown
-                            }
-                        }
+                        Value::Object(_) | Value::Array(_) => self.reaching_or_unknown(v),
                         other => other,
                     };
                     return self.unless_assigned(key, v, class);
@@ -399,11 +389,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             home: Some(class),
             bound: Vec::new(),
         }));
-        if self.value_reaches_db(&getter) {
-            Value::Reaching(Rc::new(vec![getter]))
-        } else {
-            Value::Unknown
-        }
+        self.reaching_or_unknown(getter)
     }
     pub(crate) fn super_class(&mut self, class: ClassRef<'a>) -> Option<ClassRef<'a>> {
         let heritage = class.class.heritage.as_ref()?;
