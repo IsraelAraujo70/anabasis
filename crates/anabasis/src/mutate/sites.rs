@@ -372,11 +372,22 @@ fn is_unique_field(model: &ModelDef, name: &str) -> bool {
     model.unique_fields().any(|f| f.name == name)
 }
 
+/// A statement that only takes a lock: a `SELECT` with `FOR UPDATE` or an
+/// advisory lock. A lock taken inside a statement that also writes (a CTE
+/// before an `UPDATE`) is not one: removing it would remove the write.
 fn is_lock_template(tpl: &TemplateLiteral<'_>) -> bool {
-    tpl.quasis.iter().any(|q| {
-        let raw = q.value.raw.as_str();
-        has_word_phrase(raw, &["FOR", "UPDATE"]) || has_word_phrase(raw, &["PG_ADVISORY_XACT_LOCK"])
-    })
+    let selects = tpl.quasis.first().is_some_and(|q| {
+        let head = q.value.raw.trim_start().as_bytes();
+        head.len() >= 6
+            && head[..6].eq_ignore_ascii_case(b"select")
+            && head.get(6).is_none_or(|b| !is_ident_byte(*b))
+    });
+    selects
+        && tpl.quasis.iter().any(|q| {
+            let raw = q.value.raw.as_str();
+            has_word_phrase(raw, &["FOR", "UPDATE"])
+                || has_word_phrase(raw, &["PG_ADVISORY_XACT_LOCK"])
+        })
 }
 
 /// Whether `text` contains the ASCII identifier sequence `phrase` (case

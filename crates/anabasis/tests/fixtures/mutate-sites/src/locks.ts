@@ -37,3 +37,11 @@ export async function nonLockRawSql(tx: TransactionClient, id: string) {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext(${id}))`;
   return tx.order.findUnique({ where: { id } });
 }
+
+export async function lockInsideAWrite(tx: TransactionClient, id: string) {
+  await tx.$executeRaw`
+    WITH locked AS (SELECT id FROM "Order" WHERE id = ${id} FOR UPDATE)
+    UPDATE "Order" SET note = 'seen' WHERE id IN (SELECT id FROM locked)
+  `;
+  return tx.order.findUnique({ where: { id } });
+}

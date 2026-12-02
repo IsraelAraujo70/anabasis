@@ -694,6 +694,12 @@ fn fixture_non_lock_raw_sql_is_not_a_site() {
 }
 
 #[test]
+fn fixture_lock_inside_a_statement_that_writes_is_not_a_site() {
+    let (_, mutants) = fixture_mutants_in("src/locks.ts", "lockInsideAWrite");
+    assert!(mutants.is_empty(), "{mutants:#?}");
+}
+
+#[test]
 fn fixture_unwrap_arrow_transaction() {
     let (src, mutants) = fixture_mutants_in("src/transactions.ts", "unwrapArrowTransaction");
     assert_eq!(mutants.len(), 1, "{mutants:#?}");

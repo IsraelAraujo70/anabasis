@@ -435,10 +435,10 @@ fn bad_edits_are_invalid_without_panicking() {
 fn cli_mutate_formats_and_validates_flags() {
     let fixed = case("20-order-cas-webhook", "fixed");
 
-    // JSON format: parses cleanly, has `"mutate": 0`, reports no-site note,
-    // exits 0 while `sites::find` is empty.
+    // JSON format: parses cleanly, has `"mutate": 0`, reports the no-site
+    // note and exits 0: this twin takes no lock.
     let out = Command::new(BIN)
-        .args(["mutate", "--format", "json"])
+        .args(["mutate", "--format", "json", "--operator", "drop-row-lock"])
         .arg(&fixed)
         .output()
         .expect("binary runs");
@@ -463,7 +463,7 @@ fn cli_mutate_formats_and_validates_flags() {
 
     // Default text format.
     let out = Command::new(BIN)
-        .arg("mutate")
+        .args(["mutate", "--operator", "drop-row-lock"])
         .arg(&fixed)
         .output()
         .expect("binary runs");
