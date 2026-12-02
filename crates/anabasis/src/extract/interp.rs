@@ -459,7 +459,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let mut narrowing = None;
             let cond = case.test.as_ref().map(|t| {
                 let test = self.eval(t);
-                narrowing = super::lookup::narrowing(&disc, &test);
+                narrowing = self.narrowing(&s.discriminant, &disc, &test);
                 self.equality(&disc, &test, true)
             });
             let body = self.capture(|x| {
@@ -737,7 +737,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     pub(crate) fn eval(&mut self, e: &'a Expression<'a>) -> Value<'a> {
         let v = self.eval_unnarrowed(e);
-        self.narrowed(v)
+        self.narrowed(e, v)
     }
 
     fn eval_unnarrowed(&mut self, e: &'a Expression<'a>) -> Value<'a> {
@@ -2310,7 +2310,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     // ----- names ------------------------------------------------------------
 
-    fn symbol_of(&self, file: FileId, id: &IdentifierReference<'a>) -> Option<SymbolId> {
+    pub(crate) fn symbol_of(&self, file: FileId, id: &IdentifierReference<'a>) -> Option<SymbolId> {
         let scoping = self.p.files[file].semantic.scoping();
         scoping.get_reference(id.reference_id.get()?).symbol_id()
     }

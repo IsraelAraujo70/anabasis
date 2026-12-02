@@ -781,12 +781,16 @@ too), what evaluating the default runs is under an opaque `if`. A binding that o
 An input tested by a `case` or a `===` on a string (`switch (body.status) {
 case ReservationState.CANCELLED: ... }`, `if (event.state === 'CANCELLED')`,
 or the `else` of a `!==`) is that string inside the branch where the test
-holds, however deep in the calls it makes: a lookup by it is that key's value,
-as with a literal key, and a write of it writes that status. Outside the
-branch, and after it, it is the input it was; a loose `==` narrows nothing.
-Only an input narrows (a name off a parameter of the process, through no
-property the code writes anywhere): a field of a read may be read again in a
-loop.
+holds: a lookup by it is that key's value, as with a literal key, and a
+write of it writes that status, also in a function it is handed to. What is
+narrowed is the path as written (`body.status`: a binding and static
+properties), in that function and outside any loop entered since, while it
+still evaluates to the input it was tested as. So a copy with a default
+(`const { status = X } = body` narrows `status`, not `body.status`), a row
+found by the input (`found?.id`), a path inside a callback, a loop body that
+runs again after code that may change the input, and a property the code
+writes anywhere, through `this` too, keep their value. A loose `==`
+narrows nothing, and neither does a test of a field of a read.
 
 On the way, an equality of two constants (`"DONE" === "DONE"`, `undefined
 === "DONE"`) is decided, and an `if` or `?:` on it runs one side only; a

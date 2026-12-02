@@ -1438,9 +1438,13 @@ Done when:
   Everystate and TLC agree; the scenario reproduces it on Postgres and the
   traces conform (M5).
 - An input is a string only in the branch of a `case` or `===` on that
-  string (the `else` of a `!==`); in a `default`, after the `switch`, under
-  a loose `==` or once the code writes the property, it stays unknown
-  (`tests/fixtures/unrecognized/src/orders/narrowing.controller.ts`).
+  string (the `else` of a `!==`), for the path as written, in that function
+  and loop depth; in a `default`, after the `switch`, under a loose `==`,
+  through a copy with a default, an optional chain on a row found by it, a
+  loop body after code that may change it, or once the code writes the
+  property (through `this` too), it stays unknown
+  (`tests/fixtures/narrowing`, each marker seen failing with its guard
+  taken out).
 
 Left open: an early exit (`if (x !== A) throw ...;`) narrows nothing after
 it, and neither does a `case` on a field of a read.

@@ -16,9 +16,12 @@
 //! table, where every lookup by it is `undefined`.
 //!
 //! A `case` or a `===` on a string narrows an input (#123): in the branch
-//! where the test holds, the input is that string, so a lookup by it is that
-//! key's value and a write of it writes that status. Outside such a branch
-//! the input stays what it was.
+//! where the test holds, the same path in the code (`body.status`) is that
+//! string, so a lookup by it is that key's value and a write of it writes
+//! that status. The narrowing holds for that path as written, in that
+//! function and outside any loop entered since, and only while the path
+//! still evaluates to the input it was tested as: not for a copy with a
+//! default, an optional chain on a row, or a property something may write.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -27,6 +30,7 @@ use oxc_ast::ast::{
     ArrayExpressionElement, BinaryOperator, ComputedMemberExpression, Expression,
     ObjectPropertyKind, Statement,
 };
+use oxc_semantic::SymbolId;
 
 use super::Extractor;
 use super::ops::{BindId, ICond, IOp, Name, Root};
@@ -45,9 +49,6 @@ pub(crate) enum Choice {
     Key(String),
     /// None of these keys.
     Miss(Rc<Vec<String>>),
-    /// Not a split: a `case` or a `===` on a string took this branch, so the
-    /// value is that string here (`narrowing`).
-    Is(String),
 }
 
 /// Splits are nested at most this deep, on tables of at most this many keys;
@@ -61,6 +62,20 @@ pub(crate) const MAX_UNROLL: usize = 16;
 pub(crate) struct Choices {
     pub chosen: HashMap<ChoiceKey, Choice>,
     pub depth: u32,
+    /// The paths the enclosing tests narrowed, innermost last.
+    pub narrowed: Vec<Narrowing>,
+}
+
+/// `root.a.b` (a binding and static properties) is the string `is` in the
+/// frame `frame`, at loop depth `loops`, while it evaluates to `name`.
+#[derive(Debug, Clone)]
+pub(crate) struct Narrowing {
+    symbol: SymbolId,
+    path: Vec<String>,
+    name: Name,
+    frame: usize,
+    loops: u32,
+    is: String,
 }
 
 /// A split the statement asks for: the key, the table's keys, and whether
@@ -160,49 +175,45 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Missing
             }
             Choice::Miss(_) => Value::Unknown,
-            // A narrowed key evaluates to its string (`narrowed`), so this
-            // is a lookup of that string, as a literal key would be.
-            Choice::Is(k) => obj.get(k),
         })
     }
 
-    /// Runs `f` with the value of `narrowing` known, as in the branch of a
-    /// test that gave it.
-    pub(crate) fn with_narrowing<T>(
-        &mut self,
-        narrowing: Option<(ChoiceKey, Choice)>,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let Some((key, choice)) = narrowing else {
-            return f(self);
+    /// What `operand === test` narrows where it holds, `operand` having
+    /// evaluated to `value`: an input (a name off a parameter of the
+    /// process), written as a path no code writes a property of, tested
+    /// against a string.
+    pub(crate) fn narrowing(
+        &self,
+        operand: &'a Expression<'a>,
+        value: &Value<'a>,
+        test: &Value<'a>,
+    ) -> Option<Narrowing> {
+        let (Value::Name(name), Value::Str(is)) = (value, test) else {
+            return None;
         };
-        let before = self.choices.chosen.insert(key.clone(), choice);
-        let out = f(self);
-        match before {
-            Some(c) => self.choices.chosen.insert(key, c),
-            None => self.choices.chosen.remove(&key),
-        };
-        out
-    }
-
-    /// `v`, or the string a test narrowed it to.
-    pub(crate) fn narrowed(&self, v: Value<'a>) -> Value<'a> {
-        if let Value::Name(n) = &v
-            && !self.choices.chosen.is_empty()
-            && let Some(Choice::Is(s)) = self.choices.chosen.get(&ChoiceKey::Name(n.clone()))
-        {
-            return Value::Str(s.clone());
+        if !matches!(name.root, Root::Param(_)) {
+            return None;
         }
-        v
+        let (symbol, path) = self.path_of(unwrap_ts(operand))?;
+        if path.iter().any(|p| self.writes.writes_field(p)) {
+            return None;
+        }
+        Some(Narrowing {
+            symbol,
+            path,
+            name: name.clone(),
+            frame: self.frames.len(),
+            loops: self.loops,
+            is: is.clone(),
+        })
     }
 
     /// What `if (test)` narrows in each branch: `x === 'A'` its consequent,
     /// `x !== 'A'` its alternate.
-    #[allow(clippy::type_complexity)]
     pub(crate) fn test_narrowing(
         &mut self,
         test: &'a Expression<'a>,
-    ) -> (Option<(ChoiceKey, Choice)>, Option<(ChoiceKey, Choice)>) {
+    ) -> (Option<Narrowing>, Option<Narrowing>) {
         let Expression::BinaryExpression(b) = test.without_parentheses() else {
             return (None, None);
         };
@@ -210,11 +221,65 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return (None, None);
         }
         let (left, right) = self.silently(|x| (x.eval(&b.left), x.eval(&b.right)));
-        let n = narrowing(&left, &right);
+        let n = self
+            .narrowing(&b.left, &left, &right)
+            .or_else(|| self.narrowing(&b.right, &right, &left));
         match b.operator {
             BinaryOperator::StrictEquality => (n, None),
             BinaryOperator::StrictInequality => (None, n),
             _ => (None, None),
+        }
+    }
+
+    /// Runs `f` in the branch where `narrowing` holds.
+    pub(crate) fn with_narrowing<T>(
+        &mut self,
+        narrowing: Option<Narrowing>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let Some(n) = narrowing else {
+            return f(self);
+        };
+        self.choices.narrowed.push(n);
+        let out = f(self);
+        self.choices.narrowed.pop();
+        out
+    }
+
+    /// `v`, the value of `e`, or the string a test narrowed `e` to.
+    pub(crate) fn narrowed(&self, e: &'a Expression<'a>, v: Value<'a>) -> Value<'a> {
+        if self.choices.narrowed.is_empty() {
+            return v;
+        }
+        let Value::Name(name) = &v else {
+            return v;
+        };
+        let Some((symbol, path)) = self.path_of(e) else {
+            return v;
+        };
+        let frame = self.frames.len();
+        match self.choices.narrowed.iter().rev().find(|n| {
+            n.symbol == symbol
+                && n.path == path
+                && n.frame == frame
+                && n.loops == self.loops
+                && n.name == *name
+        }) {
+            Some(n) => Value::Str(n.is.clone()),
+            None => v,
+        }
+    }
+
+    /// `root.a.b`: a binding of the current file and static properties.
+    fn path_of(&self, e: &'a Expression<'a>) -> Option<(SymbolId, Vec<String>)> {
+        match e {
+            Expression::Identifier(id) => Some((self.symbol_of(self.file(), id)?, Vec::new())),
+            Expression::StaticMemberExpression(s) if !s.optional => {
+                let (symbol, mut path) = self.path_of(&s.object)?;
+                path.push(s.property.name.as_str().to_owned());
+                Some((symbol, path))
+            }
+            _ => None,
         }
     }
 
@@ -444,18 +509,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 }
 
-/// What a strict equality of `value` and `test` makes known where it holds:
-/// that an input is this string. Only an input, a name off a parameter of the
-/// process: no code writes it in between (a name through a property the
-/// code writes anywhere is no name), and no loop gives it a new value.
-pub(crate) fn narrowing(value: &Value<'_>, test: &Value<'_>) -> Option<(ChoiceKey, Choice)> {
-    match (value, test) {
-        (Value::Name(n), Value::Str(s)) | (Value::Str(s), Value::Name(n))
-            if matches!(n.root, Root::Param(_)) =>
-        {
-            Some((ChoiceKey::Name(n.clone()), Choice::Is(s.clone())))
-        }
-        _ => None,
+/// `e` without parentheses and type assertions, which change no value.
+fn unwrap_ts<'e, 'a>(e: &'e Expression<'a>) -> &'e Expression<'a> {
+    match e {
+        Expression::ParenthesizedExpression(p) => unwrap_ts(&p.expression),
+        Expression::TSAsExpression(t) => unwrap_ts(&t.expression),
+        Expression::TSSatisfiesExpression(t) => unwrap_ts(&t.expression),
+        Expression::TSNonNullExpression(t) => unwrap_ts(&t.expression),
+        Expression::TSTypeAssertion(t) => unwrap_ts(&t.expression),
+        other => other,
     }
 }
 
