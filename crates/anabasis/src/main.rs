@@ -37,7 +37,7 @@ enum Command {
     Check {
         /// Project root: the directory with `prisma/schema.prisma` and `anabasis.toml`.
         project: PathBuf,
-        /// Model checker: everystate (`ANABASIS_EVERYSTATE` or PATH), or TLC
+        /// Model checker: everystate (built in), or TLC
         /// (`ANABASIS_TLC_JAR`, run by `ANABASIS_JAVA`, `$JAVA_HOME/bin/java` or `java`).
         #[arg(long, value_enum, default_value_t = CheckerArg::Everystate)]
         checker: CheckerArg,
@@ -63,7 +63,7 @@ enum Command {
         update_baseline: bool,
     },
     /// Check that the runs a test recorded with `anabasis.trace.ts` are
-    /// behaviours of the project's models, with `everystate conform`. Exits 0
+    /// behaviours of the project's models, with everystate's `conform`. Exits 0
     /// when every run conforms, 1 when one does not (or a query is outside
     /// the IR), 2 on an error.
     Conform {

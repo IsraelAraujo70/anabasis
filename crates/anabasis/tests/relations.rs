@@ -10,7 +10,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::{BIN, TempDir, copy_project, edit, edits, require_everystate};
+use common::{BIN, TempDir, copy_project, edit, edits};
 
 const PROMISE: &str = "one-active-hold-per-seat";
 const SERVICE: &str = "src/holds/holds.service.ts";
@@ -31,7 +31,6 @@ fn verdict_after(name: &str, change: impl FnOnce(&Path)) -> String {
 
 /// The verdict of `promise` after `change` edits a copy of the project `from`.
 fn verdict_of(name: &str, from: &Path, promise: &str, change: impl FnOnce(&Path)) -> String {
-    require_everystate();
     let dir = TempDir::new(name);
     copy_project(from, &dir.0);
     change(&dir.0);

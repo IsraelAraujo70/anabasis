@@ -10,7 +10,6 @@ pub mod trace;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use miette::{Report as Error, miette};
 use serde::Serialize;
@@ -27,8 +26,6 @@ use trace::{Event, EventKind};
 
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// The everystate binary.
-    pub everystate: PathBuf,
     /// The database the trace ran on (from the project's data-access
     /// adapter): what a raw statement and a failed one mean.
     pub database: &'static dyn Database,
@@ -481,16 +478,7 @@ fn check_row(
     let mut lines = vec![serde_json::json!({ "state": {} }).to_string()];
     lines.extend(projection.obs.iter().map(|o| o.json().to_string()));
     write(format!("{name}.jsonl"), lines.join("\n") + "\n")?;
-    let leaves = run_conform(
-        &opts.everystate,
-        dir,
-        &name,
-        &projection.obs,
-        events,
-        index,
-        ir,
-        &model,
-    )?;
+    let leaves = run_conform(dir, &name, &projection.obs, events, index, ir, &model)?;
     let outside = missing(&projection.missing, events, index, ir, slice, id);
     let placed: Vec<usize> = projection
         .obs
@@ -521,7 +509,6 @@ fn check_row(
 
 #[allow(clippy::too_many_arguments)]
 fn run_conform(
-    bin: &Path,
     dir: &Path,
     name: &str,
     obs: &[Obs],
@@ -530,22 +517,19 @@ fn run_conform(
     ir: &Ir,
     model: &Model,
 ) -> Result<Option<Leaves>, Error> {
-    let out = Command::new(bin)
-        .current_dir(dir)
-        .args(["conform", "-json", "-trace"])
-        .arg(format!("{name}.jsonl"))
-        .arg("-config")
-        .arg(format!("{name}.cfg"))
-        .arg(format!("{name}.tla"))
-        .output()
-        .map_err(|e| miette!("cannot run {}: {e}", bin.display()))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let fail = |why: &str| {
-        miette!(
-            "everystate conform on {name}: {why}\n{stdout}\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        )
-    };
+    let argv = [
+        "-json".to_owned(),
+        "-trace".to_owned(),
+        format!("{name}.jsonl"),
+        "-config".to_owned(),
+        format!("{name}.cfg"),
+        format!("{name}.tla"),
+    ];
+    let (_, stdout) = crate::check::run::on_everystate(dir, None, move |host| {
+        everystate::conform::run_cli(&argv, host, &[])
+    })
+    .map_err(|e| miette!("everystate conform on {name}: {e}"))?;
+    let fail = |why: &str| miette!("everystate conform on {name}: {why}\n{stdout}");
     let json: Value = serde_json::from_str(stdout.trim())
         .map_err(|e| fail(&format!("not the JSON it should print ({e})")))?;
     match json.get("status").and_then(Value::as_str) {

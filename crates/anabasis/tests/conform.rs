@@ -260,9 +260,6 @@ fn a_model_with_a_transition_dropped_fails_conformance() {
     let events = conform::trace::parse(&trace(case, "buggy")).expect("the trace");
     let opts = conform::Options {
         database: &anabasis::adapter::postgres::POSTGRES,
-        everystate: std::env::var_os("ANABASIS_EVERYSTATE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| "everystate".into()),
         instances: 2,
         values: (-2, 2),
         out: None,

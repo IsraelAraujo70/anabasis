@@ -4,7 +4,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_anabasis");
 
@@ -85,19 +84,6 @@ pub fn edits(file: &Path, pairs: &[(&str, &str)]) {
         text = text.replacen(from, to, 1);
     }
     fs::write(file, text).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
-}
-
-/// Fails the test unless everystate runs.
-pub fn require_everystate() {
-    let bin = std::env::var_os("ANABASIS_EVERYSTATE").unwrap_or_else(|| "everystate".into());
-    let ok = Command::new(&bin)
-        .arg("-version")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    assert!(
-        ok,
-        "everystate is not installed: `npm install -g everystate@0.4.4`, or set ANABASIS_EVERYSTATE"
-    );
 }
 
 /// The planted bug of `fixtures/two-entities`: `send` loses its status

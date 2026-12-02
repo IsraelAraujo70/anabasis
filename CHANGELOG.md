@@ -24,6 +24,24 @@ a change to a format's version is always listed here, under **Formats**.
   precision layer. A `[scope]` pattern `{ trigger = "exported" }` matches
   them. Corpus case 136, a plain Express app.
 
+### The model checker in the repository (#134)
+
+**Changed**
+
+- everystate, the model checker, is built into anabasis: its source, from
+  upstream v0.4.6 (MIT, copyright Matt Carey), is the crate
+  `crates/everystate`, which `check` and `conform` call as a library.
+  `check` no longer needs everystate on `PATH` or Node; every corpus report
+  is the same as with the everystate 0.4.4 binary, and the same as TLC's.
+  `NOTICE` carries its license.
+- The npm package no longer depends on `everystate`, and the release ships
+  no everystate binary; it publishes the checker crate with anabasis, as
+  `anabasis-everystate`.
+
+**Removed**
+
+- `ANABASIS_EVERYSTATE`.
+
 ### Writes and calls that reach only what they touch (#120, #124)
 
 **Fixed**

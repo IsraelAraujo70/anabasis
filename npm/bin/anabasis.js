@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Runs the anabasis binary of this platform, from the optional dependency
-// `@israelaraujo70/anabasis-<platform>-<arch>` npm installed next to this package, and hands
-// it the everystate binary of the pinned `everystate` dependency.
+// `@israelaraujo70/anabasis-<platform>-<arch>` npm installed next to this package. The model
+// checker is built into the binary.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -52,41 +52,8 @@ function anabasisBinary() {
   return file;
 }
 
-// The native binary inside the pinned everystate package. Its launcher
-// (`everystate.mjs`) is a Node script, which Windows cannot spawn directly.
-// The package's `exports` hide `package.json`, so its root is found from its
-// entry point.
-function everystateBinary() {
-  let dir;
-  try {
-    dir = path.dirname(require.resolve('everystate'));
-  } catch {
-    return null;
-  }
-  while (!fs.existsSync(path.join(dir, 'package.json'))) {
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
-  }
-  const file = path.join(dir, 'native', platform, `everystate${exe}`);
-  return fs.existsSync(file) ? file : null;
-}
-
 const bin = anabasisBinary();
-const env = { ...process.env };
-// The pinned everystate, never whichever one is first on PATH.
-if (!env.ANABASIS_EVERYSTATE) {
-  const everystate = everystateBinary();
-  if (!everystate) {
-    fail(
-      `the everystate binary for ${platform} is not in the installed everystate package. ` +
-        'Reinstall anabasis, or point ANABASIS_EVERYSTATE at an everystate binary.',
-    );
-  }
-  env.ANABASIS_EVERYSTATE = everystate;
-}
-
-const run = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit', env });
+const run = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit' });
 if (run.error) fail(`cannot run ${bin}: ${run.error.message}`);
 if (run.signal) process.kill(process.pid, run.signal);
 process.exit(run.status ?? 2);

@@ -234,7 +234,6 @@ fn the_ir_carries_its_version() {
 
 #[test]
 fn the_check_report_carries_its_version() {
-    common::require_everystate();
     let text = run(
         &[
             "check".as_ref(),
@@ -407,7 +406,6 @@ reason = "no longer found either"
 
 #[test]
 fn the_conform_report_carries_its_version() {
-    common::require_everystate();
     let dir = TempDir::new("formats-conform");
     // `trace` is the stored trace of `case`'s `variant` twin, read against
     // the `fixed` twin.
@@ -444,7 +442,6 @@ fn the_conform_report_carries_its_version() {
 
 #[test]
 fn each_watch_line_carries_its_version() {
-    common::require_everystate();
     let mut child = Command::new(BIN)
         .arg("watch")
         .arg(case("fixed"))

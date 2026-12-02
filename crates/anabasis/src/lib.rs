@@ -217,7 +217,7 @@ pub fn sarif_root(dir: &Path) -> Result<check::sarif::Root, Report> {
 
 /// Checks the runs recorded in the trace at `trace` (written by
 /// `anabasis.trace.ts`) against the models of the project at `dir`, with
-/// `everystate conform`; keeps the generated modules and observations in
+/// everystate's `conform`; keeps the generated modules and observations in
 /// `out` when given.
 pub fn conform_project(
     dir: &Path,
@@ -236,15 +236,11 @@ pub fn conform_project(
     let text = std::fs::read_to_string(trace)
         .map_err(|e| miette!("cannot read {}: {e}", trace.display()))?;
     let events = conform::trace::parse(&text).map_err(|e| miette!("{}: {e}", trace.display()))?;
-    let check::Checker::Everystate { bin } = check::Checker::everystate() else {
-        unreachable!("everystate() makes an everystate checker")
-    };
     conform::conform(
         &ir,
         &root,
         &events,
         &conform::Options {
-            everystate: bin,
             database,
             instances: instances(&config)?,
             values: values(&config)?,

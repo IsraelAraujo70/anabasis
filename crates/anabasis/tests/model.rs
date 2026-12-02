@@ -2025,9 +2025,6 @@ fn conform_lines(ir: &Ir, lines: &[String]) -> anabasis::conform::Report {
         &events,
         &anabasis::conform::Options {
             database: &anabasis::adapter::postgres::POSTGRES,
-            everystate: std::env::var_os("ANABASIS_EVERYSTATE")
-                .map(Into::into)
-                .unwrap_or_else(|| "everystate".into()),
             instances: check::DEFAULT_INSTANCES,
             values: check::DEFAULT_VALUES,
             out: None,

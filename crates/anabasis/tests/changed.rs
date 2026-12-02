@@ -98,7 +98,6 @@ fn plant(file: &Path, (_, from, to): (&str, &str, &str)) {
 
 #[test]
 fn a_clean_tree_checks_nothing() {
-    common::require_everystate();
     let repo = Repo::new("clean");
     let (code, report) = repo.check_changed("HEAD");
     assert_eq!(code, 0, "{report}");
@@ -109,7 +108,6 @@ fn a_clean_tree_checks_nothing() {
 
 #[test]
 fn an_uncommitted_change_checks_only_the_entity_it_touches() {
-    common::require_everystate();
     let repo = Repo::new("uncommitted");
     plant(&repo.file(UNGUARDED_SEND.0), UNGUARDED_SEND);
     let (code, report) = repo.check_changed("HEAD");
@@ -123,7 +121,6 @@ fn an_uncommitted_change_checks_only_the_entity_it_touches() {
 /// changed since is not the branch's change.
 #[test]
 fn a_branch_is_compared_with_where_it_left_the_base() {
-    common::require_everystate();
     let repo = Repo::new("branch");
     repo.git(&["checkout", "--quiet", "-b", "feature"]);
     plant(&repo.file(UNGUARDED_SEND.0), UNGUARDED_SEND);
@@ -147,7 +144,6 @@ fn a_branch_is_compared_with_where_it_left_the_base() {
 /// read), nothing is assumed unchanged.
 #[test]
 fn a_base_without_the_project_checks_everything() {
-    common::require_everystate();
     let repo = Repo::empty("no-base");
     repo.commit("nothing yet");
     copy_fixture("two-entities", &repo.project());
@@ -168,7 +164,6 @@ fn a_base_without_the_project_checks_everything() {
 /// what code it held: removing it must not look like no change.
 #[test]
 fn a_base_with_a_submodule_checks_everything() {
-    common::require_everystate();
     let repo = Repo::new("submodule");
     repo.git(&[
         "update-index",
@@ -192,7 +187,6 @@ fn a_base_with_a_submodule_checks_everything() {
 
 #[test]
 fn the_text_report_names_what_it_did_not_check() {
-    common::require_everystate();
     let repo = Repo::new("text");
     let out = repo.run("HEAD", "text");
     let text = String::from_utf8_lossy(&out.stdout);
@@ -204,7 +198,6 @@ fn the_text_report_names_what_it_did_not_check() {
 /// `app2`, whose submodule has nothing to do with the project.
 #[test]
 fn the_project_path_is_not_a_pattern() {
-    common::require_everystate();
     let repo = Repo::new_at("literal", "app*");
     repo.git(&[
         "update-index",

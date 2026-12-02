@@ -29,9 +29,8 @@ publish: see [clean origin](#clean-origin).
 
 You need:
 
-- Rust 1.98 or later, with `rustfmt` and `clippy`;
-- [everystate](https://github.com/mattzcarey/everystate) 0.4.4, the model
-  checker (`npm install -g everystate@0.4.4`);
+- Rust 1.98 or later, with `rustfmt` and `clippy` (the model checker,
+  everystate, is a crate of this workspace: `crates/everystate`);
 - for the corpus: Node 24, pnpm 11 (`corepack enable`) and Docker;
 - optionally Java 21 and TLC 1.7.4 (`tla2tools.jar`), the reference checker.
   CI requires it, so run it before a change to the model.
@@ -66,7 +65,7 @@ against the code, the extractor against every hand-written
 exactly its locations. The corpus scenarios are slower; run them when you
 touch the corpus, the trace instrumentation or `conform`. The quickstart
 script runs the steps for real: it installs `anabasis` from your checkout
-into `~/.cargo/bin` and everystate 0.4.4 globally, and edits
+into `~/.cargo/bin`, and edits
 `examples/quickstart`. It refuses to start on an edited sample; `git checkout
 examples/quickstart && git clean -fd examples/quickstart` puts it back.
 

@@ -116,8 +116,9 @@ tests: the extractor is tested up to the IR, the generator from the IR.
 - **Prisma schema:** a small parser of our own (`enum`, `model`, fields,
   `@default`). Prisma's parser is not on crates.io (`psl` there is the Public
   Suffix List) and lives only inside the `prisma-engines` monorepo.
-- **Model checker: everystate** (`mattzcarey/everystate`, Rust, MIT, installs
-  through npm, brew or cargo). Measured on version 0.4.3 against 26
+- **Model checker: everystate** (`mattzcarey/everystate`, Rust, MIT; since
+  #134 its source is a crate of this repository, `crates/everystate`, from
+  v0.4.6, called as a library). Measured on version 0.4.3 against 26
   configurations of two real TLA+ models:
   - the same verdict as TLC on all 26, and the same number of distinct states on
     those that pass;
@@ -137,8 +138,11 @@ tests: the extractor is tested up to the IR, the generator from the IR.
 - **Portability:** the generated TLA+ must also run on TLC (`tla2tools.jar`).
   The test suite runs the corpus models on both and compares verdicts. That
   guards against a bug in everystate and keeps the checker replaceable.
-- **everystate as a Rust library:** not verified. Start by calling the binary
-  with `-json`.
+- **everystate as a Rust library:** done in #134. Its core reaches files,
+  the clock and output only through a `Host` trait, so `check` hands it one
+  that reads the generated modules and keeps what the model prints; three
+  small changes (per-run string table, a cancel hook, no bundled community
+  modules) are listed in `crates/everystate/UPSTREAM.md`.
 
 ## Milestones
 
@@ -448,3 +452,4 @@ previous one red.
 | Entry points without a framework adapter (#136) | `[entry_points] mode = "generic"`, opt-in: every exported function and public method of an exported concrete class whose reachable code reaches the database is a process with the new trigger `exported` (IR v17); the framework adapter, wrapped by `adapter::Generic`, keeps its triggers and its dependency injection as a precision layer. What found each entry point is derived from the trigger and listed in the check report (v8, `entry_points[].found_by`). Private methods and abstract classes are left out (their code runs inside the entry points that call it); code reached from nothing exported is listed as not covered. Alternatives: generic mode on by default, or whenever the framework finds no entry point (silent switch, and NestJS projects would get every service method as a process); a `found_by` field on each IR process (redundant with the trigger); treating every function, exported or not, as an entry point (a large blow-up for code that only exported code calls). Undo: drop `Trigger::Exported`, `adapter::generic` and `EntryPointMode` | 2026-12-02, #136 |
 | The rest of a destructuring (#122) | `const { a, ...rest } = obj`: the rest of a known object is it without the taken keys; of anything else, an opaque object with those keys `absent` (`Obj::absent`), which `get` answers with `undefined`. A `data` that lacks a relation field writes nothing through it; any relation it may hold is still a nested write (`havoc`), and a `data` that lacks none keeps the old havoc of every reachable model. Not TypeScript types as the shape: at run time an object holds more than its type says, while a key the pattern took is surely gone. The rest no longer makes its source escape; it is checked like the pattern's other names, at the source's level since it holds the same nested values. Undo: bind the rest to unknown again | 2026-12-01, #122 |
 | A data-access library is a table (#135) | What each call of the data-access library reads, writes, locks or opens is a TOML file read at start (`adapter/prisma/table.toml`, format in `docs/data-access-table.md`) by a generic adapter that names no library; Prisma's table reproduces the previous behaviour byte for byte, and a table that would miss an effect is refused at load. Format 1 describes Prisma-shaped libraries only (one options object per model call, `method(callback, options?)` transactions), and `Project::load` always takes Prisma's table. Alternatives: a Rust adapter per ORM (the status quo), or a general format covering query builders and positional arguments now, designed before any second library has corpus cases; that is format 2, with v2.1. Undo: move the table back into match arms in `adapter/table/calls.rs` | 2026-12-02, #135 |
+| The model checker in the repository (#134) | everystate's Rust source from upstream tag v0.4.6 (commit d29a5f4, MIT, copyright Matt Carey) is the crate `crates/everystate`, called as a library from `check` and `conform`; the npm package and the release no longer install or ship the everystate binary, and `ANABASIS_EVERYSTATE` is gone. Upstream's crates.io name `everystate` is taken, so the crate is published as `anabasis-everystate`, at anabasis's version and with it (a path dependency alone would break `cargo install anabasis`); the library keeps the name `everystate`. Left out: upstream's tests (part under other licenses), its embedded CommunityModules/TLAPS library (the models extend only standard modules) and its binary. Changed, each marked `anabasis:`: a string table per run (one per process makes the order of values, so which counterexample of one length is found, depend on the runs before it in the process), a cancel hook on its host that the evaluator, the symmetry closure and the search ask for the deadline, `rustfmt::skip` on its modules. Alternatives: keep the npm binary (an abandoned upstream stops anabasis); depend on upstream's crate from crates.io (same risk, no patches); move the source into the `anabasis` crate (edition 2024 breaks `mod gen`, and the workspace forbids `unsafe`). Undo: restore `Checker::Everystate { bin }` and the process call in `check/run.rs` and `conform`, and the npm dependency | 2026-12-02, #134 |

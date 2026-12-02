@@ -312,7 +312,6 @@ fn complete(log: &Value, prefix: &str, name: &str) {
 
 #[test]
 fn every_corpus_log_is_valid_sarif_and_holds_the_whole_report() {
-    common::require_everystate();
     // Paths start at the git repository's root, as git itself sees it; a
     // copy of the sources without `.git` (a remote runner) has none, and
     // its paths start at each project.
@@ -363,7 +362,6 @@ fn every_corpus_log_is_valid_sarif_and_holds_the_whole_report() {
 
 #[test]
 fn the_report_in_the_log_is_the_json_report() {
-    common::require_everystate();
     let dir = repo().join("corpus/cases/09-wallet-close-deposit/buggy");
     let (log, _) = check(&dir, "sarif");
     let (json, _) = check(&dir, "json");
@@ -398,7 +396,6 @@ fn no_create(dir: &TempDir, sub: &str) -> PathBuf {
 
 #[test]
 fn outside_a_repository_paths_start_at_the_project_and_the_log_says_so() {
-    common::require_everystate();
     let dir = TempDir::new("sarif-outside");
     let app = no_create(&dir, "app");
     let (log, code) = check(&app, "sarif");
@@ -425,7 +422,6 @@ fn outside_a_repository_paths_start_at_the_project_and_the_log_says_so() {
 
 #[test]
 fn inside_a_repository_paths_start_at_its_root_percent_encoded() {
-    common::require_everystate();
     let dir = TempDir::new("sarif-repo");
     let app = no_create(&dir, "my app");
     let git = Command::new("git")
@@ -462,7 +458,6 @@ fn sarif_refuses_a_partial_check() {
 /// trip on are rejected.
 #[test]
 fn the_schema_rejects_a_broken_log() {
-    common::require_everystate();
     let dir = repo().join("corpus/cases/02-order-ship-cancel/buggy");
     let (log, _) = check(&dir, "sarif");
     assert!(invalid(&log).is_empty());
