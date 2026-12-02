@@ -1415,7 +1415,11 @@ Done when:
 - The extractor's summaries are those of `tests/summaries.rs`: a field, an
   untracked write, a create, another entity, recursion and two methods
   that start each other; a callback that reaches the database, a `void` in
-  a transaction and a closure stay a havoc of every entity. Each seen
+  a transaction and a closure stay a havoc of every entity, and so do a
+  receiver chosen at run time, a function whose `.bind` fixes a service
+  that writes, a class with a static method that writes, and a local
+  table of handlers picked by an argument (review round 1). A summary of a
+  leased row that names no field is still a write for the lease. Each seen
   failing with its rule mutated.
 - The soundness argument is in [model.md](model.md#write-summaries);
   verdicts and traces equal on everystate and TLC.
