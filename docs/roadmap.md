@@ -1726,9 +1726,11 @@ checker rejected it ("Precedence conflict"), where SANY and TLC read it as
 `(UNION {...}) \ S`. Prefix `UNION`, `SUBSET` and `DOMAIN` now take SANY's
 precedence (a local change to `crates/everystate`, in its `UPSTREAM.md`).
 
-- A spec for each, with and without the parentheses, gives the same verdict
-  and distinct states on everystate and on TLC (seen failing with the old
-  precedence).
+- A spec for each (`UNION {...} \ S`, `SUBSET A \cap SUBSET B`,
+  `DOMAIN f ... S` with `...` defined as `\cup`), with and without the
+  parentheses, gives the same verdict and distinct states on everystate and
+  on TLC; each fails to parse with the old precedence. `DOMAIN f \ S` and
+  `DOMAIN f \cup S` were accepted before and still are.
 - Every corpus report and IR is identical to the one before.
 
 ## v2, adapters beyond NestJS, Prisma and Postgres

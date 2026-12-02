@@ -895,7 +895,10 @@ mod tests {
             Init == x = {0}\nNext == x' \\in {x \\cup {m} : m \\in Reach(x, x)}";
         let subset = "EXTENDS Naturals, FiniteSets\nVARIABLE x\n\
             Init == x = {}\nNext == x' \\in EXPR";
+        // `...` is a user-defined infix operator of precedence 9-9, as `..`:
+        // what prefix `DOMAIN` used to conflict with
         let domain = "EXTENDS Naturals, Sequences\nVARIABLE x\n\
+            A ... B == A \\cup B\n\
             Init == x = <<>>\nNext == Len(x) < 3 /\\ x' \\in {Append(x, v) : v \\in EXPR}";
         let cases = [
             (
@@ -917,8 +920,8 @@ mod tests {
             (
                 "Domain",
                 domain,
-                "(DOMAIN x \\ {1}) \\cup (DOMAIN x \\cap {2}) \\cup {0}",
-                "((DOMAIN x) \\ {1}) \\cup ((DOMAIN x) \\cap {2}) \\cup {0}",
+                "(DOMAIN x \\ {1}) \\cup (DOMAIN x ... {0})",
+                "((DOMAIN x) \\ {1}) \\cup ((DOMAIN x) ... {0})",
                 "Len(x) <= 3",
                 "Len(x) < 3",
             ),
