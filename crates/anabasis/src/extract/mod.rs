@@ -1475,8 +1475,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if obj.opaque {
             return None;
         }
-        // The entity: from the annotation `Record<XStatus, XStatus[]>`, or
-        // the one entity whose states cover the keys.
+        // The entity: from the annotation `Record<XStatus, XStatus[]>` when
+        // it names a database enum, or else the one entity whose states
+        // cover the keys (`Partial<...>`, an enum of the code that mirrors
+        // the database's, no annotation).
         let annotated = decl
             .type_annotation
             .as_ref()
@@ -1489,7 +1491,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     _ => None,
                 }),
                 _ => None,
-            });
+            })
+            .filter(|name| self.p.schema.enum_def(name).is_some());
         let entity = match annotated {
             Some(enum_name) => self.ents.iter().position(|e| {
                 e.status_field.as_ref().is_some_and(|field| {

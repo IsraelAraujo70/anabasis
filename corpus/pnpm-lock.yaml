@@ -51,6 +51,7 @@ importers:
         specifier: 5.1.2
         version: 5.1.2(@types/node@24.19.4)(vite@8.4.0(@types/node@24.19.4)(jiti@2.7.0))
 
+
   cases/01-payment-late-failure/buggy:
     dependencies:
       '@nestjs/common':
@@ -78,6 +79,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/01-payment-late-failure/fixed:
     dependencies:
@@ -107,6 +109,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/02-order-ship-cancel/buggy:
     dependencies:
       '@nestjs/common':
@@ -135,6 +138,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/02-order-ship-cancel/fixed:
     dependencies:
       '@nestjs/common':
@@ -162,6 +166,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/03-account-lock-keys/buggy:
     dependencies:
@@ -200,6 +205,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/03-account-lock-keys/fixed:
     dependencies:
       '@nestjs/common':
@@ -237,6 +243,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/04-booking-awaiting-payment/buggy:
     dependencies:
       '@nestjs/common':
@@ -268,6 +275,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/04-booking-awaiting-payment/fixed:
     dependencies:
       '@nestjs/common':
@@ -298,6 +306,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/05-shipment-transition-table/buggy:
     dependencies:
@@ -333,6 +342,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/05-shipment-transition-table/fixed:
     dependencies:
       '@nestjs/bullmq':
@@ -367,6 +377,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/06-ticket-raw-autoclose/buggy:
     dependencies:
       '@nestjs/common':
@@ -397,6 +408,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/06-ticket-raw-autoclose/fixed:
     dependencies:
@@ -429,6 +441,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/07-subscription-pause/buggy:
     dependencies:
       '@nestjs/common':
@@ -459,6 +472,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/07-subscription-pause/fixed:
     dependencies:
@@ -491,6 +505,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/08-stock-oversell/buggy:
     dependencies:
       '@nestjs/common':
@@ -518,6 +533,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/08-stock-oversell/fixed:
     dependencies:
@@ -547,6 +563,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/09-wallet-close-deposit/buggy:
     dependencies:
       '@nestjs/common':
@@ -574,6 +591,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/09-wallet-close-deposit/fixed:
     dependencies:
@@ -603,6 +621,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/120-booking-unrelated-writes/buggy:
     dependencies:
       '@nestjs/common':
@@ -630,6 +649,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/120-booking-unrelated-writes/fixed:
     dependencies:
@@ -659,6 +679,65 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
+  cases/123-reservation-mirror-table/buggy:
+    dependencies:
+      '@nestjs/common':
+        specifier: 12.6.3
+        version: 12.6.3(reflect-metadata@0.2.2)(rxjs@7.8.2)
+      '@nestjs/core':
+        specifier: 12.6.3
+        version: 12.6.3(@nestjs/common@12.6.3(reflect-metadata@0.2.2)(rxjs@7.8.2))(@nestjs/microservices@12.6.3)(@nestjs/platform-express@12.6.3)(reflect-metadata@0.2.2)(rxjs@7.8.2)
+      '@nestjs/platform-express':
+        specifier: 12.6.3
+        version: 12.6.3(@nestjs/common@12.6.3(reflect-metadata@0.2.2)(rxjs@7.8.2))(@nestjs/core@12.6.3)(rxjs@7.8.2)
+      '@prisma/adapter-pg':
+        specifier: 7.10.1
+        version: 7.10.1
+      '@prisma/client':
+        specifier: 7.10.1
+        version: 7.10.1(prisma@7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2))(typescript@7.0.2)
+      reflect-metadata:
+        specifier: 0.2.2
+        version: 0.2.2
+      rxjs:
+        specifier: 7.8.2
+        version: 7.8.2
+    devDependencies:
+      prisma:
+        specifier: 7.10.1
+        version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
+
+  cases/123-reservation-mirror-table/fixed:
+    dependencies:
+      '@nestjs/common':
+        specifier: 12.6.3
+        version: 12.6.3(reflect-metadata@0.2.2)(rxjs@7.8.2)
+      '@nestjs/core':
+        specifier: 12.6.3
+        version: 12.6.3(@nestjs/common@12.6.3(reflect-metadata@0.2.2)(rxjs@7.8.2))(@nestjs/microservices@12.6.3)(@nestjs/platform-express@12.6.3)(reflect-metadata@0.2.2)(rxjs@7.8.2)
+      '@nestjs/platform-express':
+        specifier: 12.6.3
+        version: 12.6.3(@nestjs/common@12.6.3(reflect-metadata@0.2.2)(rxjs@7.8.2))(@nestjs/core@12.6.3)(rxjs@7.8.2)
+      '@prisma/adapter-pg':
+        specifier: 7.10.1
+        version: 7.10.1
+      '@prisma/client':
+        specifier: 7.10.1
+        version: 7.10.1(prisma@7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2))(typescript@7.0.2)
+      reflect-metadata:
+        specifier: 0.2.2
+        version: 0.2.2
+      rxjs:
+        specifier: 7.8.2
+        version: 7.8.2
+    devDependencies:
+      prisma:
+        specifier: 7.10.1
+        version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
+
   cases/124-payment-logged-cas/buggy:
     dependencies:
       '@nestjs/common':
@@ -686,6 +765,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/124-payment-logged-cas/fixed:
     dependencies:
@@ -715,6 +795,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/20-order-cas-webhook/buggy:
     dependencies:
       '@nestjs/common':
@@ -742,6 +823,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/20-order-cas-webhook/fixed:
     dependencies:
@@ -771,6 +853,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/21-payment-provider-ref/buggy:
     dependencies:
       '@nestjs/common':
@@ -799,6 +882,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/21-payment-provider-ref/fixed:
     dependencies:
       '@nestjs/common':
@@ -826,6 +910,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/22-order-uuidv7/buggy:
     dependencies:
@@ -858,6 +943,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/22-order-uuidv7/fixed:
     dependencies:
       '@nestjs/common':
@@ -889,6 +975,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/23-order-mapper/buggy:
     dependencies:
       '@nestjs/common':
@@ -916,6 +1003,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/23-order-mapper/fixed:
     dependencies:
@@ -945,6 +1033,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/24-ledger-entry-type/buggy:
     dependencies:
       '@nestjs/common':
@@ -972,6 +1061,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/24-ledger-entry-type/fixed:
     dependencies:
@@ -1001,6 +1091,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/25-order-ambient-tx/buggy:
     dependencies:
       '@nestjs/common':
@@ -1028,6 +1119,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/25-order-ambient-tx/fixed:
     dependencies:
@@ -1057,6 +1149,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/26-payment-provider-catch/buggy:
     dependencies:
       '@nestjs/common':
@@ -1084,6 +1177,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/26-payment-provider-catch/fixed:
     dependencies:
@@ -1113,6 +1207,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/27-wallet-decimal/buggy:
     dependencies:
       '@nestjs/common':
@@ -1140,6 +1235,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/27-wallet-decimal/fixed:
     dependencies:
@@ -1169,6 +1265,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/28-booking-seats/buggy:
     dependencies:
       '@nestjs/common':
@@ -1196,6 +1293,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/28-booking-seats/fixed:
     dependencies:
@@ -1225,6 +1323,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/29-ledger-double-post/buggy:
     dependencies:
       '@nestjs/common':
@@ -1252,6 +1351,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/29-ledger-double-post/fixed:
     dependencies:
@@ -1281,6 +1381,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/30-job-batch-complete/buggy:
     dependencies:
       '@nestjs/common':
@@ -1308,6 +1409,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/30-job-batch-complete/fixed:
     dependencies:
@@ -1337,6 +1439,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/31-transfer-lock-parent/buggy:
     dependencies:
       '@nestjs/common':
@@ -1364,6 +1467,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/31-transfer-lock-parent/fixed:
     dependencies:
@@ -1393,6 +1497,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/32-refund-unique/buggy:
     dependencies:
       '@nestjs/common':
@@ -1420,6 +1525,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/32-refund-unique/fixed:
     dependencies:
@@ -1449,6 +1555,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/33-job-queue-paused/buggy:
     dependencies:
       '@nestjs/common':
@@ -1476,6 +1583,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/33-job-queue-paused/fixed:
     dependencies:
@@ -1505,6 +1613,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/34-job-claim-parent-filter/buggy:
     dependencies:
       '@nestjs/common':
@@ -1532,6 +1641,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/34-job-claim-parent-filter/fixed:
     dependencies:
@@ -1561,6 +1671,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/35-job-step-history/buggy:
     dependencies:
       '@nestjs/common':
@@ -1588,6 +1699,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/35-job-step-history/fixed:
     dependencies:
@@ -1617,6 +1729,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/36-workflow-plan/buggy:
     dependencies:
       '@nestjs/common':
@@ -1645,6 +1758,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/36-workflow-plan/fixed:
     dependencies:
       '@nestjs/common':
@@ -1672,6 +1786,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/37-order-outbox-ship/buggy:
     dependencies:
@@ -1707,6 +1822,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/37-order-outbox-ship/fixed:
     dependencies:
       '@nestjs/common':
@@ -1740,6 +1856,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/38-job-paid-call/buggy:
     dependencies:
@@ -1775,6 +1892,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/38-job-paid-call/fixed:
     dependencies:
       '@nestjs/bullmq':
@@ -1809,6 +1927,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/39-payment-honest-provider/buggy:
     dependencies:
       '@nestjs/common':
@@ -1837,6 +1956,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/39-payment-honest-provider/fixed:
     dependencies:
       '@nestjs/common':
@@ -1864,6 +1984,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/40-job-lease/buggy:
     dependencies:
@@ -1899,6 +2020,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/40-job-lease/fixed:
     dependencies:
       '@nestjs/common':
@@ -1933,6 +2055,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/41-payment-failed-refunded/buggy:
     dependencies:
       '@nestjs/common':
@@ -1960,6 +2083,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/41-payment-failed-refunded/fixed:
     dependencies:
@@ -1989,6 +2113,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/42-cegar-voucher-top-up/buggy:
     dependencies:
       '@nestjs/common':
@@ -2016,6 +2141,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/42-cegar-voucher-top-up/fixed:
     dependencies:
@@ -2045,6 +2171,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/48-payout-parent-lock/buggy:
     dependencies:
       '@nestjs/common':
@@ -2072,6 +2199,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/48-payout-parent-lock/fixed:
     dependencies:
@@ -2101,6 +2229,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/52-payment-admin-scope/buggy:
     dependencies:
       '@nestjs/common':
@@ -2128,6 +2257,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/52-payment-admin-scope/fixed:
     dependencies:
@@ -2157,6 +2287,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/97-payment-monorepo-capture/buggy:
     dependencies:
       '@nestjs/common':
@@ -2184,6 +2315,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/97-payment-monorepo-capture/fixed:
     dependencies:
@@ -2213,6 +2345,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/98-payment-client-subclass-tx/buggy:
     dependencies:
       '@nestjs/common':
@@ -2241,6 +2374,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/98-payment-client-subclass-tx/fixed:
     dependencies:
       '@nestjs/common':
@@ -2268,6 +2402,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   cases/99-order-consumer-catch/buggy:
     dependencies:
@@ -2303,6 +2438,7 @@ importers:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
 
+
   cases/99-order-consumer-catch/fixed:
     dependencies:
       '@nestjs/common':
@@ -2336,6 +2472,7 @@ importers:
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@24.19.4)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+
 
   harness:
     dependencies:

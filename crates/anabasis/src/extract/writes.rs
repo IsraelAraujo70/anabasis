@@ -64,6 +64,11 @@ pub(crate) struct WriteSet<'a> {
     /// A `Date` may be changed in place somewhere (`setTime`, `setHours`, a
     /// method named so taken as a value, a computed member).
     pub date_setters: bool,
+    /// Properties some getter, setter or `accessor` defines: reading one
+    /// runs code.
+    accessors: HashSet<String>,
+    /// An accessor whose name the extractor cannot read.
+    dynamic_accessor: bool,
 }
 
 impl<'a> WriteSet<'a> {
@@ -131,6 +136,11 @@ impl<'a> WriteSet<'a> {
     /// method among them.
     pub fn writes_dynamic(&self) -> bool {
         self.dynamic
+    }
+
+    /// Whether reading a property with this name may run a getter.
+    pub fn accessor(&self, prop: &str) -> bool {
+        self.dynamic_accessor || self.accessors.contains(prop)
     }
 
     /// Whether a class field with this name may be written somewhere,
@@ -226,6 +236,15 @@ impl Finder<'_, '_, '_> {
             Some(Some(Expression::Identifier(id))) if id.name == "undefined" => false,
             Some(Some(Expression::ThisExpression(_))) => self.this_at.is_none(),
             Some(_) => true,
+        }
+    }
+
+    fn accessor(&mut self, key: &oxc_ast::ast::PropertyKey<'_>) {
+        match super::interp::key_name(key) {
+            Some(name) => {
+                self.set.accessors.insert(name);
+            }
+            None => self.set.dynamic_accessor = true,
         }
     }
 
@@ -352,6 +371,7 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_> {
     }
 
     fn visit_accessor_property(&mut self, it: &AccessorProperty<'a>) {
+        self.accessor(&it.key);
         for decorator in &it.decorators {
             self.visit_decorator(decorator);
         }
@@ -375,7 +395,20 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_> {
         self.this_at = outer;
     }
 
+    fn visit_object_method_property(&mut self, it: &oxc_ast::ast::ObjectMethodProperty<'a>) {
+        if it.kind != oxc_ast::ast::ObjectMethodKind::Method {
+            self.accessor(&it.key);
+        }
+        walk::walk_object_method_property(self, it);
+    }
+
     fn visit_method_definition(&mut self, it: &MethodDefinition<'a>) {
+        if matches!(
+            it.kind,
+            MethodDefinitionKind::Get | MethodDefinitionKind::Set
+        ) {
+            self.accessor(&it.key);
+        }
         let at = if it.kind == MethodDefinitionKind::Constructor {
             ThisAt::Construction
         } else {
