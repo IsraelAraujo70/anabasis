@@ -34,20 +34,26 @@ impl<'m> ProcCompiler<'m> {
         }
     }
 
-    /// The related entity's statuses a filter on it matches.
-    fn parent_statuses(&self, filter: &Where) -> Vec<String> {
-        let Some(p) = self.mode.parent else {
-            return Vec::new();
-        };
-        p.states
+    /// The statuses in `states` that `filter` matches.
+    fn filter_statuses(states: &[String], filter: &Where) -> Vec<String> {
+        states
             .iter()
             .filter(|s| match filter {
+                // Any status, as far as the filter alone says; for `SameAs`,
+                // the write keeps the bind's (`StmtKind::Write::same_as`).
                 Where::Any | Where::SameAs(_) => true,
                 Where::In(set) => set.contains(s),
                 Where::NotIn(set) => !set.contains(s),
             })
             .cloned()
             .collect()
+    }
+
+    /// The related entity's statuses a filter on it matches.
+    fn parent_statuses(&self, filter: &Where) -> Vec<String> {
+        self.mode
+            .parent
+            .map_or_else(Vec::new, |p| Self::filter_statuses(&p.states, filter))
     }
 
     fn parent_stmt(kind: StmtKind, at: &Loc, via: &[Loc]) -> SNode {
@@ -59,23 +65,23 @@ impl<'m> ProcCompiler<'m> {
     }
 
     fn statuses(&self, filter: &Where) -> Vec<String> {
-        self.states
-            .iter()
-            // A model without the status drops filters on it: they only
-            // match more rows.
-            .filter(|s| {
-                !self.mode.status
-                    || match filter {
-                        Where::Any => true,
-                        Where::In(set) => set.contains(s),
-                        Where::NotIn(set) => !set.contains(s),
-                        // Any status, as far as the filter alone says; the
-                        // write keeps the bind's (`StmtKind::Write::same_as`).
-                        Where::SameAs(_) => true,
-                    }
-            })
-            .cloned()
-            .collect()
+        // A model without the status drops filters on it: they only match more
+        // rows.
+        if !self.mode.status {
+            return self.states.to_vec();
+        }
+        Self::filter_statuses(self.states, filter)
+    }
+
+    /// Whether a read sees the latest committed state (as opposed to an older
+    /// transaction snapshot that may miss rows committed since it began).
+    fn fresh_snapshot(&self) -> bool {
+        self.tx_iso.first().is_none_or(|i| {
+            matches!(
+                i,
+                Isolation::ReadCommitted | Isolation::ReadUncommitted | Isolation::Serializable
+            )
+        })
     }
 
     fn vals_list(&self, vals: &Vals) -> Vec<String> {
@@ -747,20 +753,10 @@ impl<'m> ProcCompiler<'m> {
                     // the status drops, or a comparison it cannot evaluate,
                     // makes the read inexact).
                     let mut atoms = Vec::new();
-                    // A snapshot older than the statement (`repeatable_read`,
-                    // `snapshot`, or a level nobody knows) may miss a row
-                    // committed since the transaction began, even behind a
-                    // lock.
-                    let fresh = self.tx_iso.first().is_none_or(|i| {
-                        matches!(
-                            i,
-                            Isolation::ReadCommitted
-                                | Isolation::ReadUncommitted
-                                | Isolation::Serializable
-                        )
-                    });
-                    let mut whole =
-                        *exact && fresh && mode.multi && (mode.status || *filter == Where::Any);
+                    let mut whole = *exact
+                        && self.fresh_snapshot()
+                        && mode.multi
+                        && (mode.status || *filter == Where::Any);
                     if mode.multi {
                         for m in matches {
                             let Some(i) = mode.tracked(&m.field) else {
@@ -824,14 +820,6 @@ impl<'m> ProcCompiler<'m> {
                     // tracked row, whose related row is `par`, is listed
                     // exactly when it matches and the key names `par`. A
                     // snapshot older than the statement may miss it.
-                    let fresh = self.tx_iso.first().is_none_or(|i| {
-                        matches!(
-                            i,
-                            Isolation::ReadCommitted
-                                | Isolation::ReadUncommitted
-                                | Isolation::Serializable
-                        )
-                    });
                     let mut whole = false;
                     if let Some(p) = self.mode.parent
                         && let [m] = matches.as_slice()
@@ -846,7 +834,9 @@ impl<'m> ProcCompiler<'m> {
                         match named.class.as_ref().and_then(|c| assign.get(c).copied()) {
                             // Another row's: the tracked row is not listed.
                             Some(false) => statuses.clear(),
-                            Some(true) => whole = *exact && fresh && self.mode.status,
+                            Some(true) => {
+                                whole = *exact && self.fresh_snapshot() && self.mode.status
+                            }
                             None => {}
                         }
                     }
