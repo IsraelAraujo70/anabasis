@@ -3798,6 +3798,9 @@ impl<'m> ProcCompiler<'m> {
                 }
                 inner.insert(Class::Element { lp }, element);
                 let nodes = self.specialize(body, &inner);
+                if self.over.is_some() {
+                    return None;
+                }
                 if nodes.is_empty() {
                     continue;
                 }

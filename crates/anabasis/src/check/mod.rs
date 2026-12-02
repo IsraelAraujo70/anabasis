@@ -856,13 +856,15 @@ pub(crate) fn check_since_of(
 
 /// Whether `since` has `slice`'s report to keep. A model too large then may
 /// fit now (a larger budget, or time the other models no longer take): never
-/// reused.
+/// reused. Nor is a slice whose model could not be built: it keeps only the
+/// processes on the entity, so another one may have changed unseen (#116).
 fn reusable(since: &Baseline, slice: &Slice) -> bool {
-    matches!(
-        since.entries.get(&slice.key()),
-        Some((earlier, report))
-            if earlier == slice && !report.as_ref().is_some_and(SliceReport::too_large)
-    )
+    slice.over.is_none()
+        && matches!(
+            since.entries.get(&slice.key()),
+            Some((earlier, report))
+                if earlier == slice && !report.as_ref().is_some_and(SliceReport::too_large)
+        )
 }
 
 /// How many models are checked at once: `ANABASIS_JOBS`, else one per core

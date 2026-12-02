@@ -299,6 +299,42 @@ fn a_loop_with_more_cases_than_states_is_too_large() {
     assert_too_large(&report, "everystate", "starts in 1099511627776 cases");
 }
 
+/// A slice whose model could not be built is never unchanged: it keeps only
+/// the processes on the entity, so `check --changed` against a base with the
+/// same slice still reports it too large (#116, review round 2).
+#[test]
+fn a_model_that_cannot_be_built_is_never_unchanged() {
+    require_everystate();
+    let ir = many_rows(40);
+    let budget = Budget::default();
+    let base = check::Baseline::unchecked(check::slices_budgeted(
+        &ir,
+        check::DEFAULT_INSTANCES,
+        check::DEFAULT_VALUES,
+        check::DEFAULT_ROWS,
+        check::DEFAULT_SYMMETRY,
+        &check::Scope::default(),
+        &budget,
+    ));
+    let opts = Options {
+        checker: Checker::everystate(),
+        instances: check::DEFAULT_INSTANCES,
+        values: check::DEFAULT_VALUES,
+        rows: check::DEFAULT_ROWS,
+        symmetry: check::DEFAULT_SYMMETRY,
+        budget,
+        scope: check::Scope::default(),
+        out: None,
+    };
+    let again = check::check_since(&ir, &opts, &base).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        again.report.unchanged.is_empty(),
+        "{:?}",
+        again.report.unchanged
+    );
+    assert_too_large(&again.report, "everystate", "cases");
+}
+
 /// A process that starts in more cases than a run has states is too large
 /// before its model is built: 2^40 cases would never finish building.
 #[test]
