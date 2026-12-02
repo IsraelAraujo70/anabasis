@@ -699,8 +699,10 @@ Every other model keeps one row.
   (`vlk`), held until the transaction ends. When the id comes from a
   required relation, the row exists (the foreign key says so) and the lock
   is always taken; otherwise (an optional relation may be null, an input
-  may name no row) it may find no row and lock nothing. With one row, such
-  a lock is still left out.
+  may name no row) it may find no row and lock nothing. Outside a
+  transaction it holds nothing, and the model does not make it wait or
+  throw there either, which only adds interleavings. With one row, such a
+  lock is still left out.
 - **What changes a relation.** A write that sets the foreign key, or the
   relation field (`seat: { connect: { id } }`, whose id it sets;
   `disconnect` or anything else there sets an unknown id), the `update`
