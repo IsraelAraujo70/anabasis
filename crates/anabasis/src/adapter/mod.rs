@@ -9,7 +9,7 @@
 //! | Kind | Question | In the code |
 //! |---|---|---|
 //! | framework | where are the entry points, what starts each one, and which providers the container injects for a token | [`Framework`] ([`framework`]) |
-//! | data access | which records and fields exist, which values are its client, and what each call reads, writes, locks or opens | [`DataAccess`] ([`table`], with Prisma's table) |
+//! | data access | which records and fields exist, which values are its client, and what each call reads, writes, locks or opens | [`table::TableAccess`] (with Prisma's table) |
 //! | database | what a statement, an isolation level and a lock mean under concurrency | [`Database`] ([`postgres`]) |
 //!
 //! An adapter must keep the contract: what it cannot translate becomes
@@ -23,11 +23,9 @@ pub mod table;
 #[cfg(test)]
 mod tests;
 
-use oxc_ast::ast::{Argument, CallExpression, Expression};
+use oxc_ast::ast::{Argument, Expression};
 use oxc_span::Span;
 
-use crate::extract::Extractor;
-use crate::extract::value::{Handle, Value};
 use crate::ir::Isolation;
 use crate::project::FileId;
 pub use framework::Framework;
@@ -109,126 +107,14 @@ pub struct Decorator<'a> {
     pub source: &'a str,
 }
 
-/// A data-access library: which values are its client and its model
-/// accessors, and what each of its calls does to the database. The
-/// interpreter knows none of its names: it hands every call on a value the
-/// adapter made (the client, a model accessor, the library's namespace) to
-/// the adapter, and asks it the few syntactic questions the safety nets need.
-///
-/// The methods that run a call receive the interpreter: they evaluate the
-/// arguments with it and emit the generic operations (`read`, `write`,
-/// `create`, `transaction`, raw statements for the [`Database`]) through it.
+/// Temporary bridge for the two `&dyn crate::adapter::DataAccess` parameters
+/// in `extract/interp.rs` (outside this slice's write set). Every data-access
+/// method lives directly on [`table::TableAccess`].
 pub(crate) trait DataAccess: Sync + std::fmt::Debug {
-    /// Whether a class imported from a package under `name` is the client
-    /// (a class extending it is one too).
-    fn is_client_class(&self, name: &str) -> bool;
-
-    /// What a name imported from a package means: an enum of the schema,
-    /// the library's namespace object, or nothing the extractor follows.
-    fn package_import<'a>(&self, schema: &Schema, name: &str) -> Value<'a>;
-
-    /// The model `client.<key>` gives access to.
-    fn model_accessor(&self, schema: &Schema, key: &str) -> Option<usize>;
-
-    /// `<namespace>.<key>`.
-    fn namespace_member<'a>(&self, schema: &Schema, key: &str) -> Value<'a>;
-
-    /// `<namespace>.<method>(...)`; `None` when it is not one the adapter
-    /// knows (the interpreter then treats it as an unknown call).
-    fn namespace_call<'a>(
-        &self,
-        ex: &mut Extractor<'_, 'a>,
-        call: &'a CallExpression<'a>,
-        method: &str,
-    ) -> Option<Value<'a>>;
-
-    /// `<client>.<method>(...)`, on the client or a transaction's client.
-    fn client_call<'a>(
-        &self,
-        ex: &mut Extractor<'_, 'a>,
-        call: &'a CallExpression<'a>,
-        handle: Handle,
-        method: &str,
-    ) -> Value<'a>;
-
-    /// `<client>.<model accessor>.<method>(...)`.
-    fn model_call<'a>(
-        &self,
-        ex: &mut Extractor<'_, 'a>,
-        call: &'a CallExpression<'a>,
-        handle: Handle,
-        model: usize,
-        method: &str,
-    ) -> Value<'a>;
-
-    /// A call on a model, or on a method, chosen at run time
-    /// (`client[name]...`); `model` when the model is known.
-    fn dynamic_call<'a>(
-        &self,
-        ex: &mut Extractor<'_, 'a>,
-        call: &'a CallExpression<'a>,
-        model: Option<usize>,
-    ) -> Value<'a>;
-
-    /// A call that looks like one of the library's on a receiver the
-    /// interpreter lost track of (`something.order.update(...)`): `Some`
-    /// when the adapter took it (made it `havoc`), `None` when it is not one.
-    fn lost_call<'a>(
-        &self,
-        ex: &mut Extractor<'_, 'a>,
-        call: &'a CallExpression<'a>,
-        object: &'a Expression<'a>,
-        method: &str,
-    ) -> Option<Value<'a>>;
-
-    /// A tagged template: raw statements on the client, or a statement
-    /// fragment. `text` has the template's parts joined by `$1`, `$2`, ...
-    /// standing for `params`; `dynamic` when some part is itself a fragment.
-    /// `None` when the tag is not one of the library's.
-    fn tagged<'a>(
-        &self,
-        ex: &mut Extractor<'_, 'a>,
-        tag: &'a Expression<'a>,
-        span: Span,
-        text: String,
-        params: Vec<Value<'a>>,
-        dynamic: bool,
-    ) -> Option<Value<'a>>;
-
-    /// Whether an expression builds a statement fragment rather than a value
-    /// (`Prisma.raw(...)`, a nested `sql` template).
-    fn is_fragment(&self, e: &Expression<'_>) -> bool;
-
-    /// What a call is, read from its shape alone, whatever its receiver is:
-    /// the safety nets use it for code the interpreter does not run.
-    fn call_shape(&self, schema: &Schema, call: &CallExpression<'_>) -> Option<CallShape>;
-
-    /// Whether `client.<key>` is the library's own member (a model accessor,
-    /// a client method): a method of a project subclass of the client with
-    /// that name is never taken for it.
-    fn client_member(&self, schema: &Schema, key: &str) -> bool;
-
-    /// Whether `client.<method>(callback, options?)` runs `callback` with a
-    /// transaction client inside a new transaction (an ambient wrapper's
-    /// body opens one this way).
     fn opens_transaction(&self, method: &str) -> bool;
-
-    /// Whether a tag of a tagged template runs a raw statement.
-    fn is_raw_tag(&self, tag: &Expression<'_>) -> bool;
-
-    /// Whether the schema's default `default` (a field's `@default(...)`)
-    /// draws a value nobody can know before the row exists.
-    fn generated_default(&self, default: &str) -> bool;
-
-    /// The key under which an aggregate's result holds its sum
-    /// (`paid.<key>.amount`).
-    fn sum_key(&self) -> &str;
-
-    /// The key of a bulk write's result holding how many rows it changed.
-    fn count_key(&self) -> &str;
 }
 
-/// What a call is by its shape ([`DataAccess::call_shape`]).
+/// What a call is by its shape ([`table::TableAccess::call_shape`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CallShape {
     /// A model method; `writes` when it can create a row or change one.

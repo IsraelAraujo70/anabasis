@@ -1,22 +1,14 @@
-//! The interpreter reaches the data-access library and the framework only
-//! through their traits: with a fake adapter in place of Prisma or NestJS it
-//! follows the fake's calls and providers, and no longer recognizes
-//! Prisma's.
+//! Tests of the table-driven data-access layer and of framework dependency
+//! injection (module scoping, custom tokens, container-vs-code construction).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{CallExpression, Expression};
-use oxc_span::Span;
 use serde_json::{Value as Json, json};
 
 use crate::adapter::table::TableAccess;
-use crate::adapter::{CallShape, DataAccess, Schema};
-use crate::extract::ops::{IOp, IRow};
-use crate::extract::value::{Handle, Value, name_of};
-use crate::extract::{BindKind, Extractor, extract};
-use crate::ir::{OnNoMatch, To, Where};
+use crate::extract::extract;
 use crate::project::Project;
 
 const SCHEMA: &str = r#"datasource db {
@@ -73,190 +65,11 @@ fn bodies(project: &Project<'_>) -> Json {
     Json::Object(out)
 }
 
-/// A data-access library unlike Prisma: `new StoreClient()`, injected, with
-/// one call `client.setStatus(model, id, status)`.
-#[derive(Debug)]
-struct Store;
-
-static STORE: Store = Store;
-
-impl DataAccess for Store {
-    fn is_client_class(&self, name: &str) -> bool {
-        name == "StoreClient"
-    }
-    fn package_import<'a>(&self, _: &Schema, _: &str) -> Value<'a> {
-        Value::Unknown
-    }
-    fn model_accessor(&self, _: &Schema, _: &str) -> Option<usize> {
-        None
-    }
-    fn namespace_member<'a>(&self, _: &Schema, _: &str) -> Value<'a> {
-        Value::Unknown
-    }
-    fn namespace_call<'a>(
-        &self,
-        _: &mut Extractor<'_, 'a>,
-        _: &'a CallExpression<'a>,
-        _: &str,
-    ) -> Option<Value<'a>> {
-        None
-    }
-    fn client_call<'a>(
-        &self,
-        ex: &mut Extractor<'_, 'a>,
-        call: &'a CallExpression<'a>,
-        _: Handle,
-        method: &str,
-    ) -> Value<'a> {
-        let args = ex.eval_args(&call.arguments);
-        if method != "setStatus" {
-            return ex.unknown_call(call, None);
-        }
-        let entity = args[0]
-            .as_str()
-            .and_then(|m| ex.ents.iter().position(|e| e.name == m))
-            .expect("a tracked model");
-        let to = args[2].as_str().expect("a status literal").to_owned();
-        let bind = ex.new_bind(BindKind::Write, Some(entity), Some("result".into()), None);
-        let site = ex.site(call.span);
-        ex.emit(IOp::Write {
-            entity,
-            row: IRow::Unique {
-                field: "id".into(),
-                value: name_of(&args[1]),
-            },
-            filter: Where::Any,
-            matches: Vec::new(),
-            to: Some(To::State(to)),
-            set: Vec::new(),
-            sets: Vec::new(),
-            same_as: None,
-            related: Vec::new(),
-            on_no_match: OnNoMatch::Noop,
-            bind,
-            site,
-        });
-        Value::Unknown
-    }
-    fn model_call<'a>(
-        &self,
-        ex: &mut Extractor<'_, 'a>,
-        call: &'a CallExpression<'a>,
-        _: Handle,
-        _: usize,
-        _: &str,
-    ) -> Value<'a> {
-        ex.unknown_call(call, None)
-    }
-    fn dynamic_call<'a>(
-        &self,
-        ex: &mut Extractor<'_, 'a>,
-        call: &'a CallExpression<'a>,
-        _: Option<usize>,
-    ) -> Value<'a> {
-        ex.unknown_call(call, None)
-    }
-    fn lost_call<'a>(
-        &self,
-        _: &mut Extractor<'_, 'a>,
-        _: &'a CallExpression<'a>,
-        _: &'a Expression<'a>,
-        _: &str,
-    ) -> Option<Value<'a>> {
-        None
-    }
-    fn tagged<'a>(
-        &self,
-        _: &mut Extractor<'_, 'a>,
-        _: &'a Expression<'a>,
-        _: Span,
-        _: String,
-        _: Vec<Value<'a>>,
-        _: bool,
-    ) -> Option<Value<'a>> {
-        None
-    }
-    fn is_fragment(&self, _: &Expression<'_>) -> bool {
-        false
-    }
-    fn call_shape(&self, _: &Schema, _: &CallExpression<'_>) -> Option<CallShape> {
-        None
-    }
-    fn client_member(&self, _: &Schema, _: &str) -> bool {
-        true
-    }
-    fn opens_transaction(&self, _: &str) -> bool {
-        false
-    }
-    fn is_raw_tag(&self, _: &Expression<'_>) -> bool {
-        false
-    }
-    fn generated_default(&self, _: &str) -> bool {
-        false
-    }
-    fn sum_key(&self) -> &str {
-        "total"
-    }
-    fn count_key(&self) -> &str {
-        "changed"
-    }
-}
-
-const TWO_CLIENTS: &str = r#"import { Controller, Param, Post } from '@nestjs/common';
-import { PrismaClient } from '@prisma/client';
-import { StoreClient } from 'store';
-
-@Controller('orders')
-export class OrdersController {
-  constructor(
-    private readonly store: StoreClient,
-    private readonly prisma: PrismaClient,
-  ) {}
-
-  @Post(':id/cancel')
-  cancel(@Param('id') id: string) {
-    return this.store.setStatus('Order', id, 'CANCELLED');
-  }
-
-  @Post(':id/archive')
-  archive(@Param('id') id: string) {
-    return this.prisma.order.update({ where: { id }, data: { status: 'ARCHIVED' } });
-  }
-}
-"#;
-
 fn write_to(body: &Json) -> Option<&str> {
     let [op] = body.as_array()?.as_slice() else {
         return None;
     };
     (op["op"] == "write").then(|| op["to"].as_str())?
-}
-
-#[test]
-fn the_interpreter_runs_the_calls_of_the_data_access_adapter_it_is_given() {
-    let dir = Dir::new("data-access", &[("src/orders.controller.ts", TWO_CLIENTS)]);
-    let allocator = Allocator::default();
-    let mut project = Project::load(&allocator, dir.path()).expect("load");
-
-    // Prisma: its update is a write; the other library's call is unknown.
-    let prisma = bodies(&project);
-    assert_eq!(
-        write_to(&prisma["OrdersController.archive"]),
-        Some("ARCHIVED"),
-        "{prisma:#}"
-    );
-    assert_eq!(prisma["OrdersController.cancel"], json!([]), "{prisma:#}");
-
-    // The fake: the other way round. Nothing in the interpreter knows
-    // Prisma's `update` once its adapter is not the one in place.
-    project.data = &STORE;
-    let store = bodies(&project);
-    assert_eq!(
-        write_to(&store["OrdersController.cancel"]),
-        Some("CANCELLED"),
-        "{store:#}"
-    );
-    assert_eq!(store["OrdersController.archive"], json!([]), "{store:#}");
 }
 
 /// One backend written against Prisma. [`DATASTORE_ORDERS`] is the same
@@ -429,7 +242,7 @@ fn a_library_is_its_table_and_needs_no_code() {
         &[("src/orders.controller.ts", DATASTORE_ORDERS)],
     );
     let allocator = Allocator::default();
-    let prisma_project = Project::load(&allocator, prisma_dir.path()).expect("load");
+    let mut prisma_project = Project::load(&allocator, prisma_dir.path()).expect("load");
     let mut store_project = Project::load(&allocator, store_dir.path()).expect("load");
 
     // Under Prisma's table, the datastore backend makes no data access.
@@ -444,6 +257,13 @@ fn a_library_is_its_table_and_needs_no_code() {
     let prisma = bodies(&prisma_project);
     let store = bodies(&store_project);
     assert_eq!(store, prisma);
+
+    // Under the datastore table, the Prisma backend makes no data access either.
+    prisma_project.data = datastore;
+    let unknown_prisma = bodies(&prisma_project);
+    let mut kinds = Vec::new();
+    op_kinds(&unknown_prisma, &mut kinds);
+    assert!(kinds.is_empty(), "{unknown_prisma:#}");
 
     // ... and that IR has every kind of op the backend makes (the count
     // is an `aggregate` only under a promise that counts rows).
