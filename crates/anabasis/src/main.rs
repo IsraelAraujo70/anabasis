@@ -90,6 +90,15 @@ enum Command {
         #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
         format: ReportFormat,
     },
+    /// Run a hand-written TLA+ spec on the built-in checker with TLC's
+    /// command line: `anabasis tla Spec.tla -config Spec.cfg [-deadlock]
+    /// [-workers N]`. Prints and exits like TLC (`anabasis tla -help`).
+    #[command(disable_help_flag = true)]
+    Tla {
+        /// The spec and TLC's options, as for TLC.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 impl CheckerArg {
@@ -268,6 +277,7 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Command::Tla { args } => ExitCode::from(anabasis::tla::run(&args)),
         Command::Watch {
             project,
             checker,

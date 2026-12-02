@@ -565,6 +565,16 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
             let (m, n) = (int(&a[1], "SubSeq", 1)?, int(&a[2], "SubSeq", 2)?);
             let st = string(*s);
             let chars: Vec<char> = st.chars().collect();
+            // anabasis: bounds outside the string fail as for a sequence, as in TLC, instead of
+            // being clamped
+            if m <= n && (m < 1 || n > chars.len() as i64) {
+                return fail(format!(
+                    "The {} argument of SubSeq must be in the domain of its first argument:\n{}\n, but instead it is\n{}",
+                    if m < 1 { "second" } else { "third" },
+                    fmt(&a[0]),
+                    if m < 1 { m } else { n }
+                ));
+            }
             let lo = (m - 1).clamp(0, chars.len() as i64) as usize;
             let hi = n.clamp(0, chars.len() as i64) as usize;
             let out: String = if lo < hi { chars[lo..hi].iter().collect() } else { String::new() };

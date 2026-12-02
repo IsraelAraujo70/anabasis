@@ -195,8 +195,9 @@ checks did not finish within their budget at first; the work since then
 (v1.x and v0.8 in the [roadmap](docs/roadmap.md#shipped)) is about real
 code: patterns the extractor did not follow, and models too large to check.
 
-Next: running hand-written TLA+ specs on the same checker (v0.9), and
-finding bugs on real code with no framework adapter (v0.8). What is in
+Hand-written TLA+ specs run on the same checker with `anabasis tla`, a
+drop-in for TLC in CI ([how](#replacing-tlc-in-ci)). Next: finding bugs on
+real code with no framework adapter (v0.8). What is in
 flight and what shipped is in [`docs/roadmap.md`](docs/roadmap.md); the
 scope, stack, risks and decisions in [`docs/plan.md`](docs/plan.md).
 
@@ -244,6 +245,7 @@ anabasis watch path/to/project                      # check, then again on every
 anabasis conform path/to/project trace.jsonl        # every run a test recorded is a behaviour of the models
 anabasis extract path/to/project                    # the IR, as JSON
 anabasis extract path/to/project --format mermaid   # a state diagram per entity, as Markdown
+anabasis tla Spec.tla -config Spec.cfg             # a hand-written TLA+ spec, as TLC runs it
 ```
 
 The project directory holds `prisma/schema.prisma` and `anabasis.toml`
@@ -365,6 +367,80 @@ That is the buggy twin's run (a late `payment.failed` overwrites a refund)
 read against the fixed twin's model, where that write cannot match a
 refunded payment. `conform` exits 0 when every run conforms, 1 when one does
 not or a query is outside the IR, 2 on an error.
+
+## Replacing TLC in CI
+
+`anabasis tla` runs a hand-written TLA+ spec on the checker built into
+anabasis, with TLC's command line, output and exit statuses. No Java needed:
+
+```sh
+anabasis tla Spec.tla -config Spec.cfg            # as java -jar tla2tools.jar -config Spec.cfg Spec.tla
+anabasis tla Spec.tla -config Spec.cfg -deadlock  # do not check for deadlock
+anabasis tla Spec.tla -workers auto               # one thread per core; same result
+```
+
+It prints what TLC prints: the verdict, `N states generated, M distinct
+states found`, and on a violation the counterexample as `State 1: ...`.
+The exit status is TLC 1.7.4's: 0 success, 10 a false assumption,
+11 deadlock, 12 a safety violation, 13 a liveness violation, 150 a spec
+that does not parse, 151 a configuration that names what the spec does not
+define, 255 a configuration that cannot be read or parsed. A job that
+checks TLC's status needs no change. Other errors (an expression TLC cannot
+evaluate, say) exit non-zero, but not always with the status TLC uses.
+
+On the [pinned public specs](docs/tla-parity.md) and on every model the
+corpus generates it gives the same verdict, the same number of distinct
+states and the same counterexample length as TLC. What it cannot promise
+that for, it refuses by name with status 255 before checking, never with a
+verdict:
+
+- a TLC option other than the ones above (and those without effect:
+  `-cleanup`, `-nowarning`, `-noTE`, `-noTEBin`, `-noGenerateSpecTE`,
+  `-metadir`);
+- what TLC 1.7.4 does not run and the checker does: `TLCExt`, `Reals`,
+  decimals and integers past 2^31 - 1, Unicode operators, a module written
+  after the first one's `====`, a file that is not UTF-8, the configuration
+  keywords `ALIAS`, `POSTCONDITION`, `_PERIODIC`, `_POSSIBLE` and
+  `_RL_REWARD`;
+- what changes TLC's answer from run to run, or the counterexample it can
+  rebuild: `RandomElement`, `JavaTime`, `Randomization`, and `TLCGet` or
+  `TLCSet` anywhere but `TLCGet("distinct")` in an invariant and integer
+  registers in an `ASSUME` or an action constraint;
+- a module of the TLA+ CommunityModules (`SequencesExt`, `Functions`, ...),
+  whose operators the checker replaces with code not compared with TLC, and
+  any module that is neither standard nor a `.tla` file next to the spec
+  (`TLAPS` among them).
+
+```text
+$ anabasis tla Spec.tla -config Spec.cfg
+Error: unsupported: the module SequencesExt (Spec.tla:3), from the TLA+ CommunityModules: the checker replaces its operators with code not compared with TLC
+anabasis tla stops here instead of giving a verdict that could differ from TLC's.
+```
+
+A GitHub Actions job that ran TLC:
+
+```yaml
+- uses: actions/setup-java@v4
+  with: { distribution: temurin, java-version: 21 }
+- run: curl -sSfL -o tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+- run: java -jar tla2tools.jar -workers auto -config specs/Spec.cfg specs/Spec.tla
+```
+
+becomes:
+
+```yaml
+name: TLA+
+on: [pull_request, push]
+jobs:
+  tla:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # `tla` is on main and in the next release; until then, from source
+      - run: cargo install --locked --git https://github.com/IsraelAraujo70/anabasis anabasis
+      - run: anabasis tla specs/Spec.tla -config specs/Spec.cfg -workers auto
+```
 
 ## Layout
 
