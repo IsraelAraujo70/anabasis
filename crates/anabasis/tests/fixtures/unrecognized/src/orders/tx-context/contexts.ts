@@ -94,3 +94,21 @@ export class RestCtorContext {
     return RestCtorContext.storage.getStore();
   }
 }
+
+/** The modeled shape, imported through barrels that may give another binding. */
+export class ShadowedContext {
+  static readonly storage = new AsyncLocalStorage<object>();
+
+  static current(): object | undefined {
+    return ShadowedContext.storage.getStore();
+  }
+}
+
+/** The modeled shape, imported through a barrel that also re-exports a package. */
+export class ExternalContext {
+  static readonly storage = new AsyncLocalStorage<object>();
+
+  static current(): object | undefined {
+    return ExternalContext.storage.getStore();
+  }
+}

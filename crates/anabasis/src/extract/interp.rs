@@ -2318,14 +2318,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 };
                 self.exported_declaration(target, &name, depth + 1, stars)
             }
+            // Through `export *`: every star the file has must resolve, and
+            // each either surely lacks the name or gives one binding for
+            // it; one that cannot be followed (a package, a namespace, an
+            // `export ... from` a package) may be what the name is, so
+            // nothing is (review round 2).
             None if stars && name != "default" => {
-                let mut found: Vec<(FileId, SymbolId)> = self.p.files[file]
-                    .star_exports
-                    .iter()
-                    .filter_map(|s| self.p.resolve(file, s))
-                    .filter_map(|t| self.exported_declaration(t, name, depth + 1, stars))
-                    .collect();
-                found.dedup();
+                let mut found: Vec<(FileId, SymbolId)> = Vec::new();
+                for specifier in &self.p.files[file].star_exports {
+                    let target = self.p.resolve(file, specifier)?;
+                    if self.surely_lacks(target, name, depth + 1) {
+                        continue;
+                    }
+                    let d = self.exported_declaration(target, name, depth + 1, stars)?;
+                    if !found.contains(&d) {
+                        found.push(d);
+                    }
+                }
                 match found.as_slice() {
                     [one] => Some(*one),
                     _ => None,
@@ -2333,6 +2342,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             None => None,
         }
+    }
+
+    /// Whether module `file` exports no `name`: not itself, and through
+    /// none of its `export *` (each resolving to a project file).
+    fn surely_lacks(&self, file: FileId, name: &str, depth: u32) -> bool {
+        let source = &self.p.files[file];
+        depth <= 16
+            && !source.exports.contains_key(name)
+            && source.star_exports.iter().all(|s| {
+                self.p
+                    .resolve(file, s)
+                    .is_some_and(|t| self.surely_lacks(t, name, depth + 1))
+            })
     }
 
     /// Whether a class is the data-access client or extends it.

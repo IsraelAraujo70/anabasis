@@ -14,6 +14,8 @@ import {
   NamespacedContext,
   SwappedContext,
 } from './tx-context/index.js';
+import { ExternalContext } from './tx-context/external.js';
+import { ShadowedContext } from './tx-context/shadowed.js';
 
 const base = new PrismaClient();
 
@@ -65,6 +67,16 @@ function runDefaulted<T>(work: () => Promise<T>): Promise<T> {
 function runRestCtor<T>(work: () => Promise<T>): Promise<T> {
   if (RestCtorContext.current()) return work();
   return base.$transaction((tx) => RestCtorContext.storage.run(tx, work));
+}
+
+function runShadowed<T>(work: () => Promise<T>): Promise<T> {
+  if (ShadowedContext.current()) return work();
+  return base.$transaction((tx) => ShadowedContext.storage.run(tx, work));
+}
+
+function runExternal<T>(work: () => Promise<T>): Promise<T> {
+  if (ExternalContext.current()) return work();
+  return base.$transaction((tx) => ExternalContext.storage.run(tx, work));
 }
 
 /** Ambient wrappers whose store is a static field of a helper class (#121). */
@@ -138,6 +150,20 @@ export class StaticStoreController {
   @Post(':id/rest-ctor')
   restCtor(@Param('id') id: string) {
     return runRestCtor(async () => { // uncovered: any
+      await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    });
+  }
+
+  @Post(':id/shadowed')
+  shadowed(@Param('id') id: string) {
+    return runShadowed(async () => { // uncovered: any
+      await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    });
+  }
+
+  @Post(':id/external')
+  external(@Param('id') id: string) {
+    return runExternal(async () => { // uncovered: any
       await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
     });
   }
