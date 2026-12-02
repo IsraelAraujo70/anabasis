@@ -96,13 +96,13 @@ export class RoundTwoController {
   }
 
   /**
-   * A dependency of the client's subclass, called through one of its methods.
-   * The method is followed: the `this` another class of the project hands to
-   * a call is an instance of that class, never the client.
+   * A dependency of the client's subclass, called through one of its methods
+   * (this project hands `this` to code that may write any field, so the
+   * method itself is not followed either).
    */
   @Post(':id/relay')
   async relay(@Param('id') id: string) {
-    await this.prisma.relay(id);
+    await this.prisma.relay(id); // uncovered: any
   }
 
   /** A `var` in the catch outlives it, unset when the try does not throw. */

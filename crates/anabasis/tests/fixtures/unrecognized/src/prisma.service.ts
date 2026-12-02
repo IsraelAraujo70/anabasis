@@ -9,7 +9,7 @@ export class PrismaService extends PrismaClient {
 
   /** Hands the order to a dependency of the client. */
   async relay(id: string): Promise<void> {
-    await this.relayTarget?.cancel(id); // uncovered: any
+    await this.relayTarget?.cancel(id);
   }
 
   /** `ReplicaClient` declares a `touch` too: which one a client runs is not known. */
