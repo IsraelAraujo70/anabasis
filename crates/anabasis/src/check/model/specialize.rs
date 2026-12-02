@@ -152,13 +152,7 @@ impl<'m> ProcCompiler<'m> {
             // Instants are not integers.
             Val::Now(_) | Val::Null => return NExpr::Any,
         };
-        let root = self
-            .binds
-            .keys()
-            .filter(|b| name == b.as_str() || name.starts_with(&format!("{b}.")))
-            .max_by_key(|b| b.len())
-            .cloned();
-        let Some(root) = root else {
+        let Some(root) = self.root_bind(name).cloned() else {
             return NExpr::Input(self.input(name, None));
         };
         let info = self.binds[&root].clone();
@@ -211,13 +205,7 @@ impl<'m> ProcCompiler<'m> {
             Val::Name(n) if n != "?" => n,
             _ => return NExpr::AnyId,
         };
-        let root = self
-            .binds
-            .keys()
-            .filter(|b| name == b.as_str() || name.starts_with(&format!("{b}.")))
-            .max_by_key(|b| b.len())
-            .cloned();
-        let Some(root) = root else {
+        let Some(root) = self.root_bind(name).cloned() else {
             let f = self.input(name, None);
             self.id_inputs.insert(f.clone());
             return NExpr::Input(f);

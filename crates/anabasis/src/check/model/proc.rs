@@ -422,6 +422,14 @@ impl<'m> ProcCompiler<'m> {
         self.mode.parent.is_some_and(|p| p.entity == entity)
     }
 
+    /// Longest bind name that `name` equals or accesses a field of.
+    pub(super) fn root_bind(&self, name: &str) -> Option<&String> {
+        self.binds
+            .keys()
+            .filter(|b| name == b.as_str() || name.starts_with(&format!("{b}.")))
+            .max_by_key(|b| b.len())
+    }
+
     /// A row of the related entity a statement names: `par` or not, a
     /// choice per name fixed for the run. A name nobody can name again
     /// (`"?"`, or rooted at a bind made in a loop) is no class: chosen at
@@ -434,15 +442,11 @@ impl<'m> ProcCompiler<'m> {
         let Row::Unique { value, .. } = row else {
             return none;
         };
-        if value == "?" {
-            return none;
-        }
-        let root = self
-            .binds
-            .iter()
-            .filter(|(b, _)| value == b.as_str() || value.starts_with(&format!("{b}.")))
-            .max_by_key(|(b, _)| b.len());
-        if root.is_some_and(|(_, info)| info.lp.is_some()) {
+        if value == "?"
+            || self
+                .root_bind(value)
+                .is_some_and(|b| self.binds[b].lp.is_some())
+        {
             return none;
         }
         Named {
@@ -575,12 +579,7 @@ impl<'m> ProcCompiler<'m> {
         if value == "?" {
             return fresh;
         }
-        let root = self
-            .binds
-            .keys()
-            .filter(|b| value == b.as_str() || value.starts_with(&format!("{b}.")))
-            .max_by_key(|b| b.len());
-        let Some(root) = root else {
+        let Some(root) = self.root_bind(value) else {
             return Named {
                 class: Some(Class::Param {
                     field: field.into(),
