@@ -53,7 +53,7 @@ disconnect = "unlink"
 connect_by = "id"
 
 [results]
-count = "affected"
+count = "moved"
 
 [nested]
 writes = ["make", "change"]

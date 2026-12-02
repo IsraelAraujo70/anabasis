@@ -146,6 +146,31 @@ which optional unique fields stay `set_later`).
 Every effect keeps the contract: what the extractor cannot read in a call's
 arguments becomes `havoc` or an `uncovered` entry, never nothing.
 
+## What a table may not say
+
+A table that would let the extractor miss a call's effect is refused when
+it loads, with the key at fault: a format other than `1`, an unknown key,
+an empty name, two operators with one name inside `[args]`, `[filter]` or
+`[write]` (the first would always win, so `not_in` named like `in` would
+invert a filter), a level named twice, a `rekeys` or `payloads` key missing
+from `nested.writes` (it would never make the related rows `havoc`),
+`list` or `or_whole` without `data`, `throws` on anything but `read` and
+`update`, and `unique_where` on anything but `read`, `update`, `upsert` and
+`delete`.
+
+## Limits of format 1
+
+- Prisma's table is the one in use: `Project::load` takes it for every
+  project. Choosing another library's table for a project is for when a
+  second library has corpus cases.
+- Some semantics stay in the interpreter, shared by every table: a
+  `Decimal` field holds a Decimal.js object, a missing value in a create's
+  data takes the schema's default (`now()` for a time field, `@updatedAt`
+  stamping it on every write), a field set to `undefined` is omitted, an
+  update whose data sets nothing takes no lock, and raw statements number
+  their parameters `$1`, `$2`, ... A library that differs on one of these
+  needs code, not only a table.
+
 ## Changing a table
 
 A table is part of what anabasis extracts: a change to Prisma's changes the

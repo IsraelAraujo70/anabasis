@@ -1404,7 +1404,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.uncover(
                     span,
                     format!(
-                        "`data` the extractor cannot see into: the write may set any {name} status"
+                        "`{}` the extractor cannot see into: the write may set any {name} status",
+                        t.args.data
                     ),
                 );
                 return Some(To::Unknown);
@@ -1420,7 +1421,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 self.uncover(
                     span,
                     format!(
-                        "`data` the extractor cannot see into: the write may set any {name} status"
+                        "`{}` the extractor cannot see into: the write may set any {name} status",
+                        t.args.data
                     ),
                 );
                 return Some(To::Unknown);
@@ -1693,7 +1695,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Undefined | Value::Null => return,
             _ => {
                 // Opaque data may carry nested writes into any related model.
-                self.havoc_reachable(span, model, seen, "`data` the extractor cannot see into");
+                self.havoc_reachable(
+                    span,
+                    model,
+                    seen,
+                    &format!("`{}` the extractor cannot see into", t.args.data),
+                );
                 return;
             }
         };

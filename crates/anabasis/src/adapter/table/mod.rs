@@ -286,6 +286,21 @@ impl Effect {
     }
 }
 
+/// `names`, each non-empty and none twice.
+fn distinct(section: &str, names: &[(&str, &String)]) -> Result<(), String> {
+    for (i, (key, name)) in names.iter().enumerate() {
+        if name.is_empty() {
+            return Err(format!("{section}: `{key}` is empty"));
+        }
+        if let Some((other, _)) = names[..i].iter().find(|(_, n)| n == name) {
+            return Err(format!(
+                "{section}: `{other}` and `{key}` are both `{name}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Table {
     /// The table in `text`, checked.
     pub fn parse(text: &str) -> Result<Table, String> {
@@ -296,14 +311,136 @@ impl Table {
                 table.format
             ));
         }
-        for (name, m) in &table.model {
+        table.check()?;
+        Ok(table)
+    }
+
+    /// Refuses a table that would let the extractor miss a call's effect: an
+    /// empty name never matches, two operators with one name make the first
+    /// one win, and a nested write that is not in `writes` is never havoc.
+    fn check(&self) -> Result<(), String> {
+        let a = &self.args;
+        distinct(
+            "args",
+            &[
+                ("where", &a.r#where),
+                ("data", &a.data),
+                ("create", &a.create),
+                ("update", &a.update),
+                ("skip_duplicates", &a.skip_duplicates),
+                ("select", &a.select),
+                ("omit", &a.omit),
+                ("sum", &a.sum),
+            ],
+        )?;
+        let f = &self.filter;
+        distinct(
+            "filter",
+            &[
+                ("equals", &f.equals),
+                ("not", &f.not),
+                ("in", &f.r#in),
+                ("not_in", &f.not_in),
+                ("lt", &f.lt),
+                ("lte", &f.lte),
+                ("gt", &f.gt),
+                ("gte", &f.gte),
+                ("and", &f.and),
+                ("or", &f.or),
+                ("negate", &f.negate),
+                ("is", &f.is),
+                ("is_not", &f.is_not),
+            ],
+        )?;
+        let w = &self.write;
+        distinct(
+            "write",
+            &[
+                ("set", &w.set),
+                ("increment", &w.increment),
+                ("decrement", &w.decrement),
+                ("connect", &w.connect),
+                ("disconnect", &w.disconnect),
+            ],
+        )?;
+        let named = |what: &str, names: &mut dyn Iterator<Item = &String>| {
+            let pairs: Vec<(&str, &String)> = names.map(|n| (what, n)).collect();
+            distinct(what, &pairs)
+        };
+        named("write.connect_by", &mut std::iter::once(&w.connect_by))?;
+        named("results.count", &mut std::iter::once(&self.results.count))?;
+        named(
+            "transaction.isolation",
+            &mut std::iter::once(&self.transaction.isolation),
+        )?;
+        named(
+            "transaction.levels",
+            &mut self.transaction.levels.iter().map(|(n, _)| n),
+        )?;
+        named("args.plain", &mut a.plain.iter())?;
+        named("client.classes", &mut self.client.classes.iter())?;
+        named("client.methods", &mut self.client.methods.keys())?;
+        named(
+            "client.reserved_prefix",
+            &mut self.client.reserved_prefix.iter(),
+        )?;
+        named("model", &mut self.model.keys())?;
+        named("generated_defaults", &mut self.generated_defaults.iter())?;
+        let ns = &self.namespace;
+        named(
+            "namespace",
+            &mut [
+                &ns.import,
+                &ns.enums,
+                &ns.decimal,
+                &ns.isolation_levels,
+                &ns.empty_fragment,
+            ]
+            .into_iter()
+            .flatten(),
+        )?;
+        named("namespace.fragment_calls", &mut ns.fragment_calls.iter())?;
+        named("namespace.fragment_tags", &mut ns.fragment_tags.iter())?;
+        let nested = &self.nested;
+        named("nested.writes", &mut nested.writes.iter())?;
+        for key in nested
+            .rekeys
+            .iter()
+            .chain(nested.payloads.iter().map(|p| &p.key))
+        {
+            if !nested.writes.contains(key) {
+                return Err(format!(
+                    "nested: `{key}` carries a write but is not in `nested.writes`, so it would never make the related rows havoc"
+                ));
+            }
+        }
+        for p in &nested.payloads {
+            if (p.list || p.or_whole) && p.data.is_empty() {
+                return Err(format!(
+                    "nested.payloads `{}`: `list` and `or_whole` need the `data` keys they apply to",
+                    p.key
+                ));
+            }
+            named("nested.payloads.data", &mut p.data.iter())?;
+        }
+        for (name, m) in &self.model {
             if m.throws && !matches!(m.effect, Effect::Read | Effect::Update) {
                 return Err(format!(
                     "model method `{name}`: only a `read` or an `update` can throw on no match"
                 ));
             }
+            if m.unique_where
+                && !matches!(
+                    m.effect,
+                    Effect::Read | Effect::Update | Effect::Upsert | Effect::Delete
+                )
+            {
+                return Err(format!(
+                    "model method `{name}`: only a `read`, `update`, `upsert` or `delete` can take a unique filter"
+                ));
+            }
         }
-        Ok(table)
+        Ok(())
     }
 
     /// The level the library's `name` asks for; `Unknown` for a name it
@@ -562,5 +699,92 @@ impl DataAccess for TableAccess {
 
     fn count_key(&self) -> &str {
         &self.table.results.count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PRISMA: &str = include_str!("../prisma/table.toml");
+
+    #[test]
+    fn prisma_names_every_level_by_its_generic_name_and_nothing_else() {
+        let table = Table::parse(PRISMA).expect("Prisma's table");
+        let names = [
+            "ReadUncommitted",
+            "ReadCommitted",
+            "RepeatableRead",
+            "Snapshot",
+            "Serializable",
+        ];
+        let mapped: Vec<Isolation> = names.iter().map(|n| table.isolation(n)).collect();
+        assert_eq!(
+            mapped,
+            [
+                Isolation::ReadUncommitted,
+                Isolation::ReadCommitted,
+                Isolation::RepeatableRead,
+                Isolation::Snapshot,
+                Isolation::Serializable,
+            ]
+        );
+        assert_eq!(table.isolation("serializable"), Isolation::Unknown);
+        assert_eq!(table.isolation("ReadCommited"), Isolation::Unknown);
+    }
+
+    /// Prisma's table with `from` replaced by `to` (once) must be refused
+    /// with a message containing `why`.
+    fn refused(from: &str, to: &str, why: &str) {
+        assert_eq!(PRISMA.matches(from).count(), 1, "`{from}` must occur once");
+        let err = Table::parse(&PRISMA.replace(from, to)).expect_err(to);
+        assert!(err.contains(why), "{to}: {err}");
+    }
+
+    #[test]
+    fn a_table_that_would_miss_an_effect_is_refused() {
+        refused("format = 1", "format = 2", "format 2");
+        refused(
+            "reserved_prefix = \"$\"",
+            "reserved_prefix = \"\"",
+            "is empty",
+        );
+        refused("data = \"data\"\n", "data = \"\"\n", "`data` is empty");
+        refused("not_in = \"notIn\"", "not_in = \"in\"", "`in` and `not_in`");
+        refused(
+            "decrement = \"decrement\"",
+            "decrement = \"increment\"",
+            "`increment` and `decrement`",
+        );
+        refused(
+            "[\"Snapshot\", \"snapshot\"]",
+            "[\"Serializable\", \"snapshot\"]",
+            "both `Serializable`",
+        );
+        refused(
+            "\"deleteMany\", \"set\"]",
+            "\"deleteMany\"]\nX = 1",
+            "unknown field",
+        );
+        refused(
+            "writes = [\"create\", \"createMany\", \"update\",",
+            "writes = [\"create\", \"createMany\",",
+            "`update` carries a write",
+        );
+        refused(
+            "{ key = \"createMany\", data = [\"data\"], list = true }",
+            "{ key = \"createMany\", list = true }",
+            "need the `data` keys",
+        );
+        refused(
+            "findMany = { effect = \"read_many\" }",
+            "findMany = { effect = \"read_many\", unique_where = true }",
+            "unique filter",
+        );
+        refused(
+            "count = { effect = \"count\" }",
+            "count = { effect = \"count\", throws = true }",
+            "can throw",
+        );
     }
 }

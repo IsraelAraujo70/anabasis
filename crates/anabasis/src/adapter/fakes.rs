@@ -296,7 +296,7 @@ export class OrdersController {
   @Post('archive')
   archive() {
     return this.db.order.updateMany({
-      where: { OR: [{ status: 'CANCELLED' }, { status: { in: ['PENDING'] } }], NOT: { status: 'ARCHIVED' } },
+      where: { OR: [{ status: 'CANCELLED' }, { status: { in: ['PENDING'] } }], NOT: { status: 'PENDING' } },
       data: { status: { set: 'ARCHIVED' } },
     });
   }
@@ -316,12 +316,22 @@ export class OrdersController {
     return this.db.order.delete({ where: { id } });
   }
 
+  @Post(':id/peek')
+  peek(@Param('id') id: string) {
+    return this.db.$transaction(async (tx) => {
+      const seen = await tx.order.findFirst({ where: { id }, select: { id: true } });
+      if (seen.status === 'CANCELLED') throw new Error('gone');
+      await tx.order.update({ where: { id }, data: { status: 'PENDING' } });
+    });
+  }
+
   @Post('sweep')
   async sweep() {
     const n = await this.db.order.count({ where: { status: 'PENDING' } });
     if (n > 0) {
       const done = await this.db.order.updateMany({ where: { status: { notIn: ['ARCHIVED'] } }, data: { status: 'CANCELLED' } });
       if (done.count === 0) throw new Error('raced');
+      await this.db.order.create({ data: {} });
     }
   }
 }
@@ -354,7 +364,7 @@ export class OrdersController {
   @Post('archive')
   archive() {
     return this.db.Order.changeAll({
-      filter: { any: [{ status: 'CANCELLED' }, { status: { oneOf: ['PENDING'] } }], none: { status: 'ARCHIVED' } },
+      filter: { any: [{ status: 'CANCELLED' }, { status: { oneOf: ['PENDING'] } }], none: { status: 'PENDING' } },
       values: { status: { to: 'ARCHIVED' } },
     });
   }
@@ -374,12 +384,22 @@ export class OrdersController {
     return this.db.Order.remove({ filter: { id } });
   }
 
+  @Post(':id/peek')
+  peek(@Param('id') id: string) {
+    return this.db.atomically(async (tx) => {
+      const seen = await tx.Order.get({ filter: { id }, pick: { id: true } });
+      if (seen.status === 'CANCELLED') throw new Error('gone');
+      await tx.Order.change({ filter: { id }, values: { status: 'PENDING' } });
+    });
+  }
+
   @Post('sweep')
   async sweep() {
     const n = await this.db.Order.tally({ filter: { status: 'PENDING' } });
     if (n > 0) {
       const done = await this.db.Order.changeAll({ filter: { status: { noneOf: ['ARCHIVED'] } }, values: { status: 'CANCELLED' } });
-      if (done.affected === 0) throw new Error('raced');
+      if (done.moved === 0) throw new Error('raced');
+      await this.db.Order.insert({ values: {} });
     }
   }
 }
@@ -440,6 +460,19 @@ fn a_library_is_its_table_and_needs_no_code() {
     for kind in ["create", "transaction", "read", "write", "if", "havoc"] {
         assert!(kinds.iter().any(|k| k == kind), "no `{kind}` in {prisma:#}");
     }
+    // The filter, the selection and the write's count each come from the
+    // table: a name it got wrong would change these.
+    let archive = &prisma["OrdersController.archive"][0];
+    assert_eq!(
+        archive["where"],
+        json!({ "in": ["CANCELLED"] }),
+        "{archive:#}"
+    );
+    let peek = &prisma["OrdersController.peek"][0]["body"];
+    assert_eq!(peek[0]["cond"], "opaque", "{peek:#}");
+    let sweep = &prisma["OrdersController.sweep"][0]["then"];
+    assert_eq!(sweep[1]["op"], "if", "{sweep:#}");
+    assert_ne!(sweep[1]["cond"], "opaque", "{sweep:#}");
     let tx = &prisma["OrdersController.cancel"][0];
     assert_eq!(tx["isolation"], "serializable", "{tx:#}");
     assert_eq!(tx["body"][0]["on_no_match"], "throw", "{tx:#}");
