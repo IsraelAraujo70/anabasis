@@ -98,8 +98,21 @@ on TLC.
 
 Mutate real code (drop a guard, reorder a write, widen a transaction) and
 check that the project's TLA+ specs notice. A mutant that survives is a gap
-in the spec. [#147][#147]: the design and a first prototype on the corpus
-twins.
+in the spec.
+
+- [#147][#147], done in the pull request that closes it: the design
+  ([stryker.md](stryker.md)) and a first prototype, `anabasis mutate`.
+  Four operators (a status guard dropped from a write, another condition
+  of a conditional write dropped, a row lock not taken, a transaction not
+  opened) make first-order mutants of the TypeScript; each is checked
+  against the project's promises on the built-in checker, and the report
+  gives the score and every mutant no promise noticed. Proven on the
+  corpus twins, where each buggy twin is a mutant made by hand
+  ([the numbers](stryker.md#on-the-corpus-twins)).
+- Left open: scoring a hand-written `.tla` spec, which needs the extracted
+  model checked against it ([#25][#25]); a type check per mutant; the next
+  operators (a status test in an `if`, a transaction opened by a wrapper, a
+  write moved after the commit, a lock key changed).
 
 ## 4. Spec creator (long term)
 

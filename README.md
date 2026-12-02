@@ -246,6 +246,7 @@ anabasis conform path/to/project trace.jsonl        # every run a test recorded 
 anabasis extract path/to/project                    # the IR, as JSON
 anabasis extract path/to/project --format mermaid   # a state diagram per entity, as Markdown
 anabasis tla Spec.tla -config Spec.cfg             # a hand-written TLA+ spec, as TLC runs it
+anabasis mutate path/to/project                     # plant small concurrency bugs; report the ones no promise notices (prototype)
 ```
 
 The project directory holds `prisma/schema.prisma` and `anabasis.toml`
@@ -445,7 +446,7 @@ jobs:
 ## Layout
 
 ```text
-crates/anabasis   the CLI, the extractor (`extract`), the model checking (`check`) and trace conformance (`conform`)
+crates/anabasis   the CLI, the extractor (`extract`), the model checking (`check`), trace conformance (`conform`) and mutation testing (`mutate`)
 crates/corpus     loads the corpus and checks that its expectations point at real code
 npm/              the npm package: a launcher, one package per platform binary
 action.yml        the GitHub Action
@@ -458,6 +459,7 @@ docs/ir.md        the intermediate representation
 docs/formats.md   the output formats, their versions, and the SARIF mapping
 CHANGELOG.md      what changed, milestone by milestone
 docs/model.md     the TLA+ model built from it, and why it keeps the contract
+docs/stryker.md   mutation testing of the promises: the design and the `mutate` prototype
 ```
 
 ## Development
