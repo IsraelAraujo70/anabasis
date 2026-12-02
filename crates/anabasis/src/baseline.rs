@@ -322,9 +322,8 @@ fn findings(report: &mut Report) -> Vec<(Entry, Pos, &mut Option<Mark>)> {
                         transitions,
                     } => {
                         for place in places {
-                            if place.baseline.len() != transitions.len() {
-                                place.baseline.resize(transitions.len(), None);
-                            }
+                            // A slot per transition, for its mark.
+                            place.baseline.resize(transitions.len(), None);
                             let p = pos(&place.at);
                             let file = Some(place.at.file.clone());
                             let fun = Some(function_of(place.function.as_ref()));

@@ -187,8 +187,10 @@ fn check_text(project: &Path) -> (String, i32) {
     )
 }
 
-fn check_json(project: &Path) -> (Value, i32) {
-    let out = check(project, &["--format", "json"]);
+/// `check --format <format>` (`json` or `sarif`): the document and the exit
+/// code (0 or 1).
+fn check_as(project: &Path, format: &str) -> (Value, i32) {
+    let out = check(project, &["--format", format]);
     let code = exit_code(&out);
     assert!(
         code == 0 || code == 1,
@@ -199,16 +201,12 @@ fn check_json(project: &Path) -> (Value, i32) {
     (json, code)
 }
 
+fn check_json(project: &Path) -> (Value, i32) {
+    check_as(project, "json")
+}
+
 fn check_sarif(project: &Path) -> (Value, i32) {
-    let out = check(project, &["--format", "sarif"]);
-    let code = exit_code(&out);
-    assert!(
-        code == 0 || code == 1,
-        "exit {code}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let json = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
-    (json, code)
+    check_as(project, "sarif")
 }
 
 fn update_baseline(project: &Path) -> toml::Table {

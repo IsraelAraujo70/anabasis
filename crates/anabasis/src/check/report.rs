@@ -411,10 +411,6 @@ pub enum Finding {
     },
 }
 
-fn no_marks(marks: &[Option<Mark>]) -> bool {
-    marks.iter().all(Option::is_none)
-}
-
 /// One havoc place that shares the havoc step's transitions in
 /// [`Finding::Havoc`].
 #[derive(Debug, Clone, Serialize)]
@@ -425,9 +421,9 @@ pub struct HavocPlace {
     pub via: Vec<Loc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
-    /// One mark per transition of the group, in their order; absent from JSON
-    /// until a baseline is applied.
-    #[serde(skip_serializing_if = "no_marks")]
+    /// With a baseline: one mark per transition of the group, in their
+    /// order. Empty without one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub baseline: Vec<Option<Mark>>,
 }
 
@@ -659,109 +655,93 @@ pub enum PlaceFinding<'a> {
     },
 }
 
-enum FindingEntry<'a> {
-    Direct(&'a Finding),
-    Havoc(&'a HavocPlace, &'a [HavocTransition]),
-}
-
 impl PromiseReport {
-    /// Every finding in the per-place view: each place of a [`Finding::Havoc`]
-    /// appears as a write finding in `at`-text order alongside ordinary writes,
-    /// without materializing every place's traces up front.
+    /// The findings as version 9 held them, one per place: each place of a
+    /// [`Finding::Havoc`] is a write finding with every transition of the
+    /// group, among the ordinary ones in the order of their places' text.
+    /// A trace is copied only when it is asked for.
     pub fn per_place(&self) -> impl Iterator<Item = PlaceFinding<'_>> {
-        let has_havoc = self
-            .findings
-            .iter()
-            .any(|f| matches!(f, Finding::Havoc { .. }));
-        let entries: Vec<FindingEntry<'_>> = if has_havoc {
-            let mut keyed: Vec<(String, FindingEntry<'_>)> = Vec::new();
-            for f in &self.findings {
-                match f {
-                    Finding::Write { at, .. }
-                    | Finding::Unguarded { at, .. }
-                    | Finding::State { at, .. } => {
-                        keyed.push((at.to_string(), FindingEntry::Direct(f)));
-                    }
-                    Finding::Havoc {
-                        places,
-                        transitions,
-                    } => {
-                        for p in places {
-                            keyed.push((p.at.to_string(), FindingEntry::Havoc(p, transitions)));
-                        }
-                    }
-                }
-            }
-            keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
-            keyed.into_iter().map(|(_, e)| e).collect()
-        } else {
-            self.findings.iter().map(FindingEntry::Direct).collect()
-        };
-        entries.into_iter().map(|entry| match entry {
-            FindingEntry::Direct(Finding::Write {
-                at,
-                function,
-                transitions,
-            }) => PlaceFinding::Write {
-                at,
-                function: function.as_deref(),
-                transitions: transitions
-                    .iter()
-                    .map(|t| PlaceTransition {
-                        from: &t.from,
-                        to: &t.to,
-                        baseline: t.baseline,
-                        trace: &t.trace,
-                        target: None,
-                    })
-                    .collect(),
-            },
-            FindingEntry::Direct(Finding::Unguarded {
-                at,
-                function,
-                baseline,
-            }) => PlaceFinding::Unguarded {
-                at,
-                function: function.as_deref(),
-                baseline: *baseline,
-            },
-            FindingEntry::Direct(Finding::State {
-                state,
-                at,
-                unreachable,
-                baseline,
-            }) => PlaceFinding::State {
-                state,
-                at,
-                unreachable: *unreachable,
-                baseline: *baseline,
-            },
-            FindingEntry::Direct(Finding::Havoc { .. }) => {
-                unreachable!("havoc groups expand into FindingEntry::Havoc")
-            }
-            FindingEntry::Havoc(place, transitions) => {
-                let target = Some(PlaceTarget {
-                    process: &place.process,
-                    at: &place.at,
-                    via: &place.via,
-                });
-                PlaceFinding::Write {
-                    at: &place.at,
-                    function: place.function.as_deref(),
+        let mut out = Vec::new();
+        let mut grouped = false;
+        for f in &self.findings {
+            match f {
+                Finding::Write {
+                    at,
+                    function,
+                    transitions,
+                } => out.push(PlaceFinding::Write {
+                    at,
+                    function: function.as_deref(),
                     transitions: transitions
                         .iter()
-                        .enumerate()
-                        .map(|(i, t)| PlaceTransition {
+                        .map(|t| PlaceTransition {
                             from: &t.from,
                             to: &t.to,
-                            baseline: place.baseline.get(i).copied().flatten(),
+                            baseline: t.baseline,
                             trace: &t.trace,
-                            target,
+                            target: None,
                         })
                         .collect(),
+                }),
+                Finding::Havoc {
+                    places,
+                    transitions,
+                } => {
+                    grouped = true;
+                    out.extend(places.iter().map(|place| {
+                        PlaceFinding::Write {
+                            at: &place.at,
+                            function: place.function.as_deref(),
+                            transitions: transitions
+                                .iter()
+                                .enumerate()
+                                .map(|(i, t)| PlaceTransition {
+                                    from: &t.from,
+                                    to: &t.to,
+                                    baseline: place.baseline.get(i).copied().flatten(),
+                                    trace: &t.trace,
+                                    target: Some(PlaceTarget {
+                                        process: &place.process,
+                                        at: &place.at,
+                                        via: &place.via,
+                                    }),
+                                })
+                                .collect(),
+                        }
+                    }));
                 }
+                Finding::Unguarded {
+                    at,
+                    function,
+                    baseline,
+                } => out.push(PlaceFinding::Unguarded {
+                    at,
+                    function: function.as_deref(),
+                    baseline: *baseline,
+                }),
+                Finding::State {
+                    state,
+                    at,
+                    unreachable,
+                    baseline,
+                } => out.push(PlaceFinding::State {
+                    state,
+                    at,
+                    unreachable: *unreachable,
+                    baseline: *baseline,
+                }),
             }
-        })
+        }
+        // Without a havoc finding the findings are already in that order
+        // (and the ones that are not writes keep theirs).
+        if grouped {
+            out.sort_by_cached_key(|f| match f {
+                PlaceFinding::Write { at, .. }
+                | PlaceFinding::Unguarded { at, .. }
+                | PlaceFinding::State { at, .. } => at.to_string(),
+            });
+        }
+        out.into_iter()
     }
 }
 
@@ -784,98 +764,47 @@ impl<'a> PlaceUserFinding<'a> {
     }
 }
 
-enum UserEntry<'a> {
-    Step {
-        at: &'a Loc,
-        function: Option<&'a str>,
-        baseline: Option<Mark>,
-        trace: &'a [Step],
-    },
-    Havoc(&'a UserHavocPlace, &'a [Step]),
-}
-
 impl UserReport {
-    /// Every finding in the per-place view: each place of a
-    /// [`UserFinding::Havoc`] appears in `at`-text order alongside ordinary
-    /// findings, without materializing every place's trace up front.
+    /// The findings as version 9 held them, one per place: each place of a
+    /// [`UserFinding::Havoc`] among the ordinary ones, in the order of their
+    /// places' text. A trace is copied only when it is asked for.
     pub fn per_place(&self) -> impl Iterator<Item = PlaceUserFinding<'_>> {
-        let has_havoc = self
-            .findings
-            .iter()
-            .any(|f| matches!(f, UserFinding::Havoc { .. }));
-        let entries: Vec<UserEntry<'_>> = if has_havoc {
-            let mut keyed: Vec<(String, UserEntry<'_>)> = Vec::new();
-            for f in &self.findings {
-                match f {
-                    UserFinding::Step {
-                        at,
-                        function,
-                        baseline,
+        let mut out = Vec::new();
+        let mut grouped = false;
+        for f in &self.findings {
+            match f {
+                UserFinding::Step {
+                    at,
+                    function,
+                    baseline,
+                    trace,
+                } => out.push(PlaceUserFinding {
+                    at,
+                    function: function.as_deref(),
+                    baseline: *baseline,
+                    trace,
+                    target: None,
+                }),
+                UserFinding::Havoc { places, trace } => {
+                    grouped = true;
+                    out.extend(places.iter().map(|place| PlaceUserFinding {
+                        at: &place.at,
+                        function: place.function.as_deref(),
+                        baseline: place.baseline,
                         trace,
-                    } => keyed.push((
-                        at.to_string(),
-                        UserEntry::Step {
-                            at,
-                            function: function.as_deref(),
-                            baseline: *baseline,
-                            trace,
-                        },
-                    )),
-                    UserFinding::Havoc { places, trace } => {
-                        for p in places {
-                            keyed.push((p.at.to_string(), UserEntry::Havoc(p, trace)));
-                        }
-                    }
+                        target: Some(PlaceTarget {
+                            process: &place.process,
+                            at: &place.at,
+                            via: &place.via,
+                        }),
+                    }));
                 }
             }
-            keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
-            keyed.into_iter().map(|(_, e)| e).collect()
-        } else {
-            self.findings
-                .iter()
-                .map(|f| match f {
-                    UserFinding::Step {
-                        at,
-                        function,
-                        baseline,
-                        trace,
-                    } => UserEntry::Step {
-                        at,
-                        function: function.as_deref(),
-                        baseline: *baseline,
-                        trace,
-                    },
-                    UserFinding::Havoc { .. } => {
-                        unreachable!("checked above that findings has no Havoc variant")
-                    }
-                })
-                .collect()
-        };
-        entries.into_iter().map(|entry| match entry {
-            UserEntry::Step {
-                at,
-                function,
-                baseline,
-                trace,
-            } => PlaceUserFinding {
-                at,
-                function,
-                baseline,
-                trace,
-                target: None,
-            },
-            UserEntry::Havoc(place, trace) => PlaceUserFinding {
-                at: &place.at,
-                function: place.function.as_deref(),
-                baseline: place.baseline,
-                trace,
-                target: Some(PlaceTarget {
-                    process: &place.process,
-                    at: &place.at,
-                    via: &place.via,
-                }),
-            },
-        })
+        }
+        if grouped {
+            out.sort_by_cached_key(|f| f.at.to_string());
+        }
+        out.into_iter()
     }
 }
 
@@ -1082,7 +1011,6 @@ pub fn entity_report(
                         trace: translate(model, &f.trace, &f.event.to, first_at),
                     })
                     .collect();
-                let count = transitions.len();
                 let places = group_places
                     .into_iter()
                     .map(|(_, p)| HavocPlace {
@@ -1090,7 +1018,7 @@ pub fn entity_report(
                         at: p.at.clone(),
                         via: p.via.clone(),
                         function: None,
-                        baseline: vec![None; count],
+                        baseline: Vec::new(),
                     })
                     .collect();
                 findings.push(Finding::Havoc {

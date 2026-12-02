@@ -401,6 +401,44 @@ reason = "no longer found either"
         "{stock}"
     );
     docs.push(stock);
+    // The havoc step's findings (#143): a `havoc` finding and a user
+    // promise's `places`, each place with its call path; with an empty
+    // baseline, each place carries its marks.
+    let havocs = dir.0.join("havocs");
+    common::copy_fixture("havoc-places", &havocs);
+    for baseline in [false, true] {
+        if baseline {
+            fs::write(havocs.join("anabasis.baseline.toml"), "baseline = 1\n").expect("write");
+        }
+        let text = run(
+            &[
+                "check".as_ref(),
+                havocs.as_os_str(),
+                "--format".as_ref(),
+                "json".as_ref(),
+            ],
+            1,
+        );
+        let report = opens_with_version(&text, "check");
+        let grouped = |findings: &Value, key: &str| {
+            findings
+                .as_array()
+                .is_some_and(|fs| fs.iter().any(|f| f[key].is_array()))
+        };
+        assert!(
+            report["entities"][0]["promises"]
+                .as_array()
+                .expect("promises")
+                .iter()
+                .any(|p| grouped(&p["findings"], "places")),
+            "{report}"
+        );
+        assert!(
+            grouped(&report["promises"][0]["findings"], "places"),
+            "{report}"
+        );
+        docs.push(report);
+    }
     same_shape("check", &docs);
 }
 
