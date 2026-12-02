@@ -83,7 +83,7 @@ pub fn render(report: &Report) -> String {
         ),
         (
             Status::Unknown,
-            "Unknown: no verdict (over budget or checker error)",
+            "Unknown: no verdict (over budget, a checker error, or a model left out)",
         ),
         (Status::Killed, "Killed"),
     ];

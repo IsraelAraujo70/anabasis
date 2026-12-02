@@ -506,10 +506,27 @@ fn parenthesis_starts_an_expression(source: &str, at: usize, comments: &[Comment
     match bytes[last] {
         b';' | b'{' | b'(' | b'[' | b',' | b'=' | b':' | b'?' | b'&' | b'|' => true,
         b'>' => last > 0 && bytes[last - 1] == b'=',
-        b if is_ident_byte(b) => matches!(
-            word_ending_at(source, last),
-            "return" | "await" | "yield" | "void" | "throw" | "case" | "else" | "do" | "typeof"
-        ),
+        b if is_ident_byte(b) => {
+            let word = word_ending_at(source, last);
+            // `step.return`, `step?.case` and `this.#do` are names, not
+            // keywords: a `(` after them is a call.
+            let named = last + 1 - word.len();
+            let is_member = significant_before(source, named, comments)
+                .is_some_and(|i| matches!(bytes[i], b'.' | b'#'));
+            !is_member
+                && matches!(
+                    word,
+                    "return"
+                        | "await"
+                        | "yield"
+                        | "void"
+                        | "throw"
+                        | "case"
+                        | "else"
+                        | "do"
+                        | "typeof"
+                )
+        }
         _ => false,
     }
 }

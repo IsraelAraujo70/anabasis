@@ -85,7 +85,8 @@ Rules common to the four:
 - Code written without semicolons: a site exists only where the mutant
   cannot join two statements. An unwrapped call starts with `(`, so what
   comes before it must be an operator, a bracket, a `;` or a keyword such
-  as `return` or `await`; a lock is removed only when the statement before
+  as `return` or `await` (not a property of that name, as in
+  `step.return`); a lock is removed only when the statement before
   it ends with `;` or what follows cannot continue an expression.
 - Two operators never give the same mutant: `drop-status-guard` takes only
   `status`, `relax-conditional-update` never takes it.
@@ -111,8 +112,9 @@ that.
 Every check reads a *slice* of the IR: an entity's built-in promises read
 the entity and every process its model keeps; a user promise reads its own
 slice. A mutant **is covered by** the slices that differ between the
-original's IR and the mutant's. Those are the models checked for the
-mutant, and the report names them (`covered_by`). The promises that
+original's IR and the mutant's (a slice whose model could not be built
+within its budget is taken to differ). Those are the models checked for
+the mutant, and the report names them (`covered_by`). The promises that
 **notice** it are the ones with a finding on the mutant that the original
 does not have (`killed_by`). A finding is named as the
 [baseline](formats.md#the-baseline-of-known-findings) names it (promise,
@@ -148,12 +150,16 @@ The order matters, and each rule is there against a wrong `killed`:
 - A finding the original already had kills nothing. Names are counted: a
   second finding with a name the original has once is new, as for the
   baseline.
+- A mutant whose IR is the original's is not covered, before anything
+  else: the models are built from the IR alone.
 - A model over its budget on the original takes the verdict of the mutants
   that change it, and of no other: which models a mutant changed is known
-  exactly, whether or not they were checked.
+  whether or not they were checked. The exception is a model that could
+  not even be built within the budget. Nothing says what it would keep, so
+  it counts as changed by every mutant that changes the IR.
 - `--entity` builds only the selected models, so it cannot say that no
   model reads a mutant: one that changes the IR and none of the selected
-  models has no verdict. A survivor there survived the selected models,
+  models has no verdict (`unknown`). A survivor there survived the selected models,
   and the report says so next to the score.
 - A kill, like a finding of `check`, is a kill in the model: it may rest
   on behaviours only the model has.

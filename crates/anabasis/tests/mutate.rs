@@ -356,6 +356,44 @@ fn a_model_over_its_budget_leaves_only_its_own_mutants_without_a_verdict() {
     assert!(without_verdict > 0, "{:#?}", report.mutants);
 }
 
+/// A model that cannot even be built within the budget counts as changed by
+/// every mutant that changes the IR, since nothing says what it would keep;
+/// a mutant that leaves the IR as it was is still not covered.
+#[test]
+fn a_model_that_cannot_be_built_leaves_a_mutant_with_the_same_ir_not_covered() {
+    let dir = TempDir::new("mutate-model-not-built");
+    let app = dir.0.join("app");
+    copy_project(&case_twin("33-job-queue-paused", "fixed"), &app);
+    let toml_path = app.join("anabasis.toml");
+    let mut toml = fs::read_to_string(&toml_path).expect("anabasis.toml");
+    toml.push_str("\n[check.budget]\nstates = 1\n");
+    fs::write(&toml_path, toml).expect("write the budget");
+
+    let report = mutate::mutate_project(&app, &Options::default())
+        .unwrap_or_else(|e| panic!("mutate_project: {e:?}"));
+    assert!(
+        !report.original.too_large.is_empty(),
+        "{:#?}",
+        report.original
+    );
+    for o in &report.mutants {
+        if o.id == "relax-conditional-update@src/jobs/jobs.service.ts:60:29" {
+            assert_eq!(o.status, Status::NotCovered, "{o:#?}");
+        } else {
+            assert_eq!(o.status, Status::Unknown, "{o:#?}");
+            assert!(!o.covered_by.is_empty(), "{o:#?}");
+        }
+    }
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("could not even be built")),
+        "{:?}",
+        report.notes
+    );
+}
+
 /// With `--entity`, a mutant whose code is in a model left out is not said
 /// to be covered by nothing: it has no verdict, and the report says what
 /// the score is of.

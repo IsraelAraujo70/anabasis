@@ -41,7 +41,8 @@ enum Observed {
     /// Reading, validating edits, parsing, or extracting the mutant failed.
     LoadErr(String),
     /// The mutant extracted; `check` is `None` when the checker was skipped
-    /// (already `not_modeled`), or the result of `check_since_of`.
+    /// (already `not_modeled`, or the IR did not change), or the result of
+    /// `check_since_of`.
     Extracted {
         uncovered: Vec<Uncovered>,
         havoc_calls: usize,
@@ -108,13 +109,13 @@ pub(super) fn run(dir: &Path, entities: &[String], mutants: Vec<Mutant>) -> Resu
     let mut notes = Vec::new();
     if !entities.is_empty() {
         notes.push(format!(
-            "only the models of {} were checked (--entity): a mutant that survives here may be noticed by a model left out, one that changes none of these models has no verdict, and the score is of these models alone",
+            "only the models of {} were checked (--entity): a mutant that survives here may be noticed by a model left out, one that changes the IR and none of these models has no verdict, and the score is of these models alone",
             entities.join(", ")
         ));
     }
     if !orig_too_large.is_empty() {
         notes.push(format!(
-            "on the original project, {} went over budget (`[check.budget]` in anabasis.toml): a mutant that changes one of these models and is not killed elsewhere has no verdict (unknown); raise the budget, or pass `--entity` to leave a model out",
+            "on the original project, {} went over budget (`[check.budget]` in anabasis.toml): a mutant that changes one of these models and is not killed elsewhere has no verdict (unknown), and a model that could not even be built within the budget counts as changed by every mutant that changes the IR; raise the budget, or pass `--entity` to leave a model out",
             orig_too_large.join(", ")
         ));
     }
@@ -170,6 +171,16 @@ fn observe(
             check: None,
         };
     }
+    // The models are built from the IR alone: with the original's IR no
+    // model can differ, whatever could or could not be built or checked.
+    if loaded.ir == *orig_ir {
+        return Observed::Extracted {
+            uncovered: loaded.ir.uncovered,
+            havoc_calls: loaded.calls.havoc,
+            same_ir: true,
+            check: None,
+        };
+    }
     let check = match check::check_since_of(&loaded.ir, opts, orig_baseline, keep) {
         Ok(mut inc) => {
             loaded.functions.annotate(&mut inc.report);
@@ -184,7 +195,7 @@ fn observe(
         Err(e) => Err(e.to_string()),
     };
     Observed::Extracted {
-        same_ir: loaded.ir == *orig_ir,
+        same_ir: false,
         uncovered: loaded.ir.uncovered,
         havoc_calls: loaded.calls.havoc,
         check: Some(check),
@@ -197,15 +208,16 @@ fn observe(
 /// The order keeps a wrong `killed` out:
 /// 1. load, edit or extraction error -> `invalid`
 /// 2. a new not-covered entry or more calls not followed -> `not_modeled`
-/// 3. checker error -> `unknown`
-/// 4. a new finding, in a model that finished on the original, at code the
+/// 3. the IR is the original's -> `not_covered`: no model can differ
+/// 4. checker error -> `unknown`
+/// 5. a new finding, in a model that finished on the original, at code the
 ///    extractor follows -> `killed`; new findings only at code it does not
 ///    follow -> `not_modeled`
-/// 5. a changed model over its budget, on the mutant or on the original ->
-///    `unknown`
-/// 6. no model changed -> `not_covered`; with `--entity`, when the IR
-///    changed, `unknown`: a model left out may read the code
-/// 7. otherwise -> `survived`
+/// 6. a changed model over its budget, on the mutant or on the original ->
+///    `unknown` (a model that could not be built counts as changed)
+/// 7. no model changed -> `not_covered`; with `--entity`, `unknown`: a
+///    model left out may read the code
+/// 8. otherwise -> `survived`
 fn decide(orig: &OriginalState, obs: Observed) -> Decision {
     let no_verdict = |status, why: String| Decision {
         status,
@@ -224,6 +236,14 @@ fn decide(orig: &OriginalState, obs: Observed) -> Decision {
     };
     if let Some(why) = not_modeled_why(orig, &uncovered, havoc_calls) {
         return no_verdict(Status::NotModeled, why);
+    }
+    if same_ir {
+        return Decision {
+            status: Status::NotCovered,
+            covered_by: Vec::new(),
+            killed_by: Vec::new(),
+            why: None,
+        };
     }
     let checked = match check {
         Some(Ok(checked)) => checked,
@@ -292,9 +312,9 @@ fn decide(orig: &OriginalState, obs: Observed) -> Decision {
     }
 
     if covered_by.is_empty() {
-        // With `--entity` the models left out were never built: only an
-        // IR that did not change says no model reads the code.
-        if orig.scoped && !same_ir {
+        // The IR changed. With `--entity` the models left out were never
+        // built, so nothing says that none of them reads the code.
+        if orig.scoped {
             return no_verdict(
                 Status::Unknown,
                 "it changes no model of the selected entities: a model `--entity` left out may read this code".into(),
@@ -900,7 +920,7 @@ mod tests {
                 why_contains: None,
             },
             Case {
-                name: "--entity: no selected model changed but the IR did -> unknown",
+                name: "--entity: the IR changed and no selected model did -> unknown",
                 orig: OriginalState {
                     scoped: true,
                     ..orig_empty()
@@ -930,9 +950,26 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: true,
+                    check: None,
+                },
+                status: Status::NotCovered,
+                covered_by: vec![],
+                killed_by: vec![],
+                why_contains: None,
+            },
+            Case {
+                name: "the IR did not change -> not_covered, whatever could not be built or checked",
+                orig: OriginalState {
+                    too_large: BTreeSet::from(["Queue".into(), "Job".into()]),
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: true,
                     check: Some(Ok(Checked {
-                        changed: vec![],
-                        too_large: BTreeSet::new(),
+                        changed: vec!["Queue".into(), "Job".into()],
+                        too_large: BTreeSet::from(["Queue".into(), "Job".into()]),
                         findings: vec![],
                     })),
                 },
@@ -940,6 +977,20 @@ mod tests {
                 covered_by: vec![],
                 killed_by: vec![],
                 why_contains: None,
+            },
+            Case {
+                name: "the IR changed and the checker did not run -> unknown",
+                orig: orig_empty(),
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    check: None,
+                },
+                status: Status::Unknown,
+                covered_by: vec![],
+                killed_by: vec![],
+                why_contains: Some("checker did not run"),
             },
         ];
 

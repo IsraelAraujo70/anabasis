@@ -675,6 +675,12 @@ fn fixture_unwrap_after_a_line_with_no_semicolon_is_not_a_site() {
 }
 
 #[test]
+fn fixture_unwrap_after_a_property_named_like_a_keyword_is_not_a_site() {
+    let (_, mutants) = fixture_mutants_in("src/nosemi.ts", "unwrapAfterAPropertyNamedLikeAKeyword");
+    assert!(mutants.is_empty(), "{mutants:#?}");
+}
+
+#[test]
 fn fixture_unwrap_after_await_is_a_site_without_semicolons() {
     let (src, mutants) = fixture_mutants_in("src/nosemi.ts", "unwrapAfterAwaitWithNoSemicolon");
     assert_eq!(mutants.len(), 1, "{mutants:#?}");
