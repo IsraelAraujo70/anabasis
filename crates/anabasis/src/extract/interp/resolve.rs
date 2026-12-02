@@ -55,12 +55,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return Some((file, symbol));
         };
         let target = self.p.resolve(file, &import.specifier)?;
-        let name = match &import.name {
-            ImportName::Named(n) => n.clone(),
-            ImportName::Default => "default".into(),
-            ImportName::Namespace => return None,
-        };
-        self.exported_declaration(target, &name, depth + 1, stars)
+        let name = import_key(&import.name)?;
+        self.exported_declaration(target, name, depth + 1, stars)
     }
     fn exported_declaration(
         &self,
@@ -76,12 +72,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Some(Export::Local(symbol)) => self.declaration_in(file, *symbol, depth + 1, stars),
             Some(Export::From { specifier, name }) => {
                 let target = self.p.resolve(file, specifier)?;
-                let name = match name {
-                    ImportName::Named(n) => n.clone(),
-                    ImportName::Default => "default".into(),
-                    ImportName::Namespace => return None,
-                };
-                self.exported_declaration(target, &name, depth + 1, stars)
+                let name = import_key(name)?;
+                self.exported_declaration(target, name, depth + 1, stars)
             }
             // Through `export *`: every star the file has must resolve, and
             // each either surely lacks the name or gives one binding for
@@ -182,10 +174,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn compute_module_value(&mut self, file: FileId, symbol: SymbolId) -> Value<'a> {
         if let Some(import) = self.p.files[file].imports.get(&symbol).cloned() {
             return match self.p.resolve(file, &import.specifier) {
-                Some(target) => match &import.name {
-                    ImportName::Named(name) => self.export_value(target, name, 0),
-                    ImportName::Default => self.export_value(target, "default", 0),
-                    ImportName::Namespace => Value::Unknown,
+                Some(target) => match import_key(&import.name) {
+                    Some(name) => self.export_value(target, name, 0),
+                    None => Value::Unknown,
                 },
                 None => self.external_import(&import.specifier, &import.name),
             };
@@ -265,10 +256,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match self.p.files[file].exports.get(name).cloned() {
             Some(Export::Local(symbol)) => self.module_value(file, symbol),
             Some(Export::From { specifier, name }) => match self.p.resolve(file, &specifier) {
-                Some(target) => match name {
-                    ImportName::Named(n) => self.export_value(target, &n, depth + 1),
-                    ImportName::Default => self.export_value(target, "default", depth + 1),
-                    ImportName::Namespace => Value::Unknown,
+                Some(target) => match import_key(&name) {
+                    Some(n) => self.export_value(target, n, depth + 1),
+                    None => Value::Unknown,
                 },
                 None => self.external_import(&specifier, &name),
             },
@@ -344,6 +334,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             _ => false,
         }
+    }
+}
+
+/// The export name an import asks for (`"default"` for a default import,
+/// `None` for a namespace import).
+fn import_key(name: &ImportName) -> Option<&str> {
+    match name {
+        ImportName::Named(n) => Some(n.as_str()),
+        ImportName::Default => Some("default"),
+        ImportName::Namespace => None,
     }
 }
 
