@@ -37,7 +37,6 @@ fn ir_of(dir: &Path) -> Ir {
 }
 
 fn run(ir: &Ir, scope: Scope) -> Report {
-    common::require_everystate();
     check::check(
         ir,
         &Options {
@@ -125,7 +124,6 @@ fn the_repository_breaks_the_fixed_twin_unless_the_scope_leaves_it_out() {
 }
 
 fn check_json(dir: &Path) -> Value {
-    common::require_everystate();
     let out = Command::new(BIN)
         .args(["check", "--format", "json"])
         .arg(dir)
