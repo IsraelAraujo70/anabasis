@@ -1,0 +1,48 @@
+# What `anabasis check` must report for this project, in generic mode, with
+# the scope its anabasis.toml declares. The corpus tests check every `line`
+# and `snippet` against the source, so they cannot drift. Without generic
+# mode the project has no entry point: nothing is checked and every write is
+# listed as reached by none. Without the scope, the repository's setStatus
+# (a write of any status by id) breaks the promises on both twins
+# (tests/generic.rs).
+
+[[uncovered]]
+file = "src/repositories/order.repository.ts"
+line = 49
+snippet = "return this.db.order.update({ where: { id }, data: { status } });"
+why = "setStatus writes the status it is given: any status. As its own entry point it is out of the declared scope; called from expireUnpaid it writes CANCELLED."
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+The worker lists the pending orders, then cancels each one by id. A payment and a shipment can land in between: the cancel takes a SHIPPED order to CANCELLED."""
+[[promises.terminal-is-final.at]]
+file = "src/repositories/order.repository.ts"
+line = 49
+snippet = "this.db.order.update({ where: { id }"
+transitions = ["SHIPPED -> CANCELLED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "The cancel filters on id only, and takes no lock."
+[[promises.transition-is-guarded.at]]
+file = "src/repositories/order.repository.ts"
+line = 49
+snippet = "this.db.order.update({ where: { id }"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = """
+The worker decided on PENDING when it listed the order; the cancel lands after the payment webhook made it PAID (or the shipment SHIPPED)."""
+[[promises.no-stale-transition.at]]
+file = "src/repositories/order.repository.ts"
+line = 49
+snippet = "this.db.order.update({ where: { id }"
+transitions = ["PAID -> CANCELLED", "SHIPPED -> CANCELLED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

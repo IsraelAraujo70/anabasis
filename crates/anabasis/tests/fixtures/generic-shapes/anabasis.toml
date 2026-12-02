@@ -1,0 +1,10 @@
+# Every shape of exported code generic mode takes, or leaves out, as an
+# entry point (tests/generic.rs). Each line marked `// entry: <id>` opens an
+# entry point; a line marked `// uncovered` is a write no entry point
+# reaches.
+
+[entities.Job]
+terminal = ["DONE"]
+
+[entry_points]
+mode = "generic"

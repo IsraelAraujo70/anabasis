@@ -7,6 +7,23 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Entry points without a framework adapter (#136)
+
+**Formats**
+
+- IR **v17**: a trigger kind `exported`, for an entry point generic mode
+  found. Every v16 IR is a v17 IR; no corpus IR changed but its version.
+- Check report **v8**: `entry_points`, every entry point with its trigger,
+  location and `found_by` (`framework` or `generic`).
+
+**Added**
+
+- `[entry_points] mode = "generic"` in `anabasis.toml`: every exported
+  function and every public method of an exported class that reaches the
+  database is an entry point, with no framework adapter; NestJS stays a
+  precision layer. A `[scope]` pattern `{ trigger = "exported" }` matches
+  them. Corpus case 136, a plain Express app.
+
 ### Writes and calls that reach only what they touch (#120, #124)
 
 **Fixed**

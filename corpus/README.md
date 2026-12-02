@@ -1,13 +1,13 @@
 # Corpus
 
-Small NestJS + Prisma + Postgres backends, written from scratch, each with one
+Small NestJS + Prisma + Postgres backends (one plain Express app, case 136), written from scratch, each with one
 planted bug (`buggy/`) and the same code with the bug fixed (`fixed/`). It is
 the acceptance test for the whole project: every milestone is judged by what
 anabasis reports on these projects.
 
 Each project holds:
 
-- the backend (`prisma/schema.prisma`, `src/`), a normal NestJS app;
+- the backend (`prisma/schema.prisma`, `src/`), a normal NestJS app (or Express, wired by hand);
 - `anabasis.toml`, what anabasis needs that the code does not say (which
   statuses are terminal, which functions wrap `$transaction`);
 - `expected.toml`, the verdict anabasis must give for each promise, with the
@@ -90,6 +90,7 @@ committed row breaking them ([how they are checked](../docs/model.md#user-promis
 | `122-order-domain-save` | orders saved back as domain objects (`const { id, lines, ...rest } = order; update(id, { ...rest })`) | `ship` reads, tests and saves with no transaction and no lock | terminal-is-final, transition-is-guarded, no-stale-transition | a cancel commits while the ship is held after its read: a cancelled order ships |
 | `120-booking-unrelated-writes` | room bookings, a transaction opened by a method of the `PrismaClient` subclass; unrelated files swap array items, group by a computed key, `Object.assign(this, init)` and `bind(this)` | `confirm` reads the booking before locking its row | terminal-is-final, transition-is-guarded, no-stale-transition | a cancel commits while the deposit webhook is held after its read: a cancelled booking is confirmed. The writes elsewhere made every status test opaque and the subclass's method lost before #120 |
 | `124-payment-logged-cas` | card payment webhooks that log two fields of the event first | `advance` writes by id alone after testing the status it read; the fix is a compare-and-set | terminal-is-final, transition-is-guarded, no-stale-transition, follows-transition-table | a void commits while the capture webhook is held after its read: a voided payment is captured. The log made the whole event unknown before #124, so the fixed twin's compare-and-set named no row |
+| `136-order-express-expiry` | orders in a plain Express app (routes, a `setInterval` worker, services and a repository wired by hand), checked in generic mode with the services in scope | the expiry worker lists the unpaid orders, then cancels each by id alone | terminal-is-final, transition-is-guarded, no-stale-transition | a payment and a shipment land while the worker is held after its list: a shipped order is cancelled. With no framework adapter only generic mode finds the entry points, and only the scope keeps the repository's `setStatus` out of the fixed twin |
 | `97-payment-monorepo-capture` | card payments in an Nx-style monorepo (`apps/api`, `libs/*`, `paths` aliases in a base tsconfig, solution-style root; `/** */` doc comments in the schema) | `capture` reads AUTHORIZED and writes CAPTURED by id alone | terminal-is-final, transition-is-guarded, no-stale-transition | a void commits while the warehouse's capture is held after its read: a voided payment is captured |
 
 Between them the cases use every pattern of the v1 table: `update`,

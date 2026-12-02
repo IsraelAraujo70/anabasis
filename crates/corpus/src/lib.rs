@@ -138,6 +138,8 @@ pub struct Config {
     pub transactions: Option<TransactionConfig>,
     /// The entry points the check is about, as `anabasis` reads it.
     pub scope: Option<toml::Value>,
+    /// How the entry points are found, as `anabasis` reads it.
+    pub entry_points: Option<toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]

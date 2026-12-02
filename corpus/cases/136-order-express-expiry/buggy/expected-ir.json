@@ -1,0 +1,294 @@
+{
+  "ir": 17,
+  "entities": [
+    {
+      "name": "Order",
+      "status": {
+        "field": "status",
+        "enum": "OrderStatus",
+        "at": "prisma/schema.prisma:21:3"
+      },
+      "states": [
+        {
+          "name": "PENDING",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "PAID",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "SHIPPED",
+          "at": "prisma/schema.prisma:13:3"
+        },
+        {
+          "name": "CANCELLED",
+          "at": "prisma/schema.prisma:14:3"
+        }
+      ],
+      "default": "PENDING",
+      "terminal": [
+        "SHIPPED",
+        "CANCELLED"
+      ],
+      "generated": [
+        "id"
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "OrderRepository.create",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/repositories/order.repository.ts:11:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Order",
+          "status": {
+            "default": true
+          },
+          "at": "src/repositories/order.repository.ts:12:12"
+        }
+      ]
+    },
+    {
+      "id": "OrderRepository.findById",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/repositories/order.repository.ts:17:3",
+      "body": []
+    },
+    {
+      "id": "OrderRepository.findPendingBefore",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/repositories/order.repository.ts:21:3",
+      "body": []
+    },
+    {
+      "id": "OrderRepository.markPaid",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/repositories/order.repository.ts:31:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "PENDING"
+            ]
+          },
+          "to": "PAID",
+          "on_no_match": "noop",
+          "at": "src/repositories/order.repository.ts:32:29"
+        }
+      ]
+    },
+    {
+      "id": "OrderRepository.markShipped",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/repositories/order.repository.ts:40:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "PAID"
+            ]
+          },
+          "to": "SHIPPED",
+          "on_no_match": "noop",
+          "at": "src/repositories/order.repository.ts:41:29"
+        }
+      ]
+    },
+    {
+      "id": "OrderRepository.setStatus",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/repositories/order.repository.ts:48:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": "any",
+          "to": "unknown",
+          "on_no_match": "throw",
+          "at": "src/repositories/order.repository.ts:49:12"
+        }
+      ]
+    },
+    {
+      "id": "ExpiryService.expireUnpaid",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/services/expiry.service.ts:10:3",
+      "body": [
+        {
+          "op": "read_many",
+          "entity": "Order",
+          "where": {
+            "in": [
+              "PENDING"
+            ]
+          },
+          "bind": "stale",
+          "at": "src/repositories/order.repository.ts:22:12",
+          "via": [
+            "src/services/expiry.service.ts:12:25"
+          ]
+        },
+        {
+          "op": "for_each",
+          "source": "stale",
+          "bind": "order",
+          "at": "src/services/expiry.service.ts:14:5",
+          "body": [
+            {
+              "op": "write",
+              "entity": "Order",
+              "row": {
+                "id": "order.id"
+              },
+              "where": "any",
+              "to": "CANCELLED",
+              "on_no_match": "throw",
+              "at": "src/repositories/order.repository.ts:49:12",
+              "via": [
+                "src/services/expiry.service.ts:15:13"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrderService.place",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/services/order.service.ts:7:3",
+      "body": [
+        {
+          "op": "if",
+          "cond": "opaque",
+          "at": "src/services/order.service.ts:8:5",
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/services/order.service.ts:9:7"
+            }
+          ]
+        },
+        {
+          "op": "create",
+          "entity": "Order",
+          "status": {
+            "default": true
+          },
+          "at": "src/repositories/order.repository.ts:12:12",
+          "via": [
+            "src/services/order.service.ts:11:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrderService.get",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/services/order.service.ts:14:3",
+      "body": []
+    },
+    {
+      "id": "OrderService.ship",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/services/order.service.ts:20:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "PAID"
+            ]
+          },
+          "to": "SHIPPED",
+          "on_no_match": "noop",
+          "at": "src/repositories/order.repository.ts:41:29",
+          "via": [
+            "src/services/order.service.ts:21:27"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "PaymentService.handle",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/services/payment.service.ts:13:3",
+      "body": [
+        {
+          "op": "if",
+          "cond": "opaque",
+          "at": "src/services/payment.service.ts:14:5",
+          "then": [
+            {
+              "op": "write",
+              "entity": "Order",
+              "row": {
+                "id": "event.orderId"
+              },
+              "where": {
+                "in": [
+                  "PENDING"
+                ]
+              },
+              "to": "PAID",
+              "on_no_match": "noop",
+              "at": "src/repositories/order.repository.ts:32:29",
+              "via": [
+                "src/services/payment.service.ts:15:26"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "uncovered": [
+    {
+      "at": "src/repositories/order.repository.ts:49:12",
+      "why": "a Order status the extractor cannot evaluate: modeled as any status"
+    }
+  ]
+}

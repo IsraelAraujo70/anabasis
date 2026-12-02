@@ -11,7 +11,7 @@ use super::model::{Micro, Model, Outcome, StmtKind};
 use super::run::{Exploration, Over, TraceState};
 use super::tla::EventKind;
 use super::value::Value;
-use crate::ir::{Entity, Loc, Trigger, Uncovered, UserPromise};
+use crate::ir::{Entity, FoundBy, Loc, Trigger, Uncovered, UserPromise};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -76,7 +76,7 @@ impl fmt::Display for Verdict {
 
 /// The version of the JSON report (`check --format json`), in its `check`
 /// field. `docs/formats.md` says when it goes up.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -100,6 +100,8 @@ pub struct Report {
     /// About the run as a whole.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Every entry point of the project, and what found it.
+    pub entry_points: Vec<EntryPoint>,
     pub uncovered: Vec<Uncovered>,
     /// What the project's baseline of known findings (`anabasis.baseline.toml`)
     /// says about the findings; absent when it has none.
@@ -109,6 +111,17 @@ pub struct Report {
     /// fails ([`Report::exit_code`]).
     #[serde(skip)]
     pub over_budget_exit: u8,
+}
+
+/// An entry point of the project: a process of the IR.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EntryPoint {
+    pub process: String,
+    pub trigger: Trigger,
+    /// The framework adapter recognized it, or generic mode took it as an
+    /// exported function or method that reaches the database.
+    pub found_by: FoundBy,
+    pub at: Loc,
 }
 
 /// How the findings compare with the baseline.
@@ -1499,6 +1512,7 @@ pub fn render(report: &Report) -> String {
             report.not_selected.join(", ")
         );
     }
+    entry_point_lines(&mut out, &report.entry_points);
     if !report.uncovered.is_empty() {
         let _ = writeln!(
             out,
@@ -1524,6 +1538,36 @@ pub fn render(report: &Report) -> String {
     out
 }
 
+/// How many entry points each mode found; with generic mode, each one and
+/// what found it.
+fn entry_point_lines(out: &mut String, entry_points: &[EntryPoint]) {
+    let generic = entry_points
+        .iter()
+        .filter(|e| e.found_by == FoundBy::Generic)
+        .count();
+    if generic == 0 {
+        let _ = writeln!(
+            out,
+            "Entry points: {}, found by the framework adapter\n",
+            entry_points.len()
+        );
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "Entry points: {} found by the framework adapter, {generic} by generic mode (exported code that reaches the database):",
+        entry_points.len() - generic
+    );
+    for e in entry_points {
+        let mode = match e.found_by {
+            FoundBy::Framework => "framework",
+            FoundBy::Generic => "generic",
+        };
+        let _ = writeln!(out, "  {mode}: {} ({}) at {}", e.process, e.trigger, e.at);
+    }
+    out.push('\n');
+}
+
 /// What a model's verdicts are about under a declared scope, as text.
 pub fn scope_text(scope: &ScopeReport) -> Vec<String> {
     let mut lines = vec![format!(
@@ -1536,14 +1580,9 @@ pub fn scope_text(scope: &ScopeReport) -> Vec<String> {
         } else {
             "reads or locks"
         };
-        let trigger = match &x.trigger {
-            Trigger::Http { route } => route.clone(),
-            Trigger::Message { channel, .. } => format!("message {channel}"),
-            Trigger::Cron { schedule } => format!("cron {schedule}"),
-        };
         lines.push(format!(
-            "out of scope, {does} what this model holds: {} ({trigger}) at {}",
-            x.process, x.at
+            "out of scope, {does} what this model holds: {} ({}) at {}",
+            x.process, x.trigger, x.at
         ));
     }
     lines

@@ -1140,7 +1140,7 @@ fn verdict_of(summary: &[(String, Verdict, Vec<u32>)], name: &str) -> (Verdict, 
 #[test]
 fn a_write_summary_of_one_field_leaves_the_others_alone() {
     let value = json!({
-        "ir": 16,
+        "ir": 17,
         "entities": [{
             "name": "Acct",
             "status": {"field": "status", "enum": "AcctStatus", "at": "prisma/schema.prisma:20:3"},

@@ -1636,6 +1636,41 @@ for two reasons that had nothing to do with it:
   broken. Case 99's `onFailure` now names its row (`message.orderId`): the
   order id handed to the carrier is a string.
 
+### Entry points without a framework adapter (#136)
+
+Status: done in the PR that closes #136.
+
+The framework adapter decided what an entry point is, so a backend
+without NestJS had none and nothing was checked.
+
+- `[entry_points] mode = "generic"` in `anabasis.toml`: every exported
+  function, and every public method of an exported concrete class, whose
+  reachable code touches the database is an entry point, with the IR
+  trigger `exported` (IR v17). It may run at any time, any number of times
+  at once. That over-approximates and never hides a bug; the declared
+  scope (#102) narrows it ([how](ir.md#generic-entry-points)).
+- NestJS stays a precision layer: in generic mode a method it recognizes
+  keeps its route, topic or schedule, and its dependency injection still
+  resolves what an instance holds (`tests/generic.rs` checks case 02 in
+  both modes). The default mode is still `framework`, so no NestJS verdict
+  changes.
+- The check report (v8) lists every entry point with `found_by`
+  (`framework` or `generic`); the text report counts them, and in generic
+  mode lists each one.
+- `136-order-express-expiry`: a plain Express app (routes, a worker on
+  `setInterval`, services and a repository wired by hand). The worker
+  cancels the orders it listed by id alone; with the services in scope the
+  buggy twin breaks `terminal-is-final`, `transition-is-guarded` and
+  `no-stale-transition` there, and the fixed twin (a compare-and-set on
+  PENDING) passes. Without the scope the repository's `setStatus`, an entry
+  point of its own in generic mode, breaks the fixed twin too.
+- Left open: code that reaches the database only from something not
+  exported (a route handler written inline that calls the client itself,
+  an instance of a non-exported class handed out by a factory, a timer at
+  the top of a file) is no entry point; its writes are listed in `not
+  covered`. Reading Express routes and timers as triggers is the v2.0
+  framework adapter's job.
+
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
 In the order of the goal above. Each adapter needs corpus cases (planted

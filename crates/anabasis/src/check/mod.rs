@@ -845,6 +845,16 @@ pub(crate) fn check_since_of(
             not_selected: Vec::new(),
             since: None,
             notes,
+            entry_points: ir
+                .processes
+                .iter()
+                .map(|p| report::EntryPoint {
+                    process: p.id.clone(),
+                    trigger: p.trigger.clone(),
+                    found_by: p.trigger.found_by(),
+                    at: p.at.clone(),
+                })
+                .collect(),
             uncovered: ir.uncovered.clone(),
             baseline: None,
             over_budget_exit: opts.budget.exit,

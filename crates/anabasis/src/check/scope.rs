@@ -50,6 +50,8 @@ pub enum TriggerKind {
     Http,
     Message,
     Cron,
+    /// Found by generic mode.
+    Exported,
 }
 
 impl fmt::Display for Pattern {
@@ -65,6 +67,7 @@ impl fmt::Display for Pattern {
                     TriggerKind::Http => "http",
                     TriggerKind::Message => "message",
                     TriggerKind::Cron => "cron",
+                    TriggerKind::Exported => "exported",
                 }
             ),
         }
@@ -94,6 +97,7 @@ impl Pattern {
                 (TriggerKind::Http, Trigger::Http { .. })
                     | (TriggerKind::Message, Trigger::Message { .. })
                     | (TriggerKind::Cron, Trigger::Cron { .. })
+                    | (TriggerKind::Exported, Trigger::Exported)
             ),
         }
     }

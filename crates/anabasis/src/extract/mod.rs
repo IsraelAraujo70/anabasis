@@ -28,18 +28,20 @@ use std::rc::Rc;
 
 use oxc_ast::ast::{
     Argument, Class, ClassElement, Declaration, Decorator, ExportDefaultDeclarationKind,
-    Expression, MethodDefinition, MethodDefinitionKind, Statement, TSType,
+    Expression, MethodDefinition, MethodDefinitionKind, Statement, TSAccessibility, TSType,
 };
 use oxc_semantic::SymbolId;
 use oxc_span::Span;
 
+use crate::adapter::generic::Generic;
 use crate::adapter::nestjs::NestJs;
 use crate::adapter::{self, Framework};
+use crate::config::EntryPointMode;
 use crate::ir::{self, Ir, Loc, Trigger, Uncovered};
 use crate::project::{FileId, ImportName, Project};
 use crate::promises::{ArgPath, CallsDecl, Cut, CutTarget, DeliveryDecl, Link, Promises};
 use ops::{BindId, ExitId, IOp, Name, Site};
-use value::{ClassRef, Handle, Instance, Value};
+use value::{ClassRef, Func, FuncKind, Handle, Instance, Value};
 
 /// An entity: a model whose `status` field is typed by an enum, or one a
 /// user promise names.
@@ -279,6 +281,23 @@ pub(crate) enum BreakKind {
     Block,
 }
 
+/// The code of an entry point, a method or an exported function.
+struct Entry<'a> {
+    file: FileId,
+    /// The class that declares it, for a method.
+    home: Option<ClassRef<'a>>,
+    this: Value<'a>,
+    params: &'a oxc_ast::ast::FormalParameters<'a>,
+    body: Option<&'a oxc_ast::ast::FunctionBody<'a>>,
+    /// An arrow function's code, in place of `body`.
+    arrow: Option<&'a oxc_ast::ast::ArrowFunctionExpression<'a>>,
+    /// Its key (`Func::key`).
+    func: usize,
+    span: Span,
+    /// Where it starts, past its decorators.
+    start: u32,
+}
+
 pub(crate) struct Breakable {
     pub exit: ExitId,
     pub kind: BreakKind,
@@ -301,7 +320,11 @@ impl Breakable {
 }
 
 pub fn extract(project: &Project<'_>, promises: &Promises) -> Result<Ir, miette::Report> {
-    let framework = Box::new(NestJs::new(project.files.iter().map(|f| f.text)));
+    let nestjs = Box::new(NestJs::new(project.files.iter().map(|f| f.text)));
+    let framework: Box<dyn Framework> = match project.config.entry_points.mode {
+        EntryPointMode::Framework => nestjs,
+        EntryPointMode::Generic => Box::new(Generic::new(nestjs)),
+    };
     extract_with(project, promises, framework)
 }
 
@@ -350,7 +373,15 @@ fn extract_once(
         for class in top_level_classes(project, file) {
             ex.extract_class(ClassRef { file, class }, &mut processes, &mut processed);
         }
+        if let Some(trigger) = ex.framework.exported_trigger() {
+            for (name, func) in exported_functions(project, file) {
+                if let Some(process) = ex.exported_function(file, name, func, trigger.clone()) {
+                    processes.push(process);
+                }
+            }
+        }
     }
+    unique_ids(&mut processes);
     processes.sort_by(|a, b| a.at.cmp(&b.at));
     // A process read later may have taken a field off `set_later`: a write
     // names only the fields still on it.
@@ -380,6 +411,117 @@ fn extract_once(
         uncovered: ex.uncovered.into_iter().collect(),
     };
     Ok((ir, ex.wanted))
+}
+
+/// Two entry points with one id (two exported functions of one name in
+/// different files, two classes of one name, a static and an instance
+/// method of one name): each takes its location.
+fn unique_ids(processes: &mut [ir::Process]) {
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for p in processes.iter() {
+        *count.entry(p.id.clone()).or_default() += 1;
+    }
+    for p in processes.iter_mut() {
+        if count[&p.id] > 1 {
+            p.id = format!("{}@{}", p.id, p.at);
+        }
+    }
+}
+
+/// What `this` is in a method of an instance of `class` the entry point
+/// runs on: the instance, or the class for a static method.
+fn this_of<'a>(class: ClassRef<'a>, method: &MethodDefinition<'a>) -> Value<'a> {
+    if method.r#static {
+        Value::Class(class)
+    } else {
+        Value::Instance(Rc::new(Instance {
+            class,
+            fields: None,
+            container: true,
+        }))
+    }
+}
+
+/// The top-level declarations a file exports (`export class`, `export
+/// function`, `export const`, `export default`, `export { name }`), by
+/// their binding.
+fn exported_symbols(project: &Project<'_>, file: FileId) -> HashSet<SymbolId> {
+    project.files[file]
+        .exports
+        .values()
+        .filter_map(|e| match e {
+            crate::project::Export::Local(symbol) => Some(*symbol),
+            crate::project::Export::From { .. } => None,
+        })
+        .collect()
+}
+
+/// Whether a top-level class is exported from its file. An anonymous
+/// `export default class` is.
+fn is_exported(project: &Project<'_>, class: ClassRef<'_>) -> bool {
+    match class.class.id.as_ref().and_then(|id| id.symbol_id.get()) {
+        Some(symbol) => exported_symbols(project, class.file).contains(&symbol),
+        None => true,
+    }
+}
+
+/// The exported top-level functions of a file, by name: declarations, and
+/// `const` bindings of a function or arrow expression.
+fn exported_functions<'a>(project: &Project<'a>, file: FileId) -> Vec<(String, FuncKind<'a>)> {
+    let exported = exported_symbols(project, file);
+    let is_exported = |id: &oxc_ast::ast::BindingIdentifier<'_>| {
+        id.symbol_id.get().is_some_and(|s| exported.contains(&s))
+    };
+    let mut out = Vec::new();
+    for stmt in &project.files[file].program.body {
+        let decl = match stmt {
+            Statement::ExportDeclaration(e) => &e.declaration,
+            Statement::ExportDefaultDeclaration(e) => {
+                match &e.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                        let name = f.id.as_ref().map_or("default", |id| id.name.as_str());
+                        out.push((name.to_owned(), FuncKind::Function(f)));
+                    }
+                    ExportDefaultDeclarationKind::ArrowFunctionExpression(f) => {
+                        out.push(("default".to_owned(), FuncKind::Arrow(f)));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            // Exported by a list (`export { name }`).
+            other => match other.as_declaration() {
+                Some(d) => d,
+                None => continue,
+            },
+        };
+        match decl {
+            Declaration::FunctionDeclaration(f) => {
+                if let Some(id) = f.id.as_ref().filter(|id| is_exported(id)) {
+                    out.push((id.name.as_str().to_owned(), FuncKind::Function(f)));
+                }
+            }
+            Declaration::VariableDeclaration(v) => {
+                for d in &v.declarations {
+                    let Some(id) = d.id.get_binding_identifier().filter(|id| is_exported(id))
+                    else {
+                        continue;
+                    };
+                    match d.init.as_ref().map(interp::strip_parens) {
+                        Some(Expression::ArrowFunctionExpression(f)) => {
+                            out.push((id.name.as_str().to_owned(), FuncKind::Arrow(f)));
+                        }
+                        Some(Expression::FunctionExpression(f)) => {
+                            out.push((id.name.as_str().to_owned(), FuncKind::Function(f)));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 pub(crate) fn top_level_classes<'a>(project: &Project<'a>, file: FileId) -> Vec<&'a Class<'a>> {
@@ -821,6 +963,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
         processed: &mut HashSet<(usize, String)>,
     ) {
         let class_decorators = self.decorators(class.file, &class.class.decorators);
+        // Generic mode: every public method of an exported concrete class
+        // that reaches the database, unless the framework says more.
+        let exported = self
+            .framework
+            .exported_trigger()
+            .filter(|_| !class.class.r#abstract && is_exported(self.p, class));
         // Entry points can be inherited: walk the class and its parents, the
         // nearest declaration of each method name winning.
         let mut seen = HashSet::new();
@@ -830,19 +978,41 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let ClassElement::MethodDefinition(method) = element else {
                     continue;
                 };
-                if method.r#static || method.kind != MethodDefinitionKind::Method {
+                // A static method is an entry point of generic mode only.
+                if (method.r#static && exported.is_none())
+                    || method.kind != MethodDefinitionKind::Method
+                {
                     continue;
                 }
                 let Some(name) = interp::key_name(&method.key) else {
                     continue;
                 };
-                if !seen.insert(name.clone()) {
+                if !seen.insert((method.r#static, name.clone())) {
                     continue;
                 }
                 let method_decorators = self.decorators(declaring.file, &method.decorators);
-                let trigger = self
-                    .framework
-                    .trigger(&class_decorators, &name, &method_decorators);
+                let framework = if method.r#static {
+                    None
+                } else {
+                    self.framework
+                        .trigger(&class_decorators, &name, &method_decorators)
+                };
+                let trigger = framework.or_else(|| {
+                    let trigger = exported.clone()?;
+                    // A private method runs only inside the others.
+                    let private = method.key.is_private_identifier()
+                        || method.accessibility == Some(TSAccessibility::Private);
+                    let f = Rc::new(Func {
+                        file: declaring.file,
+                        kind: FuncKind::Function(&method.value),
+                        this: this_of(class, method),
+                        lexical_via: None,
+                        name: None,
+                        home: Some(declaring),
+                        bound: Vec::new(),
+                    });
+                    (!private && self.func_reaches_db(&f)).then_some(trigger)
+                });
                 if let Some(trigger) = trigger {
                     let process = self.run_process(class, declaring, method, &name, trigger);
                     processes.push(process);
@@ -905,6 +1075,76 @@ impl<'p, 'a> Extractor<'p, 'a> {
         name: &str,
         trigger: Trigger,
     ) -> ir::Process {
+        let this = this_of(class, method);
+        let entry = Entry {
+            file: home.file,
+            home: Some(home),
+            this,
+            params: &method.value.params,
+            body: method.value.body.as_deref(),
+            arrow: None,
+            func: std::ptr::from_ref(&*method.value) as usize,
+            span: method.span,
+            start: method_start(self.p, home.file, method),
+        };
+        let delivery = |ex: &mut Self, params: &[String]| ex.delivery_of(home, method, params);
+        let callback = |ex: &mut Self| ex.callback_of(home, method);
+        self.run_entry(
+            &entry,
+            format!("{}.{}", class.name(), name),
+            trigger,
+            &delivery,
+            &callback,
+        )
+    }
+
+    /// An exported top-level function as an entry point, when its code
+    /// reaches the database.
+    fn exported_function(
+        &mut self,
+        file: FileId,
+        name: String,
+        kind: FuncKind<'a>,
+        trigger: Trigger,
+    ) -> Option<ir::Process> {
+        let f = Rc::new(Func {
+            file,
+            kind,
+            this: Value::Unknown,
+            lexical_via: None,
+            name: Some(name.clone()),
+            home: None,
+            bound: Vec::new(),
+        });
+        if !self.func_reaches_db(&f) {
+            return None;
+        }
+        let (params, body, arrow, span) = match kind {
+            FuncKind::Function(f) => (&*f.params, f.body.as_deref(), None, f.span),
+            FuncKind::Arrow(f) => (&*f.params, None, Some(f), f.span),
+        };
+        let entry = Entry {
+            file,
+            home: None,
+            this: Value::Unknown,
+            params,
+            body,
+            arrow,
+            func: f.key(),
+            span,
+            start: span.start,
+        };
+        Some(self.run_entry(&entry, name, trigger, &|_, _| None, &|_| None))
+    }
+
+    fn run_entry(
+        &mut self,
+        entry: &Entry<'a>,
+        id: String,
+        trigger: Trigger,
+        delivery_of: &dyn Fn(&mut Self, &[String]) -> Option<ir::Delivery>,
+        callback_of: &dyn Fn(&mut Self) -> Option<CallbackNames>,
+    ) -> ir::Process {
         self.binds.clear();
         self.dirty.clear();
         self.block.clear();
@@ -922,28 +1162,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.pending_name = None;
         self.callback_outcome = None;
         let exit = self.fresh_id();
-        let this = Value::Instance(Rc::new(Instance {
-            class,
-            fields: None,
-            container: true,
-        }));
         self.frames = vec![Frame {
-            file: home.file,
+            file: entry.file,
             locals: HashMap::new(),
-            this,
+            this: entry.this.clone(),
             via: Rc::new(Vec::new()),
             exit,
             returns: Vec::new(),
-            func: std::ptr::from_ref(&*method.value) as usize,
+            func: entry.func,
             breakables: Vec::new(),
-            home: Some(home),
+            home: entry.home,
         }];
         let mut params = Vec::new();
-        for param in &method.value.params.items {
+        for param in &entry.params.items {
             for id in param.pattern.get_binding_identifiers() {
                 let pname = id.name.as_str().to_owned();
                 if let Some(symbol) = id.symbol_id.get() {
-                    let v = if self.is_mutated(home.file, symbol) {
+                    let v = if self.is_mutated(entry.file, symbol) {
                         Value::Unknown
                     } else {
                         Value::Name(Name::param(&pname))
@@ -953,26 +1188,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 params.push(pname);
             }
         }
-        let delivery = self.delivery_of(home, method, &params);
-        let callback = self.callback_of(home, method);
+        let delivery = delivery_of(self, &params);
+        let callback = callback_of(self);
         if let Some(cb) = &callback {
             self.callback_outcome = Some(cb.outcome.clone());
         }
-        if let Some(body) = &method.value.body {
+        if let Some(body) = entry.body {
             self.exec_block(&body.statements);
+        } else if let Some(arrow) = entry.arrow {
+            self.run_arrow(arrow);
         }
         self.settled = 0;
-        let site = self.site(method.span);
+        let site = self.site(entry.span);
         let ops = ops::eliminate_exits(std::mem::take(&mut self.block), exit, &site);
         self.frames.clear();
         self.callback_outcome = None;
         let body = finalize::finalize(ops, &self.binds, &params, &self.ents);
         ir::Process {
-            id: format!("{}.{}", class.name(), name),
+            id,
             trigger,
-            at: self
-                .p
-                .loc(home.file, method_start(self.p, home.file, method)),
+            at: self.p.loc(entry.file, entry.start),
             callback: callback.map(|cb| ir::Callback {
                 provider: cb.provider,
                 row: ir::Row::Unique {

@@ -4068,7 +4068,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
-    fn run_arrow(&mut self, a: &'a ArrowFunctionExpression<'a>) {
+    pub(crate) fn run_arrow(&mut self, a: &'a ArrowFunctionExpression<'a>) {
         match &a.body {
             ArrowFunctionBody::FunctionBody(body) => {
                 self.exec_block(&body.statements);
