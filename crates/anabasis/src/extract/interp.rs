@@ -345,9 +345,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 other => other.clone(),
                             })
                             .collect();
-                        let mut alts = alts.into_iter();
-                        let first = alts.next().unwrap_or(Value::Unknown);
-                        alts.fold(first, |acc, v| self.merge(acc, v))
+                        match callee_set(&alts) {
+                            Some(set) => set,
+                            // Some alternative may be anything, `undefined`
+                            // too (#66 review round 2): the default may run.
+                            None => {
+                                let mut alts = alts;
+                                alts.push(taken);
+                                if alts.iter().any(|a| self.value_reaches_db(a)) {
+                                    Value::Reaching(Rc::new(alts))
+                                } else {
+                                    Value::Unknown
+                                }
+                            }
+                        }
                     }
                     other if self.value_reaches_db(&taken) => self.merge(taken, other),
                     other => other,
@@ -1059,6 +1070,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     match key {
                         _ if proto => {
                             obj.opaque = true;
+                            obj.props.push(("__proto__".into(), value));
                         }
                         Some(key) => obj.props.push((key, value)),
                         None => {
@@ -2141,7 +2153,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             && let Some(ty) = &prop.type_annotation
                             && self.field_written(key, inst.class)
                         {
-                            return self.value_of_type(c.file, ty);
+                            let absent = prop.optional || self.optional(c.file, &prop.decorators);
+                            return maybe_absent(self.value_of_type(c.file, ty), absent);
                         }
                         if inst.fields.is_none()
                             && let Some(ty) = &prop.type_annotation
@@ -2154,7 +2167,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 inst.container.then_some(inst.class),
                                 true,
                             );
-                            return maybe_absent(v, prop.optional || optional(&prop.decorators));
+                            let absent = prop.optional || self.optional(c.file, &prop.decorators);
+                            return maybe_absent(v, absent);
                         }
                         let v = match &prop.value {
                             Some(init) => {
@@ -2191,8 +2205,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         .get_binding_identifier()
                         .is_some_and(|id| id.name == key);
                     if is_property && named && self.field_written(key, inst.class) {
+                        let absent = param.optional || self.optional(c.file, &param.decorators);
                         return match &param.type_annotation {
-                            Some(ty) => self.value_of_type(c.file, ty),
+                            Some(ty) => maybe_absent(self.value_of_type(c.file, ty), absent),
                             None => Value::Unknown,
                         };
                     }
@@ -2205,7 +2220,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             inst.container.then_some(inst.class),
                             false,
                         );
-                        return maybe_absent(v, param.optional || optional(&param.decorators));
+                        let absent = param.optional || self.optional(c.file, &param.decorators);
+                        return maybe_absent(v, absent);
                     }
                 }
             }
@@ -3258,6 +3274,24 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }],
         });
         Value::Undefined
+    }
+
+    /// Whether `decorators` hold `@Optional()`, under any local name or
+    /// through a namespace (`@common.Optional()`, review round 2).
+    fn optional(&self, file: FileId, decorators: &[oxc_ast::ast::Decorator<'a>]) -> bool {
+        decorators.iter().any(|d| {
+            let Expression::CallExpression(c) = &d.expression else {
+                return false;
+            };
+            match strip_parens(&c.callee) {
+                Expression::Identifier(id) => {
+                    id.name == "Optional"
+                        || self.imported_name(file, id).as_deref() == Some("Optional")
+                }
+                Expression::StaticMemberExpression(m) => m.property.name == "Optional",
+                _ => false,
+            }
+        })
     }
 
     /// Some value of a `OneOf`, unknown which, where the interpreter cannot
@@ -4559,15 +4593,12 @@ fn maybe_absent(v: Value<'_>, optional: bool) -> Value<'_> {
     if !optional {
         return v;
     }
-    callee_set(&[v.clone(), Value::Undefined]).unwrap_or(v)
-}
-
-/// Whether `decorators` hold `@Optional()`.
-fn optional(decorators: &[oxc_ast::ast::Decorator<'_>]) -> bool {
-    decorators.iter().any(|d| match &d.expression {
-        Expression::CallExpression(c) => c.callee.is_specific_id("Optional"),
-        _ => false,
-    })
+    match callee_set(&[v.clone(), Value::Undefined]) {
+        Some(set) => set,
+        // Too many providers to add `undefined` to: no set (review round 2).
+        None if matches!(v, Value::OneOf(_)) => Value::Unknown,
+        None => v,
+    }
 }
 
 /// Whether `stmt` holds a `return` of the function it is in.
@@ -4600,9 +4631,12 @@ fn fallback_set<'a>(left: &Value<'a>, right: &Value<'a>) -> Option<Value<'a>> {
     for alt in alts {
         match alt {
             Value::Undefined | Value::Null => out.push(right.clone()),
-            Value::Func(_) | Value::Instance(_) | Value::Class(_) | Value::Object(_) => {
-                out.push(alt)
-            }
+            // An instance only the declared type gives (a field the code
+            // writes, a dependency of an instance the container was not seen
+            // building) may be `undefined` too: the fallback may run (#66
+            // review round 2).
+            Value::Instance(ref i) if i.fields.is_none() && !i.container => return None,
+            Value::Func(_) | Value::Instance(_) | Value::Class(_) => out.push(alt),
             _ => return None,
         }
     }
@@ -4672,10 +4706,11 @@ pub(crate) fn callee_set<'a>(values: &[Value<'a>]) -> Option<Value<'a>> {
     fn flatten<'a>(v: &Value<'a>, out: &mut Vec<Value<'a>>) -> bool {
         match v {
             Value::OneOf(alts) => alts.iter().all(|a| flatten(a, out)),
+            // Not an object literal: a method of one is called with `this`
+            // unknown (#66 review round 2); a table of them is split instead.
             Value::Func(_)
             | Value::Instance(_)
             | Value::Class(_)
-            | Value::Object(_)
             | Value::Undefined
             | Value::Null => {
                 out.push(v.clone());
@@ -4690,11 +4725,7 @@ pub(crate) fn callee_set<'a>(values: &[Value<'a>]) -> Option<Value<'a>> {
     }
     // Code to run: a function, an instance, a class, a strategy object.
     // A choice among data stays what it was.
-    let code = |v: &Value<'_>| match v {
-        Value::Func(_) | Value::Instance(_) | Value::Class(_) => true,
-        Value::Object(o) => o.props.iter().any(|(_, v)| matches!(v, Value::Func(_))),
-        _ => false,
-    };
+    let code = |v: &Value<'_>| matches!(v, Value::Func(_) | Value::Instance(_) | Value::Class(_));
     if !flat.iter().any(code) {
         return None;
     }
@@ -4708,7 +4739,14 @@ pub(crate) fn callee_set<'a>(values: &[Value<'a>]) -> Option<Value<'a>> {
 /// One of `values`: the value itself when there is one, else a `OneOf`.
 fn one_of(mut values: Vec<Value<'_>>) -> Value<'_> {
     let mut distinct: Vec<Value<'_>> = Vec::new();
+    let mut flat = Vec::new();
     for v in values.drain(..) {
+        match v {
+            Value::OneOf(alts) => flat.extend(alts.iter().cloned()),
+            v => flat.push(v),
+        }
+    }
+    for v in flat {
         if !distinct.iter().any(|d| d.same(&v)) {
             distinct.push(v);
         }

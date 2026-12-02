@@ -1,4 +1,4 @@
-import { Body, Controller, Injectable, Optional, Param, Post } from '@nestjs/common';
+import { Body, Controller, Injectable, Optional as MaybeInjected, Optional, Param, Post } from '@nestjs/common';
 import { PrismaService } from './prisma.service.js';
 
 /** Shapes the first review round found the IR stopping where JS goes on. */
@@ -77,7 +77,8 @@ export class ReviewController {
     private readonly prisma: PrismaService,
     private readonly blocker: Blocker,
     private readonly allowing: Allow,
-    @Optional() private readonly override?: Blocker,
+    @MaybeInjected() private readonly spare: Blocker,
+    @Optional() private override?: Blocker,
   ) {}
 
   @Post(':id/chain')
@@ -146,7 +147,78 @@ export class ReviewController {
     await this.start(id); // reached
   }
 
-  private start(id: string) {
+  /** Round 2. */
+  @Post(':id/default-of-optional')
+  async defaultOfOptional(@Param('id') id: string) {
+    const fn = this.override?.check;
+    const exec = (cb: () => unknown = () => this.start(id)) => cb();
+    await exec(fn); // reached
+  }
+
+  @Post(':id/literal-this')
+  async literalThis(@Param('id') id: string, @Body() body: { fast: boolean }) {
+    await this.pickRail(body.fast).go(id); // reached
+  }
+
+  @Post(':id/proto-closure')
+  async protoClosure(@Param('id') id: string, @Body() body: { kind: string }) {
+    const inner = { EXPORT: { check: (x: string) => this.start(x) } };
+    const table: Record<string, { check(x: string): unknown }> = {
+      __proto__: inner as never,
+      EMAIL: this.allowing,
+    };
+    await table[body.kind].check(id); // reached
+  }
+
+  @Post(':id/aliased-optional')
+  async aliasedOptional(@Param('id') id: string) {
+    (this.spare || this.allowing).check();
+    await this.start(id); // reached
+  }
+
+  @Post(':id/clear')
+  clear() {
+    this.override = undefined;
+  }
+
+  @Post(':id/nested-set')
+  async nestedSet(@Param('id') id: string, @Body() body: { other: boolean; on: boolean }) {
+    const alias = (
+      body.other
+        ? {
+            dummy() {},
+            s: body.on
+              ? {
+                  check() {
+                    throw new Error('a');
+                  },
+                }
+              : {
+                  check() {
+                    throw new Error('b');
+                  },
+                },
+          }
+        : { dummy() {}, s: this.blocker }
+    ).s;
+    if (body.other) alias.check = () => {};
+    alias.check();
+    await this.start(id); // reached
+  }
+
+  private pickRail(fast: boolean) {
+    if (fast) {
+      return {
+        owner: this,
+        go(id: string) {
+          return this.owner.start(id);
+        },
+      };
+    }
+    return { owner: this, go(_id: string) {} };
+  }
+
+  start(id: string) {
     return this.prisma.job.updateMany({ where: { id, status: 'QUEUED' }, data: { status: 'RUNNING' } });
   }
 }

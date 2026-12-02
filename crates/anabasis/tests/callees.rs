@@ -262,7 +262,11 @@ fn reaches(ops: &[Value], hit: &dyn Fn(&Value) -> bool) -> bool {
 /// first review round (#66): an optional chain, a default parameter, a set
 /// nested in an object something changes, a `return` in a loop the
 /// extractor does not model, a method `Object.prototype` gives, a table
-/// with a `__proto__`, an `@Optional()` dependency.
+/// with a `__proto__`, an `@Optional()` dependency. The second round's
+/// shapes (a default for an optional chain's value, an object literal whose
+/// method reads `this`, a `__proto__` holding closures, a written optional
+/// dependency, a set nested in a set) were collapsed to havoc or to the
+/// fallback kept.
 #[test]
 fn every_review_shape_reaches_the_write_that_runs() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/callees-review");
@@ -271,7 +275,7 @@ fn every_review_shape_reaches_the_write_that_runs() {
     let write = |at: &'static str| {
         move |op: &Value| op["op"] == "havoc" || (op["op"] == "write" && op["at"] == at)
     };
-    let start = "src/review.controller.ts:150:12";
+    let start = "src/review.controller.ts:222:12";
     let shapes = [
         ("chain", start),
         ("withDefault", start),
@@ -280,6 +284,13 @@ fn every_review_shape_reaches_the_write_that_runs() {
         ("protoMethod", start),
         ("protoTable", "src/review.controller.ts:57:12"),
         ("optional", start),
+        // Round 2: collapsed to what they were before #66 (a havoc, or the
+        // fallback kept), each with the write reachable.
+        ("defaultOfOptional", start),
+        ("literalThis", start),
+        ("protoClosure", start),
+        ("nestedSet", start),
+        ("aliasedOptional", start),
     ];
     let mut failures = Vec::new();
     for (method, at) in shapes {
