@@ -12,7 +12,11 @@ Cases come from one of:
 
 Prints one JSON object per case (both sides and whether they agree) and a
 summary; exits 1 when a case disagrees. A case anabasis refuses as
-unsupported is counted apart: that is a refusal, not a verdict.
+unsupported is counted apart, with what it names: that is a refusal, not a
+verdict.
+
+TLC also loads modules from every --classpath (the CommunityModules jar, the
+TLAPS library directory; .github/scripts/tla-parity-refs.sh downloads them).
 
 TLC runs from its own copy of the spec's directory, so the files it writes
 (states/, trace-explorer specs) never land in the source tree.
@@ -35,6 +39,8 @@ STATE = re.compile(r"^State (\d+):", re.M)
 # the invariant a violation names (an action property is named by TLC 1.7.4
 # by its place in the source and by the checker by its name: not compared)
 VIOLATED = re.compile(r"^Error: Invariant (\S+) is violated", re.M)
+# how anabasis names what it refuses, one line each
+UNSUPPORTED = "Error: unsupported: "
 
 
 def outcome(code, stdout, seconds):
@@ -45,7 +51,7 @@ def outcome(code, stdout, seconds):
         "distinct": int(distinct[-1].replace(",", "")) if distinct else None,
         "trace": max(states) if states else 0,
         "violated": VIOLATED.findall(stdout)[-1:] or None,
-        "unsupported": code == 255 and any(l.startswith("Error: unsupported: ") for l in stdout.splitlines()),
+        "unsupported": code == 255 and any(l.startswith(UNSUPPORTED) for l in stdout.splitlines()),
         "seconds": round(seconds, 2),
     }
 
@@ -72,7 +78,7 @@ def check(case, args):
         meta = os.path.join(tmp, "meta")
         code, out, secs = run(
             # each TLC unpacks the standard modules into its own temporary directory
-            [args.java, f"-Djava.io.tmpdir={tmp}", f"-Xmx{args.heap}", "-XX:+UseParallelGC", "-jar", args.jar, "-metadir", meta, *tail],
+            [args.java, f"-Djava.io.tmpdir={tmp}", f"-Xmx{args.heap}", "-XX:+UseParallelGC", *args.tlc, "-metadir", meta, *tail],
             copy,
             args.timeout,
         )
@@ -86,6 +92,8 @@ def check(case, args):
         and all(mine[k] == theirs[k] for k in keys)
     )
     result = {"id": case["id"], "flags": flags, "anabasis": mine, "tlc": theirs, "agree": agree}
+    if mine["unsupported"]:
+        result["refused"] = [l[len(UNSUPPORTED):] for l in mine_text.splitlines() if l.startswith(UNSUPPORTED)]
     if not agree and not mine["unsupported"]:
         result["anabasis_tail"] = mine_text[-1500:]
         result["tlc_tail"] = out[-1500:]
@@ -134,6 +142,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--anabasis", required=True)
     ap.add_argument("--jar", required=True)
+    ap.add_argument("--classpath", action="append", default=[], help="what TLC also loads modules from, after its jar: the CommunityModules jar, the TLAPS library directory")
     ap.add_argument("--java", default="java")
     ap.add_argument("--heap", default="2g")
     ap.add_argument("--timeout", type=float, default=300)
@@ -148,6 +157,13 @@ def main():
     ap.add_argument("--only", action="append", default=[], help="keep the cases whose id contains this")
     args = ap.parse_args()
     args.anabasis = os.path.abspath(args.anabasis)
+    # TLC runs from a copy of the spec's directory
+    jar = os.path.abspath(args.jar)
+    if args.classpath:
+        path = os.pathsep.join([jar, *(os.path.abspath(c) for c in args.classpath)])
+        args.tlc = ["-cp", path, "tlc2.TLC"]
+    else:
+        args.tlc = ["-jar", jar]
 
     if args.examples:
         cases = examples(os.path.abspath(args.examples), args.max_runtime)

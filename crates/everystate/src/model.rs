@@ -48,7 +48,9 @@ pub struct Model {
     pub live_props: Vec<Pred>,
     pub symmetry: Option<Vec<HashMap<StrId, StrId>>>,
     pub view: Option<Pred>,
-    pub alias: Option<Pred>,
+    // anabasis: TLC 1.8.0 does not fail setup on an undefined ALIAS; it runs and prints each trace
+    // state with `_ALIASEvalError = "..."`.
+    pub alias: Option<Result<Pred, String>>,
     pub postconditions: Vec<PostCond>,
     pub check_deadlock: bool,
 }
@@ -519,8 +521,16 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
         Some(v) => Some(Pred { name: v.clone(), e: mk_app(v, get_def(v, "view")?), ctx: None }),
         None => None,
     };
+    // anabasis: TLC 1.8.0 keeps running on an undefined ALIAS and prints `_ALIASEvalError` on each
+    // trace state instead of exiting 151 during setup.
     let alias = match &cfg.alias {
-        Some(a) => Some(Pred { name: a.clone(), e: mk_app(a, get_def(a, "alias")?), ctx: None }),
+        Some(a) => Some(match get_def(a, "alias") {
+            Ok(sym) => Ok(Pred { name: a.clone(), e: mk_app(a, sym), ctx: None }),
+            Err(e) => match *e {
+                Fail::Tla(t) => Err(t.msg),
+                other => return Err(Box::new(other)),
+            },
+        }),
         None => None,
     };
     for n in &cfg.postconditions {
