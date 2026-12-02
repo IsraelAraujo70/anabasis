@@ -34,6 +34,45 @@ a change to a format's version is always listed here, under **Formats**.
 - The mutate report opens with `"mutate": 0`: a prototype's format, which
   may change without a version. No other format changed.
 
+### `anabasis tla` runs the TLAPS library, CommunityModules and `ALIAS` (#153)
+
+**Added**
+
+- `anabasis tla` runs specs that extend the TLAPS library (`TLAPS`,
+  `NaturalsInduction`, `WellFoundedInduction`, `FiniteSetTheorems`,
+  `SequenceTheorems`) and nine TLA+ CommunityModules modules (`Functions`,
+  `Folds`, `FiniteSetsExt`, `SequencesExt`, `UndirectedGraphs`, `Bitwise`,
+  `BagsExt`, `Relation`, `FunctionTheorems`), which the checker embeds from
+  tlapm 0678a13 and CommunityModules 202612012002. Of the operators the
+  checker replaces with native code, the 10 compared with TLC run; reaching
+  one of the other 38 is refused by name. On tlaplus/Examples, 132 of 149
+  models now give TLC's answer (was 101), 17 are refused, none differs
+  ([`docs/tla-parity.md`](docs/tla-parity.md)).
+- `ALIAS` runs, as on TLC 1.8.0, when it names a record written in the
+  spec.
+- Text after a module's closing `====` is no longer scanned (TLC ignores
+  it): a decimal in a note there refused the spec.
+
+**Changed**
+
+- `anabasis tla` refuses a module written inside another, and a spec named
+  like a standard module or a module the checker has native code for: the
+  checker did not load or run them as TLC does.
+- `anabasis tla` refuses four more things it gave a verdict on, each measured to
+  differ from TLC: a `VIEW` together with a `PROPERTY` (another
+  counterexample length), a theorem named in the configuration (TLC exits
+  151), a `TLCGet` or `TLCSet` in an indented definition written after an
+  invariant (it was read as part of the invariant; TLC fails to rebuild the
+  counterexample), and a file named like a standard module next to the spec
+  (TLC loads it, the checker does not).
+- `TLCGet("level")` is refused with its own reason: TLC 1.7.4 and TLC 1.8.0
+  give different levels.
+- The modules `CBOR` and `GraphViz` are refused also with a file of that
+  name next to the spec: TLC with the CommunityModules jar replaces their
+  operators with Java.
+- The checker goes on, as TLC 1.8.0, when the `ALIAS` of a configuration
+  names what the spec does not define, and prints `_ALIASEvalError` with
+  each state (it stopped with status 151).
 ### Cleanup before Stryker (#146)
 
 No behaviour changes: every IR, generated model, verdict, trace, state
