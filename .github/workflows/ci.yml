@@ -29,7 +29,7 @@ jobs:
           refs="$RUNNER_TEMP/tla-refs"
           .github/scripts/tla-parity-refs.sh "$refs"
           echo "ANABASIS_TLC_JAR=$refs/tla2tools.jar" >> "$GITHUB_ENV"
-          echo "ANABASIS_TLC_LIBRARY=$refs/tla2tools-1.8.0.jar:$refs/CommunityModules.jar:$refs/tlaps" >> "$GITHUB_ENV"
+          echo "ANABASIS_TLC_LIBRARY=$refs/library/tla2tools.jar:$refs/library/CommunityModules.jar:$refs/library/tlaps" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       # Includes the corpus oracle tests (every expected verdict points at real
