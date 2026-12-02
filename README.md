@@ -13,6 +13,22 @@ model checker on it. The answer is either "the promise holds" or "it breaks
 like this", with the sequence of steps pointing at TypeScript files and lines.
 TLA+ is an intermediate format; nobody has to read it.
 
+The model checker is written in Rust and lives in this repository. The
+project goes in four lines, in this order ([roadmap](docs/roadmap.md)):
+
+1. **TLA+ runtime** (v0.9): run hand-written specs (`.tla` + `.cfg`) on that
+   checker instead of TLC on the JVM.
+2. **Bug hunter** (v0.8, what `anabasis check` does today): built-in
+   concurrency promises checked on real code in pull requests, with no spec
+   to write.
+3. **Stryker for TLA+** (v0.10), after a cleanup: mutate real code and check
+   that the specs notice.
+4. **Spec creator** (long term): extract models precise enough to replace
+   hand-written specs.
+
+It is framework- and ORM-agnostic in direction, with no per-framework
+adapters planned; today it reads NestJS + Prisma + Postgres.
+
 ## The contract
 
 > **The generated model contains every behaviour the code can have.** It may
@@ -150,62 +166,27 @@ A false alarm or a pattern anabasis should understand is worth an
 
 ## Status
 
-v1 targets NestJS + Prisma + Postgres. It checks five built-in promises on every
-status enum ([definitions](corpus/README.md#the-promises)), and the promises
-you write about counters, balances and statuses in `anabasis.promises.ts`. The scope, stack,
-milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
+The latest release is 0.7.2 ([GitHub Releases](https://github.com/IsraelAraujo70/anabasis/releases)).
+`anabasis check` reads a NestJS + Prisma + Postgres backend and checks five
+built-in promises on every status enum
+([definitions](corpus/README.md#the-promises)), plus the promises you write
+about counters, balances and statuses in `anabasis.promises.ts`. Each answer
+comes from a TLA+ model of only the code that can affect the promise
+([how, and why it keeps the contract](docs/model.md)), run on the checker in
+[`crates/everystate`](crates/everystate); TLC agrees with it on every corpus
+model. `watch` and `check --changed` check again only what changed,
+`conform` checks recorded test runs against the model, and `--format sarif`
+puts violations in GitHub code scanning.
 
-- **M0, corpus**: done. Seven mini backends with planted bugs, their fixed
-  twins, expected verdicts, and scenarios that reproduce every bug on a real
-  Postgres. See [`corpus/`](corpus/README.md).
-- **M1, extraction**: done. `anabasis extract` turns a project into the
-  [IR](docs/ir.md): every entry point, with services and helpers inlined, down
-  to the status reads, writes and locks, plus what it could not follow. Each
-  corpus project has its IR written by hand, and the tests check the extractor
-  against all fourteen.
-- **M2, TLA+ and checking**: done. `anabasis check` builds a TLA+ model per
-  entity ([how, and why it keeps the contract](docs/model.md)), runs
-  everystate (built in) on it and reports each promise, with a counterexample per
-  violation in file:line steps. On the corpus it finds every planted bug where
-  `expected.toml` says, passes every fixed twin, and TLC agrees with it on
-  every model.
-- **M3, background**: done. `anabasis watch` checks again on every save,
-  and `anabasis check --changed` in CI, only the entities whose part of the
-  IR changed ([how](docs/model.md#checking-again-only-what-changed)). Each
-  corpus entity takes under half a second.
-- **M4, user promises and slicing**: done. Promises live in one typed
-  TypeScript file the project's `tsc` checks; each is checked on a model of
-  its own slice, with numbers as exact integers in a declared range, and the
-  report gives the slice's size. `cut(fn)` trades precision for size
-  ([how](docs/model.md#user-promises)).
-- **M5, trace conformance**: done. `anabasis init` also writes
-  `anabasis.trace.ts`, which records what an integration test makes the
-  database do; `anabasis conform` checks, with everystate's conformance check, that
-  every recorded run is a behaviour of the extracted models, and when one is
-  not, names the step, the statement's file:line and what the model allowed
-  there ([how, and what it cannot see](docs/model.md#trace-conformance)).
-  Every corpus scenario's trace conforms to its own twin's models in CI.
-- **v1.0, stable formats and SARIF**: done. Every JSON document carries its
-  format's version, with a written rule for when it goes up
-  ([`docs/formats.md`](docs/formats.md)) and a [`CHANGELOG.md`](CHANGELOG.md);
-  `check --format sarif` puts each violation on its TypeScript line in
-  GitHub code scanning, counterexample included.
-- **v1.0, distribution**: in review. Prebuilt binaries per platform on
-  GitHub Releases, `cargo install anabasis`, an npm package that brings the
-  binary, and a GitHub Action
-  ([what ends it](docs/roadmap.md#distribution-and-the-action-15-16-17)).
-  Nothing is published yet.
-- **v0.6, first contact with real code**: in review. On four public NestJS +
-  Prisma backends ([the field report](docs/field-report.md)) extraction
-  takes under 0.1 s, but no entity's check finishes in 120 s: 93% of the
-  processes in the slices are code the extractor does not follow (havoc).
-  A diagnostic without those processes finds real bugs at 39 writes (mostly
-  check-then-act races); 27.8% of the writes it flags are false alarms, one
-  of them made by the abstraction, the rest code doing on purpose (or
-  harmlessly) what a built-in promise forbids. What to fix first is in the
-  report's issues.
+On four public backends ([the field report](docs/field-report.md)) the
+checks did not finish within their budget at first; the work since then
+(v1.x and v0.8 in the [roadmap](docs/roadmap.md#shipped)) is about real
+code: patterns the extractor did not follow, and models too large to check.
 
-What comes after is in [`docs/roadmap.md`](docs/roadmap.md).
+Next: running hand-written TLA+ specs on the same checker (v0.9), and
+finding bugs on real code with no framework adapter (v0.8). What is in
+flight and what shipped is in [`docs/roadmap.md`](docs/roadmap.md); the
+scope, stack, risks and decisions in [`docs/plan.md`](docs/plan.md).
 
 ## Install
 
@@ -383,7 +364,7 @@ action.yml        the GitHub Action
 corpus/           the acceptance corpus (TypeScript, pnpm workspace)
 examples/         the sample backend the quickstart runs on
 docs/plan.md      scope, stack, milestones, risks, decisions
-docs/roadmap.md   the phases after M4, in order, with what ends each one
+docs/roadmap.md   the four product lines, what is in flight, and what shipped
 docs/field-report.md  anabasis on four public backends, every finding triaged (docs/field-test/ reruns it)
 docs/ir.md        the intermediate representation
 docs/formats.md   the output formats, their versions, and the SARIF mapping
