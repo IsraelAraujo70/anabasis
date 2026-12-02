@@ -283,14 +283,14 @@ the reports and holds every one to the invariants of a report):
 
 | Operator | Mutants | Killed | Survived | Not covered | Not modeled |
 |---|---|---|---|---|---|
-| `drop-status-guard` | 97 | 94 | 2 | 1 | 0 |
+| `drop-status-guard` | 97 | 93 | 2 | 1 | 1 |
 | `relax-conditional-update` | 20 | 13 | 1 | 6 | 0 |
 | `drop-row-lock` | 22 | 22 | 0 | 0 | 0 |
 | `unwrap-transaction` | 36 | 6 | 10 | 1 | 19 |
-| **all** | **175** | **135** | **13** | **8** | **19** |
+| **all** | **175** | **134** | **13** | **8** | **20** |
 
-No mutant is invalid and none is unknown. The score is 86.5% (135 of 156),
-and 91.2% of the covered ones (135 of 148). The fixed twins have no finding
+No mutant is invalid and none is unknown. The score is 86.5% (134 of 155),
+and 91.2% of the covered ones (134 of 147). The fixed twins have no finding
 of their own, so every kill is a finding the mutation made.
 
 The 13 survivors, each read by hand:
@@ -330,16 +330,19 @@ running. That is a gap, in the promise (it speaks of the count, not of the
 jobs) and in the model, which does not read the foreign key; in `34` the
 same removal only accepts the wrong queue in the request.
 
-The 19 not modeled are all `unwrap-transaction`. In 15 the transaction
+Of the 20 not modeled, 19 are `unwrap-transaction`. In 15 the transaction
 took a `FOR UPDATE` or an advisory lock; on the plain client that lock is
 released when its statement ends, and the extractor lists it as not
 covered (it leaves the lock out, which is what the database does, so these
 could be given a verdict: [Next](#next)). In the other four the mutated
 `$transaction` is the one inside a wrapper (`runInTx` of `25`, the client
 subclass of `98`, `121` and `125`), which the extractor then no longer
-reads as a transaction.
+reads as a transaction. The twentieth is a status guard dropped in
+`39-payment-honest-provider`, whose only new finding sits at a write whose
+value the extractor does not follow: the missing guard is real there, but
+a finding at such code is not taken for a kill.
 
-**What the built-in promises give for free.** 17 of the 135 kills (16
+**What the built-in promises give for free.** 16 of the 134 kills (15
 `drop-status-guard`, one `drop-row-lock`) are noticed by
 `transition-is-guarded` alone, which looks at each write for a guard and
 so sees a dropped guard by construction. The other 118 are noticed by at
@@ -349,12 +352,12 @@ the project wrote. A team reads `noticed by` to see which of its own
 promises earn the score.
 
 **A project that already has findings.** The same run on the 46 buggy
-twins, which have 174 findings between them: 138 mutants, 97 killed, every
-one by a finding its twin does not have, 22 survived, 9 not covered, 9 not
+twins, which have 174 findings between them: 138 mutants, 96 killed, every
+one by a finding its twin does not have, 22 survived, 9 not covered, 10 not
 modeled, 1 unknown. The unknown one is a checker error on the mutant, which
 is a bug of `check` this run found ([#163][#163]), reported as no verdict.
 
-The run took about 15 s for the 175 mutants of the fixed twins on a Cloud
+The run took about 18 s for the 175 mutants of the fixed twins on a Cloud
 Run job with 8 vCPUs (one run, a ballpark: the corpus projects are small,
 and this says nothing of a real backend).
 
