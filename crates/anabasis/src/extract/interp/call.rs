@@ -16,7 +16,7 @@ use super::super::{BindId, BindKind, Extractor, Frame};
 use super::bind::{forget_random, path_value, value_contains};
 use super::compare::predicate_states;
 use super::member::class_method;
-use super::{prop_name, strip_parens};
+use super::{chain_opaque, prop_name, strip_parens};
 use crate::ir::Isolation;
 
 impl<'p, 'a> Extractor<'p, 'a> {
@@ -254,14 +254,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let args = self.capture(|x| {
                     x.eval_args(&call.arguments);
                 });
-                if !args.is_empty() {
-                    self.emit(IOp::If {
-                        cond: ICond::Opaque,
-                        site: site.clone(),
-                        then: args,
-                        otherwise: Vec::new(),
-                    });
-                }
+                self.emit_branch(ICond::Opaque, site.clone(), args);
                 self.emit(IOp::Throw { site });
                 Value::Unknown
             }
@@ -447,16 +440,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             values.push(value);
         }
         if branches.iter().any(|b| !b.is_empty()) {
-            let mut acc = branches.pop().unwrap_or_default();
-            while let Some(then) = branches.pop() {
-                acc = vec![IOp::If {
-                    cond: ICond::Opaque,
-                    site: site.clone(),
-                    then,
-                    otherwise: acc,
-                }];
-            }
-            self.block.extend(acc);
+            self.block.extend(chain_opaque(&site, branches));
         }
         let mut values = values.into_iter();
         let first = values.next().unwrap_or(Value::Unknown);

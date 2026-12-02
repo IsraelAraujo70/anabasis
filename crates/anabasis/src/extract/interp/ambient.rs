@@ -10,11 +10,11 @@ use oxc_ast::ast::{
 use oxc_semantic::SymbolId;
 use oxc_span::{GetSpan, Span};
 
-use super::super::ops::{self, ICond, IOp};
+use super::super::ops::{self, IOp};
 use super::super::value::{Func, FuncKind, Handle, Value};
 use super::super::{BindKind, Extractor};
 use super::call::func_params;
-use super::{key_name, prop_name, strip_parens};
+use super::{chain_opaque, key_name, prop_name, strip_parens};
 use crate::ir::Isolation;
 use crate::project::{Export, FileId, ImportName};
 
@@ -563,19 +563,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         // A hook may be queued under a condition or in a loop, so each runs
         // any number of times, in any order: one loop over the alternatives.
-        let mut hooks: Vec<Vec<IOp>> = hooks.into_iter().filter(|h| !h.is_empty()).collect();
-        let Some(mut body) = hooks.pop() else {
+        let hooks: Vec<Vec<IOp>> = hooks.into_iter().filter(|h| !h.is_empty()).collect();
+        if hooks.is_empty() {
             return;
-        };
-        let site = self.site(call.span);
-        while let Some(then) = hooks.pop() {
-            body = vec![IOp::If {
-                cond: ICond::Opaque,
-                site: site.clone(),
-                then,
-                otherwise: body,
-            }];
         }
+        let site = self.site(call.span);
+        let body = chain_opaque(&site, hooks);
         let bind = self.new_bind(BindKind::Element, None, Some("hook".to_owned()), None);
         self.clock += 1;
         self.emit(IOp::ForEach {

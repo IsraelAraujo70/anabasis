@@ -292,15 +292,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             x.exec_block(&handler.body.body);
         });
-        if !then.is_empty() {
-            let site = self.site(handler.span);
-            self.emit(IOp::If {
-                cond: ICond::Opaque,
-                site,
-                then,
-                otherwise: Vec::new(),
-            });
-        }
+        let site = self.site(handler.span);
+        self.emit_branch(ICond::Opaque, site, then);
         if let Some(f) = &t.finalizer {
             self.exec_block(&f.body);
         }

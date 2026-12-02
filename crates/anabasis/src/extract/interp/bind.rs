@@ -114,15 +114,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             maybe => {
                 let mut taken = Value::Unknown;
                 let ops = self.capture(|x| taken = x.eval(default));
-                if !ops.is_empty() {
-                    let site = self.site(default.span());
-                    self.emit(IOp::If {
-                        cond: ICond::Opaque,
-                        site,
-                        then: ops,
-                        otherwise: Vec::new(),
-                    });
-                }
+                let site = self.site(default.span());
+                self.emit_branch(ICond::Opaque, site, ops);
                 // A missing key is either the default or not `undefined`, and
                 // so is a value that may be a database handle; an input or an
                 // unknown value already stands for any other value.
@@ -163,12 +156,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     pub(super) fn missing_may_throw(&mut self, object: &Value<'a>, span: Span) {
         if matches!(object, Value::Missing) {
             let site = self.site(span);
-            self.emit(IOp::If {
-                cond: ICond::Opaque,
-                site: site.clone(),
-                then: vec![IOp::Throw { site }],
-                otherwise: Vec::new(),
-            });
+            self.emit_branch(ICond::Opaque, site.clone(), vec![IOp::Throw { site }]);
         }
     }
     /// Masks `value` as unknown, keeping it as `Reaching` if it may reach the database.

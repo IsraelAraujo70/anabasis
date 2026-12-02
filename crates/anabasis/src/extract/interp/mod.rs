@@ -22,7 +22,7 @@ use oxc_ast::ast::{
 };
 use oxc_span::GetSpan;
 
-use super::ops::{self, IOp};
+use super::ops::{self, ICond, IOp};
 use super::value::{ClassRef, Value};
 use super::{BreakKind, Breakable, Extractor, escape, lookup, summary, taint, value};
 use bind::name_hint;
@@ -56,6 +56,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
         f(self);
         self.settled = settled;
         std::mem::replace(&mut self.block, saved)
+    }
+    /// Emits a one-armed `IOp::If` when `then` is non-empty.
+    pub(super) fn emit_branch(&mut self, cond: ICond, site: ops::Site, then: Vec<IOp>) {
+        if !then.is_empty() {
+            self.emit(IOp::If {
+                cond,
+                site,
+                then,
+                otherwise: Vec::new(),
+            });
+        }
     }
     pub(super) fn exec(&mut self, stmt: &'a Statement<'a>) {
         match stmt {
@@ -224,6 +235,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.bind_pattern(&d.id, value);
         }
     }
+}
+
+/// Folds alternative branches into nested opaque `IOp::If` operations.
+pub(super) fn chain_opaque(site: &ops::Site, mut branches: Vec<Vec<IOp>>) -> Vec<IOp> {
+    let mut acc = branches.pop().unwrap_or_default();
+    while let Some(then) = branches.pop() {
+        acc = vec![IOp::If {
+            cond: ICond::Opaque,
+            site: site.clone(),
+            then,
+            otherwise: acc,
+        }];
+    }
+    acc
 }
 
 pub(crate) fn strip_parens<'b, 'a>(e: &'b Expression<'a>) -> &'b Expression<'a> {

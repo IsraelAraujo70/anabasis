@@ -145,17 +145,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 if a.operator.is_logical() {
                     // `x ??= await f()`: f may or may not run.
-                    let mut value = Value::Unknown;
-                    let then = self.capture(|x| value = x.eval(&a.right));
-                    if !then.is_empty() {
-                        let site = self.site(a.span);
-                        self.emit(IOp::If {
-                            cond: ICond::Opaque,
-                            site,
-                            then,
-                            otherwise: Vec::new(),
-                        });
-                    }
+                    let then = self.capture(|x| {
+                        x.eval(&a.right);
+                    });
+                    let site = self.site(a.span);
+                    self.emit_branch(ICond::Opaque, site, then);
                     return Value::Unknown;
                 }
                 self.eval(&a.right)
@@ -389,28 +383,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let site = self.site(l.span);
         match l.operator {
             LogicalOperator::And => {
-                if !ops.is_empty() {
-                    self.emit(IOp::If {
-                        cond: lc.clone(),
-                        site,
-                        then: ops,
-                        otherwise: Vec::new(),
-                    });
-                }
+                self.emit_branch(lc.clone(), site, ops);
                 if let Some(reaching) = reaching {
                     return reaching;
                 }
                 Value::Cond(ICond::And(vec![lc, rc]))
             }
             LogicalOperator::Or => {
-                if !ops.is_empty() {
-                    self.emit(IOp::If {
-                        cond: lc.clone().not(),
-                        site,
-                        then: ops,
-                        otherwise: Vec::new(),
-                    });
-                }
+                self.emit_branch(lc.clone().not(), site, ops);
                 if let Some(chosen) = chosen {
                     return chosen;
                 }
@@ -420,14 +400,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Cond(ICond::Or(vec![lc, rc]))
             }
             LogicalOperator::Coalesce => {
-                if !ops.is_empty() {
-                    self.emit(IOp::If {
-                        cond: ICond::Opaque,
-                        site,
-                        then: ops,
-                        otherwise: Vec::new(),
-                    });
-                }
+                self.emit_branch(ICond::Opaque, site, ops);
                 match left {
                     Value::Null | Value::Undefined => right,
                     // `paid._sum.amount ?? 0`: the sum, 0 over no rows, as
