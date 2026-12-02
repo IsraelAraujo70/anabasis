@@ -84,11 +84,11 @@ impl<'m> ProcCompiler<'m> {
         })
     }
 
-    fn vals_list(&self, vals: &Vals) -> Vec<String> {
+    fn vals_list(vals: &Vals, states: &[String]) -> Vec<String> {
         match vals {
             Vals::One(s) => vec![s.clone()],
             Vals::Set(v) => v.clone(),
-            Vals::Any | Vals::Keep => self.states.to_vec(),
+            Vals::Any | Vals::Keep => states.to_vec(),
         }
     }
 
@@ -101,24 +101,6 @@ impl<'m> ProcCompiler<'m> {
             }
             Class::Picked { .. } | Class::Element { .. } | Class::Parent { .. } => false,
         }
-    }
-
-    /// The `set_later` field a class finds its row by, if any.
-    fn set_later_of(&self, class: &Class) -> Option<usize> {
-        match class {
-            Class::Param { field, .. } | Class::LoopParam { field, .. } => {
-                self.mode.set_later.iter().position(|f| f == field)
-            }
-            Class::Picked { .. } | Class::Element { .. } | Class::Parent { .. } => None,
-        }
-    }
-
-    /// The value of a label of enum `field`: its index.
-    fn label(&self, field: Option<&str>, label: &str) -> NExpr {
-        field
-            .and_then(|f| self.mode.enums.get(f))
-            .and_then(|values| values.iter().position(|v| v == label))
-            .map_or(NExpr::Any, |i| NExpr::Lit(i as i64))
     }
 
     /// The tracked field a value names, when it is a field of a read
@@ -189,7 +171,10 @@ impl<'m> ProcCompiler<'m> {
     /// its index).
     fn nexpr_of(&mut self, val: &Val, field: Option<&str>, assign: &Assign) -> NExpr {
         match val {
-            Val::Label { label } => self.label(field, label),
+            Val::Label { label } => field
+                .and_then(|f| self.mode.enums.get(f))
+                .and_then(|values| values.iter().position(|v| v == label))
+                .map_or(NExpr::Any, |i| NExpr::Lit(i as i64)),
             other => self.nexpr(other, assign),
         }
     }
@@ -351,14 +336,18 @@ impl<'m> ProcCompiler<'m> {
                 Some(p) if outcomes.iter().flatten().any(|o| !p.outcomes.contains(o)) => {
                     PCond::Opaque
                 }
-                Some(_) => PCond::Outcome {
-                    field: self.heard_field(value),
-                    negated: *negated,
-                    values: outcomes
-                        .iter()
-                        .map(|o| o.clone().unwrap_or_else(|| NOTHING.into()))
-                        .collect(),
-                },
+                Some(_) => {
+                    let field = outcome_field(value);
+                    self.heard.insert(value.into(), field.clone());
+                    PCond::Outcome {
+                        field,
+                        negated: *negated,
+                        values: outcomes
+                            .iter()
+                            .map(|o| o.clone().unwrap_or_else(|| NOTHING.into()))
+                            .collect(),
+                    }
+                }
                 // A value no declared provider says: both branches.
                 None => PCond::Opaque,
             },
@@ -453,7 +442,12 @@ impl<'m> ProcCompiler<'m> {
                     _ => {}
                 }
             }
-            stmt.needs_set = self.set_later_of(class);
+            stmt.needs_set = match class {
+                Class::Param { field, .. } | Class::LoopParam { field, .. } => {
+                    self.mode.set_later.iter().position(|f| f == field)
+                }
+                Class::Picked { .. } | Class::Element { .. } | Class::Parent { .. } => None,
+            };
         }
         let maybe = |cond: PCond| {
             vec![SNode::If {
@@ -627,11 +621,7 @@ impl<'m> ProcCompiler<'m> {
                     let bulk = *row == Row::All;
                     let field = bind.as_ref().filter(|_| !bulk).map(|b| bind_field(b));
                     if let Some(field) = &field {
-                        let mut domain = match &to {
-                            Vals::One(s) => vec![s.clone()],
-                            Vals::Set(v) => v.clone(),
-                            Vals::Any | Vals::Keep => p.states.clone(),
-                        };
+                        let mut domain = Self::vals_list(&to, &p.states);
                         domain.push(NO_ROW.into());
                         self.domains.insert(field.clone(), domain);
                     }
@@ -927,7 +917,7 @@ impl<'m> ProcCompiler<'m> {
                     let rewritten = mode.rewritten.contains(at);
                     let field = bind.as_ref().map(|b| bind_field(b));
                     if let Some(field) = &field {
-                        let mut domain = self.vals_list(&to);
+                        let mut domain = Self::vals_list(&to, self.states);
                         domain.push(if bulk || rewritten { UNKNOWN } else { NO_ROW }.into());
                         self.domains.insert(field.clone(), domain);
                     }

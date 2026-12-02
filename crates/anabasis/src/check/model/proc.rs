@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use super::compile::Shared;
-use super::names::{bind_field, input_field, key_label, listed_field, outcome_field, related_bind};
+use super::names::{bind_field, input_field, key_label, listed_field, related_bind};
 use super::summaries::walk_ops;
 use super::units::Unit;
 use super::{Counter, Heard, LeaseModel, Micro, NOTHING, OTHER_OUTCOME, PCond, ParentModel, Stmt};
@@ -355,14 +355,6 @@ impl<'m> ProcCompiler<'m> {
         self.mode.providers.iter().copied().find(|p| p.name == name)
     }
 
-    /// Every value a provider's word can be when nothing is trusted.
-    fn any_word(provider: &Provider) -> Vec<String> {
-        let mut values = provider.outcomes.clone();
-        values.push(NOTHING.into());
-        values.push(OTHER_OUTCOME.into());
-        values
-    }
-
     /// The provider whose answer or callback outcome `value` is, if any.
     pub(super) fn word_of(&self, value: &str) -> Option<&'m Provider> {
         if let Some(cb) = self.callback
@@ -374,13 +366,6 @@ impl<'m> ProcCompiler<'m> {
             BindKind::Answer { provider, .. } => self.provider(provider),
             _ => None,
         })
-    }
-
-    /// The field holding what a provider said, by the value's name.
-    pub(super) fn heard_field(&mut self, value: &str) -> String {
-        let field = outcome_field(value);
-        self.heard.insert(value.into(), field.clone());
-        field
     }
 
     /// Where the word in `field` comes from under `assign`: honest about
@@ -407,9 +392,10 @@ impl<'m> ProcCompiler<'m> {
                 }
             }
         } else {
-            Heard::Any {
-                values: Self::any_word(provider),
-            }
+            let mut values = provider.outcomes.clone();
+            values.push(NOTHING.into());
+            values.push(OTHER_OUTCOME.into());
+            Heard::Any { values }
         }
     }
 
