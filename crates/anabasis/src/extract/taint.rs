@@ -40,8 +40,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let f = f.clone();
                 self.func_reaches_db(&f) || f.bound.iter().any(|v| self.value_reaches_db(v))
             }
-            // Its static methods, or what `new` builds from it.
-            Value::Class(c) => self.class_reaches_db(*c, *c, false),
             // Code that gets the queue may queue anything on it, which runs
             // after the commit: the queue is lost (`ambient_wrapper_call`).
             Value::AfterCommit(tx) => {
@@ -277,7 +275,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Whether `class`, as the declaring class of an instance of `into`
     /// (itself or a subclass), reaches the database: its dependencies are
     /// those the container gives `into`.
-    fn class_reaches_db(
+    pub(crate) fn class_reaches_db(
         &mut self,
         class: ClassRef<'a>,
         into: ClassRef<'a>,

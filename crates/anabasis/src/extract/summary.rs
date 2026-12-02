@@ -83,7 +83,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
     ) -> Option<Summary> {
         let key = summary_key(func)?;
         for arg in args {
-            if self.value_reaches_db(arg) {
+            // A class handed in: its static methods, or what `new` builds.
+            let class = match arg {
+                Value::Class(c) => self.class_reaches_db(*c, *c, false),
+                _ => false,
+            };
+            if class || self.value_reaches_db(arg) {
                 return None;
             }
         }
