@@ -109,10 +109,14 @@ in the spec.
   gives the score and every mutant no promise noticed. Proven on the
   corpus twins, where each buggy twin is a mutant made by hand
   ([the numbers](stryker.md#on-the-corpus-twins)).
-- Left open: scoring a hand-written `.tla` spec, which needs the extracted
-  model checked against it ([#25][#25]); a type check per mutant; the next
-  operators (a status test in an `if`, a transaction opened by a wrapper, a
-  write moved after the commit, a lock key changed).
+- Left open ([#165][#165]): scoring a hand-written `.tla` spec, which
+  needs the extracted model checked against it ([#25][#25]); a type check
+  per mutant; the next operators (a status test in an `if`, a transaction
+  opened by a wrapper, a write moved after the commit, a lock key changed);
+  a verdict for a mutant whose lock is merely outside a transaction
+  ([#164][#164]).
+- Found by its survivors: `check` passes a write skew when the row that
+  serializes it is touched outside a transaction ([#162][#162]).
 
 ## 4. Spec creator (long term)
 
@@ -330,3 +334,6 @@ request.
 [#146]: https://github.com/IsraelAraujo70/anabasis/issues/146
 [#147]: https://github.com/IsraelAraujo70/anabasis/issues/147
 [#150]: https://github.com/IsraelAraujo70/anabasis/issues/150
+[#162]: https://github.com/IsraelAraujo70/anabasis/issues/162
+[#164]: https://github.com/IsraelAraujo70/anabasis/issues/164
+[#165]: https://github.com/IsraelAraujo70/anabasis/issues/165

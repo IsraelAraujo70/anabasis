@@ -305,6 +305,28 @@ fn same_race_41_payment_failed_refunded_unwrap_transaction_killed() {
     assert_eq!(got, expected);
 }
 
+/// A survivor that is a real bug: without its transaction the claim's stamp
+/// of the queue holds nothing, and `check` still passes (#162). When that
+/// false pass is fixed this mutant is killed, and this test says so.
+#[test]
+fn unwrapped_claim_of_34_survives_until_the_false_pass_of_162_is_fixed() {
+    let fixed = case_twin("34-job-claim-parent-filter", "fixed");
+    let report = mutate::mutate_project(&fixed, &Options::default())
+        .unwrap_or_else(|e| panic!("mutate_project: {e:?}"));
+    let outcome = report
+        .mutants
+        .iter()
+        .find(|o| o.id == "unwrap-transaction@src/jobs/jobs.service.ts:52:12")
+        .unwrap_or_else(|| panic!("the unwrap of `claim` is a mutant: {:#?}", report.mutants));
+    assert_eq!(outcome.status, Status::Survived, "{outcome:#?}");
+    assert!(
+        outcome
+            .covered_by
+            .contains(&"Job: no-job-runs-in-a-paused-queue".to_owned()),
+        "{outcome:#?}"
+    );
+}
+
 #[test]
 fn same_race_09_wallet_close_deposit_relax_balance_zero_killed() {
     let fixed = case_twin("09-wallet-close-deposit", "fixed");

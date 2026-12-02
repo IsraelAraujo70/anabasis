@@ -158,24 +158,39 @@ survivor is not equivalent to the original. Each survivor needs a look.
 
 ```text
 $ anabasis mutate corpus/cases/09-wallet-close-deposit/fixed
-Mutants: 5 (4 killed, 1 survived, 0 not covered; no verdict: 0 not modeled, 0 invalid, 0 unknown)
-Score: 80.0% (4 of 5); of the covered ones 80.0% (4 of 5)
+Mutants: 6 (4 killed, 2 survived, 0 not covered; no verdict: 0 not modeled, 0 invalid, 0 unknown)
+Score: 66.7% (4 of 6); of the covered ones 66.7% (4 of 6)
 
 Survived: every promise still holds with the mutation in place
-  src/wallets/wallets.service.ts:33:44  relax-conditional-update
-    removes `balance: { gte: amount }` from the `where` of wallet.updateMany
-    checked on: Wallet, Wallet: balance-never-negative
+  src/wallets/wallets.service.ts:32:20  drop-status-guard
+    removes `status: WalletStatus.ACTIVE` from the `where` of wallet.updateMany
+    checked on: Wallet, Wallet: balance-never-negative, Wallet: closed-wallet-is-empty
+  src/wallets/wallets.service.ts:43:12  unwrap-transaction
+    runs the callback of this.prisma.$transaction on the plain client
+    checked on: Wallet, Wallet: closed-wallet-is-empty
 
 Killed
-  src/wallets/wallets.service.ts:54:50  relax-conditional-update
+  src/wallets/wallets.service.ts:18:20  drop-status-guard
+    removes `status: WalletStatus.ACTIVE` from the `where` of wallet.updateMany
+    noticed by: closed-wallet-is-empty (Wallet)
+  src/wallets/wallets.service.ts:32:49  relax-conditional-update
+    removes `balance: { gte: amount }` from the `where` of wallet.updateMany
+    noticed by: balance-never-negative (Wallet)
+  src/wallets/wallets.service.ts:54:22  drop-status-guard
+    removes `status: WalletStatus.ACTIVE` from the `where` of wallet.updateMany
+    noticed by: transition-is-guarded (Wallet)
+  src/wallets/wallets.service.ts:54:51  relax-conditional-update
     removes `balance: 0` from the `where` of wallet.updateMany
     noticed by: closed-wallet-is-empty (Wallet)
 ```
 
-(The numbers above show the shape; the measured ones are
-[below](#on-the-corpus-twins).) Sections come in this order, each only
-when it has a mutant: Survived, Not covered, Not modeled, Invalid,
-Unknown, Killed. Every mutant is in exactly one.
+Sections come in this order, each only when it has a mutant: Survived, Not
+covered, Not modeled, Invalid, Unknown, Killed. Every mutant is in exactly
+one; a mutant with no verdict has a `why:` line, and notes come last. Both
+survivors here make no difference: a withdrawal of a positive amount never
+matches a closed wallet, which is empty, and `close` is one read and one
+conditional write, which no transaction makes safer
+([the others](#on-the-corpus-twins)).
 
 `--format json`:
 
@@ -184,20 +199,22 @@ Unknown, Killed. Every mutant is in exactly one.
   "mutate": 0,
   "checker": "everystate",
   "score": {
-    "mutants": 5, "killed": 4, "survived": 1, "not_covered": 0,
+    "mutants": 6, "killed": 4, "survived": 2, "not_covered": 0,
     "not_modeled": 0, "invalid": 0, "unknown": 0,
-    "score": 0.8, "covered_score": 0.8
+    "score": 0.6666666666666666, "covered_score": 0.6666666666666666
   },
   "original": { "findings": 0, "too_large": [] },
   "mutants": [
     {
-      "id": "relax-conditional-update@src/wallets/wallets.service.ts:54:50",
+      "id": "relax-conditional-update@src/wallets/wallets.service.ts:54:51",
       "operator": "relax-conditional-update",
-      "at": { "file": "src/wallets/wallets.service.ts", "line": 54, "column": 50 },
+      "at": "src/wallets/wallets.service.ts:54:51",
       "what": "removes `balance: 0` from the `where` of wallet.updateMany",
       "status": "killed",
       "covered_by": ["Wallet", "Wallet: closed-wallet-is-empty"],
-      "killed_by": [{ "promise": "promise/closed-wallet-is-empty", "entity": "Wallet", "file": "src/wallets/wallets.service.ts", "function": "WalletsService.close" }]
+      "killed_by": [
+        { "promise": "promise/closed-wallet-is-empty", "entity": "Wallet", "file": "src/wallets/wallets.service.ts", "function": "WalletsService.close" }
+      ]
     }
   ],
   "notes": []
@@ -221,7 +238,100 @@ breaks in `expected.toml`. That is the ground truth of the prototype:
 fixed twins the operators make the buggy twin's change and the promises
 kill it.
 
-<!-- corpus:results -->
+**The buggy twin is generated and killed.** Where the planted bug is one
+of the four operators, the operator makes it on the fixed twin, and the
+mutant is killed by the buggy twin's findings:
+
+| Twin | Operator | The mutant against the buggy twin | Killed by |
+|---|---|---|---|
+| `20-order-cas-webhook`, `124-payment-logged-cas` | `drop-status-guard` | the same text, comments and spaces aside | exactly the findings `check` gives on the buggy twin |
+| `33-job-queue-paused`, `34-job-claim-parent-filter` | `relax-conditional-update` | the same text | exactly the buggy twin's findings |
+| `31-transfer-lock-parent` | `drop-row-lock` | the same text | exactly the buggy twin's findings |
+| `02-order-ship-cancel`, `22-order-uuidv7` | `drop-row-lock` | the twin drops two locks: the two mutants together are its text | each by part of the buggy twin's findings, the two by all of them |
+| `41-payment-failed-refunded` | `unwrap-transaction` | the same two autocommit writes, written otherwise | the same promises as the buggy twin (`failed-payment-is-refunded`) |
+| `09-wallet-close-deposit`, `08-stock-oversell` | `relax-conditional-update` | the same race (the twin also drops the status and the `count` test) | the user promise the twin breaks |
+
+**A weak spec scores lower.** On `09-wallet-close-deposit`, the mutant that
+removes `balance: 0` from `close` is killed by `closed-wallet-is-empty`;
+with that promise deleted it survives, checked on two models that still
+pass; with no promises file it is not covered, since no model reads the
+balance any more.
+
+**Every mutant of every fixed twin.** The 46 fixed twins, each checked with
+its own `anabasis.toml`, release build, built-in checker
+(the run is the pull request's evidence; `tests/mutate.rs` pins two of
+the reports and holds every one to the invariants of a report):
+
+| Operator | Mutants | Killed | Survived | Not covered | Not modeled |
+|---|---|---|---|---|---|
+| `drop-status-guard` | 97 | 94 | 2 | 1 | 0 |
+| `relax-conditional-update` | 20 | 13 | 1 | 6 | 0 |
+| `drop-row-lock` | 22 | 22 | 0 | 0 | 0 |
+| `unwrap-transaction` | 36 | 6 | 10 | 1 | 19 |
+| **all** | **175** | **135** | **13** | **8** | **19** |
+
+No mutant is invalid and none is unknown. The score is 86.5% (135 of 156),
+and 91.2% of the covered ones (135 of 148). The fixed twins have no finding
+of their own, so every kill is a finding the mutation made.
+
+The 13 survivors, each read by hand:
+
+- **Nine are gaps in the promises.** Eight are a transaction unwrapped
+  whose second write is to a table no promise is about, so that a run
+  dying between the two commits leaves what no promise forbids: the ledger
+  entry of a deposit (`27`), the debit entry and the reversal of a payment
+  (`29`, twice: its promises say "at most one reversal", never "a failed
+  payment has one"), the running count of a queue (`33`), the dependent
+  steps of a finished step (`36`), the outbox message of a paid order and
+  the shipment of a processed message (`37`, twice), the shipment of a
+  shipped order (`99`). `41-payment-failed-refunded` has the promise the
+  others lack, and its mutant is killed. The ninth is `40-job-lease`: a
+  takeover that no longer asks for a RUNNING job, on a write that changes
+  no status, where no promise says a finished job is not leased again.
+- **Three make no difference**, and the model agrees with the code: the
+  two of `09` above, and `24-ledger-entry-type`, where the `type` removed
+  from the `where` is never written after the row is created.
+- **One is a false pass of `check`**, which this run found
+  ([#162][#162]): `34-job-claim-parent-filter`. Without the transaction,
+  the write that stamps the queue lets go of the queue's row when its
+  statement ends, and a pause can commit between it and the claim. The
+  model takes that write as a row lock and keeps the lock outside a
+  transaction, so the promise still holds there. The survivor is real: the
+  mutant is a bug, and nothing notices it.
+
+The 8 not covered: six conditions on a date or a foreign key that no
+promise names (`04`, `06`, `07` twice, and the `queueId` next to a unique
+`id` in `33` and `34`, which makes no difference), and in `07` a status
+guard and a transaction around a write that changes only the period's end,
+a field no promise names, so the write is in no model.
+
+The 19 not modeled are all `unwrap-transaction`. In 15 the transaction
+took a `FOR UPDATE` or an advisory lock; on the plain client that lock is
+released when its statement ends, and the extractor lists it as not
+covered (it leaves the lock out, which is what the database does, so these
+could be given a verdict: [Next](#next)). In the other four the mutated
+`$transaction` is the one inside a wrapper (`runInTx` of `25`, the client
+subclass of `98`, `121` and `125`), which the extractor then no longer
+reads as a transaction.
+
+**What the built-in promises give for free.** 17 of the 135 kills (16
+`drop-status-guard`, one `drop-row-lock`) are noticed by
+`transition-is-guarded` alone, which looks at each write for a guard and
+so sees a dropped guard by construction. The other 118 are noticed by at
+least one more promise: 92 mutants by `terminal-is-final`, 34 by
+`no-stale-transition`, 4 by `follows-transition-table`, 40 by a promise
+the project wrote. A team reads `noticed by` to see which of its own
+promises earn the score.
+
+**A project that already has findings.** The same run on the 46 buggy
+twins, which have 174 findings between them: 138 mutants, 97 killed, every
+one by a finding its twin does not have, 22 survived, 9 not covered, 9 not
+modeled, 1 unknown. The unknown one is a checker error on the mutant, which
+is a bug of `check` this run found ([#163][#163]), reported as no verdict.
+
+The run took about 15 s for the 175 mutants of the fixed twins on a Cloud
+Run job with 8 vCPUs (one run, a ballpark: the corpus projects are small,
+and this says nothing of a real backend).
 
 ## Next
 
@@ -231,13 +341,23 @@ kill it.
   test runs and check them against the spec, as `conform` does against the
   extracted model. The first needs no test to reach the race, and is the
   one this line goes for.
+- **Locks on the plain client.** A lock taken outside a transaction is
+  left out of the model and listed as not covered; `mutate` then gives the
+  mutant no verdict, though the model is exact there. Telling the entries
+  that leave something out exactly from the ones that mean "anything may
+  happen" would give 15 of the corpus's 19 not-modeled mutants a verdict
+  ([#164][#164]).
 - **A type check per mutant**, by the project's own `tsc`, for the
   operators that cannot keep types by construction.
 - **The next operators**, in the order above, each with the corpus twin it
-  reproduces.
+  reproduces ([#165][#165] tracks what is left open).
 - **Cost.** A mutant reads the whole project again; only the models it
   changed are checked. A file-level cache of the parse is the first thing
   to add when a real project makes it slow.
 
 [#25]: https://github.com/IsraelAraujo70/anabasis/issues/25
 [#147]: https://github.com/IsraelAraujo70/anabasis/issues/147
+[#162]: https://github.com/IsraelAraujo70/anabasis/issues/162
+[#163]: https://github.com/IsraelAraujo70/anabasis/issues/163
+[#164]: https://github.com/IsraelAraujo70/anabasis/issues/164
+[#165]: https://github.com/IsraelAraujo70/anabasis/issues/165
