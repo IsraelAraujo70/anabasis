@@ -884,6 +884,17 @@ fn const_binding<'b, 'a>(
     Some((id, decl.init.as_ref()))
 }
 
+/// The one statement `stmt` holds, unwrapping a single-statement block.
+fn single_stmt<'b, 'a>(stmt: &'b Statement<'a>) -> Option<&'b Statement<'a>> {
+    match stmt {
+        Statement::BlockStatement(b) => match b.body.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        },
+        other => Some(other),
+    }
+}
+
 /// `for (const <hook> of <queue>) await <hook>();`: the hook.
 fn hooks_loop<'b, 'a>(
     stmt: &'b Statement<'a>,
@@ -905,13 +916,7 @@ fn hooks_loop<'b, 'a>(
     let BindingPattern::BindingIdentifier(hook) = &decl.id else {
         return None;
     };
-    let body = match &f.body {
-        Statement::BlockStatement(b) => match b.body.as_slice() {
-            [only] => only,
-            _ => return None,
-        },
-        other => other,
-    };
+    let body = single_stmt(&f.body)?;
     let Statement::ExpressionStatement(e) = body else {
         return None;
     };
@@ -1078,13 +1083,7 @@ fn join_store<'b, 'a>(stmt: &'b Statement<'a>, work: &str) -> Option<StoreExpr<'
             _ => None,
         }
     })?;
-    let body = match &s.consequent {
-        Statement::BlockStatement(b) => match b.body.as_slice() {
-            [only] => only,
-            _ => return None,
-        },
-        other => other,
-    };
+    let body = single_stmt(&s.consequent)?;
     let returns_work = matches!(body, Statement::ReturnStatement(r)
         if r.argument.as_ref().is_some_and(|e| is_call_of(e, work)));
     (call.arguments.is_empty() && s.alternate.is_none() && returns_work).then_some(store)
