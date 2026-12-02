@@ -36,6 +36,7 @@ impl DataAccess for Prisma {
                 .map(|e| (e.name.clone(), Value::Enum(e.name.clone())))
                 .collect(),
             opaque: true,
+            absent: Vec::new(),
         };
         match name {
             "$Enums" => Value::Object(Rc::new(enums())),
@@ -61,6 +62,7 @@ impl DataAccess for Prisma {
                     .map(|l| ((*l).to_owned(), Value::Str((*l).to_owned())))
                     .collect(),
                 opaque: false,
+                absent: Vec::new(),
             })),
             "empty" => Value::Sql(Rc::new(Sql {
                 text: String::new(),

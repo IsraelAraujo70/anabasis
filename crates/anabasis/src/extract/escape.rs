@@ -208,24 +208,30 @@ fn value_escapes(p: &Project<'_>, sem: &Semantic<'_>, node: NodeId, nest: u32, d
             // `const next = T[k]` is an alias of the value; `const { a } =
             // T[k]` and `const [a] = T[k]` copy its properties, one level
             // down. Each is as safe as what its own references do with it.
-            let (symbols, nest) = match &d.id {
-                BindingPattern::BindingIdentifier(id) => (vec![id.symbol_id.get()], nest),
-                BindingPattern::ObjectPattern(o) if o.rest.is_none() => (
-                    o.properties
-                        .iter()
-                        .map(|prop| pattern_symbol(&prop.value))
-                        .collect(),
-                    nest.saturating_sub(1),
-                ),
-                BindingPattern::ArrayPattern(a) if a.rest.is_none() => (
+            // `const { a, ...rest } = T[k]` also copies the other
+            // properties into a new object: `rest` holds what `T[k]` holds,
+            // so it is checked at the same level (#122).
+            let below = nest.saturating_sub(1);
+            let symbols: Vec<(Option<SymbolId>, u32)> = match &d.id {
+                BindingPattern::BindingIdentifier(id) => vec![(id.symbol_id.get(), nest)],
+                BindingPattern::ObjectPattern(o) => o
+                    .properties
+                    .iter()
+                    .map(|prop| (pattern_symbol(&prop.value), below))
+                    .chain(o.rest.iter().map(|r| (pattern_symbol(&r.argument), nest)))
+                    .collect(),
+                BindingPattern::ArrayPattern(a) if a.rest.is_none() => {
                     // A hole binds nothing.
-                    a.elements.iter().flatten().map(pattern_symbol).collect(),
-                    nest.saturating_sub(1),
-                ),
+                    a.elements
+                        .iter()
+                        .flatten()
+                        .map(|e| (pattern_symbol(e), below))
+                        .collect()
+                }
                 _ => return true,
             };
             let scoping = sem.scoping();
-            symbols.into_iter().any(|symbol| match symbol {
+            symbols.into_iter().any(|(symbol, nest)| match symbol {
                 // A nested pattern, or a module-level alias, which may be
                 // exported: importers are not followed from here.
                 None => true,

@@ -311,5 +311,16 @@ export class EscapeController {
     twice(viaTwice);
     if (!viaTwice.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
     await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    // The rest of a destructuring is a new object holding the same lists (#122).
+    const copied = { id, allowed: [OrderStatus.PENDING] };
+    const { id: _copiedId, ...copy } = copied;
+    nonEmpty(copy.allowed);
+    if (!copied.allowed.includes(order.status)) throw new Error('late'); // expect: {"cond": {"status": "order", "not_in": ["PENDING"]}}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
+    const shared = { id, allowed: [OrderStatus.PENDING] };
+    const { id: _sharedId, ...alias } = shared;
+    widen(alias.allowed);
+    if (!shared.allowed.includes(order.status)) throw new Error('late'); // expect: {"cond": "opaque"}
+    await this.prisma.order.update({ where: { id }, data: { status: OrderStatus.CANCELLED } });
   }
 }
