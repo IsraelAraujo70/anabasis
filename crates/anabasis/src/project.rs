@@ -92,6 +92,17 @@ const SKIPPED_DIRS: [&str; 6] = [
 
 impl<'a> Project<'a> {
     pub fn load(allocator: &'a Allocator, root: &Path) -> Result<Project<'a>, Report> {
+        Project::load_with(allocator, root, None)
+    }
+
+    /// [`Project::load`], with the text of one source file (its path
+    /// relative to the root, `/` separators) taken from `replaced` instead
+    /// of the disk: a mutant of the project (`mutate`), never written.
+    pub fn load_with(
+        allocator: &'a Allocator,
+        root: &Path,
+        replaced: Option<(&str, &str)>,
+    ) -> Result<Project<'a>, Report> {
         let root = root
             .canonicalize()
             .into_diagnostic()
@@ -165,10 +176,13 @@ impl<'a> Project<'a> {
         let mut files = Vec::new();
         let mut by_path = HashMap::new();
         for path in paths {
-            let text = fs::read_to_string(&path)
-                .into_diagnostic()
-                .wrap_err_with(|| format!("cannot read {}", path.display()))?;
             let rel = relative(&root, &path);
+            let text = match replaced {
+                Some((file, text)) if file == rel => text.to_owned(),
+                _ => fs::read_to_string(&path)
+                    .into_diagnostic()
+                    .wrap_err_with(|| format!("cannot read {}", path.display()))?,
+            };
             let file = parse_file(allocator, rel, text, &path)?;
             by_path.insert(path, files.len());
             files.push(file);

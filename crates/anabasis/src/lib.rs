@@ -6,7 +6,8 @@
 //! per promise out. M3 checks again only what changed: [`check_changed`]
 //! against an earlier commit, [`watch`] on every save. M4 adds the promises
 //! a user writes in `anabasis.promises.ts` ([`promises`]), each checked on a
-//! model of its own slice.
+//! model of its own slice. [`mutate`] asks the opposite question: which
+//! small concurrency bugs, planted in the code, the promises would notice.
 
 pub mod adapter;
 pub mod baseline;
@@ -17,6 +18,7 @@ pub(crate) mod extract;
 mod git;
 pub mod ir;
 pub mod mermaid;
+pub mod mutate;
 mod project;
 pub mod promises;
 pub mod tla;
@@ -334,8 +336,14 @@ struct Loaded {
 }
 
 fn load(dir: &Path) -> Result<Loaded, Report> {
+    load_with(dir, None)
+}
+
+/// [`load`], with one source file's text replaced in memory
+/// ([`project::Project::load_with`]).
+fn load_with(dir: &Path, replaced: Option<(&str, &str)>) -> Result<Loaded, Report> {
     let allocator = Allocator::default();
-    let project = project::Project::load(&allocator, dir)?;
+    let project = project::Project::load_with(&allocator, dir, replaced)?;
     check_config(&project)?;
     let promises = promises::read(&project)?;
     let (ir, calls) = extract::extract(&project, &promises)?;
