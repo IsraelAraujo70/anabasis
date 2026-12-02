@@ -239,6 +239,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
             "try/catch around database work, around a transaction that asks a provider or makes a counted call (both stay after its rollback), or with a `var` (in the `try` or the catch) or a `finally` the extractor does not follow: anything may happen to tracked rows here",
         );
     }
+    fn capture_catch(&mut self, handler: &'a CatchClause<'a>) -> Vec<IOp> {
+        self.capture(|x| {
+            if let Some(param) = &handler.param {
+                x.bind_pattern(&param.pattern, Value::Unknown);
+            }
+            x.exec_block(&handler.body.body);
+        })
+    }
     /// A `try` around database work: the catch is taken from every place
     /// an exception can leave the `try`, a transaction it leaves rolled back
     /// (`ops::route_to_catch`). What the `try` assigns to outer locals is
@@ -254,12 +262,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.tries += 1;
         let body = self.capture(|x| x.exec_block(&t.block.body));
         self.tries -= 1;
-        let caught = self.capture(|x| {
-            if let Some(param) = &handler.param {
-                x.bind_pattern(&param.pattern, Value::Unknown);
-            }
-            x.exec_block(&handler.body.body);
-        });
+        let caught = self.capture_catch(handler);
         let site = self.site(handler.span);
         let after = self.fresh_id();
         let catch = self.fresh_id();
@@ -286,12 +289,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// initializer ran, keeps the rule from applying (`declares_var`).
     fn exec_catch_path(&mut self, t: &'a TryStatement<'a>, handler: &'a CatchClause<'a>) {
         self.capture(|x| x.exec_block(&t.block.body));
-        let then = self.capture(|x| {
-            if let Some(param) = &handler.param {
-                x.bind_pattern(&param.pattern, Value::Unknown);
-            }
-            x.exec_block(&handler.body.body);
-        });
+        let then = self.capture_catch(handler);
         let site = self.site(handler.span);
         self.emit_branch(ICond::Opaque, site, then);
         if let Some(f) = &t.finalizer {
