@@ -873,4 +873,96 @@ mod tests {
             start.elapsed()
         );
     }
+
+    /// Prefix `UNION`, `SUBSET` and `DOMAIN` bind tighter than a set
+    /// operator after them, as in SANY (#140): each spec, written without
+    /// the parentheses (`EXPR` below), gives the verdict and the distinct
+    /// states it gives with them, on everystate and on TLC, once with an
+    /// invariant that holds and once with one that fails.
+    #[test]
+    fn prefix_set_operators_bind_tighter_than_a_set_operator_after_them() {
+        let mut checkers = vec![Checker::everystate()];
+        match Checker::tlc() {
+            Ok(tlc) => checkers.push(tlc),
+            Err(e) if std::env::var_os("ANABASIS_REQUIRE_TLC").is_some() => panic!("{e:?}"),
+            Err(_) => eprintln!("TLC skipped: ANABASIS_TLC_JAR is not set"),
+        }
+        // (name, spec, without parentheses, with them, invariant that holds, one that fails)
+        let union = "EXTENDS Naturals, FiniteSets\nVARIABLE x\n\
+            Succ(n) == {(n + 1) % 6, (2 * n) % 6}\n\
+            RECURSIVE Reach(_, _)\n\
+            Reach(F, Seen) == IF F = {} THEN Seen ELSE LET New == EXPR IN Reach(New, Seen \\cup New)\n\
+            Init == x = {0}\nNext == x' \\in {x \\cup {m} : m \\in Reach(x, x)}";
+        let subset = "EXTENDS Naturals, FiniteSets\nVARIABLE x\n\
+            Init == x = {}\nNext == x' \\in EXPR";
+        let domain = "EXTENDS Naturals, Sequences\nVARIABLE x\n\
+            Init == x = <<>>\nNext == Len(x) < 3 /\\ x' \\in {Append(x, v) : v \\in EXPR}";
+        let cases = [
+            (
+                "Union",
+                union,
+                "UNION {Succ(n) : n \\in F} \\ Seen",
+                "(UNION {Succ(n) : n \\in F}) \\ Seen",
+                "0 \\in x",
+                "Cardinality(x) < 4",
+            ),
+            (
+                "Subset",
+                subset,
+                "SUBSET (x \\cup {Cardinality(x)}) \\cap SUBSET (0..3)",
+                "(SUBSET (x \\cup {Cardinality(x)})) \\cap (SUBSET (0..3))",
+                "x \\subseteq 0..3",
+                "Cardinality(x) < 3",
+            ),
+            (
+                "Domain",
+                domain,
+                "(DOMAIN x \\ {1}) \\cup (DOMAIN x \\cap {2}) \\cup {0}",
+                "((DOMAIN x) \\ {1}) \\cup ((DOMAIN x) \\cap {2}) \\cup {0}",
+                "Len(x) <= 3",
+                "Len(x) < 3",
+            ),
+        ];
+        let dir = std::env::temp_dir().join(format!("anabasis-prefix-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for (name, spec, bare, paren, holds, fails) in cases {
+            for (inv, invariant) in [("Holds", holds), ("Fails", fails)] {
+                let mut seen = Vec::new();
+                for checker in &checkers {
+                    for (form, e) in [("Bare", bare), ("Paren", paren)] {
+                        let module = format!("{name}{inv}{form}");
+                        let body = spec.replace("EXPR", e);
+                        fs::write(
+                            dir.join(format!("{module}.tla")),
+                            format!(
+                                "---- MODULE {module} ----\n{body}\n{} == {invariant}\n====\n",
+                                tla::NO_EVENT
+                            ),
+                        )
+                        .unwrap();
+                        fs::write(
+                            dir.join(format!("{module}.cfg")),
+                            format!(
+                                "INIT Init\nNEXT Next\nINVARIANT {}\nCHECK_DEADLOCK FALSE\n",
+                                tla::NO_EVENT
+                            ),
+                        )
+                        .unwrap();
+                        let out = run(checker, &dir, &module, far())
+                            .unwrap_or_else(|e| panic!("{} on {module}: {e}", checker.name()));
+                        seen.push((checker.name(), form, out.violated, out.distinct));
+                    }
+                }
+                let (_, _, violated, distinct) = seen[0];
+                assert_eq!(violated, inv == "Fails", "{name}{inv}: {seen:?}");
+                assert!(distinct > 1, "{name}{inv}: {seen:?}");
+                assert!(
+                    seen.iter()
+                        .all(|&(_, _, v, d)| (v, d) == (violated, distinct)),
+                    "{name}{inv}: {seen:?}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
