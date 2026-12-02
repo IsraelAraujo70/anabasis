@@ -483,11 +483,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return Value::Unknown;
         }
         let start = self.block.len();
-        let value = self.eval_tagged_inner(t);
-        self.detach_unawaited(start, awaited, t.span);
-        value
-    }
-    fn eval_tagged_inner(&mut self, t: &'a TaggedTemplateExpression<'a>) -> Value<'a> {
         let mut text = String::new();
         let mut params = Vec::new();
         for (i, quasi) in t.quasi.quasis.iter().enumerate() {
@@ -504,11 +499,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .zip(&params)
             .any(|(e, v)| matches!(v, Value::Sql(_)) || self.p.data.is_fragment(e));
         let data = self.p.data;
-        if let Some(v) = data.tagged(self, &t.tag, t.span, text, params, dynamic) {
-            return v;
-        }
-        self.eval(&t.tag);
-        Value::Unknown
+        let value = match data.tagged(self, &t.tag, t.span, text, params, dynamic) {
+            Some(v) => v,
+            None => {
+                self.eval(&t.tag);
+                Value::Unknown
+            }
+        };
+        self.detach_unawaited(start, awaited, t.span);
+        value
     }
     fn eval_new(&mut self, n: &'a NewExpression<'a>) -> Value<'a> {
         if self.track_times && self.is_global(&n.callee, "Date") {
