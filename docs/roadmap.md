@@ -1419,6 +1419,36 @@ endpoint that legitimately writes a status failed the promise forever.
   entity an excluded entry point writes loses its `set_later` fields in the
   scoped check (sound, less precise: #107).
 
+### A declared scope slices only what is in scope; building a model is inside its budget (#116)
+
+Status: done in the PR that closes #116, except that reading the project still grows with it (below).
+
+With a one-entry-point scope on a real project of 573 processes, `check
+--entity X` reached 4.85 GB in 270 s without a report: it still built the
+model of every process to fill the excluded list, and that build was
+outside the budget.
+
+- The excluded list is read off each process's own statements
+  ([how](model.md#declared-scope)), never from a model of the processes out
+  of scope; it may list more, never fewer. `tests/scope.rs` compares it with
+  the processes the unscoped slice keeps on every corpus project, and four
+  tests fail when one of its rules is dropped.
+- Applying the scope copies only the processes in it.
+- Building a model is inside its budget: past the deadline, or with an
+  entry point that starts in more cases than a run has states, the model is
+  too large ([how](model.md#the-budget)); `tests/budget.rs` shows both
+  (2^40 cases, which never finished building before).
+- Measured on the #92 synthetic project with one entry point in scope and
+  0 to 860 routes the extractor cannot follow out of it (Boat, 8 CPUs, 5
+  interleaved runs): the models, their states and their time are the same
+  at every size. The whole command still grows, 0.08 to 0.47 s and 48 to
+  160 MB (main: 0.08 to 2.22 s, 48 to 602 MB): that is reading the project,
+  which builds the IR of every process, scope or not. `check`'s peak stays
+  under `extract`'s own from 215 routes up. So the criterion holds for
+  checking, not for the command end to end; a scope-aware extractor would
+  be the next step.
+- Every corpus report is the same as main's, on everystate and on TLC.
+
 ### The loader on a real monorepo: doc comments and `paths` aliases (#96, #97)
 
 Status: done in the PR that closes #96 and #97.
