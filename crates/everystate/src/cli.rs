@@ -802,48 +802,54 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
 /// (Tool.evalAlias and RecordValue.PrintTLCState).  `Ok(None)`: print the plain state.
 /// `Err`: formatting threw, with the Java exception class and message.
 fn alias_text(model: &Model, cur: &StateRef, nxt: &StateRef) -> Result<Option<String>, (String, String)> {
-    let p = match &model.alias {
-        Some(p) => p,
-        None => return Ok(None),
-    };
-    let ev = crate::eval::ev();
-    ev.set_state(cur, Some(nxt));
-    ev.init_mode.set(false);
-    ev.prime_depth.set(0);
-    ev.call_depth.set(0);
-    ev.n_assigned.set(0);
     let mut fields: Vec<(String, crate::value::Value)> = vec![];
-    match ev.eval(p.e, &p.ctx) {
-        Ok(crate::value::Value::Record(r)) => {
-            // TLC prints the fields in the order of the record constructor, not sorted
-            let mut order: Vec<StrId> = vec![];
-            if let Some(Sym::Def(d)) = model.root.syms.get(name(&p.name)) {
-                if let Some(b) = d.body.get() {
-                    if let crate::ast::E::Rec(fs, _) = &b.e {
-                        order = fs.iter().map(|f| f.0).collect();
+    // anabasis: an undefined ALIAS goes through the same `_ALIASEvalError` path as an alias whose
+    // evaluation fails, matching TLC 1.8.0.
+    let eval_err = match &model.alias {
+        None => return Ok(None),
+        Some(Err(msg)) => Some(msg.clone()),
+        Some(Ok(p)) => {
+            let ev = crate::eval::ev();
+            ev.set_state(cur, Some(nxt));
+            ev.init_mode.set(false);
+            ev.prime_depth.set(0);
+            ev.call_depth.set(0);
+            ev.n_assigned.set(0);
+            match ev.eval(p.e, &p.ctx) {
+                Ok(crate::value::Value::Record(r)) => {
+                    // TLC prints the fields in the order of the record constructor, not sorted
+                    let mut order: Vec<StrId> = vec![];
+                    if let Some(Sym::Def(d)) = model.root.syms.get(name(&p.name)) {
+                        if let Some(b) = d.body.get() {
+                            if let crate::ast::E::Rec(fs, _) = &b.e {
+                                order = fs.iter().map(|f| f.0).collect();
+                            }
+                        }
                     }
+                    for id in order.iter().chain(r.names.iter()) {
+                        let k = str_of(*id).to_string();
+                        if fields.iter().any(|f| f.0 == k) {
+                            continue;
+                        }
+                        if let Some(v) = r.get(*id) {
+                            fields.push((k, v.clone()));
+                        }
+                    }
+                    None
                 }
-            }
-            for id in order.iter().chain(r.names.iter()) {
-                let k = str_of(*id).to_string();
-                if fields.iter().any(|f| f.0 == k) {
-                    continue;
-                }
-                if let Some(v) = r.get(*id) {
-                    fields.push((k, v.clone()));
-                }
+                Ok(_) => return Ok(None),
+                Err(e) => match *e {
+                    crate::intern::Fail::Tla(t) => Some(t.msg),
+                    _ => return Ok(None),
+                },
             }
         }
-        Ok(_) => return Ok(None),
-        Err(e) => match *e {
-            crate::intern::Fail::Tla(t) => {
-                for (i, v) in model.vars.iter().enumerate() {
-                    fields.push((v.name.to_string(), cur.get(i)));
-                }
-                fields.push(("_ALIASEvalError".into(), crate::value::Value::Str(str_id(&t.msg))));
-            }
-            _ => return Ok(None),
-        },
+    };
+    if let Some(msg) = eval_err {
+        for (i, v) in model.vars.iter().enumerate() {
+            fields.push((v.name.to_string(), cur.get(i)));
+        }
+        fields.push(("_ALIASEvalError".into(), crate::value::Value::Str(str_id(&msg))));
     }
     let fi = fields.iter().position(|f| f.0 == "_format");
     let format = match fi {

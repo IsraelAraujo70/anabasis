@@ -11,7 +11,7 @@ edition = "2021"
 license = "MIT"
 description = "The TLA+ model checker anabasis runs: everystate 0.4.6 by Matt Carey, vendored"
 repository.workspace = true
-include = ["src/**", "LICENSE", "UPSTREAM.md"]
+include = ["src/**", "lib/**", "LICENSE", "UPSTREAM.md"]
 
 [lib]
 name = "everystate"
