@@ -195,25 +195,37 @@ const NEWER_CONFIG: &[&str] = &[
     "_RL_REWARD",
 ];
 
-/// The configuration keywords of [`NEWER_CONFIG`] the run's configuration
-/// uses, found where the checker looks for it: as given, then next to the
-/// spec, with `.cfg` added when missing. A configuration not found is left
-/// to the checker.
-fn unsupported_config(spec: &Path, config: Option<&str>) -> Vec<String> {
+/// The configuration file the checker reads (`run_cli` in everystate's
+/// `cli.rs`): `-config` as given or `SPEC.cfg`, with `.cfg` added when
+/// neither it nor the same name next to the spec exists; then the one next
+/// to the spec when there is one and either no `-config` was given or the
+/// name as given does not exist.
+fn config_file(spec: &Path, config: Option<&str>) -> PathBuf {
     let dir = spec.parent().unwrap_or(Path::new(""));
-    let name = match config {
+    let mut name = match config {
         Some(c) => c.to_string(),
         None => format!(
             "{}.cfg",
             spec.file_stem().unwrap_or_default().to_string_lossy()
         ),
     };
-    let with_ext = format!("{name}.cfg");
-    let Some((file, text)) = [&name, &with_ext]
-        .into_iter()
-        .flat_map(|n| [PathBuf::from(n), dir.join(n)])
-        .find_map(|f| Some((f.clone(), std::fs::read_to_string(&f).ok()?)))
-    else {
+    if !name.ends_with(".cfg") && !Path::new(&name).exists() && !dir.join(&name).exists() {
+        name.push_str(".cfg");
+    }
+    let in_dir = dir.join(&name);
+    if (!Path::new(&name).exists() || config.is_none()) && in_dir.exists() {
+        in_dir
+    } else {
+        PathBuf::from(name)
+    }
+}
+
+/// The configuration keywords of [`NEWER_CONFIG`] the run's configuration
+/// ([`config_file`]) uses. A configuration that cannot be read is left to
+/// the checker.
+fn unsupported_config(spec: &Path, config: Option<&str>) -> Vec<String> {
+    let file = config_file(spec, config);
+    let Ok(text) = std::fs::read_to_string(&file) else {
         return Vec::new();
     };
     let mut refused = Vec::new();

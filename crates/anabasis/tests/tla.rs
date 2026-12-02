@@ -304,3 +304,20 @@ fn every_corpus_model_runs_on_tla_as_on_tlc() {
     assert!(disagree.is_empty(), "{}", disagree.join("\n"));
     assert!(models.into_inner() >= projects.len());
 }
+
+/// Without `-config` the checker reads the `.cfg` next to the spec, not the
+/// one of the same name in the working directory; so does the refusal.
+#[test]
+fn the_configuration_refusals_read_is_the_one_the_checker_reads() {
+    let out = Command::new(BIN)
+        .args(["tla", "nested/Holds.tla"])
+        .current_dir(fixtures())
+        .output()
+        .expect("anabasis runs");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(255), "{stdout}");
+    assert!(
+        stdout.contains("the configuration keyword ALIAS (nested/Holds.cfg:3)"),
+        "{stdout}"
+    );
+}
