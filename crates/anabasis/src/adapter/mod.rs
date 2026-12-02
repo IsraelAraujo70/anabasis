@@ -161,7 +161,7 @@ pub enum Token {
 
 /// How a module provides a token.
 #[derive(Debug, Clone)]
-pub enum Provide<'a> {
+pub enum Provide {
     /// An instance of this class.
     Class {
         file: FileId,
@@ -169,17 +169,10 @@ pub enum Provide<'a> {
     },
     /// Whatever another token gives.
     Existing(Token),
-    /// A value written in the code (in `file`).
-    Value {
-        file: FileId,
-        value: &'a Expression<'a>,
-    },
-    /// What a factory returns, called with the providers of `inject`.
-    Factory {
-        file: FileId,
-        factory: &'a Expression<'a>,
-        inject: Vec<Token>,
-    },
+    /// A value written in the code.
+    Value,
+    /// What a factory returns.
+    Factory,
     /// Something the extractor cannot resolve.
     Unknown,
 }
@@ -187,10 +180,10 @@ pub enum Provide<'a> {
 /// One module of the dependency-injection container, with its tokens
 /// resolved. Built by the extractor from what [`Framework::module`] reads.
 #[derive(Debug, Clone)]
-pub struct Module<'a> {
+pub struct Module {
     /// The module's class.
     pub class: Token,
-    pub providers: Vec<(Token, Provide<'a>)>,
+    pub providers: Vec<(Token, Provide)>,
     /// Modules it imports.
     pub imports: Vec<Token>,
     /// Tokens and modules it exports.
@@ -206,8 +199,8 @@ pub struct Module<'a> {
 /// not be read (a module made at run time, a spread of providers): then a
 /// token may have providers the graph does not show.
 #[derive(Debug, Clone, Default)]
-pub struct ModuleGraph<'a> {
-    pub modules: Vec<Module<'a>>,
+pub struct ModuleGraph {
+    pub modules: Vec<Module>,
     pub incomplete: Vec<(FileId, Span, String)>,
     /// Classes the code of a value or factory provider names: it may build
     /// instances of them whose dependencies the container does not inject
@@ -217,9 +210,9 @@ pub struct ModuleGraph<'a> {
 
 /// What the container injects for a token.
 #[derive(Debug, Clone)]
-pub enum Providers<'a> {
+pub enum Providers {
     /// One of these, decided by the container's configuration.
-    Set(Vec<Provide<'a>>),
+    Set(Vec<Provide>),
     /// Nothing provides it: the container would refuse to start.
     Empty,
     /// The graph does not say.
@@ -254,9 +247,5 @@ pub enum ProvideDecl<'a> {
     Class(&'a Expression<'a>),
     Existing(&'a Expression<'a>),
     Value(&'a Expression<'a>),
-    Factory {
-        factory: &'a Expression<'a>,
-        /// `None` when the list cannot be read.
-        inject: Option<Vec<&'a Expression<'a>>>,
-    },
+    Factory(&'a Expression<'a>),
 }

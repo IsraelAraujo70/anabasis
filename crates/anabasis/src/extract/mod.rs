@@ -186,7 +186,7 @@ pub(crate) struct Extractor<'p, 'a> {
     /// Functions whose return value is any value (`cut` in the promises file).
     cuts: HashSet<usize>,
     /// The dependency-injection modules, read on first use.
-    modules: Option<Rc<adapter::ModuleGraph<'a>>>,
+    modules: Option<Rc<adapter::ModuleGraph>>,
     /// Per entity, `Int` fields not tracked yet that the `where` of a write
     /// changing a tracked field or the status of a promised entity tests.
     pub wanted: BTreeMap<String, BTreeSet<String>>,

@@ -95,8 +95,6 @@ struct DiTable {
     use_value_key: &'static str,
     use_factory_key: &'static str,
     use_existing_key: &'static str,
-    inject_key: &'static str,
-    inject_token_key: &'static str,
 }
 
 impl DiTable {
@@ -192,8 +190,6 @@ static NESTJS: FrameworkTable = FrameworkTable {
         use_value_key: "useValue",
         use_factory_key: "useFactory",
         use_existing_key: "useExisting",
-        inject_key: "inject",
-        inject_token_key: "token",
     },
 };
 
@@ -475,16 +471,11 @@ impl Framework {
 
     /// What the container injects for `token` into an instance of the class
     /// `into` (its declaration), given the project's modules.
-    pub fn providers<'a>(
-        &self,
-        graph: &ModuleGraph<'a>,
-        token: &Token,
-        into: Option<&Token>,
-    ) -> Providers<'a> {
+    pub fn providers(&self, graph: &ModuleGraph, token: &Token, into: Option<&Token>) -> Providers {
         if !graph.incomplete.is_empty() || into.is_some_and(|c| graph.built.contains(c)) {
             return Providers::Unknown;
         }
-        let homes: Vec<&Module<'a>> = match into {
+        let homes: Vec<&Module> = match into {
             Some(into) => graph.modules.iter().filter(|m| holds(m, into)).collect(),
             None => Vec::new(),
         };
@@ -530,7 +521,7 @@ impl Framework {
 /// their dependencies there: as a class provider (its own token or a class
 /// binding), or as a declared class. A token a factory or a value provides
 /// does not count: the code builds that instance, not the container.
-fn holds(module: &Module<'_>, class: &Token) -> bool {
+fn holds(module: &Module, class: &Token) -> bool {
     module.declares.contains(class)
         || module.providers.iter().any(|(_, how)| {
             matches!(how, Provide::Class { file, symbol }
@@ -540,11 +531,7 @@ fn holds(module: &Module<'_>, class: &Token) -> bool {
 
 /// Whether a module imports a package's module, directly or through a
 /// module of the project that re-exports one.
-fn imports_package(
-    graph: &ModuleGraph<'_>,
-    module: &Module<'_>,
-    seen: &mut BTreeSet<Token>,
-) -> bool {
+fn imports_package(graph: &ModuleGraph, module: &Module, seen: &mut BTreeSet<Token>) -> bool {
     if !seen.insert(module.class.clone()) {
         return false;
     }
@@ -563,7 +550,7 @@ fn imports_package(
 }
 
 /// What a module's own providers bind `token` to.
-fn own<'a>(module: &Module<'a>, token: &Token) -> Vec<Provide<'a>> {
+fn own(module: &Module, token: &Token) -> Vec<Provide> {
     module
         .providers
         .iter()
@@ -574,12 +561,12 @@ fn own<'a>(module: &Module<'a>, token: &Token) -> Vec<Provide<'a>> {
 
 /// What the module `module` exports for `token`: its own providers when it
 /// exports the token, and what the modules it re-exports export.
-fn exported<'a>(
-    graph: &ModuleGraph<'a>,
+fn exported(
+    graph: &ModuleGraph,
     module: &Token,
     token: &Token,
     seen: &mut BTreeSet<Token>,
-) -> Vec<Provide<'a>> {
+) -> Vec<Provide> {
     if !seen.insert(module.clone()) {
         return Vec::new();
     }
@@ -687,33 +674,7 @@ fn provider<'a>(di: &DiTable, e: &'a Expression<'a>) -> Option<ProviderDecl<'a>>
     } else if let Some(v) = get(di.use_value_key) {
         ProvideDecl::Value(v)
     } else {
-        let f = get(di.use_factory_key)?;
-        let inject = match get(di.inject_key) {
-            None => Some(Vec::new()),
-            Some(list) => elements(list).and_then(|items| {
-                items
-                    .into_iter()
-                    .map(|i| {
-                        let e = i.ok()?;
-                        // `{ token, optional }` names its token.
-                        match e {
-                            Expression::ObjectExpression(o) => {
-                                o.properties.iter().find_map(|p| match p {
-                                    ObjectPropertyKind::ObjectProperty(p)
-                                        if p.key.is_specific_static_name(di.inject_token_key) =>
-                                    {
-                                        Some(&p.value)
-                                    }
-                                    _ => None,
-                                })
-                            }
-                            other => Some(lazy_ref(di, other)),
-                        }
-                    })
-                    .collect()
-            }),
-        };
-        ProvideDecl::Factory { factory: f, inject }
+        ProvideDecl::Factory(get(di.use_factory_key)?)
     };
     Some(ProviderDecl::Bound { token, how })
 }
@@ -779,7 +740,7 @@ mod tests {
         Token::Name(n.into())
     }
 
-    fn class(n: &str) -> Provide<'static> {
+    fn class(n: &str) -> Provide {
         Provide::Existing(name(&format!("impl:{n}")))
     }
 
@@ -788,7 +749,7 @@ mod tests {
         providers: &[(&str, &str)],
         imports: &[&str],
         exports: &[&str],
-    ) -> Module<'static> {
+    ) -> Module {
         Module {
             class: name(class_name),
             // `("Svc", "Svc")` is a class the module holds (a controller here).
@@ -809,7 +770,7 @@ mod tests {
     }
 
     /// The names of the implementations a set holds.
-    fn set(p: Providers<'_>) -> Option<Vec<String>> {
+    fn set(p: Providers) -> Option<Vec<String>> {
         match p {
             Providers::Set(v) => {
                 let mut names: Vec<String> = v

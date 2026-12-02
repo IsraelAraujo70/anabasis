@@ -142,10 +142,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 // An alias resolves in the module that declares it, which
                 // the lookup into `into` does not know; values and
                 // factories are code the container runs at boot.
-                Provide::Existing(_)
-                | Provide::Value { .. }
-                | Provide::Factory { .. }
-                | Provide::Unknown => return None,
+                Provide::Existing(_) | Provide::Value | Provide::Factory | Provide::Unknown => {
+                    return None;
+                }
             };
             if !values.iter().any(|x| x.same(&v)) {
                 values.push(v);
@@ -159,7 +158,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     /// The project's modules, read once.
-    fn module_graph(&mut self) -> Rc<ModuleGraph<'a>> {
+    fn module_graph(&mut self) -> Rc<ModuleGraph> {
         if let Some(graph) = &self.modules {
             return graph.clone();
         }
@@ -208,9 +207,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             _ => None,
                         },
                         ProviderDecl::Bound { token, how } => {
-                            if let ProvideDecl::Value(code)
-                            | ProvideDecl::Factory { factory: code, .. } = &how
-                            {
+                            if let ProvideDecl::Value(code) | ProvideDecl::Factory(code) = &how {
                                 match self.classes_named(file, code) {
                                     Some(classes) => graph.built.extend(classes),
                                     None => graph.incomplete.push((
@@ -420,7 +417,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// dependencies: it is `built`. A module or provider declaration outside
     /// a module decorator (a dynamic module written inline, a module
     /// decorator wrapped in a function) leaves the graph incomplete.
-    fn allow_list(&self, graph: &mut ModuleGraph<'a>) {
+    fn allow_list(&self, graph: &mut ModuleGraph) {
         for file in 0..self.p.files.len() {
             let sem = &self.p.files[file].semantic;
             let nodes = sem.nodes();
@@ -895,7 +892,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         out
     }
 
-    fn provide(&mut self, file: FileId, how: ProvideDecl<'a>) -> Provide<'a> {
+    fn provide(&mut self, file: FileId, how: ProvideDecl<'a>) -> Provide {
         match how {
             ProvideDecl::Class(e) => match self.token_of(file, e) {
                 Some(Token::Class { file, symbol }) => Provide::Class { file, symbol },
@@ -905,19 +902,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Some(t) => Provide::Existing(t),
                 None => Provide::Unknown,
             },
-            ProvideDecl::Value(value) => Provide::Value { file, value },
-            ProvideDecl::Factory { factory, inject } => {
-                let inject: Option<Vec<Token>> = inject
-                    .and_then(|list| list.into_iter().map(|e| self.token_of(file, e)).collect());
-                match inject {
-                    Some(inject) => Provide::Factory {
-                        file,
-                        factory,
-                        inject,
-                    },
-                    None => Provide::Unknown,
-                }
-            }
+            ProvideDecl::Value(_) => Provide::Value,
+            ProvideDecl::Factory(_) => Provide::Factory,
         }
     }
 
