@@ -62,7 +62,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // A statement that holds others ends with the last of them.
         if !matches!(
             stmt,
-            Statement::BlockStatement(_) | Statement::IfStatement(_) | Statement::SwitchStatement(_)
+            Statement::BlockStatement(_)
+                | Statement::IfStatement(_)
+                | Statement::SwitchStatement(_)
         ) {
             self.may_have_run();
         }
