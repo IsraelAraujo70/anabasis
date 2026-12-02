@@ -86,6 +86,19 @@ part each adapter supplies.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
 
+## What changed from v16, and why
+
+Entry points no longer need a framework adapter (#136). This is an
+addition: every v16 IR is a v17 IR with the version changed.
+
+1. **Trigger `exported`**: in generic mode (`[entry_points] mode =
+   "generic"` in `anabasis.toml`), every exported function, and every
+   public method of an exported concrete class, whose reachable code
+   touches the database is a process with `{"kind": "exported"}`, unless
+   the framework adapter recognizes it (then it keeps its own trigger).
+   It over-approximates: a repository method only a service calls runs on
+   its own too, at any time. A declared scope narrows it.
+
 ## What changed from v15, and why
 
 Work started with `void` and never awaited has a write summary (#125).
@@ -611,16 +624,25 @@ A promise may also be `{ "name", "entity", "at", "lease" }`: `lease` is
 `{"field": <time field>, "ms": <length>, "kind": "after_expiry" | "fenced"}`.
 
 **Process**: an entry point that can run at any time, any number of times, with
-any input, with up to N instances at once. `id` is `Class.method`. `trigger`
-says what starts it, for the report; the model treats them all alike, which
-covers duplicate and out-of-order delivery. The framework adapter finds them
-([NestJS](#framework-nestjs)):
+any input, with up to N instances at once. `id` is `Class.method`, or the
+name of an exported function (`object.member` for a member of an exported
+object); two entry points may share one (`at` tells them apart). `trigger` says what starts it, for the
+report; the model treats them all alike, which covers duplicate and
+out-of-order delivery. The framework adapter finds them
+([NestJS](#framework-nestjs)), and in generic mode also every exported
+function and method that reaches the database ([generic](#generic-entry-points)):
 
 | `kind` | Meaning | Fields |
 |---|---|---|
 | `http` | a request | `route`: `"POST /orders/:id/ship"` |
 | `message` | a message or job delivered from outside | `channel` (a topic, a pattern, a queue); `transport` (`kafka`, `bullmq`), left out when the framework does not say |
 | `cron` | a schedule | `schedule`: the expression, or the name of a constant for it |
+| `exported` | generic mode: an exported function, or a method of an exported class, that reaches the database; what calls it is unknown | none |
+
+The trigger also says what found the entry point: `exported` is generic
+mode's, every other kind the framework adapter's. The check report lists
+each entry point with it (`entry_points[].found_by`: `framework` or
+`generic`).
 
 `body` is the code that runs, with services, helpers and wrappers inlined.
 `callback` (left out when absent) is `{ "provider", "row", "outcome" }`: the
@@ -930,6 +952,55 @@ database's isolation and locks checked with Postgres' rules could pass code
 that races. No new per-framework or per-ORM adapter is planned
 ([roadmap](roadmap.md#no-per-framework-adapters)).
 
+### Generic entry points
+
+With `[entry_points] mode = "generic"`, no framework adapter is needed.
+These are the shapes generic mode reads, each an entry point with the
+`exported` trigger:
+
+- an exported function (`export function`, `export const f = () => ...`,
+  `export default`, `export { f }`, an exported `const` bound to another
+  function of the file);
+- a public method of an exported concrete class, its own or inherited,
+  static or not (`this` is the class in a static one), and a public
+  function field of one (`cancel = async (id) => ...`);
+- a function member (`key: () => ...`, `key: function () {...}`) of an
+  exported object literal; `this` in a `function` member may be anything
+  that reaches the database.
+
+Each one is run; it is kept when its code reaches the database by the
+syntactic scan, or when its run did something (a statement, a `havoc`, an
+`uncovered` entry): the scan never drops one alone. A parameter is what
+its declared type says. One that holds database access (an instance of a
+project class that reaches it, the client, an interface some project
+class implements) is that value, as an injected dependency is. Plain data
+(primitives, literals, `Date`, arrays and object types of those, project
+interfaces, aliases and classes that do not reach the database) is an
+input. Anything else (no type and no default, `any`, a union holding a
+class, an object type holding one, destructured or not) may reach the
+database: a call through it is a `havoc`, listed in `uncovered`.
+
+Exported code holding functions in any other shape (a method shorthand
+`{ async go() {} }`, a nested object, a function handed to a call such as
+`export const h = wrap(async () => ...)`, a class expression, an alias of
+an overloaded function, a public class field that may hold a function
+such as `cancel = doCancel`) is not read: it is listed in `uncovered`, and
+what it does is in the model only where an entry point calls it. Private
+methods (`private`, `#name`) and abstract classes are left out: their code
+runs only inside the entry points that call it.
+
+The NestJS adapter stays a precision layer underneath: a method it
+recognizes keeps its route, topic or schedule, and its dependency
+injection still resolves what an instance holds; elsewhere a constructor
+parameter is an instance of its declared class.
+
+Code that reaches the database from nowhere exported (a handler written
+inline in `router.post(...)`, a `setInterval` at the top of a file) is no
+entry point. The last safety net lists its writes in `uncovered` when no
+entry point reaches them; when one does, only the runs of that entry point
+are in the model, so what the unexported code adds by calling the same
+write differently is not.
+
 ### Framework: NestJS
 
 | NestJS | IR trigger |
@@ -1067,7 +1138,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 16,
+  "ir": 17,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -1174,7 +1245,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 16,
+  "ir": 17,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],

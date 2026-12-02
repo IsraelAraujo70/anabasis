@@ -9,7 +9,7 @@
 //!
 //! | Kind | Question | Trait | v1 |
 //! |---|---|---|---|
-//! | framework | where are the entry points, what starts each one, and which providers the container injects for a token | [`Framework`] | [`nestjs`] |
+//! | framework | where are the entry points, what starts each one, and which providers the container injects for a token | [`Framework`] | [`nestjs`], [`generic`] |
 //! | data access | which records and fields exist, which values are its client, and what each call reads, writes, locks or opens | [`DataAccess`] | [`table`], with Prisma's table |
 //! | database | what a statement, an isolation level and a lock mean under concurrency | [`Database`] | [`postgres`] |
 //!
@@ -19,6 +19,7 @@
 
 #[cfg(test)]
 mod fakes;
+pub mod generic;
 pub mod nestjs;
 pub mod postgres;
 pub mod prisma;
@@ -114,6 +115,14 @@ pub trait Framework {
     /// The trigger of `method` (named `name`) in a class with the decorators
     /// `class`, or `None` when it is not an entry point.
     fn trigger(&self, class: &[Decorator], name: &str, method: &[Decorator]) -> Option<Trigger>;
+
+    /// The trigger of an exported function, or of a method of an exported
+    /// class, that reaches the database and that [`Framework::trigger`]
+    /// does not recognize; `None` when such code is no entry point of its
+    /// own (it runs only inside the entry points that call it).
+    fn exported_trigger(&self) -> Option<Trigger> {
+        None
+    }
 
     /// Undecorated methods the framework calls by name (lifecycle hooks):
     /// code that runs without being an entry point.

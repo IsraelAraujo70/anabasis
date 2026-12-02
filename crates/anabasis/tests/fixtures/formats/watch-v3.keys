@@ -24,5 +24,12 @@
 .report.entities[].runs
 .report.entities[].seconds
 .report.entities[].states
+.report.entry_points
+.report.entry_points[].at
+.report.entry_points[].found_by
+.report.entry_points[].process
+.report.entry_points[].trigger
+.report.entry_points[].trigger.kind
+.report.entry_points[].trigger.route
 .report.uncovered
 .watch

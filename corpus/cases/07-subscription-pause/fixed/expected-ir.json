@@ -1,5 +1,5 @@
 {
-  "ir": 16,
+  "ir": 17,
   "entities": [
     { "name": "Subscription",
       "status": {"field": "status", "enum": "SubscriptionStatus", "at": "prisma/schema.prisma:22:3"},

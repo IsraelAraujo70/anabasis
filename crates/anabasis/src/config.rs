@@ -17,6 +17,28 @@ pub struct Config {
     /// The entry points the check is about.
     #[serde(default)]
     pub scope: crate::check::Scope,
+    /// How the entry points are found.
+    #[serde(default)]
+    pub entry_points: EntryPointsConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntryPointsConfig {
+    #[serde(default)]
+    pub mode: EntryPointMode,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryPointMode {
+    /// The framework adapter (NestJS) decides.
+    #[default]
+    Framework,
+    /// Every exported function or method of an exported class that reaches
+    /// the database, besides what the framework adapter recognizes
+    /// (`crate::adapter::generic`).
+    Generic,
 }
 
 #[derive(Debug, Default, Deserialize)]

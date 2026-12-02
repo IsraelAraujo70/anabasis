@@ -4225,7 +4225,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
-    fn run_arrow(&mut self, a: &'a ArrowFunctionExpression<'a>) {
+    pub(crate) fn run_arrow(&mut self, a: &'a ArrowFunctionExpression<'a>) {
         match &a.body {
             ArrowFunctionBody::FunctionBody(body) => {
                 self.exec_block(&body.statements);
@@ -4355,7 +4355,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         self.havoc_all(
             call.span,
-            "calls code chosen at run time (by a condition, a fallback or a reassignment) that reaches the database: anything may happen to tracked rows here",
+            "calls code the extractor cannot pin down (chosen at run time, or held by a parameter of an entry point of generic mode) that may reach the database: anything may happen to tracked rows here",
         );
         Value::Unknown
     }

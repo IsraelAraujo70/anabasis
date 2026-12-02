@@ -18,7 +18,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the JSON shape changes.
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -260,6 +260,41 @@ pub enum Trigger {
     },
     /// A schedule: the expression, or the name of a constant for it.
     Cron { schedule: String },
+    /// Generic mode: an exported function, or a method of an exported
+    /// class, that reaches the database. What calls it is unknown.
+    Exported,
+}
+
+/// What found an entry point: the framework adapter, or generic mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoundBy {
+    Framework,
+    Generic,
+}
+
+impl Trigger {
+    pub fn found_by(&self) -> FoundBy {
+        match self {
+            Trigger::Exported => FoundBy::Generic,
+            Trigger::Http { .. } | Trigger::Message { .. } | Trigger::Cron { .. } => {
+                FoundBy::Framework
+            }
+        }
+    }
+}
+
+impl fmt::Display for Trigger {
+    /// For the report: `POST /orders`, `message order.paid`, `cron ...`,
+    /// `exported`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Trigger::Http { route } => write!(f, "{route}"),
+            Trigger::Message { channel, .. } => write!(f, "message {channel}"),
+            Trigger::Cron { schedule } => write!(f, "cron {schedule}"),
+            Trigger::Exported => write!(f, "exported"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

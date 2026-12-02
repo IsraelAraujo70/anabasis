@@ -120,6 +120,8 @@ Invoice (4 processes, 2 concurrent runs each; 5 states, 1 everystate run, 0.1 s)
   no-dead-state             holds
   follows-transition-table  n/a (no transition table is declared)
 
+Entry points: 4, found by the framework adapter
+
 Calls: 4 to one function, 0 to one of several chosen at run time, 0 not followed (havoc)
 ```
 
@@ -154,6 +156,8 @@ Invoice (4 processes, 2 concurrent runs each; 5 states, 1 everystate run, 0.1 s)
   no-stale-transition       holds
   no-dead-state             holds
   follows-transition-table  n/a (no transition table is declared)
+
+Entry points: 4, found by the framework adapter
 
 Calls: 4 to one function, 0 to one of several chosen at run time, 0 not followed (havoc)
 ```

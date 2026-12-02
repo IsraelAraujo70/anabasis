@@ -1,0 +1,17 @@
+# What anabasis needs to know that the schema and the code do not say.
+
+[entities.Order]
+terminal = ["SHIPPED", "CANCELLED"]
+
+# A plain Express app: no framework adapter knows where its entry points
+# are. Generic mode takes every exported function, and every method of an
+# exported class, that reaches the database.
+[entry_points]
+mode = "generic"
+
+# The services are what the routes and the worker call. The repository's
+# methods are entry points of generic mode too (it cannot tell that only
+# the services call them), and `setStatus` writes whatever status it is
+# given: out of scope, and the report names it.
+[scope]
+include = [{ class = "*Service" }]

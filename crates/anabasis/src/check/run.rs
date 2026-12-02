@@ -640,7 +640,9 @@ mod tests {
     use std::path::Path;
 
     use super::super::model::{self, Model, Target};
-    use super::super::{DEFAULT_INSTANCES, DEFAULT_VALUES, slices};
+    use super::super::{
+        DEFAULT_INSTANCES, DEFAULT_ROWS, DEFAULT_SYMMETRY, DEFAULT_VALUES, Scope, slices_with,
+    };
     use super::{
         Budget, Checker, Command, Duration, Event, Found, Instant, explore, found, output_until,
         run,
@@ -740,7 +742,8 @@ mod tests {
     }
 
     /// One run reports every event the rerun loop finds, each with the same
-    /// counterexample, on the first model of every corpus slice.
+    /// counterexample, on the first model of every corpus slice (under the
+    /// scope the project declares, as `check` builds it).
     #[test]
     fn one_run_reports_what_the_rerun_loop_finds() {
         let checker = Checker::everystate();
@@ -751,7 +754,21 @@ mod tests {
         for project in projects {
             let path = project.dir.join("expected-ir.json");
             let ir: Ir = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-            for slice in slices(&ir, DEFAULT_INSTANCES, DEFAULT_VALUES) {
+            let scope: Scope = project
+                .config
+                .scope
+                .clone()
+                .map(|v| v.try_into().unwrap())
+                .unwrap_or_default();
+            let slices = slices_with(
+                &ir,
+                DEFAULT_INSTANCES,
+                DEFAULT_VALUES,
+                DEFAULT_ROWS,
+                DEFAULT_SYMMETRY,
+                &scope,
+            );
+            for slice in slices {
                 let (target, values, rows) = match (slice.promise(), slice.values) {
                     (Some(p), Some(v)) => (Target::Promise(p), v, slice.rows),
                     _ => (Target::Status, DEFAULT_VALUES, 1),

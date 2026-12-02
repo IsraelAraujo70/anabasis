@@ -1,0 +1,63 @@
+# What `anabasis check` must report for this project, in generic mode, with
+# the scope its anabasis.toml declares. The corpus tests check every `line`
+# and `snippet` against the source, so they cannot drift. Without the scope,
+# the repository's setStatus (a write of any status by id, which nothing in
+# the app calls any more) breaks the promises here too (tests/generic.rs).
+
+[[uncovered]]
+file = "src/repositories/order.repository.ts"
+line = 58
+snippet = "return this.db.order.update({ where: { id }, data: { status } });"
+why = "setStatus writes the status it is given: any status. It is an entry point of generic mode, out of the declared scope; the report lists it as an excluded writer."
+
+[[uncovered]]
+file = "src/main.ts"
+line = 6
+snippet = "const services = buildServices(createPrisma());"
+why = "The composition root builds the client when the module loads. It writes nothing; the entry points are what it wires."
+
+[[uncovered]]
+file = "src/routes/orders.ts"
+line = 7
+snippet = "router.post('/orders', async (req, res) => {"
+why = "In generic mode orderRoutes is an entry point of its own (its parameter is an OrderService), and it hands each handler to Express, which runs it at any time: a havoc, out of the declared scope. The services the handlers call are entry points in scope."
+
+[[uncovered]]
+file = "src/routes/orders.ts"
+line = 15
+snippet = "router.get('/orders/:id', async (req, res) => {"
+why = "As above: a handler handed to Express."
+
+[[uncovered]]
+file = "src/routes/orders.ts"
+line = 19
+snippet = "router.post('/orders/:id/ship', async (req, res) => {"
+why = "As above: a handler handed to Express."
+
+[[uncovered]]
+file = "src/routes/webhooks.ts"
+line = 7
+snippet = "router.post('/webhooks/payments', async (req, res) => {"
+why = "As above: webhookRoutes hands its handler to Express."
+
+[[uncovered]]
+file = "src/worker.ts"
+line = 5
+snippet = "const timer = setInterval(() => {"
+why = "startExpiryWorker hands the expiry to a timer, which runs it at any time: a havoc, out of the declared scope. ExpiryService.expireUnpaid itself is in scope."
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

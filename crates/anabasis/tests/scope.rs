@@ -150,7 +150,7 @@ fn at(line: u32) -> String {
 /// on a schedule and does nothing to it.
 fn docs() -> Ir {
     let value = json!({
-        "ir": 16,
+        "ir": 17,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:1:3"},
@@ -283,6 +283,7 @@ fn no_scope_or_an_empty_one_changes_nothing() {
             Pattern::Trigger(TriggerKind::Http),
             Pattern::Trigger(TriggerKind::Message),
             Pattern::Trigger(TriggerKind::Cron),
+            Pattern::Trigger(TriggerKind::Exported),
         ],
         exclude: vec![],
     };
@@ -661,7 +662,7 @@ fn no_scope_validates_nothing() {
 #[test]
 fn a_lookup_whose_setters_are_out_of_scope_still_runs() {
     let value = json!({
-        "ir": 16,
+        "ir": 17,
         "entities": [{
             "name": "Doc",
             "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:1:3"},

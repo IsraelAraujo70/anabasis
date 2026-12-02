@@ -62,6 +62,14 @@
 .entities[].scope.out_of_scope
 .entities[].seconds
 .entities[].states
+.entry_points
+.entry_points[].at
+.entry_points[].found_by
+.entry_points[].process
+.entry_points[].trigger
+.entry_points[].trigger.kind
+.entry_points[].trigger.route
+.entry_points[].trigger.schedule
 .not_selected
 .promises
 .promises[].at

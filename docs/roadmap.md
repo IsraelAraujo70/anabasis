@@ -59,9 +59,23 @@ its own model checker.
   PR [#142][#142]), the data-access table ([#135][#135], PR [#138][#138]),
   havoc subsumption ([#137][#137], PR [#139][#139]), SANY's precedence for
   prefix `UNION`, `SUBSET` and `DOMAIN` ([#140][#140], PR [#144][#144]).
-- In flight: framework-agnostic entry points ([#136][#136]), and a slice of
-  call resolution through dependency injection and function values (from
-  [#66][#66], which sits in the Spec creator milestone).
+- Framework-agnostic entry points ([#136][#136]), done in the PR that
+  closes it: `[entry_points] mode = "generic"` takes every exported
+  function, and every public method of an exported class, whose reachable
+  code touches the database as an entry point (IR trigger `exported`, IR
+  v17); NestJS stays a precision layer, the declared scope narrows the
+  over-approximation, and the check report (v9) says what found each entry
+  point. Corpus case `136-order-express-expiry` is a plain Express app.
+  Left open: code reached only from something not exported (a handler
+  written inline in `router.post(...)`, a timer at the top of a file) is no
+  entry point; its writes are listed as not covered when no entry point
+  reaches them, and what it adds by calling them differently is not in the
+  model. Exported shapes it does not read (a method shorthand, a function
+  handed to a wrapper, a class expression) are listed as not covered;
+  winning them back is [#150][#150].
+- In flight: a slice of call resolution through dependency injection and
+  function values (from [#66][#66], which sits in the Spec creator
+  milestone).
 - Small items for new contributors: [#49][#49], [#50][#50], [#51][#51],
   [#52][#52].
 
@@ -292,3 +306,4 @@ request.
 [#153]: https://github.com/IsraelAraujo70/anabasis/issues/153
 [#146]: https://github.com/IsraelAraujo70/anabasis/issues/146
 [#147]: https://github.com/IsraelAraujo70/anabasis/issues/147
+[#150]: https://github.com/IsraelAraujo70/anabasis/issues/150
