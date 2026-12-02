@@ -119,6 +119,8 @@ Invoice (4 processes, 2 concurrent runs each; 5 states, 1 everystate run, 0.1 s)
   no-stale-transition       holds
   no-dead-state             holds
   follows-transition-table  n/a (no transition table is declared)
+
+Calls: 4 to one function, 0 to one of several chosen at run time, 0 not followed (havoc)
 ```
 
 **5. Read the counterexample.** Each step is a request, with the line that
@@ -152,10 +154,15 @@ Invoice (4 processes, 2 concurrent runs each; 5 states, 1 everystate run, 0.1 s)
   no-stale-transition       holds
   no-dead-state             holds
   follows-transition-table  n/a (no transition table is declared)
+
+Calls: 4 to one function, 0 to one of several chosen at run time, 0 not followed (havoc)
 ```
 
 <!-- quickstart:end -->
 
+The **Calls** line says how the calls anabasis went through were resolved:
+to one function, to one of several the code picks at run time (each followed
+as an alternative), or not followed at all.
 On your own project the report may end with a **Not covered** list: code
 anabasis does not understand, with file and line, modelled as "anything may
 happen" or left out, and said so, never dropped.
