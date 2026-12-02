@@ -658,8 +658,9 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
         let mut i = 0;
         while i < group.len() {
             // anabasis: the group of several interchangeable sets grows as the product of their
-            // factorials; a deadline stops it here (see `Host::cancelled`)
-            if i & 1023 == 0 && ev.host.borrow().cancelled() {
+            // factorials, and each element is composed with every generator; a deadline stops it
+            // here, at every element (see `Host::cancelled`)
+            if ev.host.borrow().cancelled() {
                 return config_err(crate::host::CANCELLED.to_string());
             }
             for g in &gens {

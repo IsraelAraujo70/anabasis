@@ -1466,6 +1466,9 @@ impl Evaluator {
         }
         fn rec(ev: &Evaluator, flat: &[Flat], i: isize, c: &C, f: &mut dyn FnMut(&C) -> R<bool>) -> R<bool> {
             if i < 0 {
+                // anabasis: a product of bounds can bind millions of times (the symmetry group of
+                // several interchangeable sets); `check_stack` lets a deadline stop it
+                check_stack()?;
                 return f(c);
             }
             let b = &flat[i as usize];

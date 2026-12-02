@@ -1252,8 +1252,10 @@ The states are counted by the checker itself: every run's configuration has
 a second invariant, `UnderBudget == TLCGet("distinct") < states`, which both
 everystate and TLC evaluate, so the run stops at the first state past the
 budget, at a step or already at the initial states. The time is a
-deadline: everystate asks for it every 4096 evaluations, while it closes the
-symmetry group and every 1024 states it expands, and stops; a run that ends
+deadline: everystate asks for it every 4096 evaluations (bindings and set
+sorts included: the symmetry set of four runs of four processes alone is
+331,776 functions), at every element while it closes the symmetry group, and
+every 1024 states it expands, and stops; a run that ends
 past the deadline counts as stopped, whatever it returned, as the killed
 binary did. TLC is killed with every process it started.
 
