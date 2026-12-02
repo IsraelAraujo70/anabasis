@@ -95,6 +95,11 @@ pub enum Over {
     States(u64),
     /// The deadline passed.
     Time,
+    /// The deadline passed while the model was being built.
+    Building,
+    /// One process starts in this many cases (one per choice of the rows
+    /// it names), more than the distinct states of a run.
+    Cases(u64),
 }
 
 struct Outcome {

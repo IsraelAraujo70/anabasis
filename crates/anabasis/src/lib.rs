@@ -168,17 +168,15 @@ pub fn check_changed(
         None => load(&base.project).and_then(|Loaded { ir, config, .. }| {
             let opts = options(opts.checker.clone(), &config, None)?;
             // The base's budget: a slice under another budget is checked.
-            let slices = check::slices_with(
+            let slices = check::slices_budgeted(
                 &ir,
                 opts.instances,
                 opts.values,
                 check::DEFAULT_ROWS,
                 check::DEFAULT_SYMMETRY,
                 &opts.scope,
-            )
-            .into_iter()
-            .map(|s| s.budgeted(&opts.budget))
-            .collect();
+                &opts.budget,
+            );
             Ok(check::Baseline::unchecked(slices))
         }),
     };
