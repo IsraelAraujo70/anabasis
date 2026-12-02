@@ -315,6 +315,226 @@ fn no_scope_or_an_empty_one_changes_nothing() {
     }
 }
 
+/// The excluded list is read off each process's statements, with no model
+/// of the processes out of scope (#116): it may list more than a model
+/// would keep, never fewer. On every corpus IR, with one entry point in
+/// scope and with one left out, every process out of scope that the
+/// unscoped slice keeps is listed.
+#[test]
+fn the_excluded_list_names_every_process_out_of_scope_the_whole_slice_keeps() {
+    let cases = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/cases");
+    let mut dirs: Vec<PathBuf> = fs::read_dir(&cases)
+        .expect("the corpus")
+        .map(|e| e.expect("an entry").path())
+        .collect();
+    dirs.sort();
+    let mut listed = 0;
+    for dir in dirs {
+        for variant in ["buggy", "fixed"] {
+            let ir = ir_of(&dir.join(variant));
+            let whole = check::slices(&ir, check::DEFAULT_INSTANCES, check::DEFAULT_VALUES);
+            for p in &ir.processes {
+                let only = Pattern::Method(p.id.clone());
+                for scope in [
+                    Scope {
+                        include: vec![only.clone()],
+                        exclude: vec![],
+                    },
+                    Scope {
+                        include: vec![],
+                        exclude: vec![only],
+                    },
+                ] {
+                    if scope.validate(&ir).is_err() {
+                        continue;
+                    }
+                    let scoped = check::slices_with(
+                        &ir,
+                        check::DEFAULT_INSTANCES,
+                        check::DEFAULT_VALUES,
+                        check::DEFAULT_ROWS,
+                        check::DEFAULT_SYMMETRY,
+                        &scope,
+                    );
+                    assert_eq!(scoped.len(), whole.len());
+                    for (s, w) in scoped.iter().zip(&whole) {
+                        let excluded = s.excluded().expect("a scope");
+                        for q in w.processes().iter().filter(|q| !scope.admits(q)) {
+                            assert!(
+                                excluded.iter().any(|x| x.process == q.id),
+                                "{} {variant} {}: {} is out of scope and kept, not listed",
+                                dir.display(),
+                                s.key(),
+                                q.id
+                            );
+                            listed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        listed > 100,
+        "only {listed} processes listed: the corpus changed?"
+    );
+}
+
+/// `ir` with `process` (JSON) added, out of a scope of `keep` alone: the
+/// unscoped slice keeps it, and the scoped slice lists it.
+fn assert_listed(ir: Ir, keep: &str, process: Value) {
+    let mut value = serde_json::to_value(&ir).expect("JSON");
+    let id = process["id"].as_str().expect("an id").to_owned();
+    value["processes"]
+        .as_array_mut()
+        .expect("processes")
+        .push(process);
+    let ir: Ir = serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"));
+    let scope = Scope {
+        include: vec![Pattern::Method(keep.into())],
+        exclude: vec![],
+    };
+    scope.validate(&ir).expect("a valid scope");
+    let whole = check::slices(&ir, check::DEFAULT_INSTANCES, check::DEFAULT_VALUES);
+    let scoped = check::slices_with(
+        &ir,
+        check::DEFAULT_INSTANCES,
+        check::DEFAULT_VALUES,
+        check::DEFAULT_ROWS,
+        check::DEFAULT_SYMMETRY,
+        &scope,
+    );
+    let mut kept = 0;
+    for (s, w) in scoped.iter().zip(&whole) {
+        if w.processes().iter().any(|p| p.id == id) {
+            kept += 1;
+            let excluded = s.excluded().expect("a scope");
+            assert!(
+                excluded.iter().any(|x| x.process == id),
+                "{}: {id} is kept unscoped, not listed: {excluded:?}",
+                s.key()
+            );
+        }
+    }
+    assert!(
+        kept > 0,
+        "no unscoped slice keeps {id}: the test proves nothing"
+    );
+}
+
+/// An entry point whose only statement is a lock on a constant key may
+/// block those who write the row: the model keeps it, so it is listed.
+#[test]
+fn an_excluded_lock_on_a_constant_key_is_listed() {
+    assert_listed(
+        docs(),
+        "DocsController.close",
+        json!({
+            "id": "MaintenanceJob.run", "trigger": {"kind": "cron", "schedule": "0 * * * *"},
+            "at": at(9), "body": [
+                {"op": "transaction", "isolation": "read_committed", "at": at(10), "body": [
+                    {"op": "lock", "kind": "key", "key": {"fn": "hashtext", "parts": ["maintenance"]},
+                     "at": at(11)}
+                ]}
+            ],
+        }),
+    );
+}
+
+/// The same lock inside a block (a labeled block or a `try`, IR v15) is
+/// listed too: nested statements are read wherever they are.
+#[test]
+fn an_excluded_lock_inside_a_block_is_listed() {
+    assert_listed(
+        docs(),
+        "DocsController.close",
+        json!({
+            "id": "MaintenanceJob.run", "trigger": {"kind": "cron", "schedule": "0 * * * *"},
+            "at": at(9), "body": [
+                {"op": "block", "label": 1, "at": at(9), "body": [
+                    {"op": "transaction", "isolation": "read_committed", "at": at(10), "body": [
+                        {"op": "lock", "kind": "key",
+                         "key": {"fn": "hashtext", "parts": ["maintenance"]}, "at": at(11)}
+                    ]}
+                ]}
+            ],
+        }),
+    );
+}
+
+/// An entry point whose only look at a queue is the filter of a write of
+/// a job (`queue: { status: ACTIVE }`) reads the queue: it is listed.
+#[test]
+fn an_excluded_write_whose_filter_reads_the_row_is_listed() {
+    assert_listed(
+        ir_of(&case("33-job-queue-paused", "fixed")),
+        "JobsController.pause",
+        json!({
+            "id": "JobsController.retry", "trigger": {"kind": "http", "route": "POST /jobs/:id/retry"},
+            "at": at(9), "body": [
+                {"op": "write", "entity": "Job", "row": {"id": "jobId"}, "where": {"in": ["PENDING"]},
+                 "to": "RUNNING", "on_no_match": "noop", "bind": "retried", "at": at(10),
+                 "related": [{"entity": "Queue", "fk": "queueId", "row": {"id": "queueId"},
+                              "where": {"in": ["ACTIVE"]}}]}
+            ],
+        }),
+    );
+}
+
+/// A second consumer of an outbox whose only statement marks its message
+/// in a table of its own is listed.
+#[test]
+fn an_excluded_consumer_that_only_marks_its_message_is_listed() {
+    assert_listed(
+        ir_of(&case("37-order-outbox-ship", "fixed")),
+        "OrdersController.cancel",
+        json!({
+            "id": "AuditConsumer.onOrderPaid",
+            "trigger": {"kind": "message", "transport": "kafka", "channel": "order.paid"},
+            "at": at(9),
+            "delivery": {"entity": "OutboxMessage", "param": "message", "filter": {"topic": "order.paid"},
+                         "at": at(9)},
+            "body": [
+                {"op": "claim", "entity": "ProcessedMessage", "key": {"messageId": "message.id"},
+                 "bind": "marked", "at": at(10)}
+            ],
+        }),
+    );
+}
+
+/// An entry point that only makes the call a promise counts is listed.
+#[test]
+fn an_excluded_counted_call_is_listed() {
+    assert_listed(
+        ir_of(&case("38-job-paid-call", "fixed")),
+        "JobsController.enqueue",
+        json!({
+            "id": "JobsController.retry", "trigger": {"kind": "http", "route": "POST /jobs/:id/retry"},
+            "at": at(9), "body": [
+                {"op": "call", "target": "GeocoderClient.geocode",
+                 "args": {"jobId": "id", "attempt": "attempt"}, "at": at(10)}
+            ],
+        }),
+    );
+}
+
+/// An entry point that only writes outbox rows a promise counts through
+/// its consumer is listed, with the consumer out of scope too.
+#[test]
+fn an_excluded_outbox_writer_is_listed() {
+    assert_listed(
+        ir_of(&case("37-order-outbox-ship", "fixed")),
+        "OrdersController.cancel",
+        json!({
+            "id": "OutboxController.replay", "trigger": {"kind": "http", "route": "POST /outbox/:id"},
+            "at": at(9), "body": [
+                {"op": "create", "entity": "OutboxMessage", "status": {"default": true},
+                 "set": {"orderId": "id"}, "tags": {"topic": "order.paid"}, "at": at(10)}
+            ],
+        }),
+    );
+}
+
 fn check_json(dir: &Path, code: i32) -> Value {
     let out = Command::new(BIN)
         .arg("check")

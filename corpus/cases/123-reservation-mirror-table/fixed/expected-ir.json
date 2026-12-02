@@ -1,0 +1,93 @@
+{
+  "ir": 16,
+  "entities": [
+    { "name": "Reservation", "status": {"field": "status", "enum": "ReservationStatus", "at": "prisma/schema.prisma:24:3"},
+      "default": "PENDING", "terminal": ["COMPLETED", "CANCELLED", "NO_SHOW"], "generated": ["id"],
+      "states": [
+        {"name": "PENDING", "at": "prisma/schema.prisma:11:3"},
+        {"name": "CONFIRMED", "at": "prisma/schema.prisma:12:3"},
+        {"name": "CHECKED_IN", "at": "prisma/schema.prisma:13:3"},
+        {"name": "COMPLETED", "at": "prisma/schema.prisma:14:3"},
+        {"name": "CANCELLED", "at": "prisma/schema.prisma:15:3"},
+        {"name": "NO_SHOW", "at": "prisma/schema.prisma:16:3"}
+      ] }
+  ],
+  "processes": [
+    { "id": "ReservationsController.book", "trigger": {"kind": "http", "route": "POST /reservations"},
+      "at": "src/reservations/reservations.controller.ts:14:3",
+      "body": [
+        { "op": "create", "entity": "Reservation", "status": {"default": true},
+          "at": "src/reservations/reservations.repository.ts:11:12",
+          "via": ["src/reservations/reservations.controller.ts:15:12", "src/reservations/reservations.service.ts:20:12"] }
+      ] },
+    { "id": "ReservationsController.changeStatus", "trigger": {"kind": "http", "route": "PATCH /reservations/:id/status"},
+      "at": "src/reservations/reservations.controller.ts:19:3",
+      "body": [
+        { "op": "if", "cond": "opaque", "at": "src/reservations/reservations.service.ts:26:7",
+          "via": ["src/reservations/reservations.controller.ts:20:12"],
+          "then": [
+            { "op": "write", "entity": "Reservation", "row": {"id": "id"},
+              "where": {"in": ["PENDING"]}, "to": "CONFIRMED", "on_no_match": "noop",
+              "at": "src/reservations/reservations.repository.ts:17:29",
+              "via": ["src/reservations/reservations.controller.ts:20:12", "src/reservations/reservations.service.ts:30:16", "src/reservations/reservations.service.ts:47:17"] }
+          ],
+          "else": [
+            { "op": "if", "cond": "opaque", "at": "src/reservations/reservations.service.ts:27:7",
+              "via": ["src/reservations/reservations.controller.ts:20:12"],
+              "then": [
+                { "op": "write", "entity": "Reservation", "row": {"id": "id"},
+                  "where": {"in": ["CONFIRMED"]}, "to": "CHECKED_IN", "on_no_match": "noop",
+                  "at": "src/reservations/reservations.repository.ts:17:29",
+                  "via": ["src/reservations/reservations.controller.ts:20:12", "src/reservations/reservations.service.ts:30:16", "src/reservations/reservations.service.ts:47:17"] }
+              ],
+              "else": [
+                { "op": "if", "cond": "opaque", "at": "src/reservations/reservations.service.ts:28:7",
+                  "via": ["src/reservations/reservations.controller.ts:20:12"],
+                  "then": [
+                    { "op": "write", "entity": "Reservation", "row": {"id": "id"},
+                      "where": {"in": ["CHECKED_IN"]}, "to": "COMPLETED", "on_no_match": "noop",
+                      "at": "src/reservations/reservations.repository.ts:17:29",
+                      "via": ["src/reservations/reservations.controller.ts:20:12", "src/reservations/reservations.service.ts:30:16", "src/reservations/reservations.service.ts:47:17"] }
+                  ],
+                  "else": [
+                    { "op": "if", "cond": "opaque", "at": "src/reservations/reservations.service.ts:29:7",
+                      "via": ["src/reservations/reservations.controller.ts:20:12"],
+                      "then": [
+                        { "op": "write", "entity": "Reservation", "row": {"id": "id"},
+                          "where": {"in": ["CONFIRMED"]}, "to": "NO_SHOW", "on_no_match": "noop",
+                          "at": "src/reservations/reservations.repository.ts:17:29",
+                          "via": ["src/reservations/reservations.controller.ts:20:12", "src/reservations/reservations.service.ts:30:16", "src/reservations/reservations.service.ts:47:17"] }
+                      ],
+                      "else": [
+                        { "op": "if", "cond": "opaque", "at": "src/reservations/reservations.service.ts:31:7",
+                          "via": ["src/reservations/reservations.controller.ts:20:12"],
+                          "then": [
+                            { "op": "write", "entity": "Reservation", "row": {"id": "id"},
+                              "where": {"in": ["PENDING", "CONFIRMED"]}, "to": "CANCELLED", "on_no_match": "noop",
+                              "at": "src/reservations/reservations.repository.ts:17:29",
+                              "via": ["src/reservations/reservations.controller.ts:20:12", "src/reservations/reservations.service.ts:33:16", "src/reservations/reservations.service.ts:47:17"] }
+                          ] }
+                      ] }
+                  ] }
+              ] }
+          ] }
+      ] },
+    { "id": "ReservationsController.onChannelEvent", "trigger": {"kind": "http", "route": "POST /reservations/channel-events"},
+      "at": "src/reservations/reservations.controller.ts:24:3",
+      "body": [
+        { "op": "if", "cond": "opaque", "at": "src/reservations/reservations.service.ts:41:5",
+          "via": ["src/reservations/reservations.controller.ts:25:12"],
+          "then": [
+            { "op": "write", "entity": "Reservation", "row": {"id": "event.reservationId"},
+              "where": {"in": ["PENDING", "CONFIRMED"]}, "to": "CANCELLED", "on_no_match": "noop",
+              "at": "src/reservations/reservations.repository.ts:17:29",
+              "via": ["src/reservations/reservations.controller.ts:25:12", "src/reservations/reservations.service.ts:42:13"] }
+          ] }
+      ] }
+  ],
+  "transition_tables": [
+    { "name": "RESERVATION_PREDECESSORS", "entity": "Reservation", "at": "src/reservations/reservation-state.ts:19:14",
+      "predecessors": {"CONFIRMED": ["PENDING"], "CHECKED_IN": ["CONFIRMED"], "COMPLETED": ["CHECKED_IN"], "CANCELLED": ["PENDING", "CONFIRMED"], "NO_SHOW": ["CONFIRMED"]} }
+  ],
+  "uncovered": []
+}

@@ -7,6 +7,7 @@
 
 mod common;
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -411,6 +412,13 @@ fn rows_the_extractor_cannot_see_into_are_havoc() {
                 "      data: [{ refundId: refund.id, amount: refund.amount }],",
                 data,
             );
+            // A debug build checks the spread's model (1,400 states, a
+            // recheck) in about 50 s alone: past the default 60 s under a
+            // loaded test run. The verdict is what this test is about.
+            let toml = d.join("anabasis.toml");
+            let mut text = fs::read_to_string(&toml).expect("anabasis.toml");
+            text.push_str("\n[check.budget]\nseconds = 600\ntotal = 600\n");
+            fs::write(&toml, text).expect("anabasis.toml");
         });
         assert_eq!(v, "violated", "{name}");
     }

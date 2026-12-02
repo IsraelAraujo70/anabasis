@@ -58,6 +58,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn exec(&mut self, stmt: &'a Statement<'a>) {
+        self.exec_statement(stmt);
+        // A statement that holds others ends with the last of them.
+        if !matches!(
+            stmt,
+            Statement::BlockStatement(_)
+                | Statement::IfStatement(_)
+                | Statement::SwitchStatement(_)
+        ) {
+            self.may_have_run();
+        }
+    }
+
+    fn exec_statement(&mut self, stmt: &'a Statement<'a>) {
         match stmt {
             Statement::ExpressionStatement(s) => {
                 self.eval(&s.expression);
@@ -79,10 +92,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     return;
                 }
                 let cond = self.to_cond(&test);
-                let then = self.capture(|x| x.exec(&s.consequent));
+                let (on_then, on_else) = self.test_narrowing(&s.test);
+                let then = self.capture(|x| x.with_narrowing(on_then, |x| x.exec(&s.consequent)));
                 let otherwise = self.capture(|x| {
                     if let Some(alt) = &s.alternate {
-                        x.exec(alt);
+                        x.with_narrowing(on_else, |x| x.exec(alt));
                     }
                 });
                 if !then.is_empty() || !otherwise.is_empty() {
@@ -455,15 +469,31 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let mut arms = Vec::new();
         for i in 0..s.cases.len() {
             let case = &s.cases[i];
+            let mut narrowing = None;
             let cond = case.test.as_ref().map(|t| {
                 let test = self.eval(t);
+                narrowing = self.narrowing(&s.discriminant, &disc, &test);
                 self.equality(&disc, &test, true)
             });
             let body = self.capture(|x| {
-                // Fall through into the following cases until a break.
-                for next in &s.cases[i..] {
-                    x.exec_block(&next.consequent);
-                }
+                x.with_narrowing(narrowing, |x| {
+                    // Fall through into the following cases until a case
+                    // that always leaves: what follows it never runs.
+                    for next in &s.cases[i..] {
+                        x.exec_block(&next.consequent);
+                        if matches!(
+                            next.consequent.last(),
+                            Some(
+                                Statement::ReturnStatement(_)
+                                    | Statement::ThrowStatement(_)
+                                    | Statement::BreakStatement(_)
+                                    | Statement::ContinueStatement(_)
+                            )
+                        ) {
+                            break;
+                        }
+                    }
+                })
             });
             let site = self.site(case.span);
             let body = ops::eliminate_exits(body, exit, &site);
@@ -731,6 +761,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
     // ----- expressions ------------------------------------------------------
 
     pub(crate) fn eval(&mut self, e: &'a Expression<'a>) -> Value<'a> {
+        let v = self.eval_unnarrowed(e);
+        let v = self.narrowed(e, v);
+        if may_run_code(e) {
+            self.may_have_run();
+        }
+        v
+    }
+
+    fn eval_unnarrowed(&mut self, e: &'a Expression<'a>) -> Value<'a> {
         // Whether the value of `e` is awaited where it is produced; only the
         // expression that produces it consumes the flag.
         let awaited = std::mem::replace(&mut self.awaited, false);
@@ -2312,7 +2351,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     // ----- names ------------------------------------------------------------
 
-    fn symbol_of(&self, file: FileId, id: &IdentifierReference<'a>) -> Option<SymbolId> {
+    pub(crate) fn symbol_of(&self, file: FileId, id: &IdentifierReference<'a>) -> Option<SymbolId> {
         let scoping = self.p.files[file].semantic.scoping();
         scoping.get_reference(id.reference_id.get()?).symbol_id()
     }
@@ -4576,5 +4615,23 @@ fn has_default(pattern: &BindingPattern<'_>) -> bool {
             p.elements.iter().flatten().any(has_default)
                 || p.rest.as_ref().is_some_and(|r| has_default(&r.argument))
         }
+    }
+}
+
+/// An expression that may itself run code: whatever follows it may see an
+/// input changed.
+fn may_run_code(e: &Expression<'_>) -> bool {
+    match e {
+        Expression::CallExpression(_)
+        | Expression::NewExpression(_)
+        | Expression::AwaitExpression(_)
+        | Expression::AssignmentExpression(_)
+        | Expression::UpdateExpression(_)
+        | Expression::TaggedTemplateExpression(_)
+        | Expression::YieldExpression(_)
+        | Expression::ImportExpression(_)
+        | Expression::ChainExpression(_) => true,
+        Expression::UnaryExpression(u) => u.operator == oxc_ast::ast::UnaryOperator::Delete,
+        _ => false,
     }
 }
