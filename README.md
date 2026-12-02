@@ -166,15 +166,16 @@ A false alarm or a pattern anabasis should understand is worth an
 
 ## Status
 
-The latest release is 0.7.2 ([GitHub Releases](https://github.com/IsraelAraujo70/anabasis/releases)).
 `anabasis check` reads a NestJS + Prisma + Postgres backend and checks five
 built-in promises on every status enum
 ([definitions](corpus/README.md#the-promises)), plus the promises you write
 about counters, balances and statuses in `anabasis.promises.ts`. Each answer
 comes from a TLA+ model of only the code that can affect the promise
-([how, and why it keeps the contract](docs/model.md)), run on the checker in
-[`crates/everystate`](crates/everystate); TLC agrees with it on every corpus
-model. `watch` and `check --changed` check again only what changed,
+([how, and why it keeps the contract](docs/model.md)), run on everystate;
+TLC agrees with it on every corpus model. The latest release is 0.7.2
+([GitHub Releases](https://github.com/IsraelAraujo70/anabasis/releases));
+on `main` the checker is built in ([`crates/everystate`](crates/everystate))
+and needs no separate install. `watch` and `check --changed` check again only what changed,
 `conform` checks recorded test runs against the model, and `--format sarif`
 puts violations in GitHub code scanning.
 
@@ -190,7 +191,7 @@ scope, stack, risks and decisions in [`docs/plan.md`](docs/plan.md).
 
 ## Install
 
-Not published yet: these work once the first release is tagged.
+Releases from 0.7.1 on are on npm and crates.io.
 
 ```sh
 npm install -D anabasis                 # the binary for your platform
@@ -210,7 +211,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # --changed needs the base commit
-      - uses: IsraelAraujo70/anabasis@v1.0.0
+      - uses: IsraelAraujo70/anabasis@v0.7.2
         with:
           project: path/to/project
 ```

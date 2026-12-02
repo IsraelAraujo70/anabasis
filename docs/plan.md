@@ -19,9 +19,9 @@ Where it goes now is four product lines, in this order, each a milestone
 4. **Spec creator** (long term): extract models precise enough to replace
    hand-written specs.
 
-anabasis is framework- and ORM-agnostic, with no per-framework adapters
-(the last row of the decision table). The v1 scope below is what the code
-reads today.
+anabasis is becoming framework- and ORM-agnostic, with no per-framework
+adapters (the last row of the decision table). The v1 scope below is what
+the code reads today: NestJS + Prisma + Postgres.
 
 ## How it decides what matters
 

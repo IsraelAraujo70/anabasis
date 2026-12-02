@@ -2,9 +2,9 @@
 
 anabasis checks concurrency in TypeScript backends with TLA+ and a model
 checker of its own, written in Rust and kept in this repository
-(`crates/everystate`). It goes in four lines, in this order. Each line is a
-milestone on GitHub, and each ends with an automated check or a measured
-result: do not start the next one with the previous one red.
+(`crates/everystate`). It goes in four lines, in this order of priority.
+Each line is a milestone on GitHub and ends with an automated check or a
+measured result. Line 2 started first and is under way; line 1 is next.
 
 | Line | What it gives | Milestone |
 |---|---|---|
@@ -13,8 +13,9 @@ result: do not start the next one with the previous one red.
 | 3. Stryker for TLA+ | Mutate real code and check that the specs notice; after a [cleanup][m14] | [v0.10 Stryker for TLA+][m15] |
 | 4. Spec creator | Extract models precise enough to replace hand-written specs | [Spec creator][m16], long term |
 
-anabasis is framework- and ORM-agnostic, with no per-framework adapters
-(see [below](#no-per-framework-adapters)). The decision and why are in the
+anabasis is becoming framework- and ORM-agnostic, with no per-framework
+adapters (see [below](#no-per-framework-adapters)); today it reads NestJS +
+Prisma + Postgres. The decision and why are in the
 [plan's decision table](plan.md#decisions) and on [#33][#33].
 
 ## Where it stands
@@ -52,10 +53,10 @@ its own model checker.
 - Done in this milestone: the checker in the repository ([#134][#134],
   PR [#142][#142]), the data-access table ([#135][#135], PR [#138][#138]),
   havoc subsumption ([#137][#137], PR [#139][#139]), SANY's precedence for
-  prefix `UNION` ([#140][#140], PR [#144][#144]).
+  prefix `UNION`, `SUBSET` and `DOMAIN` ([#140][#140], PR [#144][#144]).
 - In flight: framework-agnostic entry points ([#136][#136]), and a slice of
-  call resolution through dependency injection and function values
-  ([#66][#66]).
+  call resolution through dependency injection and function values (from
+  [#66][#66], which sits in the Spec creator milestone).
 - Small items for new contributors: [#49][#49], [#50][#50], [#51][#51],
   [#52][#52].
 
@@ -86,7 +87,7 @@ and liveness promises that credit repairs ([#86][#86],
 
 ## No per-framework adapters
 
-anabasis does not grow one adapter per framework, ORM or database.
+anabasis does not grow one adapter per framework or ORM.
 Express, Fastify and Hono ([#29][#29]) and TypeORM, Drizzle, Kysely and raw
 `pg` ([#30][#30]) are closed as not planned, and the v2.x milestones are
 closed. Instead:
@@ -119,7 +120,7 @@ request.
   releases 0.7.0 to 0.7.2 (PRs [#78][#78], [#81][#81], [#90][#90]).
 - **v1.x, outside world and scale**: declared assumptions ([#22][#22], PR
   [#67][#67]), several rows and symmetry ([#23][#23], [#39][#39], PR
-  [#79][#79]), refinement ([#24][#24], PR [#74][#74]).
+  [#79][#79]), CEGAR, refining the abstraction ([#24][#24], PR [#74][#74]).
 - **v1.x, richer promises and real-backend patterns**: precision pack
   ([#36][#36], PRs [#77][#77], [#85][#85]), ambient transactions
   ([#37][#37], PR [#69][#69]), `Decimal` ([#38][#38], PR [#80][#80]),
