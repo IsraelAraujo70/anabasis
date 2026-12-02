@@ -6,6 +6,9 @@ import {
   AsyncHelperContext,
   BaseContext,
   DecoratedContext,
+  DefaultedContext,
+  MergedContext,
+  RestCtorContext,
   GoodContext,
   LeakyContext,
   NamespacedContext,
@@ -47,6 +50,21 @@ function runNamespaced<T>(work: () => Promise<T>): Promise<T> {
 function runDecorated<T>(work: () => Promise<T>): Promise<T> {
   if (DecoratedContext.current()) return work();
   return base.$transaction((tx) => DecoratedContext.storage.run(tx, work));
+}
+
+function runMerged<T>(work: () => Promise<T>): Promise<T> {
+  if (MergedContext.current()) return work();
+  return base.$transaction((tx) => MergedContext.storage.run(tx, work));
+}
+
+function runDefaulted<T>(work: () => Promise<T>): Promise<T> {
+  if (DefaultedContext.current()) return work();
+  return base.$transaction((tx) => DefaultedContext.storage.run(tx, work));
+}
+
+function runRestCtor<T>(work: () => Promise<T>): Promise<T> {
+  if (RestCtorContext.current()) return work();
+  return base.$transaction((tx) => RestCtorContext.storage.run(tx, work));
 }
 
 /** Ambient wrappers whose store is a static field of a helper class (#121). */
@@ -99,6 +117,27 @@ export class StaticStoreController {
   @Post(':id/decorated')
   decorated(@Param('id') id: string) {
     return runDecorated(async () => { // uncovered: any
+      await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    });
+  }
+
+  @Post(':id/merged')
+  merged(@Param('id') id: string) {
+    return runMerged(async () => { // uncovered: any
+      await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    });
+  }
+
+  @Post(':id/defaulted')
+  defaulted(@Param('id') id: string) {
+    return runDefaulted(async () => { // uncovered: any
+      await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
+    });
+  }
+
+  @Post(':id/rest-ctor')
+  restCtor(@Param('id') id: string) {
+    return runRestCtor(async () => { // uncovered: any
       await this.db.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });
     });
   }

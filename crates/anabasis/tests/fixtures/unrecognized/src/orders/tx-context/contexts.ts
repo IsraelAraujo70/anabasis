@@ -61,3 +61,36 @@ export class DecoratedContext {
     return DecoratedContext.storage.getStore();
   }
 }
+
+/** A namespace merged into the class replaces its helper. */
+export class MergedContext {
+  static readonly storage = new AsyncLocalStorage<object>();
+
+  static current(): object | undefined {
+    return MergedContext.storage.getStore();
+  }
+}
+// biome-ignore lint: the merge is the point
+export namespace MergedContext {
+  export const late = true;
+}
+
+/** A store that is never empty: `getStore()` always joins. */
+export class DefaultedContext {
+  static readonly storage = new AsyncLocalStorage<object>({ defaultValue: {} } as never);
+
+  static current(): object | undefined {
+    return DefaultedContext.storage.getStore();
+  }
+}
+
+/** A constructor with a rest parameter, whose decorator gets the class. */
+export class RestCtorContext {
+  static readonly storage = new AsyncLocalStorage<object>();
+
+  constructor(@replaced() ..._args: unknown[]) {}
+
+  static current(): object | undefined {
+    return RestCtorContext.storage.getStore();
+  }
+}

@@ -3214,6 +3214,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn store_decl_ok(&self, store: &StoreRef) -> bool {
         let (file, symbol) = store.owner;
         let semantic = &self.p.files[file].semantic;
+        // A second declaration of the name (a merged `namespace`) may add
+        // or replace members the first one does not show.
+        if semantic.scoping().symbol_redeclarations(symbol).len() > 1 {
+            return false;
+        }
         let Some(field) = &store.field else {
             return matches!(semantic.symbol_declaration(symbol).kind(),
                 oxc_ast::AstKind::VariableDeclarator(d) if self.is_new_store(file, d.init.as_ref()));
@@ -3239,6 +3244,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     if m.kind == MethodDefinitionKind::Constructor =>
                 {
                     m.value.params.items.is_empty()
+                        && m.value.params.rest.is_none()
+                        && m.decorators.is_empty()
                         && m.value
                             .body
                             .as_ref()
@@ -3261,9 +3268,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let Some(Expression::NewExpression(n)) = init.map(strip_parens) else {
             return false;
         };
+        // `new AsyncLocalStorage({ defaultValue })` is never empty.
         let Expression::Identifier(c) = strip_parens(&n.callee) else {
             return false;
         };
+        if !n.arguments.is_empty() {
+            return false;
+        }
         self.symbol_of(file, c)
             .and_then(|s| self.p.files[file].imports.get(&s))
             .is_some_and(|import| {
