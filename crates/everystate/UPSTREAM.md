@@ -67,7 +67,14 @@ Each change is marked with an `anabasis:` comment.
 - `src/stdlib.rs`: `SubSeq` of a string with bounds outside it fails as
   for a sequence, as in TLC 1.7.4; upstream clamped them and went on (#145,
   `a_substring_out_of_bounds_is_an_error_as_in_tlc` in anabasis's
-  `tests/tla.rs`).
+  `tests/tla.rs`). `native_overrides()` exposes the `(module, operator)`
+  pairs of `stdlib::overrides()` and `community::overrides()` so `anabasis
+  tla` can check its per-operator allow-list against them (#153).
+
+- `src/model.rs`, `src/cli.rs`: an `ALIAS` naming an operator the spec does
+  not define no longer stops setup with exit 151; the run goes on and every
+  trace state prints its variables plus `_ALIASEvalError = "..."` through
+  the same path as an alias whose evaluation fails, as in TLC 1.8.0 (#153).
 
 ## Library modules
 

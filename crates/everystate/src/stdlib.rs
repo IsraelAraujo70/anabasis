@@ -1881,6 +1881,12 @@ fn overrides() -> Vec<Ov> {
     v
 }
 
+// anabasis: expose every (module, operator) pair replaced with native code, so `anabasis tla`
+// can compare its per-operator allow-list against the checker's overrides.
+pub fn native_overrides() -> Vec<(&'static str, &'static str)> {
+    overrides().into_iter().chain(crate::community::overrides()).map(|(m, op, ..)| (m, op)).collect()
+}
+
 /// Replaces the TLA+ definitions of loaded community modules by their native implementations.
 pub fn apply_overrides(loader: &Loader) {
     for (mname, op, ops, lazy, f) in overrides().into_iter().chain(crate::community::overrides()) {

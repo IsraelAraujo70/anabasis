@@ -108,6 +108,59 @@ fn tlc_in((java, jar): &(PathBuf, PathBuf), dir: &Path, spec: &str, flags: &[&st
     outcome(out.status.code(), &String::from_utf8_lossy(&out.stdout))
 }
 
+fn library_tlc_checker() -> Option<(PathBuf, String)> {
+    let cp = match std::env::var("ANABASIS_TLC_LIBRARY") {
+        Ok(cp) if !cp.is_empty() => cp,
+        _ if std::env::var_os("ANABASIS_REQUIRE_TLC").is_some() => {
+            panic!("set ANABASIS_TLC_LIBRARY to the TLC 1.8.0 + CommunityModules + TLAPS classpath")
+        }
+        _ => {
+            eprintln!("TLC (library) skipped: ANABASIS_TLC_LIBRARY is not set");
+            return None;
+        }
+    };
+    let (java, _) = tlc_checker()?;
+    Some((java, cp))
+}
+
+/// TLC 1.8.0 + CommunityModules + TLAPS on `spec` in `dir`.
+fn library_tlc_in(
+    (java, cp): &(PathBuf, String),
+    dir: &Path,
+    spec: &str,
+    flags: &[&str],
+) -> (Outcome, String) {
+    let scratch = dir.join(format!("tlc-lib-{spec}"));
+    let out = Command::new(java)
+        .arg(format!("-Djava.io.tmpdir={}", scratch.display()))
+        .args(["-XX:+UseParallelGC", "-cp"])
+        .arg(cp)
+        .arg("tlc2.TLC")
+        .arg("-metadir")
+        .arg(scratch.join("meta"))
+        .args(args(spec, flags))
+        .current_dir(dir)
+        .output()
+        .expect("library TLC runs");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    (outcome(out.status.code(), &stdout), stdout)
+}
+
+/// TLC with the library on a copy of the fixture: the files named after
+/// `spec` (`Spec.tla`, `Spec.cfg`, and a module `SpecInner.tla` it loads).
+fn library_tlc(spec: &str, flags: &[&str]) -> Option<(Outcome, String)> {
+    let tlc = library_tlc_checker()?;
+    let dir = TempDir::new(&format!("tla-lib-{spec}-{}", flags.join("")));
+    for entry in fs::read_dir(fixtures()).expect("the fixtures") {
+        let path = entry.expect("a fixture").path();
+        let name = path.file_name().expect("a file name").to_string_lossy();
+        if path.is_file() && name.starts_with(spec) {
+            fs::copy(&path, dir.0.join(&*name)).expect("a fixture copies");
+        }
+    }
+    Some(library_tlc_in(&tlc, &dir.0, spec, flags))
+}
+
 /// The run ends with `exit` (TLC's status for it), the distinct states and
 /// the length of the counterexample, on anabasis and on TLC.
 fn ends(spec: &str, flags: &[&str], exit: i32, distinct: Option<u64>, trace: usize) -> String {
@@ -122,6 +175,29 @@ fn ends(spec: &str, flags: &[&str], exit: i32, distinct: Option<u64>, trace: usi
         assert_eq!(theirs, want, "TLC on {spec} {flags:?}");
     }
     stdout
+}
+
+/// The run ends with `exit`, `distinct`, `trace` on anabasis and on TLC
+/// 1.8.0 with the CommunityModules jar and TLAPS library.
+fn ends_as_library_tlc(
+    spec: &str,
+    flags: &[&str],
+    exit: i32,
+    distinct: Option<u64>,
+    trace: usize,
+) -> (String, Option<String>) {
+    let (mine, stdout) = anabasis(spec, flags);
+    let want = Outcome {
+        exit,
+        distinct,
+        trace,
+    };
+    assert_eq!(mine, want, "anabasis tla {spec} {flags:?}:\n{stdout}");
+    let tlc_out = library_tlc(spec, flags).map(|(theirs, out)| {
+        assert_eq!(theirs, want, "library TLC on {spec} {flags:?}:\n{out}");
+        out
+    });
+    (stdout, tlc_out)
 }
 
 #[test]
@@ -217,26 +293,26 @@ fn a_spec_using_what_tla_does_not_support_is_refused_by_name_with_255() {
     assert_eq!(
         stdout,
         "Error: unsupported: the operator RandomElement (Random.tla:6): TLC picks its element at random\n\
-         Error: unsupported: the module SequencesExt (Helper.tla:3), from the TLA+ CommunityModules: the checker replaces its operators with code not compared with TLC\n\
+         Error: unsupported: the module Json (Helper.tla:3), from the TLA+ CommunityModules: the checker replaces its operators with code not compared with TLC\n\
          Error: unsupported: the module Missing (Helper.tla:3): it is not a standard module the checker implements, and there is no Missing.tla next to the spec\n\
          anabasis tla stops here instead of giving a verdict that could differ from TLC's.\n"
     );
 }
 
-/// TLC 1.7.4 stops on `ALIAS` with an exception; the checker reads it.
+/// TLC 1.7.4 stops on `POSTCONDITION`, and TLC 1.8.0 answers differently from the checker.
 #[test]
 fn a_configuration_keyword_tlc_does_not_read_is_refused_by_name_with_255() {
-    let (mine, stdout) = anabasis("Aliased", &[]);
+    let (mine, stdout) = anabasis("Postcond", &[]);
     assert_eq!(mine.exit, 255, "{stdout}");
     assert_eq!(
         stdout,
-        "Error: unsupported: the configuration keyword ALIAS (Aliased.cfg:4): TLC 1.7.4, which tla answers as, does not read it\n\
+        "Error: unsupported: the configuration keyword POSTCONDITION (Postcond.cfg:4): TLC 1.8.0 reads it and the checker answers differently (a constant postcondition, a liveness violation)\n\
          anabasis tla stops here instead of giving a verdict that could differ from TLC's.\n"
     );
-    if let Some(theirs) = tlc("Aliased", &[]) {
+    if let Some(theirs) = tlc("Postcond", &[]) {
         assert_eq!(
             theirs.exit, 255,
-            "TLC reads ALIAS: drop it from NEWER_CONFIG"
+            "TLC 1.7.4 reads POSTCONDITION: re-check refusal"
         );
     }
 }
@@ -317,7 +393,7 @@ fn the_configuration_refusals_read_is_the_one_the_checker_reads() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(255), "{stdout}");
     assert!(
-        stdout.contains("the configuration keyword ALIAS (nested/Holds.cfg:3)"),
+        stdout.contains("the configuration keyword POSTCONDITION (nested/Holds.cfg:3)"),
         "{stdout}"
     );
 }
@@ -362,19 +438,13 @@ fn tlcget_runs_only_as_a_bound_listed_as_an_invariant() {
         "TLCGet(\"distinct\") (BoundInAction.tla:6)",
         false,
     );
-    refused("Level", &[], "TLCGet (Level.tla:7)", false);
     // TLC 1.7.4 fails to rebuild the counterexample of a spec with a register
     refused("Registers", &[], "a TLC register (Registers.tla:5)", true);
 }
 
 #[test]
 fn a_module_file_is_scanned_even_when_the_spec_declares_one_of_its_name() {
-    refused(
-        "Shadow",
-        &[],
-        "the module SequencesExt (Helper.tla:3)",
-        false,
-    );
+    refused("Shadow", &[], "the module Json (Helper.tla:3)", false);
 }
 
 #[test]
@@ -389,11 +459,11 @@ fn a_refused_operator_substituted_in_the_configuration_is_refused() {
 
 #[test]
 fn the_last_config_is_the_one_scanned_as_the_checker_reads_the_last() {
-    // `-config Holds.cfg -config Aliased.cfg Holds.tla`
+    // `-config Holds.cfg -config Postcond.cfg Holds.tla`
     refused(
         "Holds",
-        &["-config", "Aliased.cfg"],
-        "the configuration keyword ALIAS (Aliased.cfg:4)",
+        &["-config", "Postcond.cfg"],
+        "the configuration keyword POSTCONDITION (Postcond.cfg:4)",
         false,
     );
 }
@@ -512,4 +582,465 @@ fn the_parallel_search_gives_tlcs_one_worker_answer() {
             assert_eq!(theirs, want, "TLC with one worker on {spec}");
         }
     }
+}
+
+#[test]
+fn tlaps_theorems_and_proofs_run_and_hold() {
+    ends_as_library_tlc("TlapsHolds", &[], 0, Some(3), 0);
+}
+
+#[test]
+fn tlaps_spec_violating_invariant_matches_tlc() {
+    let (out, _) = ends_as_library_tlc("TlapsUnsafe", &[], 12, Some(4), 4);
+    assert!(out.contains("Invariant Small is violated."), "{out}");
+}
+
+#[test]
+fn functions_compared_operators_drive_reachable_states() {
+    ends_as_library_tlc("LibFunctions", &[], 0, Some(3), 0);
+}
+
+#[test]
+fn finitesetsext_max_and_min_drive_reachable_states() {
+    let (out, _) = ends_as_library_tlc("LibFiniteSetsExt", &[], 12, Some(4), 4);
+    assert!(out.contains("Invariant Small is violated."), "{out}");
+}
+
+#[test]
+fn sequencesext_prefix_and_removeat_drive_reachable_states() {
+    ends_as_library_tlc("LibSequencesExt", &[], 0, Some(4), 0);
+}
+
+#[test]
+fn undirected_graphs_compared_operators_drive_reachable_states() {
+    ends_as_library_tlc("LibGraphs", &[], 0, Some(32), 0);
+}
+
+#[test]
+fn bitwise_and_or_xor_drive_reachable_states() {
+    ends_as_library_tlc("LibBitwise", &[], 0, Some(8), 0);
+}
+
+#[test]
+fn bagsext_add_and_remove_drive_reachable_states() {
+    ends_as_library_tlc("LibBagsExt", &[], 0, Some(3), 0);
+}
+
+#[test]
+fn relation_strict_total_order_drives_reachable_states() {
+    ends_as_library_tlc("LibRelation", &[], 0, Some(4), 0);
+}
+
+#[test]
+fn community_operators_agree_value_by_value_with_tlc() {
+    let (mine, tlc_out) = ends_as_library_tlc("LibValues", &[], 0, Some(0), 0);
+    let extract = |out: &str| -> Vec<String> {
+        out.lines()
+            .filter(|l| l.starts_with("<<\"v"))
+            .map(str::to_string)
+            .collect()
+    };
+    let mine_lines = extract(&mine);
+    let expected: Vec<&str> = vec![
+        "<<\"v01\", {}>>",
+        "<<\"v02\", {1, 2}>>",
+        "<<\"v03\", {1, 2}>>",
+        "<<\"v04\", {1, 4, 9}>>",
+        "<<\"v05\", <<\"a\", \"b\">>>>",
+        "<<\"v06\", [x |-> 1, y |-> 2]>>",
+        "<<\"v07\", <<>>>>",
+        "<<\"v08\", 4>>",
+        "<<\"v09\", <<\"r\", <<\"q\", <<\"p\", <<>>>>>>>>>>",
+        "<<\"v10\", <<\"c\", <<\"b\", <<\"a\", <<>>>>>>>>>>",
+        "<<\"v11\", 7>>",
+        "<<\"v12\", 3>>",
+        "<<\"v13\", 1>>",
+        "<<\"v14\", -5>>",
+        "<<\"v15\", -5>>",
+        "<<\"v16\", 4>>",
+        "<<\"v17\", 0>>",
+        "<<\"v18\", TRUE>>",
+        "<<\"v19\", TRUE>>",
+        "<<\"v20\", FALSE>>",
+        "<<\"v21\", FALSE>>",
+        "<<\"v22\", TRUE>>",
+        "<<\"v23\", TRUE>>",
+        "<<\"v24\", TRUE>>",
+        "<<\"v25\", FALSE>>",
+        "<<\"v26\", <<1, 3>>>>",
+        "<<\"v27\", <<2, 3>>>>",
+        "<<\"v28\", <<1, 2>>>>",
+        "<<\"v29\", <<>>>>",
+        "<<\"v30\", TRUE>>",
+        "<<\"v31\", FALSE>>",
+        "<<\"v32\", TRUE>>",
+        "<<\"v33\", TRUE>>",
+        "<<\"v34\", {{3}, {1, 2}}>>",
+        "<<\"v35\", TRUE>>",
+        "<<\"v36\", FALSE>>",
+        "<<\"v37\", TRUE>>",
+        "<<\"v38\", FALSE>>",
+        "<<\"v39\", 8>>",
+        "<<\"v40\", 64>>",
+        "<<\"v41\", 1>>",
+        "<<\"v42\", TRUE>>",
+        "<<\"v43\", TRUE>>",
+        "<<\"v44\", 1>>",
+        "<<\"v45\", 7>>",
+        "<<\"v46\", 6>>",
+        "<<\"v47\", 0>>",
+        "<<\"v48\", 7>>",
+        "<<\"v49\", 0>>",
+        "<<\"v50\", 512>>",
+        "<<\"v51\", 131071>>",
+        "<<\"v52\", 1>>",
+        "<<\"v53\", 1>>",
+        "<<\"v54\", TRUE>>",
+        "<<\"v55\", FALSE>>",
+        "<<\"v56\", FALSE>>",
+        "<<\"v57\", TRUE>>",
+        "<<\"v58\", [a |-> 1]>>",
+        "<<\"v59\", [a |-> 2]>>",
+        "<<\"v60\", <<1, 1, 1>>>>",
+        "<<\"v61\", (2 :> 1)>>",
+        "<<\"v62\", <<1>>>>",
+        "<<\"v63\", <<1>>>>",
+        "<<\"v64\", <<>>>>",
+    ];
+    assert_eq!(mine_lines, expected, "anabasis printed lines:\n{mine}");
+    if let Some(tlc_out) = tlc_out {
+        assert_eq!(extract(&tlc_out), mine_lines, "library TLC:\n{tlc_out}");
+    }
+}
+
+#[test]
+fn not_compared_native_operator_used_directly_is_refused() {
+    refused(
+        "RefuseDirect",
+        &[],
+        "the operator SetToSeq of the module SequencesExt (RefuseDirect.tla:5): the checker replaces it with code not compared with TLC",
+        false,
+    );
+}
+
+#[test]
+fn not_compared_native_operator_through_plain_library_operator_is_refused() {
+    refused(
+        "RefuseIndirect",
+        &[],
+        "the operator IsInjective of the module Functions (RefuseIndirect.tla:5): the checker replaces it with code not compared with TLC (through Injection)",
+        false,
+    );
+}
+
+#[test]
+fn not_compared_native_operator_through_instance_is_refused() {
+    refused(
+        "RefuseInstance",
+        &[],
+        "the operator IsInjective of the module Functions (RefuseInstance.tla:6): the checker replaces it with code not compared with TLC",
+        false,
+    );
+}
+
+#[test]
+fn not_compared_native_operator_named_in_config_is_refused() {
+    refused(
+        "RefuseCfgOp",
+        &[],
+        "the operator IsInjective of the module Functions (named in the configuration (RefuseCfgOp.cfg:3)): the checker replaces it with code not compared with TLC",
+        false,
+    );
+}
+
+#[test]
+fn bitwise_not_is_refused_by_name() {
+    refused(
+        "RefuseBitwiseNot",
+        &[],
+        "the operator Not of the module Bitwise (RefuseBitwiseNot.tla:6): the checker replaces it with code not compared with TLC",
+        false,
+    );
+}
+
+#[test]
+fn theorem_named_in_configuration_is_refused_and_tlc_exits_151() {
+    refused(
+        "TheoremInCfg",
+        &[],
+        "the theorem Small named in the configuration (TheoremInCfg.cfg:3): TLC takes only definitions",
+        false,
+    );
+    if let Some(theirs) = tlc("TheoremInCfg", &[]) {
+        assert_eq!(theirs.exit, 151, "TLC 1.7.4 on TheoremInCfg: {theirs:?}");
+    }
+}
+
+#[test]
+fn named_theorem_referenced_by_definition_is_scanned() {
+    refused(
+        "TheoremRefOp",
+        &[],
+        "the operator IsInjective of the module Functions (TheoremRefOp.tla:7): the checker replaces it with code not compared with TLC",
+        false,
+    );
+}
+
+#[test]
+fn not_compared_native_operator_only_in_proof_is_not_refused() {
+    ends_as_library_tlc("ProofOnlyOp", &[], 0, Some(3), 0);
+}
+
+#[test]
+fn identical_local_copy_of_embedded_module_runs_as_library() {
+    let dir = TempDir::new("tla-local-folds");
+    let folds = include_str!("../../everystate/lib/Folds.tla");
+    fs::write(
+        dir.0.join("Folds.tla"),
+        format!("\\* extra local comment\n\n{folds}"),
+    )
+    .expect("writes Folds.tla");
+    fs::write(
+        dir.0.join("LocalFolds.tla"),
+        "---- MODULE LocalFolds ----\n\
+         EXTENDS Naturals, Folds, Functions\n\
+         VARIABLE s\n\
+         Init == s = Range(<<1, 2, 2>>)\n\
+         Next == UNCHANGED s\n\
+         ====\n",
+    )
+    .expect("writes spec");
+    fs::write(dir.0.join("LocalFolds.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+
+    let (mine, stdout) = anabasis_in(&dir.0, "LocalFolds", &[]);
+    let want = Outcome {
+        exit: 0,
+        distinct: Some(1),
+        trace: 0,
+    };
+    assert_eq!(mine, want, "{stdout}");
+    if let Some(tlc) = library_tlc_checker() {
+        let (theirs, tlc_out) = library_tlc_in(&tlc, &dir.0, "LocalFolds", &[]);
+        assert_eq!(theirs, want, "{tlc_out}");
+    }
+}
+
+#[test]
+fn different_local_copy_of_native_embedded_module_is_refused() {
+    let dir = TempDir::new("tla-local-functions");
+    fs::write(
+        dir.0.join("Functions.tla"),
+        "---- MODULE Functions ----\n\
+         Range(f) == {}\n\
+         IsInjective(f) == FALSE\n\
+         ====\n",
+    )
+    .expect("writes Functions.tla");
+    fs::write(
+        dir.0.join("LocalFunc.tla"),
+        "---- MODULE LocalFunc ----\n\
+         EXTENDS Naturals, Functions\n\
+         VARIABLE s\n\
+         Init == s = Range(<<1, 2>>)\n\
+         Next == UNCHANGED s\n\
+         ====\n",
+    )
+    .expect("writes spec");
+    fs::write(dir.0.join("LocalFunc.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+
+    let (mine, stdout) = anabasis_in(&dir.0, "LocalFunc", &[]);
+    assert_eq!(mine.exit, 255, "{stdout}");
+    assert!(
+        stdout.contains(
+            "the file Functions.tla next to the spec (LocalFunc.tla:2): it is not the Functions of the CommunityModules release tla was compared with, and the checker and TLC replace operators of a module of that name"
+        ),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn different_local_copy_of_non_native_embedded_module_runs_as_user_module() {
+    let dir = TempDir::new("tla-local-relation");
+    fs::write(
+        dir.0.join("Relation.tla"),
+        "---- MODULE Relation ----\n\
+         EXTENDS Naturals\n\
+         CustomLt(a, b) == a < b\n\
+         ====\n",
+    )
+    .expect("writes Relation.tla");
+    fs::write(
+        dir.0.join("LocalRel.tla"),
+        "---- MODULE LocalRel ----\n\
+         EXTENDS Naturals, Relation\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == IF CustomLt(x, 2) THEN x' = x + 1 ELSE UNCHANGED x\n\
+         Inv == CustomLt(x, 3)\n\
+         ====\n",
+    )
+    .expect("writes spec");
+    fs::write(
+        dir.0.join("LocalRel.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .expect("writes cfg");
+
+    let (mine, stdout) = anabasis_in(&dir.0, "LocalRel", &[]);
+    let want = Outcome {
+        exit: 0,
+        distinct: Some(3),
+        trace: 0,
+    };
+    assert_eq!(mine, want, "{stdout}");
+    if let Some(tlc) = library_tlc_checker() {
+        let (theirs, tlc_out) = library_tlc_in(&tlc, &dir.0, "LocalRel", &[]);
+        assert_eq!(theirs, want, "{tlc_out}");
+    }
+}
+
+#[test]
+/// TLC 1.8.0 loads `Sequences` for its own trace module, so the file counts
+/// even for a spec that does not extend it.
+fn a_file_named_like_a_standard_module_next_to_the_spec_is_refused() {
+    let dir = TempDir::new("tla-local-sequences");
+    fs::write(
+        dir.0.join("Sequences.tla"),
+        "---- MODULE Sequences ----\n====\n",
+    )
+    .expect("writes Sequences.tla");
+    fs::write(
+        dir.0.join("LocalSeq.tla"),
+        "---- MODULE LocalSeq ----\n\
+         EXTENDS Naturals\n\
+         VARIABLE q\n\
+         Init == q = 1\n\
+         Next == UNCHANGED q\n\
+         ====\n",
+    )
+    .expect("writes spec");
+    fs::write(dir.0.join("LocalSeq.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+
+    let (mine, stdout) = anabasis_in(&dir.0, "LocalSeq", &[]);
+    assert_eq!(mine.exit, 255, "{stdout}");
+    assert!(
+        stdout.contains(
+            "the file Sequences.tla next to the spec: TLC loads it in place of its standard module Sequences, the checker does not"
+        ),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn alias_on_violation_matches_library_tlc_and_prints_alias_fields() {
+    let (out, tlc_out) = ends_as_library_tlc("AliasViolation", &[], 12, Some(4), 4);
+    assert!(out.contains("/\\ val = 3\n/\\ doubled = 6"), "{out}");
+    if let Some(tlc_out) = tlc_out {
+        assert!(
+            tlc_out.contains("/\\ val = 3\n/\\ doubled = 6"),
+            "{tlc_out}"
+        );
+    }
+}
+
+#[test]
+fn alias_on_liveness_lasso_with_primed_variables_matches_library_tlc() {
+    let (out, tlc_out) = ends_as_library_tlc("AliasLasso", &[], 13, Some(2), 2);
+    assert!(out.contains("/\\ cur = 0\n/\\ nxt = 1"), "{out}");
+    assert!(out.contains("/\\ cur = 1\n/\\ nxt = 0"), "{out}");
+    if let Some(tlc_out) = tlc_out {
+        assert!(tlc_out.contains("/\\ cur = 0\n/\\ nxt = 1"), "{tlc_out}");
+        assert!(tlc_out.contains("/\\ cur = 1\n/\\ nxt = 0"), "{tlc_out}");
+    }
+}
+
+#[test]
+fn alias_whose_evaluation_fails_matches_library_tlc() {
+    let (out, tlc_out) = ends_as_library_tlc("AliasEvalErr", &[], 12, Some(4), 4);
+    assert!(out.contains("/\\ _ALIASEvalError ="), "{out}");
+    if let Some(tlc_out) = tlc_out {
+        assert!(tlc_out.contains("/\\ _ALIASEvalError ="), "{tlc_out}");
+    }
+}
+
+#[test]
+fn an_alias_the_spec_cannot_see_is_an_alias_error_as_in_tlc() {
+    // `Shown` is a definition of a module the spec instantiates under a
+    // name: the spec itself has no `Shown`.
+    let (out, tlc_out) = ends_as_library_tlc("AliasUnseen", &[], 12, Some(4), 4);
+    let expected = "/\\ _ALIASEvalError = \"The alias Shown specified in the configuration file\\nis not defined in the specification.\"";
+    assert!(out.contains(expected), "{out}");
+    if let Some(tlc_out) = tlc_out {
+        assert!(tlc_out.contains(expected), "{tlc_out}");
+    }
+}
+
+#[test]
+fn an_alias_that_is_not_a_plain_record_of_the_spec_is_refused() {
+    let why = |alias: &str, cfg: &str| {
+        format!(
+            "the ALIAS {alias} ({cfg}.cfg): tla runs an alias only when the spec defines it, without parameters, as a record written [field |-> ...] with no field starting with _"
+        )
+    };
+    // a field TLC treats specially
+    refused(
+        "AliasUnderscore",
+        &[],
+        &why("Shown", "AliasUnderscore"),
+        false,
+    );
+    // a record built another way could carry one
+    refused("AliasBuilt", &[], &why("Shown", "AliasBuilt"), false);
+    // nothing the spec's files define
+    refused("AliasUndefined", &[], &why("Nope", "AliasUndefined"), false);
+}
+
+#[test]
+fn tlcget_level_is_refused_because_tlc_versions_disagree() {
+    refused(
+        "Level",
+        &[],
+        "TLCGet(\"level\") (Level.tla:7): TLC 1.7.4 and TLC 1.8.0 give different levels, so tla has no single answer to give",
+        false,
+    );
+}
+
+#[test]
+fn tlcget_config_is_refused() {
+    refused(
+        "TlcGetConfig",
+        &[],
+        "TLCGet (TlcGetConfig.tla:7): only TLCGet(\"distinct\") and integer registers have been compared with TLC",
+        false,
+    );
+}
+
+#[test]
+fn indented_action_with_tlcget_distinct_after_invariant_is_refused() {
+    refused(
+        "IndentedDistinct",
+        &[],
+        "TLCGet(\"distinct\") (IndentedDistinct.tla:7)",
+        false,
+    );
+}
+
+#[test]
+fn text_after_module_end_with_decimals_and_big_numbers_runs() {
+    ends("AfterEnd", &[], 0, Some(3), 0);
+}
+
+#[test]
+fn view_with_property_is_refused() {
+    refused(
+        "ViewProp",
+        &[],
+        "the configuration keyword VIEW with a PROPERTY (ViewProp.cfg): TLC rebuilds the counterexample of a temporal property from the view, and it can differ",
+        false,
+    );
+}
+
+#[test]
+fn view_without_property_runs_as_on_tlc() {
+    ends("ViewOnly", &[], 0, Some(2), 0);
 }

@@ -7,12 +7,16 @@
 //! with a warning as everystate's own command line does: a refused run can
 //! never be read as a verdict.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use everystate::ast::{Bound, E, InstNode, LetDef, ModuleNode, Node, SelK, Unit};
+use everystate::cfg::Config;
 use everystate::host::NativeHost;
+use everystate::intern::{name_str, str_of};
 use everystate::lexer::{T, Tok, lex};
+use everystate::parser::parse_module;
 
 /// The exit statuses `tla` sets itself; every other one is the checker's,
 /// which are TLC 1.7.4's (`USAGE`).
@@ -129,18 +133,14 @@ pub fn run(args: &[String]) -> u8 {
         .iter()
         .rposition(|a| a == "-config")
         .map(|i| argv[i + 1].as_str());
-    let cfg = std::fs::read_to_string(config_file(spec, config))
-        .ok()
-        .and_then(|text| everystate::cfg::parse_config(&text).ok());
-    let roles = Roles {
-        invariants: cfg.iter().flat_map(|c| c.invariants.clone()).collect(),
-        action_constraints: cfg
-            .iter()
-            .flat_map(|c| c.action_constraints.clone())
-            .collect(),
-    };
-    let mut refused = unsupported(spec, &roles);
-    refused.extend(unsupported_config(spec, config));
+    // Run the pre-check on a separate thread so parsing modules and the
+    // configuration does not intern strings into the checker's own string
+    // table before `run_cli` starts (string ids decide value order).
+    let refused = std::thread::scope(|s| {
+        s.spawn(|| check_unsupported(spec, config))
+            .join()
+            .expect("pre-check thread")
+    });
     if !refused.is_empty() {
         for r in refused {
             println!("Error: unsupported: {r}");
@@ -151,6 +151,77 @@ pub fn run(args: &[String]) -> u8 {
         return exit::ERROR;
     }
     status(everystate::cli::run_cli(&argv, Rc::new(NativeHost), &[]))
+}
+
+fn check_unsupported(spec: &Path, config: Option<&str>) -> Vec<String> {
+    let cfg_path = config_file(spec, config);
+    let mut cfg_read_refused = Vec::new();
+    let cfg_text = read(&cfg_path, &mut cfg_read_refused);
+    let cfg_words = cfg_text.as_deref().map(config_words).unwrap_or_default();
+    let cfg = cfg_text
+        .as_deref()
+        .and_then(|text| everystate::cfg::parse_config(text).ok());
+
+    let mut roles = Roles::default();
+    if let Some(c) = &cfg {
+        roles.invariants.extend(c.invariants.iter().cloned());
+        roles.constraints.extend(c.constraints.iter().cloned());
+        roles
+            .action_constraints
+            .extend(c.action_constraints.iter().cloned());
+        roles.alias = c.alias.clone();
+        for name in c
+            .init
+            .iter()
+            .chain(c.next.iter())
+            .chain(c.spec.iter())
+            .chain(c.properties.iter())
+            .chain(c.view.iter())
+            .chain(c.alias.iter())
+            .chain(c.symmetry.iter())
+            .chain(c.postconditions.iter())
+            .chain(c.possible.iter())
+            .chain(c.constants.iter().filter_map(|d| d.subst.as_ref()))
+        {
+            roles.other.insert(name.clone());
+        }
+    }
+
+    let cfg_names: BTreeSet<String> = cfg_words.iter().map(|(_, w)| w.clone()).collect();
+    let mut cfg_used: Vec<(String, String)> = cfg_words
+        .iter()
+        .map(|(line, w)| {
+            (
+                w.clone(),
+                format!("named in the configuration ({}:{line})", cfg_path.display()),
+            )
+        })
+        .collect();
+    if let (Some(c), Some(text)) = (&cfg, cfg_text.as_deref()) {
+        for d in &c.constants {
+            if let Some(sub) = &d.subst
+                && !cfg_names.contains(sub)
+            {
+                let line = text
+                    .lines()
+                    .enumerate()
+                    .find_map(|(i, l)| (l.contains("<-") && l.contains(sub)).then_some(i + 1))
+                    .unwrap_or(1);
+                cfg_used.push((
+                    sub.clone(),
+                    format!("named in the configuration ({}:{line})", cfg_path.display()),
+                ));
+            }
+        }
+    }
+
+    let mut refused = unsupported(spec, &roles, &cfg_path, &cfg_words, &cfg_names, &cfg_used);
+    refused.extend(cfg_read_refused);
+    refused.extend(unsupported_config(&cfg_path, &cfg_words, cfg.as_ref()));
+    // one line for two uses on one line
+    let mut said = BTreeSet::new();
+    refused.retain(|r| said.insert(r.clone()));
+    refused
 }
 
 /// The standard modules the checker implements itself.
@@ -175,26 +246,36 @@ const NOT_IN_TLC: &[(&str, &str)] = &[
     ("_Possible", "TLC 1.7.4 does not have it"),
 ];
 
-/// Modules whose operators the checker replaces with native code when a
-/// spec loads them (the TLA+ CommunityModules): that code has not been
-/// compared with TLC's Java overrides, so a spec using them is refused even
-/// with the module's file next to it.
+/// The library modules the checker embeds (`everystate::bundled`) and, of
+/// the operators it replaces with native code, the ones compared with TLC.
+const LIBRARY: &[(&str, &[&str])] = &[
+    ("TLAPS", &[]),
+    ("NaturalsInduction", &[]),
+    ("WellFoundedInduction", &[]),
+    ("FiniteSetTheorems", &[]),
+    ("SequenceTheorems", &[]),
+    ("FunctionTheorems", &[]),
+    ("Relation", &[]),
+    ("Folds", &[]),
+    ("BagsExt", &[]),
+    ("Functions", &["Range", "AntiFunction", "FoldFunctionOnSet"]),
+    ("FiniteSetsExt", &["Max", "Min"]),
+    ("SequencesExt", &["IsPrefix"]),
+    ("UndirectedGraphs", &["ConnectedComponents"]),
+    ("Bitwise", &["And", "Or", "Xor"]),
+];
+
+/// CommunityModules modules with native overrides that are not embedded:
+/// refused even with the module's file next to the spec.
 const NATIVE_COMMUNITY: &[&str] = &[
-    "BagsExt",
-    "Bitwise",
     "CSV",
     "Combinatorics",
     "DyadicRationals",
-    "FiniteSetsExt",
-    "Folds",
-    "Functions",
     "Graphs",
     "IOUtils",
     "Json",
     "SVG",
-    "SequencesExt",
     "Statistics",
-    "UndirectedGraphs",
     "VectorClocks",
 ];
 
@@ -205,16 +286,19 @@ const RANDOM: &[(&str, &str)] = &[
     ("JavaTime", "its value is the time of the run"),
 ];
 
-/// Configuration keywords TLC 1.7.4 does not read (it stops with an
-/// exception), which the checker does: a spec using them would get a
-/// verdict where TLC gives none.
-const NEWER_CONFIG: &[&str] = &[
-    "ALIAS",
-    "POSTCONDITION",
-    "POSTCONDITIONS",
-    "_PERIODIC",
-    "_POSSIBLE",
-    "_RL_REWARD",
+/// Configuration keywords that are refused by name, with why.
+const NEWER_CONFIG: &[(&str, &str)] = &[
+    (
+        "POSTCONDITION",
+        "TLC 1.8.0 reads it and the checker answers differently (a constant postcondition, a liveness violation)",
+    ),
+    (
+        "POSTCONDITIONS",
+        "TLC 1.8.0 reads it and the checker answers differently (a constant postcondition, a liveness violation)",
+    ),
+    ("_PERIODIC", "it has not been compared with TLC"),
+    ("_POSSIBLE", "it has not been compared with TLC"),
+    ("_RL_REWARD", "it has not been compared with TLC"),
 ];
 
 /// The configuration file the checker reads (`run_cli` in everystate's
@@ -278,35 +362,38 @@ fn bad_number(word: &str) -> Option<&'static str> {
 }
 
 /// What the run's configuration ([`config_file`]) uses that `tla` refuses:
-/// the keywords of [`NEWER_CONFIG`], numbers TLC does not take, and the
-/// operators and modules refused in a spec (a configuration can substitute
-/// one for a constant). A configuration that cannot be read is left to the
-/// checker.
-fn unsupported_config(spec: &Path, config: Option<&str>) -> Vec<String> {
-    let file = config_file(spec, config);
+/// the keywords of [`NEWER_CONFIG`], `VIEW` with a `PROPERTY`, numbers TLC
+/// does not take, and the operators and modules refused in a spec (a
+/// configuration can substitute one for a constant). A configuration that
+/// cannot be read is left to the checker.
+fn unsupported_config(file: &Path, words: &[(usize, String)], cfg: Option<&Config>) -> Vec<String> {
     let mut refused = Vec::new();
-    let Some(text) = read(&file, &mut refused) else {
-        return refused;
-    };
-    for (line, word) in config_words(&text) {
+    for (line, word) in words {
         let at = format!("{}:{line}", file.display());
-        if NEWER_CONFIG.contains(&word.as_str()) {
-            refused.push(format!(
-                "the configuration keyword {word} ({at}): TLC 1.7.4, which tla answers as, does not read it"
-            ));
+        if let Some((_, why)) = NEWER_CONFIG.iter().find(|(k, _)| *k == word) {
+            refused.push(format!("the configuration keyword {word} ({at}): {why}"));
         } else if let Some((_, why)) = RANDOM.iter().find(|(r, _)| *r == word) {
             refused.push(format!("the operator {word} ({at}): {why}"));
         } else if word == "TLCGet" || word == "TLCSet" {
             refused.push(format!(
-                "{word} named in the configuration ({at}): only TLCGet(\"distinct\") and the integer registers written in the spec have been compared with TLC 1.7.4"
+                "{word} named in the configuration ({at}): only TLCGet(\"distinct\") and the integer registers written in the spec have been compared with TLC"
             ));
         } else if let Some((_, why)) = NOT_IN_TLC.iter().find(|(n, _)| *n == word) {
             refused.push(format!("the module {word} ({at}): {why}"));
         } else if word.starts_with(|c: char| c.is_ascii_digit())
-            && let Some(why) = bad_number(&word)
+            && let Some(why) = bad_number(word)
         {
             refused.push(format!("the number {word} ({at}): {why}"));
         }
+    }
+    if let Some(c) = cfg
+        && c.view.is_some()
+        && !c.properties.is_empty()
+    {
+        refused.push(format!(
+            "the configuration keyword VIEW with a PROPERTY ({}): TLC rebuilds the counterexample of a temporal property from the view, and it can differ",
+            file.display()
+        ));
     }
     refused
 }
@@ -384,9 +471,26 @@ fn config_words(text: &str) -> Vec<(usize, String)> {
     words
 }
 
+/// Index just past the `====` that closes the first module, or `toks.len()`.
+fn first_module_end(toks: &[Tok]) -> usize {
+    let mut depth = 0usize;
+    for (i, w) in toks.windows(2).enumerate() {
+        if w[0].t == T::Sep && w[1].t == T::Kw && &*w[1].v == "MODULE" {
+            depth += 1;
+        } else if w[0].t == T::End {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return i + 1;
+            }
+        }
+    }
+    toks.len()
+}
+
 /// The tokens of `text`, strings aside, with every character outside ASCII
 /// replaced by a space: when they differ from the tokens of `text`, an
 /// operator or a name is written in Unicode, which TLC 1.7.4 does not lex.
+/// Only tokens up to the end of the first module are compared.
 fn uses_unicode(text: &str, toks: &[Tok]) -> bool {
     if text.is_ascii() {
         return false;
@@ -406,206 +510,702 @@ fn uses_unicode(text: &str, toks: &[Tok]) -> bool {
         )
     };
     match lex(&ascii, "", false) {
-        Ok(other) => !toks.iter().map(key).eq(other.iter().map(key)),
+        Ok(other) => {
+            let end = first_module_end(&other);
+            !toks.iter().map(key).eq(other[..end].iter().map(key))
+        }
         Err(_) => true,
     }
 }
 
-/// The definitions the configuration names as invariants and as action
-/// constraints.
-struct Roles {
-    invariants: BTreeSet<String>,
-    action_constraints: BTreeSet<String>,
+/// Whether two TLA+ sources have the same token stream (comments and layout
+/// do not count).
+fn same_tokens(a: &str, b: &str) -> bool {
+    let (Ok(ta), Ok(tb)) = (lex(a, "", false), lex(b, "", false)) else {
+        return false;
+    };
+    ta.len() == tb.len() && ta.iter().zip(&tb).all(|(x, y)| x.t == y.t && x.v == y.v)
 }
 
-/// Where `TLCGet` and `TLCSet` run as on TLC 1.7.4: TLC rebuilds a
-/// counterexample by evaluating the actions again from the initial state,
-/// where `TLCGet` or `TLCSet` can give another value (TLC then fails:
-/// "Failed to recover the initial state from its fingerprint"), so they may
-/// not reach an action. The models `check` generates use the two forms
-/// allowed, which the corpus compares with TLC: `TLCGet("distinct")` in a
-/// definition that is an INVARIANT, and integer registers (`TLCGet(1)`,
-/// `TLCSet(1, ...)`) in an ASSUME or in a definition that is an
-/// ACTION_CONSTRAINT; either definition used nowhere else.
+/// The definitions the configuration names in each role.
+#[derive(Default)]
+struct Roles {
+    invariants: BTreeSet<String>,
+    constraints: BTreeSet<String>,
+    action_constraints: BTreeSet<String>,
+    other: BTreeSet<String>,
+    alias: Option<String>,
+}
+
+/// Where `TLCGet` and `TLCSet` run as on TLC: TLC rebuilds a counterexample
+/// by evaluating the actions again from the initial state, where `TLCGet` or
+/// `TLCSet` can give another value (TLC then fails: "Failed to recover the
+/// initial state from its fingerprint"), so they may not reach an action.
 #[derive(Clone, Copy, PartialEq)]
 enum Use {
     Distinct,
     Register,
 }
 
-/// What `tla` refuses in `spec` and the modules it loads from its
-/// directory, each with where it is. A file that does not lex is left to
-/// the checker, which reports the parse error as TLC does.
-fn unsupported(spec: &Path, roles: &Roles) -> Vec<String> {
-    let dir = spec.parent().unwrap_or(Path::new(""));
-    let mut refused = Vec::new();
-    // (use, the definition it is in or "ASSUME", where) of each TLCGet and
-    // TLCSet ([`Use`]), and how many times each name is written in all the
-    // files read
-    let mut uses: Vec<(Use, String, String)> = Vec::new();
-    let mut written: std::collections::BTreeMap<String, usize> = Default::default();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut queue: Vec<PathBuf> = vec![spec.to_path_buf()];
-    while let Some(file) = queue.pop() {
-        let Some(text) = read(&file, &mut refused) else {
-            continue;
-        };
-        let Ok(toks) = lex(&text, "", false) else {
-            continue;
-        };
-        // TLC 1.7.4 reads the first module of a file and ignores what
-        // follows its end; the checker also loads a module written after.
-        let mut depth = 0usize;
-        let mut ended = false;
-        for w in toks.windows(2) {
-            if w[0].t == T::Sep && w[1].t == T::Kw && &*w[1].v == "MODULE" {
-                if ended {
-                    refused.push(format!(
-                        "a module after the end of the first ({}:{}): TLC 1.7.4 ignores what follows the first module's ====",
-                        file.display(),
-                        w[0].line
-                    ));
-                    break;
-                }
-                depth += 1;
-            } else if w[0].t == T::End {
-                depth = depth.saturating_sub(1);
-                ended |= depth == 0;
+fn visit_bounds(
+    bounds: &[Bound],
+    on_node: &mut impl FnMut(&Node),
+    on_inst: &mut impl FnMut(&InstNode),
+) {
+    for b in bounds {
+        if let Some(set) = &b.set {
+            visit_expr(set, on_node, on_inst);
+        }
+    }
+}
+
+/// Visits every node in `node` exhaustively (no `_ =>` arm on `ast::E`).
+fn visit_expr(node: &Node, on_node: &mut impl FnMut(&Node), on_inst: &mut impl FnMut(&InstNode)) {
+    on_node(node);
+    match &node.e {
+        E::Num(_) | E::Str(_, _) | E::Bool(_) | E::At | E::StepRef | E::AssumeProve => {}
+        E::App { args, .. } | E::Op(_, args) => {
+            for a in args {
+                visit_expr(a, on_node, on_inst);
             }
         }
-        let at = |t: &Tok| format!("{}:{}", file.display(), t.line);
-        if uses_unicode(&text, &toks) {
-            refused.push(format!(
-                "Unicode operators or names ({}): TLC 1.7.4 reads only ASCII",
-                file.display()
-            ));
+        E::Case { arms, other } => {
+            for (cond, expr) in arms {
+                visit_expr(cond, on_node, on_inst);
+                visit_expr(expr, on_node, on_inst);
+            }
+            if let Some(o) = other {
+                visit_expr(o, on_node, on_inst);
+            }
         }
-        // Modules this file declares (`---- MODULE Name ----` past the
-        // first): one may be extended when no file of that name exists.
-        let inner: BTreeSet<&str> = toks
-            .windows(3)
-            .filter(|w| {
-                w[0].t == T::Sep && w[1].t == T::Kw && &*w[1].v == "MODULE" && w[2].t == T::Id
-            })
-            .map(|w| &*w[2].v)
-            .collect();
-        let mut used: Vec<&Tok> = Vec::new();
-        let mut def = String::new();
-        for (i, t) in toks.iter().enumerate() {
-            let next = |k: usize| toks.get(i + k);
-            if t.t == T::Id {
-                *written.entry(t.v.to_string()).or_default() += 1;
-            }
-            // the definition (or ASSUME) the token is in: a top-level
-            // definition starts at column 1 with `Name ==` or `Name(...) ==`
-            if t.col == 1 {
-                if t.t == T::Kw && matches!(&*t.v, "ASSUME" | "ASSUMPTION") {
-                    def = "ASSUME".into();
-                } else if t.t == T::Id
-                    && toks[i + 1..]
-                        .iter()
-                        .take_while(|n| n.line == t.line || n.col > 1)
-                        .any(|n| &*n.v == "==")
-                {
-                    def = t.v.to_string();
-                } else {
-                    def = String::new();
-                }
-            }
-            match (t.t, &*t.v) {
-                (T::Kw, "EXTENDS") => {
-                    let mut j = i + 1;
-                    while let Some(m) = toks.get(j).filter(|m| m.t == T::Id) {
-                        used.push(m);
-                        match toks.get(j + 1) {
-                            Some(c) if &*c.v == "," => j += 2,
-                            _ => break,
+        E::Let { defs, body } => {
+            for d in *defs {
+                match d {
+                    LetDef::Def(def) => visit_expr(&def.body, on_node, on_inst),
+                    LetDef::Inst(inst) => {
+                        on_inst(inst);
+                        for (_, e) in &inst.substs {
+                            visit_expr(e, on_node, on_inst);
                         }
                     }
                 }
-                (T::Kw, "INSTANCE") => used.extend(next(1).filter(|m| m.t == T::Id)),
-                (T::Id, "TLCGet" | "TLCSet") => {
-                    let key = next(1).filter(|p| &*p.v == "(").and_then(|_| next(2));
-                    let close = if &*t.v == "TLCGet" { ")" } else { "," };
-                    let kind = match key {
-                        Some(k) if next(3).is_some_and(|c| &*c.v == close) => match k.t {
-                            T::Num => Some(Use::Register),
-                            T::Str if &*k.v == "distinct" && &*t.v == "TLCGet" => {
-                                Some(Use::Distinct)
-                            }
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    match kind {
-                        Some(kind) => uses.push((kind, def.clone(), at(t))),
-                        None => refused.push(format!(
-                            "{} ({}): only TLCGet(\"distinct\") and integer registers have been compared with TLC 1.7.4",
-                            t.v,
-                            at(t)
-                        )),
-                    }
-                }
-                (T::Id, op) => {
-                    if let Some((_, why)) = RANDOM.iter().find(|(r, _)| *r == op) {
-                        refused.push(format!("the operator {op} ({}): {why}", at(t)));
-                    }
-                }
-                (T::Num, n) => {
-                    if let Some(why) = bad_number(n) {
-                        refused.push(format!("the number {n} ({}): {why}", at(t)));
-                    }
-                }
-                _ => {}
+            }
+            visit_expr(body, on_node, on_inst);
+        }
+        E::Quant { bounds, body, .. } | E::FnDef { bounds, body, .. } => {
+            visit_bounds(bounds, on_node, on_inst);
+            visit_expr(body, on_node, on_inst);
+        }
+        E::Choose { bound, body } => {
+            if let Some(set) = &bound.set {
+                visit_expr(set, on_node, on_inst);
+            }
+            visit_expr(body, on_node, on_inst);
+        }
+        E::SetFilter { bound, pred } => {
+            if let Some(set) = &bound.set {
+                visit_expr(set, on_node, on_inst);
+            }
+            visit_expr(pred, on_node, on_inst);
+        }
+        E::SetMap { e, bounds } => {
+            visit_expr(e, on_node, on_inst);
+            visit_bounds(bounds, on_node, on_inst);
+        }
+        E::Rec(fields, _) | E::RecSet(fields) => {
+            for (_, e) in fields {
+                visit_expr(e, on_node, on_inst);
             }
         }
-        for m in used {
-            let name = &*m.v;
-            let path = dir.join(format!("{name}.tla"));
-            if let Some((_, why)) = NOT_IN_TLC.iter().find(|(n, _)| *n == name) {
-                refused.push(format!("the module {name} ({}): {why}", at(m)));
-            } else if NATIVE_COMMUNITY.contains(&name) {
-                refused.push(format!(
-                    "the module {name} ({}), from the TLA+ CommunityModules: the checker replaces its operators with code not compared with TLC",
-                    at(m)
-                ));
-            } else if BUILT_IN.contains(&name) {
-            } else if path.is_file() {
-                // Read even when the file also declares a module of this
-                // name: what it loads is refused too.
-                if seen.insert(name.to_string()) {
-                    queue.push(path);
+        E::Except { base, updates } => {
+            visit_expr(base, on_node, on_inst);
+            for (path, val) in updates {
+                for p in path {
+                    visit_expr(p, on_node, on_inst);
                 }
-            } else if !inner.contains(name) && seen.insert(name.to_string()) {
-                refused.push(format!(
-                    "the module {name} ({}): it is not a standard module the checker implements, and there is no {name}.tla next to the spec",
-                    at(m)
-                ));
+                visit_expr(val, on_node, on_inst);
+            }
+        }
+        E::FnApp { f, args } => {
+            visit_expr(f, on_node, on_inst);
+            for a in args {
+                visit_expr(a, on_node, on_inst);
+            }
+        }
+        E::Dot { e, .. } | E::Lambda { body: e, .. } | E::TQuant { body: e, .. } => {
+            visit_expr(e, on_node, on_inst);
+        }
+    }
+}
+
+/// Collects every applied name and `TLCGet`/`TLCSet` use in an evaluated
+/// expression of a user file.
+fn collect_user_expr(
+    root: &Node,
+    enclosing: &str,
+    file: &Path,
+    used_names: &mut Vec<(String, String)>,
+    tlc_uses: &mut Vec<(Use, String, String)>,
+    refused: &mut Vec<String>,
+) {
+    visit_expr(
+        root,
+        &mut |node| {
+            let E::App {
+                name, args, sel, ..
+            } = &node.e
+            else {
+                return;
+            };
+            let at = format!("{}:{}", file.display(), node.loc[0]);
+            let nm = name_str(*name);
+            used_names.push((nm.to_string(), at.clone()));
+            if let Some(sels) = sel {
+                for s in sels {
+                    if let SelK::Name(n) = s.k {
+                        let part = name_str(n);
+                        used_names.push((part.to_string(), at.clone()));
+                        if matches!(&*part, "TLCGet" | "TLCSet") {
+                            refused.push(format!(
+                                "{part} ({at}): only TLCGet(\"distinct\") and integer registers have been compared with TLC"
+                            ));
+                        }
+                    }
+                }
+            } else {
+                if &*nm != "!!" && nm.contains('!') {
+                    for part in nm.split('!') {
+                        used_names.push((part.to_string(), at.clone()));
+                        if matches!(part, "TLCGet" | "TLCSet") {
+                            refused.push(format!(
+                                "{part} ({at}): only TLCGet(\"distinct\") and integer registers have been compared with TLC"
+                            ));
+                        }
+                    }
+                }
+                if matches!(&*nm, "TLCGet" | "TLCSet") {
+                    let want_arity = if &*nm == "TLCGet" { 1 } else { 2 };
+                    if &*nm == "TLCGet"
+                        && args.len() == 1
+                        && matches!(&args[0].e, E::Str(s, _) if &**s == "level")
+                    {
+                        refused.push(format!(
+                            "TLCGet(\"level\") ({at}): TLC 1.7.4 and TLC 1.8.0 give different levels, so tla has no single answer to give"
+                        ));
+                    } else {
+                        let kind = if args.len() == want_arity {
+                            match &args[0].e {
+                                E::Num(_) => Some(Use::Register),
+                                E::Str(s, _) if &**s == "distinct" && &*nm == "TLCGet" => {
+                                    Some(Use::Distinct)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        match kind {
+                            Some(kind) => tlc_uses.push((kind, enclosing.to_string(), at)),
+                            None => refused.push(format!(
+                                "{nm} ({at}): only TLCGet(\"distinct\") and integer registers have been compared with TLC"
+                            )),
+                        }
+                    }
+                }
+            }
+        },
+        &mut |_| {},
+    );
+}
+
+/// Walks every evaluated unit of `module` and of modules nested in it.
+#[allow(clippy::too_many_arguments)]
+fn walk_user_module(
+    module: &ModuleNode,
+    top_level: bool,
+    file: &Path,
+    written: &BTreeMap<String, usize>,
+    cfg_names: &BTreeSet<String>,
+    named_theorems: &mut BTreeSet<String>,
+    used_names: &mut Vec<(String, String)>,
+    tlc_uses: &mut Vec<(Use, String, String)>,
+    refused: &mut Vec<String>,
+) {
+    for unit in &module.units {
+        match unit {
+            Unit::Variables(_) | Unit::Constants(_) | Unit::Recursive => {}
+            Unit::Def(def) => {
+                let enclosing = if top_level {
+                    name_str(def.name).to_string()
+                } else {
+                    String::new()
+                };
+                collect_user_expr(&def.body, &enclosing, file, used_names, tlc_uses, refused);
+            }
+            Unit::Assume { e, .. } => {
+                let enclosing = if top_level { "ASSUME" } else { "" };
+                collect_user_expr(e, enclosing, file, used_names, tlc_uses, refused);
+            }
+            Unit::Instance(inst) => {
+                for (_, e) in &inst.substs {
+                    collect_user_expr(e, "", file, used_names, tlc_uses, refused);
+                }
+            }
+            Unit::Theorem { name, e, .. } => {
+                if let Some(nm) = name {
+                    let tname = name_str(*nm);
+                    if top_level {
+                        named_theorems.insert(tname.to_string());
+                    }
+                    // A named theorem can be used as an expression by other
+                    // definitions, so skip its statement only when its name
+                    // is written nowhere else and not in the configuration.
+                    let unused = written.get(&*tname) == Some(&1) && !cfg_names.contains(&*tname);
+                    if !unused {
+                        collect_user_expr(e, "", file, used_names, tlc_uses, refused);
+                    }
+                }
+            }
+            Unit::Module(inner) => {
+                walk_user_module(
+                    inner,
+                    false,
+                    file,
+                    written,
+                    cfg_names,
+                    named_theorems,
+                    used_names,
+                    tlc_uses,
+                    refused,
+                );
             }
         }
     }
-    for (kind, def, at) in uses {
-        let alone = written.get(&def) == Some(&1);
-        let ok = match kind {
-            Use::Distinct => alone && roles.invariants.contains(&def),
-            Use::Register => def == "ASSUME" || (alone && roles.action_constraints.contains(&def)),
-        };
-        if !ok {
-            let (what, place) = match kind {
-                Use::Distinct => (
-                    "TLCGet(\"distinct\")",
-                    "in a definition that is an INVARIANT",
-                ),
-                Use::Register => (
-                    "a TLC register",
-                    "in an ASSUME or a definition that is an ACTION_CONSTRAINT",
-                ),
-            };
+}
+
+/// Collects the modules an embedded library module extends or instantiates,
+/// and the names each of its top-level definitions applies.
+fn index_library_module(
+    module: &ModuleNode,
+    mod_name: &str,
+    refs: &mut Vec<String>,
+    lib_defs: &mut BTreeMap<String, Vec<(String, Vec<String>)>>,
+) {
+    for ext in &module.extends {
+        refs.push(name_str(*ext).to_string());
+    }
+    for unit in &module.units {
+        match unit {
+            Unit::Variables(_) | Unit::Constants(_) | Unit::Recursive | Unit::Theorem { .. } => {}
+            Unit::Def(def) => {
+                let mut callees = BTreeSet::new();
+                visit_expr(
+                    &def.body,
+                    &mut |node| {
+                        if let E::App { name, sel, .. } = &node.e {
+                            let nm = name_str(*name);
+                            callees.insert(nm.to_string());
+                            if let Some(sels) = sel {
+                                for s in sels {
+                                    if let SelK::Name(n) = s.k {
+                                        callees.insert(name_str(n).to_string());
+                                    }
+                                }
+                            } else if &*nm != "!!" && nm.contains('!') {
+                                for part in nm.split('!') {
+                                    callees.insert(part.to_string());
+                                }
+                            }
+                        }
+                    },
+                    &mut |inst| {
+                        refs.push(name_str(inst.module).to_string());
+                    },
+                );
+                lib_defs
+                    .entry(name_str(def.name).to_string())
+                    .or_default()
+                    .push((mod_name.to_string(), callees.into_iter().collect()));
+            }
+            Unit::Instance(inst) => {
+                refs.push(name_str(inst.module).to_string());
+                for (_, e) in &inst.substs {
+                    visit_expr(e, &mut |_| {}, &mut |inner_inst| {
+                        refs.push(name_str(inner_inst.module).to_string())
+                    });
+                }
+            }
+            Unit::Assume { e, .. } => {
+                visit_expr(e, &mut |_| {}, &mut |inner_inst| {
+                    refs.push(name_str(inner_inst.module).to_string())
+                });
+            }
+            Unit::Module(inner) => {
+                index_library_module(inner, mod_name, refs, lib_defs);
+            }
+        }
+    }
+}
+
+/// Whether the definitions named `alias` at the top of the user's files are
+/// what `tla` has compared with TLC 1.8.0: at least one, each without
+/// parameters and written as a record `[field |-> ...]` with no field
+/// starting with `_` (TLC treats fields such as `_format` specially). A
+/// record TLC is given in any other way (a function with strings for
+/// domain, a library operator) could carry such a field.
+fn alias_is_a_plain_record(alias: &str, files: &[(PathBuf, ModuleNode)]) -> bool {
+    let mut defs = files
+        .iter()
+        .flat_map(|(_, module)| &module.units)
+        .filter_map(|unit| match unit {
+            Unit::Def(def) if &*name_str(def.name) == alias => Some(def),
+            _ => None,
+        })
+        .peekable();
+    defs.peek().is_some()
+        && defs.all(|def| {
+            def.params.is_empty()
+                && matches!(&def.body.e, E::Rec(fields, _)
+                    if fields.iter().all(|(field, _)| !str_of(*field).starts_with('_')))
+        })
+}
+
+struct ModuleState<'a> {
+    dir: &'a Path,
+    native_modules: &'a BTreeSet<&'static str>,
+    seen_user: BTreeSet<String>,
+    loaded_lib: BTreeMap<String, String>,
+    lib_queue: Vec<String>,
+    user_queue: Vec<PathBuf>,
+}
+
+impl ModuleState<'_> {
+    fn classify(
+        &mut self,
+        name: &str,
+        where_at: &str,
+        inner: &BTreeSet<&str>,
+        refused: &mut Vec<String>,
+    ) {
+        let path = self.dir.join(format!("{name}.tla"));
+        if let Some((_, why)) = NOT_IN_TLC.iter().find(|(n, _)| *n == name) {
+            refused.push(format!("the module {name} ({where_at}): {why}"));
+        } else if BUILT_IN.contains(&name) {
+            // the checker's own; a file of that name is refused for the
+            // whole directory ([`unsupported`])
+        } else if let Some((_, embedded)) = everystate::bundled::BUNDLED
+            .iter()
+            .find(|(n, _)| *n == name)
+        {
+            if !path.is_file() {
+                if !self.loaded_lib.contains_key(name) {
+                    self.loaded_lib
+                        .insert(name.to_string(), where_at.to_string());
+                    self.lib_queue.push(name.to_string());
+                }
+            } else if let Some(local_text) = read(&path, refused) {
+                if same_tokens(&local_text, embedded) {
+                    if !self.loaded_lib.contains_key(name) {
+                        self.loaded_lib
+                            .insert(name.to_string(), where_at.to_string());
+                        self.lib_queue.push(name.to_string());
+                    }
+                } else if self.native_modules.contains(name) {
+                    refused.push(format!(
+                        "the file {name}.tla next to the spec ({where_at}): it is not the {name} of the CommunityModules release tla was compared with, and the checker and TLC replace operators of a module of that name"
+                    ));
+                } else if self.seen_user.insert(name.to_string()) {
+                    self.user_queue.push(path);
+                }
+            }
+        } else if NATIVE_COMMUNITY.contains(&name) {
             refused.push(format!(
-                "{what} ({at}): it runs as on TLC 1.7.4 only {place}, used nowhere else; TLC evaluates actions again to rebuild a counterexample"
+                "the module {name} ({where_at}), from the TLA+ CommunityModules: the checker replaces its operators with code not compared with TLC"
+            ));
+        } else if path.is_file() {
+            // Read even when the file also declares a module of this
+            // name: what it loads is refused too.
+            if self.seen_user.insert(name.to_string()) {
+                self.user_queue.push(path);
+            }
+        } else if !inner.contains(name) && self.seen_user.insert(name.to_string()) {
+            refused.push(format!(
+                "the module {name} ({where_at}): it is not a standard module the checker implements, and there is no {name}.tla next to the spec"
             ));
         }
     }
+}
+
+/// What `tla` refuses in `spec` and the modules it loads from its
+/// directory, each with where it is. A file that does not lex or parse is
+/// left to the checker, which reports the parse error as TLC does.
+fn unsupported(
+    spec: &Path,
+    roles: &Roles,
+    cfg_path: &Path,
+    cfg_words: &[(usize, String)],
+    cfg_names: &BTreeSet<String>,
+    cfg_used: &[(String, String)],
+) -> Vec<String> {
+    let dir = spec.parent().unwrap_or(Path::new(""));
+    let native_pairs: BTreeSet<(&'static str, &'static str)> =
+        everystate::stdlib::native_overrides().into_iter().collect();
+    let native_modules: BTreeSet<&'static str> = native_pairs.iter().map(|(m, _)| *m).collect();
+    let compared_pairs: BTreeSet<(&'static str, &'static str)> = LIBRARY
+        .iter()
+        .flat_map(|(m, ops)| ops.iter().map(move |op| (*m, *op)))
+        .collect();
+
+    let mut refused = Vec::new();
+    // TLC reads a module from the spec's directory before its own, also the
+    // standard modules its own trace module loads, whatever the spec
+    // extends; the checker always uses the ones it implements.
+    for name in BUILT_IN {
+        let file = dir.join(format!("{name}.tla"));
+        if file.is_file() {
+            refused.push(format!(
+                "the file {} next to the spec: TLC loads it in place of its standard module {name}, the checker does not",
+                file.display()
+            ));
+        }
+    }
+    let mut tlc_uses: Vec<(Use, String, String)> = Vec::new();
+    let mut used_names: Vec<(String, String)> = Vec::new();
+    let mut written: BTreeMap<String, usize> = Default::default();
+    let mut parsed_users: Vec<(PathBuf, ModuleNode)> = Vec::new();
+    // a file that does not parse: the checker stops there, as TLC
+    let mut unparsed = false;
+    let mut lib_defs: BTreeMap<String, Vec<(String, Vec<String>)>> = Default::default();
+    let mut mods = ModuleState {
+        dir,
+        native_modules: &native_modules,
+        seen_user: BTreeSet::new(),
+        loaded_lib: BTreeMap::new(),
+        lib_queue: Vec::new(),
+        user_queue: vec![spec.to_path_buf()],
+    };
+
+    while !mods.user_queue.is_empty() || !mods.lib_queue.is_empty() {
+        while let Some(file) = mods.user_queue.pop() {
+            let Some(text) = read(&file, &mut refused) else {
+                continue;
+            };
+            let Ok(all_toks) = lex(&text, "", false) else {
+                continue;
+            };
+            // TLC 1.7.4 reads the first module of a file and ignores what
+            // follows its end; the checker also loads a module written after.
+            let mut depth = 0usize;
+            let mut ended = false;
+            let mut first_end = all_toks.len();
+            for (idx, w) in all_toks.windows(2).enumerate() {
+                if w[0].t == T::Sep && w[1].t == T::Kw && &*w[1].v == "MODULE" {
+                    if ended {
+                        refused.push(format!(
+                            "a module after the end of the first ({}:{}): TLC 1.7.4 ignores what follows the first module's ====",
+                            file.display(),
+                            w[0].line
+                        ));
+                        break;
+                    }
+                    depth += 1;
+                } else if w[0].t == T::End {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && !ended {
+                        ended = true;
+                        first_end = idx + 1;
+                    }
+                }
+            }
+            let toks = &all_toks[..first_end];
+            let at = |t: &Tok| format!("{}:{}", file.display(), t.line);
+            if uses_unicode(&text, toks) {
+                refused.push(format!(
+                    "Unicode operators or names ({}): TLC 1.7.4 reads only ASCII",
+                    file.display()
+                ));
+            }
+            // Modules this file declares (`---- MODULE Name ----` past the
+            // first): one may be extended when no file of that name exists.
+            let inner: BTreeSet<&str> = toks
+                .windows(3)
+                .filter(|w| {
+                    w[0].t == T::Sep && w[1].t == T::Kw && &*w[1].v == "MODULE" && w[2].t == T::Id
+                })
+                .map(|w| &*w[2].v)
+                .collect();
+            let mut used_mods: Vec<&Tok> = Vec::new();
+            for (i, t) in toks.iter().enumerate() {
+                let next = |k: usize| toks.get(i + k);
+                if t.t == T::Id {
+                    *written.entry(t.v.to_string()).or_default() += 1;
+                }
+                match (t.t, &*t.v) {
+                    (T::Kw, "EXTENDS") => {
+                        let mut j = i + 1;
+                        while let Some(m) = toks.get(j).filter(|m| m.t == T::Id) {
+                            used_mods.push(m);
+                            match toks.get(j + 1) {
+                                Some(c) if &*c.v == "," => j += 2,
+                                _ => break,
+                            }
+                        }
+                    }
+                    (T::Kw, "INSTANCE") => used_mods.extend(next(1).filter(|m| m.t == T::Id)),
+                    (T::Id, op) => {
+                        if let Some((_, why)) = RANDOM.iter().find(|(r, _)| *r == op) {
+                            refused.push(format!("the operator {op} ({}): {why}", at(t)));
+                        }
+                    }
+                    (T::Num, n) => {
+                        if let Some(why) = bad_number(n) {
+                            refused.push(format!("the number {n} ({}): {why}", at(t)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for m in used_mods {
+                mods.classify(&m.v, &at(m), &inner, &mut refused);
+            }
+            match parse_module(&text, "") {
+                Ok(module) => parsed_users.push((file, module)),
+                Err(_) => unparsed = true,
+            }
+        }
+        while let Some(mod_name) = mods.lib_queue.pop() {
+            let Some((_, src)) = everystate::bundled::BUNDLED
+                .iter()
+                .find(|(n, _)| *n == mod_name)
+            else {
+                continue;
+            };
+            let Ok(module) = parse_module(src, &mod_name) else {
+                continue;
+            };
+            let mut refs = Vec::new();
+            index_library_module(&module, &mod_name, &mut refs, &mut lib_defs);
+            let where_at = mods.loaded_lib[&mod_name].clone();
+            let empty = BTreeSet::new();
+            for r in refs {
+                mods.classify(&r, &where_at, &empty, &mut refused);
+            }
+        }
+    }
+
+    let mut named_theorems: BTreeSet<String> = BTreeSet::new();
+    for (file, module) in &parsed_users {
+        walk_user_module(
+            module,
+            true,
+            file,
+            &written,
+            cfg_names,
+            &mut named_theorems,
+            &mut used_names,
+            &mut tlc_uses,
+            &mut refused,
+        );
+    }
+    for (line, word) in cfg_words {
+        if named_theorems.contains(word) {
+            refused.push(format!(
+                "the theorem {word} named in the configuration ({}:{line}): TLC takes only definitions",
+                cfg_path.display()
+            ));
+        }
+    }
+
+    if let Some(alias) = &roles.alias
+        && !unparsed
+        && !alias_is_a_plain_record(alias, &parsed_users)
+    {
+        refused.push(format!(
+            "the ALIAS {alias} ({}): tla runs an alias only when the spec defines it, without parameters, as a record written [field |-> ...] with no field starting with _",
+            cfg_path.display()
+        ));
+    }
+
+    for (kind, def, at) in tlc_uses {
+        let alone = written.get(&def) == Some(&1) && !roles.other.contains(&def);
+        let ok = match kind {
+            Use::Distinct => {
+                alone
+                    && roles.invariants.contains(&def)
+                    && !roles.constraints.contains(&def)
+                    && !roles.action_constraints.contains(&def)
+            }
+            Use::Register => {
+                def == "ASSUME"
+                    || (alone
+                        && roles.action_constraints.contains(&def)
+                        && !roles.invariants.contains(&def)
+                        && !roles.constraints.contains(&def))
+            }
+        };
+        if !ok {
+            match kind {
+                Use::Distinct => refused.push(format!(
+                    "TLCGet(\"distinct\") ({at}): it runs as on TLC 1.7.4 only in a definition that is an INVARIANT, used nowhere else; TLC evaluates actions again to rebuild a counterexample"
+                )),
+                Use::Register => refused.push(format!(
+                    "a TLC register ({at}): it runs as on TLC 1.7.4 only in an ASSUME or a definition that is an ACTION_CONSTRAINT, used nowhere else; TLC evaluates actions again to rebuild a counterexample"
+                )),
+            }
+        }
+    }
+
+    // A2: walk from every name the user's evaluated units or configuration
+    // mention through the loaded embedded library modules.
+    if !lib_defs.is_empty() {
+        struct Work {
+            name: String,
+            origin: String,
+            through: Option<String>,
+        }
+        let mut work: VecDeque<Work> = VecDeque::new();
+        for (name, origin) in used_names.into_iter().chain(cfg_used.iter().cloned()) {
+            work.push_back(Work {
+                name,
+                origin,
+                through: None,
+            });
+        }
+        let mut expanded: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut reported: BTreeSet<(String, String)> = BTreeSet::new();
+        while let Some(item) = work.pop_front() {
+            let Some(defs) = lib_defs.get(&item.name) else {
+                continue;
+            };
+            for (module, callees) in defs {
+                if native_pairs.contains(&(module.as_str(), item.name.as_str())) {
+                    if compared_pairs.contains(&(module.as_str(), item.name.as_str())) {
+                        continue;
+                    }
+                    if reported.insert((module.clone(), item.name.clone())) {
+                        let via = match &item.through {
+                            Some(first) => format!(" (through {first})"),
+                            None => String::new(),
+                        };
+                        refused.push(format!(
+                            "the operator {} of the module {} ({}): the checker replaces it with code not compared with TLC{via}",
+                            item.name, module, item.origin
+                        ));
+                    }
+                } else if expanded.insert((module.clone(), item.name.clone())) {
+                    let through = item.through.clone().or_else(|| Some(item.name.clone()));
+                    for callee in callees {
+                        work.push_back(Work {
+                            name: callee.clone(),
+                            origin: item.origin.clone(),
+                            through: through.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     refused
 }
 
@@ -661,14 +1261,43 @@ mod tests {
     }
 
     #[test]
-    fn every_module_the_checker_overrides_natively_is_refused() {
-        for (module, ..) in everystate::community::overrides() {
+    fn library_and_native_override_tables_match_the_checker_and_tlc() {
+        let native: BTreeSet<(&str, &str)> =
+            everystate::stdlib::native_overrides().into_iter().collect();
+        let library_mods: BTreeSet<&str> = LIBRARY.iter().map(|(m, _)| *m).collect();
+        let bundled_mods: BTreeSet<&str> = everystate::bundled::BUNDLED
+            .iter()
+            .map(|(m, _)| *m)
+            .collect();
+
+        // Every bundled module is in LIBRARY and the reverse, and parses cleanly.
+        assert_eq!(library_mods, bundled_mods);
+        for (name, src) in everystate::bundled::BUNDLED {
+            parse_module(src, name)
+                .unwrap_or_else(|e| panic!("bundled {name} failed to parse: {e:?}"));
+        }
+
+        // Every pair in LIBRARY's compared lists is a native override of that module.
+        for (module, ops) in LIBRARY {
+            for op in *ops {
+                assert!(
+                    native.contains(&(module, op)),
+                    "({module}, {op}) in LIBRARY is not a native override"
+                );
+            }
+        }
+
+        // Every module with a native override is in LIBRARY or NATIVE_COMMUNITY (not both).
+        for (module, _) in &native {
+            let in_lib = library_mods.contains(module);
+            let in_refused = NATIVE_COMMUNITY.contains(module);
             assert!(
-                NATIVE_COMMUNITY.contains(&module),
-                "{module} has native overrides and is not refused"
+                in_lib ^ in_refused,
+                "{module} has native overrides: in_lib={in_lib}, in_refused={in_refused}"
             );
         }
-        // stdlib.rs's own list is private: read its source.
+
+        // Every built-in module the checker implements is either run or refused.
         let stdlib = include_str!("../../everystate/src/stdlib.rs");
         for new in stdlib.split("MB::new(\"").skip(1) {
             let module = new.split('"').next().unwrap_or_default();
@@ -679,12 +1308,59 @@ mod tests {
                 "the checker implements the module {module}, which tla neither runs nor refuses"
             );
         }
-        for push in stdlib.split("v.push((\"").skip(1) {
-            let module = push.split('"').next().unwrap_or_default();
-            assert!(
-                NATIVE_COMMUNITY.contains(&module),
-                "{module} has native overrides in stdlib.rs and is not refused"
-            );
+
+        // Every Java override in the pinned CommunityModules jar for the
+        // embedded modules is also overridden natively by the checker.
+        let java_overrides: &[(&str, &[&str])] = &[
+            (
+                "Functions",
+                &[
+                    "IsInjective",
+                    "AntiFunction",
+                    "FoldFunction",
+                    "FoldFunctionOnSet",
+                ],
+            ),
+            ("FiniteSetsExt", &["Quantify", "kSubset", "FoldSet"]),
+            (
+                "SequencesExt",
+                &[
+                    "SetToSeq",
+                    "SetToSeqs",
+                    "Contains",
+                    "LongestCommonPrefix",
+                    "FoldSeq",
+                    "FoldLeft",
+                    "FoldRight",
+                    "FoldLeftDomain",
+                    "FoldRightDomain",
+                    "IsPrefix",
+                    "SelectInSeq",
+                    "SelectInSubSeq",
+                    "SelectLastInSeq",
+                    "SelectLastInSubSeq",
+                    "RemoveFirst",
+                    "RemoveFirstMatch",
+                    "Suffixes",
+                    "AllSubSeqs",
+                    "ReplaceFirstSubSeq",
+                    "ReplaceAllSubSeqs",
+                ],
+            ),
+            (
+                "UndirectedGraphs",
+                &["SimplePath", "AreConnectedIn", "ConnectedComponents"],
+            ),
+            ("Bitwise", &["And", "Or", "Xor", "Not", "shiftR"]),
+            ("BagsExt", &["FoldBag"]),
+        ];
+        for (module, ops) in java_overrides {
+            for op in *ops {
+                assert!(
+                    native.contains(&(module, op)),
+                    "TLC Java override ({module}, {op}) is missing from everystate native_overrides()"
+                );
+            }
         }
     }
 
@@ -714,8 +1390,13 @@ mod tests {
 
     #[test]
     fn unicode_counts_in_tokens_only() {
-        let uses = |src: &str| uses_unicode(src, &lex(src, "", false).expect("lexes"));
+        let uses = |src: &str| {
+            let toks = lex(src, "", false).expect("lexes");
+            let end = first_module_end(&toks);
+            uses_unicode(src, &toks[..end])
+        };
         assert!(!uses("---- MODULE M ----\n\\* café\nX == \"ü\"\n===="));
+        assert!(!uses("---- MODULE M ----\nX == 1\n====\nSection 1.3 ≥ 2"));
         assert!(uses("---- MODULE M ----\nX ≜ 1\n===="));
         assert!(uses("---- MODULE M ----\nX == 1 ∧ 2\n===="));
     }
