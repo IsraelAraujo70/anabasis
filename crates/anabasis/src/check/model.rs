@@ -1565,15 +1565,20 @@ fn resolve_summaries<'i>(
         Target::Promise(_) => None,
     };
     // Of any other entity the model may read every field the IR lists; of
-    // an entity the IR does not hold, anything, as before. A write of an
-    // entity with a lease is one even when it sets nothing tracked (a
-    // fenced lease asks every write of its row), as is a write of the
-    // lease model's own row: such a summary is always read.
+    // an entity the IR does not hold, anything, as before. A summary of
+    // the lease model's own row is a write even when it sets nothing
+    // tracked (a fenced lease asks every write of its row), and so is one
+    // of an outbox a consumer is fed by (a filter on a text field the IR
+    // does not track may start matching): such a summary is always read.
     let reads = |name: &str, fields: &[String]| -> bool {
         let Some(e) = ir.entities.iter().find(|e| e.name == name) else {
             return true;
         };
-        if !e.times.is_empty() || name == entity.name && own.is_none() {
+        let outbox = ir
+            .processes
+            .iter()
+            .any(|p| p.delivery.as_ref().is_some_and(|d| d.entity == name));
+        if outbox || name == entity.name && own.is_none() {
             return true;
         }
         fields.iter().any(|field| {

@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
-use oxc_ast::ast::CallExpression;
+use oxc_ast::ast::{CallExpression, Expression};
 use oxc_span::Span;
 
 use super::ops::IOp;
@@ -82,15 +82,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         span: Span,
     ) -> Option<Summary> {
         let key = summary_key(func)?;
-        for arg in args {
-            // A class handed in: its static methods, or what `new` builds.
-            let class = match arg {
-                Value::Class(c) => self.class_reaches_db(*c, *c, false),
-                _ => false,
-            };
-            if class || self.value_reaches_db(arg) {
-                return None;
-            }
+        if !args.iter().all(plain_data) {
+            return None;
         }
         if !self.func_reaches_db(func) {
             return None;
@@ -109,9 +102,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let depth = self.summarizing.len();
         self.summarizing.push(key);
         let outer_read = std::mem::replace(&mut self.summary_read, usize::MAX);
+        let outer_lost = std::mem::take(&mut self.summary_lost);
         let ops = self.run_detached(func, span);
         let mut summary = Summary::new();
         self.summarize_ops(&ops, &mut summary);
+        // It called code it lost track of, which an argument may have
+        // chosen: anything, as a `void` was before.
+        if std::mem::replace(&mut self.summary_lost, outer_lost) {
+            for entity in 0..self.ents.len() {
+                join(&mut summary, entity, None);
+            }
+        }
         let lowest = self.summary_read;
         self.summarizing.pop();
         // One that read a method still open further out lacks its writes.
@@ -153,6 +154,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.ambient_ctx.take(),
             self.ambient_store.take(),
             self.ambient_pending.take(),
+            self.ambient_body_depth.take(),
             std::mem::take(&mut self.txs),
             std::mem::take(&mut self.choices),
             std::mem::take(&mut self.loops),
@@ -168,6 +170,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.ambient_ctx,
             self.ambient_store,
             self.ambient_pending,
+            self.ambient_body_depth,
             self.txs,
             self.choices,
             self.loops,
@@ -177,6 +180,47 @@ impl<'p, 'a> Extractor<'p, 'a> {
         ) = saved;
         self.frames = frames;
         ops
+    }
+
+    /// While a summary is computed: a call or `new` the extractor does not
+    /// follow, whose callee comes from the method's own values (a parameter,
+    /// a local, `this`, a computed key, the result of a call) rather than a
+    /// global or a module's binding, may be anything an argument chose (a
+    /// handler picked from a table, a class or callback handed in): the
+    /// summary is then anything.
+    pub(crate) fn note_lost_callee(&mut self, callee: &'a Expression<'a>) {
+        // The ambient wrapper's own body, whose shape the extractor checked:
+        // its `work()` and the hooks of its queue are followed elsewhere.
+        if self.summarizing.is_empty()
+            || self.summary_lost
+            || self.ambient_body_depth == Some(self.frames.len())
+        {
+            return;
+        }
+        let mut e = super::interp::strip_parens(callee);
+        let lost = loop {
+            match e {
+                Expression::StaticMemberExpression(m) => e = super::interp::strip_parens(&m.object),
+                Expression::ComputedMemberExpression(m) => {
+                    if !matches!(
+                        m.expression,
+                        Expression::StringLiteral(_) | Expression::NumericLiteral(_)
+                    ) {
+                        break true;
+                    }
+                    e = super::interp::strip_parens(&m.object);
+                }
+                Expression::Identifier(id) => {
+                    let file = self.file();
+                    break self.symbol_of(file, id).is_some_and(|s| {
+                        let scoping = self.p.files[file].semantic.scoping();
+                        scoping.symbol_scope_id(s) != scoping.root_scope_id()
+                    });
+                }
+                _ => break true,
+            }
+        };
+        self.summary_lost |= lost;
     }
 
     /// Adds to `out` what `ops` may write.
@@ -279,6 +323,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 ),
             );
         }
+    }
+}
+
+/// A value no database work can be reached through: what an argument must
+/// be for a summary computed with unknown arguments to stand for the call.
+fn plain_data(v: &Value<'_>) -> bool {
+    match v {
+        Value::Unknown
+        | Value::Missing
+        | Value::Undefined
+        | Value::Null
+        | Value::Bool(_)
+        | Value::Num(_)
+        | Value::Str(_)
+        | Value::Template(_)
+        | Value::Name(_)
+        | Value::Status(_)
+        | Value::Row(_)
+        | Value::Count(_)
+        | Value::Enum(_) => true,
+        Value::Array(items) => items.iter().all(plain_data),
+        Value::Object(o) => !o.opaque && o.props.iter().all(|(_, v)| plain_data(v)),
+        _ => false,
     }
 }
 

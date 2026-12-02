@@ -1764,6 +1764,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if self.pure > 0 && !matches!(callee, Value::Class(_)) {
             return Value::Unknown;
         }
+        if !matches!(callee, Value::Class(_) | Value::DecimalCtor) {
+            self.note_lost_callee(&n.callee);
+        }
         if matches!(callee, Value::DecimalCtor) {
             return self.decimal_of(&n.arguments);
         }
@@ -1873,11 +1876,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             if self.value_reaches_db(&Value::Array(items.clone())) =>
                         {
                             Value::Reaching(items)
-                        }
-                        // Some property or member (`handlers[action]`,
-                        // `this[key]`), unknown which.
-                        other if self.value_reaches_db(&other) => {
-                            Value::Reaching(Rc::new(vec![other]))
                         }
                         _ => Value::Unknown,
                     },
@@ -3347,6 +3345,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let has_queue = store.queue_key.is_some();
         let saved = self.ambient_pending.replace((work.clone(), false));
+        let saved_depth = self.ambient_body_depth.replace(self.frames.len() + 1);
         let saved_store = self.ambient_store.replace(store);
         let saved_opened = self.ambient_opened.take();
         let mut value = Value::Unknown;
@@ -3354,6 +3353,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let opened = self.ambient_pending.as_ref().is_some_and(|(_, o)| *o);
         let tx = std::mem::replace(&mut self.ambient_opened, saved_opened);
         self.ambient_pending = saved;
+        self.ambient_body_depth = saved_depth;
         self.ambient_store = saved_store;
         if !opened {
             self.block.append(&mut body);
@@ -3446,6 +3446,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.ambient_ctx.take(),
             self.ambient_store.take(),
             self.ambient_pending.take(),
+            self.ambient_body_depth.take(),
             std::mem::take(&mut self.txs),
         );
         let ops = self.capture(|x| {
@@ -3456,6 +3457,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.ambient_ctx,
             self.ambient_store,
             self.ambient_pending,
+            self.ambient_body_depth,
             self.txs,
         ) = saved;
         ops
@@ -3710,6 +3712,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Some((object, _)) => object,
             None => &call.callee,
         };
+        self.note_lost_callee(&call.callee);
         let reaches = args.iter().any(|a| self.value_reaches_db(a))
             || self.expr_reaches_db(callee_expr, false);
         for arg in &args {

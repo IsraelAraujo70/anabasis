@@ -1,6 +1,6 @@
 import { Controller, Param, Post } from '@nestjs/common';
 import { AcctStatus } from './generated/prisma/enums.js';
-import { LoudService, pingWith, Shutter } from './loud.service.js';
+import { ArrowShutter, LoudService, pingWith, Shutter } from './loud.service.js';
 import { PrismaService } from './prisma.service.js';
 import { SideService } from './side.service.js';
 
@@ -26,6 +26,26 @@ export class AcctsController {
   @Post(':id/class')
   klass(@Param('id') id: string) {
     void this.side.runWith(id, Shutter); // case: class
+  }
+
+  @Post(':id/nested-class')
+  nestedClass(@Param('id') id: string) {
+    void this.side.runWith(id, { shut: (x: string) => this.loud.ping(x) }); // case: nested
+  }
+
+  @Post(':id/arrow-field')
+  arrowField(@Param('id') id: string) {
+    void this.side.runWith(id, new ArrowShutter()); // case: arrow-field
+  }
+
+  @Post(':id/later')
+  later(@Param('id') id: string) {
+    void this.side.later(id, () => this.loud.ping(id)); // case: library-callback
+  }
+
+  @Post(':id/class-table')
+  classTable(@Param('id') id: string) {
+    void this.side.dispatchClass(id, 'noop'); // case: class-table
   }
 
   @Post(':id/dispatch')

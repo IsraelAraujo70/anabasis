@@ -121,6 +121,15 @@ fn a_void_call_is_the_write_summary_of_its_method() {
         // argument any value, any handler may run (one that reaches the
         // database is code the extractor does not follow there).
         ("computed-key", every(), true),
+        // Review round 2: an object holding a function, an instance built
+        // with `new` (an arrow field), anything but plain data, is no
+        // argument a summary stands for; a class picked from a table by an
+        // argument is code the summary loses track of: every entity.
+        ("nested", every(), true),
+        ("arrow-field", every(), true),
+        ("class-table", every(), true),
+        // A callback handed in and passed on to a library (`setTimeout`).
+        ("library-callback", every(), true),
         // A callback that reaches the database, a `void` inside a
         // transaction, a closure: what a `void` was before, every entity.
         ("callback", every(), true),

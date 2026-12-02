@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { AcctStatus, CardStatus } from './generated/prisma/enums.js';
+import { HELPERS } from './loud.service.js';
 import { PrismaService } from './prisma.service.js';
 
 @Injectable()
@@ -68,6 +69,16 @@ export class SideService {
     };
     const handler = handlers[action];
     await handler();
+  }
+
+  async dispatchClass(id: string, action: 'noop' | 'shut') {
+    await this.prisma.audit.create({ data: { acctId: id, text: action } });
+    await HELPERS[action].shut(id);
+  }
+
+  async later(id: string, work: () => Promise<unknown>) {
+    await this.prisma.audit.create({ data: { acctId: id, text: 'later' } });
+    setTimeout(work, 1_000);
   }
 
   async run(id: string, work: () => Promise<unknown>) {

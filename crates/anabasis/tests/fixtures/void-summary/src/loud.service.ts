@@ -12,6 +12,21 @@ export class Shutter {
   }
 }
 
+/** Shuts an account from an arrow field of each instance. */
+export class ArrowShutter {
+  shut = async (id: string) => {
+    await db.acct.update({ where: { id }, data: { status: AcctStatus.SHUT } });
+  };
+}
+
+/** Does nothing to an account. */
+export class NoopHelper {
+  static async shut(_id: string) {}
+}
+
+/** The helper for each action. */
+export const HELPERS = { noop: NoopHelper, shut: Shutter };
+
 /** Has the service it is handed ping an account. */
 export async function pingWith(service: { ping(id: string): Promise<void> }, id: string) {
   await service.ping(id);

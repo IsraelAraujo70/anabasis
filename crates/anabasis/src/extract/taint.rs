@@ -35,11 +35,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 None => self.class_reaches_db(inst.class, inst.class, inst.container),
             },
-            // Arguments fixed by `.bind` are passed to it when it runs.
-            Value::Func(f) => {
-                let f = f.clone();
-                self.func_reaches_db(&f) || f.bound.iter().any(|v| self.value_reaches_db(v))
-            }
+            Value::Func(f) => self.func_reaches_db(f),
             // Code that gets the queue may queue anything on it, which runs
             // after the commit: the queue is lost (`ambient_wrapper_call`).
             Value::AfterCommit(tx) => {
@@ -275,7 +271,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Whether `class`, as the declaring class of an instance of `into`
     /// (itself or a subclass), reaches the database: its dependencies are
     /// those the container gives `into`.
-    pub(crate) fn class_reaches_db(
+    fn class_reaches_db(
         &mut self,
         class: ClassRef<'a>,
         into: ClassRef<'a>,

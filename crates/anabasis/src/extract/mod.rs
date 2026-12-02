@@ -211,6 +211,8 @@ pub(crate) struct Extractor<'p, 'a> {
     /// The callback of the ambient wrapper whose body is being inlined, and
     /// whether that body opened its transaction yet.
     pub ambient_pending: Option<(Rc<value::Func<'a>>, bool)>,
+    /// The depth of the frame that runs that wrapper's body.
+    pub ambient_body_depth: Option<usize>,
     /// The store of the ambient wrapper whose body is being inlined.
     pub ambient_store: Option<interp::AmbientStore>,
     /// The store of the open ambient transaction, with its id: inside it,
@@ -262,6 +264,8 @@ pub(crate) struct Extractor<'p, 'a> {
     pub summaries: HashMap<summary::SummaryKey, summary::Summary>,
     pub summarizing: Vec<summary::SummaryKey>,
     pub summary_read: usize,
+    /// The summary being computed called code it lost track of.
+    pub summary_lost: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -642,6 +646,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             txs: Vec::new(),
             ambient: None,
             ambient_pending: None,
+            ambient_body_depth: None,
             ambient_store: None,
             ambient_ctx: None,
             ambient_opened: None,
@@ -661,6 +666,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             summaries: HashMap::new(),
             summarizing: Vec::new(),
             summary_read: usize::MAX,
+            summary_lost: false,
             settled: 0,
             moved_keys: BTreeSet::new(),
             parent_locks: HashMap::new(),
@@ -903,6 +909,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.txs.clear();
         self.ambient = None;
         self.ambient_pending = None;
+        self.ambient_body_depth = None;
         self.ambient_store = None;
         self.ambient_ctx = None;
         self.ambient_opened = None;

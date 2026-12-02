@@ -1418,14 +1418,18 @@ Done when:
   a transaction and a closure stay a havoc of every entity, and so do a
   receiver chosen at run time, a function whose `.bind` fixes a service
   that writes, a class with a static method that writes, and a local
-  table of handlers picked by an argument (review round 1). A summary of a
-  leased row that names no field is still a write for the lease. Each seen
-  failing with its rule mutated.
+  table of handlers picked by an argument (review round 1); after review
+  round 2 the classes are closed whole: only plain data as arguments, and
+  a summary whose method calls code it lost track of through its own
+  values is anything. A summary of a lease's own row, or of an outbox, that
+  names no field is still read. Each seen failing with its rule mutated.
 - The soundness argument is in [model.md](model.md#write-summaries);
   verdicts and traces equal on everystate and TLC.
 
-Left open: when the summarized work runs relative to later steps is still
-not followed (a havoc at the `void`, listed as not covered when it names a
+Left open: hooks that call code the extractor loses track of through
+their own values (an HTTP answer parsed with `res.json()`, a library
+logger) keep the old havoc of every entity (#131); when the summarized
+work runs relative to later steps is still not followed (a havoc at the `void`, listed as not covered when it names a
 tracked field); `.then()`/`.catch()` chains and unawaited calls without
 `void` keep the havoc of every entity.
 

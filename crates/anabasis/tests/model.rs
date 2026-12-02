@@ -5175,6 +5175,34 @@ fn a_marker_on_the_message_id_lets_one_delivery_through() {
     );
 }
 
+/// A write summary of the outbox is read even when it names no field: a
+/// write of a text field the IR does not track may make a row match a
+/// consumer's filter, a message the marker has not seen. Seen failing with
+/// such a summary left out (the promise held).
+#[test]
+fn a_write_summary_of_the_outbox_naming_no_field_is_read() {
+    let republish = process(
+        "Msg.republish",
+        30,
+        vec![json!({"op": "havoc", "entity": "Msg", "fields": [], "at": at(31)})],
+    );
+    let (report, s) = user_check(&ord_ir(
+        boxes_at_most(1),
+        vec![
+            ord_create_proc(),
+            pay_ord(false),
+            ship(true, true, false),
+            republish,
+        ],
+    ));
+    assert_eq!(
+        verdict_of(&s, "p").0,
+        Verdict::Violated,
+        "{}",
+        check::report::render(&report)
+    );
+}
+
 /// A consumer with no delivery is free: any message, for any order, so a
 /// marker on a message id dedupes nothing that matters, even next to a
 /// consumer the outbox feeds.

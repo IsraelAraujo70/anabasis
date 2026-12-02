@@ -282,10 +282,12 @@ The fields a model may read: of the promise's own entity, its relations,
 a user promise, the fields it names and those a filter of a write it
 depends on brings in (`promise_fields`), and the status when it counts or
 rewrites related rows; every field for a lease. Of any other entity, every
-field the IR lists. A summary of an entity with a lease is always read,
-even one that names no field: a fenced lease asks every write of its row,
-and the extractor keeps such a write even when it sets nothing tracked. A
-summary of an entity not in the slice's IR is a havoc, as before. `transition-is-guarded`, which reads the IR, takes only
+field the IR lists. A summary of a lease's own row, or of an outbox a
+consumer is fed by, is always read, even one that names no field: a fenced
+lease asks every write of its row (the extractor keeps such a write even
+when it sets nothing tracked), and a write of a text field the IR does not
+track may make an outbox row match a consumer's filter. A summary of an
+entity not in the slice's IR is a havoc, as before. `transition-is-guarded`, which reads the IR, takes only
 a summary that names the status (or has no `fields`) as a status write.
 
 **Why it keeps every behaviour.** Two parts, the summary and its use.
@@ -304,18 +306,22 @@ a summary that names the status (or has no `fields`) as a status write.
   is a havoc of the whole entity; a `claim` or a counted `call` is a havoc
   of every entity, as the `void` was before. Reads, provider asks and
   throws change nothing, and a lock left out only adds interleavings. The
-  rule is used only where that holds. A computed key the run cannot name,
-  on an object or instance that reaches the database (`handlers[action]`,
-  `this[key]`), is something that reaches it, so an argument that picks a
-  handler cannot hide one. The summary stands for a call only for a class
-  method (it reads no
+  rule is used only where that holds. An argument may still choose the
+  code that runs (a handler picked from a table, a class or callback
+  picked by a test on it), which the extractor, with the argument any
+  value, loses track of: so a call or `new` the extractor does not follow
+  in the run, whose callee comes from the method's own values (a
+  parameter, a local, `this`, a computed key, the result of a call)
+  rather than a global or a module's binding, makes the summary anything,
+  as the `void` was before (the ambient wrapper's own body, whose shape
+  is checked, is not such a call). The summary stands for a call only for
+  a class method (it reads no
   caller's locals, so its own stack runs the same body), unbound, on an
   instance whose dependencies come from the constructor's types (the same
-  at every call), with arguments the database cannot be reached through
-  (an unknown callable is a call the extractor treats as reaching nothing,
-  which a real callback or service handed in would break: a function, also
-  one whose `.bind` fixes such a value, an instance or a class whose
-  methods reach it), and outside
+  at every call), with arguments that are plain data (strings, numbers,
+  booleans, values of inputs and reads, and objects and arrays of them:
+  no function, instance or class, which a run with unknown arguments
+  would not call), and outside
   every transaction (an ambient client would send the work into the
   caller's open transaction). A method that starts another with `void`
   takes that one's summary; methods that start each other need one pass,
