@@ -11,8 +11,16 @@ rust-version = "1.98"
 
 [workspace.dependencies]
 clap = { version = "4.6", features = ["derive"] }
+# crates/everystate, at the version of the workspace (npm/scripts/versions.mjs
+# checks it).
+everystate = { package = "anabasis-everystate", path = "crates/everystate", version = "=0.7.2" }
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.2"
+
+# The model checker runs every model of the tests: optimized even in a debug
+# build, as the release binary the tests used to run was.
+[profile.dev.package.anabasis-everystate]
+opt-level = 3
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

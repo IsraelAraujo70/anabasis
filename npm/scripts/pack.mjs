@@ -75,6 +75,7 @@ for (const { platform, name, file } of verified) {
   fs.copyFileSync(file, path.join(dir, name));
   fs.chmodSync(path.join(dir, name), 0o755);
   fs.copyFileSync(path.join(root, 'LICENSE'), path.join(dir, 'LICENSE'));
+  fs.copyFileSync(path.join(root, 'NOTICE'), path.join(dir, 'NOTICE'));
   fs.writeFileSync(
     path.join(dir, 'README.md'),
     `# @israelaraujo70/anabasis-${platform}\n\nThe \`anabasis\` binary for ${platform} (${targets[platform]}). Install \`anabasis\`, not this package.\n`,
@@ -88,7 +89,7 @@ for (const { platform, name, file } of verified) {
     homepage: pkg.homepage,
     os: [os],
     cpu: [cpu],
-    files: [name],
+    files: [name, 'NOTICE'],
     preferUnplugged: true,
   };
   fs.writeFileSync(path.join(dir, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`);
@@ -101,6 +102,7 @@ for (const f of ['package.json', 'platforms.json', 'README.md', 'bin/anabasis.js
   fs.copyFileSync(path.join(npmDir, f), path.join(main, f));
 }
 fs.copyFileSync(path.join(root, 'LICENSE'), path.join(main, 'LICENSE'));
+fs.copyFileSync(path.join(root, 'NOTICE'), path.join(main, 'NOTICE'));
 pack(main);
 
 fs.rmSync(stage, { recursive: true, force: true });

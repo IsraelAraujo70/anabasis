@@ -15,12 +15,9 @@
   "bin": {
     "anabasis": "bin/anabasis.js"
   },
-  "files": ["bin/anabasis.js", "platforms.json"],
+  "files": ["bin/anabasis.js", "platforms.json", "NOTICE"],
   "engines": {
     "node": ">=20"
-  },
-  "dependencies": {
-    "everystate": "0.4.4"
   },
   "optionalDependencies": {
     "@israelaraujo70/anabasis-darwin-arm64": "0.7.2",

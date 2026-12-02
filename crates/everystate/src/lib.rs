@@ -1,32 +1,62 @@
 //! everystate: a TLA+ model checker (TLC-compatible). The core is free of direct file-system, clock
 //! and process access (see `host`), so it also builds for WebAssembly.
+// anabasis: every module is `#[rustfmt::skip]`, so that `cargo fmt --all` leaves upstream's code as
+// it is (see UPSTREAM.md).
+#[rustfmt::skip]
 pub mod ast;
+#[rustfmt::skip]
 pub mod bundled;
+#[rustfmt::skip]
 pub mod cfg;
+#[rustfmt::skip]
 pub mod checker;
+#[rustfmt::skip]
 pub mod codec;
+#[rustfmt::skip]
 pub mod cli;
+#[rustfmt::skip]
 pub mod community;
+#[rustfmt::skip]
 pub mod compile;
+#[rustfmt::skip]
 pub mod conform;
+#[rustfmt::skip]
 pub mod eval;
+#[rustfmt::skip]
 pub mod hashcons;
+#[rustfmt::skip]
 pub mod host;
+#[rustfmt::skip]
 pub mod intern;
+#[rustfmt::skip]
 pub mod lexer;
+#[rustfmt::skip]
 pub mod liveness;
+#[rustfmt::skip]
 pub mod model;
+#[rustfmt::skip]
 pub mod modules;
 #[cfg(not(target_arch = "wasm32"))]
+#[rustfmt::skip]
 pub mod par;
+#[rustfmt::skip]
 pub mod parser;
+#[rustfmt::skip]
 pub mod pcal;
+#[rustfmt::skip]
 pub mod pprint;
+#[rustfmt::skip]
 pub mod simulate;
+#[rustfmt::skip]
 pub mod stdlib;
+#[rustfmt::skip]
 pub mod stepcache;
+#[rustfmt::skip]
 pub mod store;
+#[rustfmt::skip]
 pub mod tshash;
+#[rustfmt::skip]
 pub mod value;
 #[cfg(target_arch = "wasm32")]
+#[rustfmt::skip]
 pub mod wasm;

@@ -14,7 +14,7 @@ use std::process::Command;
 
 use anabasis::check::{self, Budget, Checker, Options, Promise, Report, Verdict};
 use anabasis::ir::Ir;
-use common::{BIN, TempDir, copy_project, require_everystate};
+use common::{BIN, TempDir, copy_project};
 use serde_json::Value;
 
 const CASE: &str = "09-wallet-close-deposit";
@@ -29,7 +29,6 @@ fn ir(variant: &str) -> Ir {
 }
 
 fn checkers() -> Vec<Checker> {
-    require_everystate();
     let mut out = vec![Checker::everystate()];
     match Checker::tlc() {
         Ok(tlc) => out.push(tlc),
@@ -148,7 +147,6 @@ fn a_model_over_its_states_is_too_large_never_a_pass() {
 
 #[test]
 fn a_model_too_large_is_checked_again_next_time() {
-    require_everystate();
     let opts = |budget| Options {
         checker: Checker::everystate(),
         instances: check::DEFAULT_INSTANCES,
@@ -284,7 +282,6 @@ fn many_rows_in_a_loop(rows: usize) -> Ir {
 /// The same bound holds for the cases a loop chooses per element.
 #[test]
 fn a_loop_with_more_cases_than_states_is_too_large() {
-    require_everystate();
     let small = check(
         &many_rows_in_a_loop(2),
         Checker::everystate(),
@@ -304,7 +301,6 @@ fn a_loop_with_more_cases_than_states_is_too_large() {
 /// same slice still reports it too large (#116, review round 2).
 #[test]
 fn a_model_that_cannot_be_built_is_never_unchanged() {
-    require_everystate();
     let ir = many_rows(40);
     let budget = Budget::default();
     let base = check::Baseline::unchecked(check::slices_budgeted(
@@ -339,7 +335,6 @@ fn a_model_that_cannot_be_built_is_never_unchanged() {
 /// before its model is built: 2^40 cases would never finish building.
 #[test]
 fn a_process_with_more_cases_than_states_is_too_large() {
-    require_everystate();
     let small = check(&many_rows(2), Checker::everystate(), Budget::default());
     assert!(!small.too_large(), "{:?}", verdicts(&small));
     let report = check(&many_rows(40), Checker::everystate(), Budget::default());
@@ -349,7 +344,6 @@ fn a_process_with_more_cases_than_states_is_too_large() {
 /// The fixed twin of case 09 with `[check.budget]` appended to its
 /// `anabasis.toml`.
 fn project(test: &str, budget: &str) -> (TempDir, std::path::PathBuf) {
-    require_everystate();
     let dir = TempDir::new(&format!("budget-{test}"));
     let to = dir.0.join("app");
     copy_project(&anabasis_corpus::cases_dir().join(CASE).join("fixed"), &to);
@@ -409,9 +403,9 @@ fn check_exits_with_the_configured_code_when_a_model_is_too_large() {
 
 #[test]
 fn a_model_out_of_time_is_killed_with_its_checker() {
-    // Four runs of each process take the checker far past a second; the
-    // npm launcher of everystate runs the real checker as its child, which
-    // must die with it.
+    // Four runs of each process take the checker far past a second, already
+    // while it builds the model (the symmetry group of four interchangeable
+    // runs of each process): it must stop there too.
     let (_dir, app) = project("kill", "seconds = 1\ntotal = 2");
     let toml = app.join("anabasis.toml");
     let text = fs::read_to_string(&toml).expect("anabasis.toml");

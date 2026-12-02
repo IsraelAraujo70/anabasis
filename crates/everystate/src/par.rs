@@ -1061,7 +1061,12 @@ impl Engine {
         for i in 0..cfg.workers {
             let (wtx, wrx) = channel::<ToWorker>();
             let (factory, tx, busy) = (cfg.factory.clone(), tx.clone(), busy[i].clone());
-            let spawned = std::thread::Builder::new().name(format!("worker-{}", i + 1)).stack_size(STACK).spawn(move || worker_main(factory, flags, wrx, tx, busy));
+            // anabasis: the worker interns into its main thread's string table (see `intern`)
+            let strs = crate::intern::string_table();
+            let spawned = std::thread::Builder::new().name(format!("worker-{}", i + 1)).stack_size(STACK).spawn(move || {
+                crate::intern::use_string_table(strs);
+                worker_main(factory, flags, wrx, tx, busy)
+            });
             if spawned.is_err() {
                 return Err("a worker thread could not be started".into());
             }

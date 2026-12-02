@@ -39,7 +39,6 @@ impl Watch {
 
     /// On a copy of `fixtures/<fixture>`.
     fn start_on(fixture: &str, name: &str, format: &str, setup: impl FnOnce(&Path)) -> Watch {
-        common::require_everystate();
         let dir = TempDir::new(&format!("watch-{name}"));
         copy_fixture(fixture, &dir.0.join("app"));
         setup(&dir.0);
@@ -270,7 +269,6 @@ fn the_text_output_shows_what_was_checked_again() {
 /// under 10 s per entity.
 #[test]
 fn every_corpus_entity_is_checked_in_under_ten_seconds() {
-    common::require_everystate();
     let projects = load(&cases_dir()).unwrap_or_else(|e| panic!("{e}"));
     let mut slow = Vec::new();
     for project in &projects {

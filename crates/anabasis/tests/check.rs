@@ -5,9 +5,9 @@
 //! with everystate on all of it.
 //!
 //! The models are generated from the hand-written `expected-ir.json` (the
-//! extractor is tested up to the IR, the generator from it). everystate must
-//! be installed (`ANABASIS_EVERYSTATE` or `PATH`); TLC runs when
-//! `ANABASIS_TLC_JAR` is set, and must when `ANABASIS_REQUIRE_TLC` is.
+//! extractor is tested up to the IR, the generator from it). everystate is
+//! built in; TLC runs when `ANABASIS_TLC_JAR` is set, and must when
+//! `ANABASIS_REQUIRE_TLC` is.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -29,18 +29,7 @@ fn ir_of(project: &Project) -> Ir {
 }
 
 fn everystate() -> Checker {
-    let checker = Checker::everystate();
-    if let Checker::Everystate { bin } = &checker {
-        let ok = Command::new(bin)
-            .arg("-version")
-            .output()
-            .is_ok_and(|o| o.status.success());
-        assert!(
-            ok,
-            "everystate is not installed: `npm install -g everystate@0.4.4`, or set ANABASIS_EVERYSTATE"
-        );
-    }
-    checker
+    Checker::everystate()
 }
 
 /// The scope the project's `anabasis.toml` declares.

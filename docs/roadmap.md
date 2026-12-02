@@ -1636,6 +1636,32 @@ for two reasons that had nothing to do with it:
   broken. Case 99's `onFailure` now names its row (`message.orderId`): the
   order id handed to the carrier is a string.
 
+### The model checker in the repository (#134)
+
+Status: done in the PR that closes #134.
+
+anabasis depended on everystate as a binary installed through npm: a young
+project that could stop being maintained, a Node dependency and a JSON
+round trip per run. Its Rust source, from tag v0.4.6, is now the crate
+`crates/everystate` (MIT, copyright Matt Carey; `NOTICE`, README), and
+`check` and `conform` call it as a library.
+
+- What `check` hands the checker: the generated module, its budget module and
+  configuration, read from the model's directory through a host of its own,
+  and a deadline. What it gets back: the status (complete, the budget
+  invariant, the event invariant, cancelled at the deadline), the distinct
+  states, and what the model printed (the events and their traces), which
+  `check` reads as it read the binary's output.
+- Every corpus report (verdict, places, transitions, counterexamples,
+  states; 86 twins, on everystate and on TLC) is identical to the one the
+  everystate 0.4.4 binary gave, and everystate agrees with TLC on all of
+  them, with no everystate on PATH.
+- `check` and `conform` need neither everystate nor Node; the npm package
+  and the release ship no everystate, and the release publishes the crate
+  with anabasis (`anabasis-everystate`).
+- The time of the `performance` job, before and after:
+  [model.md](model.md#performance).
+
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
 In the order of the goal above. Each adapter needs corpus cases (planted
@@ -1672,5 +1698,5 @@ Each needs a corpus case and its own plan before work starts.
 - Is first contact with real code (v0.6) before or after distribution
   (v1.0)? This draft puts it first, because a release with many false alarms
   costs more trust than a late release.
-- Should everystate be bundled, or stay a separate install with a pinned
-  version?
+- ~~Should everystate be bundled, or stay a separate install with a pinned
+  version?~~ Bundled, as source: #134.

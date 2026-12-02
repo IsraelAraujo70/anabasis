@@ -40,7 +40,6 @@ fn json(out: &Output) -> Value {
 
 #[test]
 fn checks_only_the_named_entity() {
-    common::require_everystate();
     let dir = buggy("named");
     let out = check(&dir.0, &["--entity", "Invoice", "--format", "json"]);
     let report = json(&out);
@@ -52,7 +51,6 @@ fn checks_only_the_named_entity() {
 
 #[test]
 fn a_violation_in_an_entity_left_out_does_not_fail_the_check() {
-    common::require_everystate();
     let dir = buggy("left-out");
     let out = check(&dir.0, &["--entity", "Order", "--format", "json"]);
     let report = json(&out);
@@ -63,7 +61,6 @@ fn a_violation_in_an_entity_left_out_does_not_fail_the_check() {
 
 #[test]
 fn the_text_report_names_what_was_left_out() {
-    common::require_everystate();
     let dir = buggy("text");
     let out = check(&dir.0, &["--entity", "Order"]);
     let text = String::from_utf8_lossy(&out.stdout);
@@ -111,7 +108,6 @@ fn entity_and_changed_do_not_combine() {
 
 #[test]
 fn baseline_entries_about_entities_left_out_are_not_stale() {
-    common::require_everystate();
     let dir = buggy("baseline");
     std::fs::write(
         dir.0.join("anabasis.baseline.toml"),

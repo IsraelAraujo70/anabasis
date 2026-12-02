@@ -7,13 +7,16 @@
 //! A [`Budget`] bounds both: a run that reaches its distinct states, or the
 //! deadline, stops, and the exploration says so ([`Over`]).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+use everystate::host::{Host, HostRef};
 
 use super::model::Model;
 use super::tla::{self, Event, EventKind};
@@ -22,8 +25,8 @@ use super::value::{self, Value};
 /// Which model checker runs the models.
 #[derive(Debug, Clone)]
 pub enum Checker {
-    /// `everystate`, with its `-json` output.
-    Everystate { bin: PathBuf },
+    /// everystate (`crates/everystate`), called as a library.
+    Everystate,
     /// TLC from `tla2tools.jar`, the reference.
     Tlc { java: PathBuf, jar: PathBuf },
 }
@@ -31,7 +34,7 @@ pub enum Checker {
 impl Checker {
     pub fn name(&self) -> &'static str {
         match self {
-            Checker::Everystate { .. } => "everystate",
+            Checker::Everystate => "everystate",
             Checker::Tlc { .. } => "TLC",
         }
     }
@@ -285,7 +288,7 @@ fn events_of(event: &Value) -> Result<Vec<Event>, String> {
 
 fn run(checker: &Checker, dir: &Path, name: &str, deadline: Instant) -> Result<Outcome, RunError> {
     match checker {
-        Checker::Everystate { bin } => everystate(bin, dir, name, deadline),
+        Checker::Everystate => everystate(dir, name, deadline),
         Checker::Tlc { java, jar } => tlc(java, jar, dir, name, deadline),
     }
 }
@@ -299,8 +302,7 @@ const OVER_TIME: Outcome = Outcome {
 };
 
 /// Runs `cmd` to its end, or kills it at `deadline` (`None`), with every
-/// process it started: a checker installed by npm is a launcher that runs
-/// the real one as its child, which would keep the pipes open.
+/// process it started, which would keep the pipes open.
 fn output_until(cmd: &mut Command, deadline: Instant) -> std::io::Result<Option<Output>> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut *cmd, 0);
@@ -368,47 +370,188 @@ fn kill_tree(pid: u32) {
         .status();
 }
 
+/// The stack of an everystate thread: evaluating a deeply recursive
+/// definition needs far more than a thread gets by default. everystate
+/// reports an error 64 MB before the end instead of overflowing.
+const EVERYSTATE_STACK: usize = 1 << 30;
+
+/// What everystate reads and writes through: the files of `dir`, what the
+/// model prints (`PrintT`), kept, and the deadline it stops at.
+struct RunHost {
+    dir: PathBuf,
+    printed: RefCell<String>,
+    deadline: Option<Instant>,
+}
+
+impl Host for RunHost {
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+        fs::read(self.dir.join(path)).map_err(|e| format!("{path} ({e})"))
+    }
+    fn write_file(&self, path: &str, _: &[u8]) -> Result<(), String> {
+        Err(format!("{path} (a model writes no file)"))
+    }
+    fn append_file(&self, path: &str, _: &[u8]) -> Result<(), String> {
+        Err(format!("{path} (a model writes no file)"))
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.dir.join(path).exists()
+    }
+    fn env(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    fn exec(
+        &self,
+        _: &[String],
+        _: Option<&[(String, String)]>,
+    ) -> Result<(i32, String, String), String> {
+        Err("a model runs no command".into())
+    }
+    fn print(&self, s: &str) {
+        self.printed.borrow_mut().push_str(s);
+    }
+    fn now_ms(&self) -> f64 {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+    }
+    fn cwd(&self) -> String {
+        self.dir.to_string_lossy().into_owned()
+    }
+    fn cancelled(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+}
+
+/// Runs `f` on a thread of its own, with a host on the files of `dir` that
+/// stops everystate at `deadline`, and returns its result with what it
+/// printed. A thread per run gives each run
+/// everystate's per-thread state (its string table among it) fresh, as a
+/// process of its own did.
+pub(crate) fn on_everystate<T: Send + 'static>(
+    dir: &Path,
+    deadline: Option<Instant>,
+    f: impl FnOnce(HostRef) -> T + Send + 'static,
+) -> Result<(T, String), RunError> {
+    let dir = dir.to_path_buf();
+    std::thread::Builder::new()
+        .name("everystate".into())
+        .stack_size(EVERYSTATE_STACK)
+        .spawn(move || {
+            everystate::eval::set_stack_limit(EVERYSTATE_STACK - (64 << 20));
+            let host = Rc::new(RunHost {
+                dir,
+                printed: RefCell::new(String::new()),
+                deadline,
+            });
+            let out = f(host.clone());
+            (out, host.printed.take())
+        })
+        .map_err(|e| RunError(format!("cannot start an everystate thread: {e}")))?
+        .join()
+        .map_err(|panic| {
+            let why = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("no message");
+            RunError(format!("everystate panicked: {why}"))
+        })
+}
+
+/// The text of an error everystate stopped at before its search.
+fn setup_error(e: &everystate::intern::Fail) -> String {
+    match e {
+        everystate::intern::Fail::Tla(t) => t.msg.clone(),
+        everystate::intern::Fail::Check { message, .. } => message.clone(),
+        everystate::intern::Fail::Found => "internal error".into(),
+    }
+}
+
+/// What one everystate run returns: its status and the invariant it names,
+/// or the error that stopped it before the search.
+struct Verdict {
+    status: &'static str,
+    invariant: Option<String>,
+    message: Option<String>,
+    distinct: u64,
+}
+
 // One worker: `TLCGet` in the budget, and `PrintT` and `TLCSet` in
 // `Report`, send everystate back to its sequential search anyway; the cores
 // go to the models `check` runs side by side.
-fn everystate(bin: &Path, dir: &Path, name: &str, deadline: Instant) -> Result<Outcome, RunError> {
-    let out = output_until(
-        Command::new(bin)
-            .current_dir(dir)
-            .args(["-json", "-workers", "1", "-config"])
-            .arg(format!("{name}.cfg"))
-            .arg(format!("{name}.tla")),
-        deadline,
-    )
-    .map_err(|e| RunError(format!("cannot run {}: {e}", bin.display())))?;
-    let Some(out) = out else {
-        return Ok(OVER_TIME);
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let fail = |why: &str| {
+fn everystate(dir: &Path, name: &str, deadline: Instant) -> Result<Outcome, RunError> {
+    let root = name.to_owned();
+    let (verdict, stdout) = on_everystate(dir, Some(deadline), move |host| {
+        let setup = || {
+            let cfg = host
+                .read_file(&format!("{root}.cfg"))
+                .map_err(|e| format!("cannot read the configuration: {e}"))?;
+            let cfg = everystate::cfg::parse_config(&String::from_utf8_lossy(&cfg))
+                .map_err(|e| setup_error(&e))?;
+            let resolve = everystate::cli::file_resolver(
+                host.clone(),
+                vec![host.cwd()],
+                Rc::new(RefCell::new(Vec::new())),
+            );
+            everystate::model::build_model(&root, resolve, &cfg, host.clone())
+                .map_err(|e| setup_error(&e))
+        };
+        let model = match setup() {
+            Ok(model) => model,
+            Err(message) => {
+                return Verdict {
+                    status: "setup",
+                    invariant: None,
+                    message: Some(message),
+                    distinct: 0,
+                };
+            }
+        };
+        let options = everystate::checker::CheckOptions {
+            check_deadlock: model.check_deadlock,
+            record_graph: false,
+            lncheck: everystate::checker::LnCheck::default(),
+            par: None,
+            store: None,
+        };
+        let (res, _) =
+            everystate::liveness::model_check(&model, options, &mut everystate::checker::NoEvents);
+        Verdict {
+            status: res.status,
+            invariant: res.name.clone(),
+            message: res.message.clone(),
+            distinct: res.distinct,
+        }
+    })?;
+    let fail = |why: String| {
         RunError(format!(
-            "everystate on {name}: {why}\n{stdout}\n{}",
-            String::from_utf8_lossy(&out.stderr)
+            "everystate on {name}: {why}{}\n{stdout}",
+            verdict
+                .message
+                .as_deref()
+                .map(|m| format!("\n{m}"))
+                .unwrap_or_default()
         ))
     };
-    // What the model prints comes first; the JSON result is the last line.
-    let last = stdout.trim_end().lines().last().unwrap_or("");
-    let json: serde_json::Value = serde_json::from_str(last)
-        .map_err(|e| fail(&format!("not the JSON it should print ({e})")))?;
-    let distinct = json.get("distinct").and_then(|d| d.as_u64()).unwrap_or(0);
-    let invariant = json.get("name").and_then(|n| n.as_str());
-    let (violated, over) = match json.get("status").and_then(|s| s.as_str()) {
-        Some("ok") => (false, None),
+    // A run the deadline stopped (the host's `cancelled`) returns nothing
+    // about the model; one that ended past it counts as over time too, as
+    // the killed binary did.
+    if Instant::now() >= deadline {
+        return Ok(OVER_TIME);
+    }
+    let invariant = verdict.invariant.as_deref();
+    let (violated, over) = match verdict.status {
+        "ok" => (false, None),
         // `invariant-init`: the initial states alone are over the budget.
-        Some("invariant" | "invariant-init") if invariant == Some(tla::BUDGET) => {
-            (false, Some(Over::States(distinct)))
+        "invariant" | "invariant-init" if invariant == Some(tla::BUDGET) => {
+            (false, Some(Over::States(verdict.distinct)))
         }
-        Some("invariant") if invariant == Some(tla::NO_EVENT) => (true, None),
-        other => return Err(fail(&format!("unexpected status {other:?}"))),
+        "invariant" if invariant == Some(tla::NO_EVENT) => (true, None),
+        other => return Err(fail(format!("unexpected status {other:?}"))),
     };
     Ok(Outcome {
         stdout,
-        distinct,
+        distinct: verdict.distinct,
         violated,
         over,
     })
@@ -638,6 +781,44 @@ mod tests {
             events > 100,
             "only {events} events: the corpus did not load"
         );
+    }
+
+    /// Writes a module `name` with no variables but `x` and runs everystate
+    /// on it: what it printed.
+    fn print_run(dir: &Path, name: &str, body: &str) -> String {
+        fs::write(
+            dir.join(format!("{name}.tla")),
+            format!(
+                "---- MODULE {name} ----\nEXTENDS TLC\nVARIABLE x\n{body}\nSpec == Init /\\ [][Next]_x\n===="
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join(format!("{name}.cfg")),
+            "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n",
+        )
+        .unwrap();
+        super::everystate(dir, name, far())
+            .unwrap_or_else(|e| panic!("{e}"))
+            .stdout
+    }
+
+    /// String ids decide the order of values: a run must see them in its own
+    /// first-seen order, whatever ran before it in the process, as a process
+    /// of its own did.
+    #[test]
+    fn a_run_orders_strings_as_if_it_ran_alone() {
+        let dir = std::env::temp_dir().join(format!("anabasis-strings-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // A run that meets the strings in the other order, first in the process.
+        print_run(&dir, "Before", "Init == x = \"fig\"\nNext == x' = \"pear\"");
+        let next =
+            "Init == x = \"\"\nNext == x = \"\" /\\ x' \\in {\"pear\", \"fig\"} /\\ PrintT(x')";
+        let out = print_run(&dir, "After", next);
+        assert_eq!(out.matches('"').count(), 4, "{out}");
+        // Its own first-seen order: "pear" before "fig".
+        assert!(out.find("pear") < out.find("fig"), "{out}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

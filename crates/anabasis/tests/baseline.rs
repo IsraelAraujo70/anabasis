@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::{BIN, TempDir, copy_project, edit, require_everystate};
+use common::{BIN, TempDir, copy_project, edit};
 use serde_json::Value;
 
 const BASELINE: &str = "anabasis.baseline.toml";
@@ -23,7 +23,6 @@ const BASELINE: &str = "anabasis.baseline.toml";
 /// A copy of the corpus twin `case/variant` in a fresh directory, without
 /// `node_modules` or the generated Prisma client.
 fn twin(test: &str, case: &str, variant: &str) -> (TempDir, PathBuf) {
-    require_everystate();
     let dir = TempDir::new(&format!("baseline-{test}"));
     let from = anabasis_corpus::cases_dir().join(case).join(variant);
     let to = dir.0.join("app");

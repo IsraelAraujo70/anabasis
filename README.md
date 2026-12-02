@@ -39,7 +39,7 @@ stops matching what is shown here.
 
 <!-- quickstart:begin -->
 
-**1. Install** anabasis and the model checker it runs. Until the first
+**1. Install** anabasis, with the model checker built in. Until the first
 release is tagged and the [Install](#install) commands work, anabasis
 builds from source:
 
@@ -52,13 +52,7 @@ cd anabasis
 <!-- quickstart: run -->
 ```sh
 cargo install --path crates/anabasis --locked
-npm install -g everystate@0.4.4
 ```
-
-If `npm install -g` fails with `EACCES` (Node from a system package), install
-Node with a version manager such as nvm, or point npm at a directory you own
-(`npm config set prefix ~/.local`, with `~/.local/bin` on your `PATH`).
-`ANABASIS_EVERYSTATE` can also name the everystate binary directly.
 
 **2. Initialize the project.** `init` writes `anabasis.d.ts` and a starter
 `anabasis.promises.ts` (add both to your `tsconfig` `include`; the sample
@@ -171,7 +165,7 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
   against all fourteen.
 - **M2, TLA+ and checking**: done. `anabasis check` builds a TLA+ model per
   entity ([how, and why it keeps the contract](docs/model.md)), runs
-  everystate on it and reports each promise, with a counterexample per
+  everystate (built in) on it and reports each promise, with a counterexample per
   violation in file:line steps. On the corpus it finds every planted bug where
   `expected.toml` says, passes every fixed twin, and TLC agrees with it on
   every model.
@@ -186,7 +180,7 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
   ([how](docs/model.md#user-promises)).
 - **M5, trace conformance**: done. `anabasis init` also writes
   `anabasis.trace.ts`, which records what an integration test makes the
-  database do; `anabasis conform` checks, with `everystate conform`, that
+  database do; `anabasis conform` checks, with everystate's conformance check, that
   every recorded run is a behaviour of the extracted models, and when one is
   not, names the step, the statement's file:line and what the model allowed
   there ([how, and what it cannot see](docs/model.md#trace-conformance)).
@@ -198,7 +192,7 @@ milestones, risks and decisions are in [`docs/plan.md`](docs/plan.md).
   GitHub code scanning, counterexample included.
 - **v1.0, distribution**: in review. Prebuilt binaries per platform on
   GitHub Releases, `cargo install anabasis`, an npm package that brings the
-  binary and a pinned everystate, and a GitHub Action
+  binary, and a GitHub Action
   ([what ends it](docs/roadmap.md#distribution-and-the-action-15-16-17)).
   Nothing is published yet.
 - **v0.6, first contact with real code**: in review. On four public NestJS +
@@ -218,8 +212,8 @@ What comes after is in [`docs/roadmap.md`](docs/roadmap.md).
 Not published yet: these work once the first release is tagged.
 
 ```sh
-npm install -D anabasis                 # the binary for your platform, and everystate pinned
-cargo install anabasis --locked         # or from source; then npm install -g everystate@0.4.4
+npm install -D anabasis                 # the binary for your platform
+cargo install anabasis --locked         # or from source
 ```
 
 Or take an archive from [GitHub Releases](https://github.com/IsraelAraujo70/anabasis/releases)
@@ -322,9 +316,9 @@ on `check` exits 1 only on a finding the file does not list, and the report
 marks each finding known or new. Entries name a finding without its line
 (promise, entity, file, function, transition), so moving code keeps it
 known ([format](docs/formats.md#the-baseline-of-known-findings)).
-It needs [everystate](https://github.com/mattzcarey/everystate)
-(`npm install -g everystate@0.4.4`, or `ANABASIS_EVERYSTATE`); `--checker tlc`
-needs Java and `ANABASIS_TLC_JAR` pointing at `tla2tools.jar`.
+The model checker, everystate, is built into anabasis: nothing else to
+install, no Node. `--checker tlc` needs Java and `ANABASIS_TLC_JAR` pointing
+at `tla2tools.jar`.
 
 ```text
 $ anabasis check corpus/cases/09-wallet-close-deposit/buggy
@@ -404,11 +398,17 @@ cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo te
 cargo build && cd corpus && docker compose up -d --wait && pnpm install && pnpm test
 ```
 
-`cargo test` needs everystate. With `ANABASIS_TLC_JAR` set it also runs every
-model on TLC and checks that both agree; CI requires it.
+With `ANABASIS_TLC_JAR` set, `cargo test` also runs every model on TLC and
+checks that both checkers agree; CI requires it.
 
 Contributing, the test rules and how a new pattern enters: [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## License
 
-MIT
+MIT. anabasis includes the source of
+[everystate](https://github.com/mattzcarey/everystate), the TLA+ model
+checker it runs, by Matt Carey, under the MIT license (copyright (c) 2026
+Matt Carey), from tag v0.4.6: it is in [`crates/everystate`](crates/everystate),
+with the changes made to it in
+[`UPSTREAM.md`](crates/everystate/UPSTREAM.md). [`NOTICE`](NOTICE) carries its
+license.

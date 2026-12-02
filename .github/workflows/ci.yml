@@ -18,12 +18,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      # The model checkers: everystate runs the models, TLC is the reference
+      # everystate, which runs the models, is built in; TLC is the reference
       # the tests compare it with.
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-      - run: npm install -g everystate@0.4.4
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -53,10 +49,6 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-      - run: npm install -g everystate@0.4.4
       - run: cargo build --release --locked
       - run: python3 .github/scripts/performance.py target/release/anabasis --limit 120
       # `extract` on catch-heavy code (#111): fails on a blowup in time or memory.
@@ -89,8 +81,8 @@ jobs:
       PRISMA_HIDE_UPDATE_MESSAGE: "1"
     steps:
       - uses: actions/checkout@v7
-      # `anabasis conform` and the checker it runs, for the conformance gate
-      # at the end of every scenario.
+      # `anabasis conform`, with its checker built in, for the conformance
+      # gate at the end of every scenario.
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked
@@ -103,7 +95,6 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: corpus/pnpm-lock.yaml
-      - run: npm install -g everystate@0.4.4
       - run: pnpm install --frozen-lockfile
       - run: pnpm run generate
       - run: pnpm typecheck

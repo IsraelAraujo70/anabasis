@@ -1223,9 +1223,18 @@ a violation; 3 for the one that [refinement](#refinement) checks again).
 The time a project of production size takes is under
 [Performance](#performance).
 
-everystate runs the models (`-json`); TLC (`tla2tools.jar`) is the reference,
-and the tests check that both give the same verdicts, places, transitions and
-number of states on every model.
+everystate runs the models; TLC (`tla2tools.jar`) is the reference, and the
+tests check that both give the same verdicts, places, transitions and number
+of states on every model. everystate is a crate of this repository
+(`crates/everystate`, from upstream v0.4.6, #134) that `check` calls as a
+library: no process, no Node, no JSON in between. Each run gets a thread of
+its own, with a 1 GB stack as the binary's had, so it starts from the same
+fresh state a process did; the string table, which decides the order of
+values and so which of several counterexamples of one length is found, is per
+run for the same reason (`crates/everystate/UPSTREAM.md`; a test sees it
+fail with one table per process, which no corpus report happened to show). The corpus reports (verdict, places,
+transitions, counterexamples, states) are identical to those of the
+everystate 0.4.4 binary before, and to TLC's.
 
 ### The budget
 
@@ -1243,9 +1252,10 @@ The states are counted by the checker itself: every run's configuration has
 a second invariant, `UnderBudget == TLCGet("distinct") < states`, which both
 everystate and TLC evaluate, so the run stops at the first state past the
 budget, at a step or already at the initial states. The time is a
-deadline: anabasis kills the checker when it passes, with every process it
-started (the npm `everystate` is a launcher that runs the real checker as
-its child).
+deadline: everystate asks for it every 4096 evaluations, while it closes the
+symmetry group and every 1024 states it expands, and stops; a run that ends
+past the deadline counts as stopped, whatever it returned, as the killed
+binary did. TLC is killed with every process it started.
 
 Building a model is inside the budget too (#116): a model not built by its
 deadline, or with an entry point that starts in more cases than a run has

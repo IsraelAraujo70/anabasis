@@ -2198,6 +2198,11 @@ impl<'a> Checker<'a> {
                 }
             }
             if sid & 1023 == 0 {
+                // anabasis: `Host::cancelled`, every 1024 expanded states of the one-worker search
+                if ev.host.borrow().cancelled() {
+                    self.sync_stats();
+                    return self.result("cancelled");
+                }
                 let now = ev.host.borrow().now_ms();
                 if now - self.last_progress > 60000.0 {
                     self.last_progress = now;

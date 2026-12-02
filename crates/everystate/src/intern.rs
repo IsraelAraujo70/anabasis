@@ -37,7 +37,25 @@ struct GlobalStrs {
     map: HashMap<Arc<str>, u32>,
     items: Vec<Arc<str>>,
 }
-static GLOBAL_STRS: Mutex<Option<GlobalStrs>> = Mutex::new(None);
+// anabasis: upstream keeps one table per process. anabasis checks many models in one process, on
+// threads side by side, and string ids decide the order of values, so a table shared between checks
+// would make the order one check sees (and which counterexample it finds) depend on the checks
+// before it. Each thread starts with a table of
+// its own; the workers of a parallel search take their main thread's (`par`).
+/// The string table of one check.
+#[derive(Clone, Default)]
+pub struct StringTable(Arc<Mutex<Option<GlobalStrs>>>);
+thread_local! {
+    static GLOBAL_STRS: RefCell<StringTable> = RefCell::new(StringTable::default());
+}
+/// The string table this thread interns into.
+pub fn string_table() -> StringTable {
+    GLOBAL_STRS.with(|t| t.borrow().clone())
+}
+/// Makes this thread intern into `table` (a worker of a parallel search, before it starts).
+pub fn use_string_table(table: StringTable) {
+    GLOBAL_STRS.with(|t| *t.borrow_mut() = table);
+}
 
 /// Ids from here on are private to one worker thread: a string that worker made and the table does not have.
 const PROVISIONAL: u32 = 0x4000_0000;
@@ -53,7 +71,8 @@ impl StrCache {
     fn slow_id(&mut self, s: &str) -> u32 {
         let r: Rc<str> = Rc::from(s);
         let i = {
-            let mut g = GLOBAL_STRS.lock().unwrap_or_else(|e| e.into_inner());
+            let table = string_table();
+            let mut g = table.0.lock().unwrap_or_else(|e| e.into_inner());
             let g = g.get_or_insert_with(GlobalStrs::default);
             match g.map.get(s) {
                 Some(&i) => i,
@@ -93,7 +112,8 @@ impl StrCache {
             return self.provisional[(i - PROVISIONAL) as usize].clone();
         }
         let r: Rc<str> = {
-            let g = GLOBAL_STRS.lock().unwrap_or_else(|e| e.into_inner());
+            let table = string_table();
+            let g = table.0.lock().unwrap_or_else(|e| e.into_inner());
             Rc::from(&*g.as_ref().expect("string table").items[i as usize])
         };
         self.put(i, r.clone());

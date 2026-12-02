@@ -17,6 +17,9 @@ export function versions() {
   const problems = [];
   if (!crate) problems.push('Cargo.toml: no version in [workspace.package]');
   if (pkg.version !== crate) problems.push(`npm/package.json is ${pkg.version}, Cargo.toml is ${crate}`);
+  // The model checker crate is published with anabasis, at its version.
+  const checker = cargo.match(/^everystate\s*=\s*\{[^}]*version\s*=\s*"=([^"]+)"/m)?.[1];
+  if (checker !== crate) problems.push(`Cargo.toml: the everystate dependency is =${checker}, the version is ${crate}`);
   const optional = pkg.optionalDependencies ?? {};
   const expected = platforms.map((p) => `@israelaraujo70/anabasis-${p}`).sort();
   const listed = Object.keys(optional).sort();

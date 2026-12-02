@@ -18,7 +18,18 @@ pub trait Host {
     fn cwd(&self) -> String {
         "/".to_string()
     }
+    /// anabasis: true stops the run (a deadline, where the binary's process would be killed). The
+    /// evaluator asks every 4096 evaluations (`eval::check_stack`) and fails with `CANCELLED`, as
+    /// does building the model while it closes the symmetry group (no evaluation there); the
+    /// one-worker search asks every 1024 expanded states (a cached step evaluates nothing) and ends
+    /// with the status "cancelled". What a cancelled run returns says nothing about the model.
+    fn cancelled(&self) -> bool {
+        false
+    }
 }
+
+/// anabasis: the error of a run `Host::cancelled` stopped.
+pub const CANCELLED: &str = "the run was cancelled";
 
 /// A host without any capabilities (in-memory checking).
 pub struct NullHost;

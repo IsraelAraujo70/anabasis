@@ -394,8 +394,21 @@ pub fn set_stack_limit(bytes: usize) {
     STACK_BASE.with(|c| c.set(&x as *const u8 as usize));
     STACK_LIMIT.with(|c| c.set(bytes));
 }
+thread_local! {
+    // anabasis: calls of `check_stack` since the host was last asked whether to stop
+    static CANCEL_TICK: Cell<u32> = const { Cell::new(0) };
+}
 #[inline]
 pub fn check_stack() -> R<()> {
+    // anabasis: every 4096 evaluations, `Host::cancelled` (a deadline) stops the run with an error
+    let tick = CANCEL_TICK.with(|t| {
+        let n = t.get().wrapping_add(1);
+        t.set(n);
+        n
+    });
+    if tick & 4095 == 0 && EV.with(|e| e.get()).is_some_and(|ev| ev.host.borrow().cancelled()) {
+        return err("cancelled", crate::host::CANCELLED.into());
+    }
     let x = 0u8;
     let here = &x as *const u8 as usize;
     let used = STACK_BASE.with(|c| c.get()).wrapping_sub(here);
