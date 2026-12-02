@@ -475,9 +475,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
             });
             let body = self.capture(|x| {
                 x.with_narrowing(narrowing, |x| {
-                    // Fall through into the following cases until a break.
+                    // Fall through into the following cases until a case
+                    // that always leaves: what follows it never runs.
                     for next in &s.cases[i..] {
                         x.exec_block(&next.consequent);
+                        if matches!(
+                            next.consequent.last(),
+                            Some(
+                                Statement::ReturnStatement(_)
+                                    | Statement::ThrowStatement(_)
+                                    | Statement::BreakStatement(_)
+                                    | Statement::ContinueStatement(_)
+                            )
+                        ) {
+                            break;
+                        }
                     }
                 })
             });
