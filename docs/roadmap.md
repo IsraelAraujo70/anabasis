@@ -81,8 +81,18 @@ its own model checker.
 
 ## Cleanup before Stryker
 
-[#146][#146]: split the large modules (`interp.rs`, `model.rs`) and delete
-the layers the no-adapter direction made unnecessary. No verdict changes.
+[#146][#146], done in the pull request that closes it: the two modules past
+5,000 lines are directories split along their seams (`extract/interp/`, the
+interpreter by what it runs: statements, bindings, control flow,
+expressions, comparisons, member access, name resolution, calls, ambient
+transactions; `check/model/`, the compiler by its stages), and the layers
+the no-adapter direction made unnecessary are gone: the `Framework` trait
+and its generic-mode wrapper, the `DataAccess` trait, and the test fakes
+that existed to swap them. What is specific to NestJS is one table of names
+in `adapter/framework.rs`. No verdict, IR, model, trace or state count
+changed: the base and the branch give byte-identical output, times aside,
+on every corpus twin, test fixture and synthetic project, on everystate and
+on TLC.
 
 ## 3. Stryker for TLA+ (v0.10)
 
