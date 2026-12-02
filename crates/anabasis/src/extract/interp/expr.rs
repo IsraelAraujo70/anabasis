@@ -1,0 +1,623 @@
+//! Expression evaluation: literals, templates, objects, conditionals,
+//! logical operators, `new`, tagged templates, closures and arguments.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use oxc_ast::ast::{
+    Argument, ArrayExpressionElement, ChainElement, ConditionalExpression, Expression,
+    LogicalExpression, LogicalOperator, NewExpression, ObjectExpression, ObjectMethodKind,
+    ObjectPropertyKind, PropertyKey, TaggedTemplateExpression, TemplateLiteral, UnaryOperator,
+};
+
+use super::super::ops::{self, ICond, IOp, Name};
+use super::super::value::{Func, FuncKind, Handle, Instance, Obj, Sql, TPart, TimeLin, Value};
+use super::super::{BindKind, Extractor};
+use super::call::callee_set;
+use super::{constructor, key_name, strip_parens};
+
+impl<'p, 'a> Extractor<'p, 'a> {
+    // ----- expressions ------------------------------------------------------
+
+    pub(crate) fn eval(&mut self, e: &'a Expression<'a>) -> Value<'a> {
+        let v = self.eval_unnarrowed(e);
+        let v = self.narrowed(e, v);
+        if may_run_code(e) {
+            self.may_have_run();
+        }
+        v
+    }
+    fn eval_unnarrowed(&mut self, e: &'a Expression<'a>) -> Value<'a> {
+        // Whether the value of `e` is awaited where it is produced; only the
+        // expression that produces it consumes the flag.
+        let awaited = std::mem::replace(&mut self.awaited, false);
+        match e {
+            Expression::BooleanLiteral(b) => Value::Bool(b.value),
+            Expression::NullLiteral(_) => Value::Null,
+            Expression::NumericLiteral(n) => Value::Num(n.value),
+            Expression::StringLiteral(s) => match s.value.as_str() {
+                Some(text) => Value::Str(text.to_owned()),
+                None => Value::Unknown,
+            },
+            Expression::TemplateLiteral(t) => self.eval_template(t),
+            Expression::Identifier(id) => self.lookup(id),
+            Expression::ThisExpression(_) => self.frame().this.clone(),
+            Expression::ArrayExpression(a) => {
+                let mut items = Vec::new();
+                let mut known = true;
+                for element in &a.elements {
+                    match element {
+                        ArrayExpressionElement::SpreadElement(s) => match self.eval(&s.argument) {
+                            Value::Array(inner) => items.extend(inner.iter().cloned()),
+                            _ => known = false,
+                        },
+                        ArrayExpressionElement::Elision(_) => items.push(Value::Undefined),
+                        other => {
+                            let v = other
+                                .as_expression()
+                                .map_or(Value::Unknown, |e| self.eval(e));
+                            items.push(v);
+                        }
+                    }
+                }
+                if known {
+                    Value::Array(Rc::new(items))
+                } else {
+                    Value::Unknown
+                }
+            }
+            Expression::ObjectExpression(o) => self.eval_object(o),
+            Expression::ArrowFunctionExpression(f) => self.closure(FuncKind::Arrow(f), true),
+            Expression::FunctionExpression(f) => self.closure(FuncKind::Function(f), false),
+            Expression::CallExpression(c) => self.eval_call(c, awaited),
+            Expression::NewExpression(n) => self.eval_new(n),
+            Expression::AwaitExpression(a) => {
+                if self.pure > 0 {
+                    return Value::Unknown;
+                }
+                self.awaited = true;
+                let v = self.eval(&a.argument);
+                self.settled = self.block.len();
+                v
+            }
+            Expression::ParenthesizedExpression(p) => self.eval_forward(&p.expression, awaited),
+            Expression::TSAsExpression(t) => self.eval_forward(&t.expression, awaited),
+            Expression::TSSatisfiesExpression(t) => self.eval_forward(&t.expression, awaited),
+            Expression::TSTypeAssertion(t) => self.eval_forward(&t.expression, awaited),
+            Expression::TSNonNullExpression(t) => self.eval_forward(&t.expression, awaited),
+            Expression::TSInstantiationExpression(t) => self.eval_forward(&t.expression, awaited),
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::CallExpression(call) => self.eval_call(call, awaited),
+                ChainElement::TSNonNullExpression(t) => self.eval(&t.expression),
+                other => match other.as_member_expression() {
+                    Some(m) => self.eval_member(m),
+                    None => Value::Unknown,
+                },
+            },
+            Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::PrivateFieldExpression(_) => match e.as_member_expression() {
+                Some(m) => self.eval_member(m),
+                None => Value::Unknown,
+            },
+            Expression::ConditionalExpression(c) => self.eval_conditional(c, awaited),
+            Expression::LogicalExpression(l) => self.eval_logical(l, awaited),
+            Expression::BinaryExpression(b) => {
+                let left = self.eval(&b.left);
+                let right = self.eval(&b.right);
+                if matches!(left, Value::Time(_)) || matches!(right, Value::Time(_)) {
+                    return self.time_binary(b.operator, &left, &right, b.span);
+                }
+                self.binary(b.operator, &left, &right)
+            }
+            Expression::UnaryExpression(u)
+                if u.operator == UnaryOperator::Void
+                    && let Expression::CallExpression(call) = strip_parens(&u.argument) =>
+            {
+                self.eval_void_call(call);
+                Value::Undefined
+            }
+            Expression::UnaryExpression(u) => {
+                let v = self.eval(&u.argument);
+                match u.operator {
+                    UnaryOperator::LogicalNot => match v {
+                        Value::Bool(b) => Value::Bool(!b),
+                        Value::AmbientCtx(_) => Value::Bool(false),
+                        v => Value::Cond(self.to_cond(&v).not()),
+                    },
+                    UnaryOperator::Void => Value::Undefined,
+                    UnaryOperator::UnaryNegation => match v {
+                        Value::Num(n) => Value::Num(-n),
+                        Value::Time(t) => Value::Time(Rc::new(TimeLin::constant(0).plus(&t, -1))),
+                        _ => Value::Unknown,
+                    },
+                    UnaryOperator::UnaryPlus => match v {
+                        v @ Value::Num(_) => v,
+                        Value::Time(t) => Value::Time(Rc::new(t.number())),
+                        _ => Value::Unknown,
+                    },
+                    _ => Value::Unknown,
+                }
+            }
+            Expression::AssignmentExpression(a) => {
+                if self.pure > 0 {
+                    return Value::Unknown;
+                }
+                if a.operator.is_logical() {
+                    // `x ??= await f()`: f may or may not run.
+                    let then = self.capture(|x| {
+                        x.eval(&a.right);
+                    });
+                    let site = self.site(a.span);
+                    self.emit_branch(ICond::Opaque, site, then);
+                    return Value::Unknown;
+                }
+                self.eval(&a.right)
+            }
+            Expression::SequenceExpression(s) => {
+                let mut last = Value::Undefined;
+                for (i, e) in s.expressions.iter().enumerate() {
+                    self.awaited = awaited && i + 1 == s.expressions.len();
+                    last = self.eval(e);
+                }
+                last
+            }
+            Expression::TaggedTemplateExpression(t) => self.eval_tagged(t, awaited),
+            Expression::YieldExpression(y) => {
+                if let Some(arg) = &y.argument {
+                    self.eval(arg);
+                }
+                Value::Unknown
+            }
+            _ => Value::Unknown,
+        }
+    }
+    fn eval_template(&mut self, t: &'a TemplateLiteral<'a>) -> Value<'a> {
+        let mut parts = Vec::new();
+        for (i, quasi) in t.quasis.iter().enumerate() {
+            let text = quasi
+                .value
+                .cooked
+                .and_then(|c| c.as_str())
+                .unwrap_or(quasi.value.raw.as_str());
+            if !text.is_empty() {
+                parts.push(TPart::Text(text.to_owned()));
+            }
+            if let Some(e) = t.expressions.get(i) {
+                let v = self.eval(e);
+                parts.push(TPart::Value(v));
+            }
+        }
+        // A time in a string: one the model does not follow.
+        if parts
+            .iter()
+            .any(|p| matches!(p, TPart::Value(Value::Time(_))))
+        {
+            return Value::Time(Rc::new(TimeLin::lost()));
+        }
+        if parts.iter().all(|p| matches!(p, TPart::Text(_))) {
+            let text: String = parts
+                .iter()
+                .map(|p| match p {
+                    TPart::Text(t) => t.as_str(),
+                    TPart::Value(_) => "",
+                })
+                .collect();
+            return Value::Str(text);
+        }
+        Value::Template(Rc::new(parts))
+    }
+    fn eval_object(&mut self, o: &'a ObjectExpression<'a>) -> Value<'a> {
+        let mut obj = Obj::default();
+        for prop in &o.properties {
+            match prop {
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    let key = match &p.key {
+                        PropertyKey::StaticIdentifier(_)
+                        | PropertyKey::StaticStringLiteral(_)
+                        | PropertyKey::StaticNumericLiteral(_) => key_name(&p.key),
+                        other => other.as_expression().and_then(|k| match self.eval(k) {
+                            Value::Str(s) => Some(s),
+                            _ => None,
+                        }),
+                    };
+                    let value = self.eval(&p.value);
+                    // `__proto__: p` sets the prototype: a key the literal
+                    // lacks may be found on `p` (#66 review).
+                    let proto = !p.shorthand
+                        && matches!(
+                            p.key,
+                            PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
+                        )
+                        && key.as_deref() == Some("__proto__");
+                    match key {
+                        _ if proto => {
+                            obj.opaque = true;
+                            obj.props.push(("__proto__".into(), value));
+                        }
+                        Some(key) => obj.props.push((key, value)),
+                        None => {
+                            obj.props.clear();
+                            obj.opaque = true;
+                            obj.absent.clear();
+                        }
+                    }
+                }
+                ObjectPropertyKind::SpreadProperty(s) => match self.eval(&s.argument) {
+                    Value::Object(inner) => {
+                        if inner.opaque {
+                            // A key stays surely absent when every unknown
+                            // part spread so far lacks it.
+                            let absent = if obj.opaque {
+                                obj.absent
+                                    .iter()
+                                    .filter(|k| inner.absent.contains(k))
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                inner.absent.clone()
+                            };
+                            self.overridable(&mut obj);
+                            obj.absent = absent;
+                        }
+                        obj.props.extend(inner.props.iter().cloned());
+                    }
+                    Value::Undefined | Value::Null => {}
+                    _ => {
+                        self.overridable(&mut obj);
+                        obj.absent.clear();
+                    }
+                },
+                ObjectPropertyKind::MethodProperty(m) => match (key_name(&m.key), m.kind) {
+                    (Some(key), ObjectMethodKind::Method) => {
+                        let f = self.closure(FuncKind::Function(&m.value), false);
+                        obj.props.push((key, f));
+                    }
+                    // A getter or setter runs code on every access, and a
+                    // computed name hides which property it is.
+                    _ => {
+                        obj.props.clear();
+                        obj.opaque = true;
+                        obj.absent.clear();
+                    }
+                },
+            }
+        }
+        Value::Object(Rc::new(obj))
+    }
+    /// After a spread of something unknown, every earlier property may have
+    /// been overridden: each is now either its value or anything.
+    fn overridable(&mut self, obj: &mut Obj<'a>) {
+        let props = std::mem::take(&mut obj.props);
+        obj.props = props
+            .into_iter()
+            .map(|(k, v)| {
+                let v = self.merge(v, Value::Unknown);
+                (k, v)
+            })
+            .collect();
+        obj.opaque = true;
+    }
+    fn closure(&mut self, kind: FuncKind<'a>, arrow: bool) -> Value<'a> {
+        let this = if arrow {
+            self.frame().this.clone()
+        } else {
+            Value::Unknown
+        };
+        // Module-level arrows are named functions: their call sites go in `via`.
+        let lexical_via = (self.pure == 0).then(|| self.frame().via.clone());
+        Value::Func(Rc::new(Func {
+            home: None,
+            bound: Vec::new(),
+            file: self.file(),
+            kind,
+            this,
+            lexical_via,
+            name: None,
+        }))
+    }
+    fn eval_conditional(&mut self, c: &'a ConditionalExpression<'a>, awaited: bool) -> Value<'a> {
+        let test = self.eval(&c.test);
+        if let Value::Bool(b) = test {
+            let taken = if b { &c.consequent } else { &c.alternate };
+            return self.eval_forward(taken, awaited);
+        }
+        let cond = self.to_cond(&test);
+        let mut tv = Value::Unknown;
+        let then = self.capture(|x| tv = x.eval_forward(&c.consequent, awaited));
+        let mut ev = Value::Unknown;
+        let otherwise = self.capture(|x| ev = x.eval_forward(&c.alternate, awaited));
+        if !then.is_empty() || !otherwise.is_empty() {
+            let site = self.site(c.span);
+            self.emit(IOp::If {
+                cond,
+                site,
+                then,
+                otherwise,
+            });
+        }
+        self.merge(tv, ev)
+    }
+    /// Evaluates `e` with the awaited flag of the expression that wraps it.
+    fn eval_forward(&mut self, e: &'a Expression<'a>, awaited: bool) -> Value<'a> {
+        self.awaited = awaited;
+        self.eval(e)
+    }
+    /// One of two values, chosen at run time.
+    pub(crate) fn merge(&mut self, a: Value<'a>, b: Value<'a>) -> Value<'a> {
+        if a.same(&b) {
+            return a;
+        }
+        if matches!(a, Value::Sql(_)) || matches!(b, Value::Sql(_)) {
+            return Value::Sql(Rc::new(Sql {
+                text: String::new(),
+                params: Vec::new(),
+                dynamic: true,
+            }));
+        }
+        // Both sides code known exactly (`cond ? this.card : this.bank`):
+        // exactly one of them, each followed as an alternative (#66).
+        if let Some(alts) = callee_set(&[a.clone(), b.clone()]) {
+            return alts;
+        }
+        if self.value_reaches_db(&a) || self.value_reaches_db(&b) {
+            Value::Reaching(Rc::new(vec![a, b]))
+        } else {
+            Value::Unknown
+        }
+    }
+    fn eval_logical(&mut self, l: &'a LogicalExpression<'a>, awaited: bool) -> Value<'a> {
+        let left = self.eval(&l.left);
+        let mut right = Value::Unknown;
+        let ops = self.capture(|x| right = x.eval_forward(&l.right, awaited));
+        // As a value, `a || b` is one of its operands: exactly which ones
+        // when each is code known exactly (`this.override ?? this.bank`, #66).
+        let chosen = match l.operator {
+            LogicalOperator::And => None,
+            _ => fallback_set(&left, &right),
+        };
+        let reaching = (self.value_reaches_db(&left) || self.value_reaches_db(&right))
+            .then(|| Value::Reaching(Rc::new(vec![left.clone(), right.clone()])));
+        let lc = self.to_cond(&left);
+        let rc = self.to_cond(&right);
+        let site = self.site(l.span);
+        match l.operator {
+            LogicalOperator::And => {
+                self.emit_branch(lc.clone(), site, ops);
+                if let Some(reaching) = reaching {
+                    return reaching;
+                }
+                Value::Cond(ICond::And(vec![lc, rc]))
+            }
+            LogicalOperator::Or => {
+                self.emit_branch(lc.clone().not(), site, ops);
+                if let Some(chosen) = chosen {
+                    return chosen;
+                }
+                if let Some(reaching) = reaching {
+                    return reaching;
+                }
+                Value::Cond(ICond::Or(vec![lc, rc]))
+            }
+            LogicalOperator::Coalesce => {
+                self.emit_branch(ICond::Opaque, site, ops);
+                match left {
+                    Value::Null | Value::Undefined => right,
+                    // `paid._sum.amount ?? 0`: the sum, 0 over no rows, as
+                    // the IR's aggregate counts it.
+                    Value::Name(ref n)
+                        if matches!(n.root, ops::Root::Bind(b) if self.binds[b].kind == BindKind::Aggregate)
+                            && n.path.len() == 2
+                            && n.path[0] == self.p.data.sum_key()
+                            && matches!(right, Value::Num(z) if z == 0.0) =>
+                    {
+                        Value::Name(Name {
+                            root: n.root.clone(),
+                            path: Vec::new(),
+                        })
+                    }
+                    // A time field that holds no instant reads as 0, the
+                    // epoch: long ago, as the IR takes it.
+                    Value::Time(t)
+                        if t.now == 0
+                            && t.k == 0
+                            && matches!(t.stamp, Some((_, 1)))
+                            && matches!(right, Value::Num(n) if n == 0.0) =>
+                    {
+                        Value::Time(Rc::new(TimeLin {
+                            nan: false,
+                            ..(*t).clone()
+                        }))
+                    }
+                    // Never nullish.
+                    Value::Str(_)
+                    | Value::Num(_)
+                    | Value::Bool(_)
+                    | Value::Template(_)
+                    | Value::Array(_)
+                    | Value::Object(_)
+                    | Value::Func(_)
+                    | Value::Instance(_)
+                    | Value::Class(_)
+                    | Value::Enum(_)
+                    | Value::Db(_)
+                    | Value::Delegate(..) => left,
+                    // Some of several known values: each nullish one
+                    // gives way to the right side.
+                    Value::OneOf(_) if chosen.is_some() => chosen.unwrap_or(Value::Unknown),
+                    // A read finds no row, a property is missing: either side.
+                    other => self.merge(other, right),
+                }
+            }
+        }
+    }
+    fn eval_tagged(&mut self, t: &'a TaggedTemplateExpression<'a>, awaited: bool) -> Value<'a> {
+        if self.pure > 0 {
+            return Value::Unknown;
+        }
+        let start = self.block.len();
+        let mut text = String::new();
+        let mut params = Vec::new();
+        for (i, quasi) in t.quasi.quasis.iter().enumerate() {
+            text.push_str(quasi.value.raw.as_str());
+            if let Some(e) = t.quasi.expressions.get(i) {
+                params.push(self.eval(e));
+                text.push_str(&format!("${}", params.len()));
+            }
+        }
+        let dynamic = t
+            .quasi
+            .expressions
+            .iter()
+            .zip(&params)
+            .any(|(e, v)| matches!(v, Value::Sql(_)) || self.p.data.is_fragment(e));
+        let data = self.p.data;
+        let value = match data.tagged(self, &t.tag, t.span, text, params, dynamic) {
+            Some(v) => v,
+            None => {
+                self.eval(&t.tag);
+                Value::Unknown
+            }
+        };
+        self.detach_unawaited(start, awaited, t.span);
+        value
+    }
+    fn eval_new(&mut self, n: &'a NewExpression<'a>) -> Value<'a> {
+        if self.track_times && self.is_global(&n.callee, "Date") {
+            let args = self.eval_args(&n.arguments);
+            // A `Date` the code may change in place is not the instant it was.
+            if self.writes.date_setters || self.writes.writes_dynamic() {
+                return Value::Time(Rc::new(TimeLin::lost()));
+            }
+            let t = match args.as_slice() {
+                [] => TimeLin::clock(self.clock),
+                [Value::Time(t)] => (**t).clone(),
+                [Value::Num(k)] if k.fract() == 0.0 && k.abs() < 1e15 => {
+                    TimeLin::constant(*k as i64)
+                }
+                _ => TimeLin::lost(),
+            };
+            return Value::Time(Rc::new(TimeLin { date: true, ..t }));
+        }
+        if self.constructs_client(&n.callee) {
+            if self.pure == 0 {
+                self.eval_args(&n.arguments);
+            }
+            return Value::Db(Handle::Client);
+        }
+        let callee = self.eval(&n.callee);
+        if self.pure > 0 && !matches!(callee, Value::Class(_)) {
+            return Value::Unknown;
+        }
+        if !matches!(callee, Value::Class(_) | Value::DecimalCtor) {
+            self.note_lost_callee(&n.callee);
+        }
+        if matches!(callee, Value::DecimalCtor) {
+            return self.decimal_of(&n.arguments);
+        }
+        // At module level only a project class is built (its arguments are
+        // evaluated without running calls).
+        let args = self.eval_args(&n.arguments);
+        match callee {
+            Value::Class(class) => {
+                let mut fields = HashMap::new();
+                if let Some(ctor) = constructor(class) {
+                    for (i, param) in ctor.params.items.iter().enumerate() {
+                        if param.accessibility.is_some() || param.readonly {
+                            for id in param.pattern.get_binding_identifiers() {
+                                let v = args.get(i).cloned().unwrap_or(Value::Undefined);
+                                fields.insert(id.name.as_str().to_owned(), v);
+                            }
+                        }
+                    }
+                }
+                Value::Instance(Rc::new(Instance {
+                    class,
+                    fields: Some(fields),
+                    container: false,
+                }))
+            }
+            _ => {
+                let db = args.iter().any(|a| self.value_reaches_db(a));
+                if db {
+                    self.havoc_all(
+                        n.span,
+                        "passes database access to a constructor the extractor cannot follow: anything may happen to tracked rows here",
+                    );
+                }
+                Value::Unknown
+            }
+        }
+    }
+    fn constructs_client(&mut self, callee: &'a Expression<'a>) -> bool {
+        let Expression::Identifier(id) = strip_parens(callee) else {
+            return false;
+        };
+        if self
+            .imported_name(self.file(), id)
+            .is_some_and(|n| self.p.data.is_client_class(&n))
+        {
+            return true;
+        }
+        match self.lookup(id) {
+            Value::Class(class) => self.extends_client(class),
+            _ => false,
+        }
+    }
+    pub(crate) fn eval_args(&mut self, args: &'a [Argument<'a>]) -> Vec<Value<'a>> {
+        args.iter()
+            .map(|a| match a {
+                Argument::SpreadElement(s) => {
+                    self.eval(&s.argument);
+                    Value::Unknown
+                }
+                other => other
+                    .as_expression()
+                    .map_or(Value::Unknown, |e| self.eval(e)),
+            })
+            .collect()
+    }
+}
+
+/// `left || right` or `left ?? right` as the set of values it may give:
+/// each alternative of `left` that is surely nullish gives way to `right`,
+/// each surely an object or function stays. `None` when an alternative may
+/// be either, or the result is not a [`callee_set`].
+fn fallback_set<'a>(left: &Value<'a>, right: &Value<'a>) -> Option<Value<'a>> {
+    let alts: Vec<Value<'a>> = match left {
+        Value::OneOf(alts) => alts.to_vec(),
+        other => vec![other.clone()],
+    };
+    let mut out = Vec::new();
+    for alt in alts {
+        match alt {
+            Value::Undefined | Value::Null => out.push(right.clone()),
+            // An instance only the declared type gives (a field the code
+            // writes, a dependency of an instance the container was not seen
+            // building) may be `undefined` too: the fallback may run (#66
+            // review round 2).
+            Value::Instance(ref i) if i.fields.is_none() && !i.container => return None,
+            Value::Func(_) | Value::Instance(_) | Value::Class(_) => out.push(alt),
+            _ => return None,
+        }
+    }
+    callee_set(&out)
+}
+
+/// An expression that may itself run code: whatever follows it may see an
+/// input changed.
+fn may_run_code(e: &Expression<'_>) -> bool {
+    match e {
+        Expression::CallExpression(_)
+        | Expression::NewExpression(_)
+        | Expression::AwaitExpression(_)
+        | Expression::AssignmentExpression(_)
+        | Expression::UpdateExpression(_)
+        | Expression::TaggedTemplateExpression(_)
+        | Expression::YieldExpression(_)
+        | Expression::ImportExpression(_)
+        | Expression::ChainExpression(_) => true,
+        Expression::UnaryExpression(u) => u.operator == oxc_ast::ast::UnaryOperator::Delete,
+        _ => false,
+    }
+}

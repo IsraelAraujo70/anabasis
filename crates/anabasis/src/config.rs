@@ -36,8 +36,8 @@ pub enum EntryPointMode {
     #[default]
     Framework,
     /// Every exported function or method of an exported class that reaches
-    /// the database, besides what the framework adapter recognizes
-    /// (`crate::adapter::generic`).
+    /// the database, besides what the framework layer recognizes
+    /// (`crate::adapter::Framework`).
     Generic,
 }
 

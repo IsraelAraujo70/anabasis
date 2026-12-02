@@ -918,8 +918,8 @@ each in a module of its own under `crates/anabasis/src/adapter/`:
 
 | Kind | Question it answers | v1 | In the code |
 |---|---|---|---|
-| framework | where the entry points are, what starts each one, and which providers the container injects for a token into a class | NestJS | `adapter/nestjs.rs`, behind the `Framework` trait |
-| data access | which records, state fields and unique fields exist; which values are its client; which calls read, write, lock or open a transaction; which database the project uses | Prisma | `adapter/prisma/` (the schema reader, the datasource, and `table.toml`, the data-access table), read by the generic `adapter/table/` behind the `DataAccess` trait: a library's calls are data, in the format of [the data-access table](data-access-table.md) |
+| framework | where the entry points are, what starts each one, and which providers the container injects for a token into a class | NestJS | `adapter/framework.rs`, concrete `Framework` reading NestJS names from one static table (generic mode is a flag on it) |
+| data access | which records, state fields and unique fields exist; which values are its client; which calls read, write, lock or open a transaction; which database the project uses | Prisma | `adapter/prisma/` (the schema reader, the datasource, and `table.toml`, the data-access table), read directly by `adapter/table/` (`TableAccess`): a library's calls are data, in the format of [the data-access table](data-access-table.md) |
 | database | what a raw statement, an isolation level and a failed statement mean under concurrency | Postgres | `adapter/postgres.rs`, behind the `Database` trait |
 
 The generator and the checker read only the IR, so they know no adapter; the
@@ -989,7 +989,7 @@ what it does is in the model only where an entry point calls it. Private
 methods (`private`, `#name`) and abstract classes are left out: their code
 runs only inside the entry points that call it.
 
-The NestJS adapter stays a precision layer underneath: a method it
+The NestJS table in `adapter/framework.rs` stays a precision layer underneath: a method it
 recognizes keeps its route, topic or schedule, and its dependency
 injection still resolves what an instance holds; elsewhere a constructor
 parameter is an instance of its declared class.
@@ -1002,6 +1002,12 @@ are in the model, so what the unexported code adds by calling the same
 write differently is not.
 
 ### Framework: NestJS
+
+All NestJS-specific names (packages, decorators, HTTP verbs, lifecycle hooks,
+module metadata keys, provider keys, metadata writers, `forwardRef`,
+`Transport.KAFKA`, BullMQ's `process`) live in one static table in
+`crates/anabasis/src/adapter/framework.rs`; the parsing and container
+resolution code reads from that table and names no framework itself.
 
 | NestJS | IR trigger |
 |---|---|

@@ -35,11 +35,8 @@ use oxc_ast::ast::{
 use oxc_semantic::SymbolId;
 use oxc_span::{GetSpan, Span};
 
-use crate::adapter::generic::Generic;
-use crate::adapter::nestjs::NestJs;
 use crate::adapter::{self, Framework};
 use crate::check::report::CallCounts;
-use crate::config::EntryPointMode;
 use crate::ir::{self, Ir, Loc, Trigger, Uncovered};
 use crate::project::{FileId, ImportName, Project};
 use crate::promises::{ArgPath, CallsDecl, Cut, CutTarget, DeliveryDecl, Link, Promises};
@@ -167,8 +164,8 @@ pub(crate) struct Extractor<'p, 'a> {
     class_taint: HashMap<(usize, usize), Option<bool>>,
     /// Functions whose database calls were already counted as reached.
     marked: HashSet<usize>,
-    /// The framework adapter: entry points and dependency injection.
-    pub(crate) framework: Rc<dyn Framework>,
+    /// The framework layer: entry points and dependency injection.
+    pub(crate) framework: Framework,
     /// Properties written in memory anywhere in the project.
     pub writes: writes::WriteSet<'a>,
     /// Values of reads and inputs handed to code the extractor cannot
@@ -331,37 +328,17 @@ pub fn extract(
     project: &Project<'_>,
     promises: &Promises,
 ) -> Result<(Ir, CallCounts), miette::Report> {
-    let nestjs = Box::new(NestJs::new(project.files.iter().map(|f| f.text)));
-    let framework: Box<dyn Framework> = match project.config.entry_points.mode {
-        EntryPointMode::Framework => nestjs,
-        EntryPointMode::Generic => Box::new(Generic::new(nestjs)),
-    };
-    extract_with_counts(project, promises, framework)
-}
-
-/// [`extract`] with another framework adapter.
-#[cfg(test)]
-pub(crate) fn extract_with(
-    project: &Project<'_>,
-    promises: &Promises,
-    framework: Box<dyn Framework>,
-) -> Result<Ir, miette::Report> {
-    extract_with_counts(project, promises, framework).map(|(ir, _)| ir)
-}
-
-fn extract_with_counts(
-    project: &Project<'_>,
-    promises: &Promises,
-    framework: Box<dyn Framework>,
-) -> Result<(Ir, CallCounts), miette::Report> {
-    let framework: Rc<dyn Framework> = Rc::from(framework);
+    let framework = Framework::new(
+        project.files.iter().map(|f| f.text),
+        project.config.entry_points.mode,
+    );
     // An `Int` field a promise does not name, but that the filter of a write
     // changing what it names tests, decides that write: it is tracked too,
     // and so are the writes of it, until the set closes (backward slicing).
     // Extraction is cheap, so it runs again with the wider set.
     let mut extra: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     loop {
-        let (ir, wanted, counts) = extract_once(project, promises, &extra, framework.clone())?;
+        let (ir, wanted, counts) = extract_once(project, promises, &extra, framework)?;
         let mut grew = false;
         for (entity, fields) in wanted {
             let set = extra.entry(entity).or_default();
@@ -381,10 +358,9 @@ fn extract_once(
     project: &Project<'_>,
     promises: &Promises,
     extra: &Wanted,
-    framework: Rc<dyn Framework>,
+    framework: Framework,
 ) -> Result<(Ir, Wanted, CallCounts), miette::Report> {
-    let mut ex = Extractor::new(project, promises, extra);
-    ex.framework = framework;
+    let mut ex = Extractor::new(project, promises, extra, framework);
     ex.resolve_cuts(&promises.cuts)?;
     ex.resolve_links(promises)?;
     let mut processes = Vec::new();
@@ -738,7 +714,7 @@ pub(crate) fn top_level_classes<'a>(project: &Project<'a>, file: FileId) -> Vec<
 }
 
 impl<'p, 'a> Extractor<'p, 'a> {
-    fn new(p: &'p Project<'a>, promises: &Promises, extra: &Wanted) -> Self {
+    fn new(p: &'p Project<'a>, promises: &Promises, extra: &Wanted, framework: Framework) -> Self {
         let mut ents = Vec::new();
         let mut model_entity = vec![None; p.schema.models.len()];
         // The foreign keys a count of related rows ties to a promise's row,
@@ -961,7 +937,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             fn_taint: HashMap::new(),
             class_taint: HashMap::new(),
             marked: HashSet::new(),
-            framework: Rc::new(NestJs::new(p.files.iter().map(|f| f.text))),
+            framework,
             writes: writes::WriteSet::of(p),
             dirty: HashSet::new(),
             pure: 0,

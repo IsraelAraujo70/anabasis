@@ -41,6 +41,7 @@ use oxc_ast::ast::{
 use oxc_semantic::SymbolId;
 
 use super::Extractor;
+use super::interp::strip_parens;
 use super::ops::{BindId, ICond, IOp, Name, Root};
 use super::value::Value;
 
@@ -207,7 +208,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if !matches!(name.root, Root::Param(_)) {
             return None;
         }
-        let (symbol, path) = self.path_of(unwrap_ts(operand))?;
+        let (symbol, path) = self.path_of(strip_parens(operand))?;
         if path
             .iter()
             .any(|p| self.writes.writes_field(p) || self.writes.accessor(p))
@@ -531,18 +532,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             _ => {}
         }
-    }
-}
-
-/// `e` without parentheses and type assertions, which change no value.
-fn unwrap_ts<'e, 'a>(e: &'e Expression<'a>) -> &'e Expression<'a> {
-    match e {
-        Expression::ParenthesizedExpression(p) => unwrap_ts(&p.expression),
-        Expression::TSAsExpression(t) => unwrap_ts(&t.expression),
-        Expression::TSSatisfiesExpression(t) => unwrap_ts(&t.expression),
-        Expression::TSNonNullExpression(t) => unwrap_ts(&t.expression),
-        Expression::TSTypeAssertion(t) => unwrap_ts(&t.expression),
-        other => other,
     }
 }
 

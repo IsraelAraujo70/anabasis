@@ -8,7 +8,9 @@ module contains and why each rule keeps the contract:
 > The generated model contains every behaviour the code can have. It may
 > contain more, never fewer.
 
-The code is in `crates/anabasis/src/check`: `model.rs` (IR to model),
+The code is in `crates/anabasis/src/check`: `model/` (IR to model: the
+model's types in `mod.rs`, then `compile.rs`, `proc.rs`, `specialize.rs`,
+`graph.rs` and `finish.rs` in the order a process goes through them),
 `tla.rs` (model to TLA+), `run.rs` (the checker loop), `guarded.rs`
 (`transition-is-guarded`), `report.rs`. `cargo test` checks the rules below
 one by one (`tests/model.rs`), the corpus against `expected.toml`
