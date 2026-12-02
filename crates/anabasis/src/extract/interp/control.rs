@@ -1,0 +1,356 @@
+//! Control-flow statements: `switch`, `for ... of`, and `try`/`catch`.
+
+use std::rc::Rc;
+
+use oxc_ast::ast::{
+    ArrowFunctionExpression, BindingPattern, CatchClause, ForOfStatement, ForStatementLeft,
+    Function, Statement, SwitchStatement, TryStatement, VariableDeclaration,
+};
+
+use super::super::ops::{self, ICond, IOp, Name};
+use super::super::value::{RowVal, Value};
+use super::super::{BindKind, BreakKind, Breakable, Extractor};
+use super::bind::has_default;
+
+impl<'p, 'a> Extractor<'p, 'a> {
+    pub(super) fn exec_switch(&mut self, s: &'a SwitchStatement<'a>) {
+        let labels = std::mem::take(&mut self.labels);
+        let disc = self.eval(&s.discriminant);
+        let exit = self.fresh_id();
+        self.frame_mut().breakables.push(Breakable {
+            exit,
+            kind: BreakKind::Switch,
+            labels,
+        });
+        let mut arms = Vec::new();
+        for i in 0..s.cases.len() {
+            let case = &s.cases[i];
+            let mut narrowing = None;
+            let cond = case.test.as_ref().map(|t| {
+                let test = self.eval(t);
+                narrowing = self.narrowing(&s.discriminant, &disc, &test);
+                self.equality(&disc, &test, true)
+            });
+            let body = self.capture(|x| {
+                x.with_narrowing(narrowing, |x| {
+                    // Fall through into the following cases until a case
+                    // that always leaves: what follows it never runs.
+                    for next in &s.cases[i..] {
+                        x.exec_block(&next.consequent);
+                        if matches!(
+                            next.consequent.last(),
+                            Some(
+                                Statement::ReturnStatement(_)
+                                    | Statement::ThrowStatement(_)
+                                    | Statement::BreakStatement(_)
+                                    | Statement::ContinueStatement(_)
+                            )
+                        ) {
+                            break;
+                        }
+                    }
+                })
+            });
+            let site = self.site(case.span);
+            let body = ops::eliminate_exits(body, exit, &site);
+            arms.push((cond, site, body));
+        }
+        self.frame_mut().breakables.pop();
+        let mut chain = arms
+            .iter()
+            .find(|(cond, _, _)| cond.is_none())
+            .map(|(_, _, body)| body.clone())
+            .unwrap_or_default();
+        for (cond, site, body) in arms.into_iter().rev() {
+            let Some(cond) = cond else { continue };
+            chain = vec![IOp::If {
+                cond,
+                site,
+                then: body,
+                otherwise: chain,
+            }];
+        }
+        self.block.extend(chain);
+    }
+    pub(super) fn exec_for_of(&mut self, s: &'a ForOfStatement<'a>) {
+        self.loops += 1;
+        self.exec_for_of_body(s);
+        self.loops -= 1;
+    }
+    fn exec_for_of_body(&mut self, s: &'a ForOfStatement<'a>) {
+        let labels = std::mem::take(&mut self.labels);
+        let source = self.eval(&s.right);
+        // A constant array: one body per element, in order. A `break` or
+        // `continue` ends its iteration, and the iterations after it may run
+        // or not: more runs than the code has, never fewer.
+        if let Value::Array(items) = &source
+            && items.len() <= super::lookup::MAX_UNROLL
+            && let ForStatementLeft::VariableDeclaration(d) = &s.left
+            && let Some(d) = d.declarations.first()
+        {
+            let mut iterations = Vec::new();
+            for item in items.iter() {
+                self.bind_pattern(&d.id, item.clone());
+                let exit = self.fresh_id();
+                self.frame_mut().breakables.push(Breakable {
+                    exit,
+                    kind: BreakKind::Loop,
+                    labels: labels.clone(),
+                });
+                // Every iteration is later than what came before it.
+                self.clock += 1;
+                let body = self.capture(|x| x.exec(&s.body));
+                self.frame_mut().breakables.pop();
+                iterations.push((body, exit));
+            }
+            // An iteration that may exit (`break`, or `continue` on the
+            // last element) may end the loop: what follows it is optional.
+            let site = self.site(s.span);
+            let mut rest: Vec<IOp> = Vec::new();
+            for (body, exit) in iterations.into_iter().rev() {
+                if ops::block_may_exit(&body, exit) && !rest.is_empty() {
+                    rest = vec![IOp::If {
+                        cond: ICond::Opaque,
+                        site: site.clone(),
+                        then: rest,
+                        otherwise: Vec::new(),
+                    }];
+                }
+                let mut seq = ops::eliminate_exits(body, exit, &site);
+                seq.extend(rest);
+                rest = seq;
+            }
+            self.clock += 1;
+            self.block.extend(rest);
+            return;
+        }
+        let (source_bind, entity, has_status, nums) = match &source {
+            Value::Rows {
+                bind,
+                entity,
+                has_status,
+                nums,
+            } => (Some(*bind), Some(*entity), *has_status, nums.clone()),
+            _ => (None, None, false, Rc::default()),
+        };
+        let pattern = match &s.left {
+            ForStatementLeft::VariableDeclaration(d) => d.declarations.first().map(|d| &d.id),
+            _ => None,
+        };
+        let base = match pattern {
+            Some(BindingPattern::BindingIdentifier(id)) => Some(id.name.as_str().to_owned()),
+            _ if source_bind.is_none() => Some("each".to_owned()),
+            _ => None,
+        };
+        let bind = self.new_bind(BindKind::Element, entity, base, source_bind);
+        let element = match entity {
+            Some(entity) => Value::Row(Rc::new(RowVal {
+                bind,
+                entity,
+                row: ops::IRow::All,
+                has_status,
+                nums,
+            })),
+            None => Value::Name(Name::bind(bind)),
+        };
+        if let Some(pattern) = pattern {
+            self.bind_pattern(pattern, element);
+        }
+        let exit = self.fresh_id();
+        self.frame_mut().breakables.push(Breakable {
+            exit,
+            kind: BreakKind::Loop,
+            labels,
+        });
+        // A clock read before the loop is older than every iteration but the
+        // first, and one in the body older than what follows the loop.
+        self.clock += 1;
+        let body = self.capture(|x| x.exec(&s.body));
+        self.clock += 1;
+        self.frame_mut().breakables.pop();
+        let site = self.site(s.span);
+        let body = ops::eliminate_exits(body, exit, &site);
+        if !body.is_empty() {
+            self.emit(IOp::ForEach {
+                source: source_bind,
+                bind,
+                site,
+                body,
+            });
+        }
+    }
+    pub(super) fn exec_try(&mut self, stmt: &'a Statement<'a>, t: &'a TryStatement<'a>) {
+        if t.handler
+            .as_ref()
+            .and_then(|h| h.param.as_ref())
+            .is_some_and(|p| has_default(&p.pattern))
+        {
+            // A default in the catch parameter runs code when the catch
+            // does; neither rule below reads it.
+            self.unsupported_stmt(
+                stmt,
+                "try/catch whose catch parameter has a default value: anything may happen to tracked rows here",
+            );
+            return;
+        }
+        let handler_db = t
+            .handler
+            .as_ref()
+            .is_some_and(|h| h.body.body.iter().any(|s| self.stmt_reaches_db(s, false)));
+        let finalizer_db = t
+            .finalizer
+            .as_ref()
+            .is_some_and(|f| f.body.iter().any(|s| self.stmt_reaches_db(s, false)));
+        let rethrows = t.handler.as_ref().is_none_or(|h| {
+            matches!(h.body.body.last(), Some(Statement::ThrowStatement(_)))
+                && !super::taint::leaves_early(&h.body.body)
+        }) && t
+            .finalizer
+            .as_ref()
+            .is_none_or(|f| !super::taint::leaves_early(&f.body));
+        if !handler_db && !finalizer_db && rethrows {
+            // A catch that only rethrows (and a finally that touches nothing)
+            // gives the database the same history as the block alone.
+            self.exec_block(&t.block.body);
+            return;
+        }
+        let block_db = t.block.body.iter().any(|s| self.stmt_reaches_db(s, false));
+        let finalizer_plain = t
+            .finalizer
+            .as_ref()
+            .is_none_or(|f| !finalizer_db && !super::taint::leaves_early(&f.body));
+        if let Some(handler) = &t.handler
+            && !block_db
+            && !super::taint::leaves_early(&t.block.body)
+            && !declares_var(&t.block.body)
+            && !declares_var(&handler.body.body)
+            && finalizer_plain
+        {
+            self.exec_catch_path(t, handler);
+            return;
+        }
+        if let Some(handler) = &t.handler
+            && !declares_var(&t.block.body)
+            && !declares_var(&handler.body.body)
+            && finalizer_plain
+            && self.exec_catch_around_db(t, handler)
+        {
+            return;
+        }
+        self.unsupported_stmt(
+            stmt,
+            "try/catch around database work, around a transaction that asks a provider or makes a counted call (both stay after its rollback), or with a `var` (in the `try` or the catch) or a `finally` the extractor does not follow: anything may happen to tracked rows here",
+        );
+    }
+    /// A `try` around database work: the catch is taken from every place
+    /// an exception can leave the `try`, a transaction it leaves rolled back
+    /// (`ops::route_to_catch`). What the `try` assigns to outer locals is
+    /// already unknown afterwards (`binding_value`), so the catch sees no
+    /// value from it. `false` when the rule does not apply; nothing is
+    /// emitted then.
+    fn exec_catch_around_db(
+        &mut self,
+        t: &'a TryStatement<'a>,
+        handler: &'a CatchClause<'a>,
+    ) -> bool {
+        let nested = self.tries > 0;
+        self.tries += 1;
+        let body = self.capture(|x| x.exec_block(&t.block.body));
+        self.tries -= 1;
+        let caught = self.capture(|x| {
+            if let Some(param) = &handler.param {
+                x.bind_pattern(&param.pattern, Value::Unknown);
+            }
+            x.exec_block(&handler.body.body);
+        });
+        let site = self.site(handler.span);
+        let after = self.fresh_id();
+        let catch = self.fresh_id();
+        let Some(mut routed) = ops::route_to_catch(body, &caught, &site, after, catch, nested)
+        else {
+            return false;
+        };
+        self.block.append(&mut routed);
+        if let Some(f) = &t.finalizer {
+            self.exec_block(&f.body);
+        }
+        true
+    }
+    /// A `try` that reaches no database statement and does not leave early
+    /// (`return`, `break`, `continue`, which would skip what follows only
+    /// when the catch is not taken): only its other calls (a
+    /// provider, a parser) can throw into the catch, so the catch is one more
+    /// path from where the `try` began, taken or not. What the `try` emits
+    /// (tests, throws, returns) leaves the IR: a throw in it goes to the
+    /// catch, and the catch may run before any of it. Locals it assigns are
+    /// already unknown: a local assigned after its declaration always is
+    /// (`binding_value`), so the catch never sees a value the `try` set. A
+    /// `var` the `try` declares, visible after it whether or not its
+    /// initializer ran, keeps the rule from applying (`declares_var`).
+    fn exec_catch_path(&mut self, t: &'a TryStatement<'a>, handler: &'a CatchClause<'a>) {
+        self.capture(|x| x.exec_block(&t.block.body));
+        let then = self.capture(|x| {
+            if let Some(param) = &handler.param {
+                x.bind_pattern(&param.pattern, Value::Unknown);
+            }
+            x.exec_block(&handler.body.body);
+        });
+        if !then.is_empty() {
+            let site = self.site(handler.span);
+            self.emit(IOp::If {
+                cond: ICond::Opaque,
+                site,
+                then,
+                otherwise: Vec::new(),
+            });
+        }
+        if let Some(f) = &t.finalizer {
+            self.exec_block(&f.body);
+        }
+    }
+}
+
+pub(super) fn ends_with_exit(stmts: &[Statement<'_>]) -> bool {
+    matches!(
+        stmts.last(),
+        Some(Statement::ReturnStatement(_) | Statement::ThrowStatement(_))
+    )
+}
+
+/// Whether `stmt` holds a `return` of the function it is in.
+pub(super) fn returns_in(stmt: &Statement<'_>) -> bool {
+    use oxc_ast_visit::Visit;
+    struct Find(bool);
+    impl<'a> Visit<'a> for Find {
+        fn visit_return_statement(&mut self, _: &oxc_ast::ast::ReturnStatement<'a>) {
+            self.0 = true;
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_semantic::ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+        fn visit_class(&mut self, _: &oxc_ast::ast::Class<'a>) {}
+    }
+    let mut find = Find(false);
+    find.visit_statement(stmt);
+    find.0
+}
+
+/// Whether `stmts` declare a `var` (outside nested functions): it outlives
+/// the block, holding its initial value or `undefined`.
+fn declares_var(stmts: &[Statement<'_>]) -> bool {
+    struct Vars(bool);
+    impl<'a> oxc_ast_visit::Visit<'a> for Vars {
+        fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+            if it.kind.is_var() {
+                self.0 = true;
+            }
+            oxc_ast_visit::walk::walk_variable_declaration(self, it);
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_semantic::ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+    }
+    let mut v = Vars(false);
+    for stmt in stmts {
+        oxc_ast_visit::Visit::visit_statement(&mut v, stmt);
+    }
+    v.0
+}

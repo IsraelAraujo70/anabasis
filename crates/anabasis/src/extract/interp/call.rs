@@ -1,0 +1,1028 @@
+//! Function and method calls, `OneOf` alternatives, concurrency combinators,
+//! `super` calls and transaction runners.
+
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
+
+use oxc_ast::ast::{
+    Argument, ArrowFunctionBody, ArrowFunctionExpression, CallExpression, ClassElement, Expression,
+    MethodDefinitionKind,
+};
+use oxc_span::{GetSpan, Span};
+
+use super::super::ops::{self, ICond, IOp, IVal, Name};
+use super::super::value::{Func, FuncKind, Handle, RowVal, Sql, TimeLin, Value};
+use super::super::{BindId, BindKind, Extractor, Frame};
+use super::bind::{forget_random, path_value};
+use super::compare::predicate_states;
+use super::control::ends_with_exit;
+use super::{prop_name, strip_parens};
+use crate::ir::Isolation;
+
+impl<'p, 'a> Extractor<'p, 'a> {
+    // ----- calls ------------------------------------------------------------
+
+    pub(crate) fn eval_call(&mut self, call: &'a CallExpression<'a>, awaited: bool) -> Value<'a> {
+        if self.pure > 0 {
+            return Value::Unknown;
+        }
+        let start = self.block.len();
+        let value = self.eval_call_inner(call);
+        self.detach_unawaited(start, awaited, call.span);
+        value
+    }
+    /// Statements started by a call whose promise is not awaited where it
+    /// starts may run after whatever follows: their place in the order is
+    /// not known.
+    pub(crate) fn detach_unawaited(&mut self, start: usize, awaited: bool, span: Span) {
+        // Statements an argument awaited ran before the call started.
+        let start = start.max(self.settled.min(self.block.len()));
+        if awaited || self.block.len() <= start {
+            return;
+        }
+        let ops: Vec<IOp> = self.block.drain(start..).collect();
+        if statements(&ops) == 0 {
+            self.block.extend(ops);
+            return;
+        }
+        self.havoc_all(
+            span,
+            "database work whose promise is not awaited where it starts: when it runs relative to what follows is not modeled, so anything may happen to tracked rows here",
+        );
+    }
+    pub(crate) fn eval_call_inner(&mut self, call: &'a CallExpression<'a>) -> Value<'a> {
+        let callee = strip_parens(&call.callee);
+        if let Some(member) = callee.as_member_expression()
+            && let Some(prop) = prop_name(member)
+        {
+            if matches!(member.object(), Expression::Super(_)) {
+                return self.super_call(call, prop);
+            }
+            if prop == "getStore"
+                && call.arguments.is_empty()
+                && let Some(context) = self.ambient_context(member.object())
+            {
+                return context;
+            }
+            if member.object().is_specific_id("Object") && prop == "freeze" {
+                return self
+                    .eval_args(&call.arguments)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Value::Undefined);
+            }
+            let object = self.eval(member.object());
+            return self.call_method(call, object, member.object(), prop);
+        }
+        // `String(t)`, `Number(t)` of a time: one the model does not follow.
+        if self.track_times
+            && (self.is_global(callee, "String") || self.is_global(callee, "Number"))
+        {
+            let args = self.eval_args(&call.arguments);
+            if args.iter().any(|a| matches!(a, Value::Time(_))) {
+                return Value::Time(Rc::new(TimeLin::lost()));
+            }
+            return Value::Unknown;
+        }
+        let f = self.eval(callee);
+        self.call_value(call, f)
+    }
+    fn call_method(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        object: Value<'a>,
+        object_expr: &'a Expression<'a>,
+        prop: &'a str,
+    ) -> Value<'a> {
+        if matches!(prop, "all" | "allSettled" | "race" | "any")
+            && self.is_global(object_expr, "Promise")
+        {
+            return self.concurrent_call(call, prop);
+        }
+        if self.track_times && prop == "now" && self.is_global(object_expr, "Date") {
+            self.eval_args(&call.arguments);
+            return Value::Time(Rc::new(TimeLin::clock(self.clock)));
+        }
+        match &object {
+            // A `Date` and the number it stands for are the same here.
+            Value::Time(t) if matches!(prop, "getTime" | "valueOf") => {
+                self.eval_args(&call.arguments);
+                // `stamp?.getTime()` on a field that holds no instant is
+                // `undefined`: NaN in arithmetic.
+                let optional = call
+                    .callee
+                    .as_member_expression()
+                    .is_some_and(|m| m.optional());
+                Value::Time(Rc::new(TimeLin {
+                    nan: t.nan || (optional && t.stamp.is_some()),
+                    ..t.number()
+                }))
+            }
+            // `toISOString()` and the like: a time the model does not follow,
+            // which a comparison reports.
+            Value::Time(_) => {
+                self.receiver_handed_out(&object, prop);
+                self.eval_args(&call.arguments);
+                Value::Time(Rc::new(TimeLin::lost()))
+            }
+            Value::Reaching(alts) => {
+                let alts = alts.clone();
+                self.reaching_call(call, &alts)
+            }
+            Value::OneOf(alts) => {
+                let alts = alts.clone();
+                self.alternatives(call.span, &alts, |x, alt| match alt {
+                    Value::Undefined | Value::Null => x.nullish_call(call),
+                    alt => x.call_method(call, alt, object_expr, prop),
+                })
+            }
+            Value::Namespace => {
+                let data = self.p.data;
+                match data.namespace_call(self, call, prop) {
+                    Some(v) => v,
+                    None => self.unknown_call(call, Some((object_expr, prop))),
+                }
+            }
+            Value::Decimal(inner) => {
+                let inner = (**inner).clone();
+                self.decimal_method(call, inner, object_expr, prop)
+            }
+            Value::Name(_) if self.is_decimal_field(&object) => {
+                self.decimal_method(call, object, object_expr, prop)
+            }
+            Value::Db(h) if !self.p.data.client_member(&self.p.schema, prop) => {
+                let member = self.client_subclass_member(*h, prop);
+                self.call_value(call, member)
+            }
+            Value::Db(h) => {
+                let h = self.here(*h);
+                let data = self.p.data;
+                data.client_call(self, call, h, prop)
+            }
+            Value::AfterCommit(tx) => {
+                let tx = *tx;
+                let args = self.eval_args(&call.arguments);
+                // A hook queued in a loop the transaction runs closes over
+                // names that mean something only in that loop, and the loop
+                // is gone when the hooks run (review round 2): not modeled.
+                if self.loops > self.ambient_loops {
+                    for arg in &args {
+                        self.mark_value_sites(arg);
+                    }
+                    self.lost_queues.insert(tx);
+                } else if prop == "push" && args.iter().all(|a| matches!(a, Value::Func(_))) {
+                    for arg in args {
+                        if let Value::Func(hook) = arg {
+                            let ops = self.after_commit_run(&hook, call.span);
+                            self.after_commit.entry(tx).or_default().push(ops);
+                        }
+                    }
+                } else {
+                    self.lost_queues.insert(tx);
+                }
+                Value::Unknown
+            }
+            Value::DbDynamic(_, model) => {
+                let data = self.p.data;
+                data.dynamic_call(self, call, *model)
+            }
+            Value::Func(f) if matches!(prop, "bind" | "call" | "apply") => {
+                let f = f.clone();
+                self.function_method(call, &f, prop)
+            }
+            Value::Delegate(h, model) => {
+                let data = self.p.data;
+                data.model_call(self, call, *h, *model, prop)
+            }
+            Value::Rows {
+                bind,
+                entity,
+                has_status: true,
+                nums,
+            } if matches!(prop, "filter" | "some" | "every") => {
+                let (bind, entity, nums) = (*bind, *entity, nums.clone());
+                match self.row_predicate(call, bind, entity, nums) {
+                    Some(states) => self.aggregate(prop, bind, entity, states),
+                    None => self.unknown_call(call, Some((object_expr, prop))),
+                }
+            }
+            Value::Array(items) if prop == "includes" => {
+                let args = self.eval_args(&call.arguments);
+                let states: Option<Vec<String>> = items
+                    .iter()
+                    .map(|i| i.as_str().map(str::to_owned))
+                    .collect();
+                match (args.first(), states) {
+                    (Some(Value::Status(bind)), Some(states)) => Value::Cond(ICond::Status {
+                        bind: *bind,
+                        negated: false,
+                        states: self.valid_states(*bind, &states),
+                    }),
+                    _ => Value::Cond(ICond::Opaque),
+                }
+            }
+            Value::Unresolved(dep) => {
+                let dep = dep.clone();
+                self.eval_args(&call.arguments);
+                if self.value_reaches_db(&object) {
+                    self.call_havoc(call.span);
+                    self.mark_implementations(&dep);
+                    self.havoc_all(
+                        call.span,
+                        format!(
+                            "calls `{}.{prop}` on an injected {}, and the extractor cannot tell which implementation runs: anything may happen to tracked rows here",
+                            self.p.span_text(self.file(), object_expr.span()),
+                            dep.name
+                        ),
+                    );
+                }
+                Value::Unknown
+            }
+            // `HANDLERS[key].handle()` by a key the table lacks (#66): the
+            // receiver is `undefined` or a member of `Object.prototype`,
+            // and neither has a method of a name no built-in has. It throws:
+            // reading the method of `undefined` before the arguments run,
+            // calling the `undefined` a built-in function lacks after.
+            Value::Missing
+                if !BUILTIN_MEMBERS.contains(&prop)
+                    && !call.optional
+                    && !strip_parens(&call.callee)
+                        .as_member_expression()
+                        .is_some_and(|m| m.optional()) =>
+            {
+                let site = self.site(call.span);
+                let args = self.capture(|x| {
+                    x.eval_args(&call.arguments);
+                });
+                if !args.is_empty() {
+                    self.emit(IOp::If {
+                        cond: ICond::Opaque,
+                        site: site.clone(),
+                        then: args,
+                        otherwise: Vec::new(),
+                    });
+                }
+                self.emit(IOp::Throw { site });
+                Value::Unknown
+            }
+            Value::Instance(_) | Value::Class(_) | Value::Object(_) => {
+                match self.member(&object, prop) {
+                    f @ Value::Func(_) => self.call_value(call, f),
+                    _ => {
+                        self.receiver_handed_out(&object, prop);
+                        self.unknown_call(call, Some((object_expr, prop)))
+                    }
+                }
+            }
+            _ => {
+                self.receiver_handed_out(&object, prop);
+                self.unknown_call(call, Some((object_expr, prop)))
+            }
+        }
+    }
+    /// A method the extractor does not follow runs with the object it is
+    /// called on as `this`, and may change it (a method stored on a read:
+    /// `row.patch = ...; row.patch()`), unless it is a built-in one that
+    /// only reads and no code assigns a property of that name.
+    pub(super) fn receiver_handed_out(&mut self, object: &Value<'a>, prop: &str) {
+        const READS_ONLY: [&str; 20] = [
+            "at",
+            "charAt",
+            "concat",
+            "endsWith",
+            "getTime",
+            "includes",
+            "indexOf",
+            "join",
+            "lastIndexOf",
+            "localeCompare",
+            "padEnd",
+            "padStart",
+            "slice",
+            "split",
+            "startsWith",
+            "toFixed",
+            "toISOString",
+            "toLowerCase",
+            "toString",
+            "toUpperCase",
+        ];
+        if READS_ONLY.contains(&prop) && !self.writes.writes(prop) {
+            return;
+        }
+        if matches!(
+            object,
+            Value::Row(_) | Value::Name(_) | Value::Object(_) | Value::Time(_)
+        ) {
+            self.make_dirty(object);
+        }
+    }
+    /// The statuses a predicate handed to `filter`, `some` or `every` on the
+    /// rows of `findMany` `list` holds for, when it reaches no database and
+    /// tests nothing but the row's status (`(job) => job.status === RUNNING`).
+    fn row_predicate(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        list: BindId,
+        entity: usize,
+        nums: Rc<BTreeSet<String>>,
+    ) -> Option<Vec<String>> {
+        let [arg] = call.arguments.as_slice() else {
+            return None;
+        };
+        let f = match self.eval(arg.as_expression()?) {
+            Value::Func(f) => f,
+            _ => return None,
+        };
+        if self.value_reaches_db(&Value::Func(f.clone())) {
+            return None;
+        }
+        let element = self.new_bind(
+            BindKind::Element,
+            Some(entity),
+            Some("each".into()),
+            Some(list),
+        );
+        let row = Value::Row(Rc::new(RowVal {
+            bind: element,
+            entity,
+            row: ops::IRow::All,
+            has_status: true,
+            nums,
+        }));
+        let before = self.block.len();
+        let result = self.call_func(&f, vec![row], call.span);
+        if self.block.len() != before {
+            self.block.truncate(before);
+            return None;
+        }
+        let cond = self.to_cond(&result);
+        predicate_states(&cond, element, &self.ents[entity].states)
+    }
+    /// `filter`, `some` or `every` with a predicate that holds on `states`.
+    fn aggregate(&self, prop: &str, list: BindId, entity: usize, states: Vec<String>) -> Value<'a> {
+        match prop {
+            "filter" => Value::Filtered {
+                list,
+                states: Some(states),
+            },
+            "some" => Value::Cond(ICond::Some { list, states }),
+            // Every row holds it: none holds its negation.
+            _ => Value::Cond(
+                ICond::Some {
+                    list,
+                    states: self.ents[entity]
+                        .states
+                        .iter()
+                        .filter(|s| !states.contains(s))
+                        .cloned()
+                        .collect(),
+                }
+                .not(),
+            ),
+        }
+    }
+    fn call_value(&mut self, call: &'a CallExpression<'a>, f: Value<'a>) -> Value<'a> {
+        match f {
+            Value::Reaching(alts) => self.reaching_call(call, &alts),
+            Value::OneOf(alts) => self.alternatives(call.span, &alts, |x, alt| match alt {
+                Value::Undefined | Value::Null => x.nullish_call(call),
+                alt => x.call_value(call, alt),
+            }),
+            Value::DbDynamic(_, model) => {
+                let data = self.p.data;
+                data.dynamic_call(self, call, model)
+            }
+            Value::IdGenerator => {
+                self.eval_args(&call.arguments);
+                Value::RandomId
+            }
+            Value::Func(func) => {
+                self.call_resolved(call.span, func.key());
+                if let Some(wrapper) = self.wrapper_name(func.name.as_deref()) {
+                    return self.wrapper_call(call, func, wrapper);
+                }
+                if self.ambient.is_none()
+                    && self
+                        .ambient_pending
+                        .as_ref()
+                        .is_some_and(|(work, _)| work.key() == func.key())
+                {
+                    // The ambient wrapper's own body runs its callback
+                    // outside a transaction only to join one already
+                    // open, and none is.
+                    self.eval_args(&call.arguments);
+                    return Value::Unknown;
+                }
+                let args = self.eval_args(&call.arguments);
+                self.call_func(&func, args, call.span)
+            }
+            _ => {
+                let callee_name = strip_parens(&call.callee)
+                    .get_identifier_reference()
+                    .map(|id| id.name.as_str());
+                if let Some(wrapper) = self.wrapper_name(callee_name) {
+                    return self.external_wrapper_call(call, wrapper);
+                }
+                self.unknown_call(call, None)
+            }
+        }
+    }
+    /// Runs `run` once per value of a `OneOf`, each as an alternative: the
+    /// IR gets an `if` with an opaque condition per alternative but the last.
+    /// The result is one of the values the alternatives returned.
+    pub(crate) fn alternatives(
+        &mut self,
+        span: Span,
+        alts: &[Value<'a>],
+        mut run: impl FnMut(&mut Self, Value<'a>) -> Value<'a>,
+    ) -> Value<'a> {
+        let site = self.site(span);
+        let mut branches = Vec::new();
+        let mut values = Vec::new();
+        for alt in alts {
+            let mut value = Value::Unknown;
+            let ops = self.capture(|x| value = run(x, alt.clone()));
+            branches.push(ops);
+            values.push(value);
+        }
+        if branches.iter().any(|b| !b.is_empty()) {
+            let mut acc = branches.pop().unwrap_or_default();
+            while let Some(then) = branches.pop() {
+                acc = vec![IOp::If {
+                    cond: ICond::Opaque,
+                    site: site.clone(),
+                    then,
+                    otherwise: acc,
+                }];
+            }
+            self.block.extend(acc);
+        }
+        let mut values = values.into_iter();
+        let first = values.next().unwrap_or(Value::Unknown);
+        values.fold(first, |acc, v| self.merge(acc, v))
+    }
+    /// The alternative of a `OneOf` callee (or receiver) that is `undefined`
+    /// or `null`. Reading a method of it throws before the arguments run,
+    /// calling it throws after; an optional call anywhere earlier in its
+    /// chain (`get?.().run()`) skips it all. The IR takes each: it throws
+    /// at once, or nothing runs, or the arguments run and then it throws
+    /// (#66 review). Its value, where the run goes on, is `undefined`.
+    fn nullish_call(&mut self, call: &'a CallExpression<'a>) -> Value<'a> {
+        let site = self.site(call.span);
+        let args = self.capture(|x| {
+            x.eval_args(&call.arguments);
+        });
+        let mut after_args = args;
+        after_args.push(IOp::Throw { site: site.clone() });
+        self.emit(IOp::If {
+            cond: ICond::Opaque,
+            site: site.clone(),
+            then: vec![IOp::Throw { site: site.clone() }],
+            otherwise: vec![IOp::If {
+                cond: ICond::Opaque,
+                site,
+                then: after_args,
+                otherwise: Vec::new(),
+            }],
+        });
+        Value::Undefined
+    }
+    /// Some value of a `OneOf`, unknown which, where the interpreter cannot
+    /// keep them apart: as any other value chosen at run time.
+    pub(super) fn unsure(&mut self, alts: &Rc<Vec<Value<'a>>>) -> Value<'a> {
+        let v = Value::Reaching(alts.clone());
+        if self.value_reaches_db(&v) {
+            v
+        } else {
+            Value::Unknown
+        }
+    }
+    pub(crate) fn call_func(
+        &mut self,
+        func: &Rc<Func<'a>>,
+        args: Vec<Value<'a>>,
+        span: Span,
+    ) -> Value<'a> {
+        // `void <call>`: the method's write summary stands for the call.
+        if self.summarize_at == Some((self.file(), span))
+            && let Some(summary) = self.detached_summary(func, &args, span)
+        {
+            let joined = self.summarized.get_or_insert_default();
+            for (entity, fields) in summary {
+                super::summary::join(joined, entity, fields);
+            }
+            return Value::Unknown;
+        }
+        let key = func.key();
+        if self.frames.iter().any(|f| f.func == key) {
+            if self.value_reaches_db(&Value::Func(func.clone())) {
+                self.havoc_all(
+                    span,
+                    "a recursive call that reaches the database: anything may happen to tracked rows here",
+                );
+            }
+            return Value::Unknown;
+        }
+        // The argument fields a promise counting the calls reads, as the IR
+        // can name them when the call is made (the callee may change them).
+        let counted_args = self.counted_calls(key).cloned().map(|decl| {
+            let arg = args.first().cloned().unwrap_or(Value::Unknown);
+            let vals: Vec<(String, IVal)> = decl
+                .fields
+                .iter()
+                .map(|f| {
+                    let v = path_value(&arg, std::slice::from_ref(f)).unwrap_or(Value::Unknown);
+                    let iv = match &v {
+                        Value::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => IVal::Int(*n as i64),
+                        Value::Name(n) if !self.changed(n) && !self.dirty.contains(n) => {
+                            IVal::Name(n.clone())
+                        }
+                        _ => IVal::Unknown,
+                    };
+                    (f.clone(), iv)
+                })
+                .collect();
+            (decl.label, vals)
+        });
+        // The variable an answer to a provider lands in names its bind.
+        let answer_hint = if self.answer_link(key).is_some() {
+            self.pending_name.take()
+        } else {
+            None
+        };
+        let via = match &func.lexical_via {
+            Some(via) => via.clone(),
+            None => {
+                let mut via = self.frame().via.to_vec();
+                via.push(self.loc(span));
+                Rc::new(via)
+            }
+        };
+        let exit = self.fresh_id();
+        self.frames.push(Frame {
+            file: func.file,
+            locals: HashMap::new(),
+            this: func.this.clone(),
+            via,
+            exit,
+            returns: Vec::new(),
+            func: key,
+            breakables: Vec::new(),
+            home: func.home,
+        });
+        let args: Vec<Value<'a>> = func.bound.iter().cloned().chain(args).collect();
+        let params = match func.kind {
+            FuncKind::Function(f) => &f.params,
+            FuncKind::Arrow(a) => &a.params,
+        };
+        for (i, param) in params.items.iter().enumerate() {
+            let mut value = args.get(i).cloned().unwrap_or(Value::Undefined);
+            if let Some(init) = &param.initializer {
+                value = self.with_default(value, init);
+            }
+            if let Some(id) = param.pattern.get_binding_identifier()
+                && let Some(symbol) = id.symbol_id.get()
+                && self.written_through(func.file, symbol)
+            {
+                self.make_dirty(&value);
+            }
+            self.bind_pattern(&param.pattern, value);
+        }
+        if let Some(rest) = &params.rest {
+            self.bind_pattern(&rest.rest.argument, Value::Unknown);
+        }
+        let ops = self.capture(|x| x.run_body(func.kind));
+        let frame = self.frames.pop().expect("frame pushed above");
+        let site = self.site(span);
+        self.block.extend(ops::eliminate_exits(ops, exit, &site));
+        let mut returns = frame.returns.into_iter();
+        let first = returns.next().unwrap_or(Value::Undefined);
+        let value = forget_random(returns.fold(first, |acc, v| self.merge(acc, v)));
+        // A cut function returns any value; a database handle it returns is
+        // kept, since "any value" is never one.
+        if self.is_cut(key) && !self.value_reaches_db(&value) {
+            return Value::Unknown;
+        }
+        // A call a promise counts is an event, after the function's own
+        // statements, with the argument values it was called with.
+        if let Some((target, vals)) = counted_args {
+            let site = self.site(span);
+            self.emit(IOp::Call {
+                target,
+                args: vals,
+                site,
+            });
+        }
+        // A function that asks a provider about a row returns its answer,
+        // after its own statements.
+        if let Some(link) = self.answer_link(key).cloned()
+            && !self.value_reaches_db(&value)
+        {
+            let row = args
+                .get(link.row.1.index)
+                .and_then(|a| path_value(a, &link.row.1.path))
+                .and_then(|v| super::value::name_of(&v));
+            let base = answer_hint.unwrap_or_else(|| "answer".into());
+            let bind = self.new_bind(BindKind::Answer, None, Some(base), None);
+            let site = self.site(span);
+            self.emit(IOp::Ask {
+                provider: link.provider,
+                row: super::ops::IRow::Unique {
+                    field: link.row.0,
+                    value: row,
+                },
+                bind,
+                site,
+            });
+            return Value::Name(Name::bind(bind));
+        }
+        value
+    }
+    fn run_body(&mut self, kind: FuncKind<'a>) {
+        match kind {
+            FuncKind::Function(f) => {
+                if let Some(body) = &f.body {
+                    self.exec_block(&body.statements);
+                    if !ends_with_exit(&body.statements) {
+                        self.frame_mut().returns.push(Value::Undefined);
+                    }
+                }
+            }
+            FuncKind::Arrow(a) => self.run_arrow(a),
+        }
+    }
+    pub(crate) fn run_arrow(&mut self, a: &'a ArrowFunctionExpression<'a>) {
+        match &a.body {
+            ArrowFunctionBody::FunctionBody(body) => {
+                self.exec_block(&body.statements);
+                if !ends_with_exit(&body.statements) {
+                    self.frame_mut().returns.push(Value::Undefined);
+                }
+            }
+            other => {
+                let v = other.as_expression().map_or(Value::Unknown, |e| {
+                    self.awaited = true;
+                    self.eval(e)
+                });
+                self.frame_mut().returns.push(v);
+            }
+        }
+    }
+    /// A call the extractor cannot follow: harmless unless it can reach the
+    /// database.
+    pub(crate) fn unknown_call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        member: Option<(&'a Expression<'a>, &str)>,
+    ) -> Value<'a> {
+        if let Some((object, prop)) = member {
+            // A call of the data-access library on a client the extractor lost track of.
+            let data = self.p.data;
+            if let Some(v) = data.lost_call(self, call, object, prop) {
+                return v;
+            }
+        }
+        let args = self.eval_args(&call.arguments);
+        // The callee counts too: `handlers[kind](id)` may run a closure that
+        // writes, and a receiver may be a service the extractor lost track of.
+        let callee_expr: &'a Expression<'a> = match member {
+            Some((object, _)) => object,
+            None => &call.callee,
+        };
+        self.note_lost_callee(&call.callee);
+        let reaches = args.iter().any(|a| self.value_reaches_db(a))
+            || self.expr_reaches_db(callee_expr, false);
+        for arg in &args {
+            self.make_dirty(arg);
+        }
+        let fragment = args.iter().any(contains_sql);
+        if reaches {
+            self.call_havoc(call.span);
+            let callee = self.p.span_text(self.file(), call.callee.span()).to_owned();
+            self.mark_sites(callee_expr);
+            for arg in &call.arguments {
+                if let Some(e) = arg.as_expression() {
+                    self.mark_sites(e);
+                }
+            }
+            self.havoc_all(
+                call.span,
+                format!(
+                    "passes database access to `{callee}`, which the extractor cannot follow: anything may happen to tracked rows here"
+                ),
+            );
+        }
+        if fragment {
+            // What it returns may be an SQL fragment built from them.
+            return Value::Sql(Rc::new(Sql {
+                text: String::new(),
+                params: Vec::new(),
+                dynamic: true,
+            }));
+        }
+        Value::Unknown
+    }
+    /// `Promise.all([...])` and friends: the statements its arguments start run
+    /// concurrently, in no fixed order.
+    fn concurrent_call(&mut self, call: &'a CallExpression<'a>, prop: &str) -> Value<'a> {
+        let mut args = Vec::new();
+        let ops = self.capture(|x| {
+            // The elements of a literal array are awaited by the combinator;
+            // anything else follows the usual rule.
+            args = match call.arguments.first() {
+                Some(Argument::ArrayExpression(list)) if call.arguments.len() == 1 => {
+                    let mut items = Vec::new();
+                    for element in &list.elements {
+                        match element.as_expression() {
+                            Some(e) => {
+                                x.awaited = true;
+                                items.push(x.eval(e));
+                            }
+                            None => items.push(Value::Unknown),
+                        }
+                    }
+                    vec![Value::Array(Rc::new(items))]
+                }
+                _ => x.eval_args(&call.arguments),
+            };
+        });
+        // `race` and `any` settle while statements still run.
+        let limit = if matches!(prop, "race" | "any") { 1 } else { 2 };
+        if statements(&ops) >= limit {
+            self.havoc_all(
+                call.span,
+                format!(
+                    "database statements that run concurrently (`Promise.{prop}`): their order is not modeled, anything may happen to tracked rows here"
+                ),
+            );
+        } else {
+            self.block.extend(ops);
+        }
+        if args.iter().any(|a| self.value_reaches_db(a)) {
+            self.havoc_all(
+                call.span,
+                format!(
+                    "passes database access to `Promise.{prop}`, which the extractor cannot follow: anything may happen to tracked rows here"
+                ),
+            );
+        }
+        Value::Unknown
+    }
+    /// A call on a value chosen at run time that may reach the database.
+    fn reaching_call(&mut self, call: &'a CallExpression<'a>, alts: &[Value<'a>]) -> Value<'a> {
+        self.eval_args(&call.arguments);
+        self.call_havoc(call.span);
+        self.mark_sites(&call.callee);
+        for alt in alts {
+            self.mark_value_sites(alt);
+        }
+        self.havoc_all(
+            call.span,
+            "calls code the extractor cannot pin down (chosen at run time, or held by a parameter of an entry point of generic mode) that may reach the database: anything may happen to tracked rows here",
+        );
+        Value::Unknown
+    }
+    /// `f.bind(thisArg, ...)`, `f.call(thisArg, ...)`, `f.apply(thisArg, [...])`.
+    fn function_method(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        f: &Rc<Func<'a>>,
+        prop: &str,
+    ) -> Value<'a> {
+        let args = self.eval_args(&call.arguments);
+        let this = match f.kind {
+            FuncKind::Arrow(_) => f.this.clone(),
+            FuncKind::Function(_) => args.first().cloned().unwrap_or(Value::Undefined),
+        };
+        let rest: Vec<Value<'a>> = args.iter().skip(1).cloned().collect();
+        let mut bound = f.bound.clone();
+        if prop == "bind" {
+            bound.extend(rest.iter().cloned());
+        }
+        let rebound = Rc::new(Func {
+            file: f.file,
+            kind: f.kind,
+            this,
+            lexical_via: f.lexical_via.clone(),
+            name: f.name.clone(),
+            home: f.home,
+            bound,
+        });
+        match prop {
+            "bind" => Value::Func(rebound),
+            "call" => self.call_func(&rebound, rest, call.span),
+            _ => {
+                let list = match args.get(1) {
+                    Some(Value::Array(items)) => items.to_vec(),
+                    _ => vec![Value::Unknown; 8],
+                };
+                self.call_func(&rebound, list, call.span)
+            }
+        }
+    }
+    /// `super.method(...)`: the parent of the class that declares the running method.
+    fn super_call(&mut self, call: &'a CallExpression<'a>, prop: &str) -> Value<'a> {
+        let home = self.frame().home;
+        let parent = home.and_then(|home| self.super_class(home));
+        let this = self.frame().this.clone();
+        let mut class = parent;
+        while let Some(c) = class {
+            for element in &c.class.body.body {
+                if let ClassElement::MethodDefinition(m) = element
+                    && !m.r#static
+                    && m.kind == MethodDefinitionKind::Method
+                    && m.key.is_specific_static_name(prop)
+                {
+                    let f = Value::Func(Rc::new(Func {
+                        file: c.file,
+                        kind: FuncKind::Function(&m.value),
+                        this,
+                        lexical_via: None,
+                        name: Some(format!("{}.{prop}", c.name())),
+                        home: Some(c),
+                        bound: Vec::new(),
+                    }));
+                    return self.call_value(call, f);
+                }
+            }
+            class = self.super_class(c);
+        }
+        let reaches = match parent {
+            Some(p) => {
+                let this = self.frame().this.clone();
+                self.parent_reaches_db(p, &this)
+            }
+            None => false,
+        };
+        self.eval_args(&call.arguments);
+        if reaches {
+            self.havoc_all(
+                call.span,
+                format!("`super.{prop}` the extractor cannot find: anything may happen to tracked rows here"),
+            );
+        }
+        Value::Unknown
+    }
+    pub(crate) fn run_transaction(
+        &mut self,
+        callback: &Rc<Func<'a>>,
+        isolation: Isolation,
+        wrapper: Option<String>,
+        site: ops::Site,
+        span: Span,
+    ) -> Value<'a> {
+        let id = self.fresh_id();
+        self.txs.push(id);
+        let mut value = Value::Unknown;
+        let body =
+            self.capture(|x| value = x.call_func(callback, vec![Value::Db(Handle::Tx(id))], span));
+        self.txs.pop();
+        self.emit(IOp::Tx {
+            isolation,
+            wrapper,
+            site,
+            body,
+        });
+        value
+    }
+}
+
+/// What a key missing from a table may still find: the members of
+/// `Object.prototype`, and those of the functions among them (`constructor`
+/// is `Object`, with its static methods; the others have
+/// `Function.prototype`'s).
+const BUILTIN_MEMBERS: [&str; 43] = [
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+    "__proto__",
+    "constructor",
+    "hasOwnProperty",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "toLocaleString",
+    "toString",
+    "valueOf",
+    "apply",
+    "arguments",
+    "bind",
+    "call",
+    "caller",
+    "length",
+    "name",
+    "prototype",
+    "assign",
+    "create",
+    "defineProperties",
+    "defineProperty",
+    "entries",
+    "freeze",
+    "fromEntries",
+    "getOwnPropertyDescriptor",
+    "getOwnPropertyDescriptors",
+    "getOwnPropertyNames",
+    "getOwnPropertySymbols",
+    "getPrototypeOf",
+    "groupBy",
+    "hasOwn",
+    "is",
+    "isExtensible",
+    "isFrozen",
+    "isSealed",
+    "keys",
+    "preventExtensions",
+    "seal",
+    "setPrototypeOf",
+    "values",
+];
+
+/// Alternatives in a [`callee_set`] past this many are too many to follow:
+/// the value stays one the code chose at run time (havoc when called).
+const MAX_CALLEES: usize = 8;
+
+/// The values a run-time choice among `values` may give, as one value: a
+/// `OneOf` of every candidate, when each is exactly known (a project
+/// function, instance, class or object literal, or a nullish value a
+/// fallback replaces) and there are at most [`MAX_CALLEES`] of them. `None`
+/// when one candidate is anything else: the set would leave out a target.
+pub(super) fn callee_set<'a>(values: &[Value<'a>]) -> Option<Value<'a>> {
+    fn flatten<'a>(v: &Value<'a>, out: &mut Vec<Value<'a>>) -> bool {
+        match v {
+            Value::OneOf(alts) => alts.iter().all(|a| flatten(a, out)),
+            // Not an object literal: a method of one is called with `this`
+            // unknown (#66 review round 2); a table of them is split instead.
+            Value::Func(_)
+            | Value::Instance(_)
+            | Value::Class(_)
+            | Value::Undefined
+            | Value::Null => {
+                out.push(v.clone());
+                true
+            }
+            _ => false,
+        }
+    }
+    let mut flat = Vec::new();
+    if !values.iter().all(|v| flatten(v, &mut flat)) {
+        return None;
+    }
+    // Code to run: a function, an instance, a class, a strategy object.
+    // A choice among data stays what it was.
+    let code = |v: &Value<'_>| matches!(v, Value::Func(_) | Value::Instance(_) | Value::Class(_));
+    if !flat.iter().any(code) {
+        return None;
+    }
+    let set = one_of(flat);
+    match &set {
+        Value::OneOf(alts) if alts.len() > MAX_CALLEES => None,
+        _ => Some(set),
+    }
+}
+
+/// One of `values`: the value itself when there is one, else a `OneOf`.
+pub(super) fn one_of(mut values: Vec<Value<'_>>) -> Value<'_> {
+    let mut distinct: Vec<Value<'_>> = Vec::new();
+    let mut flat = Vec::new();
+    for v in values.drain(..) {
+        match v {
+            Value::OneOf(alts) => flat.extend(alts.iter().cloned()),
+            v => flat.push(v),
+        }
+    }
+    for v in flat {
+        if !distinct.iter().any(|d| d.same(&v)) {
+            distinct.push(v);
+        }
+    }
+    match distinct.len() {
+        0 => Value::Unknown,
+        1 => distinct.pop().unwrap_or(Value::Unknown),
+        _ => Value::OneOf(Rc::new(distinct)),
+    }
+}
+
+fn contains_sql(v: &Value<'_>) -> bool {
+    match v {
+        Value::Sql(_) => true,
+        Value::Object(o) => o.props.iter().any(|(_, v)| contains_sql(v)),
+        Value::Array(items) => items.iter().any(contains_sql),
+        _ => false,
+    }
+}
+
+/// Statements in `ops`, counting a loop as many.
+fn statements(ops: &[IOp]) -> usize {
+    ops.iter()
+        .map(|op| match op {
+            IOp::If {
+                then, otherwise, ..
+            } => statements(then) + statements(otherwise),
+            IOp::Block { body, .. } => statements(body),
+            IOp::ForEach { body, .. } if !body.is_empty() => 2,
+            IOp::Throw { .. } | IOp::Exit(_) | IOp::ForEach { .. } => 0,
+            _ => 1,
+        })
+        .sum()
+}
