@@ -1661,6 +1661,10 @@ round trip per run. Its Rust source, from tag v0.4.6, is now the crate
   with anabasis (`anabasis-everystate`).
 - The time of the `performance` job, before and after:
   [model.md](model.md#performance).
+- Limit: everystate leaks what it parses on purpose (its binary exited after
+  one check), so `anabasis watch`, which checks again in the same process,
+  grows by about 0.45 MB per model run (#141). A one-shot `check` is not
+  affected.
 
 ## v2, adapters beyond NestJS, Prisma and Postgres
 
