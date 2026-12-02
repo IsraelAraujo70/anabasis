@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::proc::{Mode, Outbox, ProcCompiler};
 use super::summaries::{
-    creates_entity, exact_read_fields, has_havoc, mutated, promise_fields, resolve_summaries, waits,
+    any_op, exact_read_fields, mutated, promise_fields, resolve_summaries, waits,
 };
 use super::units::{Unit, in_units, off_grid, proc_ints, promise_ints, widen};
 use super::{
@@ -13,7 +13,7 @@ use super::{
     ParentModel, Place, Proc, PromiseModel, Stmt, StmtKind, Target,
 };
 use crate::check::run::{Budget, Over};
-use crate::ir::{Entity, Ir, Loc, PromiseKind, Provider, Rule, Term, UserPromise};
+use crate::ir::{Entity, Ir, Loc, Op, PromiseKind, Provider, Rule, Term, UserPromise};
 
 /// Runs the havoc-only processes of the same shape as one, as the model's
 /// processes are built: the first stays, and each of its statements stands
@@ -385,10 +385,12 @@ pub(super) fn compile_with(
     // Code the extractor cannot follow may give any field a value: then no
     // field waits for a write (the extractor leaves `set_later` empty there,
     // and a hand-written IR is held to the same rule).
-    let havoc = ir
-        .processes
-        .iter()
-        .any(|p| has_havoc(&p.body, &entity.name));
+    let havoc = ir.processes.iter().any(|p| {
+        any_op(
+            &p.body,
+            &|op| matches!(op, Op::Havoc { entity: e, .. } if *e == entity.name),
+        )
+    });
     let set_later: Vec<String> = if havoc {
         Vec::new()
     } else {
@@ -425,7 +427,12 @@ pub(super) fn compile_with(
                 fk,
                 states: other.states.iter().map(|s| s.name.clone()).collect(),
                 starts_absent: ir.processes.iter().any(|p| {
-                    has_havoc(&p.body, &other.name) || creates_entity(&p.body, &other.name)
+                    any_op(&p.body, &|op| {
+                        matches!(
+                            op,
+                            Op::Havoc { entity: e, .. } | Op::Create { entity: e, .. } if *e == other.name
+                        )
+                    })
                 }),
                 default: other.default.clone(),
             })

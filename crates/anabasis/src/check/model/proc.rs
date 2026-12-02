@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use super::compile::Shared;
 use super::names::{bind_field, input_field, key_label, listed_field, outcome_field, related_bind};
+use super::summaries::walk_ops;
 use super::units::Unit;
 use super::{Counter, Heard, LeaseModel, Micro, NOTHING, OTHER_OUTCOME, PCond, ParentModel, Stmt};
 use crate::check::run::{Budget, Over};
@@ -657,7 +658,7 @@ impl<'m> ProcCompiler<'m> {
     /// Every class the statements on this entity name, by loop (`None`: the
     /// whole run).
     pub(super) fn classes(&self, ops: &[Op], out: &mut BTreeMap<Option<usize>, BTreeSet<Class>>) {
-        for op in ops {
+        walk_ops(ops, &mut |op| {
             let mut named = Vec::new();
             match op {
                 Op::Read {
@@ -734,15 +735,6 @@ impl<'m> ProcCompiler<'m> {
                     lock: Lock::Key { key },
                     ..
                 } => named.extend(self.key_rows(key).unwrap_or_default()),
-                Op::If {
-                    then, otherwise, ..
-                } => {
-                    self.classes(then, out);
-                    self.classes(otherwise, out);
-                }
-                Op::Transaction { body, .. }
-                | Op::ForEach { body, .. }
-                | Op::Block { body, .. } => self.classes(body, out),
                 _ => {}
             }
             for n in named {
@@ -750,7 +742,7 @@ impl<'m> ProcCompiler<'m> {
                     out.entry(class.loop_id()).or_default().insert(class);
                 }
             }
-        }
+        });
     }
 
     /// The rows a create names through foreign keys the model follows: per

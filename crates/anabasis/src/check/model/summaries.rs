@@ -6,28 +6,55 @@ use std::collections::BTreeSet;
 use super::Target;
 use crate::ir::{Cond, Entity, Expr, Ir, Op, Rule, UserPromise};
 
-/// The relations an exact read of `entity` filters on.
-pub(super) fn exact_read_fields(ops: &[Op], entity: &str, out: &mut BTreeSet<String>) {
+/// Visits every operation of `ops` in pre-order.
+pub(super) fn walk_ops(ops: &[Op], visit: &mut impl FnMut(&Op)) {
     for op in ops {
+        visit(op);
         match op {
-            Op::Read {
-                entity: e,
-                matches,
-                exact: true,
-                ..
-            } if e == entity => out.extend(matches.iter().map(|m| m.field.clone())),
             Op::If {
                 then, otherwise, ..
             } => {
-                exact_read_fields(then, entity, out);
-                exact_read_fields(otherwise, entity, out);
+                walk_ops(then, visit);
+                walk_ops(otherwise, visit);
             }
             Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
-                exact_read_fields(body, entity, out)
+                walk_ops(body, visit);
             }
             _ => {}
         }
     }
+}
+
+/// Whether any operation in `ops` (recursively) satisfies `pred`.
+pub(super) fn any_op(ops: &[Op], pred: &impl Fn(&Op) -> bool) -> bool {
+    ops.iter().any(|op| {
+        pred(op)
+            || match op {
+                Op::If {
+                    then, otherwise, ..
+                } => any_op(then, pred) || any_op(otherwise, pred),
+                Op::Transaction { body, .. }
+                | Op::ForEach { body, .. }
+                | Op::Block { body, .. } => any_op(body, pred),
+                _ => false,
+            }
+    })
+}
+
+/// The relations an exact read of `entity` filters on.
+pub(super) fn exact_read_fields(ops: &[Op], entity: &str, out: &mut BTreeSet<String>) {
+    walk_ops(ops, &mut |op| {
+        if let Op::Read {
+            entity: e,
+            matches,
+            exact: true,
+            ..
+        } = op
+            && e == entity
+        {
+            out.extend(matches.iter().map(|m| m.field.clone()));
+        }
+    });
 }
 
 /// `ir` with each write summary (`Op::Havoc` with `fields`) resolved for
@@ -40,18 +67,6 @@ pub(super) fn resolve_summaries<'i>(
     entity: &Entity,
     target: Target<'_>,
 ) -> std::borrow::Cow<'i, Ir> {
-    fn has_summary(ops: &[Op]) -> bool {
-        ops.iter().any(|op| match op {
-            Op::Havoc { fields, .. } => fields.is_some(),
-            Op::If {
-                then, otherwise, ..
-            } => has_summary(then) || has_summary(otherwise),
-            Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
-                has_summary(body)
-            }
-            _ => false,
-        })
-    }
     fn resolve(ops: &[Op], reads: &dyn Fn(&str, &[String]) -> bool) -> Vec<Op> {
         let mut out = Vec::with_capacity(ops.len());
         for op in ops {
@@ -128,7 +143,17 @@ pub(super) fn resolve_summaries<'i>(
         }
         out
     }
-    if !ir.processes.iter().any(|p| has_summary(&p.body)) {
+    if !ir.processes.iter().any(|p| {
+        any_op(&p.body, &|op| {
+            matches!(
+                op,
+                Op::Havoc {
+                    fields: Some(_),
+                    ..
+                }
+            )
+        })
+    }) {
         return std::borrow::Cow::Borrowed(ir);
     }
     // The fields of the promise's own entity its model may read besides its
@@ -201,26 +226,15 @@ pub(super) fn resolve_summaries<'i>(
 /// Every (entity, field) some write may change, and `(entity, "*")` for an
 /// entity code the extractor cannot follow may change.
 pub(super) fn mutated(ops: &[Op], out: &mut BTreeSet<(String, String)>) {
-    for op in ops {
-        match op {
-            Op::Write { entity, set, .. } => {
-                out.extend(set.keys().map(|f| (entity.clone(), f.clone())));
-            }
-            Op::Havoc { entity, .. } => {
-                out.insert((entity.clone(), "*".into()));
-            }
-            Op::If {
-                then, otherwise, ..
-            } => {
-                mutated(then, out);
-                mutated(otherwise, out);
-            }
-            Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
-                mutated(body, out)
-            }
-            _ => {}
+    walk_ops(ops, &mut |op| match op {
+        Op::Write { entity, set, .. } => {
+            out.extend(set.keys().map(|f| (entity.clone(), f.clone())));
         }
-    }
+        Op::Havoc { entity, .. } => {
+            out.insert((entity.clone(), "*".into()));
+        }
+        _ => {}
+    });
 }
 
 /// The fields a promise's model tracks: those it names, and every `Int`
@@ -229,17 +243,22 @@ pub(super) fn mutated(ops: &[Op], out: &mut BTreeSet<(String, String)>) {
 /// filter decides what the promise sees; left out, it would only match more
 /// rows, and the model would show changes the code cannot make.
 pub(super) fn promise_fields(ir: &Ir, entity: &Entity, holds: &Expr) -> BTreeSet<String> {
-    fn walk(ops: &[Op], entity: &str, status: Option<&str>, set: &mut BTreeSet<String>) -> bool {
+    let mut set = BTreeSet::new();
+    holds.fields(&mut set);
+    let status = entity.status.as_ref().map(|s| s.field.as_str());
+    loop {
         let mut grew = false;
-        for op in ops {
-            match op {
-                Op::Write {
+        for p in &ir.processes {
+            walk_ops(&p.body, &mut |op| {
+                if let Op::Write {
                     entity: e,
                     matches,
                     to,
                     set: writes,
                     ..
-                } if e == entity => {
+                } = op
+                    && *e == entity.name
+                {
                     let changes = (to.is_some() && status.is_some_and(|f| set.contains(f)))
                         || writes.keys().any(|f| set.contains(f));
                     if changes {
@@ -248,29 +267,12 @@ pub(super) fn promise_fields(ir: &Ir, entity: &Entity, holds: &Expr) -> BTreeSet
                         }
                     }
                 }
-                Op::Transaction { body, .. }
-                | Op::ForEach { body, .. }
-                | Op::Block { body, .. } => {
-                    grew |= walk(body, entity, status, set);
-                }
-                Op::If {
-                    then, otherwise, ..
-                } => {
-                    grew |= walk(then, entity, status, set);
-                    grew |= walk(otherwise, entity, status, set);
-                }
-                _ => {}
-            }
+            });
         }
-        grew
+        if !grew {
+            return set;
+        }
     }
-    let mut set = BTreeSet::new();
-    holds.fields(&mut set);
-    let status = entity.status.as_ref().map(|s| s.field.as_str());
-    while ir.processes.iter().fold(false, |g, p| {
-        walk(&p.body, &entity.name, status, &mut set) | g
-    }) {}
-    set
 }
 
 /// The waits every `elapsed` test on `field` of a read compares with.
@@ -283,50 +285,9 @@ pub(super) fn waits(ops: &[Op], field: &str, out: &mut Vec<i64>) {
             _ => {}
         }
     }
-    for op in ops {
-        match op {
-            Op::If {
-                cond: c,
-                then,
-                otherwise,
-                ..
-            } => {
-                cond(c, field, out);
-                waits(then, field, out);
-                waits(otherwise, field, out);
-            }
-            Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
-                waits(body, field, out)
-            }
-            _ => {}
+    walk_ops(ops, &mut |op| {
+        if let Op::If { cond: c, .. } = op {
+            cond(c, field, out);
         }
-    }
-}
-
-/// Whether a body runs code the extractor cannot follow on `entity`.
-/// Whether some statement of `ops` creates a row of `entity`.
-pub(super) fn creates_entity(ops: &[Op], entity: &str) -> bool {
-    ops.iter().any(|op| match op {
-        Op::Create { entity: e, .. } => e == entity,
-        Op::If {
-            then, otherwise, ..
-        } => creates_entity(then, entity) || creates_entity(otherwise, entity),
-        Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
-            creates_entity(body, entity)
-        }
-        _ => false,
-    })
-}
-
-pub(super) fn has_havoc(ops: &[Op], entity: &str) -> bool {
-    ops.iter().any(|op| match op {
-        Op::Havoc { entity: e, .. } => e == entity,
-        Op::If {
-            then, otherwise, ..
-        } => has_havoc(then, entity) || has_havoc(otherwise, entity),
-        Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
-            has_havoc(body, entity)
-        }
-        _ => false,
-    })
+    });
 }
