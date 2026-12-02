@@ -35,6 +35,11 @@ pub(crate) struct WriteSet {
     /// A `Date` may be changed in place somewhere (`setTime`, `setHours`, a
     /// method named so taken as a value, a computed member).
     pub date_setters: bool,
+    /// Properties some getter, setter or `accessor` defines: reading one
+    /// runs code.
+    accessors: HashSet<String>,
+    /// An accessor whose name the extractor cannot read.
+    dynamic_accessor: bool,
 }
 
 impl WriteSet {
@@ -55,6 +60,11 @@ impl WriteSet {
     /// method among them.
     pub fn writes_dynamic(&self) -> bool {
         self.dynamic
+    }
+
+    /// Whether reading a property with this name may run a getter.
+    pub fn accessor(&self, prop: &str) -> bool {
+        self.dynamic_accessor || self.accessors.contains(prop)
     }
 
     /// Whether a class field with this name may be written somewhere,
@@ -127,7 +137,40 @@ impl<'a> Visit<'a> for TargetMembers<'_> {
     }
 }
 
+impl Finder {
+    fn accessor(&mut self, key: &oxc_ast::ast::PropertyKey<'_>) {
+        match super::interp::key_name(key) {
+            Some(name) => {
+                self.0.accessors.insert(name);
+            }
+            None => self.0.dynamic_accessor = true,
+        }
+    }
+}
+
 impl<'a> Visit<'a> for Finder {
+    fn visit_method_definition(&mut self, it: &oxc_ast::ast::MethodDefinition<'a>) {
+        if matches!(
+            it.kind,
+            oxc_ast::ast::MethodDefinitionKind::Get | oxc_ast::ast::MethodDefinitionKind::Set
+        ) {
+            self.accessor(&it.key);
+        }
+        walk::walk_method_definition(self, it);
+    }
+
+    fn visit_accessor_property(&mut self, it: &oxc_ast::ast::AccessorProperty<'a>) {
+        self.accessor(&it.key);
+        walk::walk_accessor_property(self, it);
+    }
+
+    fn visit_object_method_property(&mut self, it: &oxc_ast::ast::ObjectMethodProperty<'a>) {
+        if it.kind != oxc_ast::ast::ObjectMethodKind::Method {
+            self.accessor(&it.key);
+        }
+        walk::walk_object_method_property(self, it);
+    }
+
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
         self.target(&it.left);
         walk::walk_assignment_expression(self, it);

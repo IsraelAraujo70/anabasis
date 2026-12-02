@@ -159,7 +159,7 @@ fn any_value_ops(ops: &[Op], out: &mut BTreeSet<(String, u32)>) {
 fn every_pattern_the_extractor_does_not_understand_is_reported() {
     check_uncovered(&fixture(), 40);
     check_uncovered(&memory_fixture(), 5);
-    check_uncovered(&narrowing_fixture(), 7);
+    check_uncovered(&narrowing_fixture(), 13);
     check_uncovered(&values_fixture(), 9);
     check_uncovered(&times_fixture(), 13);
     check_uncovered(&date_setters_fixture(), 2);
@@ -277,7 +277,7 @@ fn guards_filters_and_rows_are_never_stronger_than_the_code() {
     check_expectations(&fixture(), 14);
     check_expectations(&memory_fixture(), 4);
     check_expectations(&escape_fixture(), 24);
-    check_expectations(&narrowing_fixture(), 4);
+    check_expectations(&narrowing_fixture(), 5);
     check_expectations(&values_fixture(), 7);
     check_expectations(&times_fixture(), 5);
     check_expectations(&updated_at_fixture(), 4);

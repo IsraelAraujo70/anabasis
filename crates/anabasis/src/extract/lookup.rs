@@ -19,9 +19,13 @@
 //! where the test holds, the same path in the code (`body.status`) is that
 //! string, so a lookup by it is that key's value and a write of it writes
 //! that status. The narrowing holds for that path as written, in that
-//! function and outside any loop entered since, and only while the path
-//! still evaluates to the input it was tested as: not for a copy with a
-//! default, an optional chain on a row, or a property something may write.
+//! function and outside any loop entered since, until the first thing that
+//! may run code (a call, `new`, `await`, an assignment, the end of a
+//! statement), and only while the path still evaluates to the input it was
+//! tested as: not for a copy with a default, an optional chain on a row, or
+//! a property something may write or a getter defines. In practice: the
+//! arguments of the branch's first call, as in `case X: return
+//! this.move(id, body.status)`.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -64,10 +68,14 @@ pub(crate) struct Choices {
     pub depth: u32,
     /// The paths the enclosing tests narrowed, innermost last.
     pub narrowed: Vec<Narrowing>,
+    /// Counts what may run code (a call, `new`, `await`, an assignment,
+    /// the end of a statement): a narrowing holds only until the next one.
+    pub epoch: u64,
 }
 
 /// `root.a.b` (a binding and static properties) is the string `is` in the
-/// frame `frame`, at loop depth `loops`, while it evaluates to `name`.
+/// frame `frame`, at loop depth `loops`, while it evaluates to `name` and
+/// nothing has run since the branch began (`epoch`).
 #[derive(Debug, Clone)]
 pub(crate) struct Narrowing {
     symbol: SymbolId,
@@ -75,6 +83,7 @@ pub(crate) struct Narrowing {
     name: Name,
     frame: usize,
     loops: u32,
+    epoch: u64,
     is: String,
 }
 
@@ -195,7 +204,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return None;
         }
         let (symbol, path) = self.path_of(unwrap_ts(operand))?;
-        if path.iter().any(|p| self.writes.writes_field(p)) {
+        if path
+            .iter()
+            .any(|p| self.writes.writes_field(p) || self.writes.accessor(p))
+        {
             return None;
         }
         Some(Narrowing {
@@ -204,6 +216,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             name: name.clone(),
             frame: self.frames.len(),
             loops: self.loops,
+            epoch: 0,
             is: is.clone(),
         })
     }
@@ -237,9 +250,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
         narrowing: Option<Narrowing>,
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let Some(n) = narrowing else {
+        let Some(mut n) = narrowing else {
             return f(self);
         };
+        // Nothing has run between the test and the start of its branch.
+        n.epoch = self.choices.epoch;
         self.choices.narrowed.push(n);
         let out = f(self);
         self.choices.narrowed.pop();
@@ -263,11 +278,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 && n.path == path
                 && n.frame == frame
                 && n.loops == self.loops
+                && n.epoch == self.choices.epoch
                 && n.name == *name
         }) {
             Some(n) => Value::Str(n.is.clone()),
             None => v,
         }
+    }
+
+    /// Something that may run code (and change an input) has run.
+    pub(crate) fn may_have_run(&mut self) {
+        self.choices.epoch += 1;
     }
 
     /// `root.a.b`: a binding of the current file and static properties.

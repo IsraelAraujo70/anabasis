@@ -58,6 +58,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn exec(&mut self, stmt: &'a Statement<'a>) {
+        self.exec_statement(stmt);
+        // A statement that holds others ends with the last of them.
+        if !matches!(
+            stmt,
+            Statement::BlockStatement(_) | Statement::IfStatement(_) | Statement::SwitchStatement(_)
+        ) {
+            self.may_have_run();
+        }
+    }
+
+    fn exec_statement(&mut self, stmt: &'a Statement<'a>) {
         match stmt {
             Statement::ExpressionStatement(s) => {
                 self.eval(&s.expression);
@@ -737,7 +748,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     pub(crate) fn eval(&mut self, e: &'a Expression<'a>) -> Value<'a> {
         let v = self.eval_unnarrowed(e);
-        self.narrowed(e, v)
+        let v = self.narrowed(e, v);
+        if may_run_code(e) {
+            self.may_have_run();
+        }
+        v
     }
 
     fn eval_unnarrowed(&mut self, e: &'a Expression<'a>) -> Value<'a> {
@@ -4564,5 +4579,23 @@ fn has_default(pattern: &BindingPattern<'_>) -> bool {
             p.elements.iter().flatten().any(has_default)
                 || p.rest.as_ref().is_some_and(|r| has_default(&r.argument))
         }
+    }
+}
+
+/// An expression that may itself run code: whatever follows it may see an
+/// input changed.
+fn may_run_code(e: &Expression<'_>) -> bool {
+    match e {
+        Expression::CallExpression(_)
+        | Expression::NewExpression(_)
+        | Expression::AwaitExpression(_)
+        | Expression::AssignmentExpression(_)
+        | Expression::UpdateExpression(_)
+        | Expression::TaggedTemplateExpression(_)
+        | Expression::YieldExpression(_)
+        | Expression::ImportExpression(_)
+        | Expression::ChainExpression(_) => true,
+        Expression::UnaryExpression(u) => u.operator == oxc_ast::ast::UnaryOperator::Delete,
+        _ => false,
     }
 }

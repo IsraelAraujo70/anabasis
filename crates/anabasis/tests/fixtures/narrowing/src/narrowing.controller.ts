@@ -9,6 +9,17 @@ function retarget(this: { aimed: OrderStatus }) {
 
 /** Code the extractor cannot read, which may change what it is handed. */
 declare function advance(body: object): void;
+declare class Mutator {
+  constructor(body: object);
+}
+
+/** A body whose property is a getter: two reads may differ. */
+export class PolledBody {
+  raw!: OrderStatus;
+  get polled(): OrderStatus {
+    return this.raw;
+  }
+}
 
 /**
  * An input narrowed by a `case` or a `===` (#123) is known only inside the
@@ -95,6 +106,64 @@ export class NarrowingController {
         await this.prisma.order.update({ where: { id }, data: { status: body.stage } }); // uncovered: any
         advance(body);
       }
+    }
+  }
+
+  /** A callback handed to a call runs before the write. */
+  @Post(':id/via-closure')
+  async viaClosure(@Param('id') id: string, @Body() body: { viaClosure: OrderStatus }) {
+    if (body.viaClosure === OrderStatus.PAID) {
+      [1].forEach(() => advance(body));
+      await this.prisma.order.update({ where: { id }, data: { status: body.viaClosure } }); // uncovered: any
+    }
+  }
+
+  /** A method of the input itself. */
+  @Post(':id/via-method')
+  async viaMethod(@Param('id') id: string, @Body() body: { viaMethod: OrderStatus; normalize(): void }) {
+    if (body.viaMethod === OrderStatus.PAID) {
+      body.normalize();
+      await this.prisma.order.update({ where: { id }, data: { status: body.viaMethod } }); // uncovered: any
+    }
+  }
+
+  /** The input handed on in a spread, and to a constructor. */
+  @Post(':id/via-spread')
+  async viaSpread(@Param('id') id: string, @Body() body: { viaSpread: OrderStatus }) {
+    if (body.viaSpread === OrderStatus.PAID) {
+      advance(...[body]);
+      new Mutator(body);
+      await this.prisma.order.update({ where: { id }, data: { status: body.viaSpread } }); // uncovered: any
+    }
+  }
+
+  /** A loop the extractor does not model, before the write. */
+  @Post(':id/via-loop')
+  async viaLoop(@Param('id') id: string, @Body() body: { viaLoop: OrderStatus }) {
+    if (body.viaLoop === OrderStatus.PAID) {
+      for (let i = 0; i < 1; i++) {
+        advance(body);
+      }
+      await this.prisma.order.update({ where: { id }, data: { status: body.viaLoop } }); // uncovered: any
+    }
+  }
+
+  /** A property some getter defines is never narrowed, even in the first statement. */
+  @Post(':id/polled')
+  async polled(@Param('id') id: string, @Body() body: PolledBody) {
+    if (body.polled === OrderStatus.PAID) {
+      await this.prisma.order.update({ where: { id }, data: { status: body.polled } }); // uncovered: any
+    }
+  }
+
+  /** In the first call's arguments, before anything runs, the input is narrowed. */
+  @Post(':id/first-call')
+  async firstCall(@Param('id') id: string, @Body() body: { firstCall: OrderStatus }) {
+    switch (body.firstCall) {
+      case OrderStatus.SHIPPED:
+        await this.prisma.order.update({ where: { id }, data: { status: body.firstCall } }); // expect: {"op": "write", "to": "SHIPPED"}
+        await this.prisma.order.update({ where: { id }, data: { status: body.firstCall } }); // uncovered: any
+        break;
     }
   }
 }

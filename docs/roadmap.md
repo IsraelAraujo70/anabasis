@@ -1439,15 +1439,19 @@ Done when:
   traces conform (M5).
 - An input is a string only in the branch of a `case` or `===` on that
   string (the `else` of a `!==`), for the path as written, in that function
-  and loop depth; in a `default`, after the `switch`, under a loose `==`,
-  through a copy with a default, an optional chain on a row found by it, a
-  loop body after code that may change it, or once the code writes the
-  property (through `this` too), it stays unknown
-  (`tests/fixtures/narrowing`, each marker seen failing with its guard
-  taken out).
+  and loop depth, until the first thing that may run code (a call, `new`,
+  `await`, an assignment, the end of a statement). In a `default`, after
+  the `switch`, under a loose `==`, through a copy with a default, an
+  optional chain on a row found by it, after a callback, a method of the
+  input, a spread, `new` or an unmodeled loop, on a property a getter
+  defines, or once the code writes the property (through `this` too), it
+  stays unknown (`tests/fixtures/narrowing`, each marker seen failing with
+  its guard taken out). The second review round found false passes past
+  the first statement, so the narrowing was cut back to it: past it is #126.
 
-Left open: an early exit (`if (x !== A) throw ...;`) narrows nothing after
-it, and neither does a `case` on a field of a read.
+Left open: narrowing past the first statement of a branch (#126); an early
+exit (`if (x !== A) throw ...;`) narrows nothing after it, and neither does
+a `case` on a field of a read.
 
 ### The loader on a real monorepo: doc comments and `paths` aliases (#96, #97)
 
