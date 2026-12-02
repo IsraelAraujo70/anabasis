@@ -191,7 +191,7 @@ scope, stack, risks and decisions in [`docs/plan.md`](docs/plan.md).
 
 ## Install
 
-Releases from 0.7.1 on are on npm and crates.io.
+Releases from 0.7.2 on are on npm and crates.io.
 
 ```sh
 npm install -D anabasis                 # the binary for your platform
