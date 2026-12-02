@@ -41,3 +41,4 @@ verdict = "holds"
 
 [promises.follows-transition-table]
 verdict = "n/a"
+why = "No transition table is declared."
