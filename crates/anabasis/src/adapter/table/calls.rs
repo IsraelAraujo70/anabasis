@@ -1,8 +1,7 @@
-//! The call layer of the table-driven data-access adapter: model calls
+//! The call layer of the table-driven data-access layer: model calls
 //! (`client.order.update(...)`) and the client's own methods (transactions,
 //! raw SQL), read through the [`Table`]. It walks the interpreter's values
-//! and emits the generic operations through it. Only [`super::TableAccess`],
-//! the adapter's [`DataAccess`](crate::adapter::DataAccess) implementation,
+//! and emits the generic operations through it. Only [`super::TableAccess`]
 //! calls it.
 
 use std::collections::BTreeSet;
