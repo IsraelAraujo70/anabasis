@@ -511,6 +511,10 @@ neutral domain.
     repository's save (no lock); every promise holds in both fixed twins, on
     everystate and TLC. Both scenarios reproduce the bug on Postgres and
     conform (M5).
+  - Left out: a nested create of rows the extractor cannot see into
+    (`lines: { create: lines }`) is still havoc (#127); a CommonJS
+    `require()` of the store's module is not seen, as on main for a
+    module-constant store.
 
 Done when: every issue of the milestone is closed, the corpus stays at zero
 false alarms, and everystate and TLC agree on every model.
