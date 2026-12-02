@@ -193,22 +193,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         // the container gave it: the declared type decides.
                         if inst.fields.is_none()
                             && let Some(ty) = &prop.type_annotation
-                            && self.field_written(key, inst.class)
                         {
-                            let absent = prop.optional || self.optional(c.file, &prop.decorators);
-                            return maybe_absent(self.value_of_type(c.file, ty), absent);
-                        }
-                        if inst.fields.is_none()
-                            && let Some(ty) = &prop.type_annotation
-                        {
-                            let v = self.injected(
-                                c.file,
-                                &prop.decorators,
-                                Some(ty),
-                                c,
-                                inst.container.then_some(inst.class),
-                                true,
-                            );
+                            let v = if self.field_written(key, inst.class) {
+                                self.value_of_type(c.file, ty)
+                            } else {
+                                self.injected(
+                                    c.file,
+                                    &prop.decorators,
+                                    Some(ty),
+                                    c,
+                                    inst.container.then_some(inst.class),
+                                    true,
+                                )
+                            };
                             let absent = prop.optional || self.optional(c.file, &prop.decorators);
                             return maybe_absent(v, absent);
                         }
@@ -242,22 +239,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         .pattern
                         .get_binding_identifier()
                         .is_some_and(|id| id.name == key);
-                    if is_property && named && self.field_written(key, inst.class) {
-                        let absent = param.optional || self.optional(c.file, &param.decorators);
-                        return match &param.type_annotation {
-                            Some(ty) => maybe_absent(self.value_of_type(c.file, ty), absent),
-                            None => Value::Unknown,
-                        };
-                    }
                     if is_property && named {
-                        let v = self.injected(
-                            c.file,
-                            &param.decorators,
-                            param.type_annotation.as_deref(),
-                            c,
-                            inst.container.then_some(inst.class),
-                            false,
-                        );
+                        let ty = param.type_annotation.as_deref();
+                        let v = if self.field_written(key, inst.class) {
+                            ty.map_or(Value::Unknown, |ty| self.value_of_type(c.file, ty))
+                        } else {
+                            self.injected(
+                                c.file,
+                                &param.decorators,
+                                ty,
+                                c,
+                                inst.container.then_some(inst.class),
+                                false,
+                            )
+                        };
                         let absent = param.optional || self.optional(c.file, &param.decorators);
                         return maybe_absent(v, absent);
                     }
