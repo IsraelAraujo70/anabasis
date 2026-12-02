@@ -1,0 +1,27 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+#
+# The write is a compare-and-set: its `where` asks for the status `advance`
+# read (`status: payment.status`), so it lands only on a row still in the
+# status the table check passed on. The webhook logs
+# `{ paymentId: event.paymentId, type: event.type }` first. Before #124 that
+# log made the whole event changeable: `event.paymentId` lost its name, the
+# read and the write named no row, the compare-and-set anchored nothing, and
+# terminal-is-final and follows-transition-table were false alarms.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "holds"

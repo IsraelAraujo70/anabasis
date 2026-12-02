@@ -411,6 +411,13 @@ fn rows_the_extractor_cannot_see_into_are_havoc() {
                 "      data: [{ refundId: refund.id, amount: refund.amount }],",
                 data,
             );
+            // The refund read names its row (`JSON.parse` of the input's
+            // string changes nothing in the input), and the violation then
+            // takes the debug build past the default budget.
+            let toml = d.join("anabasis.toml");
+            let mut text = std::fs::read_to_string(&toml).expect("anabasis.toml");
+            text.push_str("\n[check.budget]\nseconds = 600\ntotal = 600\n");
+            std::fs::write(&toml, text).expect("anabasis.toml");
         });
         assert_eq!(v, "violated", "{name}");
     }

@@ -45,7 +45,7 @@
         { "op": "if", "cond": "opaque", "at": "src/shipping/carrier.client.ts:19:5",
           "via": ["src/shipping/shipment.consumer.ts:26:11", "src/messaging/base.consumer.ts:21:13", "src/shipping/shipment.consumer.ts:31:26"],
           "then": [
-            { "op": "write", "entity": "Order", "row": {"id": "?"}, "where": "any", "to": "ON_HOLD",
+            { "op": "write", "entity": "Order", "row": {"id": "message.orderId"}, "where": "any", "to": "ON_HOLD",
               "on_no_match": "throw", "at": "src/shipping/shipment.consumer.ts:44:11",
               "via": ["src/shipping/shipment.consumer.ts:26:11", "src/messaging/base.consumer.ts:24:13"] }
           ],
@@ -53,7 +53,7 @@
             { "op": "if", "cond": "opaque", "at": "src/messaging/base.consumer.ts:22:7",
               "via": ["src/shipping/shipment.consumer.ts:26:11"],
               "then": [
-                { "op": "write", "entity": "Order", "row": {"id": "?"}, "where": "any", "to": "ON_HOLD",
+                { "op": "write", "entity": "Order", "row": {"id": "message.orderId"}, "where": "any", "to": "ON_HOLD",
                   "on_no_match": "throw", "at": "src/shipping/shipment.consumer.ts:44:11",
                   "via": ["src/shipping/shipment.consumer.ts:26:11", "src/messaging/base.consumer.ts:24:13"] }
               ],
@@ -68,7 +68,7 @@
                 { "op": "if", "cond": "opaque", "at": "src/shipping/notifications.client.ts:15:5",
                   "via": ["src/shipping/shipment.consumer.ts:26:11", "src/messaging/base.consumer.ts:21:13", "src/shipping/shipment.consumer.ts:39:11"],
                   "then": [
-                    { "op": "write", "entity": "Order", "row": {"id": "?"}, "where": "any", "to": "ON_HOLD",
+                    { "op": "write", "entity": "Order", "row": {"id": "message.orderId"}, "where": "any", "to": "ON_HOLD",
                       "on_no_match": "throw", "at": "src/shipping/shipment.consumer.ts:44:11",
                       "via": ["src/shipping/shipment.consumer.ts:26:11", "src/messaging/base.consumer.ts:24:13"] }
                   ],
@@ -76,7 +76,7 @@
                     { "op": "if", "cond": "opaque", "at": "src/messaging/base.consumer.ts:22:7",
                       "via": ["src/shipping/shipment.consumer.ts:26:11"],
                       "then": [
-                        { "op": "write", "entity": "Order", "row": {"id": "?"}, "where": "any", "to": "ON_HOLD",
+                        { "op": "write", "entity": "Order", "row": {"id": "message.orderId"}, "where": "any", "to": "ON_HOLD",
                           "on_no_match": "throw", "at": "src/shipping/shipment.consumer.ts:44:11",
                           "via": ["src/shipping/shipment.consumer.ts:26:11", "src/messaging/base.consumer.ts:24:13"] }
                       ] }

@@ -7,6 +7,21 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Writes and calls that reach only what they touch (#120, #124)
+
+**Fixed**
+
+- A write that names no property (`target[key] = v`, a destructuring swap,
+  `Object.assign`, `Reflect.set`) no longer makes every property of every
+  read untrusted when its target is a local bound once to a new object,
+  array or collection; `this` written so, or handed to a call, inside a
+  class no longer puts in doubt the fields of every class (and every method
+  of the client's subclass), only those of the classes in its line.
+- Handing a field of a read or an input to code the extractor cannot follow
+  (`logger.log({ id: event.id })`) no longer drops the names of every other
+  field: only what lies below that field is unknown. Corpus case 99's
+  `onFailure` write now names its row.
+
 ### `extract` on try blocks nested across calls (#115)
 
 **Formats**

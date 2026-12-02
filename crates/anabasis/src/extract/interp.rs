@@ -380,14 +380,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
             })
     }
 
-    /// Code the extractor cannot follow may change this read or input in memory.
+    /// Whether the value at `n` may no longer be what the name says: it lies
+    /// below a value handed to code the extractor cannot follow.
+    pub(crate) fn changed(&self, n: &Name) -> bool {
+        self.dirty
+            .iter()
+            .any(|d| d.root == n.root && n.path.len() > d.path.len() && n.path.starts_with(&d.path))
+    }
+
+    /// Code the extractor cannot follow may change what this read or input
+    /// holds in memory.
     pub(crate) fn make_dirty(&mut self, value: &Value<'a>) {
         match value {
             Value::Row(r) => {
-                self.dirty.insert(ops::Root::Bind(r.bind));
+                self.dirty.insert(Name::bind(r.bind));
             }
             Value::Name(n) => {
-                self.dirty.insert(n.root.clone());
+                self.dirty.insert(n.clone());
             }
             Value::Object(o) => {
                 let o = o.clone();
@@ -1853,13 +1862,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 states: states.clone(),
             },
             Value::Name(n) => {
-                if self.writes.writes(key) || self.dirty.contains(&n.root) {
+                if self.writes.writes(key) || self.changed(&n.child(key)) {
                     return Value::Unknown;
                 }
                 Value::Name(n.child(key))
             }
             Value::Row(r) => {
-                if self.writes.writes(key) || self.dirty.contains(&ops::Root::Bind(r.bind)) {
+                if self.writes.writes(key) || self.changed(&Name::bind(r.bind).child(key)) {
                     return Value::Unknown;
                 }
                 if self.ents[r.entity].status_field.as_deref() == Some(key) {
@@ -1930,7 +1939,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if let Some(fields) = &inst.fields
             && let Some(v) = fields.get(key)
         {
-            return self.unless_assigned(key, v.clone());
+            return self.unless_assigned(key, v.clone(), inst.class);
         }
         let mut class = Some(inst.class);
         while let Some(c) = class {
@@ -1965,7 +1974,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         // the container gave it: the declared type decides.
                         if inst.fields.is_none()
                             && let Some(ty) = &prop.type_annotation
-                            && self.writes.writes_field(key)
+                            && self.field_written(key, inst.class)
                         {
                             return self.value_of_type(c.file, ty);
                         }
@@ -2001,7 +2010,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             }
                             None => Value::Unknown,
                         };
-                        return self.unless_assigned(key, v);
+                        return self.unless_assigned(key, v, inst.class);
                     }
                     _ => {}
                 }
@@ -2015,7 +2024,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         .pattern
                         .get_binding_identifier()
                         .is_some_and(|id| id.name == key);
-                    if is_property && named && self.writes.writes_field(key) {
+                    if is_property && named && self.field_written(key, inst.class) {
                         return match &param.type_annotation {
                             Some(ty) => self.value_of_type(c.file, ty),
                             None => Value::Unknown,
@@ -2038,11 +2047,47 @@ impl<'p, 'a> Extractor<'p, 'a> {
         Value::Unknown
     }
 
+    /// Whether the field `key` of an instance of `class` (or of `class`
+    /// itself, for a static field) may be written somewhere: by name, or by
+    /// code that may write any field of a class in its line.
+    fn field_written(&mut self, key: &str, class: ClassRef<'a>) -> bool {
+        if self.writes.writes_field(key) {
+            return true;
+        }
+        let marked = self.writes.this_any.clone();
+        marked
+            .into_iter()
+            .any(|m| self.descends(class, m) || self.descends(m, class))
+    }
+
+    /// Whether `class` is `ancestor` or extends it, through classes of the
+    /// project. A parent the extractor cannot name may be anything.
+    fn descends(&mut self, class: ClassRef<'a>, ancestor: ClassRef<'a>) -> bool {
+        let mut at = Some(class);
+        for _ in 0..32 {
+            let Some(c) = at else {
+                return false;
+            };
+            if c.key() == ancestor.key() {
+                return true;
+            }
+            if c.class
+                .heritage
+                .as_ref()
+                .is_some_and(|h| !matches!(h.expression, Expression::Identifier(_)))
+            {
+                return true;
+            }
+            at = self.super_class(c);
+        }
+        true
+    }
+
     /// The value a class field starts with, unless the code assigns the
     /// field somewhere: then any value (a database handle it starts with is
     /// kept, so its statements are still followed).
-    fn unless_assigned(&mut self, key: &str, v: Value<'a>) -> Value<'a> {
-        if self.writes.writes_field(key) && !self.value_reaches_db(&v) {
+    fn unless_assigned(&mut self, key: &str, v: Value<'a>, class: ClassRef<'a>) -> Value<'a> {
+        if self.field_written(key, class) && !self.value_reaches_db(&v) {
             Value::Unknown
         } else {
             v
@@ -2083,7 +2128,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         other => other,
                     };
-                    return self.unless_assigned(key, v);
+                    return self.unless_assigned(key, v, class);
                 }
                 ClassElement::MethodDefinition(m)
                     if m.r#static
@@ -3178,7 +3223,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// `key` of the project's subclass of the client, when exactly one
     /// class that extends it, or might (a heritage that is no plain name),
     /// declares a member of that name, it is a plain method with a body,
-    /// and no code assigns a property of that name (a prototype patch);
+    /// and no code assigns a property of that name (a prototype patch) or
+    /// may write any field of a class in that class's line;
     /// `this` is the client it is called on. Anything else (a field, an
     /// injected dependency, a getter, an abstract or ambiguous method) is a
     /// value the extractor does not follow that may reach the database.
@@ -3246,7 +3292,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 lost()
             };
         };
-        if m.r#static || m.kind != MethodDefinitionKind::Method || m.value.body.is_none() {
+        if m.r#static
+            || m.kind != MethodDefinitionKind::Method
+            || m.value.body.is_none()
+            || self.field_written(key, *class)
+        {
             return lost();
         }
         Value::Func(Rc::new(Func {
@@ -3493,7 +3543,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let v = path_value(&arg, std::slice::from_ref(f)).unwrap_or(Value::Unknown);
                     let iv = match &v {
                         Value::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => IVal::Int(*n as i64),
-                        Value::Name(n) if !self.dirty.contains(&n.root) => IVal::Name(n.clone()),
+                        Value::Name(n) if !self.changed(n) => IVal::Name(n.clone()),
                         _ => IVal::Unknown,
                     };
                     (f.clone(), iv)

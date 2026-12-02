@@ -1,0 +1,343 @@
+{
+  "ir": 15,
+  "entities": [
+    {
+      "name": "Payment",
+      "status": {
+        "field": "status",
+        "enum": "PaymentStatus",
+        "at": "prisma/schema.prisma:22:3"
+      },
+      "states": [
+        {
+          "name": "PENDING",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "AUTHORIZED",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "CAPTURED",
+          "at": "prisma/schema.prisma:13:3"
+        },
+        {
+          "name": "VOIDED",
+          "at": "prisma/schema.prisma:14:3"
+        },
+        {
+          "name": "FAILED",
+          "at": "prisma/schema.prisma:15:3"
+        }
+      ],
+      "default": "PENDING",
+      "terminal": [
+        "CAPTURED",
+        "VOIDED",
+        "FAILED"
+      ],
+      "generated": [
+        "id"
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "PaymentsController.create",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /payments"
+      },
+      "at": "src/payments/payments.controller.ts:14:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Payment",
+          "status": {
+            "default": true
+          },
+          "at": "src/payments/payments.service.ts:17:12",
+          "via": [
+            "src/payments/payments.controller.ts:15:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "PaymentsController.void",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /payments/:id/void"
+      },
+      "at": "src/payments/payments.controller.ts:20:3",
+      "body": [
+        {
+          "op": "read",
+          "entity": "Payment",
+          "row": {
+            "id": "id"
+          },
+          "where": "any",
+          "bind": "payment",
+          "on_no_match": "throw",
+          "at": "src/payments/payments.service.ts:22:27",
+          "via": [
+            "src/payments/payments.controller.ts:21:12"
+          ]
+        },
+        {
+          "op": "if",
+          "cond": {
+            "status": "payment",
+            "not_in": [
+              "AUTHORIZED"
+            ]
+          },
+          "at": "src/payments/payments.service.ts:23:5",
+          "via": [
+            "src/payments/payments.controller.ts:21:12"
+          ],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/payments/payments.service.ts:24:7",
+              "via": [
+                "src/payments/payments.controller.ts:21:12"
+              ]
+            }
+          ]
+        },
+        {
+          "op": "write",
+          "entity": "Payment",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "same_as": "payment"
+          },
+          "to": "VOIDED",
+          "on_no_match": "noop",
+          "at": "src/payments/payments.service.ts:26:25",
+          "via": [
+            "src/payments/payments.controller.ts:21:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "WebhooksController.handle",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /webhooks/payments"
+      },
+      "at": "src/webhooks/webhooks.controller.ts:13:3",
+      "body": [
+        {
+          "op": "if",
+          "cond": "opaque",
+          "at": "src/webhooks/webhooks.controller.ts:16:7",
+          "then": [
+            {
+              "op": "read",
+              "entity": "Payment",
+              "row": {
+                "id": "event.paymentId"
+              },
+              "where": "any",
+              "bind": "payment",
+              "on_no_match": "throw",
+              "at": "src/payments/payments.service.ts:22:27",
+              "via": [
+                "src/webhooks/webhooks.controller.ts:17:15"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": {
+                "status": "payment",
+                "not_in": [
+                  "PENDING"
+                ]
+              },
+              "at": "src/payments/payments.service.ts:23:5",
+              "via": [
+                "src/webhooks/webhooks.controller.ts:17:15"
+              ],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/payments/payments.service.ts:24:7",
+                  "via": [
+                    "src/webhooks/webhooks.controller.ts:17:15"
+                  ]
+                }
+              ]
+            },
+            {
+              "op": "write",
+              "entity": "Payment",
+              "row": {
+                "id": "event.paymentId"
+              },
+              "where": {
+                "same_as": "payment"
+              },
+              "to": "AUTHORIZED",
+              "on_no_match": "noop",
+              "at": "src/payments/payments.service.ts:26:25",
+              "via": [
+                "src/webhooks/webhooks.controller.ts:17:15"
+              ]
+            }
+          ],
+          "else": [
+            {
+              "op": "if",
+              "cond": "opaque",
+              "at": "src/webhooks/webhooks.controller.ts:19:7",
+              "then": [
+                {
+                  "op": "read",
+                  "entity": "Payment",
+                  "row": {
+                    "id": "event.paymentId"
+                  },
+                  "where": "any",
+                  "bind": "payment#2",
+                  "on_no_match": "throw",
+                  "at": "src/payments/payments.service.ts:22:27",
+                  "via": [
+                    "src/webhooks/webhooks.controller.ts:20:15"
+                  ]
+                },
+                {
+                  "op": "if",
+                  "cond": {
+                    "status": "payment#2",
+                    "not_in": [
+                      "PENDING"
+                    ]
+                  },
+                  "at": "src/payments/payments.service.ts:23:5",
+                  "via": [
+                    "src/webhooks/webhooks.controller.ts:20:15"
+                  ],
+                  "then": [
+                    {
+                      "op": "throw",
+                      "at": "src/payments/payments.service.ts:24:7",
+                      "via": [
+                        "src/webhooks/webhooks.controller.ts:20:15"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "write",
+                  "entity": "Payment",
+                  "row": {
+                    "id": "event.paymentId"
+                  },
+                  "where": {
+                    "same_as": "payment#2"
+                  },
+                  "to": "FAILED",
+                  "on_no_match": "noop",
+                  "at": "src/payments/payments.service.ts:26:25",
+                  "via": [
+                    "src/webhooks/webhooks.controller.ts:20:15"
+                  ]
+                }
+              ],
+              "else": [
+                {
+                  "op": "if",
+                  "cond": "opaque",
+                  "at": "src/webhooks/webhooks.controller.ts:22:7",
+                  "then": [
+                    {
+                      "op": "read",
+                      "entity": "Payment",
+                      "row": {
+                        "id": "event.paymentId"
+                      },
+                      "where": "any",
+                      "bind": "payment#3",
+                      "on_no_match": "throw",
+                      "at": "src/payments/payments.service.ts:22:27",
+                      "via": [
+                        "src/webhooks/webhooks.controller.ts:23:15"
+                      ]
+                    },
+                    {
+                      "op": "if",
+                      "cond": {
+                        "status": "payment#3",
+                        "not_in": [
+                          "AUTHORIZED"
+                        ]
+                      },
+                      "at": "src/payments/payments.service.ts:23:5",
+                      "via": [
+                        "src/webhooks/webhooks.controller.ts:23:15"
+                      ],
+                      "then": [
+                        {
+                          "op": "throw",
+                          "at": "src/payments/payments.service.ts:24:7",
+                          "via": [
+                            "src/webhooks/webhooks.controller.ts:23:15"
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "op": "write",
+                      "entity": "Payment",
+                      "row": {
+                        "id": "event.paymentId"
+                      },
+                      "where": {
+                        "same_as": "payment#3"
+                      },
+                      "to": "CAPTURED",
+                      "on_no_match": "noop",
+                      "at": "src/payments/payments.service.ts:26:25",
+                      "via": [
+                        "src/webhooks/webhooks.controller.ts:23:15"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [
+    {
+      "name": "PAYMENT_PREDECESSORS",
+      "entity": "Payment",
+      "at": "src/payments/payment-transitions.ts:4:14",
+      "predecessors": {
+        "PENDING": [],
+        "AUTHORIZED": [
+          "PENDING"
+        ],
+        "CAPTURED": [
+          "AUTHORIZED"
+        ],
+        "VOIDED": [
+          "AUTHORIZED"
+        ],
+        "FAILED": [
+          "PENDING"
+        ]
+      }
+    }
+  ],
+  "uncovered": []
+}

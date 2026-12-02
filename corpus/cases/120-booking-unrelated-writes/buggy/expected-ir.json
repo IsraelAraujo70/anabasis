@@ -1,0 +1,70 @@
+{
+  "ir": 15,
+  "entities": [
+    { "name": "Booking", "status": {"field": "status", "enum": "BookingStatus", "at": "prisma/schema.prisma:21:3"},
+      "default": "HELD", "terminal": ["CANCELLED"], "generated": ["id"],
+      "states": [
+        {"name": "HELD", "at": "prisma/schema.prisma:11:3"},
+        {"name": "CONFIRMED", "at": "prisma/schema.prisma:12:3"},
+        {"name": "CANCELLED", "at": "prisma/schema.prisma:13:3"}
+      ] }
+  ],
+  "processes": [
+    { "id": "BookingsController.hold", "trigger": {"kind": "http", "route": "POST /bookings"},
+      "at": "src/bookings/bookings.controller.ts:16:3",
+      "body": [
+        { "op": "create", "entity": "Booking", "status": {"default": true}, "at": "src/bookings/bookings.service.ts:17:12",
+          "via": ["src/bookings/bookings.controller.ts:17:12"] }
+      ] },
+    { "id": "BookingsController.list", "trigger": {"kind": "http", "route": "GET /bookings"},
+      "at": "src/bookings/bookings.controller.ts:21:3",
+      "body": [] },
+    { "id": "BookingsController.cancel", "trigger": {"kind": "http", "route": "POST /bookings/:id/cancel"},
+      "at": "src/bookings/bookings.controller.ts:26:3",
+      "body": [
+        { "op": "transaction", "isolation": "read_committed", "at": "src/prisma/prisma.service.ts:13:12",
+          "via": ["src/bookings/bookings.controller.ts:27:12", "src/bookings/bookings.service.ts:46:12"],
+          "body": [
+            { "op": "lock", "kind": "row", "entity": "Booking", "row": {"id": "id"},
+              "at": "src/bookings/bookings.service.ts:47:13", "via": ["src/bookings/bookings.controller.ts:27:12"] },
+            { "op": "read", "entity": "Booking", "row": {"id": "id"}, "where": "any", "bind": "booking",
+              "on_no_match": "throw", "at": "src/bookings/bookings.service.ts:48:29",
+              "via": ["src/bookings/bookings.controller.ts:27:12"] },
+            { "op": "if", "cond": {"status": "booking", "not_in": ["HELD", "CONFIRMED"]},
+              "at": "src/bookings/bookings.service.ts:49:7", "via": ["src/bookings/bookings.controller.ts:27:12"],
+              "then": [
+                { "op": "throw", "at": "src/bookings/bookings.service.ts:50:9",
+                  "via": ["src/bookings/bookings.controller.ts:27:12"] }
+              ] },
+            { "op": "write", "entity": "Booking", "row": {"id": "id"}, "where": "any", "to": "CANCELLED",
+              "on_no_match": "throw", "at": "src/bookings/bookings.service.ts:52:14",
+              "via": ["src/bookings/bookings.controller.ts:27:12"] }
+          ] }
+      ] },
+    { "id": "WebhooksController.deposit", "trigger": {"kind": "http", "route": "POST /webhooks/deposits"},
+      "at": "src/webhooks/webhooks.controller.ts:16:3",
+      "body": [
+        { "op": "if", "cond": "opaque", "at": "src/webhooks/webhooks.controller.ts:17:5",
+          "then": [
+            { "op": "transaction", "isolation": "read_committed", "at": "src/prisma/prisma.service.ts:13:12",
+              "via": ["src/webhooks/webhooks.controller.ts:18:13", "src/bookings/bookings.service.ts:33:27"],
+              "body": [
+                { "op": "read", "entity": "Booking", "row": {"id": "event.bookingId"}, "where": "any", "bind": "held",
+                  "on_no_match": "throw", "at": "src/bookings/bookings.service.ts:34:26",
+                  "via": ["src/webhooks/webhooks.controller.ts:18:13"] },
+                { "op": "if", "cond": {"status": "held", "not_in": ["HELD"]},
+                  "at": "src/bookings/bookings.service.ts:35:7", "via": ["src/webhooks/webhooks.controller.ts:18:13"],
+                  "then": [
+                    { "op": "throw", "at": "src/bookings/bookings.service.ts:36:9",
+                      "via": ["src/webhooks/webhooks.controller.ts:18:13"] }
+                  ] },
+                { "op": "write", "entity": "Booking", "row": {"id": "event.bookingId"}, "where": "any", "to": "CONFIRMED",
+                  "on_no_match": "throw", "at": "src/bookings/bookings.service.ts:38:14",
+                  "via": ["src/webhooks/webhooks.controller.ts:18:13"] }
+              ] }
+          ] }
+      ] }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

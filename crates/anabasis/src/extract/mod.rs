@@ -162,10 +162,12 @@ pub(crate) struct Extractor<'p, 'a> {
     /// The framework adapter: entry points and dependency injection.
     pub(crate) framework: Rc<dyn Framework>,
     /// Properties written in memory anywhere in the project.
-    pub writes: writes::WriteSet,
-    /// Roots of reads and inputs that code the extractor cannot follow may
-    /// have changed in memory: names through them are unknown.
-    pub dirty: HashSet<ops::Root>,
+    pub writes: writes::WriteSet<'a>,
+    /// Values of reads and inputs handed to code the extractor cannot
+    /// follow, which may have changed what they hold: names below them are
+    /// unknown. Handing out `event.id` changes nothing above it (`event.type`
+    /// is still what it was); handing out `event` changes every field.
+    pub dirty: HashSet<ops::Name>,
     /// Above zero while evaluating module-level initializers: no calls run.
     pure: u32,
     /// Some entity has tracked numeric fields: comparisons of integers are
