@@ -440,7 +440,8 @@ fn a_time_field_handed_out_is_not_trusted() {
 #[test]
 fn a_field_written_in_a_constructor_is_not_trusted() {
     const SERVICE: &str = "src/bookings/bookings.service.ts";
-    const FIELD: &str = "export class BookingsService {\n  private readonly from = BookingStatus.HELD;\n\n";
+    const FIELD: &str =
+        "export class BookingsService {\n  private readonly from = BookingStatus.HELD;\n\n";
     for (name, class, ctor_body, extra, trusted) in [
         // Nothing writes it: the test on it is the status test.
         ("control", FIELD.to_owned(), "  ) {}", "", true),
