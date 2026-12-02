@@ -218,8 +218,10 @@ fn nestjs_entry_points_keep_their_triggers_in_generic_mode() {
 }
 
 /// Every shape of exported code in `fixtures/generic-shapes`: a line marked
-/// `// entry: <id>` opens exactly the entry points there are, and a line
-/// marked `// uncovered` is exactly what is listed as reached by none.
+/// `// entry: <id>` opens exactly the entry points there are, a line marked
+/// `// uncovered` is exactly what is listed as reached by none, and one
+/// marked `// unread` an exported class expression generic mode does not
+/// read.
 #[test]
 fn generic_mode_takes_exactly_the_exported_code_that_reaches_the_database() {
     let tmp = TempDir::new("generic-shapes");
@@ -228,7 +230,8 @@ fn generic_mode_takes_exactly_the_exported_code_that_reaches_the_database() {
 
     let mut want_entries = BTreeSet::new();
     let mut want_uncovered = BTreeSet::new();
-    for file in ["src/jobs.ts", "src/runner.ts"] {
+    let mut want_unread = BTreeSet::new();
+    for file in ["src/jobs.ts", "src/runner.ts", "src/more.ts"] {
         let text = fs::read_to_string(tmp.0.join(file)).expect("source");
         for (i, line) in text.lines().enumerate() {
             if let Some((_, id)) = line.split_once("// entry: ") {
@@ -236,6 +239,9 @@ fn generic_mode_takes_exactly_the_exported_code_that_reaches_the_database() {
             }
             if line.ends_with("// uncovered") {
                 want_uncovered.insert((file.to_owned(), i + 1));
+            }
+            if line.ends_with("// unread") {
+                want_unread.insert((file.to_owned(), i + 1));
             }
         }
     }
@@ -256,4 +262,12 @@ fn generic_mode_takes_exactly_the_exported_code_that_reaches_the_database() {
         .map(|u| (u.at.file.clone(), u.at.line as usize))
         .collect();
     assert_eq!(got_uncovered, want_uncovered, "{:#?}", ir.uncovered);
+
+    let got_unread: BTreeSet<(String, usize)> = ir
+        .uncovered
+        .iter()
+        .filter(|u| u.why.contains("exported class expression"))
+        .map(|u| (u.at.file.clone(), u.at.line as usize))
+        .collect();
+    assert_eq!(got_unread, want_unread, "{:#?}", ir.uncovered);
 }

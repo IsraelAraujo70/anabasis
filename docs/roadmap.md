@@ -1665,11 +1665,12 @@ without NestJS had none and nothing was checked.
   PENDING) passes. Without the scope the repository's `setStatus`, an entry
   point of its own in generic mode, breaks the fixed twin too.
 - Left open: code that reaches the database only from something not
-  exported (a route handler written inline that calls the client itself,
-  an instance of a non-exported class handed out by a factory, a timer at
-  the top of a file) is no entry point; its writes are listed in `not
-  covered`. Reading Express routes and timers as triggers is the v2.0
-  framework adapter's job.
+  exported (a route handler written inline, an instance of a non-exported
+  class handed out by a factory, a timer at the top of a file, an exported
+  class expression) is no entry point. Its writes are listed in `not
+  covered` when no entry point reaches them; when one does, what that code
+  adds by calling them differently is not in the model. Reading Express
+  routes and timers as triggers is the v2.0 framework adapter's job.
 
 ## v2, adapters beyond NestJS, Prisma and Postgres
 

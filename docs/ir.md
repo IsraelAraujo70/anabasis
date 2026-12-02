@@ -625,8 +625,8 @@ A promise may also be `{ "name", "entity", "at", "lease" }`: `lease` is
 
 **Process**: an entry point that can run at any time, any number of times, with
 any input, with up to N instances at once. `id` is `Class.method`, or the
-function's name for an exported function (with `@<file:line:col>` after it
-when two entry points would share an id). `trigger` says what starts it, for the
+name of an exported function (`object.member` for a member of an exported
+object); two entry points may share one (`at` tells them apart). `trigger` says what starts it, for the
 report; the model treats them all alike, which covers duplicate and
 out-of-order delivery. The framework adapter finds them
 ([NestJS](#framework-nestjs)), and in generic mode also every exported
@@ -959,17 +959,27 @@ exported function (`export function`, `export const f = () => ...`,
 `export default`, `export { f }`) or a public method of an exported
 concrete class (its own or inherited, static or not; `this` is the class
 in a static one) is an entry point with the `exported` trigger when its
-reachable code touches the database. An id two entry points would share
-takes their location (`Class.method@file:line:col`). Private
+reachable code touches the database. A function field of such a class
+(`cancel = async (id) => ...`) is one too, and so are the function members
+of an exported object literal, and an exported `const` bound to another
+function of the file. The parameters whose declared type holds database
+access (a project class, the client, an interface some project class
+implements) are that value, as an injected dependency is; the others are
+inputs. Private
 methods (`private`, `#name`) and abstract classes are left out: their code
 runs only inside the entry points that call it. The NestJS adapter stays a
 precision layer underneath: a method it recognizes keeps its route, topic
 or schedule, and its dependency injection still resolves what an instance
 holds; elsewhere a constructor parameter is an instance of its declared
-class. Code that reaches the database from nowhere exported (a handler
-written inline in `router.post(...)` that calls the client itself, a
-`setInterval` at the top of a file) is caught by the last safety net: its
-writes are listed in `uncovered`.
+class. An exported class expression (`export const S = class {...}`) is not
+read: it is listed in `uncovered`. Code that reaches the database from nowhere exported (a handler
+written inline in `router.post(...)`, a `setInterval` at the top of a
+file) is no entry point. The last safety net lists its writes in
+`uncovered` when no entry point reaches them; when one does, only the runs
+of that entry point are in the model, so what the unexported code adds by
+calling the same write differently (other arguments, an untyped parameter
+holding the database) is not. Reading routes and timers as triggers (the
+v2.0 Express adapter) closes that.
 
 ### Framework: NestJS
 

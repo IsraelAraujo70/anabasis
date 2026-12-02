@@ -36,6 +36,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 None => self.class_reaches_db(inst.class, inst.class, inst.container),
             },
             Value::Func(f) => self.func_reaches_db(f),
+            // Generic mode: its static members, and the instances code may
+            // build of it. (The framework adapter's metadata names classes
+            // as values too: there they are the container's to build.)
+            Value::Class(c) if self.framework.exported_trigger().is_some() => {
+                self.class_reaches_db(*c, *c, false)
+            }
             // Code that gets the queue may queue anything on it, which runs
             // after the commit: the queue is lost (`ambient_wrapper_call`).
             Value::AfterCommit(tx) => {
@@ -101,7 +107,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
 
-    fn implementations(&mut self, dep: &Unresolved) -> Vec<ClassRef<'a>> {
+    pub(crate) fn implementations(&mut self, dep: &Unresolved) -> Vec<ClassRef<'a>> {
         let mut implementations = Vec::new();
         for file in 0..self.p.files.len() {
             for class in super::top_level_classes(self.p, file) {
@@ -171,6 +177,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // whose `this` is several instances is never cached.
         let this = match &f.this {
             Value::Instance(i) => i.class.key() * 2 + usize::from(i.container),
+            // A static method: `this` is the class.
+            Value::Class(c) => usize::MAX - c.key(),
             Value::OneOf(_) => return self.scan_func(f, false),
             _ => 0,
         };
@@ -192,9 +200,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 
     fn scan_func(&mut self, f: &Rc<Func<'a>>, mark: bool) -> bool {
+        self.scan_func_with(f, mark, HashMap::new())
+    }
+
+    /// [`Self::scan_func`] with some locals already bound (the parameters
+    /// of an entry point, by their declared types).
+    pub(crate) fn scan_func_with(
+        &mut self,
+        f: &Rc<Func<'a>>,
+        mark: bool,
+        locals: HashMap<oxc_semantic::SymbolId, Value<'a>>,
+    ) -> bool {
         self.frames.push(Frame {
             file: f.file,
-            locals: HashMap::new(),
+            locals,
             this: f.this.clone(),
             via: Rc::new(Vec::new()),
             exit: 0,
@@ -508,7 +527,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     stmt,
                     Statement::ExpressionStatement(_)
                         | Statement::VariableDeclaration(_)
-                        | Statement::ExportDeclaration(_)
                         | Statement::ExportDefaultDeclaration(_)
                         | Statement::IfStatement(_)
                         | Statement::ForOfStatement(_)
@@ -516,6 +534,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         | Statement::WhileStatement(_)
                         | Statement::TryStatement(_)
                         | Statement::BlockStatement(_)
+                ) || matches!(
+                    stmt,
+                    // A type runs nothing.
+                    Statement::ExportDeclaration(e) if !matches!(
+                        e.declaration,
+                        oxc_ast::ast::Declaration::TSInterfaceDeclaration(_)
+                            | oxc_ast::ast::Declaration::TSTypeAliasDeclaration(_)
+                    )
                 );
                 if !runs {
                     continue;

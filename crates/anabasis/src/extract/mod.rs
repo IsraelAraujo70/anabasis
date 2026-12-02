@@ -28,7 +28,8 @@ use std::rc::Rc;
 
 use oxc_ast::ast::{
     Argument, Class, ClassElement, Declaration, Decorator, ExportDefaultDeclarationKind,
-    Expression, MethodDefinition, MethodDefinitionKind, Statement, TSAccessibility, TSType,
+    Expression, MethodDefinition, MethodDefinitionKind, ObjectPropertyKind, Statement,
+    TSAccessibility, TSType,
 };
 use oxc_semantic::SymbolId;
 use oxc_span::Span;
@@ -296,6 +297,8 @@ struct Entry<'a> {
     span: Span,
     /// Where it starts, past its decorators.
     start: u32,
+    /// Parameters bound by their declared types (generic mode).
+    typed: HashMap<SymbolId, Value<'a>>,
 }
 
 pub(crate) struct Breakable {
@@ -374,14 +377,20 @@ fn extract_once(
             ex.extract_class(ClassRef { file, class }, &mut processes, &mut processed);
         }
         if let Some(trigger) = ex.framework.exported_trigger() {
-            for (name, func) in exported_functions(project, file) {
-                if let Some(process) = ex.exported_function(file, name, func, trigger.clone()) {
-                    processes.push(process);
-                }
+            let (functions, unread) = exported_functions(project, file);
+            for (id, kind, start) in functions {
+                let process =
+                    ex.generic_entry(file, None, Value::Unknown, kind, id, start, trigger.clone());
+                processes.extend(process);
+            }
+            for start in unread {
+                ex.uncovered.insert(Uncovered {
+                    at: project.loc(file, start),
+                    why: "an exported class expression: generic mode does not take its methods as entry points, so what they reach is in the model only where an entry point calls them".to_owned(),
+                });
             }
         }
     }
-    unique_ids(&mut processes);
     processes.sort_by(|a, b| a.at.cmp(&b.at));
     // A process read later may have taken a field off `set_later`: a write
     // names only the fields still on it.
@@ -411,21 +420,6 @@ fn extract_once(
         uncovered: ex.uncovered.into_iter().collect(),
     };
     Ok((ir, ex.wanted))
-}
-
-/// Two entry points with one id (two exported functions of one name in
-/// different files, two classes of one name, a static and an instance
-/// method of one name): each takes its location.
-fn unique_ids(processes: &mut [ir::Process]) {
-    let mut count: HashMap<String, usize> = HashMap::new();
-    for p in processes.iter() {
-        *count.entry(p.id.clone()).or_default() += 1;
-    }
-    for p in processes.iter_mut() {
-        if count[&p.id] > 1 {
-            p.id = format!("{}@{}", p.id, p.at);
-        }
-    }
 }
 
 /// What `this` is in a method of an instance of `class` the entry point
@@ -465,14 +459,22 @@ fn is_exported(project: &Project<'_>, class: ClassRef<'_>) -> bool {
     }
 }
 
-/// The exported top-level functions of a file, by name: declarations, and
-/// `const` bindings of a function or arrow expression.
-fn exported_functions<'a>(project: &Project<'a>, file: FileId) -> Vec<(String, FuncKind<'a>)> {
+/// A function generic mode may take as an entry point: its id, its code,
+/// and where it starts.
+type GenericFn<'a> = (String, FuncKind<'a>, u32);
+
+/// The exported top-level functions of a file: declarations, `const`
+/// bindings of a function or arrow (or of another such function of the
+/// file), the function members of an exported object literal (`obj.key`),
+/// and the default export. An exported class expression is not read: its
+/// start, for `uncovered`, is in the second list.
+fn exported_functions<'a>(project: &Project<'a>, file: FileId) -> (Vec<GenericFn<'a>>, Vec<u32>) {
     let exported = exported_symbols(project, file);
     let is_exported = |id: &oxc_ast::ast::BindingIdentifier<'_>| {
         id.symbol_id.get().is_some_and(|s| exported.contains(&s))
     };
     let mut out = Vec::new();
+    let mut unread = Vec::new();
     for stmt in &project.files[file].program.body {
         let decl = match stmt {
             Statement::ExportDeclaration(e) => &e.declaration,
@@ -480,12 +482,13 @@ fn exported_functions<'a>(project: &Project<'a>, file: FileId) -> Vec<(String, F
                 match &e.declaration {
                     ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
                         let name = f.id.as_ref().map_or("default", |id| id.name.as_str());
-                        out.push((name.to_owned(), FuncKind::Function(f)));
+                        out.push((name.to_owned(), FuncKind::Function(f), f.span.start));
                     }
-                    ExportDefaultDeclarationKind::ArrowFunctionExpression(f) => {
-                        out.push(("default".to_owned(), FuncKind::Arrow(f)));
+                    other => {
+                        if let Some(e) = other.as_expression() {
+                            generic_value(project, file, "default", e, &mut out, &mut unread);
+                        }
                     }
-                    _ => {}
                 }
                 continue;
             }
@@ -498,7 +501,11 @@ fn exported_functions<'a>(project: &Project<'a>, file: FileId) -> Vec<(String, F
         match decl {
             Declaration::FunctionDeclaration(f) => {
                 if let Some(id) = f.id.as_ref().filter(|id| is_exported(id)) {
-                    out.push((id.name.as_str().to_owned(), FuncKind::Function(f)));
+                    out.push((
+                        id.name.as_str().to_owned(),
+                        FuncKind::Function(f),
+                        f.span.start,
+                    ));
                 }
             }
             Declaration::VariableDeclaration(v) => {
@@ -507,21 +514,91 @@ fn exported_functions<'a>(project: &Project<'a>, file: FileId) -> Vec<(String, F
                     else {
                         continue;
                     };
-                    match d.init.as_ref().map(interp::strip_parens) {
-                        Some(Expression::ArrowFunctionExpression(f)) => {
-                            out.push((id.name.as_str().to_owned(), FuncKind::Arrow(f)));
-                        }
-                        Some(Expression::FunctionExpression(f)) => {
-                            out.push((id.name.as_str().to_owned(), FuncKind::Function(f)));
-                        }
-                        _ => {}
+                    if let Some(init) = &d.init {
+                        generic_value(project, file, id.name.as_str(), init, &mut out, &mut unread);
                     }
                 }
             }
             _ => {}
         }
     }
-    out
+    (out, unread)
+}
+
+/// The functions of an exported value named `name`.
+fn generic_value<'a>(
+    project: &Project<'a>,
+    file: FileId,
+    name: &str,
+    e: &'a Expression<'a>,
+    out: &mut Vec<GenericFn<'a>>,
+    unread: &mut Vec<u32>,
+) {
+    match interp::strip_parens(e) {
+        Expression::ArrowFunctionExpression(f) => {
+            out.push((name.to_owned(), FuncKind::Arrow(f), f.span.start));
+        }
+        Expression::FunctionExpression(f) => {
+            out.push((name.to_owned(), FuncKind::Function(f), f.span.start));
+        }
+        Expression::ClassExpression(c) => unread.push(c.span.start),
+        Expression::Identifier(id) => {
+            if let Some(kind) = local_function(project, file, id) {
+                out.push((name.to_owned(), kind, id.span.start));
+            }
+        }
+        Expression::ObjectExpression(o) => {
+            for prop in &o.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                    continue;
+                };
+                let Some(key) = interp::key_name(&p.key) else {
+                    continue;
+                };
+                let member = format!("{name}.{key}");
+                match interp::strip_parens(&p.value) {
+                    Expression::ArrowFunctionExpression(f) => {
+                        out.push((member, FuncKind::Arrow(f), p.span.start));
+                    }
+                    Expression::FunctionExpression(f) => {
+                        out.push((member, FuncKind::Function(f), p.span.start));
+                    }
+                    Expression::Identifier(id) => {
+                        if let Some(kind) = local_function(project, file, id) {
+                            out.push((member, kind, p.span.start));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The function a top-level identifier of `file` names: a function
+/// declaration, or a `const` bound to a function or arrow.
+fn local_function<'a>(
+    project: &Project<'a>,
+    file: FileId,
+    id: &oxc_ast::ast::IdentifierReference<'a>,
+) -> Option<FuncKind<'a>> {
+    let sem = &project.files[file].semantic;
+    let symbol = sem
+        .scoping()
+        .get_reference(id.reference_id.get()?)
+        .symbol_id()?;
+    match sem.symbol_declaration(symbol).kind() {
+        oxc_ast::AstKind::Function(f) => Some(FuncKind::Function(f)),
+        oxc_ast::AstKind::VariableDeclarator(d) => {
+            match d.init.as_ref().map(interp::strip_parens)? {
+                Expression::ArrowFunctionExpression(f) => Some(FuncKind::Arrow(f)),
+                Expression::FunctionExpression(f) => Some(FuncKind::Function(f)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn top_level_classes<'a>(project: &Project<'a>, file: FileId) -> Vec<&'a Class<'a>> {
@@ -975,12 +1052,58 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let mut home = Some(class);
         while let Some(declaring) = home {
             for element in &declaring.class.body.body {
+                if let ClassElement::PropertyDefinition(prop) = element
+                    && let Some(trigger) = &exported
+                {
+                    // A function field (`cancel = async (id) => ...`).
+                    let kind = match prop.value.as_ref().map(interp::strip_parens) {
+                        Some(Expression::ArrowFunctionExpression(f)) => FuncKind::Arrow(f),
+                        Some(Expression::FunctionExpression(f)) => FuncKind::Function(f),
+                        _ => continue,
+                    };
+                    let Some(name) = interp::key_name(&prop.key) else {
+                        continue;
+                    };
+                    if prop.accessibility == Some(TSAccessibility::Private)
+                        || !seen.insert((prop.r#static, name.clone()))
+                    {
+                        continue;
+                    }
+                    let this = if prop.r#static {
+                        Value::Class(class)
+                    } else {
+                        Value::Instance(Rc::new(Instance {
+                            class,
+                            fields: None,
+                            container: true,
+                        }))
+                    };
+                    let id = format!("{}.{}", class.name(), name);
+                    let start = prop.span.start;
+                    let entry = self.generic_entry(
+                        declaring.file,
+                        Some(declaring),
+                        this,
+                        kind,
+                        id,
+                        start,
+                        trigger.clone(),
+                    );
+                    if let Some(process) = entry {
+                        processes.push(process);
+                        processed.insert((declaring.key(), name));
+                    }
+                    continue;
+                }
                 let ClassElement::MethodDefinition(method) = element else {
                     continue;
                 };
-                // A static method is an entry point of generic mode only.
+                // A static method is an entry point of generic mode only. An
+                // overload signature has no code: the implementation is the
+                // method.
                 if (method.r#static && exported.is_none())
                     || method.kind != MethodDefinitionKind::Method
+                    || method.value.body.is_none()
                 {
                     continue;
                 }
@@ -1011,7 +1134,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         home: Some(declaring),
                         bound: Vec::new(),
                     });
-                    (!private && self.func_reaches_db(&f)).then_some(trigger)
+                    let typed = self.typed_params(declaring.file, &method.value.params);
+                    (!private && self.generic_reaches_db(&f, &typed)).then_some(trigger)
                 });
                 if let Some(trigger) = trigger {
                     let process = self.run_process(class, declaring, method, &name, trigger);
@@ -1076,7 +1200,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
         trigger: Trigger,
     ) -> ir::Process {
         let this = this_of(class, method);
+        let typed = if trigger == Trigger::Exported {
+            self.typed_params(home.file, &method.value.params)
+        } else {
+            HashMap::new()
+        };
         let entry = Entry {
+            typed,
             file: home.file,
             home: Some(home),
             this,
@@ -1098,43 +1228,98 @@ impl<'p, 'a> Extractor<'p, 'a> {
         )
     }
 
-    /// An exported top-level function as an entry point, when its code
-    /// reaches the database.
-    fn exported_function(
+    /// The parameters of an entry point of generic mode that its declared
+    /// type says hold database access: an instance of a project class, the
+    /// client, an interface or abstract class some project class
+    /// implements. The others (data) stay inputs.
+    fn typed_params(
         &mut self,
         file: FileId,
-        name: String,
+        params: &'a oxc_ast::ast::FormalParameters<'a>,
+    ) -> HashMap<SymbolId, Value<'a>> {
+        let mut out = HashMap::new();
+        for param in &params.items {
+            let Some(id) = param.pattern.get_binding_identifier() else {
+                continue;
+            };
+            let (Some(symbol), Some(ty)) = (id.symbol_id.get(), param.type_annotation.as_deref())
+            else {
+                continue;
+            };
+            let v = self.value_of_type(file, ty);
+            let holds = match &v {
+                Value::Instance(_) | Value::Db(_) => true,
+                Value::Unresolved(dep) => {
+                    let dep = dep.clone();
+                    !self.implementations(&dep).is_empty()
+                }
+                _ => false,
+            };
+            if holds && !self.is_mutated(file, symbol) {
+                out.insert(symbol, v);
+            }
+        }
+        out
+    }
+
+    /// Whether the code of an entry point of generic mode reaches the
+    /// database, its parameters bound by their declared types.
+    fn generic_reaches_db(
+        &mut self,
+        f: &Rc<Func<'a>>,
+        typed: &HashMap<SymbolId, Value<'a>>,
+    ) -> bool {
+        if typed.is_empty() {
+            self.func_reaches_db(f)
+        } else {
+            self.counted_calls(f.key()).is_some() || self.scan_func_with(f, false, typed.clone())
+        }
+    }
+
+    /// A function of generic mode (exported, a member of an exported
+    /// object, a function field of an exported class) as an entry point,
+    /// when its code reaches the database.
+    #[allow(clippy::too_many_arguments)]
+    fn generic_entry(
+        &mut self,
+        file: FileId,
+        home: Option<ClassRef<'a>>,
+        this: Value<'a>,
         kind: FuncKind<'a>,
+        id: String,
+        start: u32,
         trigger: Trigger,
     ) -> Option<ir::Process> {
-        let f = Rc::new(Func {
-            file,
-            kind,
-            this: Value::Unknown,
-            lexical_via: None,
-            name: Some(name.clone()),
-            home: None,
-            bound: Vec::new(),
-        });
-        if !self.func_reaches_db(&f) {
-            return None;
-        }
         let (params, body, arrow, span) = match kind {
             FuncKind::Function(f) => (&*f.params, f.body.as_deref(), None, f.span),
             FuncKind::Arrow(f) => (&*f.params, None, Some(f), f.span),
         };
+        let typed = self.typed_params(file, params);
+        let f = Rc::new(Func {
+            file,
+            kind,
+            this: this.clone(),
+            lexical_via: None,
+            name: None,
+            home,
+            bound: Vec::new(),
+        });
+        if !self.generic_reaches_db(&f, &typed) {
+            return None;
+        }
         let entry = Entry {
             file,
-            home: None,
-            this: Value::Unknown,
+            home,
+            this,
             params,
             body,
             arrow,
             func: f.key(),
             span,
-            start: span.start,
+            start,
+            typed,
         };
-        Some(self.run_entry(&entry, name, trigger, &|_, _| None, &|_| None))
+        Some(self.run_entry(&entry, id, trigger, &|_, _| None, &|_| None))
     }
 
     fn run_entry(
@@ -1178,7 +1363,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             for id in param.pattern.get_binding_identifiers() {
                 let pname = id.name.as_str().to_owned();
                 if let Some(symbol) = id.symbol_id.get() {
-                    let v = if self.is_mutated(entry.file, symbol) {
+                    let v = if let Some(v) = entry.typed.get(&symbol) {
+                        v.clone()
+                    } else if self.is_mutated(entry.file, symbol) {
                         Value::Unknown
                     } else {
                         Value::Name(Name::param(&pname))

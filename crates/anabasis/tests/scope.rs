@@ -284,6 +284,7 @@ fn no_scope_or_an_empty_one_changes_nothing() {
             Pattern::Trigger(TriggerKind::Http),
             Pattern::Trigger(TriggerKind::Message),
             Pattern::Trigger(TriggerKind::Cron),
+            Pattern::Trigger(TriggerKind::Exported),
         ],
         exclude: vec![],
     };

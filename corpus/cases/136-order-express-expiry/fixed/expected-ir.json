@@ -31,12 +31,18 @@
         "SHIPPED",
         "CANCELLED"
       ],
-      "generated": [
-        "id"
-      ]
+      "generated": []
     }
   ],
   "processes": [
+    {
+      "id": "buildServices",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/container.ts:14:8",
+      "body": []
+    },
     {
       "id": "OrderRepository.create",
       "trigger": {
@@ -159,6 +165,44 @@
           "to": "unknown",
           "on_no_match": "throw",
           "at": "src/repositories/order.repository.ts:58:12"
+        }
+      ]
+    },
+    {
+      "id": "orderRoutes",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/routes/orders.ts:4:8",
+      "body": [
+        {
+          "op": "havoc",
+          "entity": "Order",
+          "at": "src/routes/orders.ts:7:3"
+        },
+        {
+          "op": "havoc",
+          "entity": "Order",
+          "at": "src/routes/orders.ts:15:3"
+        },
+        {
+          "op": "havoc",
+          "entity": "Order",
+          "at": "src/routes/orders.ts:19:3"
+        }
+      ]
+    },
+    {
+      "id": "webhookRoutes",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/routes/webhooks.ts:4:8",
+      "body": [
+        {
+          "op": "havoc",
+          "entity": "Order",
+          "at": "src/routes/webhooks.ts:7:3"
         }
       ]
     },
@@ -310,13 +354,71 @@
           ]
         }
       ]
+    },
+    {
+      "id": "startExpiryWorker",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/worker.ts:4:8",
+      "body": [
+        {
+          "op": "havoc",
+          "entity": "Order",
+          "at": "src/worker.ts:5:17"
+        }
+      ]
     }
   ],
   "transition_tables": [],
   "uncovered": [
     {
+      "at": "src/main.ts:6:1",
+      "why": "module-level code reaches the database when the module loads: not in the model"
+    },
+    {
       "at": "src/repositories/order.repository.ts:58:12",
       "why": "a Order status the extractor cannot evaluate: modeled as any status"
+    },
+    {
+      "at": "src/routes/orders.ts:7:3",
+      "why": "database work whose promise is not awaited where it starts: when it runs relative to what follows is not modeled, so anything may happen to tracked rows here"
+    },
+    {
+      "at": "src/routes/orders.ts:7:3",
+      "why": "passes database access to `router.post`, which the extractor cannot follow: anything may happen to tracked rows here"
+    },
+    {
+      "at": "src/routes/orders.ts:15:3",
+      "why": "database work whose promise is not awaited where it starts: when it runs relative to what follows is not modeled, so anything may happen to tracked rows here"
+    },
+    {
+      "at": "src/routes/orders.ts:15:3",
+      "why": "passes database access to `router.get`, which the extractor cannot follow: anything may happen to tracked rows here"
+    },
+    {
+      "at": "src/routes/orders.ts:19:3",
+      "why": "database work whose promise is not awaited where it starts: when it runs relative to what follows is not modeled, so anything may happen to tracked rows here"
+    },
+    {
+      "at": "src/routes/orders.ts:19:3",
+      "why": "passes database access to `router.post`, which the extractor cannot follow: anything may happen to tracked rows here"
+    },
+    {
+      "at": "src/routes/webhooks.ts:7:3",
+      "why": "database work whose promise is not awaited where it starts: when it runs relative to what follows is not modeled, so anything may happen to tracked rows here"
+    },
+    {
+      "at": "src/routes/webhooks.ts:7:3",
+      "why": "passes database access to `router.post`, which the extractor cannot follow: anything may happen to tracked rows here"
+    },
+    {
+      "at": "src/worker.ts:5:17",
+      "why": "database work whose promise is not awaited where it starts: when it runs relative to what follows is not modeled, so anything may happen to tracked rows here"
+    },
+    {
+      "at": "src/worker.ts:5:17",
+      "why": "passes database access to `setInterval`, which the extractor cannot follow: anything may happen to tracked rows here"
     }
   ]
 }

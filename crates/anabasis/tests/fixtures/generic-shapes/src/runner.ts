@@ -28,7 +28,7 @@ class Internal {
   }
 }
 
-export function makeInternal() {
+export function makeInternal() { // entry: makeInternal
   return new Internal();
 }
 
@@ -39,11 +39,11 @@ export abstract class Template {
 }
 
 export class Sweeper {
-  static async sweep(id: string) { // entry: Sweeper.sweep@src/runner.ts:42:3
+  static async sweep(id: string) { // entry: Sweeper.sweep
     await prisma.job.updateMany({ where: { id, status: 'RUNNING' }, data: { status: 'QUEUED' } });
   }
 
-  async sweep(id: string) { // entry: Sweeper.sweep@src/runner.ts:46:3
+  async sweep(id: string) { // entry: Sweeper.sweep
     await prisma.job.updateMany({ where: { id, status: 'RUNNING' }, data: { status: 'DONE' } });
   }
 }
