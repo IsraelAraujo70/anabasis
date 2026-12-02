@@ -1,0 +1,27 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+#
+# `OrdersRepo.save` writes a domain object back with `const { id, lines,
+# ...rest } = order` and `update(id, { ...rest })`. Before #122 the rest was
+# an object nobody could see into: the save could set any status and write
+# the order's lines and, through them, any order (havoc), a false alarm. The
+# rest is the mapped order without its key and its one relation, so the save
+# writes the status the service put in it and nothing related.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

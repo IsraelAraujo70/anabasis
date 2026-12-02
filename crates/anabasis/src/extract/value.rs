@@ -239,14 +239,43 @@ pub enum TPart<'a> {
 pub struct Obj<'a> {
     pub props: Vec<(String, Value<'a>)>,
     pub opaque: bool,
+    /// Keys an opaque object surely lacks, whatever its unknown part holds:
+    /// the rest of a destructuring (`const { lines, ...rest } = order`) has
+    /// every key of its source but the ones the pattern took (#122).
+    pub absent: Vec<String>,
 }
 
 impl<'a> Obj<'a> {
     pub fn get(&self, key: &str) -> Value<'a> {
         match self.props.iter().rev().find(|(k, _)| k == key) {
             Some((_, v)) => v.clone(),
-            None if self.opaque => Value::Unknown,
+            None if self.opaque && !self.absent.iter().any(|a| a == key) => Value::Unknown,
             None => Value::Undefined,
+        }
+    }
+
+    /// What `const { <taken>, ...rest } = <this object>` leaves in `rest`.
+    pub fn without(&self, taken: &[String]) -> Obj<'a> {
+        let mut absent = Vec::new();
+        if self.opaque {
+            absent.extend(self.absent.iter().cloned());
+            absent.extend(
+                taken
+                    .iter()
+                    .filter(|t| !absent.contains(t))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+        }
+        Obj {
+            props: self
+                .props
+                .iter()
+                .filter(|(k, _)| !taken.contains(k))
+                .cloned()
+                .collect(),
+            opaque: self.opaque,
+            absent,
         }
     }
 

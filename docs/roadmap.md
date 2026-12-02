@@ -483,6 +483,38 @@ neutral domain.
     buggy twin; case 98 the same three at the after-commit hook's VOIDED
     write; every promise holds in both fixed twins, on everystate and TLC.
     Both scenarios reproduce the bug on Postgres and conform (M5).
+- Two adapter shapes that kept a correctly guarded write of a real pair from
+  being seen as guarded (#121, #122). Status: done, in review; no new IR
+  shape, so no IR bump:
+  - The ambient wrapper's store as a static field of a helper class, joined
+    through a static helper and re-exported by a barrel file (#121, case
+    `121-booking-static-tx-store`): `TxContext.storage` counts as a module
+    constant once the class has no parent and no decorator, holds only that
+    field, helpers returning its `getStore()` and an empty constructor, and
+    every reference to the class in the project (followed through `export
+    *` and `export { } from`) is `.storage.getStore()`, the wrapper's own
+    `.storage.run` or a helper call. Another static method, a subclass, a
+    write of the field, an async helper and a namespace import stay havoc
+    (`tests/unrecognized.rs`).
+  - `const { id, lines, ...rest } = order; update(id, { ...rest })` (#122,
+    case `122-order-domain-save`): the rest of a known object is that object
+    without the keys the pattern took, and the rest of anything else is an
+    opaque object that surely lacks them. A `data` that lacks a relation
+    field writes nothing through it; a relation left in the spread is still
+    a nested write (`havoc`), and so is any `data` that lacks none
+    (`tests/unrecognized.rs`). The rest is a copy of the top level, so it no
+    longer makes its source escape: it is checked one level down like the
+    other names of the pattern (`fixtures/escape`).
+  - Case 121 gives `terminal-is-final`, `transition-is-guarded` and
+    `no-stale-transition` violated at the status write in the buggy twin
+    (the read is before `runTransaction`), case 122 the same three at the
+    repository's save (no lock); every promise holds in both fixed twins, on
+    everystate and TLC. Both scenarios reproduce the bug on Postgres and
+    conform (M5).
+  - Left out: a nested create of rows the extractor cannot see into
+    (`lines: { create: lines }`) is still havoc (#127); a CommonJS
+    `require()` of the store's module is not seen, as on main for a
+    module-constant store.
 
 Done when: every issue of the milestone is closed, the corpus stays at zero
 false alarms, and everystate and TLC agree on every model.

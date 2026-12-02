@@ -238,7 +238,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     self.bind_pattern(&prop.value, sub);
                 }
                 if let Some(rest) = &p.rest {
-                    self.bind_pattern(&rest.argument, Value::Unknown);
+                    // The rest lacks every key the pattern took, whatever
+                    // else its source holds (`undefined` and `null` throw).
+                    let taken: Option<Vec<String>> = p
+                        .properties
+                        .iter()
+                        .map(|prop| key_name(&prop.key))
+                        .collect();
+                    let rest_value = match (&value, taken) {
+                        (Value::Undefined | Value::Null, _) | (_, None) => Value::Unknown,
+                        (Value::Object(o), Some(taken)) => {
+                            Value::Object(Rc::new(o.without(&taken)))
+                        }
+                        (_, Some(taken)) => Value::Object(Rc::new(Obj {
+                            opaque: true,
+                            absent: taken,
+                            ..Obj::default()
+                        })),
+                    };
+                    self.bind_pattern(&rest.argument, rest_value);
                 }
             }
             BindingPattern::ArrayPattern(p) => {
@@ -999,18 +1017,34 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         None => {
                             obj.props.clear();
                             obj.opaque = true;
+                            obj.absent.clear();
                         }
                     }
                 }
                 ObjectPropertyKind::SpreadProperty(s) => match self.eval(&s.argument) {
                     Value::Object(inner) => {
                         if inner.opaque {
+                            // A key stays surely absent when every unknown
+                            // part spread so far lacks it.
+                            let absent = if obj.opaque {
+                                obj.absent
+                                    .iter()
+                                    .filter(|k| inner.absent.contains(k))
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                inner.absent.clone()
+                            };
                             self.overridable(&mut obj);
+                            obj.absent = absent;
                         }
                         obj.props.extend(inner.props.iter().cloned());
                     }
                     Value::Undefined | Value::Null => {}
-                    _ => self.overridable(&mut obj),
+                    _ => {
+                        self.overridable(&mut obj);
+                        obj.absent.clear();
+                    }
                 },
                 ObjectPropertyKind::MethodProperty(m) => match (key_name(&m.key), m.kind) {
                     (Some(key), ObjectMethodKind::Method) => {
@@ -1022,6 +1056,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     _ => {
                         obj.props.clear();
                         obj.opaque = true;
+                        obj.absent.clear();
                     }
                 },
             }
@@ -2343,6 +2378,27 @@ impl<'p, 'a> Extractor<'p, 'a> {
         symbol: SymbolId,
         depth: u32,
     ) -> Option<(FileId, SymbolId)> {
+        self.declaration_in(file, symbol, depth, false)
+    }
+
+    /// `declaration`, following `export * from` re-exports too (a barrel
+    /// file): the name is the one binding exactly one of them provides.
+    fn declaration_through_barrels(
+        &self,
+        file: FileId,
+        id: &IdentifierReference<'a>,
+    ) -> Option<(FileId, SymbolId)> {
+        let symbol = self.symbol_of(file, id)?;
+        self.declaration_in(file, symbol, 0, true)
+    }
+
+    fn declaration_in(
+        &self,
+        file: FileId,
+        symbol: SymbolId,
+        depth: u32,
+        stars: bool,
+    ) -> Option<(FileId, SymbolId)> {
         if depth > 16 {
             return None;
         }
@@ -2355,7 +2411,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             ImportName::Default => "default".into(),
             ImportName::Namespace => return None,
         };
-        self.exported_declaration(target, &name, depth + 1)
+        self.exported_declaration(target, &name, depth + 1, stars)
     }
 
     fn exported_declaration(
@@ -2363,22 +2419,59 @@ impl<'p, 'a> Extractor<'p, 'a> {
         file: FileId,
         name: &str,
         depth: u32,
+        stars: bool,
     ) -> Option<(FileId, SymbolId)> {
         if depth > 16 {
             return None;
         }
-        match self.p.files[file].exports.get(name)? {
-            Export::Local(symbol) => self.declaration_of(file, *symbol, depth + 1),
-            Export::From { specifier, name } => {
+        match self.p.files[file].exports.get(name) {
+            Some(Export::Local(symbol)) => self.declaration_in(file, *symbol, depth + 1, stars),
+            Some(Export::From { specifier, name }) => {
                 let target = self.p.resolve(file, specifier)?;
                 let name = match name {
                     ImportName::Named(n) => n.clone(),
                     ImportName::Default => "default".into(),
                     ImportName::Namespace => return None,
                 };
-                self.exported_declaration(target, &name, depth + 1)
+                self.exported_declaration(target, &name, depth + 1, stars)
             }
+            // Through `export *`: every star the file has must resolve, and
+            // each either surely lacks the name or gives one binding for
+            // it; one that cannot be followed (a package, a namespace, an
+            // `export ... from` a package) may be what the name is, so
+            // nothing is (review round 2).
+            None if stars && name != "default" => {
+                let mut found: Vec<(FileId, SymbolId)> = Vec::new();
+                for specifier in &self.p.files[file].star_exports {
+                    let target = self.p.resolve(file, specifier)?;
+                    if self.surely_lacks(target, name, depth + 1) {
+                        continue;
+                    }
+                    let d = self.exported_declaration(target, name, depth + 1, stars)?;
+                    if !found.contains(&d) {
+                        found.push(d);
+                    }
+                }
+                match found.as_slice() {
+                    [one] => Some(*one),
+                    _ => None,
+                }
+            }
+            None => None,
         }
+    }
+
+    /// Whether module `file` exports no `name`: not itself, and through
+    /// none of its `export *` (each resolving to a project file).
+    fn surely_lacks(&self, file: FileId, name: &str, depth: u32) -> bool {
+        let source = &self.p.files[file];
+        depth <= 16
+            && !source.exports.contains_key(name)
+            && source.star_exports.iter().all(|s| {
+                self.p
+                    .resolve(file, s)
+                    .is_some_and(|t| self.surely_lacks(t, name, depth + 1))
+            })
     }
 
     /// Whether a class is the data-access client or extends it.
@@ -2666,8 +2759,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             if prop == "getStore"
                 && call.arguments.is_empty()
-                && let Expression::Identifier(id) = strip_parens(member.object())
-                && let Some(context) = self.ambient_context(id)
+                && let Some(context) = self.ambient_context(member.object())
             {
                 return context;
             }
@@ -3140,9 +3232,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// Whether `func` is an ambient wrapper in a shape modeled
     /// (`ambient_shape`), with its `work` parameter never reassigned and every
-    /// `<store>` receiver one constant `new AsyncLocalStorage()` (the store
-    /// the ambient clients read, which `anabasis.toml` vouches for). The
-    /// store gives what `getStore()` returns inside the transaction.
+    /// `<store>` receiver one `new AsyncLocalStorage()` kept as a constant
+    /// (the store the ambient clients read, which `anabasis.toml` vouches
+    /// for): a module constant, or the static field of a helper class
+    /// (`StoreRef`). The store gives what `getStore()` returns inside the
+    /// transaction.
     fn ambient_shape_ok(&mut self, func: &Rc<Func<'a>>, work_at: usize) -> Option<AmbientStore> {
         let shape = ambient_shape(func, work_at, self.p.data)?;
         let file = func.file;
@@ -3164,24 +3258,34 @@ impl<'p, 'a> Extractor<'p, 'a> {
         {
             return None;
         }
-        // One store, declared once (here or in a module this file imports)
-        // and never reassigned, read only by `getStore()` and entered only
-        // by this shape's `run`, wherever it is imported: no other code (an
-        // interceptor, another wrapper) can put a transaction in it, or
-        // anything else.
-        let decls: Vec<Option<(FileId, SymbolId)>> = shape
+        // One store, declared once (here or in a module this file imports,
+        // maybe through a barrel) and never reassigned, read only by
+        // `getStore()` and entered only by this shape's `run`, wherever it
+        // is imported: no other code (an interceptor, another wrapper) can
+        // put a transaction in it, or anything else.
+        let decls: Vec<Option<StoreRef>> = shape
             .stores
             .iter()
-            .map(|id| self.declaration(file, id))
+            .map(|s| self.store_ref(file, *s))
             .collect();
-        let Some(Some(store)) = decls.first().copied() else {
+        let Some(Some(store)) = decls.first().cloned() else {
             return None;
         };
-        if decls.iter().any(|d| *d != Some(store)) || self.is_mutated(store.0, store.1) {
+        if decls.iter().any(|d| d.as_ref() != Some(&store))
+            || self.is_mutated(store.owner.0, store.owner.1)
+            || !self.store_decl_ok(&store)
+        {
             return None;
         }
-        let run_at = shape.stores.last()?.span;
-        let references = self.module_references(store.0, store.1)?;
+        let context_ok =
+            |sem: &oxc_semantic::Semantic<'_>, call| match (&shape.client_key, &shape.queue) {
+                (Some(client), Some(queue)) => context_use_ok(sem, call, client, &queue.key, 0),
+                _ => true,
+            };
+        let run_at = shape.stores.last()?.id().span;
+        let owner = store.owner;
+        let class_span = class_decl(&self.p.files[owner.0].semantic, owner.1).map(|c| c.span);
+        let references = self.module_references(owner.0, owner.1)?;
         for (at, node) in references {
             let semantic = &self.p.files[at].semantic;
             let nodes = semantic.nodes();
@@ -3190,25 +3294,59 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let oxc_ast::AstKind::StaticMemberExpression(m) = nodes.kind(member) else {
                 return None;
             };
-            let oxc_ast::AstKind::CallExpression(c) = nodes.parent_kind(member) else {
-                return None;
-            };
-            if c.callee.span() != m.span {
+            if m.object.span() != id_span {
                 return None;
             }
-            let allowed = match m.property.name.as_str() {
+            // The `<store>.<method>` member: the constant's, or the class
+            // field's (`<class>.<field>.<method>`); else a helper call.
+            let store_member = match &store.field {
+                None => member,
+                Some(field) if m.property.name == field.as_str() => {
+                    let outer = nodes.parent_id(member);
+                    match nodes.kind(outer) {
+                        oxc_ast::AstKind::StaticMemberExpression(o)
+                            if o.object.span() == m.span =>
+                        {
+                            outer
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(field) => {
+                    // `<class>.<helper>()`: the store's `getStore()`.
+                    let call = nodes.parent_id(member);
+                    let oxc_ast::AstKind::CallExpression(c) = nodes.kind(call) else {
+                        return None;
+                    };
+                    if c.callee.span() != m.span
+                        || !c.arguments.is_empty()
+                        || self.store_helper(owner, &m.property.name).as_ref() != Some(field)
+                        || !context_ok(semantic, call)
+                    {
+                        return None;
+                    }
+                    continue;
+                }
+            };
+            let oxc_ast::AstKind::StaticMemberExpression(sm) = nodes.kind(store_member) else {
+                return None;
+            };
+            let call = nodes.parent_id(store_member);
+            let oxc_ast::AstKind::CallExpression(c) = nodes.kind(call) else {
+                return None;
+            };
+            if c.callee.span() != sm.span {
+                return None;
+            }
+            let allowed = match sm.property.name.as_str() {
+                // Inside the class, a helper's own `return
+                // <class>.<field>.getStore()` (`store_decl_ok` leaves no other
+                // code there): its value is checked where the helper is called.
                 "getStore" => {
                     c.arguments.is_empty()
-                        && match (&shape.client_key, &shape.queue) {
-                            (Some(client), Some(queue)) => context_use_ok(
-                                semantic,
-                                nodes.parent_id(member),
-                                client,
-                                &queue.key,
-                                0,
-                            ),
-                            _ => true,
-                        }
+                        && ((at == owner.0
+                            && class_span.is_some_and(|s| s.contains_inclusive(c.span)))
+                            || context_ok(semantic, call))
                 }
                 "run" => at == file && id_span == run_at,
                 _ => false,
@@ -3217,26 +3355,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 return None;
             }
         }
-        let decl_semantic = &self.p.files[store.0].semantic;
-        let oxc_ast::AstKind::VariableDeclarator(d) =
-            decl_semantic.symbol_declaration(store.1).kind()
-        else {
-            return None;
-        };
-        let Some(Expression::NewExpression(n)) = d.init.as_ref().map(strip_parens) else {
-            return None;
-        };
-        let Expression::Identifier(c) = strip_parens(&n.callee) else {
-            return None;
-        };
-        let import = self
-            .symbol_of(store.0, c)
-            .and_then(|s| self.p.files[store.0].imports.get(&s))?;
-        (matches!(
-            import.specifier.as_str(),
-            "node:async_hooks" | "async_hooks"
-        ) && import.name == ImportName::Named("AsyncLocalStorage".into()))
-        .then(|| AmbientStore {
+        Some(AmbientStore {
             store,
             joins: shape.joins,
             client_key: shape.client_key,
@@ -3244,9 +3363,116 @@ impl<'p, 'a> Extractor<'p, 'a> {
         })
     }
 
-    /// Every reference to the module binding `symbol` of `file`, in it and
-    /// through every import of it; `None` when some may escape this list (a
-    /// namespace import, a re-export, a load by `import()`, a direct `eval`).
+    /// The store a receiver of the wrapper's body names.
+    fn store_ref(&self, file: FileId, receiver: StoreExpr<'_, 'a>) -> Option<StoreRef> {
+        let owner = self.declaration_through_barrels(file, receiver.id())?;
+        let field = match receiver {
+            StoreExpr::Const(_) => None,
+            StoreExpr::Field(_, field) => Some(field.to_owned()),
+            StoreExpr::Helper(_, helper) => Some(self.store_helper(owner, helper)?),
+        };
+        Some(StoreRef { owner, field })
+    }
+
+    /// The field whose `getStore()` the static method `name` of the class
+    /// `owner` returns, when that is all it does.
+    fn store_helper(&self, owner: (FileId, SymbolId), name: &str) -> Option<String> {
+        let semantic = &self.p.files[owner.0].semantic;
+        class_decl(semantic, owner.1)?
+            .body
+            .body
+            .iter()
+            .find_map(|e| match e {
+                ClassElement::MethodDefinition(m) if m.key.is_specific_static_name(name) => {
+                    helper_field(m, semantic, owner.1)
+                }
+                _ => None,
+            })
+    }
+
+    /// Whether a store is declared as `new AsyncLocalStorage()` (from
+    /// `node:async_hooks`) and nothing else can reach it: a module binding,
+    /// or the static field of a helper class with no decorator and no
+    /// parent, whose other members are only helpers returning the field's
+    /// `getStore()` (and an empty constructor).
+    fn store_decl_ok(&self, store: &StoreRef) -> bool {
+        let (file, symbol) = store.owner;
+        let semantic = &self.p.files[file].semantic;
+        // A second declaration of the name (a merged `namespace`) may add
+        // or replace members the first one does not show.
+        if semantic.scoping().symbol_redeclarations(symbol).len() > 1 {
+            return false;
+        }
+        let Some(field) = &store.field else {
+            return matches!(semantic.symbol_declaration(symbol).kind(),
+                oxc_ast::AstKind::VariableDeclarator(d) if self.is_new_store(file, d.init.as_ref()));
+        };
+        let Some(class) = class_decl(semantic, symbol) else {
+            return false;
+        };
+        if !class.decorators.is_empty() || class.heritage.is_some() {
+            return false;
+        }
+        let mut fields = 0;
+        for element in &class.body.body {
+            let ok = match element {
+                ClassElement::PropertyDefinition(p) => {
+                    fields += 1;
+                    p.r#static
+                        && !p.declare
+                        && p.decorators.is_empty()
+                        && p.key.is_specific_static_name(field)
+                        && self.is_new_store(file, p.value.as_ref())
+                }
+                ClassElement::MethodDefinition(m)
+                    if m.kind == MethodDefinitionKind::Constructor =>
+                {
+                    m.value.params.items.is_empty()
+                        && m.value.params.rest.is_none()
+                        && m.decorators.is_empty()
+                        && m.value
+                            .body
+                            .as_ref()
+                            .is_some_and(|b| b.statements.is_empty())
+                }
+                ClassElement::MethodDefinition(m) => {
+                    helper_field(m, semantic, symbol).as_ref() == Some(field)
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        fields == 1
+    }
+
+    /// `new AsyncLocalStorage()`, imported from `node:async_hooks`.
+    fn is_new_store(&self, file: FileId, init: Option<&Expression<'a>>) -> bool {
+        let Some(Expression::NewExpression(n)) = init.map(strip_parens) else {
+            return false;
+        };
+        // `new AsyncLocalStorage({ defaultValue })` is never empty.
+        let Expression::Identifier(c) = strip_parens(&n.callee) else {
+            return false;
+        };
+        if !n.arguments.is_empty() {
+            return false;
+        }
+        self.symbol_of(file, c)
+            .and_then(|s| self.p.files[file].imports.get(&s))
+            .is_some_and(|import| {
+                matches!(
+                    import.specifier.as_str(),
+                    "node:async_hooks" | "async_hooks"
+                ) && import.name == ImportName::Named("AsyncLocalStorage".into())
+            })
+    }
+
+    /// Every value reference to the module binding `symbol` of `file`, in it
+    /// and through every import of it, re-exports (barrel files) followed;
+    /// `None` when some may escape this list (a namespace import or
+    /// re-export, a load by `import()`, a direct `eval`).
     fn module_references(
         &self,
         file: FileId,
@@ -3258,45 +3484,69 @@ impl<'p, 'a> Extractor<'p, 'a> {
         {
             return None;
         }
+        // A type reference is gone at run time.
         let refs = |at: FileId, s: SymbolId| {
             self.p.files[at]
                 .semantic
                 .scoping()
                 .get_resolved_references(s)
+                .filter(|r| r.is_value())
                 .map(move |r| (at, r.node_id()))
                 .collect::<Vec<_>>()
         };
         let mut out = refs(file, symbol);
-        let names: Vec<&String> = self.p.files[file]
+        // Each module that exports the binding, and under which name.
+        let mut exported: Vec<(FileId, String)> = self.p.files[file]
             .exports
             .iter()
             .filter(|(_, e)| matches!(e, Export::Local(s) if *s == symbol))
-            .map(|(n, _)| n)
+            .map(|(n, _)| (file, n.clone()))
             .collect();
-        if names.is_empty() {
-            return Some(out);
-        }
-        for (other, source) in self.p.files.iter().enumerate() {
-            let reexported = source.exports.values().any(|e| {
-                matches!(e, Export::From { specifier, .. } if self.p.resolve(other, specifier) == Some(file))
-            }) || source
-                .star_exports
-                .iter()
-                .any(|s| self.p.resolve(other, s) == Some(file));
-            if reexported {
+        let mut next = 0;
+        while let Some((from, name)) = exported.get(next).cloned() {
+            next += 1;
+            if exported.len() > 64 || (from != file && super::escape::loads_unseen(self.p, from)) {
                 return None;
             }
-            for (local, import) in &source.imports {
-                if self.p.resolve(other, &import.specifier) != Some(file) {
-                    continue;
+            for (other, source) in self.p.files.iter().enumerate() {
+                let mut found = Vec::new();
+                for (as_name, e) in &source.exports {
+                    if let Export::From { specifier, name: n } = e
+                        && self.p.resolve(other, specifier) == Some(from)
+                    {
+                        match n {
+                            ImportName::Namespace => return None,
+                            ImportName::Named(n) if *n == name => found.push(as_name.clone()),
+                            ImportName::Default if name == "default" => found.push(as_name.clone()),
+                            _ => {}
+                        }
+                    }
                 }
-                let imported = match &import.name {
-                    ImportName::Named(n) => n.as_str(),
-                    ImportName::Default => "default",
-                    ImportName::Namespace => return None,
-                };
-                if names.iter().any(|n| n.as_str() == imported) {
-                    out.extend(refs(other, *local));
+                if name != "default"
+                    && source
+                        .star_exports
+                        .iter()
+                        .any(|s| self.p.resolve(other, s) == Some(from))
+                {
+                    found.push(name.clone());
+                }
+                for n in found {
+                    if !exported.contains(&(other, n.clone())) {
+                        exported.push((other, n));
+                    }
+                }
+                for (local, import) in &source.imports {
+                    if self.p.resolve(other, &import.specifier) != Some(from) {
+                        continue;
+                    }
+                    let imported = match &import.name {
+                        ImportName::Named(n) => n.as_str(),
+                        ImportName::Default => "default",
+                        ImportName::Namespace => return None,
+                    };
+                    if imported == name {
+                        out.extend(refs(other, *local));
+                    }
                 }
             }
         }
@@ -3305,10 +3555,35 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// What `<store>.getStore()` returns here: inside the ambient
     /// transaction whose wrapper keeps its context in `<store>`, that
-    /// context; `None` elsewhere (an unknown call, as before).
-    fn ambient_context(&self, id: &IdentifierReference<'a>) -> Option<Value<'a>> {
+    /// context; `None` elsewhere (an unknown call, as before). `<store>` is
+    /// the module constant, or `<class>.<field>` (`this.<field>` in the
+    /// class's static helper).
+    fn ambient_context(&self, receiver: &Expression<'a>) -> Option<Value<'a>> {
         let (store, tx) = self.ambient_ctx.as_ref()?;
-        if self.declaration(self.file(), id) != Some(store.store) {
+        let here = match strip_parens(receiver) {
+            Expression::Identifier(id) => StoreRef {
+                owner: self.declaration_through_barrels(self.file(), id)?,
+                field: None,
+            },
+            Expression::StaticMemberExpression(m) => {
+                let owner = match strip_parens(&m.object) {
+                    Expression::Identifier(id) => {
+                        self.declaration_through_barrels(self.file(), id)?
+                    }
+                    Expression::ThisExpression(_) => match &self.frame().this {
+                        Value::Class(c) => (c.file, c.class.id.as_ref()?.symbol_id.get()?),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                StoreRef {
+                    owner,
+                    field: Some(m.property.name.as_str().to_owned()),
+                }
+            }
+            _ => return None,
+        };
+        if here != store.store {
             return None;
         }
         // With a queue, every use of the context in the project is one the
@@ -4274,7 +4549,7 @@ pub(crate) fn lower_first(name: &str) -> String {
 struct Shape<'b, 'a> {
     work: Option<SymbolId>,
     joins: bool,
-    stores: Vec<&'b IdentifierReference<'a>>,
+    stores: Vec<StoreExpr<'b, 'a>>,
     client_key: Option<String>,
     queue: Option<Queue>,
     result: Option<SymbolId>,
@@ -4286,13 +4561,100 @@ struct Queue {
     key: String,
 }
 
+/// Where an ambient wrapper's async-local store is declared: a module
+/// binding (`const store = new AsyncLocalStorage()`), or the static `field`
+/// of a helper class (`class TxContext { static readonly storage = new
+/// AsyncLocalStorage(); }`), which is a module constant under a longer name
+/// once nothing else in the class can reach it (#121).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct StoreRef {
+    /// The binding: the store's, or the class's.
+    owner: (FileId, SymbolId),
+    field: Option<String>,
+}
+
+/// A receiver an ambient wrapper's body reaches its store through: the
+/// store's binding (`store.run`), a static field of a helper class
+/// (`TxContext.storage.run`), or, as a join's test, a static helper of that
+/// class returning the field's `getStore()` (`TxContext.current()`).
+#[derive(Clone, Copy)]
+enum StoreExpr<'b, 'a> {
+    Const(&'b IdentifierReference<'a>),
+    Field(&'b IdentifierReference<'a>, &'b str),
+    Helper(&'b IdentifierReference<'a>, &'b str),
+}
+
+impl<'b, 'a> StoreExpr<'b, 'a> {
+    /// The binding it starts from.
+    fn id(self) -> &'b IdentifierReference<'a> {
+        match self {
+            StoreExpr::Const(id) | StoreExpr::Field(id, _) | StoreExpr::Helper(id, _) => id,
+        }
+    }
+}
+
+/// The class a module binding declares.
+fn class_decl<'a>(
+    semantic: &oxc_semantic::Semantic<'a>,
+    symbol: SymbolId,
+) -> Option<&'a oxc_ast::ast::Class<'a>> {
+    match semantic.symbol_declaration(symbol).kind() {
+        oxc_ast::AstKind::Class(c) => Some(c),
+        _ => None,
+    }
+}
+
+/// The field of a static helper `static <name>() { return
+/// <this or the class>.<field>.getStore(); }` of the class `class`.
+fn helper_field(
+    m: &oxc_ast::ast::MethodDefinition<'_>,
+    semantic: &oxc_semantic::Semantic<'_>,
+    class: SymbolId,
+) -> Option<String> {
+    // A decorator may replace the method with anything.
+    if !m.r#static
+        || !m.decorators.is_empty()
+        || m.kind != MethodDefinitionKind::Method
+        || m.value.r#async
+        || m.value.generator
+        || !m.value.params.items.is_empty()
+        || m.value.params.rest.is_some()
+    {
+        return None;
+    }
+    let [Statement::ReturnStatement(r)] = m.value.body.as_ref()?.statements.as_slice() else {
+        return None;
+    };
+    let Expression::CallExpression(c) = strip_parens(r.argument.as_ref()?) else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(get) = strip_parens(&c.callee) else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(field) = strip_parens(&get.object) else {
+        return None;
+    };
+    let own = match strip_parens(&field.object) {
+        Expression::ThisExpression(_) => true,
+        Expression::Identifier(id) => {
+            id.reference_id
+                .get()
+                .and_then(|r| semantic.scoping().get_reference(r).symbol_id())
+                == Some(class)
+        }
+        _ => false,
+    };
+    (own && c.arguments.is_empty() && !c.optional && get.property.name == "getStore")
+        .then(|| field.property.name.as_str().to_owned())
+}
+
 /// The async-local store an ambient wrapper keeps its context in, and the
 /// context's shape: the transaction client itself (`client_key` none), or
 /// an object with it under `client_key` and the after-commit queue under
 /// `queue_key`.
 #[derive(Clone)]
 pub(crate) struct AmbientStore {
-    store: (FileId, SymbolId),
+    store: StoreRef,
     /// The body joins an open transaction (`if (<store>.getStore()) return work();`).
     joins: bool,
     client_key: Option<String>,
@@ -4509,12 +4871,12 @@ fn is_call_of(e: &Expression<'_>, work: &str) -> bool {
             && matches!(strip_parens(&c.callee), Expression::Identifier(id) if id.name == work))
 }
 
-/// `<store>.<method>(...)` with `<store>` a plain identifier: the call and
-/// the identifier.
+/// `<store>.<method>(...)` with `<store>` a plain identifier or a static
+/// field of one (`TxContext.storage`): the call and the receiver.
 fn store_call<'b, 'a>(
     e: &'b Expression<'a>,
     method: &str,
-) -> Option<(&'b CallExpression<'a>, &'b IdentifierReference<'a>)> {
+) -> Option<(&'b CallExpression<'a>, StoreExpr<'b, 'a>)> {
     let Expression::CallExpression(c) = unwrap_await(e) else {
         return None;
     };
@@ -4523,7 +4885,11 @@ fn store_call<'b, 'a>(
         return None;
     }
     match strip_parens(member.object()) {
-        Expression::Identifier(id) => Some((c, id)),
+        Expression::Identifier(id) => Some((c, StoreExpr::Const(id))),
+        Expression::StaticMemberExpression(f) => match strip_parens(&f.object) {
+            Expression::Identifier(id) => Some((c, StoreExpr::Field(id, f.property.name.as_str()))),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -4603,12 +4969,26 @@ fn context_use_ok(
     }
 }
 
-/// `if (<store>.getStore()) return work();`: the store.
-fn join_store<'b, 'a>(stmt: &'b Statement<'a>, work: &str) -> Option<&'b IdentifierReference<'a>> {
+/// `if (<store>.getStore()) return work();`, or `if (<class>.<helper>())`
+/// with a static helper of the store's class: the store.
+fn join_store<'b, 'a>(stmt: &'b Statement<'a>, work: &str) -> Option<StoreExpr<'b, 'a>> {
     let Statement::IfStatement(s) = stmt else {
         return None;
     };
-    let (call, store) = store_call(&s.test, "getStore")?;
+    let (call, store) = store_call(&s.test, "getStore").or_else(|| {
+        let Expression::CallExpression(c) = strip_parens(&s.test) else {
+            return None;
+        };
+        let Expression::StaticMemberExpression(m) = strip_parens(&c.callee) else {
+            return None;
+        };
+        match strip_parens(&m.object) {
+            Expression::Identifier(id) => {
+                Some((&**c, StoreExpr::Helper(id, m.property.name.as_str())))
+            }
+            _ => None,
+        }
+    })?;
     let body = match &s.consequent {
         Statement::BlockStatement(b) => match b.body.as_slice() {
             [only] => only,
@@ -4630,7 +5010,7 @@ fn store_transaction<'b, 'a>(
     work: &str,
     queue: Option<&str>,
     data: &dyn crate::adapter::DataAccess,
-) -> Option<(&'b IdentifierReference<'a>, Option<(String, String)>)> {
+) -> Option<(StoreExpr<'b, 'a>, Option<(String, String)>)> {
     let Expression::CallExpression(call) = unwrap_await(e) else {
         return None;
     };

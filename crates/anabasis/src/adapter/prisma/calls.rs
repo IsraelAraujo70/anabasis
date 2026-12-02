@@ -554,6 +554,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Undefined => Rc::new(Obj {
                 props: Vec::new(),
                 opaque: false,
+                absent: Vec::new(),
             }),
             _ => return Value::Unknown,
         };
@@ -614,9 +615,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         Value::Object(Rc::new(Obj {
                             props: vec![(field, total)],
                             opaque: false,
+                            absent: Vec::new(),
                         })),
                     )],
                     opaque: false,
+                    absent: Vec::new(),
                 }))
             }
         }
@@ -1400,7 +1403,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         };
         let literal = match &value {
-            Value::Undefined if matches!(data, Value::Object(o) if o.opaque) => {
+            // The status is surely not there when the rest of a
+            // destructuring took it out (#122).
+            Value::Undefined
+                if matches!(data, Value::Object(o) if o.opaque
+                    && (o.has(&field) || !o.absent.contains(&field))) =>
+            {
                 self.uncover(
                     span,
                     format!(
@@ -1657,7 +1665,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return;
         }
         let obj = match data {
-            Value::Object(o) if !o.opaque => o.clone(),
+            // An opaque object that surely lacks some relation field (the
+            // rest of a domain object without its relations, #122) writes
+            // only through the relation fields it may hold: each is read
+            // as a relation input the extractor cannot see into.
+            Value::Object(o)
+                if !o.opaque || relations.iter().any(|(f, ..)| o.absent.contains(f)) =>
+            {
+                o.clone()
+            }
             Value::Undefined | Value::Null => return,
             _ => {
                 // Opaque data may carry nested writes into any related model.
@@ -1973,6 +1989,7 @@ fn omit_missing<'a>(v: &Value<'a>) -> Value<'a> {
                 .map(|(k, v)| (k.clone(), omit_missing(v)))
                 .collect(),
             opaque: o.opaque,
+            absent: o.absent.clone(),
         })),
         Value::Array(items) => Value::Array(Rc::new(items.iter().map(omit_missing).collect())),
         other => other.clone(),

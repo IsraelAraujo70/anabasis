@@ -1,0 +1,40 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+`cancel` reads and tests the booking before `runTransaction` opens the transaction that locks the row: a check-in commits between the test and the write."""
+[[promises.terminal-is-final.at]]
+file = "src/bookings/bookings.repo.ts"
+line = 23
+snippet = "return this.db.booking.update({ where: { id }, data: { status } });"
+transitions = ["CHECKED_IN -> CANCELLED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "`cancel` takes the row lock after the read it tested, and its write constrains no status."
+[[promises.transition-is-guarded.at]]
+file = "src/bookings/bookings.repo.ts"
+line = 23
+snippet = "return this.db.booking.update({ where: { id }, data: { status } });"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = "The status `cancel` tested can change before its write lands."
+[[promises.no-stale-transition.at]]
+file = "src/bookings/bookings.repo.ts"
+line = 23
+snippet = "return this.db.booking.update({ where: { id }, data: { status } });"
+transitions = ["CHECKED_IN -> CANCELLED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
