@@ -186,12 +186,26 @@ in the spec.
   killed, 35 survived, 10 not covered, 34 not modeled, 0 invalid, 0
   unknown; 82.1% score, 85.5% covered); across all 52 buggy twins: 238
   mutants (140 killed, 0 pre-existing false kills).
+- Versioned mutate report (`"mutate": 1`), score threshold, cheap `--entity`
+  filtering, and per-mutant `tsc` type checking (part of [#165][#165]):
+  promoted `anabasis mutate --format json` to version `1` in
+  [`formats.md`](formats.md#mutate-report) with pinned key paths; added
+  `--min-score` and `[mutate] min_score` (keeping default behavior unchanged
+  when omitted, counting `not_covered` in `score`, and preserving
+  `[check.budget] exit` on no-verdict mutants); skipped building unselected
+  entities in over-budget caches and skipped compiling selected models when
+  an IR-level dependency check proves a mutant cannot affect selected
+  entities (accurately reporting `not_covered` when no excluded entity can
+  read the diff, and preserving `unknown` otherwise); and added opt-in
+  per-mutant `tsc --noEmit` (`--typecheck[=off|auto|on]` / `[mutate]
+  typecheck`) running inside a temporary overlay outside the user's source
+  tree so type-broken mutants become `invalid`.
 - Left open ([#165][#165]): scoring a hand-written `.tla` spec, which
-  needs the extracted model checked against it ([#25][#25]); a type check
-  per mutant (`tsc`); lowering a transaction's isolation level (deferred
-  until the extractor distinguishes stronger levels present in the corpus);
-  versioned report format (`mutate: 1`); a verdict for a mutant whose lock
-  is merely outside a transaction ([#164][#164]).
+  needs the extracted model checked against it ([#25][#25]); lowering a
+  transaction's isolation level (deferred until the extractor distinguishes
+  stronger levels present in the corpus); moving write call names into
+  [the data-access table](data-access-table.md); and a verdict for a mutant
+  whose lock is merely outside a transaction ([#164][#164]).
 - Found by its first run on the corpus, and fixed since: `check` passed a
   write skew when the row that serializes it was touched outside a
   transaction ([#162][#162]), and failed on a mutant of a buggy twin

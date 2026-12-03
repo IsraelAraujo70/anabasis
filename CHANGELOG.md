@@ -7,6 +7,39 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Mutate report v1, score threshold, cheap `--entity` filtering, and per-mutant `tsc` (part of #165)
+
+**Added**
+
+- Score threshold for `anabasis mutate` exit status via `--min-score <PERCENT>`
+  and `[mutate] min_score` in `anabasis.toml` (CLI overrides config; percentage
+  in `[0, 100]`, rejected at boundary with exit `2`). Adds an optional
+  `threshold` object (`min_score` in `[0.0, 1.0]`, `met: true | false | null`)
+  in JSON and a `Threshold:` line in text output; keeps default behavior
+  unchanged when omitted.
+- Opt-in per-mutant TypeScript type checking via `--typecheck[=off|auto|on]`
+  and `[mutate] typecheck` in `anabasis.toml` (default `off`). Discovers
+  `node_modules/.bin/tsc` walking up ancestors (or `tsc` on `PATH`), verifies
+  the unmutated project first, runs `tsc --noEmit` inside a temporary overlay
+  outside the user's source tree (never modifying user files on disk), and
+  classifies type-broken mutants as `invalid`.
+
+**Changed**
+
+- Under `--entity`, `anabasis mutate` no longer builds or budgets unselected
+  entities in its over-budget slice cache, skips compiling selected models when
+  an IR-level dependency check proves a mutant cannot affect any selected
+  entity, and classifies mutants whose IR diff cannot be read by any excluded
+  entity either as `not_covered` (while preserving `unknown` whenever an
+  excluded entity may read the mutated code).
+
+**Formats**
+
+- `mutate`: `0` -> `1`. Promoted `anabasis mutate --format json` to a versioned
+  format in [`docs/formats.md`](docs/formats.md#mutate-report) with pinned key
+  paths (`tests/fixtures/mutate-v1.keys`) and optional top-level `threshold`
+  (`min_score`, `met`).
+
 ### NestJS DI providers and callback arguments (#66)
 
 **Added**

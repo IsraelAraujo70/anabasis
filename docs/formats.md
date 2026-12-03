@@ -15,20 +15,18 @@ format; its value is the format's version.
 | check report | `anabasis check --format json` | `check` | 10 |
 | conform report | `anabasis conform --format json` | `conform` | 1 |
 | watch line | `anabasis watch --format json`, one per check | `watch` | 4 |
+| mutate report | `anabasis mutate --format json` | `mutate` | 1 |
 
 The IR's fields and its history (v0 to v17) are in [`ir.md`](ir.md). A
 watch line holds a check report, which carries its own `check` field.
-`tests/formats.rs` runs the binary and checks each field against this
-table, so a bump that skips the table fails the tests. It also pins each
-format's shape for its version: every key path of real outputs (arrays
-collapsed) in `tests/fixtures/formats/<field>-v<version>.keys`. A field
-added, removed or renamed fails that test until the version goes up and
-the new shape is pinned (`ANABASIS_UPDATE_KEYS=1 cargo test --test
-formats`).
-
-`anabasis mutate --format json` opens with `"mutate": 0`: the format of a
-prototype, which may change without a version and is not in the table
-([`stryker.md`](stryker.md#the-report)).
+`tests/formats.rs` (and `tests/mutate_format.rs` for `mutate`) runs the
+binary and checks each field against this table, so a bump that skips the
+table fails the tests. It also pins each format's shape for its version:
+every key path of real outputs (arrays collapsed) in
+`tests/fixtures/formats/<field>-v<version>.keys` (and
+`tests/fixtures/mutate-v<version>.keys`). A field added, removed or renamed
+fails that test until the version goes up and the new shape is pinned
+(`ANABASIS_UPDATE_KEYS=1 cargo test --test formats --test mutate_format`).
 
 ## When a version goes up
 
@@ -235,3 +233,74 @@ pull request from this repository, the logs of three buggy corpus cases
 caveats) and of `tests/fixtures/sarif-no-create` (a counterexample starting
 with no place in the code). Code scanning annotates a pull request only on
 the lines it changes; elsewhere the alerts are listed under the analysis.
+
+## Mutate report
+
+`anabasis mutate --format json` prints one JSON document opening with
+`"mutate": 1` ([`stryker.md`](stryker.md)). Its shape is pinned in
+`tests/fixtures/mutate-v1.keys` and checked by `tests/mutate_format.rs`.
+
+```json
+{
+  "mutate": 1,
+  "checker": "everystate",
+  "score": {
+    "mutants": 7,
+    "killed": 4,
+    "survived": 3,
+    "not_covered": 0,
+    "not_modeled": 0,
+    "invalid": 0,
+    "unknown": 0,
+    "score": 0.5714285714285714,
+    "covered_score": 0.5714285714285714
+  },
+  "threshold": {
+    "min_score": 0.5,
+    "met": true
+  },
+  "original": {
+    "findings": 0,
+    "too_large": []
+  },
+  "mutants": [
+    {
+      "id": "relax-conditional-update@src/wallets/wallets.service.ts:54:51",
+      "operator": "relax-conditional-update",
+      "at": "src/wallets/wallets.service.ts:54:51",
+      "what": "removes `balance: 0` from the `where` of wallet.updateMany",
+      "status": "killed",
+      "covered_by": ["Wallet", "Wallet: closed-wallet-is-empty"],
+      "killed_by": [
+        {
+          "promise": "promise/closed-wallet-is-empty",
+          "entity": "Wallet",
+          "file": "src/wallets/wallets.service.ts",
+          "function": "WalletsService.close"
+        }
+      ]
+    }
+  ],
+  "notes": []
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `mutate` | integer (`1`) | Format version; always the first field of the document. |
+| `checker` | string | Model checker that ran (`"everystate"`). |
+| `score` | object | Status counts (`mutants`, `killed`, `survived`, `not_covered`, `not_modeled`, `invalid`, `unknown`), `score` (`killed / (killed + survived + not_covered)` in `[0.0, 1.0]` or `null` when denominator is `0`), and `covered_score` (`killed / (killed + survived)` in `[0.0, 1.0]` or `null` when denominator is `0`). |
+| `threshold` | object (optional) | Present only when `--min-score` or `[mutate] min_score` is set. `min_score` is the threshold as a ratio in `[0.0, 1.0]` (same scale as `score.score`); `met` is `true` when `score.score >= min_score`, `false` when below, or `null` when `score.score` is `null`. |
+| `original` | object | Baseline summary of the unmutated project: `findings` (count of pre-existing baseline findings) and `too_large` (slice keys that went over budget on the original). |
+| `mutants` | array | One entry per mutant in file and source order: `id` (`<operator>@<file>:<line>:<column>`), `operator`, `at` (`"<file>:<line>:<column>"`, 1-based line and Unicode code-point column), `what` (free text), `status`, `covered_by` (changed slice keys), `killed_by` (new baseline finding entries; same shape as [`anabasis.baseline.toml`](#the-baseline-of-known-findings) — `promise` and `entity`, plus `file`/`function`/`transition` or `state`/`dead`, never `opaque` or `reason`), and optional `why` (present for no-verdict statuses). |
+| `notes` | array of strings | Run-level notes (`--entity`, `--operator`, over-budget models, `--typecheck=auto` skips, empty mutant set). |
+
+Closed sets whose values bump `mutate` when changed:
+
+- `status`: `"killed"`, `"survived"`, `"not_covered"`, `"not_modeled"`, `"invalid"`, `"unknown"`.
+- `operator`: `"drop-status-guard"`, `"relax-conditional-update"`, `"drop-row-lock"`, `"unwrap-transaction"`, `"drop-status-check"`, `"drop-count-check"`, `"widen-status-list"`, `"change-lock-key"`, `"drop-idempotency-marker"`, `"move-write-after-commit"`.
+
+Exit codes of `anabasis mutate`:
+
+- **Without a threshold** (`threshold` absent): `0` when every mutant was killed (or no mutant was checked); `1` when any mutant `survived` or is `not_covered`; `[check.budget] exit` (default `3`) when any mutant has no verdict (`not_modeled`, `invalid`, `unknown`) and none survived or was uncovered; `2` on an error (invalid flag/config, load/extraction failure, or `--typecheck` setup failure).
+- **With a threshold** (`--min-score` or `[mutate] min_score`, percentage in `[0, 100]`): `1` when there are scored mutants and overall `score` is below the threshold (`not_covered` counts in `score`'s denominator); otherwise `[check.budget] exit` (default `3`) when any mutant has no verdict (`not_modeled`, `invalid`, `unknown`); otherwise `0` (including when no mutant was checked and `threshold.met` is `null`); `2` on an error (including out-of-range or non-finite threshold values).
