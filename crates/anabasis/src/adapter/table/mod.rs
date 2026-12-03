@@ -461,8 +461,23 @@ impl Table {
         })
     }
 
-    fn client_effect(&self, method: &str) -> Option<ClientEffect> {
+    pub(crate) fn client_effect(&self, method: &str) -> Option<ClientEffect> {
         self.client.methods.get(method).copied()
+    }
+
+    /// Whether `key` is a logical filter combinator (`and`, `or`, `negate`).
+    pub(crate) fn is_logical_filter_key(&self, key: &str) -> bool {
+        key == self.filter.and || key == self.filter.or || key == self.filter.negate
+    }
+
+    /// Whether `method` is a bulk model write whose result carries the
+    /// changed-row count (`[results] count`): a `create_many`, or a
+    /// non-throwing, non-unique-where `update`.
+    pub(crate) fn is_count_returning_method(&self, method: &str) -> bool {
+        self.model.get(method).is_some_and(|m| {
+            m.effect == Effect::CreateMany
+                || (m.effect == Effect::Update && !m.throws && !m.unique_where)
+        })
     }
 
     fn reserved(&self, member: &str) -> bool {
@@ -710,7 +725,32 @@ impl TableAccess {
         strip_parens(tag)
             .as_member_expression()
             .and_then(prop_name)
-            .is_some_and(|p| self.table.client_effect(p) == Some(ClientEffect::RawTemplate))
+            .is_some_and(|p| self.is_raw_template_method(p))
+    }
+
+    /// Whether `client.<method>` executes a raw SQL tagged template.
+    pub(crate) fn is_raw_template_method(&self, method: &str) -> bool {
+        self.table.client_effect(method) == Some(ClientEffect::RawTemplate)
+    }
+
+    /// Whether `client.<method>` executes a raw SQL statement passed as text.
+    pub(crate) fn is_raw_text_method(&self, method: &str) -> bool {
+        self.table.client_effect(method) == Some(ClientEffect::RawText)
+    }
+
+    /// If `call` has the shape `<x>.<model_accessor>.<method>(...)` for a
+    /// model in `schema` and a method listed in `[model]`, returns its effect.
+    pub(crate) fn model_call_effect(
+        &self,
+        schema: &Schema,
+        call: &CallExpression<'_>,
+    ) -> Option<Effect> {
+        let member = strip_parens(&call.callee).as_member_expression()?;
+        let method = prop_name(member)?;
+        let effect = self.table.model.get(method)?.effect;
+        let accessor = prop_name(strip_parens(member.object()).as_member_expression()?)?;
+        self.model_accessor(schema, accessor)?;
+        Some(effect)
     }
 
     /// Whether the schema's default `default` (a field's `@default(...)`)
@@ -818,5 +858,48 @@ mod tests {
             "count = { effect = \"count\", throws = true }",
             "can throw",
         );
+    }
+
+    #[test]
+    fn table_accessors_reflect_each_librarys_own_spellings() {
+        let prisma = TableAccess::parse(PRISMA).expect("Prisma's table");
+        let datastore_toml = include_str!("../../../tests/fixtures/data-access/datastore.toml");
+        let datastore = TableAccess::parse(datastore_toml).expect("datastore table");
+
+        for key in ["AND", "OR", "NOT"] {
+            assert!(prisma.table.is_logical_filter_key(key));
+            assert!(!datastore.table.is_logical_filter_key(key));
+        }
+        for key in ["all", "any", "none"] {
+            assert!(datastore.table.is_logical_filter_key(key));
+            assert!(!prisma.table.is_logical_filter_key(key));
+        }
+
+        assert!(prisma.table.is_count_returning_method("updateMany"));
+        assert!(
+            prisma
+                .table
+                .is_count_returning_method("updateManyAndReturn")
+        );
+        assert!(prisma.table.is_count_returning_method("createMany"));
+        assert!(!prisma.table.is_count_returning_method("update"));
+        assert!(!prisma.table.is_count_returning_method("create"));
+        assert!(!prisma.table.is_count_returning_method("changeAll"));
+
+        assert!(datastore.table.is_count_returning_method("changeAll"));
+        assert!(!datastore.table.is_count_returning_method("change"));
+        assert!(!datastore.table.is_count_returning_method("updateMany"));
+
+        assert!(prisma.is_raw_template_method("$queryRaw"));
+        assert!(prisma.is_raw_template_method("$executeRaw"));
+        assert!(prisma.is_raw_text_method("$queryRawUnsafe"));
+        assert!(prisma.is_raw_text_method("$executeRawUnsafe"));
+        assert!(!prisma.is_raw_template_method("exec"));
+
+        assert!(datastore.is_raw_template_method("exec"));
+        assert!(!datastore.is_raw_template_method("$queryRaw"));
+        assert!(!datastore.is_raw_template_method("$executeRaw"));
+        assert!(datastore.opens_transaction("atomically"));
+        assert!(!datastore.opens_transaction("$transaction"));
     }
 }

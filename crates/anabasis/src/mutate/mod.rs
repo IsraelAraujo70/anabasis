@@ -19,6 +19,8 @@ use miette::{Report as Error, miette};
 use oxc_allocator::Allocator;
 use serde::Serialize;
 
+use crate::adapter::prisma;
+use crate::adapter::table::TableAccess;
 use crate::baseline::Entry;
 use crate::ir::Loc;
 
@@ -344,21 +346,38 @@ pub struct Options {
 /// Every mutant of the project at `dir`, in the order of its files, then
 /// of the code.
 pub fn generate(dir: &Path) -> Result<Vec<Mutant>, Error> {
+    generate_with_data(dir, &prisma::PRISMA)
+}
+
+/// [`generate`], interpreting data-access calls with `data` instead of the
+/// default Prisma table.
+pub fn generate_with_data(dir: &Path, data: &'static TableAccess) -> Result<Vec<Mutant>, Error> {
     let allocator = Allocator::default();
-    let project = crate::project::Project::load(&allocator, dir)?;
+    let mut project = crate::project::Project::load(&allocator, dir)?;
+    project.data = data;
     Ok(sites::find(&project))
 }
 
 /// Mutates the project at `dir` and checks its promises on every mutant,
 /// on the built-in checker.
 pub fn mutate_project(dir: &Path, options: &Options) -> Result<Report, Error> {
-    let mut mutants = generate(dir)?;
+    mutate_project_with_data(dir, options, &prisma::PRISMA)
+}
+
+/// [`mutate_project`], interpreting data-access calls with `data` instead of
+/// the default Prisma table.
+pub fn mutate_project_with_data(
+    dir: &Path,
+    options: &Options,
+    data: &'static TableAccess,
+) -> Result<Report, Error> {
+    let mut mutants = generate_with_data(dir, data)?;
     let sites = mutants.len();
     if !options.operators.is_empty() {
         mutants.retain(|m| options.operators.contains(&m.operator));
     }
     let left_out = sites - mutants.len();
-    let mut report = check_mutants(dir, options, mutants)?;
+    let mut report = check_mutants_with_data(dir, options, mutants, data)?;
     if left_out > 0 {
         report.notes.push(format!(
             "only the selected operators ran (--operator): {left_out} mutant(s) of the others were not made, and the score is of these operators alone"
@@ -370,10 +389,21 @@ pub fn mutate_project(dir: &Path, options: &Options) -> Result<Report, Error> {
 /// Checks the promises of the project at `dir` on each of `mutants`
 /// (whatever `options.operators` says), on the built-in checker.
 pub fn check_mutants(dir: &Path, options: &Options, mutants: Vec<Mutant>) -> Result<Report, Error> {
+    check_mutants_with_data(dir, options, mutants, &prisma::PRISMA)
+}
+
+/// [`check_mutants`], interpreting data-access calls with `data` instead of
+/// the default Prisma table.
+pub fn check_mutants_with_data(
+    dir: &Path,
+    options: &Options,
+    mutants: Vec<Mutant>,
+    data: &'static TableAccess,
+) -> Result<Report, Error> {
     if let Some(min_score) = options.min_score {
         validate_min_score(min_score, "--min-score")?;
     }
-    run::run(dir, options, mutants)
+    run::run(dir, options, mutants, data)
 }
 
 #[cfg(test)]

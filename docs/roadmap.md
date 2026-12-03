@@ -200,12 +200,21 @@ in the spec.
   per-mutant `tsc --noEmit` (`--typecheck[=off|auto|on]` / `[mutate]
   typecheck`) running inside a temporary overlay outside the user's source
   tree so type-broken mutants become `invalid`.
+- Table-driven mutation site discovery (part of [#165][#165]): `anabasis
+  mutate` now reads model accessors (`lower_first` / `name`), write/read/
+  count-returning/`unique_where` model methods, client transaction and
+  raw-query (`raw_template` / `raw_text`) methods, options/filter/write keys
+  (`where`, `data`, `skip_duplicates`, `in`, `and`/`or`/`negate`, `set`),
+  and `[results] count` from the project's
+  [data-access table](data-access-table.md) instead of hardcoded Prisma
+  spellings (also covering Prisma's `updateManyAndReturn`, `$queryRawUnsafe`,
+  and `$executeRawUnsafe` while keeping SQL/Postgres lock syntax separate
+  and preserving exact corpus twin parity).
 - Left open ([#165][#165]): scoring a hand-written `.tla` spec, which
   needs the extracted model checked against it ([#25][#25]); lowering a
   transaction's isolation level (deferred until the extractor distinguishes
-  stronger levels present in the corpus); moving write call names into
-  [the data-access table](data-access-table.md); and a verdict for a mutant
-  whose lock is merely outside a transaction ([#164][#164]).
+  stronger levels present in the corpus); and a verdict for a mutant whose
+  lock is merely outside a transaction ([#164][#164]).
 - Found by its first run on the corpus, and fixed since: `check` passed a
   write skew when the row that serializes it was touched outside a
   transaction ([#162][#162]), and failed on a mutant of a buggy twin
