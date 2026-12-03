@@ -130,7 +130,7 @@ fn proc_stateless(model: &Model, proc: &Proc, observe: bool) -> bool {
 }
 
 fn single_active(model: &Model, observe: bool) -> bool {
-    !observe && model.single_active_run
+    !observe && model.single_active()
 }
 
 fn has_symmetry(model: &Model, observe: bool) -> bool {
@@ -2283,7 +2283,10 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                     }
                 }
             }
-            Micro::Run { outcome, .. } => run(model, proc, stmt, *outcome, &mut s),
+            Micro::Run {
+                stmt: run_stmt,
+                outcome,
+            } => run(model, proc, &proc.stmts[*run_stmt], *outcome, &mut s),
             Micro::Throw => {}
         }
     }

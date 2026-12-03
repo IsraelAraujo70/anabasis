@@ -302,6 +302,31 @@ the follow-ups of shipped work.
   `M = 40` (`66` states, `0.060 s`). Every corpus twin (108/108) stays
   unchanged (verdicts, findings, and traces) on `everystate` and TLC;
   extractor precision on after-commit hook loops remains tracked in [#109][#109].
+- Model-level state-space reductions ([#93][#93]), done in the PR that closes
+  it: four sound reductions in `check/model/` (with soundness proofs in
+  `docs/model.md` and compiling mutation proofs in
+  `tests/state_space_reduction.rs`): (1) canonical havoc-only collapsing and
+  intra-process deduplication by `(StmtKind, parent)` (`HavocKey`);
+  (2) user-promise `single_active_run` under subsumed havoc, dynamically
+  active only when `follow == values` (`Model::single_active()`) so CEGAR
+  refinement falls back cleanly to multi-run checking; (3) dominated lock-free
+  `in_tx` idle read bypass (guarded against `decimal` JS/SQL `NaN` divergence
+  and multi-row `needs_born`/`required_slot` races), read/lock-only process
+  elimination, and `live_stmts` pruning; and (4) row-locked transaction prefix
+  merging (`merge_row_locked_steps`, bounded at `MAX_PRODUCT = 16`) with
+  multi-`Micro::Run` execution and `all_txs_single_step` folding. On Cloud Run
+  (`--type large`, `9 vCPU`, `15 GiB RAM`, release builds, 5 interleaved A/B
+  rounds, 0 errors, 0 verdict mismatches), the 32-entity synthetic project
+  drops from `3,632` to `928` states (`1.251 → 0.452 s`, 2.77× faster),
+  654-process `Order` graduates `Order:order-one-active-per-owner` from
+  `too-large` (>20 s) to `2.926 s` (7.46× faster, `298 → 95` states),
+  654-process `Payment` drops from `298` to `46` states (`1.709 → 1.281 s`,
+  155 MB peak RSS), and a multi-process user-promise havoc stress model drops
+  from `3,663` to `93` states (`4.668 → 0.037 s`, 125.6× faster). All corpus
+  models maintain exact `everystate` == TLC parity after two clean-context
+  soundness review rounds. Remaining limits: two-row promises, guarded reads
+  outside transactions, non-dominated multi-step unlocked processes, and
+  extraction/report expansion overhead on large IRs.
 - Collapsed havoc-only scaling ([#110][#110]), done in the PR that closes
   it: collapsed havoc-only processes emit compact place tokens
   (`*<pid>.<stmt>`) in TLA+ without `Places`/`Expand`, and Rust expands
