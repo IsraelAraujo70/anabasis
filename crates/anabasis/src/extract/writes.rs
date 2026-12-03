@@ -110,6 +110,11 @@ impl<'a> WriteSet<'a> {
         self.dynamic_accessor || self.accessors.contains(prop)
     }
 
+    /// Whether any getter, setter, or `accessor` exists in the project.
+    pub fn any_accessor(&self) -> bool {
+        self.dynamic_accessor || !self.accessors.is_empty()
+    }
+
     /// Whether a class field with this name may be written somewhere,
     /// through `this` or not, leaving aside `this_any`, which depends on the
     /// class.
@@ -368,6 +373,26 @@ impl<'a> Visit<'a> for Finder<'_, '_, '_> {
         if let Some(m) = it.callee.get_inner_expression().as_member_expression()
             && writer(m)
         {
+            if let Some(name) = m.static_property_name().and_then(|n| n.as_str()) {
+                match name {
+                    "defineProperty" => match it.arguments.get(1).and_then(Argument::as_expression)
+                    {
+                        Some(e) => match e.get_inner_expression() {
+                            Expression::StringLiteral(s) => {
+                                if let Some(k) = s.value.as_str() {
+                                    self.set.accessors.insert(k.to_owned());
+                                } else {
+                                    self.set.dynamic_accessor = true;
+                                }
+                            }
+                            _ => self.set.dynamic_accessor = true,
+                        },
+                        None => self.set.dynamic_accessor = true,
+                    },
+                    "defineProperties" => self.set.dynamic_accessor = true,
+                    _ => {}
+                }
+            }
             let mut targets = vec![it.arguments.first()];
             if is_reflect(m, "set") && it.arguments.len() > 3 {
                 targets.push(it.arguments.get(3));

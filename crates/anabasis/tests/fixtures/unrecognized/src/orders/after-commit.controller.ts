@@ -11,7 +11,7 @@ const base = new PrismaClient();
 
 /** The modeled shape with an after-commit queue (#98). */
 const queueStore = new AsyncLocalStorage<{ client: object; afterCommit: Hook[] }>();
-async function runQueued<T>(work: () => Promise<T>): Promise<T> {
+export async function runQueued<T>(work: () => Promise<T>): Promise<T> {
   if (queueStore.getStore()) return work();
   const afterCommit: Hook[] = [];
   const result = await base.$transaction((client) => queueStore.run({ client, afterCommit }, work));
@@ -19,7 +19,7 @@ async function runQueued<T>(work: () => Promise<T>): Promise<T> {
   return result;
 }
 
-function afterCommit(hook: Hook): Promise<unknown> | undefined {
+export function afterCommit(hook: Hook): Promise<unknown> | undefined {
   const context = queueStore.getStore();
   if (!context) return hook();
   context.afterCommit.push(hook);

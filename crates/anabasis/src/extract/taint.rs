@@ -27,14 +27,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let alts = alts.clone();
                 alts.iter().any(|v| self.value_reaches_db(v))
             }
-            Value::Instance(inst) => match &inst.fields {
-                Some(fields) => {
-                    let fields: Vec<Value<'a>> = fields.values().cloned().collect();
-                    fields.iter().any(|f| self.value_reaches_db(f))
-                        || self.class_reaches_db(inst.class, inst.class, inst.container)
-                }
-                None => self.class_reaches_db(inst.class, inst.class, inst.container),
-            },
+            Value::Instance(inst) => {
+                let class = inst.class;
+                let container = inst.container;
+                let fields_reach = match &inst.fields {
+                    Some(fields) => {
+                        let fields: Vec<Value<'a>> = fields.values().cloned().collect();
+                        fields.iter().any(|f| self.value_reaches_db(f))
+                    }
+                    None => false,
+                };
+                fields_reach
+                    || self.class_field_db_written(class, None, false)
+                    || self.class_reaches_db(class, class, container)
+            }
             Value::Func(f) => {
                 let f = f.clone();
                 f.bound.iter().any(|b| self.value_reaches_db(b)) || self.func_reaches_db(&f)
@@ -42,8 +48,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
             // Generic mode: its static members, and the instances code may
             // build of it. (The framework adapter's metadata names classes
             // as values too: there they are the container's to build.)
-            Value::Class(c) if self.framework.exported_trigger().is_some() => {
-                self.class_reaches_db(*c, *c, false)
+            Value::Class(c) => {
+                let c = *c;
+                self.class_field_db_written(c, None, true)
+                    || (self.framework.exported_trigger().is_some()
+                        && self.class_reaches_db(c, c, false))
             }
             // Code that gets the queue may queue anything on it, which runs
             // after the commit: the queue is lost (`ambient_wrapper_call`).
@@ -68,6 +77,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let items = items.clone();
                 items.iter().any(|v| self.value_reaches_db(v))
             }
+            Value::Mutable(id) => self.process_db.containers.contains(id),
             _ => false,
         }
     }
@@ -291,12 +301,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Func(f) => {
                 let f = f.clone();
                 self.mark_func(&f);
-                for b in &f.bound {
-                    self.mark_value_sites(b);
-                }
-                if let Some(env) = &f.env {
-                    for v in env.values() {
-                        self.mark_value_sites(v);
+                if self
+                    .process_db
+                    .marked_func_ptrs
+                    .insert(Rc::as_ptr(&f) as usize)
+                {
+                    for b in &f.bound {
+                        self.mark_value_sites(b);
+                    }
+                    if let Some(env) = &f.env {
+                        for v in env.values() {
+                            self.mark_value_sites(v);
+                        }
                     }
                 }
             }
@@ -311,6 +327,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Unresolved(dep) => {
                 let dep = dep.clone();
                 self.mark_implementations(&dep);
+            }
+            Value::Mutable(id) => {
+                if self.process_db.marked_containers.insert(*id)
+                    && let Some(vals) = self.process_db.container_sites.get(id).cloned()
+                {
+                    for val in vals {
+                        self.mark_value_sites(&val);
+                    }
+                }
             }
             _ => {}
         }
@@ -340,7 +365,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Whether `class`, as the declaring class of an instance of `into`
     /// (itself or a subclass), reaches the database: its dependencies are
     /// those the container gives `into`.
-    fn class_reaches_db(
+    pub(crate) fn class_reaches_db(
         &mut self,
         class: ClassRef<'a>,
         into: ClassRef<'a>,
@@ -926,8 +951,19 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
         }
         if matches!(it.object, Expression::ThisExpression(_)) {
             let this = self.ex.frame().this.clone();
-            let v = self.ex.member(&this, it.property.name.as_str());
+            let prop = it.property.name.as_str();
+            let v = self.ex.member(&this, prop);
             self.hit(&v);
+            if self.ex.writes.accessor(prop)
+                && self.ex.class_db_accessor(
+                    &this,
+                    Some(prop),
+                    oxc_ast::ast::MethodDefinitionKind::Set,
+                    self.mark,
+                )
+            {
+                self.found = true;
+            }
             return;
         }
         walk::walk_static_member_expression(self, it);

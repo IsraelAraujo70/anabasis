@@ -129,6 +129,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let alts = alts.clone();
                 self.reaching_call(call, &alts)
             }
+            Value::Mutable(id) if self.process_db.containers.contains(id) => {
+                let alts = self
+                    .process_db
+                    .container_sites
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default();
+                self.reaching_call(call, &alts)
+            }
             Value::OneOf(alts) => {
                 let alts = alts.clone();
                 self.alternatives(call.span, &alts, |x, alt| match alt {
@@ -260,16 +269,40 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             Value::Instance(_) | Value::Class(_) | Value::Object(_) => {
                 match self.member(&object, prop) {
-                    f @ Value::Func(_) => self.call_value(call, f),
+                    Value::Func(f)
+                        if matches!(object, Value::Object(_))
+                            && matches!(f.kind, FuncKind::Function(_))
+                            && !f.this_bound =>
+                    {
+                        let rebound = Rc::new(Func {
+                            file: f.file,
+                            kind: f.kind,
+                            this: object.clone(),
+                            lexical_via: f.lexical_via.clone(),
+                            name: f.name.clone(),
+                            home: f.home,
+                            bound: f.bound.clone(),
+                            env: f.env.clone(),
+                            this_bound: f.this_bound,
+                        });
+                        self.call_value(call, Value::Func(rebound))
+                    }
+                    f @ (Value::Func(_)
+                    | Value::Reaching(_)
+                    | Value::OneOf(_)
+                    | Value::DbDynamic(..)) => self.call_value(call, f),
+                    f @ Value::Mutable(id) if self.process_db.containers.contains(&id) => {
+                        self.call_value(call, f)
+                    }
                     _ => {
                         self.receiver_handed_out(&object, prop);
-                        self.unknown_call(call, Some((object_expr, prop)))
+                        self.unknown_call_with_recv(call, Some((object_expr, prop)), Some(&object))
                     }
                 }
             }
             _ => {
                 self.receiver_handed_out(&object, prop);
-                self.unknown_call(call, Some((object_expr, prop)))
+                self.unknown_call_with_recv(call, Some((object_expr, prop)), Some(&object))
             }
         }
     }
@@ -378,6 +411,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn call_value(&mut self, call: &'a CallExpression<'a>, f: Value<'a>) -> Value<'a> {
         match f {
             Value::Reaching(alts) => self.reaching_call(call, &alts),
+            Value::Mutable(id) if self.process_db.containers.contains(&id) => {
+                let alts = self
+                    .process_db
+                    .container_sites
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_default();
+                self.reaching_call(call, &alts)
+            }
             Value::OneOf(alts) => self.alternatives(call.span, &alts, |x, alt| match alt {
                 Value::Undefined | Value::Null => x.nullish_call(call),
                 alt => x.call_value(call, alt),
@@ -686,6 +728,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
         call: &'a CallExpression<'a>,
         member: Option<(&'a Expression<'a>, &str)>,
     ) -> Value<'a> {
+        self.unknown_call_with_recv(call, member, None)
+    }
+    fn unknown_call_with_recv(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        member: Option<(&'a Expression<'a>, &str)>,
+        receiver: Option<&Value<'a>>,
+    ) -> Value<'a> {
         if let Some((object, prop)) = member {
             // A call of the data-access library on a client the extractor lost track of.
             let data = self.p.data;
@@ -709,7 +759,24 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let fragment = args
             .iter()
             .any(|v| value_contains(v, &|v| matches!(v, Value::Sql(_))));
-        if reaches {
+        let db_return = if reaches {
+            // An unknown mutator call (`Object.assign(box, { d })`, `arr.push(d)`,
+            // `map.set(k, d)`, `Object.defineProperty(this, 'd', ...)`, `Reflect.set(...)`)
+            // may store the DB-reaching argument into any container or object passed as
+            // receiver or argument, surviving a later transaction rollback (#73).
+            let db_arg = args
+                .iter()
+                .find(|a| self.value_reaches_db(a))
+                .cloned()
+                .unwrap_or(Value::Reaching(Rc::new(Vec::new())));
+            self.taint_unknown_call_targets(
+                member,
+                &call.arguments,
+                &args,
+                receiver,
+                &db_arg,
+                call.span,
+            );
             self.call_havoc(call.span);
             let callee = self.p.span_text(self.file(), call.callee.span()).to_owned();
             self.mark_sites(callee_expr);
@@ -720,7 +787,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     "passes database access to `{callee}`, which the extractor cannot follow: anything may happen to tracked rows here"
                 ),
             );
-        }
+            Some(Value::Reaching(Rc::new(vec![db_arg])))
+        } else {
+            None
+        };
         if fragment {
             // What it returns may be an SQL fragment built from them.
             return Value::Sql(Rc::new(Sql {
@@ -729,7 +799,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 dynamic: true,
             }));
         }
-        Value::Unknown
+        db_return.unwrap_or(Value::Unknown)
     }
     /// `Promise.all([...])` and friends: the statements its arguments start run
     /// concurrently, in no fixed order.

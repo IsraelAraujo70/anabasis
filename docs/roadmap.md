@@ -275,6 +275,20 @@ the follow-ups of shipped work.
   peak RSS drops from 246 to 155 MB at `K = 430` and from 464 to 280 MB at
   `K = 860`. Corpus parity holds on `everystate` and TLC.
 
+- *Soundness for stored delegates and transaction-escaping closures (done in the
+  PR that closes [#73][#73]).* Database writes made through a delegate stored in
+  an object property, array element, class field, mutable container, collection,
+  or outer variable — or through a closure returned from or escaping
+  `$transaction` / ambient `runInTx` — now emit `havoc` + `uncovered` instead of
+  vanishing silently. Covers both same-process aliases (`Value::Mutable` with
+  container links and property tracking) and cross-process shared state
+  (instance/static class fields, module globals including barrel/namespace
+  re-exports, converged via a monotone fixed-point pass), plus sibling soundness
+  gaps (getters/setters, non-trivial constructors/field initializers, computed
+  destructuring, detached `void` summaries, and `try/finally` taint) verified
+  across two clean-context soundness reviews. All corpus IRs and verdicts remain
+  unchanged on everystate and TLC.
+
 Calls resolved through dependency injection, function values, and callbacks
 ([#66][#66]), done in the PR that closes it:
 
@@ -428,6 +442,7 @@ request.
 [#70]: https://github.com/IsraelAraujo70/anabasis/pull/70
 [#71]: https://github.com/IsraelAraujo70/anabasis/pull/71
 [#72]: https://github.com/IsraelAraujo70/anabasis/pull/72
+[#73]: https://github.com/IsraelAraujo70/anabasis/issues/73
 [#74]: https://github.com/IsraelAraujo70/anabasis/pull/74
 [#75]: https://github.com/IsraelAraujo70/anabasis/pull/75
 [#76]: https://github.com/IsraelAraujo70/anabasis/pull/76

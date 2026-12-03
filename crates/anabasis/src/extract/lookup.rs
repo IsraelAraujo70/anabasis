@@ -179,17 +179,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
     pub(crate) fn chosen_lookup(&self, table: &Value<'a>, key: &Value<'a>) -> Option<Value<'a>> {
         let choice = self.choices.chosen.get(&choice_key(key)?)?;
         let Value::Object(obj) = table else {
-            return Some(Value::Unknown);
+            return None;
         };
-        Some(match choice {
-            Choice::Key(k) => obj.get(k),
+        match choice {
+            Choice::Key(k) => Some(obj.get(k)),
             Choice::Miss(missed)
                 if !obj.opaque && obj.props.iter().all(|(k, _)| missed.contains(k)) =>
             {
-                Value::Missing
+                Some(Value::Missing)
             }
-            Choice::Miss(_) => Value::Unknown,
-        })
+            Choice::Miss(_) => None,
+        }
     }
 
     /// What `operand === test` narrows where it holds, `operand` having
