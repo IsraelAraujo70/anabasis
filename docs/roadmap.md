@@ -63,8 +63,16 @@ same answers as TLC and a faster CI.
   (the rest of the CommunityModules), [#158][#158] (`POSTCONDITION` and the
   `TLCGet` keys), [#159][#159] (the lasso under a view), [#160][#160] (specs
   TLC rejects before checking).
-- [#141][#141]: `watch` leaks each parsed model; a long-running process
-  must not.
+- [#141][#141]: `watch` leaked each parsed model; a long-running process
+  must not. In review: a checker run frees what it allocates when it ends
+  (an arena per run in `crates/everystate`, opened where `check`, `watch`
+  and `conform` call the checker). Over 220 saves of corpus case 02 in one
+  `watch` process, resident memory grew about 100 MB before and under
+  1 MB after (release build, 5 runs a side), and the process's heap, counted
+  exactly over 1,000 checks, holds the same bytes after each; every corpus
+  output is byte-identical on everystate and TLC; `check` is not measurably
+  slower. Limit: the worker threads of a parallel search, which no caller
+  that checks many times uses, still leak as upstream does.
 - [#143][#143]: havoc-step events repeat a full trace at every havoc place.
 
 ## 2. Bug hunter (v0.8)

@@ -76,24 +76,32 @@ Each change is marked with an `anabasis:` comment.
   trace state prints its variables plus `_ALIASEvalError = "..."` through
   the same path as an alias whose evaluation fails, as in TLC 1.8.0 (#153).
 
-- `src/arena.rs`, `src/lib.rs`, `src/modules.rs`, `src/eval.rs`,
-  `src/parser.rs`, `src/compile.rs`: upstream runs as a one-shot binary that
-  exits after one check, so it leaks parsed modules, definitions,
-  declarations, builtins, `LET` AST slices/bodies and the `Evaluator` with
-  `Box::leak` / `Vec::leak` to get `&'static` references. Because anabasis
-  calls everystate in-process across repeated checks (`anabasis watch`), those
-  allocations piled up (~0.45–0.55 MB per check). `src/arena.rs` adds a
-  per-run thread-local arena (`arena::run`, `arena::leak`, `arena::leak_slice`)
-  that records allocations while a run is open on the thread, clears
-  `eval`'s thread-local `EV`, and drops and frees them newest first when the
-  run returns or unwinds (with no run open, such as `anabasis tla`, it falls
-  back to plain leaking, unchanged); `Comp` in `src/compile.rs` also clears
-  the compile-time `ScK::Let` `ce` caches on drop so fallback closures that
-  capture `Sc` do not form `Rc` cycles. Covered by the unit tests in
-  `src/arena.rs` and `repeated_in_process_checks_do_not_leak_resident_memory`
-  in anabasis's `tests/watch_leak.rs` (#141). Known limit: `src/par.rs` still
-  calls `mem::forget` on the per-worker `Checker` and `Model` of parallel
-  worker threads; in-process callers that run many checks pass `par: None`.
+- `src/arena.rs` (new, anabasis's), `src/modules.rs`, `src/eval.rs`,
+  `src/parser.rs`, `src/compile.rs`: a run frees what it allocates when it
+  ends. Upstream's binary exits after one check, so it leaks on purpose, to
+  get `&'static` references: the parsed modules, every definition,
+  declaration and builtin (`modules::leak`), the bodies of `LET`
+  (`parser.rs`) and the `Evaluator`. anabasis checks many models in one
+  process, and `watch` again on every save, where that was about 0.5 MB more
+  resident memory per checker run (#141). Now `arena::run` opens a run on its
+  thread: what those places leak while it is open is recorded, and dropped
+  and freed, newest first, when it returns or unwinds, after the thread's
+  evaluator (`eval::EV`) is cleared. A thread gets one run, as a process had
+  one check: the thread's other state (interners, hash-consing table, caches
+  keyed by a node's address) outlives it. With no run open (`anabasis tla`,
+  one check per process) the leak is upstream's, unchanged. In `compile.rs`,
+  a `Comp` clears, when it is dropped, the compiled `LET` values it cached
+  in their scopes (`ScK::Let`'s `ce`): a compiled value that falls back to
+  the tree-walker holds its scope, which holds the cache, a cycle no drop
+  frees; the cache is read only while compiling.
+  `tests/run_memory.rs` (new, anabasis's) counts the process's heap: runs of
+  a spec with `LET` groups leave no block behind, and it fails with any one
+  of the four places leaking again. anabasis's `tests/watch_leak.rs` bounds
+  the resident memory of 200 checks of a corpus project in one process.
+  Known limit: the worker threads of a parallel search (`par.rs`) open no run
+  and still `mem::forget` their checker and model; no caller that checks
+  many times in one process uses workers (`check` and `conform` pass
+  `par: None`).
 
 ## Library modules
 
