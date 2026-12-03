@@ -1384,6 +1384,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let ops = ops::eliminate_exits(std::mem::take(&mut self.block), exit, &site);
         self.frames.clear();
         self.callback_outcome = None;
+        self.process_db = ProcessDbState::default();
         let body = finalize::finalize(ops, &self.binds, &params, &self.ents);
         ir::Process {
             id,

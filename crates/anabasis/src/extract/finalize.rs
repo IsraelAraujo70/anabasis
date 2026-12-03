@@ -130,6 +130,61 @@ fn referenced(ops: &[IOp]) -> HashSet<BindId> {
     out.into_iter().collect()
 }
 
+/// Read-only check matching `prune`'s `effect` return value, avoiding cloning
+/// `ForEach` bodies or recursing `O(2^L)` across nested loops (#192).
+fn has_effect(
+    ops: &[IOp],
+    mut after: bool,
+    refs: &HashSet<BindId>,
+    labels: &HashMap<ExitId, bool>,
+) -> bool {
+    for op in ops.iter().rev() {
+        match op {
+            IOp::Create { .. }
+            | IOp::Write { .. }
+            | IOp::Havoc { .. }
+            | IOp::Claim { .. }
+            | IOp::Call { .. } => return true,
+            IOp::Read { bind, .. } | IOp::ReadMany { bind, .. } | IOp::Aggregate { bind, .. } => {
+                if refs.contains(bind) {
+                    return true;
+                }
+            }
+            IOp::If {
+                then, otherwise, ..
+            } => {
+                if has_effect(then, after, refs, labels)
+                    || has_effect(otherwise, after, refs, labels)
+                {
+                    return true;
+                }
+            }
+            IOp::ForEach { body, .. } | IOp::Tx { body, .. } => {
+                if has_effect(body, after, refs, labels) {
+                    return true;
+                }
+            }
+            IOp::Block { label, body, .. } => {
+                let mut inner = labels.clone();
+                inner.insert(*label, after);
+                if has_effect(body, after, refs, &inner) {
+                    return true;
+                }
+            }
+            IOp::Exit(t) => {
+                if let Some(&follows) = labels.get(t) {
+                    if follows {
+                        return true;
+                    }
+                    after = false;
+                }
+            }
+            IOp::LockRow { .. } | IOp::LockKey { .. } | IOp::Ask { .. } | IOp::Throw { .. } => {}
+        }
+    }
+    false
+}
+
 /// Drops what cannot change which status steps run. `after` says whether a
 /// status step may follow this block; a `throw` with nothing after it and no
 /// transaction to roll back only ends the process early. `labels`: the
@@ -202,7 +257,7 @@ fn prune(
                 site,
                 body,
             } => {
-                if !prune(body.clone(), after, in_tx, refs, labels).1 {
+                if !has_effect(&body, after, refs, labels) {
                     continue;
                 }
                 // The next iteration is a status step after this one.
@@ -235,7 +290,12 @@ fn prune(
                 after = true;
                 effect = true;
             }
-            IOp::Block { label, site, body } => {
+            IOp::Block {
+                label,
+                catch_body,
+                site,
+                body,
+            } => {
                 let mut inner = labels.clone();
                 inner.insert(label, after);
                 let (body, has) = prune(body, after, in_tx, refs, &inner);
@@ -246,7 +306,12 @@ fn prune(
                     after = true;
                     effect = true;
                 }
-                out.push(IOp::Block { label, site, body });
+                out.push(IOp::Block {
+                    label,
+                    catch_body,
+                    site,
+                    body,
+                });
             }
             // What comes before a block's exit goes on after the block.
             // A status step may follow what comes before a block's exit
@@ -264,9 +329,78 @@ fn prune(
     (out, effect)
 }
 
-/// Empty branches go: `if c then [] else E` becomes `if not c then E`.
+/// Whether `op` is a bare `if (opaque) { Exit(target) }` with no `else`.
+fn opaque_exit_target(op: &IOp) -> Option<ExitId> {
+    match op {
+        IOp::If {
+            cond: ICond::Opaque,
+            then,
+            otherwise,
+            ..
+        } if otherwise.is_empty() => match then.as_slice() {
+            [IOp::Exit(t)] => Some(*t),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Rewrites `Exit(from)` to `Exit(to)` inside `ops` (stopping at any shadowed
+/// `Block` with `label == from`).
+fn rewrite_exit(ops: &mut [IOp], from: ExitId, to: ExitId) {
+    for op in ops {
+        match op {
+            IOp::Exit(t) if *t == from => *t = to,
+            IOp::If {
+                then, otherwise, ..
+            } => {
+                rewrite_exit(then, from, to);
+                rewrite_exit(otherwise, from, to);
+            }
+            IOp::ForEach { body, .. } => rewrite_exit(body, from, to),
+            IOp::Block { label, body, .. } if *label != from => rewrite_exit(body, from, to),
+            _ => {}
+        }
+    }
+}
+
+/// Strips trailing jumps to `label` at the very end of `Block(label)`, where
+/// falling off the end already lands at the same point.
+fn strip_trailing_exits(body: &mut Vec<IOp>, label: ExitId) {
+    while let Some(last) = body.last() {
+        if matches!(last, IOp::Exit(t) if *t == label) || opaque_exit_target(last) == Some(label) {
+            body.pop();
+        } else {
+            break;
+        }
+    }
+}
+
+/// Merges two optional `Havoc` field lists (`None` = full havoc subsumes all).
+fn merge_havoc_fields(dst: &mut Option<Vec<String>>, src: Option<Vec<String>>) {
+    *dst = match (dst.take(), src) {
+        (Some(mut a), Some(b)) => {
+            for f in b {
+                if !a.contains(&f) {
+                    a.push(f);
+                }
+            }
+            a.sort();
+            Some(a)
+        }
+        _ => None,
+    };
+}
+
+/// Empty branches go (`if c then [] else E` becomes `if not c then E`),
+/// unreachable ops after `Exit`/`Throw` drop, redundant adjacent opaque exits
+/// and same-site contiguous havocs coalesce, and redundant blocks unwrap (#192).
 fn normalize(ops: Vec<IOp>) -> Vec<IOp> {
-    let mut out = Vec::new();
+    let mut out: Vec<IOp> = Vec::with_capacity(ops.len());
+    // Active contiguous `IOp::Havoc` run sharing a single `(at, via)` site:
+    // coalescing only within one site never reorders one havoc site across
+    // another (#192 R1) and preserves every distinct havoc place.
+    let mut havoc_run: Option<(Site, usize)> = None;
     for op in ops {
         match op {
             IOp::If {
@@ -275,23 +409,30 @@ fn normalize(ops: Vec<IOp>) -> Vec<IOp> {
                 then,
                 otherwise,
             } => {
+                havoc_run = None;
                 let then = normalize(then);
                 let otherwise = normalize(otherwise);
-                match (then.is_empty(), otherwise.is_empty()) {
-                    (true, true) => {}
-                    (true, false) => out.push(IOp::If {
+                let candidate = match (then.is_empty(), otherwise.is_empty()) {
+                    (true, true) => continue,
+                    (true, false) => IOp::If {
                         cond: cond.not(),
                         site,
                         then: otherwise,
                         otherwise: Vec::new(),
-                    }),
-                    _ => out.push(IOp::If {
+                    },
+                    _ => IOp::If {
                         cond,
                         site,
                         then,
                         otherwise,
-                    }),
+                    },
+                };
+                if let Some(t) = opaque_exit_target(&candidate)
+                    && out.last().and_then(opaque_exit_target) == Some(t)
+                {
+                    continue;
                 }
+                out.push(candidate);
             }
             IOp::ForEach {
                 source,
@@ -299,6 +440,7 @@ fn normalize(ops: Vec<IOp>) -> Vec<IOp> {
                 site,
                 body,
             } => {
+                havoc_run = None;
                 let body = normalize(body);
                 if !body.is_empty() {
                     out.push(IOp::ForEach {
@@ -315,6 +457,7 @@ fn normalize(ops: Vec<IOp>) -> Vec<IOp> {
                 site,
                 body,
             } => {
+                havoc_run = None;
                 let body = normalize(body);
                 if !body.is_empty() {
                     out.push(IOp::Tx {
@@ -325,16 +468,111 @@ fn normalize(ops: Vec<IOp>) -> Vec<IOp> {
                     });
                 }
             }
-            // A block nothing leaves is its body.
-            IOp::Block { label, site, body } => {
-                let body = normalize(body);
+            // A block nothing leaves is its body; trailing exits to this block
+            // are no-ops, and a directly tail-nested block shares the same end.
+            IOp::Block {
+                label,
+                catch_body,
+                site,
+                body,
+            } => {
+                havoc_run = None;
+                let mut body = normalize(body);
+                strip_trailing_exits(&mut body, label);
+                let mut collapsed = false;
+                while matches!(body.last(), Some(IOp::Block { .. })) {
+                    let Some(IOp::Block {
+                        label: inner_label,
+                        body: mut inner_body,
+                        ..
+                    }) = body.pop()
+                    else {
+                        break;
+                    };
+                    rewrite_exit(&mut inner_body, inner_label, label);
+                    body.extend(inner_body);
+                    strip_trailing_exits(&mut body, label);
+                    collapsed = true;
+                }
+                if collapsed {
+                    body = normalize(body);
+                    strip_trailing_exits(&mut body, label);
+                }
                 if block_may_exit(&body, label) {
-                    out.push(IOp::Block { label, site, body });
+                    out.push(IOp::Block {
+                        label,
+                        catch_body,
+                        site,
+                        body,
+                    });
                 } else {
-                    out.extend(body);
+                    // Spliced body may expose adjacent opaque exits with what
+                    // preceded this block; re-feed into `out`.
+                    for inner in body {
+                        if let Some(t) = opaque_exit_target(&inner)
+                            && out.last().and_then(opaque_exit_target) == Some(t)
+                        {
+                            continue;
+                        }
+                        let stop = matches!(inner, IOp::Exit(_));
+                        if let IOp::Exit(t) = inner {
+                            while out.last().and_then(opaque_exit_target) == Some(t) {
+                                out.pop();
+                            }
+                        }
+                        out.push(inner);
+                        if stop {
+                            return out;
+                        }
+                    }
                 }
             }
-            other => out.push(other),
+            IOp::Havoc {
+                entity,
+                fields,
+                site,
+            } => {
+                let same_site_start = match &havoc_run {
+                    Some((rsite, start)) if rsite.at == site.at && rsite.via == site.via => {
+                        Some(*start)
+                    }
+                    _ => None,
+                };
+                if let Some(start) = same_site_start {
+                    if let Some(IOp::Havoc {
+                        fields: existing, ..
+                    }) = out[start..]
+                        .iter_mut()
+                        .find(|prev| matches!(prev, IOp::Havoc { entity: e, .. } if *e == entity))
+                    {
+                        merge_havoc_fields(existing, fields);
+                    } else {
+                        out.push(IOp::Havoc {
+                            entity,
+                            fields,
+                            site,
+                        });
+                    }
+                } else {
+                    havoc_run = Some((site.clone(), out.len()));
+                    out.push(IOp::Havoc {
+                        entity,
+                        fields,
+                        site,
+                    });
+                }
+            }
+            IOp::Exit(t) => {
+                while out.last().and_then(opaque_exit_target) == Some(t) {
+                    out.pop();
+                }
+                out.push(IOp::Exit(t));
+                break;
+            }
+            other => {
+                havoc_run = None;
+                out.push(other);
+            }
         }
     }
     out
@@ -782,7 +1020,9 @@ impl Render<'_> {
                 at: site.at.clone(),
                 via: site.via.clone(),
             },
-            IOp::Block { label, site, body } => {
+            IOp::Block {
+                label, site, body, ..
+            } => {
                 let n = self.blocks;
                 self.blocks += 1;
                 self.labels.push((*label, n, site.clone()));
@@ -1079,10 +1319,12 @@ mod tests {
     fn a_throw_before_an_exit_to_a_step_stays() {
         let ops = vec![IOp::Block {
             label: 0,
+            catch_body: false,
             site: site(),
             body: vec![
                 IOp::Block {
                     label: 1,
+                    catch_body: false,
                     site: site(),
                     body: vec![
                         opaque(vec![IOp::Throw { site: site() }]),
@@ -1099,5 +1341,124 @@ mod tests {
         }];
         let (pruned, _) = prune(ops, false, false, &HashSet::new(), &HashMap::new());
         assert_eq!(throws(&pruned), 1);
+    }
+
+    /// Two adjacent `if (opaque) { Exit(L1) }` and `if (opaque) { Exit(L2) }`
+    /// with DIFFERENT target labels must BOTH survive `normalize`: dropping the
+    /// second would lose direct exits to `L2`.
+    #[test]
+    fn normalize_keeps_adjacent_opaque_exits_with_different_labels() {
+        let ops = vec![IOp::Block {
+            label: 2,
+            catch_body: false,
+            site: site(),
+            body: vec![
+                IOp::Block {
+                    label: 1,
+                    catch_body: false,
+                    site: site(),
+                    body: vec![
+                        opaque(vec![IOp::Exit(1)]),
+                        opaque(vec![IOp::Exit(2)]),
+                        IOp::Havoc {
+                            entity: 0,
+                            fields: None,
+                            site: site(),
+                        },
+                    ],
+                },
+                IOp::Havoc {
+                    entity: 1,
+                    fields: None,
+                    site: site(),
+                },
+            ],
+        }];
+        let out = normalize(ops);
+        assert!(
+            block_may_exit(&out, 2)
+                || matches!(out.as_slice(), [IOp::Block { label: 2, body, .. }] if block_may_exit(body, 2)),
+            "outer exit label 2 must remain reachable after normalize: {out:#?}"
+        );
+        // Same-label duplicates DO collapse to one.
+        let dup = vec![IOp::Block {
+            label: 1,
+            catch_body: false,
+            site: site(),
+            body: vec![
+                opaque(vec![IOp::Exit(1)]),
+                opaque(vec![IOp::Exit(1)]),
+                IOp::Havoc {
+                    entity: 0,
+                    fields: None,
+                    site: site(),
+                },
+            ],
+        }];
+        let dup_out = normalize(dup);
+        let IOp::Block { body, .. } = &dup_out[0] else {
+            panic!("expected Block: {dup_out:#?}");
+        };
+        assert_eq!(
+            body.len(),
+            2,
+            "duplicate same-label opaque exit should collapse: {body:#?}"
+        );
+    }
+
+    /// A `ForEach` whose body only exits to a block followed by an effect must
+    /// NOT be dropped by `has_effect` / `prune`.
+    #[test]
+    fn prune_keeps_foreach_that_exits_to_block_with_following_effect() {
+        let ops = vec![
+            IOp::Block {
+                label: 1,
+                catch_body: false,
+                site: site(),
+                body: vec![
+                    IOp::ForEach {
+                        source: None,
+                        bind: 0,
+                        site: site(),
+                        body: vec![opaque(vec![IOp::Exit(1)])],
+                    },
+                    IOp::Throw { site: site() },
+                ],
+            },
+            IOp::Havoc {
+                entity: 0,
+                fields: None,
+                site: site(),
+            },
+        ];
+        let (pruned, _) = prune(ops, false, false, &HashSet::new(), &HashMap::new());
+        let IOp::Block { body, .. } = &pruned[0] else {
+            panic!("expected Block: {pruned:#?}");
+        };
+        assert!(
+            body.iter().any(|op| matches!(op, IOp::ForEach { .. })),
+            "ForEach exiting to block with following effect must survive prune: {body:#?}"
+        );
+    }
+
+    /// Round 1 finding #3: `has_effect` must reset `after = false` when seeing
+    /// an `Exit(t)` whose block has `follows == false`, matching `prune().1`.
+    #[test]
+    fn has_effect_resets_after_on_dead_exit() {
+        let mut labels = HashMap::new();
+        labels.insert(1, false);
+        let body = vec![
+            IOp::Block {
+                label: 2,
+                catch_body: false,
+                site: site(),
+                body: vec![IOp::Exit(2)],
+            },
+            IOp::Exit(1),
+        ];
+        let (_, prune_effect) = prune(body.clone(), true, false, &HashSet::new(), &labels);
+        let fast_effect = has_effect(&body, true, &HashSet::new(), &labels);
+        assert_eq!(fast_effect, prune_effect);
+        assert!(!fast_effect);
     }
 }
