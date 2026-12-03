@@ -3812,6 +3812,14 @@ fn conform_does_not_track_unique_fields_from_rolled_back_transactions() {
         &upsert_nested_ir,
         &[
             create_d1.clone(),
+            traced(
+                4,
+                2,
+                "Doc",
+                "create",
+                json!({"data": {}}),
+                json!({"id": "d2", "status": "NEW", "code": "c-other"}),
+            ),
             traced_tx(
                 2,
                 1,
