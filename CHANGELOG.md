@@ -7,6 +7,38 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Precision on common write shapes: conditional spreads, casts in `where`, and sync row helpers (#100)
+
+**Added**
+
+- Bounded conditional-object tracking (`Value::CondObj`, `MAX_COND_LEAVES = 8`)
+  for conditional spreads in `data` and `where` (`...(cond ? { status: S } : {})`,
+  `...(cond && { status: S })`, nested/multi-field spreads, and `cond ? { set: ... } : null`),
+  collapsing non-model-sensitive spread keys without multiplying branches and
+  falling back soundly to `to: "unknown"` / `havoc` + `uncovered` on unknown
+  branches, computed keys, accessors, `__proto__`, mutated containers, or
+  budget overflow.
+- Cast/assertion unwrapping (`as`, `as const`, `<T>`, `!`, `satisfies`, type
+  instantiations) across escape analysis, narrowing, and lookup paths, plus
+  lifting of unambiguous non-opaque top-level `AND` compare-and-set and
+  positive parent-relation filters onto `where` (never lifting `OR`/`NOT`,
+  opaque `where`, or unsafe casts).
+- Synchronous row-helper precision in `detach_unawaited`: pure `for..of` loops
+  over already-fetched rows (zero DB statements) called without `await` no
+  longer trigger false unawaited-DB `havoc` + `uncovered`, while unawaited
+  `async` helpers (including sync wrappers returning them and `Promise.all`
+  elements) drop fake synchronous `throw` guards and DB-reaching unawaited
+  helpers stay `havoc` + `uncovered`.
+- Three clean-origin corpus cases (`100a-order-conditional-spread`,
+  `100b-payment-cast-where`, `100c-order-sync-row-helper`) with hand-written
+  IRs, `everystate`/TLC parity, and real Postgres vitest + conformance
+  scenarios, plus soundness negative suites in `tests/unrecognized.rs` and
+  `tests/write_shapes.rs`.
+
+**Formats**
+
+- No IR (v17), check report (v10), mutate report (v1), SARIF, or baseline format version changed.
+
 ### Declared scope: keep `set_later` fields whose setters remain reachable in scope (#107)
 
 **Changed**

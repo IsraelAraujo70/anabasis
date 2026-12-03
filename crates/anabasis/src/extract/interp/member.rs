@@ -56,7 +56,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             Value::Array(items) if n >= 0.0 && n.fract() == 0.0 => {
                                 items.get(n as usize).cloned().unwrap_or(Value::Undefined)
                             }
-                            Value::Object(_) => match key_str.as_deref() {
+                            Value::Object(_) | Value::CondObj(_) => match key_str.as_deref() {
                                 Some(k) => self.member(&object, k),
                                 None => Value::Unknown,
                             },
@@ -119,6 +119,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     v
                 }
             }
+            Value::CondObj(c) => {
+                let c = c.clone();
+                let mut vals = Vec::new();
+                c.visit_leaves(&mut |leaf| {
+                    let lv = super::super::value::CondObj::leaf_to_value(leaf);
+                    vals.push(self.member(&lv, key));
+                });
+                let mut iter = vals.into_iter();
+                let first = iter.next().unwrap_or(Value::Unknown);
+                iter.fold(first, |acc, v| self.merge(acc, v))
+            }
             Value::Array(items) if key == "length" => Value::Num(items.len() as f64),
             Value::Rows { bind, entity, .. } if key == "length" => Value::Tally {
                 list: *bind,
@@ -128,6 +139,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 list: *list,
                 states: states.clone(),
             },
+            Value::Sql(_) => Value::Sql(Rc::new(super::super::value::Sql {
+                text: String::new(),
+                params: Vec::new(),
+                dynamic: true,
+            })),
             Value::Name(n) => {
                 if self.prop_db_written(key) {
                     return Value::Reaching(Rc::new(Vec::new()));
@@ -248,13 +264,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
     pub(super) fn mutable_member(&self, id: u32, key: Option<&str>) -> Value<'a> {
+        let has_sql = self.process_db.sql_containers.contains(&id);
         if self.process_db.containers.contains(&id) {
-            let sites = self
+            let mut sites = self
                 .process_db
                 .container_sites
                 .get(&id)
                 .cloned()
                 .unwrap_or_default();
+            if has_sql {
+                sites.push(Value::Sql(Rc::new(super::super::value::Sql {
+                    text: String::new(),
+                    params: Vec::new(),
+                    dynamic: true,
+                })));
+            }
             return Value::Reaching(Rc::new(sites));
         }
         let prop_tainted = match key {
@@ -262,7 +286,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             None => self.any_prop_db_written(),
         };
         if prop_tainted {
-            Value::Reaching(Rc::new(Vec::new()))
+            let mut sites = Vec::new();
+            if has_sql {
+                sites.push(Value::Sql(Rc::new(super::super::value::Sql {
+                    text: String::new(),
+                    params: Vec::new(),
+                    dynamic: true,
+                })));
+            }
+            Value::Reaching(Rc::new(sites))
         } else {
             Value::Mutable(id)
         }
@@ -694,7 +726,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 );
                                 if self.value_reaches_db(&iv) {
                                     let iv = match iv {
-                                        Value::Object(_) | Value::Array(_) => {
+                                        Value::Object(_) | Value::CondObj(_) | Value::Array(_) => {
                                             self.reaching_or_unknown(iv)
                                         }
                                         other => other,
@@ -709,7 +741,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                     };
                                 } else if self.pure == 0
                                     && matches!(v, Value::Unknown)
-                                    && matches!(iv, Value::Object(_) | Value::Array(_))
+                                    && matches!(
+                                        iv,
+                                        Value::Object(_) | Value::CondObj(_) | Value::Array(_)
+                                    )
                                 {
                                     let id = self.fresh_id();
                                     self.process_db.mutable_fields.entry(id).or_default().push((
@@ -731,7 +766,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                     Value::Instance(inst.clone()),
                                 );
                                 match v {
-                                    Value::Object(_) | Value::Array(_) => {
+                                    Value::Object(_) | Value::CondObj(_) | Value::Array(_) => {
                                         if self.value_reaches_db(&v) {
                                             Value::Reaching(Rc::new(vec![v]))
                                         } else if self.pure == 0 {
@@ -873,7 +908,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     };
                     // Anything may change a shared object or array.
                     let v = match v {
-                        Value::Object(_) | Value::Array(_) => {
+                        Value::Object(_) | Value::CondObj(_) | Value::Array(_) => {
                             if self.value_reaches_db(&v) {
                                 Value::Reaching(Rc::new(vec![v]))
                             } else if self.pure == 0 {

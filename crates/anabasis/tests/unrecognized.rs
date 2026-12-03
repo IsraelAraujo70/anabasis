@@ -92,6 +92,13 @@ fn delegates_unrecognized_fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unrecognized-delegates")
 }
 
+/// Write-shape precision soundness negatives: unmodeled conditional spreads,
+/// unsafe casts / OR / opaque `where` filters, and unawaited DB or async-throw
+/// helpers (#100).
+fn write_shapes_unrecognized_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unrecognized-write-shapes")
+}
+
 /// `(file, line)` of every marker in the fixture's sources.
 fn markers(root: &Path) -> BTreeMap<(String, u32), Expect> {
     let mut out = BTreeMap::new();
@@ -193,6 +200,7 @@ fn every_pattern_the_extractor_does_not_understand_is_reported() {
     check_uncovered(&di_dynamic_fixture(), 2);
     check_uncovered(&callbacks_unrecognized_fixture(), 9);
     check_uncovered(&delegates_unrecognized_fixture(), 18);
+    check_uncovered(&write_shapes_unrecognized_fixture(), 26);
 }
 
 /// Issue #73: every entry point in `DelegateClosureController` that performs a
@@ -390,6 +398,7 @@ fn guards_filters_and_rows_are_never_stronger_than_the_code() {
     check_expectations(&values_fixture(), 7);
     check_expectations(&times_fixture(), 5);
     check_expectations(&updated_at_fixture(), 4);
+    check_expectations(&write_shapes_unrecognized_fixture(), 11);
 }
 
 fn check_expectations(root: &Path, at_least: usize) {

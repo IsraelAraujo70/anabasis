@@ -275,6 +275,25 @@ the follow-ups of shipped work.
   peak RSS drops from 246 to 155 MB at `K = 430` and from 464 to 280 MB at
   `K = 860`. Corpus parity holds on `everystate` and TLC.
 
+- *Precision on common write shapes (done in the PR that closes [#100][#100]).*
+  Preserves precision in `extract/` for three common real-code write patterns
+  without weakening soundness or changing IR v17: (1) conditional spreads in
+  `data`/`where` (`...(cond ? { status: S } : {})`, `...(cond && { status: S })`,
+  nested/multi-field spreads, and `cond ? { set: ... } : null`) via bounded
+  `Value::CondObj` trees (`MAX_COND_LEAVES = 8`) with non-sensitive key
+  collapsing and sound fallback to `to: "unknown"` / `havoc` + `uncovered` on
+  unmodeled spreads, mutations, nested relation writes, or budget overflow;
+  (2) compare-and-set and parent-relation filters written through TypeScript
+  casts (`as`, `as const`, `<T>`, `!`, `satisfies`) and top-level `AND`
+  clauses without ever strengthening filters or lifting `OR`/`NOT`/opaque
+  `where`; and (3) synchronous helpers over already-fetched rows called without
+  `await` (pure `for..of` loops, `.map`/`.filter`/`.some`/`.every`, sync
+  validators) without emitting false unawaited-DB havoc while dropping
+  unawaited `async` throws and keeping unawaited DB-reaching helpers as
+  `havoc` + `uncovered`. Three new clean-origin corpus cases (`100a`, `100b`,
+  `100c`) pass on `everystate`, TLC (identical verdicts and state counts), and
+  real Postgres vitest + M5 conformance, and two clean-context soundness
+  reviews (11 findings fixed with regression tests) verified zero false passes.
 - *Soundness for stored delegates and transaction-escaping closures (done in the
   PR that closes [#73][#73]).* Database writes made through a delegate stored in
   an object property, array element, class field, mutable container, collection,
@@ -469,6 +488,7 @@ request.
 [#97]: https://github.com/IsraelAraujo70/anabasis/issues/97
 [#98]: https://github.com/IsraelAraujo70/anabasis/issues/98
 [#99]: https://github.com/IsraelAraujo70/anabasis/issues/99
+[#100]: https://github.com/IsraelAraujo70/anabasis/issues/100
 [#101]: https://github.com/IsraelAraujo70/anabasis/issues/101
 [#102]: https://github.com/IsraelAraujo70/anabasis/issues/102
 [#103]: https://github.com/IsraelAraujo70/anabasis/pull/103

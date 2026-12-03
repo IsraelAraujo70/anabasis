@@ -1,0 +1,144 @@
+{
+  "ir": 17,
+  "entities": [
+    {
+      "name": "Order",
+      "status": {
+        "field": "status",
+        "enum": "OrderStatus",
+        "at": "prisma/schema.prisma:22:3"
+      },
+      "default": "PENDING",
+      "terminal": ["SHIPPED", "CANCELLED"],
+      "generated": ["id"],
+      "states": [
+        { "name": "PENDING", "at": "prisma/schema.prisma:11:3" },
+        { "name": "PAID", "at": "prisma/schema.prisma:12:3" },
+        { "name": "SHIPPED", "at": "prisma/schema.prisma:13:3" },
+        { "name": "CANCELLED", "at": "prisma/schema.prisma:14:3" }
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "OrdersController.create",
+      "trigger": { "kind": "http", "route": "POST /orders" },
+      "at": "src/orders/orders.controller.ts:9:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Order",
+          "status": { "default": true },
+          "at": "src/orders/orders.service.ts:10:12",
+          "via": ["src/orders/orders.controller.ts:10:12"]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.pay",
+      "trigger": { "kind": "http", "route": "POST /orders/:id/pay" },
+      "at": "src/orders/orders.controller.ts:14:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": { "id": "id" },
+          "where": { "in": ["PENDING"] },
+          "to": "PAID",
+          "on_no_match": "noop",
+          "at": "src/orders/orders.service.ts:14:24",
+          "via": ["src/orders/orders.controller.ts:15:12"]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.fulfill",
+      "trigger": { "kind": "http", "route": "POST /orders/:id/fulfill" },
+      "at": "src/orders/orders.controller.ts:19:3",
+      "body": [
+        {
+          "op": "read",
+          "entity": "Order",
+          "row": { "id": "id" },
+          "where": "any",
+          "bind": "order",
+          "on_no_match": "throw",
+          "at": "src/orders/orders.service.ts:30:25",
+          "via": ["src/orders/orders.controller.ts:23:12"]
+        },
+        {
+          "op": "if",
+          "cond": { "status": "order", "not_in": ["PAID"] },
+          "at": "src/orders/orders.service.ts:31:5",
+          "via": ["src/orders/orders.controller.ts:23:12"],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/orders/orders.service.ts:32:7",
+              "via": ["src/orders/orders.controller.ts:23:12"]
+            }
+          ]
+        },
+        {
+          "op": "if",
+          "cond": "opaque",
+          "at": "src/orders/orders.service.ts:38:13",
+          "via": ["src/orders/orders.controller.ts:23:12"],
+          "then": [
+            {
+              "op": "write",
+              "entity": "Order",
+              "row": { "id": "id" },
+              "where": "any",
+              "to": "SHIPPED",
+              "on_no_match": "noop",
+              "at": "src/orders/orders.service.ts:34:27",
+              "via": ["src/orders/orders.controller.ts:23:12"]
+            }
+          ],
+          "else": [
+            {
+              "op": "lock",
+              "kind": "row",
+              "entity": "Order",
+              "row": { "id": "id" },
+              "at": "src/orders/orders.service.ts:34:27",
+              "via": ["src/orders/orders.controller.ts:23:12"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.cancel",
+      "trigger": { "kind": "http", "route": "POST /orders/:id/cancel" },
+      "at": "src/orders/orders.controller.ts:27:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": { "id": "id" },
+          "where": { "in": ["PENDING", "PAID"] },
+          "to": "CANCELLED",
+          "on_no_match": "noop",
+          "at": "src/orders/orders.service.ts:49:29",
+          "via": ["src/orders/orders.controller.ts:28:12"]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [
+    {
+      "name": "ORDER_PREDECESSORS",
+      "entity": "Order",
+      "at": "src/orders/order-transitions.ts:4:14",
+      "predecessors": {
+        "PENDING": [],
+        "PAID": ["PENDING"],
+        "SHIPPED": ["PAID"],
+        "CANCELLED": ["PENDING", "PAID"]
+      }
+    }
+  ],
+  "uncovered": []
+}

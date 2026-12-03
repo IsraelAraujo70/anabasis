@@ -232,7 +232,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         &mut self,
         test: &'a Expression<'a>,
     ) -> (Option<Narrowing>, Option<Narrowing>) {
-        let Expression::BinaryExpression(b) = test.without_parentheses() else {
+        let Expression::BinaryExpression(b) = strip_parens(test) else {
             return (None, None);
         };
         if !pure_shape(&b.left) || !pure_shape(&b.right) {
@@ -296,9 +296,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.choices.epoch += 1;
     }
 
-    /// `root.a.b`: a binding of the current file and static properties.
+    /// `root.a.b`: a binding of the current file and static properties
+    /// (unwrapping compile-time TypeScript casts, which have no runtime effect).
     fn path_of(&self, e: &'a Expression<'a>) -> Option<(SymbolId, Vec<String>)> {
-        match e {
+        match strip_parens(e) {
             Expression::Identifier(id) => Some((self.symbol_of(self.file(), id)?, Vec::new())),
             Expression::StaticMemberExpression(s) if !s.optional => {
                 let (symbol, mut path) = self.path_of(&s.object)?;
@@ -458,6 +459,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Expression::TSSatisfiesExpression(t) => self.expr_lookups(&t.expression, out),
             Expression::TSNonNullExpression(t) => self.expr_lookups(&t.expression, out),
             Expression::TSTypeAssertion(t) => self.expr_lookups(&t.expression, out),
+            Expression::TSInstantiationExpression(t) => self.expr_lookups(&t.expression, out),
             Expression::ConditionalExpression(c) => {
                 self.expr_lookups(&c.test, out);
                 // A test the extractor decides picks the side that runs.
@@ -579,7 +581,10 @@ pub(crate) fn pure_shape(e: &Expression<'_>) -> bool {
         }
         Expression::ParenthesizedExpression(p) => pure_shape(&p.expression),
         Expression::TSAsExpression(t) => pure_shape(&t.expression),
+        Expression::TSSatisfiesExpression(t) => pure_shape(&t.expression),
         Expression::TSNonNullExpression(t) => pure_shape(&t.expression),
+        Expression::TSTypeAssertion(t) => pure_shape(&t.expression),
+        Expression::TSInstantiationExpression(t) => pure_shape(&t.expression),
         Expression::UnaryExpression(u) => pure_shape(&u.argument),
         Expression::BinaryExpression(b) => pure_shape(&b.left) && pure_shape(&b.right),
         Expression::LogicalExpression(l) => pure_shape(&l.left) && pure_shape(&l.right),

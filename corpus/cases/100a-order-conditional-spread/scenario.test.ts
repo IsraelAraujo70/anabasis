@@ -1,0 +1,92 @@
+import { PrismaPg } from '@prisma/adapter-pg';
+import { describe, expect, it } from 'vitest';
+import {
+  compile,
+  connectSql,
+  databaseName,
+  databaseUrl,
+  expectConformance,
+  history,
+  Interleaver,
+  isQuery,
+  outcome,
+  settledOrBlocked,
+  traced,
+  traceRun,
+  untilHeld,
+} from '../../harness/src/index.js';
+import { PrismaClient as BuggyClient } from './buggy/src/generated/prisma/client.js';
+import { OrdersController as BuggyOrders } from './buggy/src/orders/orders.controller.js';
+import { OrdersModule as BuggyOrdersModule } from './buggy/src/orders/orders.module.js';
+import { PrismaService as BuggyPrismaService } from './buggy/src/prisma/prisma.service.js';
+import { PrismaClient as FixedClient } from './fixed/src/generated/prisma/client.js';
+import { OrdersController as FixedOrders } from './fixed/src/orders/orders.controller.js';
+import { OrdersModule as FixedOrdersModule } from './fixed/src/orders/orders.module.js';
+import { PrismaService as FixedPrismaService } from './fixed/src/prisma/prisma.service.js';
+
+const CASE = '100a-order-conditional-spread';
+
+async function boot(variant: 'buggy' | 'fixed', interleaver: Interleaver) {
+  const adapter = new PrismaPg({ connectionString: databaseUrl(CASE, variant) });
+  if (variant === 'buggy') {
+    const prisma = traced(CASE, variant, new BuggyClient({ adapter }).$extends(interleaver.extension()));
+    const app = await compile({ imports: [BuggyOrdersModule] }, BuggyPrismaService, prisma);
+    return { app, orders: app.get(BuggyOrders) };
+  }
+  const prisma = traced(CASE, variant, new FixedClient({ adapter }).$extends(interleaver.extension()));
+  const app = await compile({ imports: [FixedOrdersModule] }, FixedPrismaService, prisma);
+  return { app, orders: app.get(FixedOrders) };
+}
+
+// Interleaving: `fulfill` reads a PAID order, passes the check, and is held;
+// a concurrent `cancel` moves it to CANCELLED; `fulfill` then writes its
+// conditional-spread `data`.
+describe('a conditional-spread fulfill and a cancel race on a paid order', () => {
+  it.each([
+    {
+      variant: 'buggy' as const,
+      cancelWhileFulfillHeld: 'settled',
+      fulfill: 'ok',
+      cancel: 'ok',
+      history: ['(new) -> PENDING', 'PENDING -> PAID', 'PAID -> CANCELLED', 'CANCELLED -> SHIPPED'],
+    },
+    {
+      variant: 'fixed' as const,
+      cancelWhileFulfillHeld: 'settled',
+      fulfill: 'ConflictException',
+      cancel: 'ok',
+      history: ['(new) -> PENDING', 'PENDING -> PAID', 'PAID -> CANCELLED'],
+    },
+  ])('$variant', async ({ variant, ...expected }) => {
+    const interleaver = new Interleaver();
+    const { app, orders } = await boot(variant, interleaver);
+    const sql = await connectSql(CASE, variant);
+    try {
+      const order = await traceRun(() => orders.create({ customerId: 'cust-1', totalCents: 4200 }));
+      await traceRun(() => orders.pay(order.id));
+
+      const fulfillHasRead = interleaver.pauseAfter(isQuery('Order', 'findUniqueOrThrow'));
+      const fulfilling = outcome(
+        traceRun(() => orders.fulfill(order.id, { markShipped: true, trackingCode: 'TRK-100' })),
+      );
+      await untilHeld(fulfillHasRead, fulfilling);
+
+      const cancelling = outcome(traceRun(() => orders.cancel(order.id)));
+      const cancelWhileFulfillHeld = await settledOrBlocked(cancelling, databaseName(CASE, variant));
+      fulfillHasRead.release();
+
+      const [fulfilled, cancelled] = await Promise.all([fulfilling, cancelling]);
+      expect({
+        cancelWhileFulfillHeld,
+        fulfill: fulfilled.ok ? 'ok' : fulfilled.error,
+        cancel: cancelled.ok ? 'ok' : cancelled.error,
+        history: await history(sql, 'Order', order.id),
+      }).toEqual(expected);
+    } finally {
+      await sql.end();
+      await app.close();
+    }
+  });
+});
+
+it('the traces conform to the models', () => expectConformance(CASE, 'leaves'));

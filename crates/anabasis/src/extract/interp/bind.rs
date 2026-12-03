@@ -12,7 +12,7 @@ use oxc_span::{GetSpan, Span};
 
 use super::super::Extractor;
 use super::super::ops::{self, ICond, IOp, Name};
-use super::super::value::{ClassRef, Func, FuncKind, Obj, Value};
+use super::super::value::{ClassRef, CondLeaf, CondObj, Func, FuncKind, Obj, Value};
 use super::call::callee_set;
 use super::{key_name, strip_parens};
 use crate::project::FileId;
@@ -166,6 +166,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             | Value::Sql(_)
             | Value::Namespace => value,
             Value::Instance(ref i) if i.fields.is_some() || i.container => value,
+            Value::CondObj(ref c) if c.all_objs_present() => value,
             // Maybe `undefined`: the default may run, and what it runs may not.
             maybe => {
                 let mut taken = Value::Unknown;
@@ -177,6 +178,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 // unknown value already stands for any other value.
                 match maybe {
                     Value::Missing => self.merge(taken, Value::Missing),
+                    Value::CondObj(_) => self.merge(taken, maybe),
                     // Each `undefined` among several values takes the default.
                     Value::OneOf(alts) => {
                         let alts: Vec<Value<'a>> = alts
@@ -241,13 +243,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // An object or array (or a `OneOf` holding one) that something may change.
         let unstable = match &value {
             Value::OneOf(alts) => alts.iter().any(|a| {
-                matches!(a, Value::Object(_) | Value::Array(_))
+                matches!(a, Value::Object(_) | Value::CondObj(_) | Value::Array(_))
                     && (self.escapes(file, symbol, nesting(a)) || self.object_may_change(a))
             }),
             Value::Object(o) => {
                 let safe_methods = self.this_free_object_methods(o);
                 self.escapes_with_safe_methods(file, symbol, nesting(&value), &safe_methods)
                     || self.object_may_change(&value)
+            }
+            Value::CondObj(_) => {
+                self.escapes(file, symbol, nesting(&value)) || self.object_may_change(&value)
             }
             Value::Array(_) => self.escapes(file, symbol, nesting(&value)),
             _ => false,
@@ -325,12 +330,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
             [single] => Some(Value::Mutable(*single)),
             many => {
                 let merged = self.fresh_id();
+                let mut any_sql = false;
                 for &child in many {
+                    if self.process_db.sql_containers.contains(&child) {
+                        any_sql = true;
+                    }
                     self.link_mutable_pair(merged, child);
+                }
+                if any_sql {
+                    self.process_db.sql_containers.insert(merged);
                 }
                 Some(Value::Mutable(merged))
             }
         }
+    }
+    /// Whether `v` holds a SQL fragment or a SQL-tainted mutable container (#100 R2 #1/#2).
+    pub(super) fn value_has_sql(&self, v: &Value<'a>) -> bool {
+        value_contains(v, &|x| {
+            matches!(x, Value::Sql(_))
+                || matches!(x, Value::Mutable(id) if self.process_db.sql_containers.contains(id))
+        })
     }
     /// Marks `id` (and every linked nested container) as holding database access.
     pub(crate) fn taint_mutable(&mut self, id: u32, rhs: &Value<'a>) {
@@ -1425,6 +1444,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         keys(v, out);
                     }
                 }
+                Value::CondObj(c) => {
+                    fn walk_cond<'v>(c: &'v CondObj<'_>, out: &mut Vec<&'v str>) {
+                        match c {
+                            CondObj::Leaf(CondLeaf::Obj(o)) => {
+                                for (k, v) in &o.props {
+                                    out.push(k);
+                                    keys(v, out);
+                                }
+                            }
+                            CondObj::Leaf(_) => {}
+                            CondObj::Branch {
+                                then, otherwise, ..
+                            } => {
+                                walk_cond(then, out);
+                                walk_cond(otherwise, out);
+                            }
+                        }
+                    }
+                    walk_cond(c, out);
+                }
                 Value::OneOf(alts) => alts.iter().for_each(|a| keys(a, out)),
                 _ => {}
             }
@@ -1472,6 +1511,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Object(o) => {
                 let o = o.clone();
                 o.props.iter().for_each(|(_, v)| self.make_dirty(v));
+            }
+            Value::CondObj(c) => {
+                let c = c.clone();
+                let mut objs = Vec::new();
+                c.visit_leaves(&mut |leaf| {
+                    if let CondLeaf::Obj(o) = leaf {
+                        objs.push(o.clone());
+                    }
+                });
+                for o in objs {
+                    o.props.iter().for_each(|(_, v)| self.make_dirty(v));
+                }
             }
             Value::Array(items) => {
                 let items = items.clone();
@@ -1549,6 +1600,16 @@ fn value_is_this_free_fn(v: &Value<'_>) -> bool {
 fn nesting(v: &Value<'_>) -> u32 {
     match v {
         Value::Object(o) => 1 + o.props.iter().map(|(_, v)| nesting(v)).max().unwrap_or(0),
+        Value::CondObj(c) => {
+            let mut max_n = 1;
+            c.visit_leaves(&mut |leaf| {
+                if let CondLeaf::Obj(o) = leaf {
+                    let n = 1 + o.props.iter().map(|(_, v)| nesting(v)).max().unwrap_or(0);
+                    max_n = max_n.max(n);
+                }
+            });
+            max_n
+        }
         Value::Array(items) => 1 + items.iter().map(nesting).max().unwrap_or(0),
         Value::OneOf(alts) => alts.iter().map(nesting).max().unwrap_or(0),
         _ => 0,
@@ -1582,6 +1643,23 @@ pub(super) fn forget_random(v: Value<'_>) -> Value<'_> {
                 .collect();
             Value::Object(Rc::new(o))
         }
+        Value::CondObj(c)
+            if c.any_obj(&mut |o| o.props.iter().any(|(_, v)| value_contains(v, &is_random))) =>
+        {
+            let next = c.map_leaves(&mut |leaf| match leaf {
+                CondLeaf::Obj(o) => {
+                    let mut o = (**o).clone();
+                    o.props = o
+                        .props
+                        .into_iter()
+                        .map(|(k, v)| (k, forget_random(v)))
+                        .collect();
+                    CondLeaf::Obj(Rc::new(o))
+                }
+                other => other.clone(),
+            });
+            Value::CondObj(Rc::new(next))
+        }
         Value::Array(items) if items.iter().any(|v| value_contains(v, &is_random)) => {
             Value::Array(Rc::new(items.iter().cloned().map(forget_random).collect()))
         }
@@ -1594,7 +1672,13 @@ pub(super) fn value_contains(v: &Value<'_>, pred: &impl Fn(&Value<'_>) -> bool) 
     pred(v)
         || match v {
             Value::Object(o) => o.props.iter().any(|(_, v)| value_contains(v, pred)),
+            Value::CondObj(c) => {
+                c.any_obj(&mut |o| o.props.iter().any(|(_, v)| value_contains(v, pred)))
+            }
             Value::Array(items) => items.iter().any(|v| value_contains(v, pred)),
+            Value::Reaching(items) | Value::OneOf(items) => {
+                items.iter().any(|v| value_contains(v, pred))
+            }
             _ => false,
         }
 }
@@ -1637,6 +1721,15 @@ fn collect_mutable_ids(v: &Value<'_>, out: &mut Vec<u32>, visited_funcs: &mut Ha
             for (_, val) in &o.props {
                 collect_mutable_ids(val, out, visited_funcs);
             }
+        }
+        Value::CondObj(c) => {
+            c.visit_leaves(&mut |leaf| {
+                if let CondLeaf::Obj(o) = leaf {
+                    for (_, val) in &o.props {
+                        collect_mutable_ids(val, out, visited_funcs);
+                    }
+                }
+            });
         }
         Value::Array(items) | Value::OneOf(items) | Value::Reaching(items) => {
             for item in items.iter() {

@@ -1,0 +1,23 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+#
+# `OrdersService.fulfill` guards its conditional-spread write with
+# `status: OrderStatus.PAID`. Both conditional spreads are understood without
+# collapsing `data` to unknown, so every promise holds with zero false alarms.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "holds"

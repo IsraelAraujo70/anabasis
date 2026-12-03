@@ -1,0 +1,261 @@
+{
+  "ir": 17,
+  "entities": [
+    {
+      "name": "Account",
+      "status": {
+        "field": "status",
+        "enum": "AccountStatus",
+        "at": "prisma/schema.prisma:25:3"
+      },
+      "default": "ACTIVE",
+      "terminal": ["FROZEN"],
+      "generated": ["id"],
+      "states": [
+        { "name": "ACTIVE", "at": "prisma/schema.prisma:11:3" },
+        { "name": "FROZEN", "at": "prisma/schema.prisma:12:3" }
+      ]
+    },
+    {
+      "name": "Payment",
+      "status": {
+        "field": "status",
+        "enum": "PaymentStatus",
+        "at": "prisma/schema.prisma:38:3"
+      },
+      "default": "PENDING",
+      "terminal": ["CAPTURED", "VOIDED"],
+      "generated": ["id"],
+      "states": [
+        { "name": "PENDING", "at": "prisma/schema.prisma:16:3" },
+        { "name": "AUTHORIZED", "at": "prisma/schema.prisma:17:3" },
+        { "name": "CAPTURED", "at": "prisma/schema.prisma:18:3" },
+        { "name": "VOIDED", "at": "prisma/schema.prisma:19:3" }
+      ],
+      "relations": [
+        {
+          "field": "accountId",
+          "entity": "Account",
+          "references": "id",
+          "at": "prisma/schema.prisma:34:3"
+        }
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "PaymentsController.createAccount",
+      "trigger": { "kind": "http", "route": "POST /payments/accounts" },
+      "at": "src/payments/payments.controller.ts:9:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Account",
+          "status": { "default": true },
+          "at": "src/payments/payments.service.ts:11:12",
+          "via": ["src/payments/payments.controller.ts:10:12"]
+        }
+      ]
+    },
+    {
+      "id": "PaymentsController.freezeAccount",
+      "trigger": { "kind": "http", "route": "POST /payments/accounts/:accountId/freeze" },
+      "at": "src/payments/payments.controller.ts:14:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/payments/payments.service.ts:15:12",
+          "via": ["src/payments/payments.controller.ts:15:12"],
+          "body": [
+            {
+              "op": "write",
+              "entity": "Account",
+              "row": { "id": "accountId" },
+              "where": { "in": ["ACTIVE"] },
+              "to": "FROZEN",
+              "on_no_match": "noop",
+              "bind": "frozen",
+              "at": "src/payments/payments.service.ts:16:28",
+              "via": ["src/payments/payments.controller.ts:15:12"]
+            },
+            {
+              "op": "if",
+              "cond": { "not": { "matched": "frozen" } },
+              "at": "src/payments/payments.service.ts:20:7",
+              "via": ["src/payments/payments.controller.ts:15:12"],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/payments/payments.service.ts:21:9",
+                  "via": ["src/payments/payments.controller.ts:15:12"]
+                }
+              ]
+            },
+            {
+              "op": "read_many",
+              "entity": "Payment",
+              "where": "any",
+              "match": [{ "field": "accountId", "op": "=", "value": "accountId" }],
+              "exact": true,
+              "bind": "payments",
+              "at": "src/payments/payments.service.ts:23:30",
+              "via": ["src/payments/payments.controller.ts:15:12"]
+            },
+            {
+              "op": "if",
+              "cond": { "some": "payments", "in": ["CAPTURED"] },
+              "at": "src/payments/payments.service.ts:24:7",
+              "via": ["src/payments/payments.controller.ts:15:12"],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/payments/payments.service.ts:25:9",
+                  "via": ["src/payments/payments.controller.ts:15:12"]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "PaymentsController.createPayment",
+      "trigger": { "kind": "http", "route": "POST /payments/accounts/:accountId/payments" },
+      "at": "src/payments/payments.controller.ts:19:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Payment",
+          "status": { "default": true },
+          "set": { "accountId": "accountId" },
+          "at": "src/payments/payments.service.ts:32:12",
+          "via": ["src/payments/payments.controller.ts:20:12"]
+        }
+      ]
+    },
+    {
+      "id": "PaymentsController.authorize",
+      "trigger": { "kind": "http", "route": "POST /payments/:id/authorize" },
+      "at": "src/payments/payments.controller.ts:24:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Payment",
+          "row": { "id": "id" },
+          "where": { "in": ["PENDING"] },
+          "to": "AUTHORIZED",
+          "on_no_match": "noop",
+          "at": "src/payments/payments.service.ts:36:30",
+          "via": ["src/payments/payments.controller.ts:25:12"]
+        }
+      ]
+    },
+    {
+      "id": "PaymentsController.capture",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /payments/accounts/:accountId/payments/:id/capture"
+      },
+      "at": "src/payments/payments.controller.ts:29:3",
+      "body": [
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/payments/payments.service.ts:51:12",
+          "via": ["src/payments/payments.controller.ts:34:12"],
+          "body": [
+            {
+              "op": "lock",
+              "kind": "row",
+              "entity": "Account",
+              "row": { "id": "accountId" },
+              "throws": true,
+              "at": "src/payments/payments.service.ts:52:13",
+              "via": ["src/payments/payments.controller.ts:34:12"]
+            },
+            {
+              "op": "read",
+              "entity": "Payment",
+              "row": { "id": "id" },
+              "where": "any",
+              "bind": "current",
+              "on_no_match": "throw",
+              "at": "src/payments/payments.service.ts:53:29",
+              "via": ["src/payments/payments.controller.ts:34:12"]
+            },
+            {
+              "op": "if",
+              "cond": { "status": "current", "not_in": ["AUTHORIZED"] },
+              "at": "src/payments/payments.service.ts:54:7",
+              "via": ["src/payments/payments.controller.ts:34:12"],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/payments/payments.service.ts:55:9",
+                  "via": ["src/payments/payments.controller.ts:34:12"]
+                }
+              ]
+            },
+            {
+              "op": "write",
+              "entity": "Payment",
+              "row": { "id": "id" },
+              "where": "any",
+              "to": "CAPTURED",
+              "on_no_match": "noop",
+              "bind": "captured",
+              "at": "src/payments/payments.service.ts:63:30",
+              "via": ["src/payments/payments.controller.ts:34:12"]
+            },
+            {
+              "op": "if",
+              "cond": { "not": { "matched": "captured" } },
+              "at": "src/payments/payments.service.ts:67:7",
+              "via": ["src/payments/payments.controller.ts:34:12"],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/payments/payments.service.ts:68:9",
+                  "via": ["src/payments/payments.controller.ts:34:12"]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "PaymentsController.voidPayment",
+      "trigger": { "kind": "http", "route": "POST /payments/:id/void" },
+      "at": "src/payments/payments.controller.ts:38:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Payment",
+          "row": { "id": "id" },
+          "where": { "in": ["PENDING", "AUTHORIZED"] },
+          "to": "VOIDED",
+          "on_no_match": "noop",
+          "at": "src/payments/payments.service.ts:75:26",
+          "via": ["src/payments/payments.controller.ts:39:12"]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "promises": [
+    {
+      "name": "no-capture-on-frozen-account",
+      "entity": "Payment",
+      "at": "anabasis.promises.ts:7:1",
+      "holds": {
+        "or": [
+          { "cmp": [{ "field": "status" }, "!=", "CAPTURED"] },
+          { "cmp": [{ "field": "status", "via": "accountId" }, "!=", "FROZEN"] }
+        ]
+      }
+    }
+  ],
+  "uncovered": []
+}

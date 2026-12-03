@@ -1,0 +1,129 @@
+{
+  "ir": 17,
+  "entities": [
+    {
+      "name": "Order",
+      "status": {
+        "field": "status",
+        "enum": "OrderStatus",
+        "at": "prisma/schema.prisma:21:3"
+      },
+      "default": "PENDING",
+      "terminal": ["SHIPPED", "CANCELLED"],
+      "generated": ["id"],
+      "states": [
+        { "name": "PENDING", "at": "prisma/schema.prisma:11:3" },
+        { "name": "PAID", "at": "prisma/schema.prisma:12:3" },
+        { "name": "SHIPPED", "at": "prisma/schema.prisma:13:3" },
+        { "name": "CANCELLED", "at": "prisma/schema.prisma:14:3" }
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "OrdersController.create",
+      "trigger": { "kind": "http", "route": "POST /orders" },
+      "at": "src/orders/orders.controller.ts:9:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Order",
+          "status": { "default": true },
+          "at": "src/orders/orders.service.ts:10:12",
+          "via": ["src/orders/orders.controller.ts:10:12"]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.pay",
+      "trigger": { "kind": "http", "route": "POST /orders/:id/pay" },
+      "at": "src/orders/orders.controller.ts:14:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": { "id": "id" },
+          "where": { "in": ["PENDING"] },
+          "to": "PAID",
+          "on_no_match": "noop",
+          "at": "src/orders/orders.service.ts:14:24",
+          "via": ["src/orders/orders.controller.ts:15:12"]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.shipBatch",
+      "trigger": { "kind": "http", "route": "POST /orders/batches/:batchId/ship" },
+      "at": "src/orders/orders.controller.ts:19:3",
+      "body": [
+        {
+          "op": "read_many",
+          "entity": "Order",
+          "where": "any",
+          "bind": "orders",
+          "at": "src/orders/orders.service.ts:46:26",
+          "via": ["src/orders/orders.controller.ts:20:12"]
+        },
+        {
+          "op": "if",
+          "cond": "opaque",
+          "at": "src/orders/orders.service.ts:47:5",
+          "via": ["src/orders/orders.controller.ts:20:12"],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/orders/orders.service.ts:48:7",
+              "via": ["src/orders/orders.controller.ts:20:12"]
+            }
+          ]
+        },
+        {
+          "op": "for_each",
+          "source": "orders",
+          "bind": "order",
+          "at": "src/orders/orders.service.ts:52:5",
+          "via": ["src/orders/orders.controller.ts:20:12"],
+          "body": [
+            {
+              "op": "if",
+              "cond": { "status": "order", "in": ["PAID"] },
+              "at": "src/orders/orders.service.ts:53:7",
+              "via": ["src/orders/orders.controller.ts:20:12"],
+              "then": [
+                {
+                  "op": "write",
+                  "entity": "Order",
+                  "row": { "id": "order.id" },
+                  "where": "any",
+                  "to": "SHIPPED",
+                  "on_no_match": "noop",
+                  "at": "src/orders/orders.service.ts:56:25",
+                  "via": ["src/orders/orders.controller.ts:20:12"]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.cancel",
+      "trigger": { "kind": "http", "route": "POST /orders/:id/cancel" },
+      "at": "src/orders/orders.controller.ts:24:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": { "id": "id" },
+          "where": { "in": ["PENDING", "PAID"] },
+          "to": "CANCELLED",
+          "on_no_match": "noop",
+          "at": "src/orders/orders.service.ts:66:29",
+          "via": ["src/orders/orders.controller.ts:25:12"]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

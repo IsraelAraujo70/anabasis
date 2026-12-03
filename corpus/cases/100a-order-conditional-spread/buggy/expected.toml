@@ -1,0 +1,44 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+#
+# `OrdersService.fulfill` reads the order, checks PAID, and writes through
+# conditional spreads (`...(markShipped ? { status: OrderStatus.SHIPPED } : {})`
+# and `...(trackingCode && { trackingCode })`) without guarding `status` in
+# `where`. A concurrent cancel moves the order to CANCELLED before the write
+# lands, overwriting CANCELLED -> SHIPPED.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+[[promises.terminal-is-final.at]]
+file = "src/orders/orders.service.ts"
+line = 34
+snippet = "const updated = await this.prisma.order.updateMany({"
+transitions = ["CANCELLED -> SHIPPED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+[[promises.transition-is-guarded.at]]
+file = "src/orders/orders.service.ts"
+line = 34
+snippet = "const updated = await this.prisma.order.updateMany({"
+
+[promises.no-stale-transition]
+verdict = "violated"
+[[promises.no-stale-transition.at]]
+file = "src/orders/orders.service.ts"
+line = 34
+snippet = "const updated = await this.prisma.order.updateMany({"
+transitions = ["CANCELLED -> SHIPPED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "violated"
+[[promises.follows-transition-table.at]]
+file = "src/orders/orders.service.ts"
+line = 34
+snippet = "const updated = await this.prisma.order.updateMany({"
+transitions = ["CANCELLED -> SHIPPED"]

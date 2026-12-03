@@ -1,0 +1,39 @@
+datasource db {
+  provider = "postgresql"
+}
+
+enum AccountStatus {
+  ACTIVE
+  FROZEN
+  CLOSED
+}
+
+enum OrderStatus {
+  PENDING
+  PAID
+  SHIPPED
+  CANCELLED
+}
+
+model Account {
+  id     String        @id @default(uuid())
+  status AccountStatus @default(ACTIVE)
+  orders Order[]
+}
+
+model Order {
+  id           String      @id @default(uuid())
+  accountId    String
+  account      Account     @relation(fields: [accountId], references: [id])
+  trackingCode String?
+  note         String?
+  status       OrderStatus @default(PENDING)
+  items        OrderItem[]
+}
+
+model OrderItem {
+  id      String @id @default(uuid())
+  orderId String
+  order   Order  @relation(fields: [orderId], references: [id])
+  sku     String
+}
