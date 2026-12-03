@@ -363,9 +363,9 @@ one by a finding its twin does not have, 22 survived, 9 not covered, 10 not
 modeled, 1 unknown. The unknown one is a checker error on the mutant, which
 is a bug of `check` this run found ([#163][#163]), reported as no verdict.
 
-The run took about 18 s for the 175 mutants of the fixed twins on a Cloud
-Run job with 8 vCPUs (one run, a ballpark: the corpus projects are small,
-and this says nothing of a real backend).
+The 175 mutants of the fixed twins took 13 to 18 s on a Cloud Run job with
+8 vCPUs, over four runs (a ballpark: the corpus projects are small, and
+this says nothing of a real backend).
 
 ## Next
 
