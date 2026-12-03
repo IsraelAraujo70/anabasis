@@ -261,6 +261,7 @@ pub(crate) fn strip_parens<'b, 'a>(e: &'b Expression<'a>) -> &'b Expression<'a> 
         Expression::TSNonNullExpression(t) => strip_parens(&t.expression),
         Expression::TSSatisfiesExpression(t) => strip_parens(&t.expression),
         Expression::TSTypeAssertion(t) => strip_parens(&t.expression),
+        Expression::TSInstantiationExpression(t) => strip_parens(&t.expression),
         other => other,
     }
 }

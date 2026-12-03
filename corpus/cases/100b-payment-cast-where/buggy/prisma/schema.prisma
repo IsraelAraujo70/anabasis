@@ -1,0 +1,41 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum AccountStatus {
+  ACTIVE
+  FROZEN
+}
+
+enum PaymentStatus {
+  PENDING
+  AUTHORIZED
+  CAPTURED
+  VOIDED
+}
+
+model Account {
+  id            String        @id @default(uuid())
+  owner         String
+  status        AccountStatus @default(ACTIVE)
+  lastCaptureAt DateTime?
+  payments      Payment[]
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+}
+
+model Payment {
+  id          String        @id @default(uuid())
+  accountId   String
+  account     Account       @relation(fields: [accountId], references: [id])
+  amountCents Int
+  merchantId  String?
+  status      PaymentStatus @default(PENDING)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+}

@@ -13,9 +13,11 @@ use oxc_ast::ast::{
 
 use super::super::ops::{self, ICond, IOp, Name};
 use super::super::value::{
-    ClassRef, Func, FuncKind, Handle, Instance, Obj, Sql, TPart, TimeLin, Value,
+    ClassRef, CondLeaf, CondObj, Func, FuncKind, Handle, Instance, MAX_COND_LEAVES, Obj, Sql,
+    TPart, TimeLin, Value, strip_elapsed,
 };
 use super::super::{BindKind, Extractor, Frame};
+use super::bind::value_contains;
 use super::call::callee_set;
 use super::{constructor, key_name, strip_parens};
 
@@ -99,8 +101,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if self.pure > 0 {
                     return Value::Unknown;
                 }
+                let prev_ran_async = std::mem::replace(&mut self.ran_async, false);
                 self.awaited = true;
                 let v = self.eval(&a.argument);
+                self.ran_async = prev_ran_async;
                 self.settled = self.block.len();
                 v
             }
@@ -112,7 +116,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Expression::TSInstantiationExpression(t) => self.eval_forward(&t.expression, awaited),
             Expression::ChainExpression(c) => match &c.expression {
                 ChainElement::CallExpression(call) => self.eval_call(call, awaited),
-                ChainElement::TSNonNullExpression(t) => self.eval(&t.expression),
+                ChainElement::TSNonNullExpression(t) => self.eval_forward(&t.expression, awaited),
                 other => match other.as_member_expression() {
                     Some(m) => self.eval_member(m),
                     None => Value::Unknown,
@@ -362,6 +366,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     fn eval_object(&mut self, o: &'a ObjectExpression<'a>) -> Value<'a> {
         let mut obj = Obj::default();
+        // When a clean conditional spread (`...(cond ? { status: S } : {})`)
+        // enters a non-opaque object, `cond_obj` tracks the bounded decision
+        // tree of non-opaque `Obj` leaves; any opaque/unknown spread collapses
+        // it back into `obj` with `opaque = true` (#100).
+        let mut cond_obj: Option<CondObj<'a>> = None;
         let mut opaque_db: Vec<Value<'a>> = Vec::new();
         let mut opaque_vals: Vec<Value<'a>> = Vec::new();
         let mut has_accessor = false;
@@ -388,6 +397,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         && key.as_deref() == Some("__proto__");
                     match key {
                         _ if proto => {
+                            self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
                             obj.opaque = true;
                             if self.value_reaches_db(&value) {
                                 opaque_db.push(value.clone());
@@ -396,8 +406,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             }
                             obj.props.push(("__proto__".into(), value));
                         }
-                        Some(key) => obj.props.push((key, value)),
+                        Some(key) => {
+                            if cond_obj.is_some() && !self.is_clean_cond_value(&value) {
+                                self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
+                            }
+                            if let Some(tree) = &mut cond_obj {
+                                *tree = tree.map_leaves(&mut |leaf| match leaf {
+                                    CondLeaf::Obj(o) => {
+                                        let mut next = (**o).clone();
+                                        next.props.push((key.clone(), value.clone()));
+                                        CondLeaf::Obj(Rc::new(next))
+                                    }
+                                    other => other.clone(),
+                                });
+                            } else {
+                                obj.props.push((key, value));
+                            }
+                        }
                         None => {
+                            self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
                             if self.value_reaches_db(&value) {
                                 opaque_db.push(value);
                             } else {
@@ -418,6 +445,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 ObjectPropertyKind::SpreadProperty(s) => match self.eval(&s.argument) {
                     Value::Object(inner) => {
                         if inner.opaque {
+                            self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
                             // A key stays surely absent when every unknown
                             // part spread so far lacks it.
                             let absent = if obj.opaque {
@@ -431,11 +459,85 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             };
                             self.overridable(&mut obj);
                             obj.absent = absent;
+                            obj.props.extend(inner.props.iter().cloned());
+                        } else if cond_obj.is_some()
+                            && inner.props.iter().all(|(_, v)| self.is_clean_cond_value(v))
+                        {
+                            let tree = cond_obj.as_mut().expect("checked");
+                            *tree = tree.map_leaves(&mut |leaf| match leaf {
+                                CondLeaf::Obj(o) => {
+                                    let mut next = (**o).clone();
+                                    next.props.extend(inner.props.iter().cloned());
+                                    CondLeaf::Obj(Rc::new(next))
+                                }
+                                other => other.clone(),
+                            });
+                        } else {
+                            self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
+                            obj.props.extend(inner.props.iter().cloned());
                         }
-                        obj.props.extend(inner.props.iter().cloned());
                     }
-                    Value::Undefined | Value::Null => {}
+                    Value::CondObj(ext) => {
+                        if let Some(keys) = self.non_sensitive_spread_keys(&ext) {
+                            // Spread touches only non-model-relevant keys (e.g.
+                            // `...(note ? { note } : {})`): record each key as
+                            // `Unknown` without multiplying branches, merging
+                            // with any prior property so DB/Mutable/Sql values
+                            // are never shadowed (#100).
+                            if let Some(tree) = &mut cond_obj {
+                                *tree = tree.map_leaves(&mut |leaf| match leaf {
+                                    CondLeaf::Obj(o) => {
+                                        let mut next = (**o).clone();
+                                        for k in &keys {
+                                            next.props.push((k.clone(), Value::Unknown));
+                                        }
+                                        CondLeaf::Obj(Rc::new(next))
+                                    }
+                                    other => other.clone(),
+                                });
+                            } else {
+                                for k in keys {
+                                    let prev = obj.get(&k);
+                                    let merged = self.merge(prev, Value::Unknown);
+                                    obj.props.push((k, merged));
+                                }
+                            }
+                        } else if !obj.opaque
+                            && (cond_obj.is_some()
+                                || obj.props.iter().all(|(_, v)| self.is_clean_cond_value(v)))
+                        {
+                            let base = cond_obj.take().unwrap_or_else(|| {
+                                CondObj::Leaf(CondLeaf::Obj(Rc::new(std::mem::take(&mut obj))))
+                            });
+                            if let Some(next) = base.spread_onto(&ext, MAX_COND_LEAVES) {
+                                cond_obj = Some(next);
+                            } else {
+                                cond_obj = Some(base);
+                                self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
+                                let ext_val = Value::CondObj(ext);
+                                if self.value_reaches_db(&ext_val) {
+                                    opaque_db.push(ext_val);
+                                } else {
+                                    opaque_vals.push(ext_val);
+                                }
+                                self.overridable(&mut obj);
+                                obj.absent.clear();
+                            }
+                        } else {
+                            self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
+                            let ext_val = Value::CondObj(ext);
+                            if self.value_reaches_db(&ext_val) {
+                                opaque_db.push(ext_val);
+                            } else {
+                                opaque_vals.push(ext_val);
+                            }
+                            self.overridable(&mut obj);
+                            obj.absent.clear();
+                        }
+                    }
+                    Value::Undefined | Value::Null | Value::Bool(false) => {}
                     other => {
+                        self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
                         if self.value_reaches_db(&other) {
                             opaque_db.push(other);
                         } else {
@@ -447,12 +549,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 },
                 ObjectPropertyKind::MethodProperty(m) => match (key_name(&m.key), m.kind) {
                     (Some(key), ObjectMethodKind::Method) => {
+                        self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
                         let f = self.closure(FuncKind::Function(&m.value), false);
                         obj.props.push((key, f));
                     }
                     // A getter or setter runs code on every access, and a
                     // computed name hides which property it is.
                     _ => {
+                        self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
                         if m.kind != ObjectMethodKind::Method {
                             has_accessor = true;
                         }
@@ -475,6 +579,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 },
             }
         }
+        if let Some(tree) = cond_obj {
+            if !opaque_db.is_empty() || has_accessor {
+                self.collapse_cond_into_obj(&mut Some(tree), &mut obj);
+            } else {
+                return match tree {
+                    CondObj::Leaf(CondLeaf::Obj(o)) => Value::Object(o),
+                    other => Value::CondObj(Rc::new(other)),
+                };
+            }
+        }
         if has_accessor {
             // A getter/setter declared before a DB-reaching property (e.g.
             // `{ get run() { return this.d.update(...); }, d: prisma.order }`)
@@ -486,20 +600,234 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         if !opaque_db.is_empty() {
+            let mut any_sql = opaque_vals.iter().any(|v| self.value_has_sql(v));
             for (_, v) in obj.props {
+                if self.value_has_sql(&v) {
+                    any_sql = true;
+                }
                 if self.value_reaches_db(&v) {
                     opaque_db.push(v);
                 }
+            }
+            if any_sql {
+                opaque_db.push(Value::Sql(Rc::new(Sql {
+                    text: String::new(),
+                    params: Vec::new(),
+                    dynamic: true,
+                })));
             }
             return Value::Reaching(Rc::new(opaque_db));
         }
         if obj.opaque && !opaque_vals.is_empty() {
             let prop_vals: Vec<Value<'a>> = obj.props.iter().map(|(_, v)| v.clone()).collect();
+            let has_sql = opaque_vals.iter().any(|v| self.value_has_sql(v))
+                || prop_vals.iter().any(|v| self.value_has_sql(v));
+            if has_sql && prop_vals.iter().any(|v| self.value_reaches_db(v)) {
+                let mut reaching: Vec<Value<'a>> = prop_vals
+                    .into_iter()
+                    .filter(|v| self.value_reaches_db(v))
+                    .collect();
+                reaching.push(Value::Sql(Rc::new(Sql {
+                    text: String::new(),
+                    params: Vec::new(),
+                    dynamic: true,
+                })));
+                return Value::Reaching(Rc::new(reaching));
+            }
             if let Some(m) = self.merge_mutables_slice(&opaque_vals, &prop_vals) {
+                if has_sql && let Value::Mutable(id) = m {
+                    self.process_db.sql_containers.insert(id);
+                }
                 return m;
+            }
+            if has_sql {
+                return Value::Sql(Rc::new(Sql {
+                    text: String::new(),
+                    params: Vec::new(),
+                    dynamic: true,
+                }));
             }
         }
         Value::Object(Rc::new(obj))
+    }
+    /// Collapses a pending `CondObj` tree into a single `Obj` (used when an
+    /// opaque spread, computed key, or accessor makes the whole object opaque).
+    fn collapse_cond_into_obj(&mut self, cond_obj: &mut Option<CondObj<'a>>, obj: &mut Obj<'a>) {
+        let Some(tree) = cond_obj.take() else {
+            return;
+        };
+        let mut all_props: Vec<(String, Value<'a>)> = Vec::new();
+        tree.visit_leaves(&mut |leaf| {
+            if let CondLeaf::Obj(o) = leaf {
+                all_props.extend(o.props.iter().cloned());
+            }
+        });
+        obj.props.extend(all_props);
+        self.overridable(obj);
+        obj.absent.clear();
+    }
+    /// Whether `key` can affect any status, tracked field, relation, unique
+    /// key, or data-access operator. Keys outside this set can be collapsed to
+    /// `Unknown` inside conditional spreads without losing model precision or
+    /// multiplying branches (#100).
+    fn is_sensitive_key(&self, key: &str) -> bool {
+        let t = &self.p.data.table;
+        let args = &t.args;
+        let f = &t.filter;
+        let w = &t.write;
+        if key == args.r#where
+            || key == args.data
+            || key == args.create
+            || key == args.update
+            || key == args.skip_duplicates
+            || key == args.select
+            || key == args.omit
+            || key == args.sum
+            || args.plain.iter().any(|p| p == key)
+            || key == f.equals
+            || key == f.not
+            || key == f.r#in
+            || key == f.not_in
+            || key == f.lt
+            || key == f.lte
+            || key == f.gt
+            || key == f.gte
+            || key == f.and
+            || key == f.or
+            || key == f.negate
+            || key == f.is
+            || key == f.is_not
+            || key == w.set
+            || key == w.increment
+            || key == w.decrement
+            || key == w.connect
+            || key == w.disconnect
+            || key == w.connect_by
+            || key == t.transaction.isolation
+            || t.nested.writes.iter().any(|k| k == key)
+            || t.nested.rekeys.iter().any(|k| k == key)
+            || t.nested
+                .payloads
+                .iter()
+                .any(|p| p.key == key || p.data.iter().any(|d| d == key))
+        {
+            return true;
+        }
+        if self.ents.iter().any(|e| {
+            e.status_field.as_deref() == Some(key)
+                || e.nums.iter().any(|n| n == key)
+                || e.times.iter().any(|tm| tm == key)
+                || e.tags.iter().any(|tg| tg == key)
+                || e.generated.iter().any(|g| g == key)
+                || e.set_later.iter().any(|s| s == key)
+                || e.rels.iter().any(|(r, _)| r == key)
+        }) {
+            return true;
+        }
+        let schema = &self.p.schema;
+        for (model_idx, m) in schema.models.iter().enumerate() {
+            let is_promised = self
+                .model_entity
+                .get(model_idx)
+                .and_then(|e| *e)
+                .is_some_and(|e| self.ents[e].promised);
+            if m.fields.iter().any(|field| {
+                (field.name == key
+                    && (field.id
+                        || field.unique
+                        || field.updated_at
+                        || field.relation.is_some()
+                        || schema.models.iter().any(|other| other.name == field.ty)
+                        || (is_promised
+                            && (matches!(
+                                field.ty.as_str(),
+                                "Int" | "BigInt" | "Float" | "Decimal" | "DateTime"
+                            ) || schema.enum_def(&field.ty).is_some()))))
+                    || field.relation_fields.iter().any(|fk| fk == key)
+            }) {
+                return true;
+            }
+            for compound in &m.block_keys {
+                if compound.iter().any(|f| f == key) || compound.join("_") == key {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    /// Whether `v` may live inside a `Value::CondObj`: no DB reachability, no
+    /// code (`Func`/`Instance`/`Class`), no `Mutable`, and no `Sql` fragment.
+    fn is_clean_cond_value(&mut self, v: &Value<'a>) -> bool {
+        !self.value_reaches_db(v)
+            && !value_contains(v, &|x| {
+                matches!(
+                    x,
+                    Value::Func(_)
+                        | Value::Instance(_)
+                        | Value::Class(_)
+                        | Value::Mutable(_)
+                        | Value::Sql(_)
+                )
+            })
+    }
+    /// If every property in every leaf object of `ext` has a non-sensitive key
+    /// and a plain (non-DB-reaching, non-mutable, non-SQL, non-conditional)
+    /// value, returns the distinct keys so `eval_object` can record them as
+    /// `Unknown` without branching (#100).
+    fn non_sensitive_spread_keys(&mut self, ext: &CondObj<'a>) -> Option<Vec<String>> {
+        let mut objs = Vec::new();
+        ext.visit_leaves(&mut |leaf| {
+            if let CondLeaf::Obj(o) = leaf {
+                objs.push(o.clone());
+            }
+        });
+        let mut keys = Vec::new();
+        for o in objs {
+            if o.opaque {
+                return None;
+            }
+            for (k, v) in &o.props {
+                if self.is_sensitive_key(k)
+                    || value_contains(v, &|x| matches!(x, Value::CondObj(_)))
+                    || !self.is_clean_cond_value(v)
+                {
+                    return None;
+                }
+                if !keys.contains(k) {
+                    keys.push(k.clone());
+                }
+            }
+        }
+        Some(keys)
+    }
+    /// Builds a `Value::CondObj` from two pure branch values when both are
+    /// statically-known spreadable values (at least one `Obj`, no DB access,
+    /// no `Mutable`, no code or `Sql` values, within `MAX_COND_LEAVES`).
+    fn make_cond_obj(
+        &mut self,
+        cond: ICond,
+        span: oxc_span::Span,
+        tv: &Value<'a>,
+        ev: &Value<'a>,
+    ) -> Option<Value<'a>> {
+        if !self.is_clean_cond_value(tv) || !self.is_clean_cond_value(ev) {
+            return None;
+        }
+        let left = CondObj::as_spread_value(tv)?;
+        let right = CondObj::as_spread_value(ev)?;
+        if !left.has_obj() && !right.has_obj() {
+            return None;
+        }
+        if left.leaf_count() + right.leaf_count() > MAX_COND_LEAVES {
+            return None;
+        }
+        let site = self.site(span);
+        Some(Value::CondObj(Rc::new(CondObj::Branch {
+            cond: strip_elapsed(cond),
+            site,
+            then: left,
+            otherwise: right,
+        })))
     }
     /// After a spread of something unknown, every earlier property may have
     /// been overridden: each is now either its value or anything.
@@ -663,6 +991,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 then,
                 otherwise,
             });
+            return self.merge(tv, ev);
+        }
+        if !tv.same(&ev)
+            && let Some(cond_obj) = self.make_cond_obj(cond, c.span, &tv, &ev)
+        {
+            return cond_obj;
         }
         self.merge(tv, ev)
     }
@@ -676,22 +1010,33 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if a.same(&b) {
             return a;
         }
-        if matches!(a, Value::Sql(_)) || matches!(b, Value::Sql(_)) {
-            return Value::Sql(Rc::new(Sql {
-                text: String::new(),
-                params: Vec::new(),
-                dynamic: true,
-            }));
-        }
         // Both sides code known exactly (`cond ? this.card : this.bank`):
         // exactly one of them, each followed as an alternative (#66).
         if let Some(alts) = callee_set(&[a.clone(), b.clone()]) {
             return alts;
         }
+        let has_sql = self.value_has_sql(&a) || self.value_has_sql(&b);
         if self.value_reaches_db(&a) || self.value_reaches_db(&b) {
-            Value::Reaching(Rc::new(vec![a, b]))
+            let mut alts = vec![a, b];
+            if has_sql {
+                alts.push(Value::Sql(Rc::new(Sql {
+                    text: String::new(),
+                    params: Vec::new(),
+                    dynamic: true,
+                })));
+            }
+            Value::Reaching(Rc::new(alts))
         } else if let Some(m) = self.merge_mutables(&a, &b) {
+            if has_sql && let Value::Mutable(id) = m {
+                self.process_db.sql_containers.insert(id);
+            }
             m
+        } else if has_sql {
+            Value::Sql(Rc::new(Sql {
+                text: String::new(),
+                params: Vec::new(),
+                dynamic: true,
+            }))
         } else {
             Value::Unknown
         }
@@ -713,12 +1058,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let site = self.site(l.span);
         match l.operator {
             LogicalOperator::And => {
+                let no_ops = ops.is_empty();
                 self.emit_branch(lc.clone(), site, ops);
                 if let Some(reaching) = reaching {
                     return reaching;
                 }
                 if let Some(m) = self.merge_mutables(&left, &right) {
                     return m;
+                }
+                if no_ops {
+                    if let Value::Bool(true) = left {
+                        return right;
+                    }
+                    if let Value::Bool(false) = left {
+                        return Value::Bool(false);
+                    }
+                    if let Some(cond_obj) =
+                        self.make_cond_obj(lc.clone(), l.span, &right, &Value::Bool(false))
+                    {
+                        return cond_obj;
+                    }
                 }
                 Value::Cond(ICond::And(vec![lc, rc]))
             }
@@ -736,6 +1095,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Cond(ICond::Or(vec![lc, rc]))
             }
             LogicalOperator::Coalesce => {
+                let no_ops = ops.is_empty();
                 self.emit_branch(ICond::Opaque, site, ops);
                 match left {
                     Value::Null | Value::Undefined => right,
@@ -779,6 +1139,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     | Value::Db(_)
                     | Value::Delegate(..) => left,
                     Value::Instance(ref i) if i.fields.is_some() || i.container => left,
+                    Value::CondObj(ref c) if c.all_objs_present() => left,
+                    Value::CondObj(ref c)
+                        if no_ops && !c.has_falsy() && self.is_clean_cond_value(&right) =>
+                    {
+                        if let Some(fb) = CondObj::as_spread_value(&right)
+                            && let Some(next) = c.replace_nullish(&fb, MAX_COND_LEAVES)
+                        {
+                            Value::CondObj(Rc::new(next))
+                        } else {
+                            self.merge(left, right)
+                        }
+                    }
                     // Some of several known values: each nullish one
                     // gives way to the right side.
                     Value::OneOf(_) if chosen.is_some() => chosen.unwrap_or(Value::Unknown),
@@ -807,7 +1179,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .expressions
             .iter()
             .zip(&params)
-            .any(|(e, v)| matches!(v, Value::Sql(_)) || self.p.data.is_fragment(e));
+            .any(|(e, v)| self.value_has_sql(v) || self.p.data.is_fragment(e));
         let data = self.p.data;
         let value = match data.tagged(self, &t.tag, t.span, text, params, dynamic) {
             Some(v) => v,
@@ -816,7 +1188,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Value::Unknown
             }
         };
-        self.detach_unawaited(start, awaited, t.span);
+        self.detach_unawaited(start, awaited, false, t.span);
         value
     }
     fn eval_new(&mut self, n: &'a NewExpression<'a>) -> Value<'a> {
@@ -1069,6 +1441,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
     pub(crate) fn eval_args(&mut self, args: &'a [Argument<'a>]) -> Vec<Value<'a>> {
+        if let Some(pre) = self.pre_eval_args.take() {
+            return pre;
+        }
         let (mut out, spread_tail) = self.eval_args_spread(args);
         if let Some((_, tail)) = spread_tail {
             out.push(tail);

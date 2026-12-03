@@ -73,6 +73,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let o = o.clone();
                 o.props.iter().any(|(_, v)| self.value_reaches_db(v))
             }
+            Value::CondObj(c) => {
+                let c = c.clone();
+                c.any_obj(&mut |o| o.props.iter().any(|(_, v)| self.value_reaches_db(v)))
+            }
             Value::Array(items) => {
                 let items = items.clone();
                 items.iter().any(|v| self.value_reaches_db(v))
@@ -319,6 +323,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Object(o) => {
                 let o = o.clone();
                 o.props.iter().for_each(|(_, v)| self.mark_value_sites(v));
+            }
+            Value::CondObj(c) => {
+                let c = c.clone();
+                let mut objs = Vec::new();
+                c.visit_leaves(&mut |leaf| {
+                    if let super::value::CondLeaf::Obj(o) = leaf {
+                        objs.push(o.clone());
+                    }
+                });
+                for o in objs {
+                    o.props.iter().for_each(|(_, v)| self.mark_value_sites(v));
+                }
             }
             Value::Array(items) | Value::Reaching(items) | Value::OneOf(items) => {
                 let items = items.clone();

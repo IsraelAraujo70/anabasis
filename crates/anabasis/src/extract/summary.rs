@@ -63,10 +63,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.summarize_at.replace((self.file(), call.span)),
             self.summarized.take(),
         );
+        let prev_ran_async = std::mem::replace(&mut self.ran_async, false);
         self.eval_call_inner(call);
+        let call_ran_async = self.ran_async;
+        self.ran_async = prev_ran_async || call_ran_async;
         let summary = self.summarized.take();
         (self.summarize_at, self.summarized) = saved;
-        self.detach_unawaited(start, false, call.span);
+        self.detach_unawaited(start, false, call_ran_async, call.span);
         if let Some(summary) = summary {
             self.emit_summary(&summary, call.span);
         }
@@ -163,6 +166,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             std::mem::take(&mut self.tries),
             self.summarize_at.take(),
             std::mem::take(&mut self.process_db),
+            self.pre_eval_args.take(),
+            std::mem::replace(&mut self.ran_async, false),
         );
         let ops = self.capture(|x| {
             x.call_func(func, vec![Value::Unknown; params], span);
@@ -180,6 +185,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             tries,
             summarize_at,
             saved_process_db,
+            saved_pre_eval_args,
+            saved_ran_async,
         ) = saved;
         self.ambient = ambient;
         self.ambient_ctx = ambient_ctx;
@@ -192,6 +199,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.ambient_loops = ambient_loops;
         self.tries = tries;
         self.summarize_at = summarize_at;
+        self.pre_eval_args = saved_pre_eval_args;
+        self.ran_async = saved_ran_async;
         let detached_db = std::mem::replace(&mut self.process_db, saved_process_db);
         if detached_db.written_any_prop
             || !detached_db.written_props.is_empty()
@@ -371,6 +380,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             | Value::Enum(_) => true,
             Value::Array(items) => items.iter().all(|item| self.plain_data(item)),
             Value::Object(o) => !o.opaque && o.props.iter().all(|(_, v)| self.plain_data(v)),
+            Value::CondObj(c) => {
+                c.all_objs(&mut |o| !o.opaque && o.props.iter().all(|(_, v)| self.plain_data(v)))
+            }
             _ => false,
         }
     }

@@ -389,6 +389,15 @@ fn member_escapes(
 /// Whether the member expression at `node` (or one starting with it) is
 /// written: assigned, updated, deleted, or the callee of a mutating method.
 fn member_written(sem: &Semantic<'_>, node: NodeId, depth: u32) -> bool {
+    member_written_inner(sem, node, depth, false)
+}
+
+fn member_written_inner(
+    sem: &Semantic<'_>,
+    node: NodeId,
+    depth: u32,
+    is_member_below: bool,
+) -> bool {
     if depth > 32 {
         return true;
     }
@@ -398,24 +407,26 @@ fn member_written(sem: &Semantic<'_>, node: NodeId, depth: u32) -> bool {
     if parent == node {
         return false;
     }
-    let is_member = matches!(
-        nodes.kind(node),
-        AstKind::StaticMemberExpression(_)
-            | AstKind::ComputedMemberExpression(_)
-            | AstKind::PrivateFieldExpression(_)
-    );
+    let is_member = is_member_below
+        || matches!(
+            nodes.kind(node),
+            AstKind::StaticMemberExpression(_)
+                | AstKind::ComputedMemberExpression(_)
+                | AstKind::PrivateFieldExpression(_)
+        );
     match nodes.kind(parent) {
         AstKind::StaticMemberExpression(m) if m.object.span() == span => {
-            member_written(sem, parent, depth + 1)
+            member_written_inner(sem, parent, depth + 1, false)
         }
         AstKind::ComputedMemberExpression(m) if m.object.span() == span => {
-            member_written(sem, parent, depth + 1)
+            member_written_inner(sem, parent, depth + 1, false)
         }
         AstKind::ParenthesizedExpression(_)
         | AstKind::TSAsExpression(_)
         | AstKind::TSNonNullExpression(_)
         | AstKind::TSSatisfiesExpression(_)
-        | AstKind::ChainExpression(_) => member_written(sem, parent, depth + 1),
+        | AstKind::TSTypeAssertion(_)
+        | AstKind::ChainExpression(_) => member_written_inner(sem, parent, depth + 1, is_member),
         AstKind::AssignmentExpression(a) => is_member && a.left.span() == span,
         AstKind::UpdateExpression(_) => is_member,
         AstKind::UnaryExpression(u) => is_member && u.operator == UnaryOperator::Delete,
@@ -465,8 +476,25 @@ fn container_escapes(
         AstKind::ArrayExpression(_) => container_escapes(p, sem, parent, nest + 1, own, depth + 1),
         AstKind::ParenthesizedExpression(_)
         | AstKind::TSAsExpression(_)
-        | AstKind::TSSatisfiesExpression(_) => {
+        | AstKind::TSSatisfiesExpression(_)
+        | AstKind::TSNonNullExpression(_)
+        | AstKind::TSTypeAssertion(_)
+        | AstKind::LogicalExpression(_) => container_escapes(p, sem, parent, nest, own, depth + 1),
+        AstKind::ConditionalExpression(c) if c.test.span() != span => {
             container_escapes(p, sem, parent, nest, own, depth + 1)
+        }
+        AstKind::SpreadElement(_) => {
+            let outer = nodes.parent_id(parent);
+            if outer == parent {
+                true
+            } else {
+                match nodes.kind(outer) {
+                    AstKind::ObjectExpression(_) | AstKind::ArrayExpression(_) => {
+                        container_escapes(p, sem, outer, nest, own, depth + 1)
+                    }
+                    _ => true,
+                }
+            }
         }
         AstKind::CallExpression(c) => c.callee.span() == span || !safe_call(p, c),
         AstKind::VariableDeclarator(d) if d.init.as_ref().is_some_and(|i| i.span() == span) => {

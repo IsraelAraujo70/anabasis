@@ -11,9 +11,11 @@ use oxc_ast::ast::{
 use oxc_span::{GetSpan, Span};
 
 use super::super::ops::{self, ICond, IOp, IVal, Name};
-use super::super::value::{Func, FuncKind, Handle, RowVal, Sql, TimeLin, Value};
+use super::super::value::{
+    CondObj, Func, FuncKind, Handle, MAX_COND_LEAVES, Obj, RowVal, Sql, TimeLin, Value, name_of,
+};
 use super::super::{BindId, BindKind, Extractor, Frame};
-use super::bind::{forget_random, path_value, value_contains};
+use super::bind::{forget_random, path_value};
 use super::compare::predicate_states;
 use super::member::class_method;
 use super::{chain_opaque, prop_name, strip_parens};
@@ -27,14 +29,34 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return Value::Unknown;
         }
         let start = self.block.len();
+        let prev_ran_async = std::mem::replace(&mut self.ran_async, false);
         let value = self.eval_call_inner(call);
-        self.detach_unawaited(start, awaited, call.span);
+        let call_ran_async = self.ran_async;
+        // Propagate `call_ran_async` unconditionally: a real `await` restores
+        // `ran_async` in `Expression::AwaitExpression`, whereas `return` /
+        // expression-arrow forwarding sets `awaited = true` without awaiting
+        // the returned Promise (#100 R1 #6).
+        self.ran_async = prev_ran_async || call_ran_async;
+        self.detach_unawaited(start, awaited, call_ran_async, call.span);
         value
     }
     /// Statements started by a call whose promise is not awaited where it
     /// starts may run after whatever follows: their place in the order is
     /// not known.
-    pub(crate) fn detach_unawaited(&mut self, start: usize, awaited: bool, span: Span) {
+    ///
+    /// A synchronous helper over already-fetched rows (no DB statements and no
+    /// `async` function run) keeps its pure control flow (`for..of` / `if` /
+    /// `throw`) without being reported as unawaited database work (#100). An
+    /// unawaited `async` function with zero DB statements turns throws into
+    /// rejected promises rather than throwing synchronously in the caller, so
+    /// its pure throws are dropped soundly.
+    pub(crate) fn detach_unawaited(
+        &mut self,
+        start: usize,
+        awaited: bool,
+        ran_async: bool,
+        span: Span,
+    ) {
         // Statements an argument awaited ran before the call started.
         let start = start.max(self.settled.min(self.block.len()));
         if awaited || self.block.len() <= start {
@@ -42,7 +64,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let ops: Vec<IOp> = self.block.drain(start..).collect();
         if statements(&ops) == 0 {
-            self.block.extend(ops);
+            if !ran_async {
+                self.block.extend(ops);
+            }
             return;
         }
         self.havoc_all(
@@ -199,10 +223,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let f = f.clone();
                 self.function_method(call, &f, prop)
             }
-            Value::Delegate(h, model) => {
-                let data = self.p.data;
-                data.model_call(self, call, *h, *model, prop)
-            }
+            Value::Delegate(h, model) => self.dispatch_model_call(call, *h, *model, prop),
             Value::Rows {
                 bind,
                 entity,
@@ -338,7 +359,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         if matches!(
             object,
-            Value::Row(_) | Value::Name(_) | Value::Object(_) | Value::Time(_)
+            Value::Row(_) | Value::Name(_) | Value::Object(_) | Value::CondObj(_) | Value::Time(_)
         ) {
             self.make_dirty(object);
         }
@@ -550,6 +571,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return Value::Unknown;
         }
         let key = func.key();
+        let is_async = match func.kind {
+            FuncKind::Function(f) => f.r#async,
+            FuncKind::Arrow(a) => a.r#async,
+        };
+        if is_async {
+            self.ran_async = true;
+        }
         if self.frames.iter().any(|f| f.func == key) {
             if self.value_reaches_db(&Value::Func(func.clone())) {
                 self.havoc_all(
@@ -756,9 +784,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         for arg in &args {
             self.make_dirty(arg);
         }
-        let fragment = args
-            .iter()
-            .any(|v| value_contains(v, &|v| matches!(v, Value::Sql(_))));
+        let fragment = args.iter().any(|v| self.value_has_sql(v));
         let db_return = if reaches {
             // An unknown mutator call (`Object.assign(box, { d })`, `arr.push(d)`,
             // `map.set(k, d)`, `Object.defineProperty(this, 'd', ...)`, `Reflect.set(...)`)
@@ -814,8 +840,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     for element in &list.elements {
                         match element.as_expression() {
                             Some(e) => {
-                                x.awaited = true;
-                                items.push(x.eval(e));
+                                let prev_ran_async = x.ran_async;
+                                x.ran_async = false;
+                                let mut item = Value::Unknown;
+                                let elem_ops = x.capture(|y| {
+                                    y.awaited = true;
+                                    item = y.eval(e);
+                                });
+                                let elem_ran_async = x.ran_async;
+                                x.ran_async = prev_ran_async || elem_ran_async;
+                                // An async element with zero DB statements turns throws
+                                // into rejected promises rather than throwing before
+                                // concurrent siblings start (#100 R1 #7).
+                                if !(elem_ran_async && statements(&elem_ops) == 0) {
+                                    x.block.extend(elem_ops);
+                                }
+                                items.push(item);
                             }
                             None => items.push(Value::Unknown),
                         }
@@ -1028,6 +1068,323 @@ impl<'p, 'a> Extractor<'p, 'a> {
         });
         value
     }
+    /// Dispatches `client.<model>.<method>(args)` after evaluating arguments
+    /// once, expanding any bounded `Value::CondObj` trees (from conditional
+    /// spreads in `data` / `where`, #100) into `IOp::If` branches, and lifting
+    /// top-level `AND` compare-and-set / parent-relation filters so the
+    /// data-access layer preserves them (#100).
+    fn dispatch_model_call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        h: Handle,
+        model: usize,
+        method: &str,
+    ) -> Value<'a> {
+        let args = self.eval_args(&call.arguments);
+        let mut budget = MAX_COND_LEAVES;
+        self.expand_model_call(call, h, model, method, args, &mut budget)
+    }
+    fn expand_model_call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        h: Handle,
+        model: usize,
+        method: &str,
+        mut args: Vec<Value<'a>>,
+        budget: &mut usize,
+    ) -> Value<'a> {
+        if let Some((cond, site, then_args, else_args)) = split_first_cond_in_args(&args, 0) {
+            if *budget >= 2 {
+                *budget -= 1;
+                let mut tv = Value::Unknown;
+                let then = self.capture(|x| {
+                    tv = x.expand_model_call(call, h, model, method, then_args, budget);
+                });
+                let mut ev = Value::Unknown;
+                let otherwise = self.capture(|x| {
+                    ev = x.expand_model_call(call, h, model, method, else_args, budget);
+                });
+                if !then.is_empty() || !otherwise.is_empty() {
+                    self.emit(IOp::If {
+                        cond,
+                        site,
+                        then,
+                        otherwise,
+                    });
+                }
+                return self.merge(tv, ev);
+            }
+            // Branch budget exhausted: collapse remaining conditional objects
+            // soundly to `Unknown` (triggers `to: "unknown"` / `havoc`).
+            args = args.into_iter().map(collapse_cond_to_unknown).collect();
+        }
+        args = args.into_iter().map(unwrap_cond_leaves).collect();
+        self.lift_where_and_filters(model, &mut args);
+        self.pre_eval_args = Some(args);
+        let data = self.p.data;
+        let out = data.model_call(self, call, h, model, method);
+        self.pre_eval_args = None;
+        out
+    }
+    /// Lifts unambiguous top-level `AND` compare-and-set (`status: row.status`)
+    /// and parent relation filters (`order: { status: ACTIVE }`, plus its FK)
+    /// onto `where`'s top-level properties (while keeping `AND` intact so
+    /// `status_filter`, `num_filter`, `where_exact`, `where_only_names_row`,
+    /// and `lookups_by_set_later` remain conservative/exact, #100).
+    fn lift_where_and_filters(&self, model: usize, args: &mut [Value<'a>]) {
+        let Some(entity) = self.model_entity[model] else {
+            return;
+        };
+        let Some(Value::Object(opts)) = args.first() else {
+            return;
+        };
+        if opts.opaque {
+            return;
+        }
+        let t = &self.p.data.table;
+        let where_key = &t.args.r#where;
+        let Value::Object(w) = opts.get(where_key) else {
+            return;
+        };
+        if w.opaque || matches!(w.get(&t.filter.and), Value::Undefined) {
+            return;
+        }
+        let mut clauses: Vec<Rc<Obj<'a>>> = Vec::new();
+        collect_and_clauses(&w, &t.filter.and, &mut clauses, 0);
+        if clauses.is_empty() {
+            return;
+        }
+        let mut lifted: Vec<(String, Value<'a>)> = Vec::new();
+        // 1. Compare-and-set (`status: current.status` or `{ equals: current.status }`).
+        if let Some(status_field) = self.ents[entity].status_field.as_deref()
+            && matches!(w.get(status_field), Value::Undefined)
+        {
+            for clause in &clauses {
+                let raw = clause.get(status_field);
+                let inner = match &raw {
+                    Value::Object(o) if !o.opaque && o.props.len() == 1 => o.get(&t.filter.equals),
+                    other => other.clone(),
+                };
+                if let Value::Status(bind) = inner
+                    && self.binds[bind].entity == Some(entity)
+                {
+                    lifted.push((status_field.to_owned(), raw));
+                    break;
+                }
+            }
+        }
+        // 2. Parent relation filters (`relation: { ... }`) and their FK values.
+        let schema_model = &self.p.schema.models[self.ents[entity].model];
+        for (fk, target, _) in schema_model.relations() {
+            let Some(relation) = schema_model.relation_field(&fk.name) else {
+                continue;
+            };
+            if !self
+                .ents
+                .iter()
+                .any(|e| self.p.schema.models[e.model].name == target)
+            {
+                continue;
+            }
+            if matches!(w.get(relation), Value::Undefined) {
+                for clause in &clauses {
+                    if let Value::Object(rel_obj) = clause.get(relation)
+                        && !rel_obj.opaque
+                        && !rel_obj.has(&t.filter.is_not)
+                    {
+                        lifted.push((relation.to_owned(), Value::Object(rel_obj)));
+                        break;
+                    }
+                }
+            }
+            if matches!(w.get(&fk.name), Value::Undefined) {
+                for clause in &clauses {
+                    let raw = clause.get(&fk.name);
+                    let named = match &raw {
+                        Value::Object(o) if !o.opaque && o.props.len() == 1 => {
+                            o.get(&t.filter.equals)
+                        }
+                        other => other.clone(),
+                    };
+                    if name_of(&named).is_some() {
+                        lifted.push((fk.name.clone(), raw));
+                        break;
+                    }
+                }
+            }
+        }
+        if lifted.is_empty() {
+            return;
+        }
+        let mut new_w = (*w).clone();
+        new_w.props.extend(lifted);
+        let mut new_opts = (**opts).clone();
+        new_opts
+            .props
+            .push((where_key.clone(), Value::Object(Rc::new(new_w))));
+        args[0] = Value::Object(Rc::new(new_opts));
+    }
+}
+
+fn collect_and_clauses<'a>(obj: &Obj<'a>, and_key: &str, out: &mut Vec<Rc<Obj<'a>>>, depth: u32) {
+    if depth > 6 {
+        return;
+    }
+    match obj.get(and_key) {
+        Value::Object(inner) if !inner.opaque => {
+            out.push(inner.clone());
+            collect_and_clauses(&inner, and_key, out, depth + 1);
+        }
+        Value::Array(items) => {
+            for item in items.iter() {
+                if let Value::Object(inner) = item
+                    && !inner.opaque
+                {
+                    out.push(inner.clone());
+                    collect_and_clauses(inner, and_key, out, depth + 1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Finds the first `Value::CondObj` inside `args` (up to depth 6) and returns
+/// `(cond, site, then_args, else_args)`.
+#[allow(clippy::type_complexity)]
+fn split_first_cond_in_args<'a>(
+    args: &[Value<'a>],
+    depth: u32,
+) -> Option<(ICond, ops::Site, Vec<Value<'a>>, Vec<Value<'a>>)> {
+    for (i, arg) in args.iter().enumerate() {
+        if let Some((cond, site, tv, ev)) = split_first_cond(arg, depth) {
+            let mut then_args = args.to_vec();
+            let mut else_args = args.to_vec();
+            then_args[i] = tv;
+            else_args[i] = ev;
+            return Some((cond, site, then_args, else_args));
+        }
+    }
+    None
+}
+
+#[allow(clippy::type_complexity)]
+fn split_first_cond<'a>(
+    v: &Value<'a>,
+    depth: u32,
+) -> Option<(ICond, ops::Site, Value<'a>, Value<'a>)> {
+    if depth > 6 {
+        return None;
+    }
+    match v {
+        Value::CondObj(c) => match c.as_ref() {
+            CondObj::Leaf(leaf) => {
+                let plain = CondObj::leaf_to_value(leaf);
+                // Recurse into leaf's inner values in case a nested CondObj exists.
+                split_first_cond(&plain, depth + 1)
+            }
+            CondObj::Branch {
+                cond,
+                site,
+                then,
+                otherwise,
+            } => {
+                let tv = match then.as_ref() {
+                    CondObj::Leaf(leaf) => CondObj::leaf_to_value(leaf),
+                    _ => Value::CondObj(then.clone()),
+                };
+                let ev = match otherwise.as_ref() {
+                    CondObj::Leaf(leaf) => CondObj::leaf_to_value(leaf),
+                    _ => Value::CondObj(otherwise.clone()),
+                };
+                Some((cond.clone(), site.clone(), tv, ev))
+            }
+        },
+        Value::Object(o) => {
+            for (i, (k, pv)) in o.props.iter().enumerate() {
+                // Skip a property shadowed by a later entry with the same key.
+                if o.props[i + 1..].iter().any(|(k2, _)| k2 == k) {
+                    continue;
+                }
+                if let Some((cond, site, tv, ev)) = split_first_cond(pv, depth + 1) {
+                    let mut then_o = (**o).clone();
+                    let mut else_o = (**o).clone();
+                    then_o.props[i].1 = tv;
+                    else_o.props[i].1 = ev;
+                    return Some((
+                        cond,
+                        site,
+                        Value::Object(Rc::new(then_o)),
+                        Value::Object(Rc::new(else_o)),
+                    ));
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for (i, iv) in items.iter().enumerate() {
+                if let Some((cond, site, tv, ev)) = split_first_cond(iv, depth + 1) {
+                    let mut then_items = (**items).clone();
+                    let mut else_items = (**items).clone();
+                    then_items[i] = tv;
+                    else_items[i] = ev;
+                    return Some((
+                        cond,
+                        site,
+                        Value::Array(Rc::new(then_items)),
+                        Value::Array(Rc::new(else_items)),
+                    ));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn unwrap_cond_leaves<'a>(v: Value<'a>) -> Value<'a> {
+    match v {
+        Value::CondObj(c) => match c.as_ref() {
+            CondObj::Leaf(leaf) => unwrap_cond_leaves(CondObj::leaf_to_value(leaf)),
+            CondObj::Branch { .. } => Value::Unknown,
+        },
+        Value::Object(o) => {
+            let mut next = (*o).clone();
+            next.props = next
+                .props
+                .into_iter()
+                .map(|(k, pv)| (k, unwrap_cond_leaves(pv)))
+                .collect();
+            Value::Object(Rc::new(next))
+        }
+        Value::Array(items) => Value::Array(Rc::new(
+            items.iter().cloned().map(unwrap_cond_leaves).collect(),
+        )),
+        other => other,
+    }
+}
+
+fn collapse_cond_to_unknown<'a>(v: Value<'a>) -> Value<'a> {
+    match v {
+        Value::CondObj(_) => Value::Unknown,
+        Value::Object(o) => {
+            let mut next = (*o).clone();
+            next.props = next
+                .props
+                .into_iter()
+                .map(|(k, pv)| (k, collapse_cond_to_unknown(pv)))
+                .collect();
+            Value::Object(Rc::new(next))
+        }
+        Value::Array(items) => Value::Array(Rc::new(
+            items
+                .iter()
+                .cloned()
+                .map(collapse_cond_to_unknown)
+                .collect(),
+        )),
+        other => other,
+    }
 }
 
 /// What a key missing from a table may still find: the members of
@@ -1153,7 +1510,8 @@ pub(super) fn func_params<'a>(kind: FuncKind<'a>) -> &'a oxc_ast::ast::FormalPar
     }
 }
 
-/// Statements in `ops`, counting a loop as many.
+/// Statements in `ops`, counting a loop that reaches the database as many
+/// and a pure loop over already-fetched rows as zero (#100).
 fn statements(ops: &[IOp]) -> usize {
     ops.iter()
         .map(|op| match op {
@@ -1161,8 +1519,14 @@ fn statements(ops: &[IOp]) -> usize {
                 then, otherwise, ..
             } => statements(then) + statements(otherwise),
             IOp::Block { body, .. } => statements(body),
-            IOp::ForEach { body, .. } if !body.is_empty() => 2,
-            IOp::Throw { .. } | IOp::Exit(_) | IOp::ForEach { .. } => 0,
+            IOp::ForEach { body, .. } => {
+                if statements(body) > 0 {
+                    2
+                } else {
+                    0
+                }
+            }
+            IOp::Throw { .. } | IOp::Exit(_) => 0,
             _ => 1,
         })
         .sum()

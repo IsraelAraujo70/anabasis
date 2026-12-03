@@ -289,6 +289,12 @@ pub(crate) struct Extractor<'p, 'a> {
     pub(crate) process_db: ProcessDbState<'a>,
     /// The summary being computed called code it lost track of.
     pub summary_lost: bool,
+    /// Pre-evaluated arguments handed to `data.model_call` while expanding a
+    /// conditional object argument (`Value::CondObj`) or normalized `where` (#100).
+    pub(crate) pre_eval_args: Option<Vec<Value<'a>>>,
+    /// Whether the call currently being evaluated invoked an `async` function
+    /// whose rejection would not throw synchronously when unawaited (#100).
+    pub(crate) ran_async: bool,
 }
 
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -305,6 +311,8 @@ pub(crate) struct SharedDbState {
 #[derive(Default)]
 pub(crate) struct ProcessDbState<'a> {
     pub containers: HashSet<u32>,
+    /// Mutable container ids that may also carry a dynamic SQL fragment (#100 R2 #1/#2).
+    pub sql_containers: HashSet<u32>,
     pub container_links: HashMap<u32, Vec<u32>>,
     pub container_sites: HashMap<u32, Vec<Value<'a>>>,
     /// `(class_key, field_name_or_any, is_static)` targets holding a `Value::Mutable`.
@@ -831,6 +839,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             mutable_globals: HashMap::new(),
             process_db: ProcessDbState::default(),
             summary_lost: false,
+            pre_eval_args: None,
+            ran_async: false,
             settled: 0,
             moved_keys: BTreeSet::new(),
             parent_locks: HashMap::new(),

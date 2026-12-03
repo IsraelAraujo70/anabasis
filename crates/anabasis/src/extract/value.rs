@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use oxc_ast::ast::{ArrowFunctionExpression, Class, Function};
 
-use super::ops::{BindId, ICond, IRow, Name};
+use super::ops::{BindId, ICond, IRow, Name, Site};
 use crate::ir::Loc;
 use crate::project::FileId;
 
@@ -121,6 +121,243 @@ pub enum Value<'a> {
     /// Behaves like `Unknown` until a DB-reaching value is written into it,
     /// after which it behaves like `Reaching` across all aliases (#73).
     Mutable(u32),
+    /// A bounded decision tree of statically-known non-opaque objects (from
+    /// conditional spreads such as `...(cond ? { status: S } : {})` or
+    /// `...(cond && { status: S })`, #100).
+    CondObj(Rc<CondObj<'a>>),
+}
+
+/// One leaf of a conditional object value (#100).
+#[derive(Clone)]
+pub enum CondLeaf<'a> {
+    /// A statically-known non-opaque object literal.
+    Obj(Rc<Obj<'a>>),
+    /// `null`: spreads as empty `{}`, passes directly as `Value::Null`.
+    Null,
+    /// `undefined`: spreads as empty `{}`, passes directly as `Value::Undefined`.
+    Undefined,
+    /// A falsy primitive (`false`, or the falsy arm of `cond && obj`): spreads as
+    /// empty `{}`, passes directly as `Unknown`.
+    Falsy,
+}
+
+/// A bounded decision tree of statically-known object values (#100).
+#[derive(Clone)]
+pub enum CondObj<'a> {
+    Leaf(CondLeaf<'a>),
+    Branch {
+        cond: ICond,
+        site: Site,
+        then: Rc<CondObj<'a>>,
+        otherwise: Rc<CondObj<'a>>,
+    },
+}
+
+/// Maximum number of leaves kept for conditional object spreads before
+/// collapsing soundly to an opaque object (#100).
+pub const MAX_COND_LEAVES: usize = 8;
+
+impl<'a> CondObj<'a> {
+    pub fn leaf_count(&self) -> usize {
+        match self {
+            CondObj::Leaf(_) => 1,
+            CondObj::Branch {
+                then, otherwise, ..
+            } => then.leaf_count() + otherwise.leaf_count(),
+        }
+    }
+
+    pub fn has_obj(&self) -> bool {
+        match self {
+            CondObj::Leaf(CondLeaf::Obj(_)) => true,
+            CondObj::Leaf(_) => false,
+            CondObj::Branch {
+                then, otherwise, ..
+            } => then.has_obj() || otherwise.has_obj(),
+        }
+    }
+
+    pub fn all_objs_present(&self) -> bool {
+        match self {
+            CondObj::Leaf(CondLeaf::Obj(_)) => true,
+            CondObj::Leaf(_) => false,
+            CondObj::Branch {
+                then, otherwise, ..
+            } => then.all_objs_present() && otherwise.all_objs_present(),
+        }
+    }
+
+    pub fn has_falsy(&self) -> bool {
+        match self {
+            CondObj::Leaf(CondLeaf::Falsy) => true,
+            CondObj::Leaf(_) => false,
+            CondObj::Branch {
+                then, otherwise, ..
+            } => then.has_falsy() || otherwise.has_falsy(),
+        }
+    }
+
+    pub fn any_obj(&self, f: &mut impl FnMut(&Obj<'a>) -> bool) -> bool {
+        match self {
+            CondObj::Leaf(CondLeaf::Obj(o)) => f(o),
+            CondObj::Leaf(_) => false,
+            CondObj::Branch {
+                then, otherwise, ..
+            } => then.any_obj(f) || otherwise.any_obj(f),
+        }
+    }
+
+    pub fn all_objs(&self, f: &mut impl FnMut(&Obj<'a>) -> bool) -> bool {
+        match self {
+            CondObj::Leaf(CondLeaf::Obj(o)) => f(o),
+            CondObj::Leaf(_) => true,
+            CondObj::Branch {
+                then, otherwise, ..
+            } => then.all_objs(f) && otherwise.all_objs(f),
+        }
+    }
+
+    pub fn visit_leaves(&self, f: &mut impl FnMut(&CondLeaf<'a>)) {
+        match self {
+            CondObj::Leaf(leaf) => f(leaf),
+            CondObj::Branch {
+                then, otherwise, ..
+            } => {
+                then.visit_leaves(f);
+                otherwise.visit_leaves(f);
+            }
+        }
+    }
+
+    pub fn map_leaves(&self, f: &mut impl FnMut(&CondLeaf<'a>) -> CondLeaf<'a>) -> CondObj<'a> {
+        match self {
+            CondObj::Leaf(leaf) => CondObj::Leaf(f(leaf)),
+            CondObj::Branch {
+                cond,
+                site,
+                then,
+                otherwise,
+            } => CondObj::Branch {
+                cond: cond.clone(),
+                site: site.clone(),
+                then: Rc::new(then.map_leaves(f)),
+                otherwise: Rc::new(otherwise.map_leaves(f)),
+            },
+        }
+    }
+
+    /// Converts a clean non-opaque object, conditional object, nullish value,
+    /// or `false` into a `CondObj` suitable for spreading.
+    pub fn as_spread_value(v: &Value<'a>) -> Option<Rc<CondObj<'a>>> {
+        match v {
+            Value::Object(o) if !o.opaque => Some(Rc::new(CondObj::Leaf(CondLeaf::Obj(o.clone())))),
+            Value::CondObj(c) => Some(c.clone()),
+            Value::Null => Some(Rc::new(CondObj::Leaf(CondLeaf::Null))),
+            Value::Undefined => Some(Rc::new(CondObj::Leaf(CondLeaf::Undefined))),
+            Value::Bool(false) => Some(Rc::new(CondObj::Leaf(CondLeaf::Falsy))),
+            _ => None,
+        }
+    }
+
+    /// Spreads `ext` onto every `Obj` leaf of `self`, respecting `max_leaves`.
+    pub fn spread_onto(&self, ext: &CondObj<'a>, max_leaves: usize) -> Option<CondObj<'a>> {
+        if self.leaf_count().saturating_mul(ext.leaf_count()) > max_leaves {
+            return None;
+        }
+        fn apply<'a>(base: &CondObj<'a>, ext: &CondObj<'a>) -> CondObj<'a> {
+            match base {
+                CondObj::Leaf(CondLeaf::Obj(base_obj)) => ext.map_leaves(&mut |leaf| match leaf {
+                    CondLeaf::Obj(ext_obj) => {
+                        let mut props = base_obj.props.clone();
+                        props.extend(ext_obj.props.iter().cloned());
+                        CondLeaf::Obj(Rc::new(Obj {
+                            props,
+                            opaque: false,
+                            absent: Vec::new(),
+                        }))
+                    }
+                    CondLeaf::Null | CondLeaf::Undefined | CondLeaf::Falsy => {
+                        CondLeaf::Obj(base_obj.clone())
+                    }
+                }),
+                CondObj::Leaf(other) => CondObj::Leaf(other.clone()),
+                CondObj::Branch {
+                    cond,
+                    site,
+                    then,
+                    otherwise,
+                } => CondObj::Branch {
+                    cond: cond.clone(),
+                    site: site.clone(),
+                    then: Rc::new(apply(then, ext)),
+                    otherwise: Rc::new(apply(otherwise, ext)),
+                },
+            }
+        }
+        Some(apply(self, ext))
+    }
+
+    /// Replaces `Nullish` leaves with `fallback` (for `condObj ?? fallback`).
+    pub fn replace_nullish(
+        &self,
+        fallback: &CondObj<'a>,
+        max_leaves: usize,
+    ) -> Option<CondObj<'a>> {
+        let mut nullish_count = 0usize;
+        self.visit_leaves(&mut |l| {
+            if matches!(l, CondLeaf::Null | CondLeaf::Undefined) {
+                nullish_count += 1;
+            }
+        });
+        let total = self
+            .leaf_count()
+            .saturating_sub(nullish_count)
+            .saturating_add(nullish_count.saturating_mul(fallback.leaf_count()));
+        if total > max_leaves {
+            return None;
+        }
+        fn apply<'a>(node: &CondObj<'a>, fallback: &CondObj<'a>) -> CondObj<'a> {
+            match node {
+                CondObj::Leaf(CondLeaf::Null | CondLeaf::Undefined) => fallback.clone(),
+                CondObj::Leaf(other) => CondObj::Leaf(other.clone()),
+                CondObj::Branch {
+                    cond,
+                    site,
+                    then,
+                    otherwise,
+                } => CondObj::Branch {
+                    cond: cond.clone(),
+                    site: site.clone(),
+                    then: Rc::new(apply(then, fallback)),
+                    otherwise: Rc::new(apply(otherwise, fallback)),
+                },
+            }
+        }
+        Some(apply(self, fallback))
+    }
+
+    /// Value of a leaf when used directly (not spread into an object literal).
+    pub fn leaf_to_value(leaf: &CondLeaf<'a>) -> Value<'a> {
+        match leaf {
+            CondLeaf::Obj(o) => Value::Object(o.clone()),
+            CondLeaf::Null => Value::Null,
+            CondLeaf::Undefined => Value::Undefined,
+            CondLeaf::Falsy => Value::Unknown,
+        }
+    }
+}
+
+/// Replaces any `ICond::Elapsed` inside `cond` with `ICond::Opaque`, since a
+/// conditional object may be stored and consumed after later statements advance
+/// the abstract clock (#100).
+pub fn strip_elapsed(cond: ICond) -> ICond {
+    match cond {
+        ICond::Elapsed { .. } => ICond::Opaque,
+        ICond::Not(c) => ICond::Not(Box::new(strip_elapsed(*c))),
+        ICond::And(cs) => ICond::And(cs.into_iter().map(strip_elapsed).collect()),
+        ICond::Or(cs) => ICond::Or(cs.into_iter().map(strip_elapsed).collect()),
+        other => other,
+    }
 }
 
 /// `now·clock + stamp·(a time field of a read) + k` milliseconds. `Date`
@@ -438,6 +675,7 @@ impl<'a> Value<'a> {
             }
             (Value::Func(a), Value::Func(b)) => Rc::ptr_eq(a, b),
             (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),
+            (Value::CondObj(a), Value::CondObj(b)) => Rc::ptr_eq(a, b),
             (Value::Namespace, Value::Namespace) => true,
             (Value::DecimalCtor, Value::DecimalCtor) => true,
             (Value::Decimal(a), Value::Decimal(b)) => a.same(b),
