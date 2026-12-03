@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use everystate::ast::{Bound, E, InstNode, LetDef, ModuleNode, Node, SelK, Unit};
+use everystate::ast::{Bound, E, InstNode, K, LetDef, ModuleNode, Node, SelK, Unit};
 use everystate::cfg::Config;
 use everystate::host::NativeHost;
 use everystate::intern::{name_str, str_of};
@@ -60,12 +60,23 @@ const NO_EFFECT: &[&str] = &[
 ];
 const NO_EFFECT_WITH_VALUE: &[&str] = &["-metadir"];
 
-/// The command line `everystate::cli::run_cli` gets, or the exit status to
-/// stop with and what to print.
-fn parse(args: &[String]) -> Result<Vec<String>, (u8, String)> {
+/// Parsed `anabasis tla` command line.
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedArgs {
+    argv: Vec<String>,
+    config: Option<String>,
+    multi_worker: Option<String>,
+}
+
+/// The command line `everystate::cli::run_cli` gets, along with the last
+/// `-config` and `-workers` values parsed directly from option/value pairs
+/// (so a `-config` value named `"-workers"` is never mistaken for a flag).
+fn parse_args(args: &[String]) -> Result<ParsedArgs, (u8, String)> {
     let usage = |msg: String| (exit::USAGE, format!("Error: {msg}\n{USAGE}"));
     let mut out: Vec<String> = Vec::new();
     let mut spec: Option<String> = None;
+    let mut config: Option<String> = None;
+    let mut workers: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -76,9 +87,18 @@ fn parse(args: &[String]) -> Result<Vec<String>, (u8, String)> {
         };
         match a {
             "-h" | "-help" | "--help" => return Err((exit::SUCCESS, USAGE.to_string())),
-            "-config" | "-workers" => {
+            "-config" => {
+                let v = value(i)?;
+                config = Some(v.clone());
                 out.push(a.to_string());
-                out.push(value(i)?);
+                out.push(v);
+                i += 1;
+            }
+            "-workers" => {
+                let v = value(i)?;
+                workers = Some(v.clone());
+                out.push(a.to_string());
+                out.push(v);
                 i += 1;
             }
             "-deadlock" => out.push(a.to_string()),
@@ -114,30 +134,33 @@ fn parse(args: &[String]) -> Result<Vec<String>, (u8, String)> {
     } else {
         format!("{spec}.tla")
     });
-    Ok(out)
+    let multi_worker = workers.filter(|w| w == "auto" || w.parse::<usize>().is_ok_and(|n| n > 1));
+    Ok(ParsedArgs {
+        argv: out,
+        config,
+        multi_worker,
+    })
 }
 
 /// Runs `anabasis tla` with `args` (what follows `tla`) and returns its exit
 /// status.
 pub fn run(args: &[String]) -> u8 {
-    let argv = match parse(args) {
-        Ok(argv) => argv,
+    let parsed = match parse_args(args) {
+        Ok(parsed) => parsed,
         Err((code, text)) => {
             print!("{text}");
             return code;
         }
     };
+    let argv = parsed.argv;
     let spec = Path::new(argv.last().expect("parse names the spec last"));
-    // The checker, as TLC, reads the last `-config`.
-    let config = argv
-        .iter()
-        .rposition(|a| a == "-config")
-        .map(|i| argv[i + 1].as_str());
+    let config = parsed.config.as_deref();
+    let multi_worker = parsed.multi_worker.as_deref();
     // Run the pre-check on a separate thread so parsing modules and the
     // configuration does not intern strings into the checker's own string
     // table before `run_cli` starts (string ids decide value order).
     let (refused, uses_tlc_180) = std::thread::scope(|s| {
-        s.spawn(|| check_unsupported(spec, config))
+        s.spawn(|| check_unsupported(spec, config, multi_worker))
             .join()
             .expect("pre-check thread")
     });
@@ -150,9 +173,10 @@ pub fn run(args: &[String]) -> u8 {
         );
         return exit::ERROR;
     }
-    // Specs that load an embedded library module or use ALIAS are compared
-    // against TLC 1.8.0 + library (TLC 1.7.4 does not run them); plain specs
-    // follow TLC 1.7.4's string interning order (#156).
+    // Specs that load an embedded library module or use TLC 1.8.0 features
+    // (ALIAS, POSTCONDITION, TLCGet("config")) are compared against TLC 1.8.0 +
+    // library (TLC 1.7.4 does not run them); plain specs follow TLC 1.7.4's
+    // string interning order (#156, #158).
     struct Tlc180OrderGuard;
     impl Drop for Tlc180OrderGuard {
         fn drop(&mut self) {
@@ -164,7 +188,11 @@ pub fn run(args: &[String]) -> u8 {
     status(everystate::cli::run_cli(&argv, Rc::new(NativeHost), &[]))
 }
 
-fn check_unsupported(spec: &Path, config: Option<&str>) -> (Vec<String>, bool) {
+fn check_unsupported(
+    spec: &Path,
+    config: Option<&str>,
+    multi_worker: Option<&str>,
+) -> (Vec<String>, bool) {
     let cfg_path = config_file(spec, config);
     let mut cfg_read_refused = Vec::new();
     let cfg_text = read(&cfg_path, &mut cfg_read_refused);
@@ -173,28 +201,59 @@ fn check_unsupported(spec: &Path, config: Option<&str>) -> (Vec<String>, bool) {
         .as_deref()
         .and_then(|text| everystate::cfg::parse_config(text).ok());
 
-    let mut roles = Roles::default();
+    let mut roles = Roles {
+        has_cfg: cfg.is_some(),
+        has_postcondition: match &cfg {
+            Some(c) => !c.postconditions.is_empty(),
+            None => cfg_words
+                .iter()
+                .any(|(_, w)| w == "POSTCONDITION" || w == "POSTCONDITIONS"),
+        },
+        ..Roles::default()
+    };
     if let Some(c) = &cfg {
-        roles.invariants.extend(c.invariants.iter().cloned());
-        roles.constraints.extend(c.constraints.iter().cloned());
-        roles
-            .action_constraints
-            .extend(c.action_constraints.iter().cloned());
         roles.alias = c.alias.clone();
-        for name in c
-            .init
-            .iter()
-            .chain(c.next.iter())
-            .chain(c.spec.iter())
-            .chain(c.properties.iter())
-            .chain(c.view.iter())
-            .chain(c.alias.iter())
-            .chain(c.symmetry.iter())
-            .chain(c.postconditions.iter())
-            .chain(c.possible.iter())
-            .chain(c.constants.iter().filter_map(|d| d.subst.as_ref()))
-        {
-            roles.other.insert(name.clone());
+        roles.has_properties = !c.properties.is_empty();
+        if let Some(name) = &c.init {
+            roles.roots.push((name.clone(), role::INIT));
+        }
+        if let Some(name) = &c.next {
+            roles.roots.push((name.clone(), role::NEXT));
+        }
+        if let Some(name) = &c.spec {
+            roles.roots.push((name.clone(), role::SPEC));
+        }
+        for name in &c.invariants {
+            roles.roots.push((name.clone(), role::INVARIANT));
+        }
+        for name in &c.constraints {
+            roles.roots.push((name.clone(), role::CONSTRAINT));
+        }
+        for name in &c.action_constraints {
+            roles.roots.push((name.clone(), role::ACTION_CONSTRAINT));
+        }
+        for name in &c.postconditions {
+            roles.roots.push((name.clone(), role::POSTCONDITION));
+        }
+        if let Some(name) = &c.view {
+            roles.roots.push((name.clone(), role::VIEW));
+        }
+        if let Some(name) = &c.alias {
+            roles.roots.push((name.clone(), role::ALIAS));
+        }
+        for name in &c.properties {
+            roles.roots.push((name.clone(), role::PROPERTY));
+        }
+        if let Some(name) = &c.symmetry {
+            roles.roots.push((name.clone(), role::SYMMETRY));
+        }
+        for name in &c.possible {
+            roles.roots.push((name.clone(), role::UNKNOWN));
+        }
+        for d in &c.constants {
+            if let Some(sub) = &d.subst {
+                roles.const_substs.push((d.name.clone(), sub.clone()));
+            }
         }
     }
 
@@ -226,8 +285,15 @@ fn check_unsupported(spec: &Path, config: Option<&str>) -> (Vec<String>, bool) {
         }
     }
 
-    let (mut refused, uses_tlc_180) =
-        unsupported(spec, &roles, &cfg_path, &cfg_words, &cfg_names, &cfg_used);
+    let (mut refused, uses_tlc_180) = unsupported(
+        spec,
+        &roles,
+        multi_worker,
+        &cfg_path,
+        &cfg_words,
+        &cfg_names,
+        &cfg_used,
+    );
     refused.extend(cfg_read_refused);
     refused.extend(unsupported_config(&cfg_path, &cfg_words, cfg.as_ref()));
     // one line for two uses on one line
@@ -315,14 +381,6 @@ const RANDOM: &[(&str, &str)] = &[
 
 /// Configuration keywords that are refused by name, with why.
 const NEWER_CONFIG: &[(&str, &str)] = &[
-    (
-        "POSTCONDITION",
-        "TLC 1.8.0 reads it and the checker answers differently (a constant postcondition, a liveness violation)",
-    ),
-    (
-        "POSTCONDITIONS",
-        "TLC 1.8.0 reads it and the checker answers differently (a constant postcondition, a liveness violation)",
-    ),
     ("_PERIODIC", "it has not been compared with TLC"),
     ("_POSSIBLE", "it has not been compared with TLC"),
     ("_RL_REWARD", "it has not been compared with TLC"),
@@ -403,7 +461,7 @@ fn unsupported_config(file: &Path, words: &[(usize, String)], cfg: Option<&Confi
             refused.push(format!("the operator {word} ({at}): {why}"));
         } else if word == "TLCGet" || word == "TLCSet" {
             refused.push(format!(
-                "{word} named in the configuration ({at}): only TLCGet(\"distinct\") and the integer registers written in the spec have been compared with TLC"
+                "{word} named in the configuration ({at}): only compared TLCGet/TLCSet forms written in the spec run as on TLC"
             ));
         } else if let Some((_, why)) = NOT_IN_TLC.iter().find(|(n, _)| *n == word) {
             refused.push(format!("the module {word} ({at}): {why}"));
@@ -692,24 +750,386 @@ fn uses_unicode(text: &str, toks: &[Tok]) -> bool {
     }
 }
 
+/// Role bitflags propagated through the user-module call graph from `.cfg`
+/// roots and top-level `ASSUME`s.
+mod role {
+    pub const ASSUME: u16 = 1 << 0;
+    pub const INIT: u16 = 1 << 1;
+    pub const NEXT: u16 = 1 << 2;
+    pub const SPEC: u16 = 1 << 3;
+    pub const INVARIANT: u16 = 1 << 4;
+    pub const CONSTRAINT: u16 = 1 << 5;
+    pub const ACTION_CONSTRAINT: u16 = 1 << 6;
+    pub const POSTCONDITION: u16 = 1 << 7;
+    pub const VIEW: u16 = 1 << 8;
+    pub const ALIAS: u16 = 1 << 9;
+    pub const PROPERTY: u16 = 1 << 10;
+    pub const SYMMETRY: u16 = 1 << 11;
+    pub const UNKNOWN: u16 = 1 << 12;
+    pub const CONST_SUBST: u16 = 1 << 13;
+
+    /// Roles evaluated during the state-space search (not `ASSUME`, `POSTCONDITION`, or setup-only).
+    pub const SEARCH: u16 = INIT
+        | NEXT
+        | SPEC
+        | INVARIANT
+        | CONSTRAINT
+        | ACTION_CONSTRAINT
+        | VIEW
+        | ALIAS
+        | PROPERTY
+        | SYMMETRY
+        | UNKNOWN
+        | CONST_SUBST;
+}
+
 /// The definitions the configuration names in each role.
 #[derive(Default)]
 struct Roles {
-    invariants: BTreeSet<String>,
-    constraints: BTreeSet<String>,
-    action_constraints: BTreeSet<String>,
-    other: BTreeSet<String>,
+    roots: Vec<(String, u16)>,
+    const_substs: Vec<(String, String)>,
+    has_cfg: bool,
+    has_properties: bool,
+    has_postcondition: bool,
     alias: Option<String>,
 }
 
-/// Where `TLCGet` and `TLCSet` run as on TLC: TLC rebuilds a counterexample
-/// by evaluating the actions again from the initial state, where `TLCGet` or
-/// `TLCSet` can give another value (TLC then fails: "Failed to recover the
-/// initial state from its fingerprint"), so they may not reach an action.
-#[derive(Clone, Copy, PartialEq)]
-enum Use {
+#[derive(Clone, PartialEq, Eq)]
+enum TlcUseKind {
     Distinct,
-    Register,
+    Level,
+    /// `TLCGet("config").mode | .deadlock` (or `["..."]`).
+    ConfigDet,
+    /// `TLCGet("config").worker` (or `["worker"]`): deterministic with default or explicit `-workers N`, refused with `-workers auto`.
+    ConfigWorker,
+    /// Any other `TLCGet("config")` access (bare, `.seed`, `.fingerprint`, `.install`, ...).
+    ConfigOther,
+    RegGet(i64),
+    RegSet(i64),
+    Other(String),
+}
+
+struct TlcUse {
+    kind: TlcUseKind,
+    owner: String,
+    at: String,
+    primed: bool,
+}
+
+#[derive(Default)]
+struct UserGraph {
+    edges: BTreeMap<String, Vec<(String, bool)>>,
+    tlc_uses: Vec<TlcUse>,
+    all_defs: Vec<String>,
+    defined_nodes: BTreeSet<String>,
+    /// Named `INSTANCE` node -> instantiated user module name.
+    inst_targets: BTreeMap<String, String>,
+    /// Nodes whose body directly uses a priming operator (`'`, `UNCHANGED`,
+    /// `[A]_v`, `<<A>>_v`, `WF_v`, `SF_v`).
+    has_prime: BTreeSet<String>,
+    /// `(caller, callee, arg_node)` for arguments passed to non-builtin calls,
+    /// so priming inside `callee` (or an unknown/higher-order callee) propagates
+    /// into the call-by-name argument.
+    call_args: Vec<(String, String, String)>,
+    next_let: usize,
+    next_arg: usize,
+    next_param: usize,
+    next_inst: usize,
+}
+
+impl UserGraph {
+    fn add_edge(&mut self, from: &str, to: String, primed: bool) {
+        self.edges
+            .entry(from.to_string())
+            .or_default()
+            .push((to, primed));
+    }
+
+    fn fresh_let(&mut self) -> String {
+        let id = self.next_let;
+        self.next_let += 1;
+        format!("$let#{id}")
+    }
+
+    fn fresh_arg(&mut self) -> String {
+        let id = self.next_arg;
+        self.next_arg += 1;
+        format!("$arg#{id}")
+    }
+
+    fn fresh_param(&mut self) -> String {
+        let id = self.next_param;
+        self.next_param += 1;
+        format!("$param#{id}")
+    }
+
+    fn fresh_inst(&mut self) -> String {
+        let id = self.next_inst;
+        self.next_inst += 1;
+        format!("$inst#{id}")
+    }
+}
+
+/// Pre-indexed metadata across all parsed user modules so `INSTANCE`
+/// substitutions (explicit and implicit) and `!`-selectors resolve to the
+/// right module-qualified nodes without cross-module collisions.
+#[derive(Default)]
+struct UserModIndex {
+    names: BTreeSet<String>,
+    extends_mods: BTreeSet<String>,
+    /// Declared `VARIABLE` / `CONSTANT` names per user module (transitively via `EXTENDS`).
+    decls: BTreeMap<String, BTreeSet<String>>,
+    /// Exported (non-local) member names -> owning graph node per user module.
+    exports: BTreeMap<String, BTreeMap<String, String>>,
+    /// User modules that syntactically contain a priming operator (transitively via `EXTENDS`).
+    has_prime: BTreeSet<String>,
+}
+
+fn node_has_prime(node: &Node) -> bool {
+    let mut found = false;
+    visit_expr(
+        node,
+        &mut |n| {
+            if matches!(
+                &n.e,
+                E::Op(
+                    K::Prime | K::Unchanged | K::BoxAct | K::AngleAct | K::Wf | K::Sf,
+                    _
+                )
+            ) {
+                found = true;
+            }
+        },
+        &mut |_| {},
+    );
+    found
+}
+
+fn build_user_mod_index(parsed_users: &[(PathBuf, ModuleNode)]) -> UserModIndex {
+    let mut idx = UserModIndex::default();
+    let by_name: BTreeMap<String, &ModuleNode> = parsed_users
+        .iter()
+        .map(|(_, m)| (name_str(m.name).to_string(), m))
+        .collect();
+    idx.names = by_name.keys().cloned().collect();
+
+    // Modules transitively `EXTENDS`-reachable from the root module.
+    if let Some((_, root_mod)) = parsed_users.first() {
+        let mut eq = VecDeque::new();
+        let rname = name_str(root_mod.name).to_string();
+        idx.extends_mods.insert(rname.clone());
+        eq.push_back(rname);
+        while let Some(cur) = eq.pop_front() {
+            if let Some(m) = by_name.get(&cur) {
+                for ext in &m.extends {
+                    let ename = name_str(*ext).to_string();
+                    if by_name.contains_key(&ename) && idx.extends_mods.insert(ename.clone()) {
+                        eq.push_back(ename);
+                    }
+                }
+            }
+        }
+    }
+
+    // Direct declarations, exported members, and syntactic primes per module.
+    let mut direct_decls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut direct_exports: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut direct_prime: BTreeSet<String> = BTreeSet::new();
+    for (mname, m) in &by_name {
+        let in_ext = idx.extends_mods.contains(mname);
+        let qual = |nm: &str| {
+            if in_ext {
+                nm.to_string()
+            } else {
+                format!("$mod#{mname}!{nm}")
+            }
+        };
+        let dset = direct_decls.entry(mname.clone()).or_default();
+        let eset = direct_exports.entry(mname.clone()).or_default();
+        for unit in &m.units {
+            match unit {
+                Unit::Variables(vs) => {
+                    for v in vs {
+                        dset.insert(name_str(*v).to_string());
+                    }
+                }
+                Unit::Constants(cs) => {
+                    for c in cs {
+                        dset.insert(name_str(c.name).to_string());
+                    }
+                }
+                Unit::Def(def) => {
+                    if !def.local {
+                        let nm = name_str(def.name).to_string();
+                        eset.insert(nm.clone(), qual(&nm));
+                    }
+                    if node_has_prime(&def.body) {
+                        direct_prime.insert(mname.clone());
+                    }
+                }
+                Unit::Instance(inst) => {
+                    if !inst.local
+                        && let Some(iname) = inst.name
+                    {
+                        let nm = name_str(iname).to_string();
+                        eset.insert(nm.clone(), qual(&nm));
+                    }
+                    if inst.substs.iter().any(|(_, e)| node_has_prime(e)) {
+                        direct_prime.insert(mname.clone());
+                    }
+                }
+                Unit::Assume { name, e, .. } => {
+                    if let Some(nm) = name {
+                        let nm = name_str(*nm).to_string();
+                        eset.insert(nm.clone(), qual(&nm));
+                    }
+                    if node_has_prime(e) {
+                        direct_prime.insert(mname.clone());
+                    }
+                }
+                Unit::Theorem { name, e, .. } => {
+                    if let Some(nm) = name {
+                        let nm = name_str(*nm).to_string();
+                        eset.insert(nm.clone(), qual(&nm));
+                    }
+                    if node_has_prime(e) {
+                        direct_prime.insert(mname.clone());
+                    }
+                }
+                Unit::Recursive(_) | Unit::Module(_) => {}
+            }
+        }
+    }
+
+    // Close `decls`, `exports`, and `has_prime` transitively over `EXTENDS`.
+    for mname in by_name.keys() {
+        let mut seen = BTreeSet::new();
+        let mut q = VecDeque::new();
+        seen.insert(mname.clone());
+        q.push_back(mname.clone());
+        let mut decls = BTreeSet::new();
+        let mut exports = BTreeMap::new();
+        let mut hp = false;
+        while let Some(cur) = q.pop_front() {
+            if let Some(ds) = direct_decls.get(&cur) {
+                decls.extend(ds.iter().cloned());
+            }
+            if let Some(es) = direct_exports.get(&cur) {
+                for (k, v) in es {
+                    exports.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            if direct_prime.contains(&cur) {
+                hp = true;
+            }
+            if let Some(m) = by_name.get(&cur) {
+                for ext in &m.extends {
+                    let ename = name_str(*ext).to_string();
+                    if by_name.contains_key(&ename) && seen.insert(ename.clone()) {
+                        q.push_back(ename);
+                    }
+                }
+            }
+        }
+        idx.decls.insert(mname.clone(), decls);
+        idx.exports.insert(mname.clone(), exports);
+        if hp {
+            idx.has_prime.insert(mname.clone());
+        }
+    }
+    idx
+}
+
+/// Built-in / standard / compared-library operators that never prime their
+/// arguments when evaluating them.
+fn is_std_non_priming_op(nm: &str) -> bool {
+    matches!(
+        nm,
+        "+" | "-"
+            | "*"
+            | "/"
+            | "\\div"
+            | "%"
+            | "^"
+            | ".."
+            | "<"
+            | ">"
+            | "<="
+            | "=<"
+            | "\\leq"
+            | ">="
+            | "\\geq"
+            | "-."
+            | "\\o"
+            | "\\circ"
+            | ":>"
+            | "@@"
+            | "Len"
+            | "Head"
+            | "Tail"
+            | "Append"
+            | "SubSeq"
+            | "SelectSeq"
+            | "Seq"
+            | "Cardinality"
+            | "IsFiniteSet"
+            | "Print"
+            | "PrintT"
+            | "Assert"
+            | "ToString"
+            | "Permutations"
+            | "SortSeq"
+            | "TLCGet"
+            | "TLCSet"
+            | "RandomElement"
+            | "JavaTime"
+            | "IsABag"
+            | "BagToSet"
+            | "SetToBag"
+            | "BagIn"
+            | "EmptyBag"
+            | "CopiesIn"
+            | "(+)"
+            | "\\oplus"
+            | "(-)"
+            | "\\ominus"
+            | "BagUnion"
+            | "\\sqsubseteq"
+            | "SubBag"
+            | "BagOfAll"
+            | "BagCardinality"
+            | "Range"
+            | "AntiFunction"
+            | "FoldFunctionOnSet"
+            | "Max"
+            | "Min"
+            | "IsPrefix"
+            | "ConnectedComponents"
+            | "And"
+            | "Or"
+            | "Xor"
+            | "&"
+            | "|"
+            | "^^"
+    )
+}
+
+fn is_tlc_get_config(node: &Node) -> bool {
+    matches!(
+        &node.e,
+        E::App { name, args, sel: None, .. }
+            if &*name_str(*name) == "TLCGet"
+                && args.len() == 1
+                && matches!(&args[0].e, E::Str(s, _) if &**s == "config")
+    )
+}
+
+fn config_field_kind(field: &str) -> TlcUseKind {
+    match field {
+        "mode" | "deadlock" => TlcUseKind::ConfigDet,
+        "worker" => TlcUseKind::ConfigWorker,
+        _ => TlcUseKind::ConfigOther,
+    }
 }
 
 fn visit_bounds(
@@ -803,84 +1223,756 @@ fn visit_expr(node: &Node, on_node: &mut impl FnMut(&Node), on_inst: &mut impl F
     }
 }
 
-/// Collects every applied name and `TLCGet`/`TLCSet` use in an evaluated
-/// expression of a user file.
+/// Collects every applied name, call-graph edge, and `TLCGet`/`TLCSet` use in
+/// an evaluated expression of a user file, tracking priming (`'`, `UNCHANGED`,
+/// `[A]_v`, `<<A>>_v`, `WF_v`, `SF_v`) and `LET`-local definitions.
+#[allow(clippy::too_many_arguments)]
 fn collect_user_expr(
-    root: &Node,
-    enclosing: &str,
+    node: &Node,
+    owner: &str,
+    prime_depth: usize,
     file: &Path,
+    mod_index: &UserModIndex,
+    local_defs: &BTreeMap<String, String>,
+    let_scopes: &mut Vec<BTreeMap<String, String>>,
     used_names: &mut Vec<(String, String)>,
-    tlc_uses: &mut Vec<(Use, String, String)>,
-    refused: &mut Vec<String>,
+    graph: &mut UserGraph,
 ) {
-    visit_expr(
-        root,
-        &mut |node| {
-            let E::App {
-                name, args, sel, ..
-            } = &node.e
-            else {
+    let at_node = |n: &Node| format!("{}:{}", file.display(), n.loc[0]);
+    let resolve_name = |nm: &str, scopes: &[BTreeMap<String, String>]| -> String {
+        scopes
+            .iter()
+            .rev()
+            .find_map(|s| s.get(nm).cloned())
+            .or_else(|| local_defs.get(nm).cloned())
+            .unwrap_or_else(|| nm.to_string())
+    };
+    match &node.e {
+        E::Num(_) | E::Str(_, _) | E::Bool(_) | E::At | E::StepRef | E::AssumeProve(..) => {}
+        E::Dot { e, field } => {
+            if is_tlc_get_config(e) {
+                let at = at_node(e);
+                used_names.push(("TLCGet".to_string(), at.clone()));
+                let f = str_of(*field);
+                let kind = config_field_kind(&f);
+                graph.tlc_uses.push(TlcUse {
+                    kind,
+                    owner: owner.to_string(),
+                    at,
+                    primed: prime_depth > 0,
+                });
                 return;
-            };
-            let at = format!("{}:{}", file.display(), node.loc[0]);
+            }
+            collect_user_expr(
+                e,
+                owner,
+                prime_depth,
+                file,
+                mod_index,
+                local_defs,
+                let_scopes,
+                used_names,
+                graph,
+            );
+        }
+        E::FnApp { f, args } => {
+            if is_tlc_get_config(f) {
+                let at = at_node(f);
+                used_names.push(("TLCGet".to_string(), at.clone()));
+                let kind = if args.len() == 1
+                    && let E::Str(s, _) = &args[0].e
+                {
+                    config_field_kind(s)
+                } else {
+                    TlcUseKind::ConfigOther
+                };
+                graph.tlc_uses.push(TlcUse {
+                    kind,
+                    owner: owner.to_string(),
+                    at,
+                    primed: prime_depth > 0,
+                });
+                for a in args {
+                    collect_user_expr(
+                        a,
+                        owner,
+                        prime_depth,
+                        file,
+                        mod_index,
+                        local_defs,
+                        let_scopes,
+                        used_names,
+                        graph,
+                    );
+                }
+                return;
+            }
+            collect_user_expr(
+                f,
+                owner,
+                prime_depth,
+                file,
+                mod_index,
+                local_defs,
+                let_scopes,
+                used_names,
+                graph,
+            );
+            for a in args {
+                collect_user_expr(
+                    a,
+                    owner,
+                    prime_depth,
+                    file,
+                    mod_index,
+                    local_defs,
+                    let_scopes,
+                    used_names,
+                    graph,
+                );
+            }
+        }
+        E::App {
+            name, args, sel, ..
+        } => {
+            let at = at_node(node);
             let nm = name_str(*name);
             used_names.push((nm.to_string(), at.clone()));
+            let mut arg_callees: Vec<String> = Vec::new();
+            let mut is_tlc_op = false;
             if let Some(sels) = sel {
-                for s in sels {
+                let mut cur_mod: Option<String> = None;
+                for (sidx, s) in sels.iter().enumerate() {
                     if let SelK::Name(n) = s.k {
                         let part = name_str(n);
                         used_names.push((part.to_string(), at.clone()));
                         if matches!(&*part, "TLCGet" | "TLCSet") {
-                            refused.push(format!(
-                                "{part} ({at}): only TLCGet(\"distinct\") and integer registers have been compared with TLC"
-                            ));
+                            graph.tlc_uses.push(TlcUse {
+                                kind: TlcUseKind::Other(part.to_string()),
+                                owner: owner.to_string(),
+                                at: at.clone(),
+                                primed: prime_depth > 0,
+                            });
                         }
-                    }
-                }
-            } else {
-                if &*nm != "!!" && nm.contains('!') {
-                    for part in nm.split('!') {
-                        used_names.push((part.to_string(), at.clone()));
-                        if matches!(part, "TLCGet" | "TLCSet") {
-                            refused.push(format!(
-                                "{part} ({at}): only TLCGet(\"distinct\") and integer registers have been compared with TLC"
-                            ));
-                        }
-                    }
-                }
-                if matches!(&*nm, "TLCGet" | "TLCSet") {
-                    let want_arity = if &*nm == "TLCGet" { 1 } else { 2 };
-                    if &*nm == "TLCGet"
-                        && args.len() == 1
-                        && matches!(&args[0].e, E::Str(s, _) if &**s == "level")
-                    {
-                        refused.push(format!(
-                            "TLCGet(\"level\") ({at}): TLC 1.7.4 and TLC 1.8.0 give different levels, so tla has no single answer to give"
-                        ));
-                    } else {
-                        let kind = if args.len() == want_arity {
-                            match &args[0].e {
-                                E::Num(_) => Some(Use::Register),
-                                E::Str(s, _) if &**s == "distinct" && &*nm == "TLCGet" => {
-                                    Some(Use::Distinct)
-                                }
-                                _ => None,
-                            }
+                        if sidx == 0 {
+                            let target = resolve_name(&part, let_scopes);
+                            graph.add_edge(owner, target.clone(), prime_depth > 0);
+                            arg_callees.push(target.clone());
+                            cur_mod = graph.inst_targets.get(&target).cloned();
+                        } else if let Some(cm) = cur_mod.take() {
+                            let target = mod_index
+                                .exports
+                                .get(&cm)
+                                .and_then(|e| e.get(&*part))
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    if mod_index.extends_mods.contains(&cm) {
+                                        part.to_string()
+                                    } else {
+                                        format!("$mod#{cm}!{part}")
+                                    }
+                                });
+                            graph.add_edge(owner, target.clone(), prime_depth > 0);
+                            arg_callees.push(target.clone());
+                            cur_mod = graph.inst_targets.get(&target).cloned();
                         } else {
-                            None
-                        };
-                        match kind {
-                            Some(kind) => tlc_uses.push((kind, enclosing.to_string(), at)),
-                            None => refused.push(format!(
-                                "{nm} ({at}): only TLCGet(\"distinct\") and integer registers have been compared with TLC"
-                            )),
+                            // Subexpression selector (`Box!Bad`, `Box!lab`, `Box!1!Bad`):
+                            // connect to `$sel_let#{part}` so selecting a `LET` def reaches it.
+                            let sel_let = format!("$sel_let#{part}");
+                            graph.add_edge(owner, sel_let.clone(), prime_depth > 0);
+                            arg_callees.push(sel_let);
+                            graph.add_edge(owner, part.to_string(), prime_depth > 0);
+                            arg_callees.push(part.to_string());
+                        }
+                    } else {
+                        cur_mod = None;
+                    }
+                }
+            } else if &*nm != "!!" && nm.contains('!') {
+                let mut cur_mod: Option<String> = None;
+                for (pidx, part) in nm.split('!').enumerate() {
+                    used_names.push((part.to_string(), at.clone()));
+                    if matches!(part, "TLCGet" | "TLCSet") {
+                        graph.tlc_uses.push(TlcUse {
+                            kind: TlcUseKind::Other(part.to_string()),
+                            owner: owner.to_string(),
+                            at: at.clone(),
+                            primed: prime_depth > 0,
+                        });
+                    }
+                    if pidx == 0 {
+                        let target = resolve_name(part, let_scopes);
+                        graph.add_edge(owner, target.clone(), prime_depth > 0);
+                        arg_callees.push(target.clone());
+                        cur_mod = graph.inst_targets.get(&target).cloned();
+                    } else if let Some(cm) = cur_mod.take() {
+                        let target = mod_index
+                            .exports
+                            .get(&cm)
+                            .and_then(|e| e.get(part))
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                if mod_index.extends_mods.contains(&cm) {
+                                    part.to_string()
+                                } else {
+                                    format!("$mod#{cm}!{part}")
+                                }
+                            });
+                        graph.add_edge(owner, target.clone(), prime_depth > 0);
+                        arg_callees.push(target.clone());
+                        cur_mod = graph.inst_targets.get(&target).cloned();
+                    } else {
+                        let sel_let = format!("$sel_let#{part}");
+                        graph.add_edge(owner, sel_let.clone(), prime_depth > 0);
+                        arg_callees.push(sel_let);
+                        graph.add_edge(owner, part.to_string(), prime_depth > 0);
+                        arg_callees.push(part.to_string());
+                    }
+                }
+            } else if matches!(&*nm, "TLCGet" | "TLCSet") {
+                is_tlc_op = true;
+                let want_arity = if &*nm == "TLCGet" { 1 } else { 2 };
+                let kind = if args.len() == want_arity {
+                    match (&*nm, &args[0].e) {
+                        ("TLCGet", E::Str(s, _)) if &**s == "level" => TlcUseKind::Level,
+                        ("TLCGet", E::Str(s, _)) if &**s == "distinct" => TlcUseKind::Distinct,
+                        ("TLCGet", E::Str(s, _)) if &**s == "config" => TlcUseKind::ConfigOther,
+                        ("TLCGet", E::Num(n)) => TlcUseKind::RegGet(*n),
+                        ("TLCSet", E::Num(n)) => TlcUseKind::RegSet(*n),
+                        _ => TlcUseKind::Other(nm.to_string()),
+                    }
+                } else {
+                    TlcUseKind::Other(nm.to_string())
+                };
+                graph.tlc_uses.push(TlcUse {
+                    kind,
+                    owner: owner.to_string(),
+                    at,
+                    primed: prime_depth > 0,
+                });
+            } else {
+                let target = resolve_name(&nm, let_scopes);
+                graph.add_edge(owner, target.clone(), prime_depth > 0);
+                // Check `target` (not raw `nm`) so a formal parameter shadowing
+                // a standard operator like `Max` still participates in `may_prime`.
+                if !is_std_non_priming_op(&target) {
+                    arg_callees.push(target);
+                }
+            }
+            for a in args {
+                if !is_tlc_op && !arg_callees.is_empty() {
+                    let aid = graph.fresh_arg();
+                    graph.add_edge(owner, aid.clone(), prime_depth > 0);
+                    for callee in &arg_callees {
+                        graph
+                            .call_args
+                            .push((owner.to_string(), callee.clone(), aid.clone()));
+                    }
+                    collect_user_expr(
+                        a,
+                        &aid,
+                        prime_depth,
+                        file,
+                        mod_index,
+                        local_defs,
+                        let_scopes,
+                        used_names,
+                        graph,
+                    );
+                } else {
+                    collect_user_expr(
+                        a,
+                        owner,
+                        prime_depth,
+                        file,
+                        mod_index,
+                        local_defs,
+                        let_scopes,
+                        used_names,
+                        graph,
+                    );
+                }
+            }
+        }
+        E::Op(k, args) => match k {
+            K::Prime | K::Unchanged => {
+                graph.has_prime.insert(owner.to_string());
+                for a in args {
+                    collect_user_expr(
+                        a,
+                        owner,
+                        prime_depth + 1,
+                        file,
+                        mod_index,
+                        local_defs,
+                        let_scopes,
+                        used_names,
+                        graph,
+                    );
+                }
+            }
+            K::BoxAct | K::AngleAct => {
+                graph.has_prime.insert(owner.to_string());
+                if let Some(act) = args.first() {
+                    collect_user_expr(
+                        act,
+                        owner,
+                        prime_depth,
+                        file,
+                        mod_index,
+                        local_defs,
+                        let_scopes,
+                        used_names,
+                        graph,
+                    );
+                }
+                if let Some(vars) = args.get(1) {
+                    collect_user_expr(
+                        vars,
+                        owner,
+                        prime_depth + 1,
+                        file,
+                        mod_index,
+                        local_defs,
+                        let_scopes,
+                        used_names,
+                        graph,
+                    );
+                }
+            }
+            K::Wf | K::Sf => {
+                graph.has_prime.insert(owner.to_string());
+                if let Some(vars) = args.first() {
+                    collect_user_expr(
+                        vars,
+                        owner,
+                        prime_depth + 1,
+                        file,
+                        mod_index,
+                        local_defs,
+                        let_scopes,
+                        used_names,
+                        graph,
+                    );
+                }
+                if let Some(act) = args.get(1) {
+                    collect_user_expr(
+                        act,
+                        owner,
+                        prime_depth,
+                        file,
+                        mod_index,
+                        local_defs,
+                        let_scopes,
+                        used_names,
+                        graph,
+                    );
+                }
+            }
+            _ => {
+                for a in args {
+                    collect_user_expr(
+                        a,
+                        owner,
+                        prime_depth,
+                        file,
+                        mod_index,
+                        local_defs,
+                        let_scopes,
+                        used_names,
+                        graph,
+                    );
+                }
+            }
+        },
+        E::Case { arms, other } => {
+            for (cond, expr) in arms {
+                collect_user_expr(
+                    cond,
+                    owner,
+                    prime_depth,
+                    file,
+                    mod_index,
+                    local_defs,
+                    let_scopes,
+                    used_names,
+                    graph,
+                );
+                collect_user_expr(
+                    expr,
+                    owner,
+                    prime_depth,
+                    file,
+                    mod_index,
+                    local_defs,
+                    let_scopes,
+                    used_names,
+                    graph,
+                );
+            }
+            if let Some(o) = other {
+                collect_user_expr(
+                    o,
+                    owner,
+                    prime_depth,
+                    file,
+                    mod_index,
+                    local_defs,
+                    let_scopes,
+                    used_names,
+                    graph,
+                );
+            }
+        }
+        E::Let { defs, body } => {
+            let mut frame = BTreeMap::new();
+            for d in *defs {
+                match d {
+                    LetDef::Def(def) => {
+                        let lid = graph.fresh_let();
+                        let dname = name_str(def.name).to_string();
+                        graph.defined_nodes.insert(lid.clone());
+                        graph.add_edge(&format!("$sel_let#{dname}"), lid.clone(), false);
+                        frame.insert(dname, lid);
+                    }
+                    LetDef::Inst(inst) => {
+                        if let Some(iname) = inst.name {
+                            let lid = graph.fresh_let();
+                            let tmod = name_str(inst.module).to_string();
+                            graph.defined_nodes.insert(lid.clone());
+                            if mod_index.names.contains(&tmod) {
+                                graph.inst_targets.insert(lid.clone(), tmod);
+                            }
+                            frame.insert(name_str(iname).to_string(), lid);
                         }
                     }
                 }
             }
-        },
-        &mut |_| {},
-    );
+            let_scopes.push(frame);
+            for d in *defs {
+                match d {
+                    LetDef::Def(def) => {
+                        let lid = let_scopes
+                            .last()
+                            .and_then(|f| f.get(&*name_str(def.name)).cloned())
+                            .unwrap_or_else(|| owner.to_string());
+                        let mut pframe = BTreeMap::new();
+                        for p in &def.params {
+                            pframe.insert(name_str(p.name).to_string(), graph.fresh_param());
+                        }
+                        let_scopes.push(pframe);
+                        collect_user_expr(
+                            &def.body,
+                            &lid,
+                            prime_depth,
+                            file,
+                            mod_index,
+                            local_defs,
+                            let_scopes,
+                            used_names,
+                            graph,
+                        );
+                        let_scopes.pop();
+                    }
+                    LetDef::Inst(inst) => {
+                        let target_mod = name_str(inst.module).to_string();
+                        let target_is_user = mod_index.names.contains(&target_mod);
+                        let inst_primed = mod_index.has_prime.contains(&target_mod);
+                        let inst_id = graph.fresh_inst();
+                        let inst_owner = inst
+                            .name
+                            .and_then(|n| {
+                                let_scopes
+                                    .last()
+                                    .and_then(|f| f.get(&*name_str(n)).cloned())
+                            })
+                            .unwrap_or_else(|| owner.to_string());
+                        let mut explicit = BTreeSet::new();
+                        for (param, e) in &inst.substs {
+                            let pname = name_str(*param).to_string();
+                            explicit.insert(pname.clone());
+                            let slot = format!("{inst_id}!{pname}");
+                            graph.add_edge(
+                                &inst_owner,
+                                slot.clone(),
+                                prime_depth > 0 || inst_primed,
+                            );
+                            if inst.name.is_none() && target_is_user {
+                                let target_param = if mod_index.extends_mods.contains(&target_mod) {
+                                    pname
+                                } else {
+                                    format!("$mod#{target_mod}!{pname}")
+                                };
+                                graph.add_edge(
+                                    &target_param,
+                                    slot.clone(),
+                                    prime_depth > 0 || inst_primed,
+                                );
+                            }
+                            collect_user_expr(
+                                e,
+                                &slot,
+                                prime_depth,
+                                file,
+                                mod_index,
+                                local_defs,
+                                let_scopes,
+                                used_names,
+                                graph,
+                            );
+                        }
+                        // Implicitly substituted declarations from the enclosing scope
+                        // (including `LET` and non-root `LOCAL` definitions).
+                        if target_is_user && let Some(decls) = mod_index.decls.get(&target_mod) {
+                            for dname in decls {
+                                if explicit.contains(dname) {
+                                    continue;
+                                }
+                                let resolved = resolve_name(dname, let_scopes);
+                                if inst.name.is_some() {
+                                    graph.add_edge(
+                                        &inst_owner,
+                                        resolved,
+                                        prime_depth > 0 || inst_primed,
+                                    );
+                                } else {
+                                    let target_param =
+                                        if mod_index.extends_mods.contains(&target_mod) {
+                                            dname.clone()
+                                        } else {
+                                            format!("$mod#{target_mod}!{dname}")
+                                        };
+                                    if target_param != resolved {
+                                        graph.add_edge(
+                                            &target_param,
+                                            resolved,
+                                            prime_depth > 0 || inst_primed,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if inst.name.is_none()
+                            && target_is_user
+                            && let Some(exps) = mod_index.exports.get(&target_mod)
+                        {
+                            for (k, v) in exps {
+                                if k != v {
+                                    graph.add_edge(k, v.clone(), false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            collect_user_expr(
+                body,
+                owner,
+                prime_depth,
+                file,
+                mod_index,
+                local_defs,
+                let_scopes,
+                used_names,
+                graph,
+            );
+            let_scopes.pop();
+        }
+        E::Quant { bounds, body, .. } | E::FnDef { bounds, body, .. } => {
+            for b in bounds {
+                if let Some(set) = &b.set {
+                    collect_user_expr(
+                        set,
+                        owner,
+                        prime_depth,
+                        file,
+                        mod_index,
+                        local_defs,
+                        let_scopes,
+                        used_names,
+                        graph,
+                    );
+                }
+            }
+            collect_user_expr(
+                body,
+                owner,
+                prime_depth,
+                file,
+                mod_index,
+                local_defs,
+                let_scopes,
+                used_names,
+                graph,
+            );
+        }
+        E::Choose { bound, body } => {
+            if let Some(set) = &bound.set {
+                collect_user_expr(
+                    set,
+                    owner,
+                    prime_depth,
+                    file,
+                    mod_index,
+                    local_defs,
+                    let_scopes,
+                    used_names,
+                    graph,
+                );
+            }
+            collect_user_expr(
+                body,
+                owner,
+                prime_depth,
+                file,
+                mod_index,
+                local_defs,
+                let_scopes,
+                used_names,
+                graph,
+            );
+        }
+        E::SetFilter { bound, pred } => {
+            if let Some(set) = &bound.set {
+                collect_user_expr(
+                    set,
+                    owner,
+                    prime_depth,
+                    file,
+                    mod_index,
+                    local_defs,
+                    let_scopes,
+                    used_names,
+                    graph,
+                );
+            }
+            collect_user_expr(
+                pred,
+                owner,
+                prime_depth,
+                file,
+                mod_index,
+                local_defs,
+                let_scopes,
+                used_names,
+                graph,
+            );
+        }
+        E::SetMap { e, bounds } => {
+            collect_user_expr(
+                e,
+                owner,
+                prime_depth,
+                file,
+                mod_index,
+                local_defs,
+                let_scopes,
+                used_names,
+                graph,
+            );
+            for b in bounds {
+                if let Some(set) = &b.set {
+                    collect_user_expr(
+                        set,
+                        owner,
+                        prime_depth,
+                        file,
+                        mod_index,
+                        local_defs,
+                        let_scopes,
+                        used_names,
+                        graph,
+                    );
+                }
+            }
+        }
+        E::Rec(fields, _) | E::RecSet(fields) => {
+            for (_, e) in fields {
+                collect_user_expr(
+                    e,
+                    owner,
+                    prime_depth,
+                    file,
+                    mod_index,
+                    local_defs,
+                    let_scopes,
+                    used_names,
+                    graph,
+                );
+            }
+        }
+        E::Except { base, updates } => {
+            collect_user_expr(
+                base,
+                owner,
+                prime_depth,
+                file,
+                mod_index,
+                local_defs,
+                let_scopes,
+                used_names,
+                graph,
+            );
+            for (path, val) in updates {
+                for p in path {
+                    collect_user_expr(
+                        p,
+                        owner,
+                        prime_depth,
+                        file,
+                        mod_index,
+                        local_defs,
+                        let_scopes,
+                        used_names,
+                        graph,
+                    );
+                }
+                collect_user_expr(
+                    val,
+                    owner,
+                    prime_depth,
+                    file,
+                    mod_index,
+                    local_defs,
+                    let_scopes,
+                    used_names,
+                    graph,
+                );
+            }
+        }
+        E::Lambda { params, body } => {
+            let mut pframe = BTreeMap::new();
+            for p in params {
+                pframe.insert(name_str(p.name).to_string(), graph.fresh_param());
+            }
+            let_scopes.push(pframe);
+            collect_user_expr(
+                body,
+                owner,
+                prime_depth,
+                file,
+                mod_index,
+                local_defs,
+                let_scopes,
+                used_names,
+                graph,
+            );
+            let_scopes.pop();
+        }
+        E::TQuant { body: e, .. } => {
+            collect_user_expr(
+                e,
+                owner,
+                prime_depth,
+                file,
+                mod_index,
+                local_defs,
+                let_scopes,
+                used_names,
+                graph,
+            );
+        }
+    }
 }
 
 /// Walks every evaluated unit of `module` and of modules nested in it.
@@ -888,32 +1980,226 @@ fn collect_user_expr(
 fn walk_user_module(
     module: &ModuleNode,
     top_level: bool,
+    is_root: bool,
+    in_extends: bool,
     file: &Path,
     written: &BTreeMap<String, usize>,
     cfg_names: &BTreeSet<String>,
+    mod_index: &UserModIndex,
     named_theorems: &mut BTreeSet<String>,
     used_names: &mut Vec<(String, String)>,
-    tlc_uses: &mut Vec<(Use, String, String)>,
-    refused: &mut Vec<String>,
+    graph: &mut UserGraph,
 ) {
+    let mod_name = name_str(module.name).to_string();
+    // Qualify `LOCAL` definitions/instances in non-root modules, and qualify
+    // all definitions/declarations/instances in `INSTANCE`-only modules so dead
+    // helpers never collide with same-named definitions in the root module.
+    let mut local_defs: BTreeMap<String, String> = BTreeMap::new();
+    if top_level && !in_extends {
+        if let Some(exps) = mod_index.exports.get(&mod_name) {
+            for (k, v) in exps {
+                local_defs.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(decls) = mod_index.decls.get(&mod_name) {
+            for d in decls {
+                local_defs
+                    .entry(d.clone())
+                    .or_insert_with(|| format!("$mod#{mod_name}!{d}"));
+            }
+        }
+    }
+    if top_level && !is_root {
+        for unit in &module.units {
+            match unit {
+                Unit::Def(def) if def.local => {
+                    let nm = name_str(def.name).to_string();
+                    local_defs.insert(nm.clone(), format!("$local#{mod_name}!{nm}"));
+                }
+                Unit::Instance(inst) if inst.local => {
+                    if let Some(iname) = inst.name {
+                        let nm = name_str(iname).to_string();
+                        local_defs.insert(nm.clone(), format!("$local#{mod_name}!{nm}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut let_scopes = Vec::new();
     for unit in &module.units {
         match unit {
             Unit::Variables(_) | Unit::Constants(_) | Unit::Recursive(_) => {}
             Unit::Def(def) => {
-                let enclosing = if top_level {
-                    name_str(def.name).to_string()
+                let owner = if top_level {
+                    let raw = name_str(def.name).to_string();
+                    let nm = local_defs.get(&raw).cloned().unwrap_or(raw);
+                    graph.all_defs.push(nm.clone());
+                    graph.defined_nodes.insert(nm.clone());
+                    nm
                 } else {
-                    String::new()
+                    "$unknown".to_string()
                 };
-                collect_user_expr(&def.body, &enclosing, file, used_names, tlc_uses, refused);
+                let mut pframe = BTreeMap::new();
+                for p in &def.params {
+                    pframe.insert(name_str(p.name).to_string(), graph.fresh_param());
+                }
+                let_scopes.push(pframe);
+                collect_user_expr(
+                    &def.body,
+                    &owner,
+                    0,
+                    file,
+                    mod_index,
+                    &local_defs,
+                    &mut let_scopes,
+                    used_names,
+                    graph,
+                );
+                let_scopes.pop();
             }
-            Unit::Assume { e, .. } => {
-                let enclosing = if top_level { "ASSUME" } else { "" };
-                collect_user_expr(e, enclosing, file, used_names, tlc_uses, refused);
+            Unit::Assume { name, e, axiom, .. } => {
+                // TLC evaluates `ASSUME` (not `AXIOM`) in the root module and
+                // modules it transitively `EXTENDS` (not `INSTANCE`-only ones).
+                // A named `ASSUME Foo == ...` / `AXIOM Foo == ...` is also a
+                // callable zero-arg definition, so collect it under `Foo` and
+                // add `$assume -> Foo` only when TLC evaluates it as an assumption.
+                if let Some(nm) = name {
+                    let owner = if top_level {
+                        let raw = name_str(*nm).to_string();
+                        let n = local_defs.get(&raw).cloned().unwrap_or(raw);
+                        graph.all_defs.push(n.clone());
+                        graph.defined_nodes.insert(n.clone());
+                        if !*axiom && in_extends {
+                            graph.add_edge("$assume", n.clone(), false);
+                        }
+                        n
+                    } else {
+                        "$unknown".to_string()
+                    };
+                    collect_user_expr(
+                        e,
+                        &owner,
+                        0,
+                        file,
+                        mod_index,
+                        &local_defs,
+                        &mut let_scopes,
+                        used_names,
+                        graph,
+                    );
+                } else if !top_level {
+                    collect_user_expr(
+                        e,
+                        "$unknown",
+                        0,
+                        file,
+                        mod_index,
+                        &local_defs,
+                        &mut let_scopes,
+                        used_names,
+                        graph,
+                    );
+                } else if !*axiom && in_extends {
+                    collect_user_expr(
+                        e,
+                        "$assume",
+                        0,
+                        file,
+                        mod_index,
+                        &local_defs,
+                        &mut let_scopes,
+                        used_names,
+                        graph,
+                    );
+                }
             }
             Unit::Instance(inst) => {
-                for (_, e) in &inst.substs {
-                    collect_user_expr(e, "", file, used_names, tlc_uses, refused);
+                let target_mod = name_str(inst.module).to_string();
+                let target_is_user = mod_index.names.contains(&target_mod);
+                let inst_primed = mod_index.has_prime.contains(&target_mod);
+                let inst_id = graph.fresh_inst();
+                let inst_node = inst.name.map(|iname| {
+                    let raw = name_str(iname).to_string();
+                    let n = local_defs.get(&raw).cloned().unwrap_or(raw);
+                    if top_level {
+                        graph.defined_nodes.insert(n.clone());
+                    }
+                    n
+                });
+                let mut explicit = BTreeSet::new();
+                for (param, e) in &inst.substs {
+                    let p = name_str(*param).to_string();
+                    explicit.insert(p.clone());
+                    let owner = if top_level && target_is_user {
+                        let slot = format!("{inst_id}!{p}");
+                        if let Some(in_node) = &inst_node {
+                            graph.add_edge(in_node, slot.clone(), inst_primed);
+                        } else {
+                            let target_param = if mod_index.extends_mods.contains(&target_mod) {
+                                p
+                            } else {
+                                format!("$mod#{target_mod}!{p}")
+                            };
+                            graph.add_edge(&target_param, slot.clone(), inst_primed);
+                        }
+                        slot
+                    } else {
+                        "$unknown".to_string()
+                    };
+                    collect_user_expr(
+                        e,
+                        &owner,
+                        0,
+                        file,
+                        mod_index,
+                        &local_defs,
+                        &mut let_scopes,
+                        used_names,
+                        graph,
+                    );
+                }
+                if top_level && target_is_user {
+                    // Implicitly substituted declarations from the instantiating scope
+                    // (including non-root `LOCAL` definitions).
+                    if let Some(decls) = mod_index.decls.get(&target_mod) {
+                        for dname in decls {
+                            if explicit.contains(dname) {
+                                continue;
+                            }
+                            let resolved = local_defs
+                                .get(dname)
+                                .cloned()
+                                .unwrap_or_else(|| dname.clone());
+                            if let Some(in_node) = &inst_node {
+                                graph.add_edge(in_node, resolved, inst_primed);
+                            } else {
+                                let target_param = if mod_index.extends_mods.contains(&target_mod) {
+                                    dname.clone()
+                                } else {
+                                    format!("$mod#{target_mod}!{dname}")
+                                };
+                                if target_param != resolved {
+                                    graph.add_edge(&target_param, resolved, inst_primed);
+                                }
+                            }
+                        }
+                    }
+                    // Unnamed `INSTANCE Sub` brings `Sub`'s exported definitions into scope.
+                    if inst_node.is_none()
+                        && let Some(exps) = mod_index.exports.get(&target_mod)
+                    {
+                        for (k, v) in exps {
+                            let imported = if in_extends {
+                                k.clone()
+                            } else {
+                                format!("$mod#{mod_name}!{k}")
+                            };
+                            if imported != *v {
+                                graph.add_edge(&imported, v.clone(), false);
+                            }
+                        }
+                    }
                 }
             }
             Unit::Theorem { name, e, .. } => {
@@ -927,7 +2213,25 @@ fn walk_user_module(
                     // is written nowhere else and not in the configuration.
                     let unused = written.get(&*tname) == Some(&1) && !cfg_names.contains(&*tname);
                     if !unused {
-                        collect_user_expr(e, "", file, used_names, tlc_uses, refused);
+                        let owner = if top_level {
+                            let raw = tname.to_string();
+                            let n = local_defs.get(&raw).cloned().unwrap_or(raw);
+                            graph.defined_nodes.insert(n.clone());
+                            n
+                        } else {
+                            "$unknown".to_string()
+                        };
+                        collect_user_expr(
+                            e,
+                            &owner,
+                            0,
+                            file,
+                            mod_index,
+                            &local_defs,
+                            &mut let_scopes,
+                            used_names,
+                            graph,
+                        );
                     }
                 }
             }
@@ -935,17 +2239,128 @@ fn walk_user_module(
                 walk_user_module(
                     inner,
                     false,
+                    false,
+                    false,
                     file,
                     written,
                     cfg_names,
+                    mod_index,
                     named_theorems,
                     used_names,
-                    tlc_uses,
-                    refused,
+                    graph,
                 );
             }
         }
     }
+}
+
+/// Propagates `(unprimed_roles, primed_roles)` through `graph` from `.cfg`
+/// roots and top-level `ASSUME`s.
+fn propagate_roles(
+    graph: &UserGraph,
+    roles: &Roles,
+    unparsed: bool,
+) -> BTreeMap<String, (u16, u16)> {
+    let mut all_edges = graph.edges.clone();
+    let mut defined = graph.defined_nodes.clone();
+    for (from, to) in &roles.const_substs {
+        defined.insert(from.clone());
+        all_edges
+            .entry(from.clone())
+            .or_default()
+            .push((to.clone(), false));
+    }
+
+    // Compute which callees can evaluate an argument at prime_depth > 0:
+    // anything that transitively reaches a priming operator (`has_prime`),
+    // plus any unknown/formal-parameter callee (not a parsed definition and
+    // not a known non-priming built-in).
+    let mut rev: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (u, neighbors) in &all_edges {
+        for (v, _) in neighbors {
+            rev.entry(v.clone()).or_default().push(u.clone());
+        }
+    }
+    let mut may_prime: BTreeSet<String> = BTreeSet::new();
+    let mut pqueue: VecDeque<String> = VecDeque::new();
+    for n in &graph.has_prime {
+        if may_prime.insert(n.clone()) {
+            pqueue.push_back(n.clone());
+        }
+    }
+    for (_, callee, _) in &graph.call_args {
+        if !defined.contains(callee)
+            && !is_std_non_priming_op(callee)
+            && may_prime.insert(callee.clone())
+        {
+            pqueue.push_back(callee.clone());
+        }
+    }
+    while let Some(v) = pqueue.pop_front() {
+        if let Some(preds) = rev.get(&v) {
+            for u in preds {
+                if may_prime.insert(u.clone()) {
+                    pqueue.push_back(u.clone());
+                }
+            }
+        }
+    }
+    for (caller, callee, aid) in &graph.call_args {
+        if may_prime.contains(callee) {
+            all_edges
+                .entry(caller.clone())
+                .or_default()
+                .push((aid.clone(), true));
+        }
+    }
+
+    let mut map: BTreeMap<String, (u16, u16)> = BTreeMap::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let push_role = |node: String,
+                     u: u16,
+                     p: u16,
+                     map: &mut BTreeMap<String, (u16, u16)>,
+                     queue: &mut VecDeque<String>| {
+        let entry = map.entry(node.clone()).or_insert((0, 0));
+        let nu = entry.0 | u;
+        let np = entry.1 | p;
+        if nu != entry.0 || np != entry.1 {
+            *entry = (nu, np);
+            queue.push_back(node);
+        }
+    };
+
+    push_role("$assume".to_string(), role::ASSUME, 0, &mut map, &mut queue);
+    push_role(
+        "$unknown".to_string(),
+        role::UNKNOWN,
+        0,
+        &mut map,
+        &mut queue,
+    );
+    if !roles.has_cfg || unparsed {
+        for def in &graph.all_defs {
+            push_role(def.clone(), role::UNKNOWN, 0, &mut map, &mut queue);
+        }
+    } else {
+        for (name, r) in &roles.roots {
+            push_role(name.clone(), *r, 0, &mut map, &mut queue);
+        }
+        for (_, to) in &roles.const_substs {
+            push_role(to.clone(), role::CONST_SUBST, 0, &mut map, &mut queue);
+        }
+    }
+
+    while let Some(u) = queue.pop_front() {
+        let (ur, pr) = map.get(&u).copied().unwrap_or((0, 0));
+        if let Some(neighbors) = all_edges.get(&u) {
+            for (v, edge_primed) in neighbors {
+                let (nu, np) = if *edge_primed { (0, ur | pr) } else { (ur, pr) };
+                push_role(v.clone(), nu, np, &mut map, &mut queue);
+            }
+        }
+    }
+    map
 }
 
 /// Collects the modules an embedded library module extends or instantiates,
@@ -1120,6 +2535,7 @@ impl ModuleState<'_> {
 fn unsupported(
     spec: &Path,
     roles: &Roles,
+    multi_worker: Option<&str>,
     cfg_path: &Path,
     cfg_words: &[(usize, String)],
     cfg_names: &BTreeSet<String>,
@@ -1148,7 +2564,7 @@ fn unsupported(
             ));
         }
     }
-    let mut tlc_uses: Vec<(Use, String, String)> = Vec::new();
+    let mut graph = UserGraph::default();
     let mut used_names: Vec<(String, String)> = Vec::new();
     let mut written: BTreeMap<String, usize> = Default::default();
     let mut parsed_users: Vec<(PathBuf, ModuleNode)> = Vec::new();
@@ -1300,17 +2716,45 @@ fn unsupported(
             root_file.display()
         ));
     }
-    for (file, module) in &parsed_users {
+    let mod_index = build_user_mod_index(&parsed_users);
+    // Pre-populate top-level named `INSTANCE` targets before walking any module
+    // so `S!Op` and chained `S!T!Op` resolve regardless of module walk order.
+    for (idx, (_, module)) in parsed_users.iter().enumerate() {
+        let mname = name_str(module.name).to_string();
+        let in_ext = mod_index.extends_mods.contains(&mname);
+        for unit in &module.units {
+            if let Unit::Instance(inst) = unit
+                && let Some(iname) = inst.name
+            {
+                let tmod = name_str(inst.module).to_string();
+                if mod_index.names.contains(&tmod) {
+                    let raw = name_str(iname).to_string();
+                    let key = if idx != 0 && inst.local {
+                        format!("$local#{mname}!{raw}")
+                    } else if !in_ext {
+                        format!("$mod#{mname}!{raw}")
+                    } else {
+                        raw
+                    };
+                    graph.inst_targets.insert(key, tmod);
+                }
+            }
+        }
+    }
+    for (idx, (file, module)) in parsed_users.iter().enumerate() {
+        let mname = name_str(module.name).to_string();
         walk_user_module(
             module,
             true,
+            idx == 0,
+            mod_index.extends_mods.contains(&mname),
             file,
             &written,
             cfg_names,
+            &mod_index,
             &mut named_theorems,
             &mut used_names,
-            &mut tlc_uses,
-            &mut refused,
+            &mut graph,
         );
     }
     for (line, word) in cfg_words {
@@ -1332,31 +2776,138 @@ fn unsupported(
         ));
     }
 
-    for (kind, def, at) in tlc_uses {
-        let alone = written.get(&def) == Some(&1) && !roles.other.contains(&def);
-        let ok = match kind {
-            Use::Distinct => {
-                alone
-                    && roles.invariants.contains(&def)
-                    && !roles.constraints.contains(&def)
-                    && !roles.action_constraints.contains(&def)
-            }
-            Use::Register => {
-                def == "ASSUME"
-                    || (alone
-                        && roles.action_constraints.contains(&def)
-                        && !roles.invariants.contains(&def)
-                        && !roles.constraints.contains(&def))
-            }
+    let role_map = propagate_roles(&graph, roles, unparsed);
+    let uses_tlc_config = graph.tlc_uses.iter().any(|u| {
+        matches!(u.kind, TlcUseKind::ConfigDet | TlcUseKind::ConfigWorker)
+            && role_map
+                .get(&u.owner)
+                .is_some_and(|(ur, pr)| (ur | pr) != 0)
+    });
+    let uses_tlc_180 = !mods.loaded_lib.is_empty()
+        || roles.alias.is_some()
+        || roles.has_postcondition
+        || uses_tlc_config;
+
+    let mut mutated_regs: BTreeSet<i64> = BTreeSet::new();
+    for u in &graph.tlc_uses {
+        if let TlcUseKind::RegSet(reg) = u.kind
+            && let Some(&(ur, pr)) = role_map.get(&u.owner)
+            && ((ur | pr) & role::SEARCH) != 0
+        {
+            mutated_regs.insert(reg);
+        }
+    }
+
+    for u in &graph.tlc_uses {
+        let Some(&(ur, pr)) = role_map.get(&u.owner) else {
+            continue;
         };
-        if !ok {
-            match kind {
-                Use::Distinct => refused.push(format!(
-                    "TLCGet(\"distinct\") ({at}): it runs as on TLC 1.7.4 only in a definition that is an INVARIANT, used nowhere else; TLC evaluates actions again to rebuild a counterexample"
-                )),
-                Use::Register => refused.push(format!(
-                    "a TLC register ({at}): it runs as on TLC 1.7.4 only in an ASSUME or a definition that is an ACTION_CONSTRAINT, used nowhere else; TLC evaluates actions again to rebuild a counterexample"
-                )),
+        let all_r = ur | pr;
+        if all_r == 0 {
+            continue;
+        }
+        let is_primed = u.primed || pr != 0;
+        let at = &u.at;
+        match &u.kind {
+            TlcUseKind::ConfigDet => {
+                if (all_r & (role::SYMMETRY | role::UNKNOWN)) != 0 {
+                    refused.push(format!(
+                        "TLCGet(\"config\") ({at}): cannot be evaluated in SYMMETRY or an unknown configuration position"
+                    ));
+                }
+            }
+            TlcUseKind::ConfigWorker => {
+                if (all_r & (role::SYMMETRY | role::UNKNOWN)) != 0 {
+                    refused.push(format!(
+                        "TLCGet(\"config\") ({at}): cannot be evaluated in SYMMETRY or an unknown configuration position"
+                    ));
+                } else if multi_worker == Some("auto") {
+                    refused.push(format!(
+                        "TLCGet(\"config\").worker ({at}) with -workers auto: Java and Rust can report different core counts inside containers; pass an explicit -workers N"
+                    ));
+                }
+            }
+            TlcUseKind::ConfigOther => refused.push(format!(
+                "TLCGet(\"config\") ({at}): only the deterministic fields mode, deadlock and worker have been compared with TLC 1.8.0 (seed, fingerprint and install differ between runs or machines)"
+            )),
+            TlcUseKind::Other(nm) => refused.push(format!(
+                "{nm} ({at}): only TLCGet(\"distinct\"), TLCGet(\"level\"), TLCGet(\"config\").mode/deadlock/worker, and integer registers have been compared with TLC"
+            )),
+            TlcUseKind::Distinct => {
+                if (all_r & !(role::INVARIANT | role::POSTCONDITION)) != 0 {
+                    refused.push(format!(
+                        "TLCGet(\"distinct\") ({at}): it runs as on TLC only in an INVARIANT or POSTCONDITION, used nowhere else; TLC evaluates actions again to rebuild a counterexample"
+                    ));
+                } else if let Some(w) = multi_worker
+                    && (all_r & role::INVARIANT) != 0
+                {
+                    refused.push(format!(
+                        "TLCGet(\"distinct\") ({at}) with -workers {w}: TLC explores states concurrently across workers, so distinct counts during search can differ from one worker"
+                    ));
+                }
+            }
+            TlcUseKind::Level => {
+                if (all_r & role::CONST_SUBST) != 0 {
+                    refused.push(format!(
+                        "TLCGet(\"level\") ({at}): cannot be evaluated inside a CONSTANT substitution (TLC evaluates CONSTANT substitutions once during setup)"
+                    ));
+                } else if let Some(w) = multi_worker
+                    && (all_r & role::SEARCH) != 0
+                {
+                    refused.push(format!(
+                        "TLCGet(\"level\") ({at}) with -workers {w}: TLC workers explore levels concurrently, so discovery levels can differ from one worker"
+                    ));
+                } else {
+                    let ok = if uses_tlc_180 {
+                        (all_r & (role::SYMMETRY | role::UNKNOWN)) == 0
+                    } else {
+                        !is_primed
+                            && (all_r
+                                & !(role::ASSUME
+                                    | role::INIT
+                                    | role::NEXT
+                                    | role::SPEC
+                                    | role::ACTION_CONSTRAINT))
+                                == 0
+                            && (!roles.has_properties
+                                || (all_r & (role::NEXT | role::SPEC | role::ACTION_CONSTRAINT))
+                                    == 0)
+                    };
+                    if !ok {
+                        refused.push(format!(
+                            "TLCGet(\"level\") ({at}): TLC 1.7.4 and TLC 1.8.0 give different levels here (plain specs follow TLC 1.7.4; specs using library modules, ALIAS, POSTCONDITION, or TLCGet(\"config\") follow TLC 1.8.0)"
+                        ));
+                    }
+                }
+            }
+            TlcUseKind::RegGet(reg) | TlcUseKind::RegSet(reg) => {
+                if (all_r & role::CONST_SUBST) != 0 {
+                    refused.push(format!(
+                        "a TLC register ({at}): cannot be used inside a CONSTANT substitution (TLC evaluates CONSTANT substitutions once during setup)"
+                    ));
+                } else if mutated_regs.contains(reg) {
+                    if let Some(w) = multi_worker {
+                        refused.push(format!(
+                            "a TLC register ({at}) with -workers {w}: TLC keeps registers per worker, so multi-worker runs can diverge from one worker"
+                        ));
+                    }
+                    if (all_r
+                        & !(role::ASSUME
+                            | role::INVARIANT
+                            | role::CONSTRAINT
+                            | role::ACTION_CONSTRAINT
+                            | role::POSTCONDITION))
+                        != 0
+                    {
+                        refused.push(format!(
+                            "a TLC register ({at}): TLC evaluates Init, Next and VIEW again to rebuild a counterexample and can fail when a register was mutated during search"
+                        ));
+                    }
+                } else if (all_r & (role::SYMMETRY | role::UNKNOWN)) != 0 {
+                    refused.push(format!(
+                        "a TLC register ({at}): could not determine how the register is reached from the configuration, or it is used in SYMMETRY"
+                    ));
+                }
             }
         }
     }
@@ -1412,7 +2963,6 @@ fn unsupported(
         }
     }
 
-    let uses_tlc_180 = !mods.loaded_lib.is_empty() || roles.alias.is_some();
     (refused, uses_tlc_180)
 }
 
@@ -1427,6 +2977,19 @@ mod tests {
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_string).collect()
+    }
+
+    fn parse(a: &[String]) -> Result<Vec<String>, (u8, String)> {
+        parse_args(a).map(|p| p.argv)
+    }
+
+    #[test]
+    fn parse_args_tracks_option_values_not_flat_argv_positions() {
+        let p = parse_args(&args("-workers 4 -config -workers Spec.tla")).expect("parses");
+        assert_eq!(p.config.as_deref(), Some("-workers"));
+        assert_eq!(p.multi_worker.as_deref(), Some("4"));
+        let p2 = parse_args(&args("-workers 4 -workers 1 Spec.tla")).expect("parses");
+        assert_eq!(p2.multi_worker, None);
     }
 
     #[test]

@@ -505,6 +505,9 @@ pub type Expansion = Option<(N, C)>;
 #[derive(Default)]
 pub struct Stats {
     pub level: Cell<i64>,
+    // anabasis: primed TLCGet("level")' in ALIAS reads the next trace state's level (same as
+    // `level` on a final/stuttering state, or `loop_to + 1` on a liveness lasso), matching TLC 1.8.0.
+    pub next_level: Cell<Option<i64>>,
     pub distinct: Cell<i64>,
     pub generated: Cell<i64>,
     pub queue: Cell<i64>,
@@ -2577,12 +2580,16 @@ impl Evaluator {
             }
         }
         let sn = self.nxt.replace(Some(StateData::blank(self.nvars.get())));
+        // anabasis: TLC 1.8.0's Tool.enabled evaluates primed TLCGet("level")' on a fresh level-1
+        // successor state rather than s0.level + 1 (#158).
+        let prev_nl = self.stats.next_level.replace(Some(1));
         let (im, na, cd) = (self.init_mode.get(), self.n_assigned.get(), self.call_depth.get());
         self.init_mode.set(false);
         self.n_assigned.set(-1_000_000_000); // no all-assigned shortcut inside ENABLED
         self.in_enabled.set(self.in_enabled.get() + 1);
         let r = run(ctx, &mut || Err(Box::new(Fail::Found)));
         *self.nxt.borrow_mut() = sn;
+        self.stats.next_level.set(prev_nl);
         self.init_mode.set(im);
         self.n_assigned.set(na);
         self.call_depth.set(cd);

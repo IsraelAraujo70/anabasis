@@ -649,13 +649,10 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         if let Value::Str(k) = &a[0] {
             let key = string(*k);
             // the registers and the search statistics depend on the order of exploration
-            if !(matches!(&*key, "level" | "revision" | "spec") || key.starts_with("-D")) {
+            // anabasis: TLCGet("config") returns run-constant fields (mode, deadlock, worker) and
+            // must report the requested -workers count rather than overwriting WORKERS to 1 (#158).
+            if !(matches!(&*key, "level" | "config" | "revision" | "spec") || key.starts_with("-D")) {
                 worker_impure("TLCGet");
-            }
-            // A specification that asks for the configuration (the number of workers, as a rule to
-            // assert that there is one) is searched with one worker, which is then what it is told.
-            if &*key == "config" {
-                crate::eval::WORKERS.store(1, std::sync::atomic::Ordering::Relaxed);
             }
             if key.starts_with("s:") {
                 return match ev.registers.borrow().get(&RegKey::Str(*k)) {
@@ -832,10 +829,12 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         Ok(v)
     });
     m.op("TLCGetOrDefault", 2, |ev, a| {
+        ev.st_touch.set(ev.st_touch.get() + 1);
         worker_impure("TLCGetOrDefault");
         Ok(ev.registers.borrow().get(&reg_key(&a[0], "TLCGetOrDefault")?).cloned().unwrap_or_else(|| a[1].clone()))
     });
     m.op_ops("TLCGetAndSet", 4, 0b10, |ev, a| {
+        ev.st_touch.set(ev.st_touch.get() + 1);
         let key = reg_key(&a[0], "TLCGetAndSet")?;
         if worker_impure("TLCGetAndSet") {
             return impure_err();
@@ -1104,7 +1103,8 @@ fn tlc_get(ev: &Evaluator, k: &str) -> Option<Value> {
     }
     let ids = |names: &[&str]| -> Vec<StrId> { js_names(names) };
     Some(match k {
-        "level" => Value::Int(st.level.get() + if ev.prime_depth.get() > 0 { 1 } else { 0 }),
+        // anabasis: honor next_level when primed (for ALIAS final/lasso states, matching TLC 1.8.0).
+        "level" => Value::Int(if ev.prime_depth.get() > 0 { st.next_level.get().unwrap_or_else(|| st.level.get() + 1) } else { st.level.get() }),
         "distinct" => Value::Int(st.distinct.get()),
         "generated" => Value::Int(st.generated.get()),
         "queue" => Value::Int(st.queue.get()),
@@ -1129,9 +1129,10 @@ fn tlc_get(ev: &Evaluator, k: &str) -> Option<Value> {
                 Value::Int(-1),
             ],
         ),
+        // anabasis: match TLC 1.8.0's BFS TLCGet("config") record keys and types (#158).
         "config" => make_record(
-            &ids(&["mode", "depth", "deadlock", "worker", "traces", "seed", "fingerprint"]),
-            vec![mk_str("bfs"), Value::Int(-1), Value::Bool(st.check_deadlock.get()), Value::Int(crate::eval::WORKERS.load(std::sync::atomic::Ordering::Relaxed) as i64), Value::Int(0), Value::Int(0), Value::Int(0)],
+            &ids(&["install", "mode", "deadlock", "seed", "fingerprint", "worker"]),
+            vec![mk_str(""), mk_str("bfs"), Value::Bool(st.check_deadlock.get()), mk_str("0"), mk_str("0"), Value::Int(crate::eval::WORKERS.load(std::sync::atomic::Ordering::Relaxed) as i64)],
         ),
         "stats" => make_record(
             &ids(&["distinct", "generated", "queue", "diameter", "duration"]),

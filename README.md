@@ -396,12 +396,13 @@ define, 255 a configuration that cannot be read or parsed. A job that
 checks TLC's status needs no change. Other errors (an expression TLC cannot
 evaluate, say) exit non-zero, but not always with the status TLC uses.
 
-On the [pinned public specs](docs/tla-parity.md) (132 of 149 models, the
-other 17 refused) and on every model the corpus generates it gives the same
+On the [pinned public specs](docs/tla-parity.md) (133 of 149 models, the
+other 16 refused) and on every model the corpus generates it gives the same
 verdict, the same number of distinct states and the same counterexample
 length as TLC. It answers as TLC 1.7.4, and for what TLC 1.7.4 does not run
-(the library modules below, `ALIAS`) as TLC 1.8.0 with the TLA+
-CommunityModules and the TLAPS library on its classpath.
+(the library modules below, `ALIAS`, `POSTCONDITION`, `TLCGet("config")`) as
+TLC 1.8.0 with the TLA+ CommunityModules and the TLAPS library on its
+classpath.
 
 It runs specs that extend the TLAPS library (`TLAPS`, `NaturalsInduction`,
 `WellFoundedInduction`, `FiniteSetTheorems`, `SequenceTheorems`; proofs are
@@ -412,13 +413,17 @@ written in plain TLA+ all run; of the ones the checker replaces with native
 code, the ones compared with TLC run (`Range`, `Max`, `Min`, `IsPrefix`,
 `&`, `^^`, ...) and the others are refused by name
 ([the list](docs/tla-parity.md#the-library-modules)). An `ALIAS` runs when
-it is a record written in the spec.
+it is a record written in the spec, `POSTCONDITION` / `POSTCONDITIONS` run
+as on TLC 1.8.0, `TLCGet("config")` runs on `.mode`, `.deadlock` and
+`.worker` (with an explicit `-workers N`), `TLCGet("level")` runs on
+version-invariant plain-spec positions and across TLC 1.8.0 specs, and TLC
+registers run when read-only from `ASSUME` or mutated in invariants,
+constraints, action constraints or postconditions with one worker.
 
 What it cannot promise TLC's answer for, it refuses by name with status 255
 before checking, never with a verdict (the
 [known differences](docs/tla-parity.md#known-differences) are the
-exceptions found so far: TLC registers with several workers and a few
-proof-body or `EXTENDS` SANY edge cases):
+exceptions found so far: a few proof-body or `EXTENDS` SANY edge cases):
 
 - a TLC option other than the ones above (and those without effect:
   `-cleanup`, `-nowarning`, `-noTE`, `-noTEBin`, `-noGenerateSpecTE`,
@@ -428,14 +433,18 @@ proof-body or `EXTENDS` SANY edge cases):
   after the first one's `====`, a file that is not UTF-8, the configuration
   keywords `_PERIODIC`, `_POSSIBLE` and `_RL_REWARD`;
 - what TLC answers differently from the checker, or differently from one
-  version to the next: `POSTCONDITION`, `TLCGet("level")`,
-  `TLCGet("config")`, a `VIEW` together with a `PROPERTY`, a theorem named
-  in the configuration, an `ALIAS` that is not a record written in the
-  spec;
+  version to the next: `TLCGet("level")` in positions where TLC 1.7.4 and
+  TLC 1.8.0 disagree on plain specs (invariants, constraints, views,
+  properties, or primed) or under `-workers N`, `TLCGet("config")` outside
+  `.mode`/`.deadlock`/`.worker` (or `.worker` under `-workers auto`), a
+  `VIEW` together with a `PROPERTY`, a theorem named in the configuration,
+  an `ALIAS` that is not a record written in the spec;
 - what changes TLC's answer from run to run, or the counterexample it can
-  rebuild: `RandomElement`, `JavaTime`, `Randomization`, and `TLCGet` or
-  `TLCSet` anywhere but `TLCGet("distinct")` in an invariant and integer
-  registers in an `ASSUME` or an action constraint;
+  rebuild: `RandomElement`, `JavaTime`, `Randomization`, `TLCGet("distinct")`
+  outside invariants/postconditions (or in invariants under `-workers N`),
+  and mutated TLC registers in `Init`/`Next`/`VIEW`/`PROPERTY`/`ALIAS`, in
+  `SYMMETRY`/`CONSTANT` substitutions, or under `-workers N` (`N > 1` or
+  `auto`);
 - a library operator the checker replaces with code not compared with TLC
   (`SetToSeq`, `FoldSet`, `IsInjective`, ...), the CommunityModules modules
   it does not embed (`SVG`, `IOUtils`, `Json`, `CBOR`, ...), a file next to

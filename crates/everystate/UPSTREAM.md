@@ -158,6 +158,36 @@ Each change is marked with an `anabasis:` comment.
   tokens. Parsed ASTs are cached in `Loader::parsed` so each module file is
   still read and parsed once.
 
+- `src/eval.rs`, `src/stdlib.rs`, `src/checker.rs`, `src/model.rs`,
+  `src/liveness.rs`, `src/cli.rs`: parity with TLC 1.8.0 (and TLC 1.7.4 on
+  plain specs) for `POSTCONDITION` / `POSTCONDITIONS`, `TLCGet("level")`,
+  `TLCGet("config")`, and TLC registers (#158):
+  - `POSTCONDITION` validation is deferred to postcondition time via
+    `PostCondKind::{Valid, Invalid}` and `CheckResult::post_err` (validating
+    all configured postconditions before evaluating any, skipping constant
+    folding when `def_has_tlc_dynamic_op` finds dynamic TLC ops including
+    inside `LetDef::Inst`, treating a `VARIABLE` named as a postcondition as
+    undefined, restoring `ev.registers` around setup probes so `TLCSet` cannot
+    leak into `ASSUME`, matching TLC 1.8.0's exit codes 255 on passing runs,
+    1 after non-finite liveness violations, 151 after initial-state invariant
+    or property violations, 10 (`2404`/`2405`) on false/non-boolean/failing
+    postconditions, and ignoring invalid postconditions after non-initial
+    safety/deadlock/finite-liveness violations).
+  - `TLCGet("config")` no longer overwrites `WORKERS` to `1` or forces
+    parallel workers to bail out, and returns TLC 1.8.0's 6 BFS record keys
+    (`install`, `mode`, `deadlock`, `seed`, `fingerprint`, `worker`).
+  - `TLCGet("level")` exposes `Stats::next_level` for primed
+    `TLCGet("level")'` in `ALIAS` (`i + 2`, `loop_to + 1` on lassos, `i + 1`
+    on final/stuttering states) and inside `Evaluator::enabled_by` (`1`),
+    exposes `c.level_of(s)` during liveness (`eval_le` and `OnflyGroup::step`),
+    stops `Liveness::const_eval` from constant-folding impure atoms, and uses
+    a single looping empty particle in `Liveness::build_tableau` for trivial
+    `LE::Bool(true)` tableaux (matching TLC's non-tableau lasso length).
+  - Constant-level `INVARIANT` setup probing skips `def_has_tlc_dynamic_op`
+    only when `intern::tlc_180_order()` is enabled (matching TLC 1.7.4's
+    exit 151 vs TLC 1.8.0's exit 12 on lazy `IF FALSE THEN TLCGet(...) ELSE FALSE`),
+    and `TLCGetOrDefault`/`TLCGetAndSet` bump `ev.st_touch`.
+
 ## Library modules
 
 `lib/` holds the TLA+ modules `anabasis tla` loads when a spec extends them
