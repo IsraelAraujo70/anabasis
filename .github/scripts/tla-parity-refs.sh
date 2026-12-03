@@ -32,13 +32,21 @@ EXAMPLES=984af672f76467c5d43b699b3f0e3290c300e7a0
 fetch() {
   if ! echo "$2  $1" | sha256sum -c --status 2>/dev/null; then
     curl -sSfL --retry 3 -o "$1" "$3"
-    echo "$2  $1" | sha256sum -c
+    if ! echo "$2  $1" | sha256sum -c; then
+      read -r actual _ < <(sha256sum "$1")
+      rm -f "$1"
+      echo "error: sha256 mismatch for $1 (expected $2, got $actual) from $3" >&2
+      if [ "$1" = "library/tla2tools.jar" ]; then
+        echo "hint: tlaplus/tlaplus v1.8.0 is a rolling pre-release whose tla2tools.jar is overwritten on every push to master; update the pinned sha256 in .github/scripts/tla-parity-refs.sh and docs/tla-parity.md" >&2
+      fi
+      return 1
+    fi
   fi
 }
 
 fetch tla2tools.jar 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88 \
   https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-fetch library/tla2tools.jar 71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7 \
+fetch library/tla2tools.jar 0438de4208f2db96a3551faf65c3c7f7c53373938fc46b2fb17e194dd388d37d \
   https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
 fetch library/CommunityModules.jar 8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d \
   https://github.com/tlaplus/CommunityModules/releases/download/202612012002/CommunityModules-deps-202612012002.jar
