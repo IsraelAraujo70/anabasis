@@ -400,7 +400,7 @@ fn debug_fb(seen: &Cell<bool>, what: &str, node: N) {
 fn primeless(n: N, seen: &mut HashSet<usize>) -> bool {
     match &n.e {
         E::Op(K::Prime | K::Enabled | K::Unchanged | K::Cdot | K::BoxAct | K::AngleAct | K::Always | K::Eventually | K::LeadsTo | K::Wf | K::Sf | K::Guarantee, _) => return false,
-        E::TQuant { .. } | E::StepRef | E::AssumeProve => return false,
+        E::TQuant { .. } | E::StepRef | E::AssumeProve(..) => return false,
         E::App { r, .. } => {
             let d = match r.get() {
                 Res::Def(d) => Some(d),

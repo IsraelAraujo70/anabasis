@@ -7,6 +7,31 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### `anabasis tla` pre-check and parsing parity with TLC (#160)
+
+**Fixed**
+
+- SANY textual-order scope checking in the built-in checker now rejects
+  duplicate or shadowed declarations, definitions, operator/instance
+  parameters, bound variables, `LAMBDA`/`\EE` bindings, `LET` definitions,
+  `RECURSIVE` declarations (missing, trailing, or arity mismatch), fixed
+  TLA+ operator redefinitions/declarations, and colliding unnamed `INSTANCE`
+  imports with TLC's semantic error exit status (`150`) instead of giving a
+  verdict.
+- Lexing now stops at the closing `====` of the first top-level module so
+  trailing notes or unbalanced quotes after `====` are ignored as in TLC
+  instead of failing with `"Unterminated string"` (`150`).
+- Pure constant-level `INVARIANT` definitions evaluating to `FALSE` (or
+  non-boolean configuration constants / non-literal constant expressions)
+  now stop during setup with `"The invariant of <name> is equal to <val>"`
+  (exit `151`), matching TLC 1.7.4 and 1.8.0 instead of reporting a state
+  violation (`12`) or passing on an empty `Init`.
+- `anabasis tla` now refuses local `.tla` files named like TLC built-in
+  Java-overridden modules (`AnySet`, `TransitiveClosure`, `_TLCTrace`,
+  `_JsonTrace`, and unused `TLCExt.tla`/`_TLCTrace.tla` next to a spec),
+  while keeping root `TransitiveClosure.tla` specs without `Warshall`
+  running as on TLC.
+
 ### Collapsed havoc-only scaling and shared slice processes (#110)
 
 **Changed**

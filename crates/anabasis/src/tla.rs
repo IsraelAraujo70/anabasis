@@ -285,6 +285,15 @@ const NATIVE_COMMUNITY: &[&str] = &[
 /// they are refused with or without one.
 const JAVA_COMMUNITY: &[&str] = &["CBOR", "GraphViz"];
 
+/// Modules TLC itself has built-in Java code for (`tlc2.module.*` and
+/// `TLCBuiltInOverrides`) that the checker does not implement: TLC applies
+/// its Java overrides to a file of that name next to the spec (or fails
+/// looking for its operators, as on `_TLCTrace`), so they are refused by
+/// name. As a root spec, `TransitiveClosure` is refused only when it uses
+/// `Warshall`, so specs named `TransitiveClosure` that do not (such as
+/// `tlaplus/Examples/specifications/TransitiveClosure`) keep running.
+const JAVA_TLC: &[&str] = &["AnySet", "TransitiveClosure", "_TLCTrace", "_JsonTrace"];
+
 /// Operators whose value TLC picks at random or from the clock: the states
 /// TLC explores, and so its counts, change from run to run.
 const RANDOM: &[(&str, &str)] = &[
@@ -493,6 +502,153 @@ fn first_module_end(toks: &[Tok]) -> usize {
     toks.len()
 }
 
+/// Line number of a second top-level module (`---- MODULE Name ---- ... ====`)
+/// written outside comments after the first module's closing `====` on `end_line`.
+fn second_module_line(text: &str, end_line: u32) -> Option<u32> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    let mut line = 1u32;
+    while i < n && line < end_line {
+        if b[i] == b'\n' {
+            line += 1;
+        }
+        i += 1;
+    }
+    // Skip past the closing `====` on `end_line` (ignoring any `(* ... *)` before it).
+    let mut comment_depth = 0usize;
+    let mut found_end = false;
+    while i < n {
+        if comment_depth > 0 {
+            if i + 1 < n && b[i] == b'(' && b[i + 1] == b'*' {
+                comment_depth += 1;
+                i += 2;
+            } else if i + 1 < n && b[i] == b'*' && b[i + 1] == b')' {
+                comment_depth -= 1;
+                i += 2;
+            } else {
+                if b[i] == b'\n' {
+                    line += 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < n && b[i] == b'(' && b[i + 1] == b'*' {
+            comment_depth = 1;
+            i += 2;
+        } else if i + 3 < n && &b[i..i + 4] == b"====" {
+            while i < n && b[i] == b'=' {
+                i += 1;
+            }
+            found_end = true;
+            break;
+        } else if b[i] == b'\n' {
+            break;
+        } else {
+            i += 1;
+        }
+    }
+    if !found_end {
+        return None;
+    }
+
+    let mut at_line_start = false;
+    let mut header_line: Option<u32> = None;
+    while i < n {
+        if comment_depth > 0 {
+            if i + 1 < n && b[i] == b'(' && b[i + 1] == b'*' {
+                comment_depth += 1;
+                i += 2;
+            } else if i + 1 < n && b[i] == b'*' && b[i + 1] == b')' {
+                comment_depth -= 1;
+                i += 2;
+            } else {
+                if b[i] == b'\n' {
+                    line += 1;
+                    at_line_start = true;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'\n' {
+            line += 1;
+            at_line_start = true;
+            i += 1;
+            continue;
+        }
+        if i + 1 < n && b[i] == b'\\' && b[i + 1] == b'*' {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            at_line_start = false;
+            continue;
+        }
+        if i + 1 < n && b[i] == b'(' && b[i + 1] == b'*' {
+            comment_depth = 1;
+            at_line_start = false;
+            i += 2;
+            continue;
+        }
+        if at_line_start && matches!(b[i], b' ' | b'\t' | b'\r') {
+            i += 1;
+            continue;
+        }
+        if header_line.is_none() && at_line_start && i + 3 < n && &b[i..i + 4] == b"----" {
+            let mut j = i;
+            while j < n && b[j] == b'-' {
+                j += 1;
+            }
+            while j < n && matches!(b[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j + 6 <= n
+                && &b[j..j + 6] == b"MODULE"
+                && (j + 6 == n || !(b[j + 6].is_ascii_alphanumeric() || b[j + 6] == b'_'))
+            {
+                j += 6;
+                let ws0 = j;
+                while j < n && matches!(b[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j > ws0 {
+                    let id0 = j;
+                    while j < n && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                        j += 1;
+                    }
+                    let word = &text[id0..j];
+                    while j < n && matches!(b[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if !word.is_empty()
+                        && word != "_"
+                        && word.bytes().any(|c| !c.is_ascii_digit())
+                        && j + 3 < n
+                        && &b[j..j + 4] == b"----"
+                        && lex(&format!("---- MODULE {word} ----\n===="), "", false)
+                            .is_ok_and(|ts| ts.get(2).is_some_and(|t| t.t == T::Id))
+                    {
+                        header_line = Some(line);
+                        while j < n && b[j] == b'-' {
+                            j += 1;
+                        }
+                        i = j;
+                        at_line_start = false;
+                        continue;
+                    }
+                }
+            }
+        }
+        if header_line.is_some() && i + 3 < n && &b[i..i + 4] == b"====" {
+            return header_line;
+        }
+        at_line_start = false;
+        i += 1;
+    }
+    None
+}
+
 /// The tokens of `text`, strings aside, with every character outside ASCII
 /// replaced by a space: when they differ from the tokens of `text`, an
 /// operator or a name is written in Unicode, which TLC 1.7.4 does not lex.
@@ -560,7 +716,7 @@ fn visit_bounds(
 fn visit_expr(node: &Node, on_node: &mut impl FnMut(&Node), on_inst: &mut impl FnMut(&InstNode)) {
     on_node(node);
     match &node.e {
-        E::Num(_) | E::Str(_, _) | E::Bool(_) | E::At | E::StepRef | E::AssumeProve => {}
+        E::Num(_) | E::Str(_, _) | E::Bool(_) | E::At | E::StepRef | E::AssumeProve(..) => {}
         E::App { args, .. } | E::Op(_, args) => {
             for a in args {
                 visit_expr(a, on_node, on_inst);
@@ -730,7 +886,7 @@ fn walk_user_module(
 ) {
     for unit in &module.units {
         match unit {
-            Unit::Variables(_) | Unit::Constants(_) | Unit::Recursive => {}
+            Unit::Variables(_) | Unit::Constants(_) | Unit::Recursive(_) => {}
             Unit::Def(def) => {
                 let enclosing = if top_level {
                     name_str(def.name).to_string()
@@ -793,7 +949,8 @@ fn index_library_module(
     }
     for unit in &module.units {
         match unit {
-            Unit::Variables(_) | Unit::Constants(_) | Unit::Recursive | Unit::Theorem { .. } => {}
+            Unit::Variables(_) | Unit::Constants(_) | Unit::Recursive(_) | Unit::Theorem { .. } => {
+            }
             Unit::Def(def) => {
                 let mut callees = BTreeSet::new();
                 visit_expr(
@@ -876,6 +1033,7 @@ fn has_own_code(name: &str, native_modules: &BTreeSet<&'static str>) -> bool {
         || native_modules.contains(name)
         || NATIVE_COMMUNITY.contains(&name)
         || JAVA_COMMUNITY.contains(&name)
+        || (JAVA_TLC.contains(&name) && name != "TransitiveClosure")
 }
 
 struct ModuleState<'a> {
@@ -926,6 +1084,10 @@ impl ModuleState<'_> {
             refused.push(format!(
                 "the module {name} ({where_at}), from the TLA+ CommunityModules: TLC replaces its operators with Java code the checker does not have"
             ));
+        } else if JAVA_TLC.contains(&name) {
+            refused.push(format!(
+                "the module {name} ({where_at}): TLC has built-in Java code for a module of that name that the checker does not have"
+            ));
         } else if path.is_file() {
             // Read even when the file also declares a module of this
             // name: what it loads is refused too.
@@ -962,9 +1124,10 @@ fn unsupported(
 
     let mut refused = Vec::new();
     // TLC reads a module from the spec's directory before its own, also the
-    // standard modules its own trace module loads, whatever the spec
-    // extends; the checker always uses the ones it implements.
-    for name in BUILT_IN {
+    // standard modules its own trace module (`_TLCTrace` -> `TLCExt`,
+    // `Sequences`, ...) loads, whatever the spec extends; the checker always
+    // uses the ones it implements.
+    for name in BUILT_IN.iter().copied().chain(["TLCExt", "_TLCTrace"]) {
         let file = dir.join(format!("{name}.tla"));
         if file.is_file() {
             refused.push(format!(
@@ -999,27 +1162,18 @@ fn unsupported(
             };
             // TLC 1.7.4 reads the first module of a file and ignores what
             // follows its end; the checker also loads a module written after.
-            let mut depth = 0usize;
-            let mut ended = false;
-            let mut first_end = all_toks.len();
-            for (idx, w) in all_toks.windows(2).enumerate() {
-                if w[0].t == T::Sep && w[1].t == T::Kw && &*w[1].v == "MODULE" {
-                    if ended {
-                        refused.push(format!(
-                            "a module after the end of the first ({}:{}): TLC 1.7.4 ignores what follows the first module's ====",
-                            file.display(),
-                            w[0].line
-                        ));
-                        break;
-                    }
-                    depth += 1;
-                } else if w[0].t == T::End {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 && !ended {
-                        ended = true;
-                        first_end = idx + 1;
-                    }
-                }
+            let first_end = first_module_end(&all_toks);
+            if let Some(second_line) = first_end
+                .checked_sub(1)
+                .and_then(|i| all_toks.get(i))
+                .filter(|t| t.t == T::End)
+                .and_then(|end_tok| second_module_line(&text, end_tok.line))
+            {
+                refused.push(format!(
+                    "a module after the end of the first ({}:{}): TLC 1.7.4 ignores what follows the first module's ====",
+                    file.display(),
+                    second_line
+                ));
             }
             let toks = &all_toks[..first_end];
             let at = |t: &Tok| format!("{}:{}", file.display(), t.line);
@@ -1121,6 +1275,19 @@ fn unsupported(
     }
 
     let mut named_theorems: BTreeSet<String> = BTreeSet::new();
+    // A root spec named `TransitiveClosure` triggers TLC's built-in Java
+    // override `tlc2.module.TransitiveClosure.Warshall` whenever `Warshall`
+    // appears anywhere in the root spec or its loaded user modules (e.g.
+    // inherited via EXTENDS or INSTANCE).
+    if let Some((root_file, root_mod)) = parsed_users.first()
+        && &*name_str(root_mod.name) == "TransitiveClosure"
+        && written.contains_key("Warshall")
+    {
+        refused.push(format!(
+            "a spec's module named TransitiveClosure ({}:1): the checker or TLC has its own code for a module of that name",
+            root_file.display()
+        ));
+    }
     for (file, module) in &parsed_users {
         walk_user_module(
             module,
@@ -1417,6 +1584,37 @@ mod tests {
                     || NATIVE_COMMUNITY.contains(&module)
                     || JAVA_COMMUNITY.contains(&module),
                 "TLC has Java code for the module {module}, which tla neither embeds nor refuses"
+            );
+        }
+
+        // Every module TLC itself has built-in Java code for (`tlc2.module.*`
+        // in `BuiltInModuleHelper` and `TLCBuiltInOverrides`) is built-in,
+        // refused by name, or only overrides a built-in global (`Strings` ->
+        // `STRING`, which SANY and the checker reject as already defined).
+        for module in [
+            "AnySet",
+            "Bags",
+            "FiniteSets",
+            "Integers",
+            "Json",
+            "Naturals",
+            "Randomization",
+            "Sequences",
+            "Strings",
+            "TLC",
+            "TLCExt",
+            "TransitiveClosure",
+            "_JsonTrace",
+            "_Possible",
+            "_TLCTrace",
+        ] {
+            assert!(
+                module == "Strings"
+                    || BUILT_IN.contains(&module)
+                    || NOT_IN_TLC.iter().any(|(n, _)| *n == module)
+                    || NATIVE_COMMUNITY.contains(&module)
+                    || JAVA_TLC.contains(&module),
+                "TLC has built-in Java code for the module {module}, which tla neither implements nor refuses"
             );
         }
     }

@@ -1176,3 +1176,884 @@ fn view_with_property_is_refused() {
 fn view_without_property_runs_as_on_tlc() {
     ends("ViewOnly", &[], 0, Some(2), 0);
 }
+
+/// Runs `anabasis tla` on `spec` in `dir`, and compares against both TLC 1.7.4
+/// and TLC 1.8.0 with the library when configured.
+fn ends_in_both_tlcs(
+    dir: &Path,
+    spec: &str,
+    flags: &[&str],
+    exit: i32,
+    distinct: Option<u64>,
+    trace: usize,
+) -> String {
+    let (mine, stdout) = anabasis_in(dir, spec, flags);
+    let want = Outcome {
+        exit,
+        distinct,
+        trace,
+    };
+    assert_eq!(mine, want, "anabasis tla {spec} {flags:?}:\n{stdout}");
+    if let Some(tlc) = tlc_checker() {
+        let theirs = tlc_in(&tlc, dir, spec, flags);
+        assert_eq!(
+            theirs,
+            want,
+            "TLC 1.7.4 on {spec} in {} {flags:?}",
+            dir.display()
+        );
+    }
+    if let Some(lib) = library_tlc_checker() {
+        let (theirs, tlc_out) = library_tlc_in(&lib, dir, spec, flags);
+        assert_eq!(
+            theirs,
+            want,
+            "TLC 1.8.0+lib on {spec} in {} {flags:?}:\n{tlc_out}",
+            dir.display()
+        );
+    }
+    stdout
+}
+
+/// Issue #160 item 1: duplicate or shadowed symbols in scope (bound variables,
+/// operator parameters, LET definitions, recursive declarations, and
+/// redefinitions of in-scope declarations/imports) fail semantic analysis with
+/// exit 150 as on TLC 1.7.4 and 1.8.0, while textual-order non-shadowing uses
+/// still succeed.
+#[test]
+fn duplicate_and_shadowed_symbols_match_tlc_1_7_4_and_1_8_0() {
+    let base = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x\n";
+    let rejected: &[(&str, &str, &str)] = &[
+        (
+            "bound_vs_var_fndef",
+            "Sq == [x \\in {1, 2} |-> x * x]\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "bound_vs_var_quant",
+            "Q == \\A x \\in {1, 2} : x > 0\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "bound_vs_var_choose",
+            "Q == CHOOSE x \\in {1, 2} : x > 0\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "bound_vs_var_setfilter",
+            "Q == {x \\in {1, 2} : x > 0}\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "bound_vs_var_setmap",
+            "Q == {x + 1 : x \\in {1, 2}}\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "bound_vs_def_before",
+            "Foo == 1\nQ == \\A Foo \\in {1, 2} : Foo > 0\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "bound_vs_extends_nat",
+            "Q == \\A Nat \\in {1, 2} : Nat > 0\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "bound_vs_builtin_boolean",
+            "Q == \\A BOOLEAN \\in {1, 2} : TRUE\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "bound_vs_outer_bound",
+            "Q == \\A y \\in {1, 2} : \\E y \\in {1, 2} : y > 0\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "bound_dup_same_quant",
+            "Q == \\A y, y \\in {1, 2} : y > 0\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "bound_dup_tuple",
+            "Q == \\A <<y, y>> \\in {<<1, 1>>} : y > 0\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        ("param_vs_var", "Op(x) == x + 1\n", "INIT Init\nNEXT Next\n"),
+        ("param_dup", "Op(y, y) == y\n", "INIT Init\nNEXT Next\n"),
+        (
+            "param_vs_extends",
+            "Op(Nat) == Nat\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "lambda_vs_var",
+            "Ap(F(_), v) == F(v)\nQ == Ap(LAMBDA x : x, 1)\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "tquant_vs_var",
+            "Q == \\EE x : x = 0\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "let_vs_var",
+            "Q == LET x == 1 IN x\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "let_vs_def_before",
+            "Foo == 1\nQ == LET Foo == 2 IN Foo\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "let_vs_param",
+            "Op(y) == LET y == 1 IN y\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "let_vs_bound",
+            "Q == \\A y \\in {1} : LET y == 2 IN y = 2\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "let_dup_same",
+            "Q == LET y == 1\n         y == 2\n     IN y\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "let_param_vs_var",
+            "Q == LET F(x) == x IN F(1)\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "let_param_vs_sibling_before",
+            "Q == LET y == 1\n         F(y) == y\n     IN F(1)\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "recursive_let_self",
+            "RECURSIVE F(_)\nF(a) == LET F == 1 IN F\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "recursive_param_self",
+            "RECURSIVE F(_)\nF(F) == F\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "recfn_param_vs_self",
+            "f[f \\in {1, 2}] == f\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "own_def_redefines_extends",
+            "Nat == {1}\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "unused_theorem_shadow",
+            "THEOREM T == \\A x \\in {1, 2} : x > 0\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "param_same_as_op_name",
+            "Op(Op) == Op\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "let_param_same_as_op_name",
+            "Q == LET f(f) == f IN f(1)\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "recursive_trailing_in_let",
+            "Q == LET y == 1 RECURSIVE F(_) IN y\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "recursive_missing_module",
+            "RECURSIVE F(_)\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "recursive_missing_let",
+            "Q == LET RECURSIVE F(_) y == 1 IN y\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "recursive_arity_mismatch_module",
+            "RECURSIVE F(_)\nF(a, b) == a\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "recursive_arity_mismatch_let",
+            "Q == LET RECURSIVE F(_) F(a, b) == a IN F(1, 2)\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "theorem_assume_prove_shadow",
+            "THEOREM ASSUME \\A x \\in {1, 2} : TRUE PROVE TRUE\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "theorem_assume_prove_new_shadow",
+            "THEOREM ASSUME NEW x PROVE TRUE\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "redefine_fixed_eq",
+            "a = b == TRUE\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "redefine_fixed_cross",
+            "a \\X b == TRUE\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "param_fixed_eq",
+            "Op(_=_, a, b) == a = b\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "param_fixed_cross",
+            "Op(_\\X_, a, b) == TRUE\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "assume_new_fixed_eq",
+            "THEOREM T == ASSUME NEW _=_ PROVE TRUE\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "constant_fixed_eq",
+            "CONSTANT _=_\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+    ];
+    for (name, extra, cfg) in rejected {
+        let dir = TempDir::new(&format!("tla-shadow-{name}"));
+        fs::write(dir.0.join("M.tla"), format!("{base}{extra}====\n")).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        let out = ends_in_both_tlcs(&dir.0, "M", &[], 150, None, 0);
+        assert!(
+            out.contains("Parsing or semantic analysis failed."),
+            "{name}:\n{out}"
+        );
+    }
+
+    // Named INSTANCE prefix and named ASSUME..PROVE theorem exported across EXTENDS.
+    for (label, extra) in [
+        ("inst_prefix_redef", "I == 2\n"),
+        ("inst_prefix_bound", "Q == \\A I \\in {1, 2} : TRUE\n"),
+        ("assume_prove_thm_redef", "Th == 1\n"),
+    ] {
+        let dir = TempDir::new(&format!("tla-shadow-ext-{label}"));
+        fs::write(dir.0.join("H.tla"), "---- MODULE H ----\nFoo == 1\n====\n").expect("writes H");
+        fs::write(
+            dir.0.join("Mid.tla"),
+            "---- MODULE Mid ----\nI == INSTANCE H\nTHEOREM Th == ASSUME TRUE PROVE TRUE\n====\n",
+        )
+        .expect("writes Mid");
+        fs::write(
+            dir.0.join("M.tla"),
+            format!("---- MODULE M ----\nEXTENDS Naturals, Mid\nVARIABLE x\n{extra}Init == x = 0\nNext == x' = x\n====\n"),
+        )
+        .expect("writes M");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        let out = ends_in_both_tlcs(&dir.0, "M", &[], 150, None, 0);
+        assert!(
+            out.contains("Parsing or semantic analysis failed."),
+            "{label}:\n{out}"
+        );
+    }
+
+    // Unnamed INSTANCE colliding with VARIABLE, CONSTANT, RECURSIVE, named
+    // THEOREM/ASSUME (plain or ASSUME..PROVE, in either order, including LOCAL),
+    // named INSTANCE prefix, or a different-arity operator.
+    let dir = TempDir::new("tla-shadow-unnamed-inst");
+    fs::write(dir.0.join("H.tla"), "---- MODULE H ----\nx == 2\n====\n").expect("writes H");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nINSTANCE H\nInit == x = 0\nNext == x' = x\n====\n",
+    )
+    .expect("writes M");
+    fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+    let out = ends_in_both_tlcs(&dir.0, "M", &[], 150, None, 0);
+    assert!(
+        out.contains("Parsing or semantic analysis failed."),
+        "unnamed_inst_vs_var:\n{out}"
+    );
+
+    for (label, b_body, m_extra) in [
+        (
+            "inst_ap_thm",
+            "THEOREM T == ASSUME TRUE PROVE TRUE\n",
+            "T == 1\nINSTANCE B\n",
+        ),
+        (
+            "local_inst_ap_thm",
+            "THEOREM T == ASSUME TRUE PROVE TRUE\n",
+            "T == 1\nLOCAL INSTANCE B\n",
+        ),
+        (
+            "inst_plain_thm",
+            "THEOREM T == TRUE\n",
+            "T == 1\nINSTANCE B\n",
+        ),
+        (
+            "inst_named_assume",
+            "ASSUME T == TRUE\n",
+            "T == 1\nINSTANCE B\n",
+        ),
+        (
+            "earlier_thm_then_inst_op",
+            "T == 1\n",
+            "THEOREM T == TRUE\nINSTANCE B\n",
+        ),
+        (
+            "earlier_ap_then_inst_op",
+            "T == 1\n",
+            "THEOREM T == ASSUME TRUE PROVE TRUE\nINSTANCE B\n",
+        ),
+        (
+            "earlier_assume_then_inst_op",
+            "T == 1\n",
+            "ASSUME T == TRUE\nINSTANCE B\n",
+        ),
+        ("diff_arity_inst", "Op(a) == a\n", "Op == 1\nINSTANCE B\n"),
+    ] {
+        let dir = TempDir::new(&format!("tla-shadow-uinst-{label}"));
+        fs::write(
+            dir.0.join("B.tla"),
+            format!("---- MODULE B ----\n{b_body}====\n"),
+        )
+        .expect("writes B");
+        fs::write(
+            dir.0.join("M.tla"),
+            format!(
+                "---- MODULE M ----\nVARIABLE x\n{m_extra}Init == x = 0\nNext == x' = x\n====\n"
+            ),
+        )
+        .expect("writes M");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        let out = ends_in_both_tlcs(&dir.0, "M", &[], 150, None, 0);
+        assert!(
+            out.contains("Parsing or semantic analysis failed."),
+            "{label}:\n{out}"
+        );
+    }
+
+    // Unnamed INSTANCE does NOT leak the instantiated module's named INSTANCE
+    // prefixes into scope, and re-instantiating the same theorem is allowed.
+    let dir = TempDir::new("tla-shadow-uinst-ok");
+    fs::write(dir.0.join("C.tla"), "---- MODULE C ----\nFoo == 1\n====\n").expect("writes C");
+    fs::write(
+        dir.0.join("B.tla"),
+        "---- MODULE B ----\nI == INSTANCE C\nTHEOREM Th == ASSUME TRUE PROVE TRUE\n====\n",
+    )
+    .expect("writes B");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\nVARIABLE x\nINSTANCE B\nINSTANCE B\nI == 1\nInit == x = 0\nNext == x' = x\n====\n",
+    )
+    .expect("writes M");
+    fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+    ends_in_both_tlcs(&dir.0, "M", &[], 0, Some(1), 0);
+
+    // Also CONSTANT shadowing and non-shadowing textual-order cases.
+    let dir = TempDir::new("tla-shadow-const");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\nEXTENDS Naturals\nCONSTANT C\nVARIABLE x\nInit == x = C\nNext == x' = x\nQ == \\A C \\in {1, 2} : C > 0\n====\n",
+    )
+    .expect("writes spec");
+    fs::write(
+        dir.0.join("M.cfg"),
+        "CONSTANT C = 1\nINIT Init\nNEXT Next\n",
+    )
+    .expect("writes cfg");
+    let out = ends_in_both_tlcs(&dir.0, "M", &[], 150, None, 0);
+    assert!(out.contains("Multiply-defined symbol 'C'"), "{out}");
+
+    // Positive controls: names defined later in textual order, non-recursive
+    // LET with same name as enclosing def, sibling quantifiers, recursive
+    // functions/LET operators, and re-declaring an EXTENDS VARIABLE.
+    let accepted: &[(&str, &str)] = &[
+        (
+            "bound_vs_def_after",
+            "Q == \\A Foo \\in {1, 2} : Foo > 0\nFoo == 1\n",
+        ),
+        ("param_vs_def_after", "Op(Foo) == Foo + 1\nFoo == 1\n"),
+        ("let_vs_def_after", "Q == LET Foo == 2 IN Foo\nFoo == 1\n"),
+        ("let_same_as_enclosing_def", "Q == LET Q == 1 IN Q\n"),
+        (
+            "let_param_vs_sibling_after",
+            "Q == LET F(y) == y\n         y == 1\n     IN F(1)\n",
+        ),
+        (
+            "sibling_quantifiers",
+            "Q == (\\A y \\in {1, 2} : y > 0) /\\ (\\A y \\in {1, 2} : y > 0)\n",
+        ),
+        (
+            "recfn_and_let_recursive",
+            "f[y \\in {1, 2}] == IF y = 1 THEN 1 ELSE f[y - 1]\n\
+             Q == LET RECURSIVE G(_)\n          G(a) == IF a = 0 THEN 0 ELSE G(a - 1)\n      IN G(1)\n",
+        ),
+    ];
+    for (name, extra) in accepted {
+        let dir = TempDir::new(&format!("tla-shadow-ok-{name}"));
+        fs::write(dir.0.join("M.tla"), format!("{base}{extra}====\n")).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "M", &[], 0, Some(1), 0);
+    }
+
+    // Re-declaring a VARIABLE inherited via EXTENDS is accepted by SANY/TLC.
+    let dir = TempDir::new("tla-shadow-ext-var");
+    fs::write(
+        dir.0.join("H.tla"),
+        "---- MODULE H ----\nVARIABLE x\n====\n",
+    )
+    .expect("writes H");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\nEXTENDS Naturals, H\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+    )
+    .expect("writes M");
+    fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+    ends_in_both_tlcs(&dir.0, "M", &[], 0, Some(1), 0);
+}
+
+/// Issue #160 item 2: trailing text after the closing `====` of a module
+/// (including unbalanced quotes and comments) is ignored as in TLC instead of
+/// failing lexing with "Unterminated string" (exit 150).
+#[test]
+fn unbalanced_quote_and_comment_after_module_end_run_as_in_tlc() {
+    let dir = TempDir::new("tla-after-end-quote");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\n\
+         EXTENDS Naturals\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = (x + 1) % 3\n\
+         Small == x < 3\n\
+         ====\n\
+         Notes: \"unbalanced quote here\n\
+         (* also an unterminated block comment with ≥ and 1.5\n",
+    )
+    .expect("writes spec");
+    fs::write(
+        dir.0.join("M.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Small\n",
+    )
+    .expect("writes cfg");
+    ends_in_both_tlcs(&dir.0, "M", &[], 0, Some(3), 0);
+
+    // Prose mentioning `---- MODULE Other ----` mid-line, inside a block/line
+    // comment, with a numeric/keyword/`_` name, or without a closing `====`
+    // after the first module's `====` is also ignored as in TLC.
+    let dir = TempDir::new("tla-after-end-fake-header");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\n\
+         EXTENDS Naturals\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = (x + 1) % 3\n\
+         Small == x < 3\n\
+         ====\n\
+         See ---- MODULE Other ---- for details with \"unclosed quote\n\
+         (*\n\
+         ---- MODULE Old ----\n\
+         VARIABLE y\n\
+         ====\n\
+         *)\n\
+         ---- MODULE 123 ----\n\
+         ---- MODULE IF ----\n\
+         ---- MODULE _ ----\n\
+         ---- MODULE Fake ----\n\
+         \"still ignored\n",
+    )
+    .expect("writes spec");
+    fs::write(
+        dir.0.join("M.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Small\n",
+    )
+    .expect("writes cfg");
+    ends_in_both_tlcs(&dir.0, "M", &[], 0, Some(3), 0);
+}
+
+/// Issue #160 item 3: a constant-level invariant that evaluates to FALSE stops
+/// before checking with exit 151 ("The invariant of <name> is equal to FALSE")
+/// as on TLC 1.7.4 and 1.8.0, instead of reporting a state violation (exit 12).
+#[test]
+fn constant_false_invariant_stops_before_checking_with_exit_151_as_in_tlc() {
+    let base =
+        "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\n";
+
+    // Cases that must stop before checking with exit 151.
+    let const_false: &[(&str, &str, &str)] = &[
+        (
+            "eq_false",
+            &format!("{base}Inv == 1 = 2\n====\n"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "const_param",
+            "---- MODULE M ----\nEXTENDS Naturals\nCONSTANT C\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == C = 2\n====\n",
+            "CONSTANT C = 1\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "no_vars",
+            "---- MODULE M ----\nEXTENDS Naturals\nInv == 1 = 2\n====\n",
+            "INVARIANT Inv\n",
+        ),
+        (
+            "no_init_states",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == FALSE\nNext == x' = x\nInv == 1 = 2\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "before_assume_false",
+            &format!("{base}ASSUME FALSE\nInv == 1 = 2\n====\n"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "let_const_false",
+            &format!("{base}Inv == LET c == 1 IN c = 2\n====\n"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "const_decl_false",
+            "---- MODULE M ----\nEXTENDS Naturals\nCONSTANT Inv\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "CONSTANT Inv = FALSE\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "const_val_override",
+            &format!("{base}Inv == x = 0\n====\n"),
+            "CONSTANT Inv = FALSE\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+    ];
+    for (name, spec, cfg) in const_false {
+        let dir = TempDir::new(&format!("tla-const-inv-{name}"));
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        let out = ends_in_both_tlcs(&dir.0, "M", &[], 151, None, 0);
+        assert!(
+            out.contains("The invariant of Inv is equal to FALSE"),
+            "{name}:\n{out}"
+        );
+    }
+
+    // Non-boolean config-assigned constant invariants and non-literal constant
+    // expressions also stop with exit 151 (even when Init has 0 initial states).
+    for (name, spec, cfg, expected_msg) in [
+        (
+            "const_decl_int_empty_init",
+            "---- MODULE M ----\nCONSTANT Inv\nVARIABLE x\nInit == x \\in {}\nNext == x' = x\n====\n",
+            "CONSTANT Inv = 42\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+            "The invariant of Inv is equal to 42",
+        ),
+        (
+            "const_expr_int_empty_init",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in {}\nNext == x' = x\nInv == 1 + 1\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            "The invariant of Inv is equal to 2",
+        ),
+    ] {
+        let dir = TempDir::new(&format!("tla-const-inv-nonbool-{name}"));
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        let out = ends_in_both_tlcs(&dir.0, "M", &[], 151, None, 0);
+        assert!(out.contains(expected_msg), "{name}:\n{out}");
+    }
+
+    // Constant TRUE invariant still passes (exit 0).
+    let dir = TempDir::new("tla-const-inv-true");
+    fs::write(dir.0.join("M.tla"), format!("{base}Inv == 1 = 1\n====\n")).expect("writes spec");
+    fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("writes cfg");
+    ends_in_both_tlcs(&dir.0, "M", &[], 0, Some(1), 0);
+
+    // Non-boolean literal invariant imported via `INSTANCE ... WITH` matches
+    // TLC: passes (exit 0) when Init has no states and fails at runtime when
+    // evaluated on a state, rather than exiting 151 during setup.
+    let dir = TempDir::new("tla-const-inv-inst-lit-empty");
+    fs::write(
+        dir.0.join("H.tla"),
+        "---- MODULE H ----\nCONSTANT c\nInv == 1\n====\n",
+    )
+    .expect("writes H");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\nVARIABLE x\nINSTANCE H WITH c <- 0\nInit == x \\in {}\nNext == x' = x\n====\n",
+    )
+    .expect("writes M");
+    fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("writes cfg");
+    ends_in_both_tlcs(&dir.0, "M", &[], 0, Some(0), 0);
+
+    let dir = TempDir::new("tla-const-inv-inst-lit-state");
+    fs::write(
+        dir.0.join("H.tla"),
+        "---- MODULE H ----\nCONSTANT c\nInv == 1\n====\n",
+    )
+    .expect("writes H");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\nVARIABLE x\nINSTANCE H WITH c <- 0\nInit == x = 0\nNext == x' = x\n====\n",
+    )
+    .expect("writes M");
+    fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("writes cfg");
+    let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+    assert!(
+        !matches!(mine.exit, 0 | 10..=13 | 151),
+        "expected runtime evaluation error (not verdict or setup 151):\n{stdout}"
+    );
+    assert!(stdout.contains("non-boolean value"), "{stdout}");
+    if let Some(tlc) = tlc_checker() {
+        assert_eq!(tlc_in(&tlc, &dir.0, "M", &[]).exit, 75);
+    }
+    if let Some(lib) = library_tlc_checker() {
+        assert_eq!(library_tlc_in(&lib, &dir.0, "M", &[]).0.exit, 75);
+    }
+
+    // State-level false invariant, PROPERTY []Inv, and impure TLCGet("distinct")
+    // invariant still report exit 12 as on TLC.
+    let exit_12: &[(&str, &str, &str)] = &[
+        (
+            "state_level_false",
+            &format!("{base}Inv == (x = x) /\\ (1 = 2)\n====\n"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "property_always_const_false",
+            &format!("{base}Inv == 1 = 2\nP == []Inv\n====\n"),
+            "INIT Init\nNEXT Next\nPROPERTY P\n",
+        ),
+        (
+            "tlcget_distinct_false",
+            &format!("{base}Inv == TLCGet(\"distinct\") < 0\n====\n"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+    ];
+    for (name, spec, cfg) in exit_12 {
+        let dir = TempDir::new(&format!("tla-const-inv-12-{name}"));
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "M", &[], 12, None, 0);
+    }
+}
+
+/// Issue #160 item 4: a local `.tla` file named like a TLC built-in Java-overridden
+/// module (`TransitiveClosure`, `AnySet`, `_TLCTrace`, `_JsonTrace`) is refused
+/// by name so `anabasis tla` never runs a TLA+ definition that TLC replaces with
+/// Java, while a root spec named `TransitiveClosure` without `Warshall` keeps
+/// running as on TLC.
+#[test]
+fn local_files_named_like_tlc_java_modules_are_refused() {
+    // 1. Local TransitiveClosure.tla defining Warshall(R) == {} extended by M.tla.
+    let dir = TempDir::new("tla-local-tc");
+    fs::write(
+        dir.0.join("TransitiveClosure.tla"),
+        "---- MODULE TransitiveClosure ----\nWarshall(R) == {}\n====\n",
+    )
+    .expect("writes TransitiveClosure.tla");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\n\
+         EXTENDS Naturals, TransitiveClosure\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = x\n\
+         Inv == Warshall({<<1, 2>>}) = {}\n\
+         ====\n",
+    )
+    .expect("writes M.tla");
+    fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("writes cfg");
+    let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+    assert_eq!(mine.exit, 255, "{stdout}");
+    assert!(
+        stdout.contains(
+            "the module TransitiveClosure (M.tla:2): TLC has built-in Java code for a module of that name that the checker does not have"
+        ),
+        "{stdout}"
+    );
+    if let Some(tlc) = tlc_checker() {
+        assert_ne!(tlc_in(&tlc, &dir.0, "M", &[]).exit, 0);
+    }
+    if let Some(lib) = library_tlc_checker() {
+        assert_ne!(library_tlc_in(&lib, &dir.0, "M", &[]).0.exit, 0);
+    }
+
+    // 2. Root spec named TransitiveClosure.tla defining Warshall(R) == {} is refused.
+    let dir = TempDir::new("tla-root-tc-warshall");
+    fs::write(
+        dir.0.join("TransitiveClosure.tla"),
+        "---- MODULE TransitiveClosure ----\n\
+         EXTENDS Naturals\n\
+         VARIABLE x\n\
+         Warshall(R) == {}\n\
+         Init == x = 0\n\
+         Next == x' = x\n\
+         Inv == Warshall({<<1, 2>>}) = {}\n\
+         ====\n",
+    )
+    .expect("writes TransitiveClosure.tla");
+    fs::write(
+        dir.0.join("TransitiveClosure.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .expect("writes cfg");
+    let (mine, stdout) = anabasis_in(&dir.0, "TransitiveClosure", &[]);
+    assert_eq!(mine.exit, 255, "{stdout}");
+    assert!(
+        stdout.contains("a spec's module named TransitiveClosure (TransitiveClosure.tla:1)"),
+        "{stdout}"
+    );
+    if let Some(tlc) = tlc_checker() {
+        assert_ne!(tlc_in(&tlc, &dir.0, "TransitiveClosure", &[]).exit, 0);
+    }
+
+    // 2b. Root spec named TransitiveClosure.tla inheriting Warshall via EXTENDS is refused.
+    let dir = TempDir::new("tla-root-tc-inherited-warshall");
+    fs::write(
+        dir.0.join("H.tla"),
+        "---- MODULE H ----\n\
+         VARIABLE x\n\
+         Warshall(R) == R\n\
+         Inv == (x = 0) /\\ (Warshall({<<1, 2>>, <<2, 3>>}) = {<<1, 2>>, <<2, 3>>})\n\
+         ====\n",
+    )
+    .expect("writes H.tla");
+    fs::write(
+        dir.0.join("TransitiveClosure.tla"),
+        "---- MODULE TransitiveClosure ----\n\
+         EXTENDS H\n\
+         Init == x = 0\n\
+         Next == x' = x\n\
+         ====\n",
+    )
+    .expect("writes TransitiveClosure.tla");
+    fs::write(
+        dir.0.join("TransitiveClosure.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .expect("writes cfg");
+    let (mine, stdout) = anabasis_in(&dir.0, "TransitiveClosure", &[]);
+    assert_eq!(mine.exit, 255, "{stdout}");
+    assert!(
+        stdout.contains("a spec's module named TransitiveClosure (TransitiveClosure.tla:1)"),
+        "{stdout}"
+    );
+    if let Some(tlc) = tlc_checker() {
+        assert_ne!(tlc_in(&tlc, &dir.0, "TransitiveClosure", &[]).exit, 0);
+    }
+
+    // 3. Root spec named TransitiveClosure.tla without Warshall runs as on TLC.
+    let dir = TempDir::new("tla-root-tc-plain");
+    fs::write(
+        dir.0.join("TransitiveClosure.tla"),
+        "---- MODULE TransitiveClosure ----\n\
+         EXTENDS Naturals\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = x\n\
+         ====\n",
+    )
+    .expect("writes TransitiveClosure.tla");
+    fs::write(
+        dir.0.join("TransitiveClosure.cfg"),
+        "INIT Init\nNEXT Next\n",
+    )
+    .expect("writes cfg");
+    ends_in_both_tlcs(&dir.0, "TransitiveClosure", &[], 0, Some(1), 0);
+
+    // 4. Local AnySet.tla defining ANY == {1} extended by M.tla is refused.
+    let dir = TempDir::new("tla-local-anyset");
+    fs::write(
+        dir.0.join("AnySet.tla"),
+        "---- MODULE AnySet ----\nANY == {1}\n====\n",
+    )
+    .expect("writes AnySet.tla");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\n\
+         EXTENDS Naturals, AnySet\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = x\n\
+         Inv == 2 \\notin ANY\n\
+         ====\n",
+    )
+    .expect("writes M.tla");
+    fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("writes cfg");
+    let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+    assert_eq!(mine.exit, 255, "{stdout}");
+    assert!(
+        stdout.contains(
+            "the module AnySet (M.tla:2): TLC has built-in Java code for a module of that name that the checker does not have"
+        ),
+        "{stdout}"
+    );
+    if let Some(tlc) = tlc_checker() {
+        assert_ne!(tlc_in(&tlc, &dir.0, "M", &[]).exit, 0);
+    }
+    if let Some(lib) = library_tlc_checker() {
+        assert_ne!(library_tlc_in(&lib, &dir.0, "M", &[]).0.exit, 0);
+    }
+
+    // 5. Local _TLCTrace.tla and _JsonTrace.tla are refused by name.
+    for (mod_name, def_line) in [
+        ("_TLCTrace", "_TLCTraceFile == \"foo\""),
+        ("_JsonTrace", "_TLCState == \"bar\""),
+    ] {
+        let dir = TempDir::new(&format!("tla-local-{mod_name}"));
+        fs::write(
+            dir.0.join(format!("{mod_name}.tla")),
+            format!("---- MODULE {mod_name} ----\n{def_line}\n====\n"),
+        )
+        .expect("writes module");
+        fs::write(
+            dir.0.join("M.tla"),
+            format!(
+                "---- MODULE M ----\n\
+                 EXTENDS Naturals, {mod_name}\n\
+                 VARIABLE x\n\
+                 Init == x = 0\n\
+                 Next == x' = x\n\
+                 ====\n"
+            ),
+        )
+        .expect("writes M.tla");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        assert_eq!(mine.exit, 255, "{mod_name}:\n{stdout}");
+        assert!(
+            stdout.contains(&format!("the module {mod_name} (M.tla:2)")),
+            "{mod_name}:\n{stdout}"
+        );
+    }
+
+    // 6. Unused _TLCTrace.tla or TLCExt.tla sitting in the spec directory is refused
+    // because TLC 1.8.0 loads them unconditionally for its trace module.
+    for (mod_name, body) in [
+        ("_TLCTrace", "---- MODULE _TLCTrace ----\n====\n"),
+        ("TLCExt", "---- MODULE TLCExt ----\nFoo == 1\n====\n"),
+    ] {
+        let dir = TempDir::new(&format!("tla-unused-{mod_name}"));
+        fs::write(dir.0.join(format!("{mod_name}.tla")), body).expect("writes unused module");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+        )
+        .expect("writes M.tla");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        assert_eq!(mine.exit, 255, "{mod_name}:\n{stdout}");
+        assert!(
+            stdout.contains(&format!("the file {mod_name}.tla next to the spec")),
+            "{mod_name}:\n{stdout}"
+        );
+    }
+}
