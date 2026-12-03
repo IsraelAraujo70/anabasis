@@ -21,8 +21,8 @@ what it cannot promise that for it refuses by name before checking (status
   `TLCGet("config")` (including TLC 1.8.0's string ordering with its
   implicit `_TLCTrace` / `TLCExt` and transitive standard modules, and
   TLC 1.8.0's `TLCGet("level")` semantics). TLC 1.8.0 (`tla2tools.jar` of the `v1.8.0`
-  pre-release of 2026-12-01, sha256
-  `71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7`) with,
+  pre-release of 2026-12-03, sha256
+  `0438de4208f2db96a3551faf65c3c7f7c53373938fc46b2fb17e194dd388d37d`) with,
   on its classpath, the TLA+ CommunityModules release `202612012002`
   (`CommunityModules-deps.jar`, sha256
   `8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d`) and the

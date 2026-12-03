@@ -24,6 +24,10 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/tla-refs
+          key: tla-refs-${{ hashFiles('.github/scripts/tla-parity-refs.sh') }}
       - name: TLC
         run: |
           refs="$RUNNER_TEMP/tla-refs"
