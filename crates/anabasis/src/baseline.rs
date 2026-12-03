@@ -17,7 +17,7 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::{MethodDefinitionKind, PropertyKey};
 use serde::{Deserialize, Serialize};
 
-use crate::check::report::{Finding, Mark, Promise, Report, Verdict};
+use crate::check::report::{Finding, Mark, Promise, Report, UserFinding, Verdict};
 use crate::ir::Loc;
 use crate::project::Project;
 
@@ -247,18 +247,43 @@ fn findings(report: &mut Report) -> Vec<(Entry, Pos, &mut Option<Mark>)> {
     for p in &mut report.promises {
         let promise = format!("promise/{}", p.promise);
         for f in &mut p.findings {
-            let name = Entry {
-                promise: promise.clone(),
-                entity: p.entity.clone(),
-                file: Some(f.at.file.clone()),
-                function: Some(function_of(f.function.as_ref())),
-                transition: None,
-                state: None,
-                dead: None,
-                opaque: false,
-                reason: None,
-            };
-            out.push((name, pos(&f.at), &mut f.baseline));
+            match f {
+                UserFinding::Step {
+                    at,
+                    function,
+                    baseline,
+                    ..
+                } => {
+                    let name = Entry {
+                        promise: promise.clone(),
+                        entity: p.entity.clone(),
+                        file: Some(at.file.clone()),
+                        function: Some(function_of(function.as_ref())),
+                        transition: None,
+                        state: None,
+                        dead: None,
+                        opaque: false,
+                        reason: None,
+                    };
+                    out.push((name, pos(at), baseline));
+                }
+                UserFinding::Havoc { places, .. } => {
+                    for place in places {
+                        let name = Entry {
+                            promise: promise.clone(),
+                            entity: p.entity.clone(),
+                            file: Some(place.at.file.clone()),
+                            function: Some(function_of(place.function.as_ref())),
+                            transition: None,
+                            state: None,
+                            dead: None,
+                            opaque: false,
+                            reason: None,
+                        };
+                        out.push((name, pos(&place.at), &mut place.baseline));
+                    }
+                }
+            }
         }
     }
     for e in &mut report.entities {
@@ -290,6 +315,27 @@ fn findings(report: &mut Report) -> Vec<(Entry, Pos, &mut Option<Mark>)> {
                                 ..base.clone()
                             };
                             out.push((name, pos(at), &mut t.baseline));
+                        }
+                    }
+                    Finding::Havoc {
+                        places,
+                        transitions,
+                    } => {
+                        for place in places {
+                            // A slot per transition, for its mark.
+                            place.baseline.resize(transitions.len(), None);
+                            let p = pos(&place.at);
+                            let file = Some(place.at.file.clone());
+                            let fun = Some(function_of(place.function.as_ref()));
+                            for (t, mark) in transitions.iter().zip(&mut place.baseline) {
+                                let name = Entry {
+                                    file: file.clone(),
+                                    function: fun.clone(),
+                                    transition: Some(format!("{} -> {}", t.from, t.to)),
+                                    ..base.clone()
+                                };
+                                out.push((name, p.clone(), mark));
+                            }
                         }
                     }
                     Finding::Unguarded {
@@ -554,7 +600,16 @@ impl Functions {
     pub fn annotate(&self, report: &mut Report) {
         for p in &mut report.promises {
             for f in &mut p.findings {
-                f.function = Some(self.name(&f.at));
+                match f {
+                    UserFinding::Step { at, function, .. } => {
+                        *function = Some(self.name(at));
+                    }
+                    UserFinding::Havoc { places, .. } => {
+                        for place in places {
+                            place.function = Some(self.name(&place.at));
+                        }
+                    }
+                }
             }
         }
         for e in &mut report.entities {
@@ -564,6 +619,11 @@ impl Functions {
                         Finding::Write { at, function, .. }
                         | Finding::Unguarded { at, function, .. } => {
                             *function = Some(self.name(at));
+                        }
+                        Finding::Havoc { places, .. } => {
+                            for place in places {
+                                place.function = Some(self.name(&place.at));
+                            }
                         }
                         Finding::State { .. } => {}
                     }

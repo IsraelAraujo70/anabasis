@@ -34,6 +34,12 @@
 .entities[].promises[].findings[].baseline
 .entities[].promises[].findings[].function
 .entities[].promises[].findings[].kind
+.entities[].promises[].findings[].places
+.entities[].promises[].findings[].places[].at
+.entities[].promises[].findings[].places[].baseline
+.entities[].promises[].findings[].places[].function
+.entities[].promises[].findings[].places[].process
+.entities[].promises[].findings[].places[].via
 .entities[].promises[].findings[].state
 .entities[].promises[].findings[].transitions
 .entities[].promises[].findings[].transitions[].baseline
@@ -78,6 +84,12 @@
 .promises[].findings[].at
 .promises[].findings[].baseline
 .promises[].findings[].function
+.promises[].findings[].places
+.promises[].findings[].places[].at
+.promises[].findings[].places[].baseline
+.promises[].findings[].places[].function
+.promises[].findings[].places[].process
+.promises[].findings[].places[].via
 .promises[].findings[].trace
 .promises[].findings[].trace[].at
 .promises[].findings[].trace[].process

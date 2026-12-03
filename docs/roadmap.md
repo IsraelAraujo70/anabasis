@@ -74,6 +74,10 @@ same answers as TLC and a faster CI.
   slower. Limit: the worker threads of a parallel search, which no caller
   that checks many times uses, still leak as upstream does.
 - [#143][#143]: havoc-step events repeat a full trace at every havoc place.
+  Done in the PR that closes it: the check report (v10) says what the havoc
+  step breaks once, with the places it stands for
+  ([formats.md](formats.md), "Findings of the havoc step"); the text
+  report, the SARIF log and the baseline name every place as before.
 
 ## 2. Bug hunter (v0.8)
 
