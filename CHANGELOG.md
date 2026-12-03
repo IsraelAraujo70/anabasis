@@ -7,6 +7,34 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Generic entry-point shapes recovered (#150)
+
+**Added**
+
+- Generic mode (`[entry_points] mode = "generic"`) now extracts six real-world
+  TypeScript entry-point shapes that #136's review collapsed to `uncovered`/havoc:
+  1. Method shorthands in exported objects (`export const h = { async go() {} }`),
+     keeping `this` and `super` as havoc.
+  2. Nested exported objects (`{ sub: { go: () => ... } }`), local object
+     aliases, and `Object.freeze(...)`.
+  3. Functions handed to pure pass-through or external non-data-access wrapper
+     calls (`export const h = asyncHandler(async (...) => ...)` and curried
+     wrappers with inert literal arguments).
+  4. Exported class expressions and aliases of them.
+  5. Aliases of overloaded functions and public class fields holding functions
+     (`cancel = doCancel`).
+  6. Parameters typed as a union holding classes (with optional nullish) or a
+     destructured object type holding classes, resolved member-by-member while
+     keeping `any`, untyped, merged interfaces, `...rest`, non-destructured
+     object types, and unresolvable defaults as havoc.
+- Six clean-origin corpus cases (`150a-booking-object-shorthand` through
+  `150f-payout-union-destructured`) with buggy/fixed twins verified on both
+  everystate and TLC.
+
+**Formats**
+
+- No IR or report format version changed (IR stays v17).
+
 ### Fail-fast `init`, starter `anabasis.toml`, and entity suggestions (#49, #51, #52)
 
 **Added**

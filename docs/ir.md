@@ -92,12 +92,22 @@ Entry points no longer need a framework adapter (#136). This is an
 addition: every v16 IR is a v17 IR with the version changed.
 
 1. **Trigger `exported`**: in generic mode (`[entry_points] mode =
-   "generic"` in `anabasis.toml`), every exported function, and every
-   public method of an exported concrete class, whose reachable code
-   touches the database is a process with `{"kind": "exported"}`, unless
-   the framework adapter recognizes it (then it keeps its own trigger).
-   It over-approximates: a repository method only a service calls runs on
-   its own too, at any time. A declared scope narrows it.
+   "generic"` in `anabasis.toml`), every exported entry point whose reachable
+   code touches the database is a process with `{"kind": "exported"}`, unless
+   the framework adapter recognizes it (then it keeps its own trigger):
+   exported functions and aliases of overloaded functions, exported objects
+   (including method shorthands, nested objects, local object aliases, and
+   `Object.freeze(...)`), functions handed to pure pass-through or external
+   non-data-access wrapper calls (such as `asyncHandler(async (...) => ...)`),
+   exported classes, class expressions, and class aliases (including public
+   function fields and static methods). Parameters typed as a union holding
+   classes (and nullish) or a destructured object type holding classes are
+   resolved member-by-member; `any`, untyped, non-destructured object types,
+   merged interfaces, `...rest`, and other unresolvable shapes collapse to
+   havoc on call, and any exported shape outside these rules stays listed in
+   `uncovered` (#150). It over-approximates: a repository method only a
+   service calls runs on its own too, at any time. A declared scope narrows
+   it.
 
 ## What changed from v15, and why
 

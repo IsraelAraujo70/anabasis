@@ -1,0 +1,15 @@
+{
+  "name": "@corpus/150b-ticket-nested-handlers-fixed",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "generate": "prisma generate"
+  },
+  "dependencies": {
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1"
+  },
+  "devDependencies": {
+    "prisma": "7.10.1"
+  }
+}

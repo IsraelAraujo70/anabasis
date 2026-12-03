@@ -1,0 +1,5 @@
+[entities.Order]
+terminal = ["SHIPPED", "CANCELLED"]
+
+[entry_points]
+mode = "generic"

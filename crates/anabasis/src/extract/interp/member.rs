@@ -167,6 +167,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     ClassElement::MethodDefinition(m)
                         if !m.r#static
                             && m.kind == MethodDefinitionKind::Method
+                            && m.value.body.is_some()
                             && m.key.is_specific_static_name(key) =>
                     {
                         return class_method(c, &m.value, Value::Instance(inst.clone()), Some(key));
@@ -257,7 +258,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Whether the field `key` of an instance of `class` (or of `class`
     /// itself, for a static field) may be written somewhere: by name, or by
     /// code that may write any field of a class in its line.
-    fn field_written(&mut self, key: &str, class: ClassRef<'a>) -> bool {
+    pub(crate) fn field_written(&mut self, key: &str, class: ClassRef<'a>) -> bool {
         if self.writes.writes_field(key) {
             return true;
         }
@@ -307,15 +308,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
         for element in &class.class.body.body {
             match element {
                 ClassElement::MethodDefinition(m)
-                    if m.r#static && m.key.is_specific_static_name(key) =>
+                    if m.r#static
+                        && m.kind == MethodDefinitionKind::Method
+                        && m.value.body.is_some()
+                        && m.key.is_specific_static_name(key) =>
                 {
-                    return class_method(class, &m.value, Value::Class(class), Some(key));
+                    let v = class_method(class, &m.value, Value::Class(class), Some(key));
+                    return self.unless_assigned(key, v, class);
                 }
                 ClassElement::PropertyDefinition(p)
                     if p.r#static && p.key.is_specific_static_name(key) =>
                 {
                     let v = match &p.value {
-                        Some(init) => self.eval_pure(class.file, init),
+                        Some(init) => self.eval_pure_this(class.file, init, Value::Class(class)),
                         None => Value::Unknown,
                     };
                     // Anything may change a shared object or array.
@@ -364,7 +369,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     pub(crate) fn super_class(&mut self, class: ClassRef<'a>) -> Option<ClassRef<'a>> {
         let heritage = class.class.heritage.as_ref()?;
-        let Expression::Identifier(id) = &heritage.expression else {
+        let Expression::Identifier(id) = strip_parens(&heritage.expression) else {
             return None;
         };
         match self.lookup_in(class.file, id) {
@@ -438,7 +443,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let Some(heritage) = &class.class.heritage else {
             return false;
         };
-        let Expression::Identifier(id) = &heritage.expression else {
+        let Expression::Identifier(id) = strip_parens(&heritage.expression) else {
             return false;
         };
         if self

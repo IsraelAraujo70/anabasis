@@ -1,0 +1,162 @@
+{
+  "ir": 17,
+  "entities": [
+    {
+      "name": "Payment",
+      "status": {
+        "field": "status",
+        "enum": "PaymentStatus",
+        "at": "prisma/schema.prisma:21:3"
+      },
+      "states": [
+        {
+          "name": "PENDING",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "AUTHORIZED",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "CAPTURED",
+          "at": "prisma/schema.prisma:13:3"
+        },
+        {
+          "name": "REFUNDED",
+          "at": "prisma/schema.prisma:14:3"
+        },
+        {
+          "name": "FAILED",
+          "at": "prisma/schema.prisma:15:3"
+        }
+      ],
+      "default": "PENDING",
+      "terminal": [
+        "REFUNDED",
+        "FAILED"
+      ],
+      "generated": [
+        "id"
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "PaymentProcessor.create",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/payments.ts:6:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Payment",
+          "status": {
+            "default": true
+          },
+          "at": "src/payments.ts:7:12"
+        }
+      ]
+    },
+    {
+      "id": "PaymentProcessor.authorize",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/payments.ts:10:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Payment",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "PENDING"
+            ]
+          },
+          "to": "AUTHORIZED",
+          "on_no_match": "noop",
+          "at": "src/payments.ts:11:29"
+        }
+      ]
+    },
+    {
+      "id": "PaymentProcessor.capture",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/payments.ts:18:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Payment",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "AUTHORIZED"
+            ]
+          },
+          "to": "CAPTURED",
+          "on_no_match": "noop",
+          "at": "src/payments.ts:19:29"
+        }
+      ]
+    },
+    {
+      "id": "PaymentProcessor.refund",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/payments.ts:26:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Payment",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "CAPTURED"
+            ]
+          },
+          "to": "REFUNDED",
+          "on_no_match": "noop",
+          "at": "src/payments.ts:27:29"
+        }
+      ]
+    },
+    {
+      "id": "PaymentWebhook.handleFailure",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/payments.ts:38:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Payment",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "not_in": [
+              "CAPTURED",
+              "REFUNDED",
+              "FAILED"
+            ]
+          },
+          "to": "FAILED",
+          "on_no_match": "noop",
+          "at": "src/payments.ts:39:29"
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

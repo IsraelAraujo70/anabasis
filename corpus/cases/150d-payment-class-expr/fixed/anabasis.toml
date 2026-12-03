@@ -1,0 +1,5 @@
+[entities.Payment]
+terminal = ["REFUNDED", "FAILED"]
+
+[entry_points]
+mode = "generic"

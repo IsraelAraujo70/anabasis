@@ -1,0 +1,5 @@
+[entities.Ticket]
+terminal = ["CLOSED"]
+
+[entry_points]
+mode = "generic"

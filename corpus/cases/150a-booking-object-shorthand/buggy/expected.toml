@@ -1,0 +1,34 @@
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = "confirm writes CONFIRMED by id alone after reading PENDING, so a cancel or check-in in between is overwritten."
+[[promises.terminal-is-final.at]]
+file = "src/bookings.ts"
+line = 11
+snippet = "db.booking.updateMany({"
+transitions = ["CANCELLED -> CONFIRMED", "CHECKED_IN -> CONFIRMED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "confirm filters on id only, with no lock or status predicate."
+[[promises.transition-is-guarded.at]]
+file = "src/bookings.ts"
+line = 11
+snippet = "db.booking.updateMany({"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = "confirm decided on PENDING when it read the booking; the write lands after cancel or check-in moved it."
+[[promises.no-stale-transition.at]]
+file = "src/bookings.ts"
+line = 11
+snippet = "db.booking.updateMany({"
+transitions = ["CANCELLED -> CONFIRMED", "CHECKED_IN -> CONFIRMED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
