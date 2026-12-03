@@ -7,6 +7,17 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### `anabasis check` says when there is nothing to check (#50)
+
+**Changed**
+
+- When a check report has no entity and no promise (and no slices skipped by
+  `--changed` or `--entity`), the text report prints one line explaining that
+  nothing was checked: no model with a `status` enum field, and no promise in
+  `anabasis.promises.ts`. Exit code stays 0, `--changed` empty runs keep their
+  `Unchanged ..., not checked` message, and JSON and SARIF formats are
+  unchanged.
+
 ### Stryker for TLA+: the design and a first prototype (#147)
 
 **Added**

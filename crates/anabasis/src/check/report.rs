@@ -1982,6 +1982,16 @@ pub fn render(report: &Report) -> String {
             report.not_selected.join(", ")
         );
     }
+    if report.entities.is_empty()
+        && report.promises.is_empty()
+        && report.unchanged.is_empty()
+        && report.not_selected.is_empty()
+    {
+        let _ = writeln!(
+            out,
+            "Nothing checked: no model with a `status` enum field, and no promise in anabasis.promises.ts\n"
+        );
+    }
     entry_point_lines(&mut out, &report.entry_points);
     let c = report.calls;
     if c.one + c.several + c.havoc > 0 {
@@ -1991,15 +2001,7 @@ pub fn render(report: &Report) -> String {
             c.one, c.several, c.havoc
         );
     }
-    if !report.uncovered.is_empty() {
-        let _ = writeln!(
-            out,
-            "Not covered (modeled as \"anything may happen\", or left out):"
-        );
-        for u in &report.uncovered {
-            let _ = writeln!(out, "  {}: {}", u.at, u.why);
-        }
-    }
+    render_uncovered(&mut out, &report.uncovered);
     if let Some(b) = &report.baseline {
         let _ = writeln!(
             out,
@@ -2014,6 +2016,20 @@ pub fn render(report: &Report) -> String {
         }
     }
     out
+}
+
+/// The `Not covered` section of a text report, when non-empty.
+pub(crate) fn render_uncovered(out: &mut String, uncovered: &[Uncovered]) {
+    if uncovered.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "Not covered (modeled as \"anything may happen\", or left out):"
+    );
+    for u in uncovered {
+        let _ = writeln!(out, "  {}: {}", u.at, u.why);
+    }
 }
 
 /// How many entry points each mode found; with generic mode, each one and
@@ -2239,5 +2255,56 @@ mod tests {
             let ats: Vec<String> = r.per_place().map(|f| f.at.to_string()).collect();
             assert_eq!(ats, [at(25), at(30)]);
         }
+    }
+
+    #[test]
+    fn render_explains_when_nothing_was_checked_unless_skipped_slices_explain_it() {
+        let empty = super::Report {
+            check: super::VERSION,
+            checker: "everystate".into(),
+            entities: Vec::new(),
+            promises: Vec::new(),
+            unchanged: Vec::new(),
+            not_selected: Vec::new(),
+            since: None,
+            notes: Vec::new(),
+            entry_points: Vec::new(),
+            uncovered: Vec::new(),
+            calls: super::CallCounts::default(),
+            baseline: None,
+            over_budget_exit: 3,
+        };
+        let text = super::render(&empty);
+        assert!(
+            text.contains(
+                "Nothing checked: no model with a `status` enum field, and no promise in anabasis.promises.ts"
+            ),
+            "{text}"
+        );
+
+        let mut unchanged = empty.clone();
+        unchanged.since = Some("abc1234".into());
+        unchanged.unchanged = vec!["Order".into()];
+        let unchanged_text = super::render(&unchanged);
+        assert!(
+            unchanged_text.contains("Unchanged since abc1234, not checked: Order"),
+            "{unchanged_text}"
+        );
+        assert!(
+            !unchanged_text.contains("Nothing checked:"),
+            "{unchanged_text}"
+        );
+
+        let mut not_selected = empty;
+        not_selected.not_selected = vec!["Invoice".into()];
+        let not_selected_text = super::render(&not_selected);
+        assert!(
+            not_selected_text.contains("Not selected with --entity, not checked: Invoice"),
+            "{not_selected_text}"
+        );
+        assert!(
+            !not_selected_text.contains("Nothing checked:"),
+            "{not_selected_text}"
+        );
     }
 }
