@@ -29,8 +29,8 @@ a change to a format's version is always listed here, under **Formats**.
 - `check` no longer builds a counterexample for every havoc place. On the
   `performance` job's large project (430 routes of 8 calls the extractor
   cannot follow, 3,440 havoc places), `check --entity Payment --format
-  json` writes 4.3 MB instead of 80.2 MB, peaks at 252 MB instead of 440 MB
-  and takes 4.9 s instead of 48.6 s (medians of 7 interleaved runs per
+  json` writes 4.3 MB instead of 80.2 MB, peaks at 252 MB instead of 434 MB
+  and takes 4.5 s instead of 45.2 s (medians of 7 interleaved runs per
   side, release builds on 4 cores of an 8 vCPU machine; what is left is
   building and checking the three models). Both sides report the same
   3,440 places under each of the five violated promises, with the same
