@@ -256,6 +256,164 @@ fn twin_31_transfer_lock_parent_killed_by_buggy_findings() {
     );
 }
 
+#[test]
+fn twin_38_job_paid_call_widen_status_list_killed_by_buggy_findings() {
+    assert_twin_mutant_killed_by_buggy_findings(
+        "38-job-paid-call",
+        "src/jobs/geocode.processor.ts",
+        Operator::WidenStatusList,
+    );
+}
+
+#[test]
+fn twin_98_payment_client_subclass_tx_move_write_after_commit_killed_by_buggy_findings() {
+    assert_twin_mutant_killed_by_buggy_findings(
+        "98-payment-client-subclass-tx",
+        "src/payments/payments.service.ts",
+        Operator::MoveWriteAfterCommit,
+    );
+}
+
+#[test]
+fn twin_01_payment_late_failure_widen_status_list_killed_by_buggy_findings() {
+    let fixed = case_twin("01-payment-late-failure", "fixed");
+    let report = mutate::mutate_project(
+        &fixed,
+        &Options {
+            operators: vec![Operator::WidenStatusList],
+            ..Options::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("mutate_project: {e:?}"));
+    assert_eq!(report.mutants.len(), 1, "{:#?}", report.mutants);
+    let outcome = &report.mutants[0];
+    assert_eq!(outcome.status, Status::Killed, "{outcome:#?}");
+    assert_eq!(
+        entry_set(&outcome.killed_by),
+        entry_set(&buggy_entries("01-payment-late-failure"))
+    );
+}
+
+#[test]
+fn twin_03_account_lock_keys_change_lock_key_killed_by_buggy_findings() {
+    let fixed = case_twin("03-account-lock-keys", "fixed");
+    let report = mutate::mutate_project(
+        &fixed,
+        &Options {
+            operators: vec![Operator::ChangeLockKey],
+            ..Options::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("mutate_project: {e:?}"));
+    let consumer: Vec<&Outcome> = report
+        .mutants
+        .iter()
+        .filter(|o| o.mutant.at.file == "src/risk/risk-decisions.consumer.ts")
+        .collect();
+    assert_eq!(consumer.len(), 1, "{consumer:#?}");
+    assert_eq!(consumer[0].status, Status::Killed, "{consumer:#?}");
+    assert_eq!(
+        entry_set(&consumer[0].killed_by),
+        entry_set(&buggy_entries("03-account-lock-keys"))
+    );
+}
+
+#[test]
+fn twin_37_order_outbox_ship_drop_idempotency_marker_and_count_check_killed() {
+    let fixed = case_twin("37-order-outbox-ship", "fixed");
+    let expected = entry_set(&buggy_entries("37-order-outbox-ship"));
+    let report = mutate::mutate_project(
+        &fixed,
+        &Options {
+            operators: vec![Operator::DropIdempotencyMarker, Operator::DropCountCheck],
+            ..Options::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("mutate_project: {e:?}"));
+
+    let marker: Vec<&Outcome> = report
+        .mutants
+        .iter()
+        .filter(|o| o.mutant.operator == Operator::DropIdempotencyMarker)
+        .collect();
+    assert_eq!(marker.len(), 1, "{marker:#?}");
+    assert_eq!(marker[0].status, Status::Killed, "{marker:#?}");
+    assert_eq!(entry_set(&marker[0].killed_by), expected);
+
+    let consumer_count: Vec<&Outcome> = report
+        .mutants
+        .iter()
+        .filter(|o| {
+            o.mutant.operator == Operator::DropCountCheck
+                && o.mutant.at.file == "src/shipping/order-paid.consumer.ts"
+        })
+        .collect();
+    assert_eq!(consumer_count.len(), 1, "{consumer_count:#?}");
+    assert_eq!(
+        consumer_count[0].status,
+        Status::Killed,
+        "{consumer_count:#?}"
+    );
+    assert_eq!(entry_set(&consumer_count[0].killed_by), expected);
+}
+
+#[test]
+fn drop_status_check_killed_on_02_and_23() {
+    for case in ["02-order-ship-cancel", "23-order-mapper"] {
+        let fixed = case_twin(case, "fixed");
+        let report = mutate::mutate_project(
+            &fixed,
+            &Options {
+                operators: vec![Operator::DropStatusCheck],
+                ..Options::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(
+            report.mutants.len(),
+            2,
+            "{case}: expected 2 drop-status-check mutants (ship and cancel): {:#?}",
+            report.mutants
+        );
+        for o in &report.mutants {
+            assert_eq!(o.status, Status::Killed, "{case} {o:#?}");
+        }
+    }
+}
+
+#[test]
+fn drop_count_check_killed_on_38_and_29() {
+    for (case, promise) in [
+        ("38-job-paid-call", "promise/one-paid-call-per-attempt"),
+        ("29-ledger-double-post", "promise/at-most-one-reversal"),
+    ] {
+        let fixed = case_twin(case, "fixed");
+        let report = mutate::mutate_project(
+            &fixed,
+            &Options {
+                operators: vec![Operator::DropCountCheck],
+                ..Options::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(report.mutants.len(), 1, "{case}: {:#?}", report.mutants);
+        assert_eq!(
+            report.mutants[0].status,
+            Status::Killed,
+            "{case}: {:#?}",
+            report.mutants[0]
+        );
+        assert!(
+            report.mutants[0]
+                .killed_by
+                .iter()
+                .any(|e| e.promise == promise),
+            "{case}: expected {promise} in {:#?}",
+            report.mutants[0].killed_by
+        );
+    }
+}
+
 // ----- 2. Two locks, two mutants --------------------------------------------
 
 #[test]
@@ -778,6 +936,94 @@ fn every_corpus_fixed_twin_report_satisfies_invariants() {
     );
 }
 
+#[test]
+fn every_corpus_buggy_twin_has_zero_preexisting_false_kills_and_no_invalid_or_unknown() {
+    let projects = load(&cases_dir()).unwrap_or_else(|e| panic!("{e}"));
+    let mut buggy_count = 0usize;
+    let mut failures = Vec::new();
+
+    for project in projects {
+        if project.variant != Variant::Buggy {
+            continue;
+        }
+        buggy_count += 1;
+        let id = project.id();
+        let orig_report = match anabasis::check_project(&project.dir, Checker::everystate(), None) {
+            Ok(r) => r,
+            Err(e) => {
+                failures.push(format!("{id}: check_project failed: {e:?}"));
+                continue;
+            }
+        };
+        let orig_counts = {
+            let mut m = std::collections::BTreeMap::<Entry, usize>::new();
+            for e in baseline::entries(&orig_report, &[]) {
+                *m.entry(finding_name(&e)).or_insert(0) += 1;
+            }
+            m
+        };
+        let report = match mutate::mutate_project(&project.dir, &Options::default()) {
+            Ok(r) => r,
+            Err(e) => {
+                failures.push(format!("{id}: mutate_project failed: {e:?}"));
+                continue;
+            }
+        };
+        for o in &report.mutants {
+            if matches!(o.status, Status::Invalid | Status::Unknown) {
+                failures.push(format!("{id} {}: {:?} ({:?})", o.id, o.status, o.why));
+            }
+            if o.status == Status::Killed {
+                if o.killed_by.is_empty() {
+                    failures.push(format!("{id} {}: killed with empty killed_by", o.id));
+                }
+                let mut killed_counts = std::collections::BTreeMap::<Entry, usize>::new();
+                for entry in &o.killed_by {
+                    *killed_counts.entry(finding_name(entry)).or_insert(0) += 1;
+                }
+                let overlaps = killed_counts
+                    .keys()
+                    .any(|name| orig_counts.contains_key(name));
+                if overlaps {
+                    // When a mutant adds a second finding with the same baseline
+                    // name as a pre-existing finding (e.g. a second unguarded
+                    // write in the same function), verify the mutated project
+                    // genuinely has `orig + killed` findings of that name.
+                    let tmp = TempDir::new("mutate-buggy-overlap");
+                    let app = tmp.0.join("app");
+                    copy_project(&project.dir, &app);
+                    let path = app.join(&o.mutant.at.file);
+                    let src = fs::read_to_string(&path).expect("read buggy source");
+                    fs::write(&path, o.mutant.apply(&src)).expect("write mutated source");
+                    let m_report = anabasis::check_project(&app, Checker::everystate(), None)
+                        .unwrap_or_else(|e| panic!("{id} {}: check_project failed: {e:?}", o.id));
+                    let mut m_counts = std::collections::BTreeMap::<Entry, usize>::new();
+                    for e in baseline::entries(&m_report, &[]) {
+                        *m_counts.entry(finding_name(&e)).or_insert(0) += 1;
+                    }
+                    for (name, killed_n) in &killed_counts {
+                        let orig_n = orig_counts.get(name).copied().unwrap_or(0);
+                        let mut_n = m_counts.get(name).copied().unwrap_or(0);
+                        if mut_n < orig_n + killed_n {
+                            failures.push(format!(
+                                "{id} {}: pre-existing false kill on {name:?} (orig={orig_n}, mutant={mut_n}, killed_by={killed_n})",
+                                o.id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(buggy_count > 0, "corpus has buggy twins");
+    assert!(
+        failures.is_empty(),
+        "corpus buggy twin failures across {buggy_count} twins:\n{}",
+        failures.join("\n")
+    );
+}
+
 // ----- 7. The CLI command, with real mutants --------------------------------
 
 #[test]
@@ -940,6 +1186,10 @@ fn pinned_report_09_wallet_close_deposit_fixed() {
                 Status::Survived
             ),
             (
+                "drop-status-check@src/wallets/wallets.service.ts:45:7".into(),
+                Status::Survived
+            ),
+            (
                 "drop-status-guard@src/wallets/wallets.service.ts:54:22".into(),
                 Status::Killed
             ),
@@ -976,11 +1226,19 @@ fn pinned_report_22_order_uuidv7_fixed() {
                 Status::Killed
             ),
             (
+                "drop-status-check@src/orders/orders.service.ts:19:7".into(),
+                Status::Killed
+            ),
+            (
                 "unwrap-transaction@src/orders/orders.service.ts:28:12".into(),
                 Status::NotModeled
             ),
             (
                 "drop-row-lock@src/orders/orders.service.ts:29:7".into(),
+                Status::Killed
+            ),
+            (
+                "drop-status-check@src/orders/orders.service.ts:31:7".into(),
                 Status::Killed
             ),
             (

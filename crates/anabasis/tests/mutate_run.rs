@@ -512,7 +512,7 @@ fn cli_mutate_formats_and_validates_flags() {
     );
     assert!(text.contains("note: no mutant to check"), "{text}");
     assert!(
-        text.contains("note: only the selected operators ran (--operator): 1 mutant(s)"),
+        text.contains("note: only the selected operators ran (--operator): 2 mutant(s)"),
         "{text}"
     );
 
@@ -701,4 +701,176 @@ fn havoc_findings_compare_per_place_and_across_havoc_write_boundary() {
     );
     assert!(o_boundary.killed_by.is_empty(), "{o_boundary:#?}");
     assert!(o_boundary.why.is_none(), "{o_boundary:#?}");
+}
+
+#[test]
+fn configured_wrapper_unwrapped_is_killed() {
+    let dir = TempDir::new("mutate-configured-wrapper");
+    let app = dir.0.join("app");
+    copy_project(&case_twin("41-payment-failed-refunded", "fixed"), &app);
+
+    let toml_path = app.join("anabasis.toml");
+    let mut toml = fs::read_to_string(&toml_path).expect("anabasis.toml");
+    toml.push_str("\n[transactions]\nwrappers = [\"runTransaction\"]\n");
+    fs::write(&toml_path, toml).expect("write wrappers config");
+
+    let tx_helper = app.join("src/payments/tx.ts");
+    fs::write(
+        &tx_helper,
+        "import type { Prisma } from '../generated/prisma/client.js';\n\
+         import type { PrismaService } from '../prisma/prisma.service.js';\n\
+         export function runTransaction<T>(prisma: PrismaService, work: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {\n\
+           return prisma.$transaction(work);\n\
+         }\n",
+    )
+    .expect("write tx helper");
+
+    let svc = app.join("src/payments/payments.service.ts");
+    edit(
+        &svc,
+        "import { PrismaService } from '../prisma/prisma.service.js';",
+        "import { PrismaService } from '../prisma/prisma.service.js';\nimport { runTransaction } from './tx.js';",
+    );
+    edit(
+        &svc,
+        "return this.prisma.$transaction(async (tx) => {",
+        "return runTransaction(this.prisma, async (tx) => {",
+    );
+
+    let report = mutate::mutate_project(
+        &app,
+        &Options {
+            operators: vec![Operator::UnwrapTransaction],
+            ..Options::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("mutate_project: {e:?}"));
+
+    let unwraps: Vec<&mutate::Outcome> = report
+        .mutants
+        .iter()
+        .filter(|o| o.mutant.at.file == "src/payments/payments.service.ts")
+        .collect();
+    assert_eq!(unwraps.len(), 1, "{unwraps:#?}");
+    assert_eq!(unwraps[0].status, Status::Killed, "{unwraps:#?}");
+    assert!(
+        unwraps[0]
+            .killed_by
+            .iter()
+            .any(|e| e.promise == "promise/failed-payment-is-refunded"),
+        "{:#?}",
+        unwraps[0].killed_by
+    );
+}
+
+#[test]
+fn mixed_over_budget_entity_skips_over_budget_slice_and_still_kills_via_under_budget_promise() {
+    let dir = TempDir::new("mutate-mixed-over-budget");
+    let app = dir.0.join("app");
+    fs::create_dir_all(app.join("prisma")).expect("prisma dir");
+    fs::create_dir_all(app.join("src/orders")).expect("src dir");
+    fs::write(
+        app.join("prisma/schema.prisma"),
+        "datasource db {\n\
+           provider = \"postgresql\"\n\
+         }\n\
+         enum OrderStatus {\n\
+           PENDING\n\
+           PAID\n\
+           SHIPPED\n\
+           CANCELLED\n\
+         }\n\
+         model Order {\n\
+           id     String      @id\n\
+           status OrderStatus @default(PENDING)\n\
+           amount Int         @default(0)\n\
+         }\n",
+    )
+    .expect("schema");
+    fs::write(
+        app.join("anabasis.toml"),
+        "[entities.Order]\nterminal = [\"SHIPPED\", \"CANCELLED\"]\n\n\
+         [check.budget]\nstates = 8\n",
+    )
+    .expect("toml");
+    fs::write(
+        app.join("anabasis.promises.ts"),
+        "import type { Order } from '@prisma/client';\n\
+         import { promise } from './anabasis.js';\n\
+         promise<Order>('amount-non-negative', (o) => o.amount >= 0);\n",
+    )
+    .expect("promises");
+    fs::write(
+        app.join("src/orders/orders.controller.ts"),
+        "import { Controller, Post, Param } from '@nestjs/common';\n\
+         import { PrismaClient } from '@prisma/client';\n\
+         @Controller('orders')\n\
+         export class OrdersController {\n\
+           constructor(private readonly prisma: PrismaClient) {}\n\
+           @Post(':id/pay')\n\
+           async pay(@Param('id') id: string) {\n\
+             const o = await this.prisma.order.findUnique({ where: { id } });\n\
+             if (!o || o.status !== 'PENDING') return;\n\
+             await this.prisma.order.updateMany({ where: { id, status: 'PENDING' }, data: { status: 'PAID' } });\n\
+           }\n\
+           @Post(':id/ship')\n\
+           async ship(@Param('id') id: string) {\n\
+             const o = await this.prisma.order.findUnique({ where: { id } });\n\
+             if (!o || o.status !== 'PAID') return;\n\
+             await this.prisma.order.updateMany({ where: { id, status: 'PAID' }, data: { status: 'SHIPPED' } });\n\
+           }\n\
+           @Post(':id/cancel')\n\
+           async cancel(@Param('id') id: string) {\n\
+             const o = await this.prisma.order.findUnique({ where: { id } });\n\
+             if (!o || o.status !== 'PENDING') return;\n\
+             await this.prisma.order.updateMany({ where: { id, status: 'PENDING' }, data: { status: 'CANCELLED' } });\n\
+           }\n\
+           @Post(':id/debit')\n\
+           async debit(@Param('id') id: string) {\n\
+             await this.prisma.order.updateMany({ where: { id, amount: { gte: 1 } }, data: { amount: { decrement: 1 } } });\n\
+           }\n\
+         }\n",
+    )
+    .expect("controller");
+
+    let report = mutate::mutate_project(&app, &Options::default())
+        .unwrap_or_else(|e| panic!("mutate_project: {e:?}"));
+    // Built-in `Order` is over budget while user promise `Order: amount-non-negative` fits.
+    assert_eq!(report.original.too_large, vec!["Order"]);
+
+    let mut saw_killed = false;
+    let mut saw_unknown = false;
+    for o in &report.mutants {
+        assert_ne!(o.status, Status::Invalid, "{o:#?}");
+        for entry in &o.killed_by {
+            assert!(
+                entry.promise.starts_with("promise/"),
+                "mutant {} must not be killed by over-budget built-in slice: {entry:#?}",
+                o.id
+            );
+        }
+        match o.status {
+            Status::Killed => {
+                saw_killed = true;
+                assert!(
+                    o.killed_by
+                        .iter()
+                        .any(|e| e.promise == "promise/amount-non-negative"),
+                    "{o:#?}"
+                );
+            }
+            Status::Unknown => {
+                saw_unknown = true;
+                assert!(
+                    o.why
+                        .as_deref()
+                        .is_some_and(|w| w.contains("over budget: Order")),
+                    "{o:#?}"
+                );
+            }
+            other => panic!("unexpected status {other:?} on {o:#?}"),
+        }
+    }
+    assert!(saw_killed, "expected at least one Killed mutant");
+    assert!(saw_unknown, "expected at least one Unknown mutant");
 }
