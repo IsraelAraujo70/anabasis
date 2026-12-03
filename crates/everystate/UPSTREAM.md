@@ -76,6 +76,33 @@ Each change is marked with an `anabasis:` comment.
   trace state prints its variables plus `_ALIASEvalError = "..."` through
   the same path as an alias whose evaluation fails, as in TLC 1.8.0 (#153).
 
+- `src/arena.rs` (new, anabasis's), `src/modules.rs`, `src/eval.rs`,
+  `src/parser.rs`, `src/compile.rs`: a run frees what it allocates when it
+  ends. Upstream's binary exits after one check, so it leaks on purpose, to
+  get `&'static` references: the parsed modules, every definition,
+  declaration and builtin (`modules::leak`), the bodies of `LET`
+  (`parser.rs`) and the `Evaluator`. anabasis checks many models in one
+  process, and `watch` again on every save, where that was about 0.5 MB more
+  resident memory per checker run (#141). Now `arena::run` opens a run on its
+  thread: what those places leak while it is open is recorded, and dropped
+  and freed, newest first, when it returns or unwinds, after the thread's
+  evaluator (`eval::EV`) is cleared. A thread gets one run, as a process had
+  one check: the thread's other state (interners, hash-consing table, caches
+  keyed by a node's address) outlives it. With no run open (`anabasis tla`,
+  one check per process) the leak is upstream's, unchanged. In `compile.rs`,
+  a `Comp` clears, when it is dropped, the compiled `LET` values it cached
+  in their scopes (`ScK::Let`'s `ce`): a compiled value that falls back to
+  the tree-walker holds its scope, which holds the cache, a cycle no drop
+  frees; the cache is read only while compiling.
+  `tests/run_memory.rs` (new, anabasis's) counts the process's heap: runs of
+  a spec with `LET` groups leave no block behind, and it fails with any one
+  of the four places leaking again. anabasis's `tests/watch_leak.rs` bounds
+  the resident memory of 200 checks of a corpus project in one process.
+  Known limit: the worker threads of a parallel search (`par.rs`) open no run
+  and still `mem::forget` their checker and model; no caller that checks
+  many times in one process uses workers (`check` and `conform` pass
+  `par: None`).
+
 ## Library modules
 
 `lib/` holds the TLA+ modules `anabasis tla` loads when a spec extends them

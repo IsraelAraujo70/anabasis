@@ -34,6 +34,19 @@ a change to a format's version is always listed here, under **Formats**.
 - The mutate report opens with `"mutate": 0`: a prototype's format, which
   may change without a version. No other format changed.
 
+### `watch` holds a steady memory (#141)
+
+**Fixed**
+
+- The built-in checker frees what a run allocates when the run ends. It kept
+  every parsed model, definition and evaluator until the process exited (it
+  was written as a command that checks once), so `anabasis watch` grew about
+  0.5 MB of resident memory per checker run: about 100 MB over 220 saves of
+  corpus case 02, now under 1 MB, with the heap back to the same bytes after
+  every check. A single `check` gave the memory back at exit and is unaffected;
+  its reports and its time are unchanged. `anabasis tla`, one check per
+  process, runs as before.
+
 ### What the havoc step breaks is reported once (#143)
 
 **Formats**

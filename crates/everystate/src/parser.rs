@@ -1255,7 +1255,8 @@ impl Parser {
                 self.js.pop();
                 self.expect_kw("IN")?;
                 let body = self.parse_expr()?;
-                Ok(self.mk_t(t, E::Let { defs: defs.leak(), body: Box::leak(Box::new(body)) }))
+                // anabasis: allocate LET defs and body in the per-run arena
+                Ok(self.mk_t(t, E::Let { defs: crate::arena::leak_slice(defs), body: crate::arena::leak(body) }))
             }
             "CHOOSE" => {
                 self.next()?;

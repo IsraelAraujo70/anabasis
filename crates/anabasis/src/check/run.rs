@@ -424,9 +424,10 @@ impl Host for RunHost {
 
 /// Runs `f` on a thread of its own, with a host on the files of `dir` that
 /// stops everystate at `deadline`, and returns its result with what it
-/// printed. A thread per run gives each run
-/// everystate's per-thread state (its string table among it) fresh, as a
-/// process of its own did.
+/// printed. A thread per run gives each run everystate's per-thread state (its
+/// string table among it) fresh, as a process of its own did, and wraps it in
+/// [`everystate::arena::run`] so the run's leaked AST, module and evaluator
+/// allocations are freed when it ends.
 pub(crate) fn on_everystate<T: Send + 'static>(
     dir: &Path,
     deadline: Option<Instant>,
@@ -445,7 +446,7 @@ pub(crate) fn on_everystate<T: Send + 'static>(
                 printed: RefCell::new(String::new()),
                 deadline,
             });
-            let out = f(host.clone());
+            let out = everystate::arena::run(|| f(host.clone()));
             (out, host.printed.take())
         })
         .map_err(|e| RunError(format!("cannot start an everystate thread: {e}")))?
