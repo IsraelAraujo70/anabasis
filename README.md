@@ -417,9 +417,8 @@ it is a record written in the spec.
 What it cannot promise TLC's answer for, it refuses by name with status 255
 before checking, never with a verdict (the
 [known differences](docs/tla-parity.md#known-differences) are the
-exceptions found so far: the order of strings that are also words of a
-standard module, TLC registers with several workers, and a few proof-body
-or `EXTENDS` SANY edge cases):
+exceptions found so far: TLC registers with several workers and a few
+proof-body or `EXTENDS` SANY edge cases):
 
 - a TLC option other than the ones above (and those without effect:
   `-cleanup`, `-nowarning`, `-noTE`, `-noTEBin`, `-noGenerateSpecTE`,

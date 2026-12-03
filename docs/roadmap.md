@@ -73,6 +73,17 @@ same answers as TLC and a faster CI.
   Every corpus model and the 132/149 `tlaplus/Examples` parity suite stay
   intact (0 differ). Remaining proof-body / `EXTENDS` edge cases are tracked
   in [#172][#172].
+- [#156][#156]: TLC string-ordering parity for standard-module words. Done in
+  the PR that closes it: the built-in checker now reproduces SANY's two-phase
+  `EXTENDS`-first DFS token interning (pre-module built-ins, lexed tokens,
+  native standard modules `Naturals`, `Integers`, `Sequences`, `FiniteSets`,
+  `TLC`, `Bags`, and post-order topological string-literal interning)
+  following TLC 1.7.4 for plain specs and `anabasis check`, and TLC 1.8.0
+  (`_TLCTrace` / `TLCExt`) for specs that load embedded library modules or
+  `ALIAS`. Reproducer and `Sequences`, `Integers`, `FiniteSets`, `Bags`,
+  `INSTANCE`/`LET INSTANCE`, `AntiFunction`, and `FoldFunctionOnSet` variants
+  match TLC 1.7.4 and TLC 1.8.0+lib; 132/149 `tlaplus/Examples` agree
+  (17 refused, 0 differ) and all 130 corpus models agree.
 - [#141][#141]: `watch` leaked each parsed model; a long-running process
   must not. In review: a checker run frees what it allocates when it ends
   (an arena per run in `crates/everystate`, opened where `check`, `watch`

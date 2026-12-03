@@ -139,6 +139,25 @@ Each change is marked with an `anabasis:` comment.
   increments `ev.st_touch` like `TLCGet`, so definitions touching impure
   state or failing evaluation are left to model checking, as in TLC.
 
+- `src/tlc_order.rs` (new, anabasis's), `src/lib.rs`, `src/intern.rs`,
+  `src/lexer.rs`, `src/modules.rs`, `src/model.rs`: SANY/TLC string
+  interning parity (#156). `Loader::load_root` runs SANY's two-phase order:
+  pre-module built-ins and parser internals (`tlc_order::intern_pre_sany`),
+  SANY's `EXTENDS`-first DFS parse pass over all reachable `EXTENDS` and
+  `INSTANCE` modules (including `LET INSTANCE` and native standard modules
+  `Naturals`, `Integers`, `Sequences`, `FiniteSets`, `TLC`, `Bags`, plus
+  `_TLCTrace` / `TLCExt` when `intern::tlc_180_order()` is enabled on the
+  check's `StringTable`), semantic processing, pre-semantic symbols,
+  post-order topological unquoted string-literal interning (`EXTENDS` before
+  `INSTANCE`, textual order across `Unit::Instance` and `LET INSTANCE`,
+  with `TLCExt`/`_TLCTrace` strings in their topological slots in TLC 1.8.0
+  mode), and TLC's post-SANY startup strings. `lexer::lex` now interns
+  numeric literals, `WF_`/`SF_`, `_`, operators, proof steps (and their
+  dot-stripped names), `====`, raw `---- MODULE` headers (preserving exact
+  whitespace without interning `MODULE` separately), and raw quoted string
+  tokens. Parsed ASTs are cached in `Loader::parsed` so each module file is
+  still read and parsed once.
+
 ## Library modules
 
 `lib/` holds the TLA+ modules `anabasis tla` loads when a spec extends them

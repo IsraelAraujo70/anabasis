@@ -136,7 +136,7 @@ pub fn run(args: &[String]) -> u8 {
     // Run the pre-check on a separate thread so parsing modules and the
     // configuration does not intern strings into the checker's own string
     // table before `run_cli` starts (string ids decide value order).
-    let refused = std::thread::scope(|s| {
+    let (refused, uses_tlc_180) = std::thread::scope(|s| {
         s.spawn(|| check_unsupported(spec, config))
             .join()
             .expect("pre-check thread")
@@ -150,10 +150,21 @@ pub fn run(args: &[String]) -> u8 {
         );
         return exit::ERROR;
     }
+    // Specs that load an embedded library module or use ALIAS are compared
+    // against TLC 1.8.0 + library (TLC 1.7.4 does not run them); plain specs
+    // follow TLC 1.7.4's string interning order (#156).
+    struct Tlc180OrderGuard;
+    impl Drop for Tlc180OrderGuard {
+        fn drop(&mut self) {
+            everystate::intern::set_tlc_180_order(false);
+        }
+    }
+    everystate::intern::set_tlc_180_order(uses_tlc_180);
+    let _guard = Tlc180OrderGuard;
     status(everystate::cli::run_cli(&argv, Rc::new(NativeHost), &[]))
 }
 
-fn check_unsupported(spec: &Path, config: Option<&str>) -> Vec<String> {
+fn check_unsupported(spec: &Path, config: Option<&str>) -> (Vec<String>, bool) {
     let cfg_path = config_file(spec, config);
     let mut cfg_read_refused = Vec::new();
     let cfg_text = read(&cfg_path, &mut cfg_read_refused);
@@ -215,13 +226,14 @@ fn check_unsupported(spec: &Path, config: Option<&str>) -> Vec<String> {
         }
     }
 
-    let mut refused = unsupported(spec, &roles, &cfg_path, &cfg_words, &cfg_names, &cfg_used);
+    let (mut refused, uses_tlc_180) =
+        unsupported(spec, &roles, &cfg_path, &cfg_words, &cfg_names, &cfg_used);
     refused.extend(cfg_read_refused);
     refused.extend(unsupported_config(&cfg_path, &cfg_words, cfg.as_ref()));
     // one line for two uses on one line
     let mut said = BTreeSet::new();
     refused.retain(|r| said.insert(r.clone()));
-    refused
+    (refused, uses_tlc_180)
 }
 
 /// The standard modules the checker implements itself.
@@ -1112,7 +1124,7 @@ fn unsupported(
     cfg_words: &[(usize, String)],
     cfg_names: &BTreeSet<String>,
     cfg_used: &[(String, String)],
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let dir = spec.parent().unwrap_or(Path::new(""));
     let native_pairs: BTreeSet<(&'static str, &'static str)> =
         everystate::stdlib::native_overrides().into_iter().collect();
@@ -1400,7 +1412,8 @@ fn unsupported(
         }
     }
 
-    refused
+    let uses_tlc_180 = !mods.loaded_lib.is_empty() || roles.alias.is_some();
+    (refused, uses_tlc_180)
 }
 
 /// everystate's exit status as a process's; none is outside 0..=255.
