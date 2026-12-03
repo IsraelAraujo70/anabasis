@@ -153,9 +153,15 @@ fn shape(promise: &str) -> Option<Shape> {
 
 /// Why `e` is not a well-formed entry, if it is not.
 fn invalid(e: &Entry) -> Option<String> {
+    if e.promise.starts_with("refinement/") {
+        return Some(
+            "refinement findings cannot be baselined: refinement stops at the first counterexample, so accepting one violation would hide deeper or sibling bugs in the same refinement"
+                .into(),
+        );
+    }
     let Some(shape) = shape(&e.promise) else {
         return Some(format!(
-            "`{}` is not a promise: a built-in one ({}) or `promise/<name>`",
+            "`{}` is not a promise: a built-in one ({}), or `promise/<name>`",
             e.promise,
             Promise::ALL.map(Promise::name).join(", ")
         ));
@@ -610,6 +616,11 @@ impl Functions {
                         }
                     }
                 }
+            }
+        }
+        for r in &mut report.refinements {
+            for f in &mut r.findings {
+                f.function = Some(self.name(&f.at));
             }
         }
         for e in &mut report.entities {

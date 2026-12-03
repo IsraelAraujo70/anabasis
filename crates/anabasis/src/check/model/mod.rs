@@ -121,6 +121,9 @@ pub enum Target<'p> {
     Status,
     /// One user promise, on the fields it names.
     Promise(&'p UserPromise),
+    /// A hand-written TLA+ refinement spec on the entity's status (when
+    /// present) and `fields` (#25).
+    Refine { name: &'p str, fields: &'p [String] },
 }
 
 /// The user promise a model checks.
@@ -279,6 +282,8 @@ pub struct Model {
     /// is already subsumed by `Havoc` whenever `follow == values`, so at most
     /// one run across all processes needs to be non-idle at a time.
     pub single_active_run: bool,
+    /// Built for checking refinement against a hand-written `.tla` spec (#25).
+    pub refine: bool,
 }
 
 /// Code the extractor cannot follow, as one step of the model instead of a
@@ -946,6 +951,35 @@ pub(crate) fn compile_collapsed<'a>(
         1,
         named_only,
         true,
+        bound,
+    )
+}
+
+/// [`compile_collapsed`] with an explicit `collapse` toggle for refinements:
+/// when a refinement's `mapping` observes uncommitted state (`status`/`vals`)
+/// or lock variables (`rowLock`/`adv`/`atomic`/`vlk`), `collapse = false`
+/// preserves every intermediate transaction write and read/lock-only process.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_refinement<'a>(
+    ir: impl Into<IrRef<'a>>,
+    entity: &Entity,
+    instances: u32,
+    values: (i64, i64),
+    target: Target<'_>,
+    named_only: bool,
+    collapse: bool,
+    bound: Option<Budget>,
+) -> Result<Model, Over> {
+    compile_with(
+        ir.into(),
+        entity,
+        instances,
+        values,
+        target,
+        1,
+        1,
+        named_only,
+        collapse,
         bound,
     )
 }

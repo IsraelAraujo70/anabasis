@@ -24,6 +24,8 @@ pub mod promises;
 pub mod tla;
 pub mod watch;
 
+pub use config::RefinementConfig;
+
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -65,7 +67,20 @@ fn check_all(
         functions,
         ..
     } = load(dir)?;
-    let mut report = check::check(&ir, &options(checker, &config, out)?)?;
+    let started = std::time::Instant::now();
+    let opts = options(checker, &config, out)?;
+    let mut report = check::check(&ir, &opts)?;
+    if !config.refinements.is_empty() {
+        let root = dir
+            .canonicalize()
+            .map_err(|e| miette!("cannot open project {}: {e}", dir.display()))?;
+        let mut ref_opts = opts.clone();
+        ref_opts.budget.total = opts
+            .budget
+            .total
+            .saturating_sub(started.elapsed().as_secs());
+        report.refinements = check::refine::check_all(&ir, &root, &config.refinements, &ref_opts)?;
+    }
     report.calls = calls;
     functions.annotate(&mut report);
     Ok(report)
@@ -125,12 +140,32 @@ pub fn check_entities(
         ..
     } = load(dir)?;
     let opts = options(checker, &config, out)?;
-    let keys = validate_entities(&ir, names)?;
+    let keys = validate_entities_with_refinements(&ir, &config.refinements, names)?;
     // Only the selected entities' slices are built: on a large project the
     // others' models would take the memory and time of the whole check.
     let selected = |entity: &str| names.iter().any(|n| n == entity);
+    let started = std::time::Instant::now();
     let mut report =
         check::check_since_of(&ir, &opts, &check::Baseline::default(), &selected)?.report;
+    if !config.refinements.is_empty() {
+        let selected_refs: Vec<config::RefinementConfig> = config
+            .refinements
+            .iter()
+            .filter(|r| r.target_entity().is_ok_and(&selected))
+            .cloned()
+            .collect();
+        if !selected_refs.is_empty() {
+            let root = dir
+                .canonicalize()
+                .map_err(|e| miette!("cannot open project {}: {e}", dir.display()))?;
+            let mut ref_opts = opts.clone();
+            ref_opts.budget.total = opts
+                .budget
+                .total
+                .saturating_sub(started.elapsed().as_secs());
+            report.refinements = check::refine::check_all(&ir, &root, &selected_refs, &ref_opts)?;
+        }
+    }
     report.not_selected = keys
         .into_iter()
         .filter(|(e, _)| !selected(e))
@@ -167,29 +202,68 @@ pub fn check_changed(
     let read = match &base.incomplete {
         Some(why) => Err(miette!("{why}")),
         None => load(&base.project).and_then(|Loaded { ir, config, .. }| {
-            let opts = options(opts.checker.clone(), &config, None)?;
+            let base_opts = options(opts.checker.clone(), &config, None)?;
             // The base's budget: a slice under another budget is checked.
             let slices = check::slices_budgeted(
                 &ir,
-                opts.instances,
-                opts.values,
+                base_opts.instances,
+                base_opts.values,
                 check::DEFAULT_ROWS,
                 check::DEFAULT_SYMMETRY,
-                &opts.scope,
-                &opts.budget,
+                &base_opts.scope,
+                &base_opts.budget,
             );
-            Ok(check::Baseline::unchecked(slices))
+            let ref_slices = if config.refinements.is_empty() {
+                Vec::new()
+            } else {
+                check::refine::slices(&ir, &base.project, &config.refinements, &base_opts)?
+                    .into_iter()
+                    .map(|s| s.budgeted(&base_opts.budget))
+                    .collect()
+            };
+            Ok((check::Baseline::unchecked(slices), ref_slices))
         }),
     };
     let mut notes = Vec::new();
-    let baseline = read.unwrap_or_else(|e| {
+    let (baseline, base_ref_slices) = read.unwrap_or_else(|e| {
         notes.push(format!(
             "the project at {} cannot be read, so every entity is checked: {e}",
             base.commit
         ));
-        check::Baseline::default()
+        (check::Baseline::default(), Vec::new())
     });
+    let started = std::time::Instant::now();
     let mut report = check::check_since(&ir, &opts, &baseline)?.report;
+    if !config.refinements.is_empty() {
+        let root = dir
+            .canonicalize()
+            .map_err(|e| miette!("cannot open project {}: {e}", dir.display()))?;
+        let base_map: std::collections::BTreeMap<String, check::refine::RefinementSlice> =
+            base_ref_slices.into_iter().map(|s| (s.key(), s)).collect();
+        let cur_slices = check::refine::slices(&ir, &root, &config.refinements, &opts)?;
+        let mut to_check = Vec::new();
+        for slice in cur_slices {
+            let slice = slice.budgeted(&opts.budget);
+            let key = slice.key();
+            if !slice.is_over()
+                && base_map
+                    .get(&key)
+                    .is_some_and(|earlier| !earlier.is_over() && earlier == &slice)
+            {
+                report.unchanged.push(key);
+            } else {
+                to_check.push(slice.config);
+            }
+        }
+        if !to_check.is_empty() {
+            let mut ref_opts = opts.clone();
+            ref_opts.budget.total = opts
+                .budget
+                .total
+                .saturating_sub(started.elapsed().as_secs());
+            report.refinements = check::refine::check_all(&ir, &root, &to_check, &ref_opts)?;
+        }
+    }
     report.since = Some(base.commit.clone());
     report.notes.extend(notes);
     report.calls = calls;
@@ -257,7 +331,20 @@ pub(crate) fn validate_entities<'a>(
     ir: &'a ir::Ir,
     names: &[String],
 ) -> Result<Vec<(&'a str, String)>, Report> {
-    let keys = check::slice_keys(ir);
+    validate_entities_with_refinements(ir, &[], names)
+}
+
+fn validate_entities_with_refinements<'a>(
+    ir: &'a ir::Ir,
+    refinements: &'a [config::RefinementConfig],
+    names: &[String],
+) -> Result<Vec<(&'a str, String)>, Report> {
+    let mut keys = check::slice_keys(ir);
+    for r in refinements {
+        if let Ok(entity) = r.target_entity() {
+            keys.push((entity, format!("{entity}: refinement/{}", r.name)));
+        }
+    }
     if !names.is_empty() {
         let known: std::collections::BTreeSet<&str> = keys.iter().map(|(e, _)| *e).collect();
         if let Some(unknown) = names.iter().find(|n| !known.contains(n.as_str())) {
@@ -358,8 +445,11 @@ fn load_with(dir: &Path, replaced: Option<(&str, &str)>) -> Result<Loaded, Repor
     let allocator = Allocator::default();
     let project = project::Project::load_with(&allocator, dir, replaced)?;
     check_config(&project)?;
-    let promises = promises::read(&project)?;
-    let (ir, calls) = extract::extract(&project, &promises)?;
+    let mut promises = promises::read(&project)?;
+    let real_promises = promises.promises.len();
+    add_refinement_field_hints(&project, &mut promises)?;
+    let (mut ir, calls) = extract::extract(&project, &promises)?;
+    ir.promises.truncate(real_promises);
     let functions = baseline::Functions::of(&project);
     Ok(Loaded {
         ir,
@@ -368,6 +458,67 @@ fn load_with(dir: &Path, replaced: Option<(&str, &str)>) -> Result<Loaded, Repor
         database: project.database,
         config: project.config,
     })
+}
+
+/// Synthesizes temporary `UserPromise` entries naming every numeric/enum field
+/// required by `[[refinements]]` so `extract::extract` tracks those entities
+/// and fields in the IR without modifying `extract/`. Stripped from
+/// `ir.promises` immediately after extraction.
+fn add_refinement_field_hints(
+    project: &project::Project<'_>,
+    promises: &mut promises::Promises,
+) -> Result<(), Report> {
+    for cfg in &project.config.refinements {
+        let (entity, mut fields) = check::refine::tracked_fields_for(cfg, &project.schema)?;
+        if fields.is_empty() {
+            // Even for a status-only refinement, emit a hint on `status` so
+            // `extract` marks the entity as promised and auto-discovers `Int`
+            // `where` filters guarding status transitions.
+            if let Some(model) = project.schema.model(&entity)
+                && model
+                    .field("status")
+                    .is_some_and(|f| project.schema.enum_def(&f.ty).is_some())
+            {
+                fields.push("status".into());
+            } else {
+                continue;
+            }
+        }
+        let terms: Vec<ir::Expr> = fields
+            .iter()
+            .map(|f| ir::Expr::Cmp {
+                left: ir::Term::Field {
+                    field: f.clone(),
+                    row: None,
+                    via: None,
+                },
+                op: ir::CmpOp::Eq,
+                right: ir::Term::Field {
+                    field: f.clone(),
+                    row: None,
+                    via: None,
+                },
+            })
+            .collect();
+        let expr = if terms.len() == 1 {
+            terms.into_iter().next().expect("non-empty")
+        } else {
+            ir::Expr::And(terms)
+        };
+        promises.promises.push(ir::UserPromise {
+            name: format!("__anabasis_refine_hint_{}", cfg.name),
+            entity,
+            at: ir::Loc {
+                file: "anabasis.toml".into(),
+                line: 1,
+                column: 1,
+            },
+            kind: ir::PromiseKind::Always,
+            rows: Vec::new(),
+            rule: ir::Rule::Holds(expr),
+        });
+    }
+    Ok(())
 }
 
 /// Writes `anabasis.d.ts` (the declarations the promises file is checked
@@ -548,6 +699,13 @@ fn check_config(project: &project::Project<'_>) -> Result<(), Report> {
     }
     if let Some(min_score) = project.config.mutate.min_score {
         mutate::validate_min_score(min_score, "anabasis.toml: [mutate] min_score")?;
+    }
+    if !project.config.refinements.is_empty() {
+        check::refine::validate_configs(
+            &project.config.refinements,
+            &project.root,
+            &project.schema,
+        )?;
     }
     Ok(())
 }

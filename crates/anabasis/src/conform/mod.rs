@@ -403,7 +403,7 @@ fn check_row(
                 crate::ir::Rule::Holds(holds) => model::promise_fits(holds, unit),
                 crate::ir::Rule::Lease(_) => true,
             },
-            Target::Status => true,
+            Target::Status | Target::Refine { .. } => true,
         };
         if g > 1 && fits {
             let model = model::compile_in(

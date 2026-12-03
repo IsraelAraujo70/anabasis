@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::proc::{Mode, Outbox, ProcCompiler};
 use super::reduce::{ReduceOpts, all_txs_single_step, reduce_proc};
 use super::summaries::{
-    any_op, exact_read_fields, mutated, promise_fields, resolve_summaries, waits,
+    any_op, exact_read_fields, mutated, promise_fields, refine_fields, resolve_summaries, waits,
 };
 use super::units::{Unit, in_units, off_grid, proc_ints, promise_ints, widen};
 use super::{
@@ -309,6 +309,43 @@ pub(super) fn compile_with(
                 .map_or(0, crate::ir::unit_scale);
             (Some(promise), nums, Some(lease), scale)
         }
+        Target::Refine { name, fields } => {
+            let mut own: BTreeSet<String> = fields.iter().cloned().collect();
+            if let Some(sf) = &status_field {
+                own.insert(sf.clone());
+            }
+            let named = if named_only {
+                own.clone()
+            } else {
+                refine_fields(ir, entity, fields)
+            };
+            let tracked: Vec<_> = entity
+                .fields
+                .iter()
+                .filter(|f| named.contains(&f.name))
+                .collect();
+            let scale = tracked
+                .iter()
+                .filter_map(|f| f.scale)
+                .max()
+                .map_or(0, crate::ir::unit_scale);
+            decimal = decimal_project;
+            sliced = tracked
+                .iter()
+                .filter(|f| !own.contains(&f.name))
+                .map(|f| f.name.clone())
+                .collect();
+            let nums = tracked.iter().map(|f| f.name.clone()).collect();
+            let promise = PromiseModel {
+                name: (*name).to_owned(),
+                kind: PromiseKind::Always,
+                rows: Vec::new(),
+                holds: None,
+                evers: Vec::new(),
+                status_field: status_field.clone(),
+            };
+            (Some(promise), nums, None, scale)
+        }
     };
     // The counts the promise reads, and the outbox whose messages about the
     // row a consumer is fed by: a promise over counts of related rows keeps
@@ -470,7 +507,7 @@ pub(super) fn compile_with(
             }
             read
         }
-        Target::Status => BTreeSet::new(),
+        Target::Status | Target::Refine { .. } => BTreeSet::new(),
     };
     // The related row a promise reads (`j.queue.status`).
     let parent = match target {
@@ -495,7 +532,7 @@ pub(super) fn compile_with(
                 default: other.default.clone(),
             })
         }),
-        Target::Status => None,
+        Target::Status | Target::Refine { .. } => None,
         Target::Promise(_) => None,
     };
     let mode = Mode {
@@ -664,7 +701,9 @@ pub(super) fn compile_with(
     // Only the fields some statement finds the row by are kept; renumber.
     let renumber: BTreeMap<usize, usize> = used.iter().enumerate().map(|(n, o)| (*o, n)).collect();
     let set_later: Vec<String> = used.iter().map(|i| set_later[*i].clone()).collect();
+    let refine = matches!(target, Target::Refine { .. });
     let single_active_run = collapse
+        && !refine
         && havoc.is_some()
         && providers.is_empty()
         && !has_rewritten
@@ -760,6 +799,7 @@ pub(super) fn compile_with(
         collapsed,
         havoc,
         single_active_run,
+        refine,
     })
 }
 

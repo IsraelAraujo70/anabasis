@@ -87,6 +87,11 @@ pub fn user_rule(name: &str) -> String {
     format!("promise/{name}")
 }
 
+/// The rule id of a hand-written TLA+ refinement check (#25).
+pub fn refinement_rule(name: &str) -> String {
+    format!("refinement/{name}")
+}
+
 fn description(p: Promise) -> &'static str {
     match p {
         Promise::TerminalIsFinal => "No transition leaves a terminal status.",
@@ -122,6 +127,14 @@ pub fn render(report: &Report, root: &Root) -> Value {
             "id": user_rule(&p.promise),
             "name": p.promise,
             "shortDescription": { "text": format!("The promise {} on {}, written at {}.", p.promise, p.entity, p.at) },
+            "defaultConfiguration": { "level": "error" },
+        }));
+    }
+    for r in &report.refinements {
+        rules.push(json!({
+            "id": refinement_rule(&r.name),
+            "name": r.name,
+            "shortDescription": { "text": format!("Refinement {} of {} against {} (module {}).", r.name, r.entity, r.spec, r.module) },
             "defaultConfiguration": { "level": "error" },
         }));
     }
@@ -182,6 +195,56 @@ pub fn render(report: &Report, root: &Root) -> Value {
                 Some(f.at),
                 report,
                 &[f.baseline],
+            );
+        }
+    }
+    for r in &report.refinements {
+        let rule = refinement_rule(&r.name);
+        let spec_loc = Loc {
+            file: r.spec.clone(),
+            line: 1,
+            column: 1,
+        };
+        for f in &r.findings {
+            let mut text = format!(
+                "refinement {} on {} against {} is violated ({} {} failed).",
+                r.name, r.entity, r.spec, f.kind, f.property
+            );
+            push_notes(&mut text, &caveats(&r.notes, r.scope.as_ref()));
+            text.push_str("\n\nHow it happens:");
+            push_trace(&mut text, &f.trace);
+            results.push(json!({
+                "ruleId": rule,
+                "ruleIndex": index(&rule),
+                "level": "error",
+                "message": { "text": text },
+                "locations": [location(root, &f.at, None)],
+                "relatedLocations": [{
+                    "id": 1,
+                    "physicalLocation": physical(root, &spec_loc),
+                    "message": { "text": format!("the TLA+ specification {} ({})", r.spec, r.module) },
+                }],
+                "codeFlows": [code_flow(root, "how it happens", &f.trace, &spec_loc)],
+                "properties": {
+                    "entity": r.entity,
+                    "refinement": r.name,
+                    "spec": r.spec,
+                    "kind": f.kind,
+                    "property": f.property,
+                },
+            }));
+            let name = [
+                rule.as_str(),
+                r.entity.as_str(),
+                f.at.file.as_str(),
+                function(f.function.as_deref()),
+            ];
+            mark(
+                results.last_mut().expect("just pushed"),
+                &name,
+                Some(&f.at),
+                report,
+                &[None],
             );
         }
     }
@@ -354,6 +417,24 @@ pub fn render(report: &Report, root: &Root) -> Value {
             }));
         }
     }
+    for r in &report.refinements {
+        let notes = caveats(&r.notes, r.scope.as_ref());
+        if !notes.is_empty() {
+            let spec_loc = Loc {
+                file: r.spec.clone(),
+                line: 1,
+                column: 1,
+            };
+            results.push(json!({
+                "ruleId": CAVEAT,
+                "ruleIndex": index(CAVEAT),
+                "level": "note",
+                "message": { "text": format!("refinement {} on {} ({}):\n{}", r.name, r.entity, r.verdict, notes.join("\n")) },
+                "locations": [location(root, &spec_loc, None)],
+                "properties": { "entity": r.entity, "refinement": r.name },
+            }));
+        }
+    }
     for e in &report.entities {
         let notes = caveats(&e.notes, e.scope.as_ref());
         if let (Some(at), false) = (&e.at, notes.is_empty()) {
@@ -375,6 +456,13 @@ pub fn render(report: &Report, root: &Root) -> Value {
             p.notes
                 .iter()
                 .map(|n| format!("{} on {}: {n}", p.promise, p.entity)),
+        );
+    }
+    for r in &report.refinements {
+        notes.extend(
+            r.notes
+                .iter()
+                .map(|n| format!("refinement {} on {}: {n}", r.name, r.entity)),
         );
     }
     for e in &report.entities {
