@@ -55,6 +55,32 @@ a change to a format's version is always listed here, under **Formats**.
 
 - No IR (v17), check report (v10), mutate report (v1), SARIF, or baseline format version changed.
 
+### Linear-time `extract/` DAG memoization and `shared_db` class index (#185)
+
+**Performance**
+
+- Eliminated exponential `Rc` value-DAG re-traversals in `crates/anabasis/src/extract/`
+  by adding per-query ABA-proof, cycle-safe, and frame-context-safe negative memoization
+  (`with_taint_memo` / `memo_taint_false` with `taint_pinned`, `taint_min_cycle`, and
+  1-based `taint_min_frame` tracking in `lookup_in`) across `value_reaches_db*` and
+  non-cacheable `func_reaches_db_inner`, plus pointer-identity memoization across
+  `mark_value_sites` (with `marked_funcs_pinned`), `value_contains`,
+  `collect_mutable_ids`, `forget_random`, `nesting`, `object_may_change`,
+  `make_dirty`, `split_first_cond`, `unwrap_cond_leaves`, `collapse_cond_to_unknown`,
+  `Value::same`, `plain_data`, `plain`, and `eval_logical` (`Reaching` dedup).
+- Eliminated `O(F^2)` full-project AST node scans in `class_field_db_written_exact`,
+  `class_field_db_written`, `implementations`, `any_instance`, and
+  `client_subclass_member` by indexing classes once per extraction (`Rc<ClassIndex>`)
+  and sharing immutable `Rc<ClassIndex>` and `Rc<WriteSet>` across `extract_once`
+  fixed-point passes (while keeping `ModuleGraph` rebuilt per pass).
+- Added clean-origin regression and soundness tests in
+  `crates/anabasis/tests/extract_perf.rs`. All 114 corpus projects produce
+  byte-identical IRs with unchanged `everystate` and TLC verdicts.
+
+**Formats**
+
+- No IR (v17), check report (v10), mutate report (v1), SARIF, or baseline format version changed.
+
 ### Model-level state-space reductions (#93)
 
 **Changed**

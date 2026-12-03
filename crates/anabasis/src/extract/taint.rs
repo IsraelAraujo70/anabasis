@@ -13,37 +13,199 @@ use oxc_ast::ast::{
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
 
-use super::value::{ClassRef, Func, FuncKind, Instance, Unresolved, Value};
-use super::{Extractor, Frame};
+use super::value::{ClassRef, CondLeaf, CondObj, Func, FuncKind, Instance, Obj, Unresolved, Value};
+use super::{Extractor, Frame, PinnedRc, TaintEntry};
 use crate::adapter::{CallShape, RawStatement};
 use crate::ir::Uncovered;
 use crate::project::Project;
 
 impl<'p, 'a> Extractor<'p, 'a> {
+    fn with_taint_memo<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        if self.taint_query_depth == 0 {
+            self.taint_min_cycle = usize::MAX;
+            self.taint_min_frame = usize::MAX;
+        }
+        self.taint_query_depth += 1;
+        let out = f(self);
+        self.taint_query_depth -= 1;
+        if self.taint_query_depth == 0 {
+            self.taint_done_false.clear();
+            self.taint_pinned.clear();
+            self.taint_min_cycle = usize::MAX;
+            self.taint_min_frame = usize::MAX;
+        }
+        out
+    }
+
+    fn memo_taint_false(&mut self, tag: u8, ptr: usize, pinned: PinnedRc<'a>) {
+        if self.taint_done_false.insert((tag, ptr)) {
+            self.taint_pinned.push(pinned);
+        }
+    }
+
     pub(crate) fn value_reaches_db(&mut self, v: &Value<'a>) -> bool {
+        self.with_taint_memo(|ex| ex.value_reaches_db_inner(v))
+    }
+
+    fn value_reaches_db_obj(&mut self, o: &Rc<Obj<'a>>) -> bool {
+        let ptr = Rc::as_ptr(o) as usize;
+        if self.taint_done_false.contains(&(3, ptr)) {
+            return false;
+        }
+        let o = o.clone();
+        let base_depth = self.taint_active_depth;
+        let base_frame = self.frames.len();
+        let outer_min = std::mem::replace(&mut self.taint_min_cycle, usize::MAX);
+        let outer_frame = std::mem::replace(&mut self.taint_min_frame, usize::MAX);
+        let found = o.props.iter().any(|(_, v)| self.value_reaches_db_inner(v));
+        let lowest = self.taint_min_cycle;
+        let min_frame = self.taint_min_frame;
+        if !found && lowest >= base_depth && min_frame > base_frame {
+            self.memo_taint_false(3, ptr, PinnedRc::Obj(o));
+        }
+        self.taint_min_cycle = if lowest >= base_depth {
+            outer_min
+        } else {
+            outer_min.min(lowest)
+        };
+        self.taint_min_frame = if min_frame > base_frame {
+            outer_frame
+        } else {
+            outer_frame.min(min_frame)
+        };
+        found
+    }
+
+    fn value_reaches_db_cond_obj(&mut self, c: &Rc<CondObj<'a>>) -> bool {
+        let ptr = Rc::as_ptr(c) as usize;
+        if self.taint_done_false.contains(&(4, ptr)) {
+            return false;
+        }
+        let c = c.clone();
+        let base_depth = self.taint_active_depth;
+        let base_frame = self.frames.len();
+        let outer_min = std::mem::replace(&mut self.taint_min_cycle, usize::MAX);
+        let outer_frame = std::mem::replace(&mut self.taint_min_frame, usize::MAX);
+        let found = match c.as_ref() {
+            CondObj::Leaf(CondLeaf::Obj(o)) => self.value_reaches_db_obj(o),
+            CondObj::Leaf(_) => false,
+            CondObj::Branch {
+                then, otherwise, ..
+            } => self.value_reaches_db_cond_obj(then) || self.value_reaches_db_cond_obj(otherwise),
+        };
+        let lowest = self.taint_min_cycle;
+        let min_frame = self.taint_min_frame;
+        if !found && lowest >= base_depth && min_frame > base_frame {
+            self.memo_taint_false(4, ptr, PinnedRc::CondObj(c));
+        }
+        self.taint_min_cycle = if lowest >= base_depth {
+            outer_min
+        } else {
+            outer_min.min(lowest)
+        };
+        self.taint_min_frame = if min_frame > base_frame {
+            outer_frame
+        } else {
+            outer_frame.min(min_frame)
+        };
+        found
+    }
+
+    fn value_reaches_db_inner(&mut self, v: &Value<'a>) -> bool {
         match v {
             Value::Db(_) | Value::Delegate(..) | Value::DbDynamic(..) | Value::Reaching(_) => true,
             Value::OneOf(alts) => {
+                let ptr = Rc::as_ptr(alts) as usize;
+                if self.taint_done_false.contains(&(0, ptr)) {
+                    return false;
+                }
                 let alts = alts.clone();
-                alts.iter().any(|v| self.value_reaches_db(v))
+                let base_depth = self.taint_active_depth;
+                let base_frame = self.frames.len();
+                let outer_min = std::mem::replace(&mut self.taint_min_cycle, usize::MAX);
+                let outer_frame = std::mem::replace(&mut self.taint_min_frame, usize::MAX);
+                let found = alts.iter().any(|v| self.value_reaches_db_inner(v));
+                let lowest = self.taint_min_cycle;
+                let min_frame = self.taint_min_frame;
+                if !found && lowest >= base_depth && min_frame > base_frame {
+                    self.memo_taint_false(0, ptr, PinnedRc::Values(alts));
+                }
+                self.taint_min_cycle = if lowest >= base_depth {
+                    outer_min
+                } else {
+                    outer_min.min(lowest)
+                };
+                self.taint_min_frame = if min_frame > base_frame {
+                    outer_frame
+                } else {
+                    outer_frame.min(min_frame)
+                };
+                found
             }
             Value::Instance(inst) => {
+                let ptr = Rc::as_ptr(inst) as usize;
+                if self.taint_done_false.contains(&(1, ptr)) {
+                    return false;
+                }
+                let inst = inst.clone();
                 let class = inst.class;
                 let container = inst.container;
+                let base_depth = self.taint_active_depth;
+                let base_frame = self.frames.len();
+                let outer_min = std::mem::replace(&mut self.taint_min_cycle, usize::MAX);
+                let outer_frame = std::mem::replace(&mut self.taint_min_frame, usize::MAX);
                 let fields_reach = match &inst.fields {
-                    Some(fields) => {
-                        let fields: Vec<Value<'a>> = fields.values().cloned().collect();
-                        fields.iter().any(|f| self.value_reaches_db(f))
-                    }
+                    Some(fields) => fields.values().any(|f| self.value_reaches_db_inner(f)),
                     None => false,
                 };
-                fields_reach
+                let found = fields_reach
                     || self.class_field_db_written(class, None, false)
-                    || self.class_reaches_db(class, class, container)
+                    || self.class_reaches_db(class, class, container);
+                let lowest = self.taint_min_cycle;
+                let min_frame = self.taint_min_frame;
+                if !found && lowest >= base_depth && min_frame > base_frame {
+                    self.memo_taint_false(1, ptr, PinnedRc::Instance(inst));
+                }
+                self.taint_min_cycle = if lowest >= base_depth {
+                    outer_min
+                } else {
+                    outer_min.min(lowest)
+                };
+                self.taint_min_frame = if min_frame > base_frame {
+                    outer_frame
+                } else {
+                    outer_frame.min(min_frame)
+                };
+                found
             }
             Value::Func(f) => {
+                let ptr = Rc::as_ptr(f) as usize;
+                if self.taint_done_false.contains(&(2, ptr)) {
+                    return false;
+                }
                 let f = f.clone();
-                f.bound.iter().any(|b| self.value_reaches_db(b)) || self.func_reaches_db(&f)
+                let base_depth = self.taint_active_depth;
+                let base_frame = self.frames.len();
+                let outer_min = std::mem::replace(&mut self.taint_min_cycle, usize::MAX);
+                let outer_frame = std::mem::replace(&mut self.taint_min_frame, usize::MAX);
+                let found = f.bound.iter().any(|b| self.value_reaches_db_inner(b))
+                    || self.func_reaches_db_inner(&f);
+                let lowest = self.taint_min_cycle;
+                let min_frame = self.taint_min_frame;
+                if !found && lowest >= base_depth && min_frame > base_frame {
+                    self.memo_taint_false(2, ptr, PinnedRc::Func(f));
+                }
+                self.taint_min_cycle = if lowest >= base_depth {
+                    outer_min
+                } else {
+                    outer_min.min(lowest)
+                };
+                self.taint_min_frame = if min_frame > base_frame {
+                    outer_frame
+                } else {
+                    outer_frame.min(min_frame)
+                };
+                found
             }
             // Generic mode: its static members, and the instances code may
             // build of it. (The framework adapter's metadata names classes
@@ -69,17 +231,35 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let dep = dep.clone();
                 self.unresolved_reaches_db(&dep)
             }
-            Value::Object(o) => {
-                let o = o.clone();
-                o.props.iter().any(|(_, v)| self.value_reaches_db(v))
-            }
-            Value::CondObj(c) => {
-                let c = c.clone();
-                c.any_obj(&mut |o| o.props.iter().any(|(_, v)| self.value_reaches_db(v)))
-            }
+            Value::Object(o) => self.value_reaches_db_obj(o),
+            Value::CondObj(c) => self.value_reaches_db_cond_obj(c),
             Value::Array(items) => {
+                let ptr = Rc::as_ptr(items) as usize;
+                if self.taint_done_false.contains(&(5, ptr)) {
+                    return false;
+                }
                 let items = items.clone();
-                items.iter().any(|v| self.value_reaches_db(v))
+                let base_depth = self.taint_active_depth;
+                let base_frame = self.frames.len();
+                let outer_min = std::mem::replace(&mut self.taint_min_cycle, usize::MAX);
+                let outer_frame = std::mem::replace(&mut self.taint_min_frame, usize::MAX);
+                let found = items.iter().any(|v| self.value_reaches_db_inner(v));
+                let lowest = self.taint_min_cycle;
+                let min_frame = self.taint_min_frame;
+                if !found && lowest >= base_depth && min_frame > base_frame {
+                    self.memo_taint_false(5, ptr, PinnedRc::Values(items));
+                }
+                self.taint_min_cycle = if lowest >= base_depth {
+                    outer_min
+                } else {
+                    outer_min.min(lowest)
+                };
+                self.taint_min_frame = if min_frame > base_frame {
+                    outer_frame
+                } else {
+                    outer_frame.min(min_frame)
+                };
+                found
             }
             Value::Mutable(id) => self.process_db.containers.contains(id),
             _ => false,
@@ -128,72 +308,74 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     pub(crate) fn implementations(&mut self, dep: &Unresolved) -> Vec<ClassRef<'a>> {
         let mut implementations = Vec::new();
-        for file in 0..self.p.files.len() {
-            let classes: Vec<&'a oxc_ast::ast::Class<'a>> = self.p.files[file]
-                .semantic
-                .nodes()
-                .iter()
-                .filter_map(|n| match n.kind() {
-                    oxc_ast::AstKind::Class(c) => Some(c),
-                    _ => None,
-                })
-                .collect();
-            for class in classes {
-                let implements = class.implements.iter().any(|i| match &i.expression {
-                    TSTypeName::IdentifierReference(id) => {
-                        self.declaration(file, id) == Some((dep.file, dep.symbol))
-                    }
-                    _ => false,
-                });
-                let extends = match class.heritage.as_ref().map(|h| &h.expression) {
-                    Some(Expression::Identifier(id)) => {
-                        self.declaration(file, id) == Some((dep.file, dep.symbol))
-                    }
-                    _ => false,
-                };
-                if implements || extends {
-                    implementations.push(ClassRef { file, class });
+        for i in 0..self.classes.all.len() {
+            let cref = self.classes.all[i];
+            let file = cref.file;
+            let class = cref.class;
+            let implements = class.implements.iter().any(|i| match &i.expression {
+                TSTypeName::IdentifierReference(id) => {
+                    self.declaration(file, id) == Some((dep.file, dep.symbol))
                 }
+                _ => false,
+            });
+            let extends = match class.heritage.as_ref().map(|h| &h.expression) {
+                Some(Expression::Identifier(id)) => {
+                    self.declaration(file, id) == Some((dep.file, dep.symbol))
+                }
+                _ => false,
+            };
+            if implements || extends {
+                implementations.push(cref);
             }
         }
         implementations
     }
 
     pub(crate) fn expr_reaches_db(&mut self, e: &'a Expression<'a>, mark: bool) -> bool {
-        let mut scan = Scan {
-            ex: self,
-            found: false,
-            mark,
-            skip_functions: false,
-        };
-        scan.visit_expression(e);
-        scan.found
+        self.with_taint_memo(|ex| {
+            let mut scan = Scan {
+                ex,
+                found: false,
+                mark,
+                skip_functions: false,
+            };
+            scan.visit_expression(e);
+            scan.found
+        })
     }
 
     pub(crate) fn stmt_reaches_db(&mut self, stmt: &'a Statement<'a>, mark: bool) -> bool {
-        let mut scan = Scan {
-            ex: self,
-            found: false,
-            mark,
-            skip_functions: false,
-        };
-        scan.visit_statement(stmt);
-        scan.found
+        self.with_taint_memo(|ex| {
+            let mut scan = Scan {
+                ex,
+                found: false,
+                mark,
+                skip_functions: false,
+            };
+            scan.visit_statement(stmt);
+            scan.found
+        })
     }
 
     /// Counts the database calls inside `e` as reached: they sit behind a
     /// `havoc` now.
     pub(crate) fn mark_sites(&mut self, e: &'a Expression<'a>) {
-        let mut scan = Scan {
-            ex: self,
-            found: false,
-            mark: true,
-            skip_functions: false,
-        };
-        scan.visit_expression(e);
+        self.with_taint_memo(|ex| {
+            let mut scan = Scan {
+                ex,
+                found: false,
+                mark: true,
+                skip_functions: false,
+            };
+            scan.visit_expression(e);
+        });
     }
 
     pub(crate) fn func_reaches_db(&mut self, f: &Rc<Func<'a>>) -> bool {
+        self.with_taint_memo(|ex| ex.func_reaches_db_inner(f))
+    }
+
+    fn func_reaches_db_inner(&mut self, f: &Rc<Func<'a>>) -> bool {
         // A function a promise counts the calls of changes model state (a
         // count) as much as a query does: where the extractor loses it (a
         // callback it cannot follow, a recursion), the count is havoc.
@@ -217,29 +399,69 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if cacheable {
             let key = (f.key(), this);
             match self.fn_taint.get(&key) {
-                Some(Some(done)) => return *done,
-                Some(None) => return false,
+                Some(TaintEntry::Done(done)) => return *done,
+                Some(TaintEntry::Active(d)) => {
+                    self.taint_min_cycle = self.taint_min_cycle.min(*d);
+                    return false;
+                }
                 None => {}
             }
-            self.fn_taint.insert(key, None);
+            let d = self.taint_active_depth;
+            self.taint_active_depth += 1;
+            self.fn_taint.insert(key, TaintEntry::Active(d));
+            let outer_min = std::mem::replace(&mut self.taint_min_cycle, usize::MAX);
             let found = self.scan_func(f, false);
-            self.fn_taint.insert(key, Some(found));
+            let lowest = self.taint_min_cycle;
+            self.taint_active_depth -= 1;
+            self.fn_taint.insert(key, TaintEntry::Done(found));
+            self.taint_min_cycle = if lowest >= d {
+                outer_min
+            } else {
+                outer_min.min(lowest)
+            };
             return found;
         }
         // Non-cacheable closures/instances: track active `Rc<Func>` pointers
         // independently of `fn_taint` so distinct `env`s or `fields` of the
-        // same AST node never collide, and return `true` past depth 32.
+        // same AST node never collide, memoize non-cyclic `false` results for
+        // the current taint query, and return `true` past depth 32.
         if self.taint_depth > 32 {
             return true;
         }
         let ptr = Rc::as_ptr(f) as usize;
-        if !self.active_taint_funcs.insert(ptr) {
+        if self.taint_done_false.contains(&(6, ptr)) {
             return false;
         }
+        if let Some(&d) = self.active_taint_funcs.get(&ptr) {
+            self.taint_min_cycle = self.taint_min_cycle.min(d);
+            return false;
+        }
+        let d = self.taint_active_depth;
+        let base_frame = self.frames.len();
+        self.taint_active_depth += 1;
+        self.active_taint_funcs.insert(ptr, d);
         self.taint_depth += 1;
+        let outer_min = std::mem::replace(&mut self.taint_min_cycle, usize::MAX);
+        let outer_frame = std::mem::replace(&mut self.taint_min_frame, usize::MAX);
         let found = self.scan_func(f, false);
+        let lowest = self.taint_min_cycle;
+        let min_frame = self.taint_min_frame;
         self.taint_depth -= 1;
         self.active_taint_funcs.remove(&ptr);
+        self.taint_active_depth -= 1;
+        if !found && lowest >= d && min_frame > base_frame {
+            self.memo_taint_false(6, ptr, PinnedRc::Func(f.clone()));
+        }
+        self.taint_min_cycle = if lowest >= d {
+            outer_min
+        } else {
+            outer_min.min(lowest)
+        };
+        self.taint_min_frame = if min_frame > base_frame {
+            outer_frame
+        } else {
+            outer_frame.min(min_frame)
+        };
         found
     }
 
@@ -255,92 +477,146 @@ impl<'p, 'a> Extractor<'p, 'a> {
         mark: bool,
         locals: HashMap<oxc_semantic::SymbolId, Value<'a>>,
     ) -> bool {
-        self.frames.push(Frame {
-            file: f.file,
-            locals,
-            env: f.env.clone(),
-            this: f.this.clone(),
-            via: Rc::new(Vec::new()),
-            exit: 0,
-            returns: Vec::new(),
-            func: f.key(),
-            breakables: Vec::new(),
-            home: f.home,
-        });
-        let mut scan = Scan {
-            ex: self,
-            found: false,
-            mark,
-            skip_functions: false,
-        };
-        match f.kind {
-            FuncKind::Function(func) => {
-                scan_param_defaults(&mut scan, &func.params);
-                if let Some(body) = &func.body {
-                    scan.visit_function_body(body);
-                }
-            }
-            FuncKind::Arrow(arrow) => {
-                scan_param_defaults(&mut scan, &arrow.params);
-                match &arrow.body {
-                    oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
-                        scan.visit_function_body(body)
+        self.with_taint_memo(|ex| {
+            ex.frames.push(Frame {
+                file: f.file,
+                locals,
+                env: f.env.clone(),
+                this: f.this.clone(),
+                via: Rc::new(Vec::new()),
+                exit: 0,
+                returns: Vec::new(),
+                func: f.key(),
+                breakables: Vec::new(),
+                home: f.home,
+            });
+            let mut scan = Scan {
+                ex,
+                found: false,
+                mark,
+                skip_functions: false,
+            };
+            match f.kind {
+                FuncKind::Function(func) => {
+                    scan_param_defaults(&mut scan, &func.params);
+                    if let Some(body) = &func.body {
+                        scan.visit_function_body(body);
                     }
-                    other => {
-                        if let Some(e) = other.as_expression() {
-                            scan.visit_expression(e);
+                }
+                FuncKind::Arrow(arrow) => {
+                    scan_param_defaults(&mut scan, &arrow.params);
+                    match &arrow.body {
+                        oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
+                            scan.visit_function_body(body)
+                        }
+                        other => {
+                            if let Some(e) = other.as_expression() {
+                                scan.visit_expression(e);
+                            }
                         }
                     }
                 }
             }
-        }
-        let found = scan.found;
-        self.frames.pop();
-        found
+            let found = scan.found;
+            ex.frames.pop();
+            found
+        })
     }
 
     /// Counts the database calls of every function inside `v` as reached.
     pub(crate) fn mark_value_sites(&mut self, v: &Value<'a>) {
+        let mut visited = HashSet::new();
+        self.mark_value_sites_inner(v, &mut visited);
+    }
+
+    fn mark_cond_obj_sites(&mut self, c: &Rc<CondObj<'a>>, visited: &mut HashSet<(u8, usize)>) {
+        if !visited.insert((1, Rc::as_ptr(c) as usize)) {
+            return;
+        }
+        match c.as_ref() {
+            CondObj::Leaf(CondLeaf::Obj(o)) => {
+                if visited.insert((0, Rc::as_ptr(o) as usize)) {
+                    let o = o.clone();
+                    for (_, v) in &o.props {
+                        self.mark_value_sites_inner(v, visited);
+                    }
+                }
+            }
+            CondObj::Leaf(_) => {}
+            CondObj::Branch {
+                then, otherwise, ..
+            } => {
+                self.mark_cond_obj_sites(then, visited);
+                self.mark_cond_obj_sites(otherwise, visited);
+            }
+        }
+    }
+
+    fn mark_value_sites_inner(&mut self, v: &Value<'a>, visited: &mut HashSet<(u8, usize)>) {
         match v {
             Value::Func(f) => {
+                let ptr = Rc::as_ptr(f) as usize;
+                if !visited.insert((6, ptr)) {
+                    return;
+                }
                 let f = f.clone();
                 self.mark_func(&f);
-                if self
-                    .process_db
-                    .marked_func_ptrs
-                    .insert(Rc::as_ptr(&f) as usize)
-                {
+                if self.process_db.marked_func_ptrs.insert(ptr) {
+                    self.process_db.marked_funcs_pinned.push(f.clone());
                     for b in &f.bound {
-                        self.mark_value_sites(b);
+                        self.mark_value_sites_inner(b, visited);
                     }
                     if let Some(env) = &f.env {
                         for v in env.values() {
-                            self.mark_value_sites(v);
+                            self.mark_value_sites_inner(v, visited);
                         }
                     }
                 }
             }
             Value::Object(o) => {
+                if !visited.insert((0, Rc::as_ptr(o) as usize)) {
+                    return;
+                }
                 let o = o.clone();
-                o.props.iter().for_each(|(_, v)| self.mark_value_sites(v));
+                o.props
+                    .iter()
+                    .for_each(|(_, v)| self.mark_value_sites_inner(v, visited));
             }
             Value::CondObj(c) => {
                 let c = c.clone();
-                let mut objs = Vec::new();
-                c.visit_leaves(&mut |leaf| {
-                    if let super::value::CondLeaf::Obj(o) = leaf {
-                        objs.push(o.clone());
-                    }
-                });
-                for o in objs {
-                    o.props.iter().for_each(|(_, v)| self.mark_value_sites(v));
-                }
+                self.mark_cond_obj_sites(&c, visited);
             }
-            Value::Array(items) | Value::Reaching(items) | Value::OneOf(items) => {
+            Value::Array(items) => {
+                if !visited.insert((2, Rc::as_ptr(items) as usize)) {
+                    return;
+                }
                 let items = items.clone();
-                items.iter().for_each(|v| self.mark_value_sites(v));
+                items
+                    .iter()
+                    .for_each(|v| self.mark_value_sites_inner(v, visited));
+            }
+            Value::Reaching(items) => {
+                if !visited.insert((3, Rc::as_ptr(items) as usize)) {
+                    return;
+                }
+                let items = items.clone();
+                items
+                    .iter()
+                    .for_each(|v| self.mark_value_sites_inner(v, visited));
+            }
+            Value::OneOf(items) => {
+                if !visited.insert((4, Rc::as_ptr(items) as usize)) {
+                    return;
+                }
+                let items = items.clone();
+                items
+                    .iter()
+                    .for_each(|v| self.mark_value_sites_inner(v, visited));
             }
             Value::Unresolved(dep) => {
+                if !visited.insert((5, Rc::as_ptr(dep) as usize)) {
+                    return;
+                }
                 let dep = dep.clone();
                 self.mark_implementations(&dep);
             }
@@ -349,7 +625,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     && let Some(vals) = self.process_db.container_sites.get(id).cloned()
                 {
                     for val in vals {
-                        self.mark_value_sites(&val);
+                        self.mark_value_sites_inner(&val, visited);
                     }
                 }
             }
@@ -387,13 +663,28 @@ impl<'p, 'a> Extractor<'p, 'a> {
         into: ClassRef<'a>,
         container: bool,
     ) -> bool {
+        self.with_taint_memo(|ex| ex.class_reaches_db_inner(class, into, container))
+    }
+
+    fn class_reaches_db_inner(
+        &mut self,
+        class: ClassRef<'a>,
+        into: ClassRef<'a>,
+        container: bool,
+    ) -> bool {
         let key = (class.key(), into.key() * 2 + usize::from(container));
         match self.class_taint.get(&key) {
-            Some(Some(done)) => return *done,
-            Some(None) => return false,
+            Some(TaintEntry::Done(done)) => return *done,
+            Some(TaintEntry::Active(d)) => {
+                self.taint_min_cycle = self.taint_min_cycle.min(*d);
+                return false;
+            }
             None => {}
         }
-        self.class_taint.insert(key, None);
+        let d = self.taint_active_depth;
+        self.taint_active_depth += 1;
+        self.class_taint.insert(key, TaintEntry::Active(d));
+        let outer_min = std::mem::replace(&mut self.taint_min_cycle, usize::MAX);
         let counted = class.class.body.body.iter().any(|e| match e {
             oxc_ast::ast::ClassElement::MethodDefinition(m) => self
                 .counted_calls(std::ptr::from_ref(&*m.value) as usize)
@@ -401,7 +692,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
             _ => false,
         });
         let found = counted || self.scan_class(class, into, container);
-        self.class_taint.insert(key, Some(found));
+        let lowest = self.taint_min_cycle;
+        self.taint_active_depth -= 1;
+        self.class_taint.insert(key, TaintEntry::Done(found));
+        self.taint_min_cycle = if lowest >= d {
+            outer_min
+        } else {
+            outer_min.min(lowest)
+        };
         found
     }
 
@@ -521,34 +819,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
             fields: None,
             container: true,
         }))];
-        for file in 0..self.p.files.len() {
-            let classes: Vec<&'a oxc_ast::ast::Class<'a>> = self.p.files[file]
-                .semantic
-                .nodes()
-                .iter()
-                .filter_map(|n| match n.kind() {
-                    oxc_ast::AstKind::Class(c) => Some(c),
-                    _ => None,
-                })
-                .collect();
-            for c in classes {
-                let cref = ClassRef { file, class: c };
-                let mut parent = self.super_class(cref);
-                let mut depth = 0;
-                while let Some(p) = parent
-                    && depth < 32
-                {
-                    if p.key() == class.key() {
-                        out.push(Value::Instance(Rc::new(Instance {
-                            class: cref,
-                            fields: None,
-                            container: true,
-                        })));
-                        break;
-                    }
-                    parent = self.super_class(p);
-                    depth += 1;
+        for i in 0..self.classes.all.len() {
+            let cref = self.classes.all[i];
+            let mut parent = self.super_class(cref);
+            let mut depth = 0;
+            while let Some(p) = parent
+                && depth < 32
+            {
+                if p.key() == class.key() {
+                    out.push(Value::Instance(Rc::new(Instance {
+                        class: cref,
+                        fields: None,
+                        container: true,
+                    })));
+                    break;
                 }
+                parent = self.super_class(p);
+                depth += 1;
             }
         }
         match out.len() {
@@ -563,17 +850,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     ) {
         let lifecycle = self.framework.lifecycle_hooks();
         for file in 0..self.p.files.len() {
-            let classes: Vec<&'a oxc_ast::ast::Class<'a>> = self.p.files[file]
-                .semantic
-                .nodes()
-                .iter()
-                .filter_map(|n| match n.kind() {
-                    oxc_ast::AstKind::Class(c) => Some(c),
-                    _ => None,
-                })
-                .collect();
-            for class in classes {
-                let cref = ClassRef { file, class };
+            for ci in 0..self.classes.by_file[file].len() {
+                let cref = self.classes.by_file[file][ci];
+                let class = cref.class;
                 for element in &class.body.body {
                     // A decorated field holding a function (`@OnEvent(...) handle = async () => ...`).
                     if let ClassElement::PropertyDefinition(prop) = element

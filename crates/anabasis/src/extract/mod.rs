@@ -41,7 +41,58 @@ use crate::ir::{self, Ir, Loc, Trigger, Uncovered};
 use crate::project::{FileId, ImportName, Project};
 use crate::promises::{ArgPath, CallsDecl, Cut, CutTarget, DeliveryDecl, Link, Promises};
 use ops::{BindId, ExitId, IOp, Name, Site};
-use value::{ClassRef, Func, FuncKind, Handle, Instance, Value};
+use value::{ClassRef, CondObj, Func, FuncKind, Handle, Instance, Obj, Value};
+
+/// Pre-indexed project classes, built once per `extract` call so hot member
+/// and taint queries avoid scanning every AST node across every file.
+pub(crate) struct ClassIndex<'a> {
+    pub all: Vec<ClassRef<'a>>,
+    pub by_key: HashMap<usize, ClassRef<'a>>,
+    pub by_file: Vec<Vec<ClassRef<'a>>>,
+}
+
+impl<'a> ClassIndex<'a> {
+    pub(crate) fn of(p: &Project<'a>) -> Self {
+        let mut all = Vec::new();
+        let mut by_key = HashMap::new();
+        let mut by_file = Vec::with_capacity(p.files.len());
+        for (file, source) in p.files.iter().enumerate() {
+            let mut file_classes = Vec::new();
+            for node in source.semantic.nodes().iter() {
+                if let oxc_ast::AstKind::Class(class) = node.kind() {
+                    let cref = ClassRef { file, class };
+                    by_key.insert(cref.key(), cref);
+                    all.push(cref);
+                    file_classes.push(cref);
+                }
+            }
+            by_file.push(file_classes);
+        }
+        Self {
+            all,
+            by_key,
+            by_file,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TaintEntry {
+    Active(usize),
+    Done(bool),
+}
+
+/// Strong `Rc` references kept alive for the duration of one top-level taint
+/// query so no address stored in `taint_done_false` can be freed and reused
+/// (preventing ABA pointer-reuse collisions).
+#[allow(dead_code)]
+pub(crate) enum PinnedRc<'a> {
+    Values(Rc<Vec<Value<'a>>>),
+    Obj(Rc<Obj<'a>>),
+    CondObj(Rc<CondObj<'a>>),
+    Instance(Rc<Instance<'a>>),
+    Func(Rc<Func<'a>>),
+}
 
 /// An entity: a model whose `status` field is typed by an enum, or one a
 /// user promise names.
@@ -167,16 +218,27 @@ pub(crate) struct Extractor<'p, 'a> {
     pub callees: callees::Callees,
     module_values: HashMap<(FileId, SymbolId), Value<'a>>,
     module_pending: HashSet<(FileId, SymbolId)>,
-    fn_taint: HashMap<(usize, usize), Option<bool>>,
-    active_taint_funcs: HashSet<usize>,
+    fn_taint: HashMap<(usize, usize), TaintEntry>,
+    active_taint_funcs: HashMap<usize, usize>,
     taint_depth: u32,
-    class_taint: HashMap<(usize, usize), Option<bool>>,
+    taint_query_depth: u32,
+    taint_active_depth: usize,
+    taint_min_cycle: usize,
+    /// 1-based lowest `self.frames` index read during a taint query (`0` =
+    /// lookup missed a non-root local; `idx + 1` = read `frames[idx]`;
+    /// `usize::MAX` = no frame dependency).
+    taint_min_frame: usize,
+    taint_done_false: HashSet<(u8, usize)>,
+    taint_pinned: Vec<PinnedRc<'a>>,
+    class_taint: HashMap<(usize, usize), TaintEntry>,
     /// Functions whose database calls were already counted as reached.
     marked: HashSet<usize>,
     /// The framework layer: entry points and dependency injection.
     pub(crate) framework: Framework,
-    /// Properties written in memory anywhere in the project.
-    pub writes: writes::WriteSet<'a>,
+    /// Properties written in memory anywhere in the project (shared across fixpoint passes).
+    pub writes: Rc<writes::WriteSet<'a>>,
+    /// Pre-indexed classes across the project (shared across fixpoint passes).
+    pub classes: Rc<ClassIndex<'a>>,
     /// Values of reads and inputs handed to code the extractor cannot
     /// follow, which may have changed what they hold: names below them are
     /// unknown. Handing out `event.id` changes nothing above it (`event.type`
@@ -321,6 +383,9 @@ pub(crate) struct ProcessDbState<'a> {
     pub mutable_props: HashMap<u32, Vec<Option<String>>>,
     pub marked_containers: HashSet<u32>,
     pub marked_func_ptrs: HashSet<usize>,
+    /// Keeps marked `Rc<Func>` allocations alive until `process_db` resets so
+    /// raw pointers in `marked_func_ptrs` cannot suffer ABA reuse.
+    pub marked_funcs_pinned: Vec<Rc<Func<'a>>>,
     pub assigned_locals: HashMap<(FileId, SymbolId), Vec<Value<'a>>>,
     pub written_props: HashSet<String>,
     pub written_any_prop: bool,
@@ -388,11 +453,14 @@ pub fn extract(
     // changing what it names tests, decides that write: it is tracked too,
     // and so are the writes of it, until the set closes (backward slicing).
     // Extraction is cheap, so it runs again with the wider set.
+    let writes = Rc::new(writes::WriteSet::of(project));
+    let classes = Rc::new(ClassIndex::of(project));
     let mut extra: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut shared = SharedDbState::default();
     loop {
-        let (ir, wanted, next_shared, counts) =
-            extract_once(project, promises, &extra, &shared, framework)?;
+        let (ir, wanted, next_shared, counts) = extract_once(
+            project, promises, &extra, &shared, framework, &writes, &classes,
+        )?;
         let mut grew = false;
         for (entity, fields) in wanted {
             let set = extra.entry(entity).or_default();
@@ -412,14 +480,24 @@ pub fn extract(
 
 type Wanted = BTreeMap<String, BTreeSet<String>>;
 
-fn extract_once(
-    project: &Project<'_>,
+fn extract_once<'a>(
+    project: &Project<'a>,
     promises: &Promises,
     extra: &Wanted,
     shared: &SharedDbState,
     framework: Framework,
+    writes: &Rc<writes::WriteSet<'a>>,
+    classes: &Rc<ClassIndex<'a>>,
 ) -> Result<(Ir, Wanted, SharedDbState, CallCounts), miette::Report> {
-    let mut ex = Extractor::new(project, promises, extra, shared, framework);
+    let mut ex = Extractor::new(
+        project,
+        promises,
+        extra,
+        shared,
+        framework,
+        writes.clone(),
+        classes.clone(),
+    );
     ex.resolve_cuts(&promises.cuts)?;
     ex.resolve_links(promises)?;
     let mut processes = Vec::new();
@@ -566,6 +644,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         extra: &Wanted,
         shared: &SharedDbState,
         framework: Framework,
+        writes: Rc<writes::WriteSet<'a>>,
+        classes: Rc<ClassIndex<'a>>,
     ) -> Self {
         let mut ents = Vec::new();
         let mut model_entity = vec![None; p.schema.models.len()];
@@ -789,12 +869,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
             module_values: HashMap::new(),
             module_pending: HashSet::new(),
             fn_taint: HashMap::new(),
-            active_taint_funcs: HashSet::new(),
+            active_taint_funcs: HashMap::new(),
             taint_depth: 0,
+            taint_query_depth: 0,
+            taint_active_depth: 0,
+            taint_min_cycle: usize::MAX,
+            taint_min_frame: usize::MAX,
+            taint_done_false: HashSet::new(),
+            taint_pinned: Vec::new(),
             class_taint: HashMap::new(),
             marked: HashSet::new(),
             framework,
-            writes: writes::WriteSet::of(p),
+            writes,
+            classes,
             dirty: HashSet::new(),
             pure: 0,
             track_nums,
