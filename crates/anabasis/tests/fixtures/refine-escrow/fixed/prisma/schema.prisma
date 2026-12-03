@@ -1,0 +1,16 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum EscrowStatus {
+  OPEN
+  FUNDED
+  RELEASED
+  REFUNDED
+}
+
+model Escrow {
+  id     String       @id @default(uuid())
+  status EscrowStatus @default(OPEN)
+}

@@ -277,11 +277,11 @@ in the spec.
   spellings (also covering Prisma's `updateManyAndReturn`, `$queryRawUnsafe`,
   and `$executeRawUnsafe` while keeping SQL/Postgres lock syntax separate
   and preserving exact corpus twin parity).
-- Left open ([#165][#165]): scoring a hand-written `.tla` spec, which
-  needs the extracted model checked against it ([#25][#25]); lowering a
-  transaction's isolation level (deferred until the extractor distinguishes
-  stronger levels present in the corpus); and a verdict for a mutant whose
-  lock is merely outside a transaction ([#164][#164]).
+- Left open ([#165][#165]): scoring a hand-written `.tla` spec (now unblocked by
+  [#25][#25]'s `check::refine::{slices, RefinementSlice, check_slice}` API);
+  lowering a transaction's isolation level (deferred until the extractor
+  distinguishes stronger levels present in the corpus); and a verdict for a
+  mutant whose lock is merely outside a transaction ([#164][#164]).
 - Found by its first run on the corpus, and fixed since: `check` passed a
   write skew when the row that serializes it was touched outside a
   transaction ([#162][#162]), and failed on a mutant of a buggy twin
@@ -418,9 +418,16 @@ Calls resolved through dependency injection, function values, and callbacks
   callbacks, mutated containers, spread-tail `.call`/`.apply`, and choices
   over 8 targets stay `havoc` + `uncovered`.
 
-The [Later][m5] milestone holds what needs its own plan first: refinement
-against a small spec of intent ([#25][#25]), MySQL semantics ([#31][#31]),
-and liveness promises that credit repairs ([#86][#86],
+- **Refinement against a small spec of intent** ([#25][#25],
+  [refinement.md](refinement.md)): `[[refinements]]` in `anabasis.toml` maps an
+  extracted entity model to a hand-written `.tla` spec via `INSTANCE ... WITH`,
+  checks `Init => Abs!Init`, `[][Abs!Next]_absVars`, and named
+  invariants/properties with `everystate` == TLC parity, reports structured
+  results in `check` v11 / SARIF, and exposes `check::refine::slices` so
+  `anabasis mutate` (#165) can score hand-written `.tla` specs next.
+
+The [Later][m5] milestone holds what needs its own plan first: MySQL semantics
+([#31][#31]), and liveness promises that credit repairs ([#86][#86],
 [why](model.md#promises-about-what-happens-later)).
 
 ## No per-framework adapters

@@ -77,7 +77,7 @@ impl fmt::Display for Verdict {
 
 /// The version of the JSON report (`check --format json`), in its `check`
 /// field. `docs/formats.md` says when it goes up.
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -88,6 +88,9 @@ pub struct Report {
     /// User promises, in the promises file's order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub promises: Vec<UserReport>,
+    /// Hand-written TLA+ refinement checks, in `anabasis.toml` order (#25).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refinements: Vec<RefinementReport>,
     /// Slices ([`super::Slice::key`]) not checked because nothing they
     /// depend on changed since `since` (`check --changed`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -188,15 +191,23 @@ impl Report {
                 .promises
                 .iter()
                 .any(|p| bare(p.verdict, p.findings.len()))
+            || self
+                .refinements
+                .iter()
+                .any(|r| r.verdict == Verdict::Violated)
     }
 
-    /// Whether the budget stopped the model of any entity or user promise.
+    /// Whether the budget stopped the model of any entity, user promise, or refinement.
     pub fn too_large(&self) -> bool {
         self.entities
             .iter()
             .flat_map(|e| &e.promises)
             .any(|p| p.verdict == Verdict::TooLarge)
             || self.promises.iter().any(|p| p.verdict == Verdict::TooLarge)
+            || self
+                .refinements
+                .iter()
+                .any(|r| r.verdict == Verdict::TooLarge)
     }
 
     /// The exit code of `check`: 1 when it [fails](Report::failed), else
@@ -212,13 +223,17 @@ impl Report {
         }
     }
 
-    /// Whether any promise is violated on any entity, or any user promise.
+    /// Whether any promise or refinement is violated on any entity.
     pub fn violated(&self) -> bool {
         self.entities
             .iter()
             .flat_map(|e| &e.promises)
             .any(|p| p.verdict == Verdict::Violated)
             || self.promises.iter().any(|p| p.verdict == Verdict::Violated)
+            || self
+                .refinements
+                .iter()
+                .any(|r| r.verdict == Verdict::Violated)
     }
 
     /// The verdict of `promise` over the whole project: violated on any
@@ -518,6 +533,130 @@ pub fn over_budget_entity(report: &mut EntityReport, over: Over, found: usize) {
         p.findings.clear();
     }
     report.notes.push(over_note(over, found));
+}
+
+/// What `check` says about one hand-written TLA+ refinement spec (#25).
+#[derive(Debug, Clone, Serialize)]
+pub struct RefinementReport {
+    /// Configured refinement name (`[[refinements]] name`).
+    pub name: String,
+    /// Relative path to the hand-written `.tla` file.
+    pub spec: String,
+    /// TLA+ module name declared in `spec`.
+    pub module: String,
+    /// Entity checked against the spec.
+    pub entity: String,
+    pub verdict: Verdict,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<RefinementFinding>,
+    pub slice: SliceSize,
+    pub instances: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub values: Option<(i64, i64)>,
+    pub states: u64,
+    pub runs: usize,
+    pub seconds: f64,
+    pub notes: Vec<String>,
+    pub growth: Growth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ScopeReport>,
+}
+
+/// Which obligation of a hand-written refinement spec failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RefinementViolationKind {
+    /// Concrete initial state did not satisfy the abstract `Init`.
+    Init,
+    /// Concrete transition did not satisfy `[][Abs!Next]_absVars`.
+    Step,
+    /// Reachable concrete state violated a named abstract invariant.
+    Invariant,
+    /// Concrete behavior violated a named temporal property or `spec_op`.
+    Property,
+}
+
+impl fmt::Display for RefinementViolationKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            RefinementViolationKind::Init => "init",
+            RefinementViolationKind::Step => "step",
+            RefinementViolationKind::Invariant => "invariant",
+            RefinementViolationKind::Property => "property",
+        })
+    }
+}
+
+/// One counterexample violating a hand-written TLA+ refinement spec.
+#[derive(Debug, Clone, Serialize)]
+pub struct RefinementFinding {
+    pub kind: RefinementViolationKind,
+    pub property: String,
+    pub at: Loc,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+    pub trace: Vec<Step>,
+}
+
+/// [`over_budget_promise`] for a hand-written refinement spec.
+pub fn over_budget_refinement(report: &mut RefinementReport, over: Over) {
+    report.verdict = Verdict::TooLarge;
+    report.findings.clear();
+    report.notes.push(over_note(over, 0));
+}
+
+pub(crate) fn slice_size_of(model: &Model) -> SliceSize {
+    let mut by_process: Vec<(String, usize)> = model
+        .procs
+        .iter()
+        .map(|p| (p.id.clone(), statements(p)))
+        .collect();
+    by_process.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    SliceSize {
+        processes: model.procs.len(),
+        statements: by_process.iter().map(|(_, n)| n).sum(),
+        by_process,
+        left_out: 0,
+    }
+}
+
+pub(crate) fn model_caveat_notes(model: &Model) -> Vec<String> {
+    let mut notes = collapsed_note(model);
+    if !model.starts_absent {
+        notes.push(format!(
+            "nothing in the code creates {}: the row may start in any state",
+            model.entity
+        ));
+    }
+    if model.scale > 0 {
+        let (lo, hi) = model.values;
+        notes.push(format!(
+            "values count units of {} (the range {lo}..{hi} is {}..{}), and may be NaN: a value with more places is not followed (the database rounds an input to the places its column keeps, while a test in the code sees it unrounded; a column that keeps more than {} places is counted in this unit)",
+            decimal(model.step, model.scale),
+            decimal(lo * model.step, model.scale),
+            decimal(hi * model.step, model.scale),
+            crate::ir::MAX_UNIT_SCALE,
+        ));
+    }
+    if !model.off_grid.is_empty() {
+        notes.push(format!(
+            "the code uses {}, which is not a whole number of the model's units: tests on it go both ways and values made from it are any value",
+            model.off_grid.join(", ")
+        ));
+    }
+    if !model.beyond.is_empty() {
+        let (lo, hi) = model.values;
+        notes.push(format!(
+            "the code compares with {}, which the range {lo}..{hi} does not cover with a value on each side: a test against it may never go both ways; widen `[check] values` in anabasis.toml to cover it",
+            model
+                .beyond
+                .iter()
+                .map(|n| decimal(n * model.step, model.scale))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    notes
 }
 
 /// [`over_budget_entity`] for a user promise.
@@ -1899,6 +2038,59 @@ pub fn render(report: &Report) -> String {
         }
         out.push('\n');
     }
+    for r in &report.refinements {
+        let slice: Vec<String> = r
+            .slice
+            .by_process
+            .iter()
+            .map(|(id, n)| format!("{id} {n}"))
+            .collect();
+        let vals = r
+            .values
+            .map(|(lo, hi)| format!(", values {lo}..{hi}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "refinement {} on {} ({}; {} concurrent runs each{vals}; {} states, {}, {:.1} s)",
+            r.name,
+            r.entity,
+            r.spec,
+            r.instances,
+            r.states,
+            checker_runs(r.runs, &report.checker),
+            r.seconds
+        );
+        let _ = writeln!(
+            out,
+            "  slice: {} processes, {} statements ({}); {} processes left out",
+            r.slice.processes,
+            r.slice.statements,
+            slice.join(", "),
+            r.slice.left_out
+        );
+        let _ = writeln!(out, "{}", growth_line(&r.growth, r.instances));
+        scope_lines(&mut out, r.scope.as_ref());
+        for note in &r.notes {
+            let _ = writeln!(out, "  note: {note}");
+        }
+        let _ = writeln!(out, "  {}", r.verdict);
+        for f in &r.findings {
+            let _ = writeln!(out, "    {}  {} {} violated", f.at, f.kind, f.property);
+            let _ = writeln!(out, "      how it happens:");
+            for (i, s) in f.trace.iter().enumerate() {
+                let who = if s.run == 0 {
+                    s.process.clone()
+                } else {
+                    format!("{} #{}", s.process, s.run)
+                };
+                let _ = writeln!(out, "        {:>2}. {who}: {}", i + 1, s.what);
+                if s.run != 0 {
+                    let _ = writeln!(out, "            at {}", s.at);
+                }
+            }
+        }
+        out.push('\n');
+    }
     for e in &report.entities {
         let _ = writeln!(
             out,
@@ -1993,6 +2185,7 @@ pub fn render(report: &Report) -> String {
     }
     if report.entities.is_empty()
         && report.promises.is_empty()
+        && report.refinements.is_empty()
         && report.unchanged.is_empty()
         && report.not_selected.is_empty()
     {
@@ -2273,6 +2466,7 @@ mod tests {
             checker: "everystate".into(),
             entities: Vec::new(),
             promises: Vec::new(),
+            refinements: Vec::new(),
             unchanged: Vec::new(),
             not_selected: Vec::new(),
             since: None,

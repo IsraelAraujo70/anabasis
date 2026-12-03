@@ -264,7 +264,7 @@ fn built_in_havoc_group_lists_every_place_once_without_duplicates() {
 
     // Check JSON shape: `kind: "havoc"`, `via` skipped when empty, `baseline` skipped when unset.
     let json = serde_json::to_value(&report).expect("serializes");
-    assert_eq!(json["check"], 10);
+    assert_eq!(json["check"], anabasis::check::report::VERSION);
     let term = json["entities"][0]["promises"]
         .as_array()
         .expect("promises")

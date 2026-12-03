@@ -23,6 +23,93 @@ pub struct Config {
     /// Options for `anabasis mutate`.
     #[serde(default)]
     pub mutate: MutateConfig,
+    /// Hand-written TLA+ specifications that extracted entity models must
+    /// refine (`docs/refinement.md`, #25).
+    #[serde(default)]
+    pub refinements: Vec<RefinementConfig>,
+}
+
+/// One `[[refinements]]` entry in `anabasis.toml` linking an extracted entity
+/// model to a hand-written `.tla` specification of intent (#25).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefinementConfig {
+    /// Unique name for this refinement check.
+    pub name: String,
+    /// Path to the hand-written `.tla` specification, relative to the project root.
+    pub spec: String,
+    /// Entity (Prisma model name) to extract and check against `spec`.
+    #[serde(default)]
+    pub entity: Option<String>,
+    /// Alternative list spelling (`entities = ["Order"]`). Must name exactly
+    /// one entity; multi-entity joint concrete models are not yet supported.
+    #[serde(default)]
+    pub entities: Vec<String>,
+    /// Optional numeric (`Int`, `Decimal`) or non-status `enum` fields of the
+    /// entity to extract and track in addition to any fields referenced via
+    /// `row.<f>`, `cvals.<f>`, or `vals.<f>` in `mapping`.
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// Exact mapping from every abstract `VARIABLE` of `spec` to a state-level
+    /// concrete TLA+ expression over the extracted model.
+    #[serde(default)]
+    pub mapping: BTreeMap<String, String>,
+    /// Substitutions for every abstract `CONSTANT` of `spec`.
+    #[serde(default)]
+    pub constants: BTreeMap<String, String>,
+    /// Abstract initial-state operator name (default `"Init"` when `spec_op` is unset).
+    #[serde(default)]
+    pub init: Option<String>,
+    /// Abstract next-state action name (default `"Next"` when `spec_op` is unset).
+    #[serde(default)]
+    pub next: Option<String>,
+    /// Abstract variables tuple operator name (default `"vars"` when defined in
+    /// `spec`, else the tuple of all mapped abstract variables).
+    #[serde(default)]
+    pub vars: Option<String>,
+    /// Abstract temporal specification operator name (e.g. `"Spec"`), mutually
+    /// exclusive with `init`, `next`, and `vars`.
+    #[serde(default)]
+    pub spec_op: Option<String>,
+    /// Named abstract state invariants checked on every reachable state.
+    #[serde(default)]
+    pub invariants: Vec<String>,
+    /// Named abstract action or temporal properties checked via `PROPERTY`.
+    #[serde(default)]
+    pub properties: Vec<String>,
+}
+
+impl RefinementConfig {
+    /// Returns the single target entity configured by `entity` or `entities`,
+    /// failing closed when neither is given, both are given, or more than one
+    /// entity is listed.
+    pub fn target_entity(&self) -> Result<&str, String> {
+        match (&self.entity, self.entities.as_slice()) {
+            (Some(e), []) => {
+                let e = e.trim();
+                if e.is_empty() {
+                    Err("`entity` must not be empty".into())
+                } else {
+                    Ok(e)
+                }
+            }
+            (None, [e]) => {
+                let e = e.trim();
+                if e.is_empty() {
+                    Err("`entities` must not contain an empty entity name".into())
+                } else {
+                    Ok(e)
+                }
+            }
+            (Some(_), [..]) => Err("set either `entity` or `entities`, not both".into()),
+            (None, []) => Err("missing `entity` (the Prisma model to check)".into()),
+            (None, many) => Err(format!(
+                "`entities` lists {} entities ({}): joint multi-entity refinement models are not yet supported; specify one entity per `[[refinements]]` entry",
+                many.len(),
+                many.join(", ")
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

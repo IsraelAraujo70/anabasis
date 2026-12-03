@@ -439,6 +439,55 @@ reason = "no longer found either"
         );
         docs.push(report);
     }
+    // Hand-written TLA+ refinement checks (#25): passing and violated (with
+    // numeric values, call chains, and scope).
+    let ref_ledger = dir.0.join("ref-ledger");
+    common::copy_fixture("refine-ledger/buggy", &ref_ledger);
+    let text = run(
+        &[
+            "check".as_ref(),
+            ref_ledger.as_os_str(),
+            "--format".as_ref(),
+            "json".as_ref(),
+        ],
+        1,
+    );
+    let report = opens_with_version(&text, "check");
+    assert!(report["refinements"].is_array(), "{report}");
+    docs.push(report);
+    let ref_escrow_buggy = dir.0.join("ref-escrow-buggy");
+    common::copy_fixture("refine-escrow/buggy", &ref_escrow_buggy);
+    let text = run(
+        &[
+            "check".as_ref(),
+            ref_escrow_buggy.as_os_str(),
+            "--format".as_ref(),
+            "json".as_ref(),
+        ],
+        1,
+    );
+    docs.push(opens_with_version(&text, "check"));
+    let ref_scoped = dir.0.join("ref-scoped");
+    common::copy_fixture("refine-escrow/fixed", &ref_scoped);
+    let mut cfg_text = fs::read_to_string(ref_scoped.join("anabasis.toml")).unwrap();
+    cfg_text.push_str("\n[scope]\nexclude = [{ method = \"EscrowsController.refund\" }]\n");
+    fs::write(ref_scoped.join("anabasis.toml"), cfg_text).unwrap();
+    let text = run(
+        &[
+            "check".as_ref(),
+            ref_scoped.as_os_str(),
+            "--format".as_ref(),
+            "json".as_ref(),
+        ],
+        1,
+    );
+    let report = opens_with_version(&text, "check");
+    assert_eq!(report["refinements"][0]["verdict"], "holds");
+    assert!(
+        report["refinements"][0]["scope"]["excluded"].is_array(),
+        "{report}"
+    );
+    docs.push(report);
     same_shape("check", &docs);
 }
 

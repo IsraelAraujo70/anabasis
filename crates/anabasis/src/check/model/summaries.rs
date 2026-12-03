@@ -176,6 +176,7 @@ pub(super) fn resolve_summaries(ir: IrRef<'_>, entity: &Entity, target: Target<'
             Some(own)
         }
         Target::Promise(_) => None,
+        Target::Refine { fields, .. } => Some(refine_fields(ir, entity, fields)),
     };
     // Of any other entity the model may read every field the IR lists; of
     // an entity the IR does not hold, anything, as before. A summary of
@@ -246,6 +247,21 @@ pub(super) fn mutated(ops: &[Op], out: &mut BTreeSet<(String, String)>) {
 pub(super) fn promise_fields(ir: IrRef<'_>, entity: &Entity, holds: &Expr) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
     holds.fields(&mut set);
+    close_fields(ir, entity, set)
+}
+
+/// The fields a refinement's concrete model tracks: the entity's status (when
+/// present), every configured/referenced field, and every filter field a write
+/// changing them tests, until closed.
+pub(super) fn refine_fields(ir: IrRef<'_>, entity: &Entity, fields: &[String]) -> BTreeSet<String> {
+    let mut set: BTreeSet<String> = fields.iter().cloned().collect();
+    if let Some(status) = &entity.status {
+        set.insert(status.field.clone());
+    }
+    close_fields(ir, entity, set)
+}
+
+fn close_fields(ir: IrRef<'_>, entity: &Entity, mut set: BTreeSet<String>) -> BTreeSet<String> {
     let status = entity.status.as_ref().map(|s| s.field.as_str());
     loop {
         let mut grew = false;

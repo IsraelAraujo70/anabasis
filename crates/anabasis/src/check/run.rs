@@ -349,7 +349,10 @@ const OVER_TIME: Outcome = Outcome {
 
 /// Runs `cmd` to its end, or kills it at `deadline` (`None`), with every
 /// process it started, which would keep the pipes open.
-fn output_until(cmd: &mut Command, deadline: Instant) -> std::io::Result<Option<Output>> {
+pub(crate) fn output_until(
+    cmd: &mut Command,
+    deadline: Instant,
+) -> std::io::Result<Option<Output>> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut *cmd, 0);
     let mut child = cmd
@@ -508,7 +511,7 @@ pub(crate) fn on_everystate<T: Send + 'static>(
 }
 
 /// The text of an error everystate stopped at before its search.
-fn setup_error(e: &everystate::intern::Fail) -> String {
+pub(crate) fn setup_error(e: &everystate::intern::Fail) -> String {
     match e {
         everystate::intern::Fail::Tla(t) => t.msg.clone(),
         everystate::intern::Fail::Check { message, .. } => message.clone(),

@@ -12,7 +12,7 @@ format; its value is the format's version.
 | Format | Printed by | Field | Version |
 |---|---|---|---|
 | IR | `anabasis extract` | `ir` | 17 |
-| check report | `anabasis check --format json` | `check` | 10 |
+| check report | `anabasis check --format json` | `check` | 11 |
 | conform report | `anabasis conform --format json` | `conform` | 1 |
 | watch line | `anabasis watch --format json`, one per check | `watch` | 4 |
 | mutate report | `anabasis mutate --format json` | `mutate` | 1 |
@@ -94,6 +94,23 @@ place is among `places` when that one is the havoc step's, and keeps a
 finding with `at` when it is its own step's. The text report and the SARIF
 log still show every place, each with its transitions and its
 counterexample.
+
+## Refinements
+
+When `anabasis.toml` declares `[[refinements]]` ([`refinement.md`](refinement.md)),
+the JSON report (`check` 11) includes a top-level `refinements` array (omitted
+when empty, so non-refinement reports stay unchanged aside from `"check": 11`).
+Each entry holds `name`, `spec`, `module`, `entity`, `verdict`, `findings`
+(omitted when empty; each with `kind` in `"init"`, `"step"`, `"invariant"`,
+`"property"`, `property`, `at`, `function`, and `trace`),
+`slice`, `instances`, optional `values`, `states`, `runs`, `seconds`, `notes`,
+`growth`, and optional `scope`. Refinement findings do not participate in
+`anabasis.baseline.toml` (refinement stops at the first counterexample, so
+accepting one violation would hide deeper or sibling bugs in the same check).
+
+Closed sets whose values bump `check` when changed:
+
+- `refinements[].findings[].kind`: `"init"`, `"step"`, `"invariant"`, `"property"`.
 
 ## The baseline of known findings
 
@@ -195,6 +212,7 @@ under the `check` version.
 |---|---|
 | a built-in promise | a rule, id `terminal-is-final`, `transition-is-guarded`, ... |
 | a user promise | a rule, id `promise/<name>` (the prefix keeps a user's name apart from the built-in ones) |
+| a hand-written refinement spec | a rule, id `refinement/<name>` (an `error` result at the violating step, with the `.tla` spec as a related location and the concrete trace as a `codeFlow`) |
 | a write that breaks a promise, or a place of a `havoc` finding | an `error` result at the write's TypeScript line; the message lists every offending transition and how each one happens, step by step, and each transition is also a `codeFlow` (one thread flow, steps in order, each naming its run; the call path as the step's `stack`) |
 | a write that constrains no status (`transition-is-guarded`) | an `error` result at the write |
 | a status no run reaches, or one with no way out (`no-dead-state`) | an `error` result at the status in `prisma/schema.prisma` |

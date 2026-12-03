@@ -1,0 +1,19 @@
+[entry_points]
+mode = "generic"
+
+[entities.LedgerAccount]
+terminal = ["CLOSED"]
+
+[[refinements]]
+name = "ledger-balance"
+spec = "specs/LedgerStrong.tla"
+entity = "LedgerAccount"
+fields = ["balance"]
+invariants = ["TypeOK", "BalanceNonNegative", "ClosedIsEmpty"]
+
+[refinements.mapping]
+state = "committed"
+balance = "IF committed = \"absent\" THEN 0 ELSE cvals.balance"
+
+[refinements.constants]
+MAX_DELTA = "1"

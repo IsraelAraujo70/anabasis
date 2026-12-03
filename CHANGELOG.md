@@ -7,6 +7,52 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Refinement checking against hand-written TLA+ specs (#25)
+
+**Added**
+
+- Declared `[[refinements]]` in `anabasis.toml` (`name`, `spec`, `entity` or
+  one-element `entities`, optional `fields`, complete 1-to-1 `mapping` for
+  every abstract `VARIABLE`, optional `constants` for every abstract
+  `CONSTANT`, `init`/`next`/`vars` defaults or `spec_op`, optional
+  `invariants`/`properties`) to verify that an extracted TypeScript backend
+  entity model refines a hand-written `.tla` specification of intent
+  ([`docs/refinement.md`](docs/refinement.md)).
+- Generated wrapper TLA+ modules (`AnabasisAbs == INSTANCE <AbstractModule> WITH ...`)
+  with stable committed-state aliases (`committed`, `cvals`, `row`), checking
+  `Init => Abs!Init`, `[][Abs!Next]_absVars`, named invariants, and temporal
+  properties identically on both `everystate` and TLC, with counterexamples
+  translated back to concrete TypeScript `file:line` traces.
+- Added structured refinement reporting in `check` JSON (`Report::refinements`,
+  omitted when empty), text output, and SARIF (`refinement/<name>` rule with
+  `relatedLocations` pointing at the `.tla` spec and concrete `codeFlows`),
+  plus `--entity` and `--changed` support and the public Rust API
+  `check::refine::{slices, RefinementSlice, check_slice, check_all}` ready for
+  `anabasis mutate` (#165).
+- Fail-closed validation rejecting missing `.tla` files, path traversal outside
+  the project root, module-name mismatches, syntax errors, duplicate or
+  sanitized-name-colliding refinements, unknown entities or untrackable/unknown
+  fields, incomplete or extra variable/constant mappings, higher-order
+  `CONSTANT Op(_)`, `ASSUME` statements, `LOCAL` operators or `THEOREM`s named
+  as obligations, primed/temporal/internal/module-qualified/injected `mapping`
+  or `constants` expressions, local module shadowing, unsupported or
+  TLC-divergent TLA+ operators (including transitively across `EXTENDS`,
+  `INSTANCE`, and bundled CommunityModules), and `promise = "refinement/..."`
+  baseline entries (because stopping at the first counterexample makes
+  baselining refinements unsound).
+- Added clean-origin end-to-end refinement and TLC parity suites
+  (`crates/anabasis/tests/refine.rs` with `refine-escrow` and `refine-ledger`
+  fixtures).
+
+**Formats**
+
+- Bumped `check` report JSON format from `10` to `11` (`docs/formats.md`,
+  pinned in `crates/anabasis/tests/fixtures/formats/check-v11.keys`): added
+  optional top-level `refinements` array (omitted when empty, keeping
+  non-refinement reports unchanged except for `"check": 11`). IR (v17),
+  mutate (v1), conform (v4), watch (v1), and baseline (v1) versions are
+  unchanged.
+
 ### `anabasis tla`: final SANY edge cases (#172), `VIEW` + `PROPERTY` limit (#159), and #153 parity completion
 
 **Added**
