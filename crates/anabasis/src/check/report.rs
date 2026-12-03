@@ -2077,3 +2077,167 @@ fn scope_lines(out: &mut String, scope: Option<&ScopeReport>) {
 fn mark(m: Option<Mark>) -> String {
     m.map(|m| format!(" ({m})")).unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+
+    use super::super::model::{self, Target};
+    use super::super::run::{self, Found};
+    use super::super::{Checker, DEFAULT_INSTANCES, DEFAULT_VALUES};
+    use super::{EventKind, HAVOC_AT, UserFinding, UserReport, promise_report};
+    use crate::ir::Ir;
+
+    fn at(line: u32) -> String {
+        format!("src/orders.ts:{line}:1")
+    }
+
+    fn process(id: &str, line: u32, body: Value) -> Value {
+        json!({
+            "id": id,
+            "trigger": {"kind": "http", "route": format!("POST /{id}")},
+            "at": at(line),
+            "body": body,
+        })
+    }
+
+    /// The places of a user promise's findings: the ones with a finding of
+    /// their own, and the ones of the havoc step's.
+    fn places(report: &UserReport) -> (Vec<String>, Vec<String>) {
+        let mut own = Vec::new();
+        let mut step = Vec::new();
+        for f in &report.findings {
+            match f {
+                UserFinding::Step { at, .. } => own.push(at.to_string()),
+                UserFinding::Havoc { places, .. } => {
+                    step.extend(places.iter().map(|p| p.at.to_string()));
+                }
+            }
+        }
+        (own, step)
+    }
+
+    /// A user promise's finding has one counterexample per place, the first
+    /// one found, as in version 9: a statement that is a write and a havoc
+    /// at once is a finding of its own when its write broke the promise
+    /// before the havoc step did, and one of the havoc step's places when
+    /// the havoc step did first. Either way both places are reported.
+    #[test]
+    fn a_place_keeps_the_counterexample_found_first() {
+        let ir: Ir = serde_json::from_value(json!({
+            "ir": crate::ir::VERSION,
+            "entities": [{
+                "name": "Order",
+                "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:10:3"},
+                "default": "PENDING",
+                "terminal": [],
+                "generated": ["id"],
+                "states": [
+                    {"name": "PENDING", "at": "prisma/schema.prisma:2:3"},
+                    {"name": "PAID", "at": "prisma/schema.prisma:3:3"},
+                ],
+                "fields": [{"name": "total", "at": "prisma/schema.prisma:11:3"}],
+            }],
+            "processes": [
+                process("Orders.create", 1, json!([{
+                    "op": "create",
+                    "entity": "Order",
+                    "status": {"default": true},
+                    "set": {"total": 0},
+                    "at": at(2),
+                }])),
+                // One statement, a write and a havoc: a nested write.
+                process("Orders.refund", 24, json!([
+                    {
+                        "op": "write",
+                        "entity": "Order",
+                        "row": {"id": "id"},
+                        "where": "any",
+                        "set": {"total": {"sub": 1}},
+                        "on_no_match": "noop",
+                        "at": at(25),
+                    },
+                    {"op": "havoc", "entity": "Order", "at": at(25)},
+                ])),
+                process("Orders.legacy", 29, json!([
+                    {"op": "havoc", "entity": "Order", "at": at(30)},
+                ])),
+            ],
+            "transition_tables": [],
+            "promises": [{
+                "name": "total-non-negative",
+                "entity": "Order",
+                "at": "anabasis.promises.ts:1:1",
+                "holds": {"cmp": [{"field": "total"}, ">=", 0]},
+            }],
+            "uncovered": [],
+        }))
+        .unwrap_or_else(|e| panic!("not IR: {e}"));
+        let promise = &ir.promises[0];
+        let model = model::compile_collapsed(
+            &ir,
+            &ir.entities[0],
+            DEFAULT_INSTANCES,
+            DEFAULT_VALUES,
+            Target::Promise(promise),
+            1,
+            true,
+            None,
+        )
+        .unwrap_or_else(|over| panic!("{over:?}"));
+        assert!(model.havoc.is_some(), "the havocs run as one step");
+        let dir = std::env::temp_dir().join(format!("anabasis-first-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let budget = run::Budget {
+            states: 5_000_000,
+            deadline: Instant::now() + Duration::from_secs(3600),
+        };
+        let exploration = run::explore(&model, &dir, &Checker::everystate(), budget, true)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let breaks =
+            |f: &Found, place: &str| f.event.kind == EventKind::Promise && f.event.at == place;
+        let write = at(25);
+        for place in [write.as_str(), HAVOC_AT] {
+            assert!(
+                exploration.found.iter().any(|f| breaks(f, place)),
+                "no event at {place}: {:?}",
+                exploration
+                    .found
+                    .iter()
+                    .map(|f| &f.event)
+                    .collect::<Vec<_>>()
+            );
+        }
+        // The same events, the ones at `first` found before the others.
+        let report = |first: &str| {
+            let mut exploration = exploration.clone();
+            exploration.found.sort_by_key(|f| !breaks(f, first));
+            promise_report(promise, &model, &exploration, Vec::new(), Duration::ZERO)
+        };
+
+        let own = report(&write);
+        assert_eq!(places(&own), (vec![at(25)], vec![at(30)]));
+        let last = |r: &UserReport| {
+            let f = r.per_place().next().expect("a finding");
+            assert_eq!(f.at.to_string(), at(25));
+            f.trace().last().expect("a step").what.clone()
+        };
+        assert!(last(&own).starts_with("changes the row"), "{}", last(&own));
+
+        let step = report(HAVOC_AT);
+        assert_eq!(places(&step), (vec![], vec![at(25), at(30)]));
+        assert!(
+            last(&step).starts_with("runs code anabasis cannot follow"),
+            "{}",
+            last(&step)
+        );
+        for r in [&own, &step] {
+            let ats: Vec<String> = r.per_place().map(|f| f.at.to_string()).collect();
+            assert_eq!(ats, [at(25), at(30)]);
+        }
+    }
+}

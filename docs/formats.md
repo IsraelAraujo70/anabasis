@@ -84,11 +84,14 @@ findings end the same way, with a finding that has `places` and one
 
 Nothing is left out: a reader that wants one finding per place, as version
 9 gave, repeats the transitions (or the trace) for each place. A place
-that also breaks the promise on its own (a statement that is a write and a
-havoc at once) is not among `places`: it keeps a `write` finding (for a
-user promise, a finding with `at`) with its own transitions and the havoc
-step's. The text report and the SARIF log still show every place, each
-with its transitions and its counterexample.
+that also breaks a built-in promise on its own (a statement that is a
+write and a havoc at once) is not among `places`: it keeps a `write`
+finding with its own transitions and the havoc step's. A user promise's
+finding has one counterexample per place, the first one found: such a
+place is among `places` when that one is the havoc step's, and keeps a
+finding with `at` when it is its own step's. The text report and the SARIF
+log still show every place, each with its transitions and its
+counterexample.
 
 ## The baseline of known findings
 
