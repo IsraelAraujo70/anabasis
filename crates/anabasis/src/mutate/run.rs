@@ -7,7 +7,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use miette::Report as Error;
+use oxc_allocator::Allocator;
 
+use crate::adapter::table::TableAccess;
 use crate::baseline::{self, Entry};
 use crate::check::{self, Verdict};
 use crate::config::TypecheckMode;
@@ -119,20 +121,39 @@ struct Decision {
     why: Option<String>,
 }
 
-/// The report of `mutants` on the project at `dir`, honoring `options`.
-pub(super) fn run(dir: &Path, options: &Options, mutants: Vec<Mutant>) -> Result<Report, Error> {
-    let (report, _, _) = run_recording_work(dir, options, mutants)?;
+/// The report of `mutants` on the project at `dir`, honoring `options` and
+/// interpreting data-access calls through `data`.
+pub(super) fn run(
+    dir: &Path,
+    options: &Options,
+    mutants: Vec<Mutant>,
+    data: &'static TableAccess,
+) -> Result<Report, Error> {
+    let (report, _, _) = run_recording_work_with_data(dir, options, mutants, data)?;
     Ok(report)
 }
 
-/// [`run`], also returning the slice keys compiled for the over-budget cache
-/// and the `(built, checked)` slice keys per mutant (for unit tests).
+/// [`run`] on the default Prisma table, also returning the slice keys compiled
+/// for the over-budget cache and the `(built, checked)` slice keys per mutant
+/// (for unit tests).
+#[cfg(test)]
 fn run_recording_work(
     dir: &Path,
     options: &Options,
     mutants: Vec<Mutant>,
 ) -> Result<(Report, Vec<String>, Vec<MutantWork>), Error> {
-    let original = crate::load(dir)?;
+    run_recording_work_with_data(dir, options, mutants, &crate::adapter::prisma::PRISMA)
+}
+
+/// [`run`], also returning the slice keys compiled for the over-budget cache
+/// and the `(built, checked)` slice keys per mutant (for unit tests).
+fn run_recording_work_with_data(
+    dir: &Path,
+    options: &Options,
+    mutants: Vec<Mutant>,
+    data: &'static TableAccess,
+) -> Result<(Report, Vec<String>, Vec<MutantWork>), Error> {
+    let original = load_with_data(dir, None, data)?;
     crate::validate_entities(&original.ir, &options.entities)?;
     let opts = crate::options(check::Checker::everystate(), &original.config, None)?;
     let entities = &options.entities;
@@ -191,6 +212,7 @@ fn run_recording_work(
             &orig_inc.baseline,
             over_budget.as_ref(),
             typechecker.as_ref(),
+            data,
             &keep,
         );
         work_per_mutant.push(work);
@@ -243,6 +265,29 @@ fn run_recording_work(
     Ok((report, cache_built, work_per_mutant))
 }
 
+/// Loads and extracts the project at `dir` (with one optional in-memory file
+/// replacement) using `data` as its data-access table.
+fn load_with_data(
+    dir: &Path,
+    replaced: Option<(&str, &str)>,
+    data: &'static TableAccess,
+) -> Result<crate::Loaded, Error> {
+    let allocator = Allocator::default();
+    let mut project = crate::project::Project::load_with(&allocator, dir, replaced)?;
+    project.data = data;
+    crate::check_config(&project)?;
+    let promises = crate::promises::read(&project)?;
+    let (ir, calls) = crate::extract::extract(&project, &promises)?;
+    let functions = baseline::Functions::of(&project);
+    Ok(crate::Loaded {
+        ir,
+        calls,
+        functions,
+        database: project.database,
+        config: project.config,
+    })
+}
+
 /// Applies `mutant` in memory, parses/extracts, optionally typechecks with
 /// `tsc`, and (unless already `invalid`, `not_modeled`, `same_ir`, or proven
 /// unable to affect any selected entity under `--entity`) checks the selected
@@ -258,6 +303,7 @@ fn observe(
     orig_baseline: &check::Baseline,
     over_budget: Option<&OverBudget>,
     typechecker: Option<&Typechecker>,
+    data: &'static TableAccess,
     keep: &dyn Fn(&str) -> bool,
 ) -> (Observed, MutantWork) {
     let path = dir.join(&mutant.at.file);
@@ -274,7 +320,7 @@ fn observe(
         return (Observed::LoadErr(why), MutantWork::default());
     }
     let mutated = mutant.apply(&source);
-    let loaded = match crate::load_with(dir, Some((&mutant.at.file, &mutated))) {
+    let loaded = match load_with_data(dir, Some((&mutant.at.file, &mutated)), data) {
         Ok(loaded) => loaded,
         Err(e) => return (Observed::LoadErr(e.to_string()), MutantWork::default()),
     };

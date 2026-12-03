@@ -41,8 +41,9 @@ of this catalog was noticed, within the bounds `check` works in.
 1. Read the project and check it as `anabasis check` does, on the built-in
    checker. This is the **original**: its findings are what the mutants are
    compared with.
-2. Find every **mutation site** in the project's source files, by syntax
-   and the Prisma schema ([operators](#mutation-operators)).
+2. Find every **mutation site** in the project's source files, by syntax,
+   the schema, and the project's [data-access table](data-access-table.md)
+   ([operators](#mutation-operators)).
 3. For each mutant, read the project again with that one file replaced in
    memory (nothing is written to disk, so a run that dies leaves the
    project as it was), extract the IR, and check only the models the
@@ -60,27 +61,32 @@ cannot be told from the syntax and the schema is not mutated.
 
 | Operator | Site | The mutant | Corpus twin it reproduces |
 |---|---|---|---|
-| `drop-status-guard` | `x.<model>.update` or `updateMany` whose argument is an object literal with `data` and a `where` object literal that has a `status` property | the `status` property is removed from the `where` | `20-order-cas-webhook`, `124-payment-logged-cas` (the same text) |
-| `relax-conditional-update` | the same calls; each `where` property that is a field of the model, is not `status` and is not `@id` or `@unique` (a number tested, a fencing token, a filter on a related row) | that one property is removed from the `where` | `33-job-queue-paused`, `34-job-claim-parent-filter` (the same text); `09-wallet-close-deposit`, `08-stock-oversell` (the same race) |
-| `drop-row-lock` | a statement that is only `await x.$queryRaw` or `$executeRaw` with a template that is a `SELECT` holding `FOR UPDATE` or `pg_advisory_xact_lock` | the statement is removed | `31-transfer-lock-parent` (the same text); `02-order-ship-cancel`, `22-order-uuidv7` (one mutant per lock, the twin drops both) |
-| `unwrap-transaction` | `client.$transaction(callback[, options])` or a configured/ambient `[transactions] wrappers` call (`wrap(callback[, options])`, `wrap(client, callback[, options])`, or `client.wrap(callback[, options])`) with an inline arrow or function callback | the callback runs at once on the plain client (or `()` for a zero-arg ambient wrapper): its statements commit one by one | `41-payment-failed-refunded` (the same two autocommit writes) |
+| `drop-status-guard` | a model `update` call from the data-access table (e.g. Prisma's `update`, `updateMany`, `updateManyAndReturn`) whose options object has `<data>` and a `<where>` object literal with a `status` property | the `status` property is removed from `<where>` | `20-order-cas-webhook`, `124-payment-logged-cas` (the same text) |
+| `relax-conditional-update` | the same calls; each `<where>` property that is a field of the model, is not `status`, is not `@id` or `@unique`, and is not a logical filter combinator from `[filter]` (a number tested, a fencing token, a filter on a related row) | that one property is removed from `<where>` | `33-job-queue-paused`, `34-job-claim-parent-filter` (the same text); `09-wallet-close-deposit`, `08-stock-oversell` (the same race) |
+| `drop-row-lock` | a statement that is only an `await` of a client `raw_template` or `raw_text` method (`[client.methods]`, e.g. `$queryRaw`, `$executeRaw`, `$queryRawUnsafe`, `$executeRawUnsafe`) with a SQL `SELECT` holding `FOR UPDATE` or `pg_advisory_xact_lock` | the statement is removed | `31-transfer-lock-parent` (the same text); `02-order-ship-cancel`, `22-order-uuidv7` (one mutant per lock, the twin drops both) |
+| `unwrap-transaction` | a client `transaction` method (`[client.methods]`, e.g. `$transaction`) or a configured/ambient `[transactions] wrappers` call (`wrap(callback[, options])`, `wrap(client, callback[, options])`, or `client.wrap(callback[, options])`) with an inline arrow or function callback | the callback runs at once on the plain client (or `()` for a zero-arg ambient wrapper): its statements commit one by one | `41-payment-failed-refunded` (the same two autocommit writes) |
 | `drop-status-check` | an early-exit `if (...) { throw \| return }` testing `<var>.status` (equality, `.includes`, `Set.has`, or a local helper predicate), either standalone or as a `||` branch | the `if` statement (or that `||` branch) is removed | `02-order-ship-cancel`, `23-order-mapper` |
-| `drop-count-check` | an `if` testing `result.count` (or a destructured `count`) of a Prisma `updateMany`/`createMany` (`=== 0`, `< 1`, `<= 0` with an early exit, or `> 0`, `>= 1`, `=== 1` guarding a follow-up block) where code after the check or an earlier write depends on it | the early-exit `if` is removed, or the positive `if (...)` header is blanked so its block runs unconditionally | `29-ledger-double-post`, `37-order-outbox-ship`, `38-job-paid-call` |
-| `widen-status-list` | a `status: { in: [...] }` array literal in the `where` of `update`/`updateMany` whose model's status enum has a status not yet in the list | one missing status from the model's enum is appended (preferring `data.status` if non-terminal, then a terminal status, then any other enum value) | `01-payment-late-failure`, `38-job-paid-call` |
-| `change-lock-key` | a `pg_advisory_xact_lock` raw template with a string prefix or a local helper call wrapping `pg_advisory_xact_lock` with a string key argument | the key prefix or key argument is replaced with a distinct string literal so concurrent paths stop colliding on the same lock | `03-account-lock-keys` |
-| `drop-idempotency-marker` | a `createMany({ ..., skipDuplicates: true })` binding immediately followed by a count check (`=== 0`/`< 1`/`<= 0` early exit or `> 0`/`>= 1`/`=== 1` guard block) | both the marker `createMany` declaration and its paired count check (or positive `if (...)` header) are removed together | `37-order-outbox-ship` |
+| `drop-count-check` | an `if` testing `result.<count>` (or a destructured `<count>`, from `[results] count`) of a count-returning bulk write (`create_many`, or non-throwing non-unique `update`) (`=== 0`, `< 1`, `<= 0` with an early exit, or `> 0`, `>= 1`, `=== 1` guarding a follow-up block) where code after the check or an earlier write depends on it | the early-exit `if` is removed, or the positive `if (...)` header is blanked so its block runs unconditionally | `29-ledger-double-post`, `37-order-outbox-ship`, `38-job-paid-call` |
+| `widen-status-list` | a `status: { <in>: [...] }` (`[filter] in`) array literal in the `<where>` of a model `update` call whose model's status enum has a status not yet in the list | one missing status from the model's enum is appended (preferring `<data>.status` — unwrapping `[write] set` if used — when non-terminal, then a terminal status, then any other enum value) | `01-payment-late-failure`, `38-job-paid-call` |
+| `change-lock-key` | a `pg_advisory_xact_lock` statement through a client `raw_template` or `raw_text` method (direct or via a 1-statement local helper) | the key prefix or key argument is replaced with a distinct string literal so concurrent paths stop colliding on the same lock | `03-account-lock-keys` |
+| `drop-idempotency-marker` | a `create_many` call with `<skip_duplicates>: true` and `<data>` (`[args]`) immediately followed by its sole `<count>` check (`=== 0`/`< 1`/`<= 0` early exit or `> 0`/`>= 1`/`=== 1` guard block) | both the marker declaration and its paired count check (or positive `if (...)` header) are removed together | `37-order-outbox-ship` |
 | `move-write-after-commit` | inside a configured ambient 0-param transaction wrapper callback, an `await <call>;` immediately preceding `<obj>.afterCommit(<cb>)` | the awaited statement is removed from the transaction body and appended to the end of the `afterCommit` callback | `98-payment-client-subclass-tx` |
 
 Rules common to the operators:
 
-- `<model>` is a model of `prisma/schema.prisma` in lower camel case, so
-  the call is a data-access call and the property names can be read against
-  the model's fields. A `where` that is not an object literal written in
-  the call (a variable, a spread, `AND`/`OR`/`NOT`) is not a site.
-- A property is removed with the comma that separated it. `update` needs a
-  unique field in its `where`: the site exists only if an `@id` or
-  `@unique` field of the model stays. A `where` left with no property is
-  not a site.
+- `<model>` is a model of `prisma/schema.prisma` matched through `[client]
+  accessor` (`lower_first` or `name`), and every library-specific method
+  name, options key (`where`, `data`, `skip_duplicates`), filter/write key
+  (`in`, `and`, `or`, `negate`, `set`), client class, and result-count field
+  comes from the project's [data-access table](data-access-table.md). SQL
+  lock syntax (`SELECT ... FOR UPDATE`, `pg_advisory_xact_lock`) stays
+  database-level rather than ORM-specific. A `<where>` that is not an object
+  literal written in the call (a variable, a spread, or logical combinators)
+  is not a site.
+- A property is removed with the comma that separated it. Update methods
+  with `unique_where = true` (e.g. Prisma's `update`) need a unique field in
+  their filter: the site exists only if an `@id` or `@unique` field of the
+  model stays. A filter left with no property is not a site.
 - What is removed is replaced by spaces, keeping line breaks, so no other
   statement of the file moves and no model changes because a location did.
   Operators that replace rather than erase (`unwrap-transaction`,
@@ -111,14 +117,11 @@ Still open on [#165][#165]: **lowering a transaction's isolation level** is
 not implemented yet. The extractor maps Postgres `ReadUncommitted` to
 `ReadCommitted` (no modeled change), models `RepeatableRead` as a
 non-fresh snapshot rather than stronger than `ReadCommitted`, and only
-models `Serializable` as atomic — and none of the 52 corpus fixed twins
-uses `Serializable` (all six `isolationLevel` options in the corpus are
-already `ReadCommitted`). Emitting a no-op operator would only add
-`not_covered` noise, so it waits until a corpus case uses `Serializable` or
-the extractor distinguishes `RepeatableRead` snapshot anomalies. Write
-calls are still named in the operator code (`update`, `updateMany`,
-`createMany`); they belong in
-[the data-access table](data-access-table.md).
+models `Serializable` as atomic — and none of the corpus fixed twins uses
+`Serializable` (all `isolationLevel` options in the corpus are already
+`ReadCommitted`). Emitting a no-op operator would only add `not_covered`
+noise, so it waits until a corpus case uses `Serializable` or the extractor
+distinguishes `RepeatableRead` snapshot anomalies.
 
 ## From a mutant to the promises that cover it
 
@@ -450,9 +453,8 @@ since.
   that leave something out exactly from the ones that mean "anything may
   happen" would give 25 of the corpus's 33 `unwrap-transaction`
   not-modeled mutants a verdict ([#164][#164]).
-- **Remaining #165 items:** lowering a transaction's isolation level (once
-  the extractor models a stronger level used by a corpus twin) and moving
-  write call names into [the data-access table](data-access-table.md)
+- **Remaining #165 item:** lowering a transaction's isolation level (once
+  the extractor models a stronger level used by a corpus twin)
   ([#165][#165]).
 - **Cost.** A mutant reads the whole project again; only the models it
   changed (and that stayed within budget on the original) are checked. A
