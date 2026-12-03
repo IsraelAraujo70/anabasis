@@ -1,0 +1,6 @@
+[entities.Order]
+terminal = ["SHIPPED", "CANCELLED"]
+
+[transactions]
+ambient = ["AmbientDb"]
+wrappers = ["runCtxTx"]

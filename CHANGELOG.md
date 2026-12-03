@@ -7,6 +7,17 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Soundness for delegates in object properties and transaction-escaping closures (#73)
+
+**Fixed**
+
+- Database writes made through delegates stored in object properties, array elements, class fields, mutable containers/collections (`Map`/`Set`/`Array`), module globals (including cross-file and `export *` barrel namespace imports), or outer variables — as well as closures escaping `$transaction` or ambient `runInTx` — now emit `havoc` + `uncovered` instead of silently vanishing (Risk 1).
+- Closed sibling silent-drop paths found in two clean-context soundness reviews: inactive ambient-context reads, non-parameter-property and side-effecting `new` constructors/field initializers, computed destructuring keys/rests, numeric object keys, overwritten read-only DB closures, side-effecting object/class/`Object.defineProperty` getters and setters (including inside `try`/`while`), detached `void` summaries that stash handles into caller arguments, `try/finally` using handles stored in `try`, and `??`/default handling on uninitialized non-container instances.
+
+**Formats**
+
+- No IR (v17), check report (v10), mutate report (v1), SARIF, or baseline format version changed.
+
 ### Table-driven mutation site discovery (part of #165)
 
 **Changed**

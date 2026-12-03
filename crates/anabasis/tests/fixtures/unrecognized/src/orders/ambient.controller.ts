@@ -22,7 +22,7 @@ const requestContext = new AsyncLocalStorage<object>();
 
 /** The one shape modeled, on a store nothing else enters. */
 const goodStore = new AsyncLocalStorage<object>();
-function runInTxGood<T>(work: () => Promise<T>): Promise<T> {
+export function runInTxGood<T>(work: () => Promise<T>): Promise<T> {
   if (goodStore.getStore()) return work();
   return base.$transaction((tx) => goodStore.run(tx, work));
 }
