@@ -185,7 +185,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         // A field the code assigns anywhere is not only what
                         // the container gave it: the declared type decides.
                         if inst.fields.is_none()
-                            && (prop.value.is_none() || !prop.decorators.is_empty())
                             && let Some(ty) = &prop.type_annotation
                         {
                             let v = if self.field_written(key, inst.class) {
@@ -214,6 +213,39 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                     iv
                                 }
                             };
+                            // A typed non-decorated field with an initializer
+                            // (e.g. `hook: (id: string) => ... = (id) => ...` or
+                            // `fn: unknown = () => this.db...`) must keep any
+                            // DB-reaching value its initializer produces, while
+                            // plain primitive defaults like
+                            // `protected readonly exactlyOnce: boolean = true`
+                            // stay `Unknown` so base-class branches stay
+                            // covered.
+                            if prop.decorators.is_empty()
+                                && let Some(init) = &prop.value
+                            {
+                                let iv = self.eval_pure_this(
+                                    c.file,
+                                    init,
+                                    Value::Instance(inst.clone()),
+                                );
+                                if self.value_reaches_db(&iv) {
+                                    let iv = match iv {
+                                        Value::Object(_) | Value::Array(_) => {
+                                            self.reaching_or_unknown(iv)
+                                        }
+                                        other => other,
+                                    };
+                                    return if self.field_written(key, inst.class)
+                                        || (!matches!(v, Value::Unknown | Value::Reaching(_))
+                                            && !v.same(&iv))
+                                    {
+                                        self.reaching_or_unknown(iv)
+                                    } else {
+                                        iv
+                                    };
+                                }
+                            }
                             let absent = prop.optional || self.optional(c.file, &prop.decorators);
                             return self.maybe_absent(v, absent);
                         }

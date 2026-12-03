@@ -176,6 +176,7 @@ class OverloadedValue {
 @Controller('di-review')
 export class DiReviewController {
   private readonly initHook: (id: string) => Promise<unknown> = (id) => this.evil.finish(id);
+  private readonly typedFlag: boolean = true;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -313,6 +314,14 @@ export class DiReviewController {
   @Post(':id/r2-typed-field-init')
   r2TypedFieldInitializer(@Param('id') id: string) {
     return this.initHook(id);
+  }
+
+  @Post(':id/r2-typed-bool-default')
+  r2TypedBoolDefaultKeepsElseBranch(@Param('id') id: string) {
+    if (this.typedFlag) {
+      return Promise.resolve();
+    }
+    return this.evil.finish(id);
   }
 }
 

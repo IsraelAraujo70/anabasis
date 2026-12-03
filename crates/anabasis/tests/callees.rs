@@ -630,6 +630,7 @@ fn every_di_and_callback_review_shape_reaches_the_write_that_runs() {
         ("r2SpreadAfterUnknownSpread", evil_write),
         ("r2CallWithLeadingSpread", evil_write),
         ("r2TypedFieldInitializer", evil_write),
+        ("r2TypedBoolDefaultKeepsElseBranch", evil_write),
     ];
     let mut failures = Vec::new();
     for (method, at) in shapes {
