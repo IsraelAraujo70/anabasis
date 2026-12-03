@@ -3232,9 +3232,14 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             let r = r.as_deref();
             let v = s.view_at(model, r);
             s.guard(format!("{v} # {}", string(ABSENT)));
-            s.guard(format!("Free({}, me)", s.at(&s.rl, r)));
-            let rl = s.rl.clone();
-            s.rl = s.put("rl", &rl, r, "me");
+            // Outside a transaction a lock waits and holds nothing after its step.
+            if model.has_tx {
+                s.guard(format!("Free({}, me)", s.at(&s.rl, r)));
+            }
+            if stmt.in_tx {
+                let rl = s.rl.clone();
+                s.rl = s.put("rl", &rl, r, "me");
+            }
         }
         (StmtKind::LockRow { slot, .. }, Outcome::Miss) => {
             let r = match named_row.clone() {
@@ -3245,17 +3250,22 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             s.guard(format!("{v} = {}", string(ABSENT)));
         }
         (StmtKind::LockKey { key, slot }, Outcome::Locked) => {
-            let f = key_field(*key);
-            // A key naming a row of a model of several rows is one per row.
-            let path = match slot {
-                Some(sf) if multi => {
-                    let r = named_row.clone().unwrap_or_else(|| format!("{}.{sf}", s.l));
-                    format!("{f}[{r}]")
+            // Outside a transaction a lock waits and holds nothing after its step.
+            if model.has_tx {
+                let f = key_field(*key);
+                // A key naming a row of a model of several rows is one per row.
+                let path = match slot {
+                    Some(sf) if multi => {
+                        let r = named_row.clone().unwrap_or_else(|| format!("{}.{sf}", s.l));
+                        format!("{f}[{r}]")
+                    }
+                    _ => f,
+                };
+                s.guard(format!("{}.{path} \\in {{NONE, me}}", s.adv));
+                if stmt.in_tx {
+                    s.adv = s.bind("adv", format!("[{} EXCEPT !.{path} = me]", s.adv));
                 }
-                _ => f,
-            };
-            s.guard(format!("{}.{path} \\in {{NONE, me}}", s.adv));
-            s.adv = s.bind("adv", format!("[{} EXCEPT !.{path} = me]", s.adv));
+            }
         }
         (StmtKind::LockVal { family, value, .. }, Outcome::Locked) => {
             // Outside a transaction a lock is released at once.
