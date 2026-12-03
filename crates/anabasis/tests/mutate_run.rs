@@ -10,9 +10,10 @@ use std::process::Command;
 
 use anabasis::baseline;
 use anabasis::check::Checker;
+use anabasis::check::report::{Finding, Promise, UserFinding};
 use anabasis::ir::Loc;
 use anabasis::mutate::{self, Edit, Mutant, Operator, Options, Status};
-use common::{BIN, TempDir, case_twin, copy_project};
+use common::{BIN, TempDir, case_twin, copy_fixture, copy_project, edit};
 use serde_json::Value;
 
 /// Computes 1-based `(line, column)` of byte offset `offset` in `text`.
@@ -540,4 +541,164 @@ fn cli_mutate_formats_and_validates_flags() {
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("Order"), "expected Order in stderr: {err}");
+}
+
+/// Compact havoc-step findings (`Finding::Havoc`, `UserFinding::Havoc` in check
+/// report v10, #143) are compared per place in `mutate`, just like ordinary
+/// findings: pre-existing havoc places neither kill a mutant nor leak into
+/// `killed_by`, and a place that moves from `Finding::Havoc` on the original
+/// to `Finding::Write` on the mutant matches its original per-place entries.
+#[test]
+fn havoc_findings_compare_per_place_and_across_havoc_write_boundary() {
+    let dir = TempDir::new("mutate-havoc-places");
+    let app = dir.0.join("app");
+    copy_fixture("havoc-places", &app);
+
+    let orig_report = anabasis::check_project(&app, Checker::everystate(), None)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let has_builtin_havoc = orig_report.entities.iter().any(|e| {
+        e.promises.iter().any(|p| {
+            p.findings
+                .iter()
+                .any(|f| matches!(f, Finding::Havoc { places, .. } if places.len() >= 2))
+        })
+    });
+    assert!(
+        has_builtin_havoc,
+        "fixture must emit a multi-place Finding::Havoc"
+    );
+    let has_user_havoc = orig_report.promises.iter().any(|p| {
+        p.findings
+            .iter()
+            .any(|f| matches!(f, UserFinding::Havoc { places, .. } if places.len() >= 2))
+    });
+    assert!(
+        has_user_havoc,
+        "fixture must emit a multi-place UserFinding::Havoc"
+    );
+    let orig_entries = baseline::entries(&orig_report, &[]);
+
+    let rel = "src/bookings.controller.ts";
+    // Changes Booking's model without adding any violation: every pre-existing
+    // Finding::Havoc and UserFinding::Havoc place must cancel out -> Survived.
+    let harmless = replace_mutant(
+        &app,
+        rel,
+        Operator::DropStatusGuard,
+        "writes the default status on create",
+        "data: { amount: 0 }",
+        "data: { amount: 0, status: 'DRAFT' }",
+    );
+    // Drops the status guard on `confirm`: killed only by BookingsController.confirm,
+    // with zero pre-existing havoc places leaking into killed_by.
+    let confirm_drop = replace_mutant(
+        &app,
+        rel,
+        Operator::DropStatusGuard,
+        "removes `status: 'DRAFT'` from confirm",
+        "where: { id, status: 'DRAFT' },\n      data: { status: 'DONE' },",
+        "where: { id                  },\n      data: { status: 'DONE' },",
+    );
+
+    let report = mutate::check_mutants(&app, &Options::default(), vec![harmless, confirm_drop])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        report.original.findings,
+        orig_entries.len(),
+        "original.findings must count every expanded per-place havoc finding"
+    );
+
+    let o_harmless = &report.mutants[0];
+    assert_eq!(o_harmless.status, Status::Survived, "{o_harmless:#?}");
+    assert!(
+        o_harmless.covered_by.iter().any(|s| s == "Booking"),
+        "{o_harmless:#?}"
+    );
+    assert!(o_harmless.killed_by.is_empty(), "{o_harmless:#?}");
+
+    let o_confirm = &report.mutants[1];
+    assert_eq!(o_confirm.status, Status::Killed, "{o_confirm:#?}");
+    assert!(!o_confirm.killed_by.is_empty(), "{o_confirm:#?}");
+    assert!(
+        o_confirm
+            .killed_by
+            .iter()
+            .all(|e| !e.opaque && e.function.as_deref() == Some("BookingsController.confirm")),
+        "pre-existing havoc places must not leak into killed_by: {:#?}",
+        o_confirm.killed_by
+    );
+
+    // Part 2: `closeWithParent` starts guarded (`where: { id, status: 'DRAFT' }`),
+    // so on `terminal-is-final` it sits inside `Finding::Havoc.places`.
+    // Dropping that guard moves `closeWithParent` out of `Finding::Havoc` into
+    // `Finding::Write` on `terminal-is-final` (with the same 4 transitions).
+    // Per-place comparison must cancel all 4 transitions across that boundary,
+    // yielding `Survived` (no spurious new or opaque findings).
+    let close_is_write_on_unguarded = orig_report.entities.iter().any(|e| {
+        e.promises
+            .iter()
+            .filter(|p| p.promise == Promise::TerminalIsFinal)
+            .any(|p| {
+                p.findings.iter().any(|f| {
+                    matches!(
+                        f,
+                        Finding::Write { function, .. }
+                            if function.as_deref() == Some("BookingsController.closeWithParent")
+                    )
+                })
+            })
+    });
+    assert!(
+        close_is_write_on_unguarded,
+        "unguarded closeWithParent must be a Finding::Write on terminal-is-final"
+    );
+
+    let dir2 = TempDir::new("mutate-havoc-boundary");
+    let app2 = dir2.0.join("app");
+    copy_fixture("havoc-places", &app2);
+    edit(
+        &app2.join(rel),
+        "closeWithParent(@Param('id') id: string) {\n    return this.prisma.booking.update({\n      where: { id },",
+        "closeWithParent(@Param('id') id: string) {\n    return this.prisma.booking.update({\n      where: { id, status: 'DRAFT' },",
+    );
+
+    let guarded_report = anabasis::check_project(&app2, Checker::everystate(), None)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let close_in_havoc = guarded_report.entities.iter().any(|e| {
+        e.promises
+            .iter()
+            .filter(|p| p.promise == Promise::TerminalIsFinal)
+            .any(|p| {
+                p.findings.iter().any(|f| {
+                    matches!(
+                        f,
+                        Finding::Havoc { places, .. }
+                            if places.iter().any(|pl| pl.function.as_deref() == Some("BookingsController.closeWithParent"))
+                    )
+                })
+            })
+    });
+    assert!(
+        close_in_havoc,
+        "guarded closeWithParent must sit inside Finding::Havoc on terminal-is-final"
+    );
+
+    let drop_close_guard = replace_mutant(
+        &app2,
+        rel,
+        Operator::DropStatusGuard,
+        "removes `status: 'DRAFT'` from closeWithParent",
+        "closeWithParent(@Param('id') id: string) {\n    return this.prisma.booking.update({\n      where: { id, status: 'DRAFT' },",
+        "closeWithParent(@Param('id') id: string) {\n    return this.prisma.booking.update({\n      where: { id                  },",
+    );
+    let boundary = mutate::check_mutants(&app2, &Options::default(), vec![drop_close_guard])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let o_boundary = &boundary.mutants[0];
+    assert_eq!(o_boundary.status, Status::Survived, "{o_boundary:#?}");
+    assert!(
+        o_boundary.covered_by.iter().any(|s| s == "Booking"),
+        "{o_boundary:#?}"
+    );
+    assert!(o_boundary.killed_by.is_empty(), "{o_boundary:#?}");
+    assert!(o_boundary.why.is_none(), "{o_boundary:#?}");
 }
