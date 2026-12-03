@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::graph::any_stmt;
 use super::names::outcome_field;
 use super::proc::{Assign, Class, END, G, ProcCompiler, RawStep, SNode};
+use super::reduce::prune_impossible_steps;
 use super::{
     Action, DELIVERED, Field, FieldKind, Heard, KNOWN, Micro, Proc, Stamp, StmtKind, TOOK,
 };
@@ -139,6 +140,7 @@ impl<'m> ProcCompiler<'m> {
                 }
             }
         }
+        prune_impossible_steps(&self.stmts, self.states, &mut steps);
         // The local record holds only the fields some step reads.
         let mut used = BTreeSet::new();
         let promise = self.mode.promise;

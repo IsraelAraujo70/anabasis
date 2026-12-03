@@ -125,6 +125,25 @@ fn set<S: AsRef<str>>(items: &[S]) -> String {
     format!("{{{}}}", items.join(", "))
 }
 
+fn proc_stateless(model: &Model, proc: &Proc, observe: bool) -> bool {
+    !observe && proc.is_stateless(model.lease.is_some())
+}
+
+fn single_active(model: &Model, observe: bool) -> bool {
+    !observe && model.single_active_run
+}
+
+fn has_symmetry(model: &Model, observe: bool) -> bool {
+    model.symmetry
+        && !observe
+        && (model.multi()
+            || (!single_active(model, observe)
+                && model
+                    .procs
+                    .iter()
+                    .any(|p| !proc_stateless(model, p, observe))))
+}
+
 pub fn cfg(model: &Model, pass: Pass) -> String {
     let mut out = String::new();
     let values = model_values(model, false);
@@ -142,16 +161,16 @@ pub fn cfg(model: &Model, pass: Pass) -> String {
             }
         }
     );
-    // With no process and one row there is nothing to permute: `Sym` is
-    // empty, which TLC rejects.
-    if model.symmetry && (!model.procs.is_empty() || model.multi()) {
+    // With no stateful process and one row there is nothing to permute: `Sym`
+    // is empty, which TLC rejects.
+    if has_symmetry(model, false) {
         let _ = writeln!(out, "SYMMETRY Sym");
     }
     out
 }
 
 /// The model values a module declares: the rows of a model of several rows
-/// (`s1`, `s2`, ...) and, with symmetry, each process's runs (`k1_1`, ...).
+/// (`s1`, `s2`, ...) and, with symmetry, each stateful process's runs (`k1_1`, ...).
 fn model_values(model: &Model, observe: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if model.multi() {
@@ -161,9 +180,11 @@ fn model_values(model: &Model, observe: bool) -> Vec<String> {
     if model.parent.is_some() {
         out.push(PAR.into());
     }
-    if model.symmetry && !observe {
+    if model.symmetry && !observe && !single_active(model, observe) {
         for proc in &model.procs {
-            out.extend((1..=model.instances).map(|i| run_value(proc.pid, i)));
+            if !proc_stateless(model, proc, observe) {
+                out.extend((1..=model.instances).map(|i| run_value(proc.pid, i)));
+            }
         }
     }
     out
@@ -187,13 +208,26 @@ fn runs_name(model: &Model, proc: &Proc) -> String {
     }
 }
 
+fn spec_vars(model: &Model, observe: bool) -> Vec<String> {
+    let mut vars: Vec<String> = shared_vars(model, observe)
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    vars.push("step".into());
+    vars.extend(
+        model
+            .procs
+            .iter()
+            .filter(|p| !proc_stateless(model, p, observe))
+            .map(proc_var),
+    );
+    vars
+}
+
 /// The variables of a state of a trace, in the order `Snap` lists them:
 /// every variable but `trail`.
 pub fn trace_vars(model: &Model) -> Vec<String> {
-    let mut vars: Vec<String> = shared_vars(model).iter().map(|s| s.to_string()).collect();
-    vars.push("step".into());
-    vars.extend(model.procs.iter().map(proc_var));
-    vars
+    spec_vars(model, false)
 }
 
 /// The module that holds [`BUDGET`], which `check`'s modules extend: fewer
@@ -270,7 +304,7 @@ fn did_of(model: &Model, d: &str, provider: &str) -> String {
     format!("{d}.{}", did_field(model, provider))
 }
 
-fn shared_vars(model: &Model) -> Vec<&'static str> {
+fn shared_vars(model: &Model, observe: bool) -> Vec<&'static str> {
     let mut vars = vec!["status"];
     if has_vals(model) {
         vars.push("vals");
@@ -319,6 +353,9 @@ fn shared_vars(model: &Model) -> Vec<&'static str> {
     }
     if has_hist(model) {
         vars.push("hist");
+    }
+    if single_active(model, observe) {
+        vars.push("active");
     }
     vars.push("event");
     vars
@@ -699,8 +736,11 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
             "\\* The lease's holder when it is no run alive: a run that ended, or code the extractor cannot follow.\nGONE == <<0, 1>>"
         );
     }
-    if symmetry {
+    if symmetry && !single_active(model, observe) {
         for proc in &model.procs {
+            if proc_stateless(model, proc, observe) {
+                continue;
+            }
             let runs: Vec<String> = (1..=model.instances)
                 .map(|i| run_value(proc.pid, i))
                 .collect();
@@ -713,6 +753,7 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
         let arms: Vec<String> = model
             .procs
             .iter()
+            .filter(|proc| !proc_stateless(model, proc, observe))
             .flat_map(|proc| {
                 (1..=model.instances).map(move |i| format!("x = {} -> {i}", run_value(proc.pid, i)))
             })
@@ -720,7 +761,12 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
         if !arms.is_empty() {
             let _ = writeln!(out, "RunNo(x) == CASE {}", arms.join(" [] "));
         }
-    } else {
+    } else if !single_active(model, observe)
+        && model
+            .procs
+            .iter()
+            .any(|p| !proc_stateless(model, p, observe))
+    {
         let runs: Vec<String> = (1..=model.instances).map(|i| i.to_string()).collect();
         let _ = writeln!(out, "Runs == {{{}}}", runs.join(", "));
     }
@@ -740,10 +786,19 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
             }
         }
     }
-    if symmetry {
-        // Every permutation of the runs of each process and of the rows at
-        // once: none of them is named anywhere else in the module.
-        let mut sets: Vec<String> = model.procs.iter().map(|p| runs_name(model, p)).collect();
+    if has_symmetry(model, observe) {
+        // Every permutation of the runs of each stateful process and of the
+        // rows at once: none of them is named anywhere else in the module.
+        let mut sets: Vec<String> = if single_active(model, observe) {
+            Vec::new()
+        } else {
+            model
+                .procs
+                .iter()
+                .filter(|p| !proc_stateless(model, p, observe))
+                .map(|p| runs_name(model, p))
+                .collect()
+        };
         if multi {
             sets.push("Slots".into());
             sets.push("Ids".into());
@@ -820,7 +875,7 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
         );
     }
     out.push('\n');
-    let vars = trace_vars(model);
+    let vars = spec_vars(model, observe);
     if !trail {
         let _ = writeln!(out, "VARIABLES {}", vars.join(", "));
         let _ = writeln!(out, "vars == <<{}>>", vars.join(", "));
@@ -1331,6 +1386,9 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
             init.push(format!("given \\in SUBSET {fields}"));
         }
     }
+    if single_active(model, observe) {
+        init.push("active = 0".into());
+    }
     init.push("event = {}".into());
     if observe {
         let n = observed(model, "vals").map_or(String::new(), |v| format!(", n |-> {v}"));
@@ -1341,6 +1399,13 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
         init.push("step = [p |-> 0, k |-> 0, a |-> 0]".into());
     }
     for proc in &model.procs {
+        if proc_stateless(model, proc, observe) {
+            continue;
+        }
+        if single_active(model, observe) {
+            init.push(format!("{} = {}", proc_var(proc), idle_name(proc)));
+            continue;
+        }
         let runs = if symmetry {
             runs_name(model, proc)
         } else {
@@ -1354,45 +1419,48 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
     }
     let _ = writeln!(out, "Init ==\n{}", bullets(&init, 4, "/\\"));
     out.push('\n');
-    let mut names = Vec::new();
+    let mut next = Vec::new();
     for proc in &model.procs {
+        let no_k = proc_stateless(model, proc, observe) || single_active(model, observe);
         let mut mine = Vec::new();
         for action in &proc.actions {
             out.push_str(&action_text(model, proc, action, observe));
             out.push('\n');
-            mine.push(format!("{}(k)", action_name(proc, action)));
+            if no_k {
+                mine.push(action_name(proc, action));
+            } else {
+                mine.push(format!("{}(k)", action_name(proc, action)));
+            }
         }
-        if symmetry && !mine.is_empty() {
-            names.push(format!(
-                "\\E k \\in {} :\n{}",
-                runs_name(model, proc),
+        if mine.is_empty() {
+            continue;
+        }
+        if no_k {
+            next.extend(mine);
+        } else {
+            let runs = if symmetry {
+                runs_name(model, proc)
+            } else {
+                "Runs".into()
+            };
+            next.push(format!(
+                "\\E k \\in {runs} :\n{}",
                 bullets(&mine, 12, "\\/")
             ));
-        } else {
-            names.extend(mine);
         }
     }
-    let mut acts = Vec::new();
     if !observe {
         for (i, provider) in model.providers.iter().enumerate() {
             out.push_str(&provider_text(model, i, provider));
             out.push('\n');
-            acts.push(provider_name(i));
+            next.push(provider_name(i));
         }
         if model.havoc.is_some() {
             out.push_str(&havoc_text(model));
             out.push('\n');
-            acts.push(HAVOC_ACTION.into());
+            next.push(HAVOC_ACTION.into());
         }
     }
-    let mut next = Vec::new();
-    if symmetry {
-        // Each process quantifies over its own runs.
-        next.extend(names);
-    } else if !names.is_empty() {
-        next.push(format!("\\E k \\in Runs :\n{}", bullets(&names, 8, "\\/")));
-    }
-    next.extend(acts);
     if next.is_empty() {
         let _ = writeln!(out, "Next == FALSE");
     } else if next.len() == 1 {
@@ -1470,12 +1538,18 @@ fn provider_text(model: &Model, i: usize, provider: &super::model::ModelProvider
     };
     conj.push(format!("event' = {event}"));
     conj.push(format!("step' = [p |-> 0, k |-> 0, a |-> {}]", i + 1));
-    let mut unchanged: Vec<String> = shared_vars(model)
+    let mut unchanged: Vec<String> = shared_vars(model, false)
         .into_iter()
         .filter(|v| *v != "did" && *v != "event")
         .map(str::to_owned)
         .collect();
-    unchanged.extend(model.procs.iter().map(proc_var));
+    unchanged.extend(
+        model
+            .procs
+            .iter()
+            .filter(|p| !proc_stateless(model, p, false))
+            .map(proc_var),
+    );
     conj.push(format!("UNCHANGED <<{}>>", unchanged.join(", ")));
     let mut out = format!(
         "\\* The provider `{}` acts on the row.\n{} ==\n",
@@ -1568,12 +1642,18 @@ fn havoc_text(model: &Model) -> String {
     };
     conj.push(format!("event' = {event}"));
     conj.push("step' = [p |-> 0, k |-> 0, a |-> 0]".into());
-    let mut unchanged: Vec<String> = shared_vars(model)
+    let mut unchanged: Vec<String> = shared_vars(model, false)
         .into_iter()
         .filter(|v| !set.contains(v))
         .map(str::to_owned)
         .collect();
-    unchanged.extend(model.procs.iter().map(proc_var));
+    unchanged.extend(
+        model
+            .procs
+            .iter()
+            .filter(|p| !proc_stateless(model, p, false))
+            .map(proc_var),
+    );
     if !unchanged.is_empty() {
         conj.push(format!("UNCHANGED <<{}>>", unchanged.join(", ")));
     }
@@ -2001,16 +2081,18 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
             } => {
                 waits(model, cond, &mut s);
                 s.guard(can_be(cond, *value, &s.l, s.nums));
-                for (field, states) in narrows {
-                    let l = s.l.clone();
-                    s.set_local(&[(
-                        KNOWN.into(),
-                        format!(
-                            "IF {l}.{field} \\in {} THEN {l}.{KNOWN} ELSE {l}.{KNOWN} \\cap {}",
-                            set(&[UNKNOWN, NO_ROW]),
-                            set(states)
-                        ),
-                    )]);
+                if has_field(proc, KNOWN) {
+                    for (field, states) in narrows {
+                        let l = s.l.clone();
+                        s.set_local(&[(
+                            KNOWN.into(),
+                            format!(
+                                "IF {l}.{field} \\in {} THEN {l}.{KNOWN} ELSE {l}.{KNOWN} \\cap {}",
+                                set(&[UNKNOWN, NO_ROW]),
+                                set(states)
+                            ),
+                        )]);
+                    }
                 }
             }
             Micro::Pause => s.atomic = "NONE".into(),
@@ -2048,6 +2130,9 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                 s.set_local(&[(field.clone(), word)]);
             }
             Micro::TxEnd { atomic, commit } => {
+                if !model.has_tx {
+                    continue;
+                }
                 let (st, cm, rl) = (s.st.clone(), s.cm.clone(), s.rl.clone());
                 let (vs, cvs) = (s.vals.clone(), s.cvals.clone());
                 // Per row, with several rows.
@@ -2285,20 +2370,29 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         }
     }
     // The end of the step: where the instance stops, and what it forgets.
-    let local = match action.to {
-        None => idle_name(proc),
-        Some(_) => {
-            let mut ex = vec![format!("!.pc = {}", string(&pc_name(action.to)))];
-            for r in &action.resets {
-                if let Some(f) = proc.fields.iter().find(|f| f.name == *r) {
-                    ex.push(format!("!.{r} = {}", default_of(f.kind)));
-                }
-            }
-            format!("[{} EXCEPT {}]", s.l, ex.join(", "))
-        }
-    };
+    let stateless = proc_stateless(model, proc, observe);
+    let single = single_active(model, observe);
     let var = proc_var(proc);
-    let mut finals = vec![format!("{var}' = [{var} EXCEPT ![k] = {local}]")];
+    let mut finals = Vec::new();
+    if !stateless {
+        let local = match action.to {
+            None => idle_name(proc),
+            Some(_) => {
+                let mut ex = vec![format!("!.pc = {}", string(&pc_name(action.to)))];
+                for r in &action.resets {
+                    if let Some(f) = proc.fields.iter().find(|f| f.name == *r) {
+                        ex.push(format!("!.{r} = {}", default_of(f.kind)));
+                    }
+                }
+                format!("[{} EXCEPT {}]", s.l, ex.join(", "))
+            }
+        };
+        if single {
+            finals.push(format!("{var}' = {local}"));
+        } else {
+            finals.push(format!("{var}' = [{var} EXCEPT ![k] = {local}]"));
+        }
+    }
     finals.push(format!("status' = {}", s.st));
     if has_vals(model) {
         finals.push(format!("vals' = {}", s.vals));
@@ -2351,6 +2445,14 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         finals.push(format!("mark' = {}", s.mark));
         finals.push(format!("markBy' = {}", s.mark_by));
     }
+    if single {
+        let next_active = if !stateless && action.to.is_some() {
+            proc.pid
+        } else {
+            0
+        };
+        finals.push(format!("active' = {next_active}"));
+    }
     // A step that stands for several havoc-only processes emits its compact
     // place token (`*<pid>.<stmt>`) in TLA+; `run::explore` expands it back to
     // every place when reading checker output so checker step cost stays O(1)
@@ -2371,7 +2473,13 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
             string(s.outcome.map_or("hit", outcome_tag)),
         ));
     } else {
-        let k = if model.symmetry { "RunNo(k)" } else { "k" };
+        let k = if stateless || single {
+            "1"
+        } else if model.symmetry {
+            "RunNo(k)"
+        } else {
+            "k"
+        };
         finals.push(format!(
             "step' = [p |-> {}, k |-> {k}, a |-> {}]",
             proc.pid, action.id
@@ -2380,7 +2488,7 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
     let others: Vec<String> = model
         .procs
         .iter()
-        .filter(|p| p.pid != proc.pid)
+        .filter(|p| p.pid != proc.pid && !proc_stateless(model, p, observe))
         .map(proc_var)
         .collect();
     if !others.is_empty() {
@@ -2395,10 +2503,27 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         describe_kind(&stmt.kind),
         stmt.at
     );
-    let _ = writeln!(out, "{}(k) ==", action_name(proc, action));
-    let _ = writeln!(out, "    LET me == <<{}, k>>", proc.pid);
-    let _ = writeln!(out, "        l0 == {var}[k]");
-    let mut outer = vec![format!("l0.pc = {}", string(&pc_name(action.from)))];
+    if stateless || single {
+        let _ = writeln!(out, "{} ==", action_name(proc, action));
+        let _ = writeln!(out, "    LET me == <<{}, 1>>", proc.pid);
+        let init_local = if stateless { idle_name(proc) } else { var };
+        let _ = writeln!(out, "        l0 == {init_local}");
+    } else {
+        let _ = writeln!(out, "{}(k) ==", action_name(proc, action));
+        let _ = writeln!(out, "    LET me == <<{}, k>>", proc.pid);
+        let _ = writeln!(out, "        l0 == {var}[k]");
+    }
+    let mut outer = Vec::new();
+    if single {
+        if stateless || action.from.is_none() {
+            outer.push("active = 0".into());
+        } else {
+            outer.push(format!("active = {}", proc.pid));
+        }
+    }
+    if !stateless {
+        outer.push(format!("l0.pc = {}", string(&pc_name(action.from))));
+    }
     if model.has_atomic {
         outer.push("atomic \\in {NONE, me}".into());
     }
@@ -2812,7 +2937,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 row_vals = updated(model, s, &base, &updates, &at);
                 s.vals = s.put("vs", &vals, r, &row_vals);
             }
-            if stmt.in_tx {
+            if model.has_tx && stmt.in_tx {
                 s.rl = s.put("rl", &rl, r, "me");
             } else if model.has_tx {
                 s.cm = s.put("cm", &cm, r, &t);
@@ -2832,7 +2957,14 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             }
             if let Some(stamp) = stamp {
                 let (_, any) = takes(model, Some(*stamp), s);
-                take(model, proc, *stamp, any.as_deref(), stmt.in_tx, s);
+                take(
+                    model,
+                    proc,
+                    *stamp,
+                    any.as_deref(),
+                    model.has_tx && stmt.in_tx,
+                    s,
+                );
             }
             s.seen = Some((t, row_vals));
         }
@@ -3050,7 +3182,16 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 ..
             },
             Outcome::Hit,
-        ) if multi => bulk_write(model, s, filter, matches, to, changes, &at, stmt.in_tx),
+        ) if multi => bulk_write(
+            model,
+            s,
+            filter,
+            matches,
+            to,
+            changes,
+            &at,
+            model.has_tx && stmt.in_tx,
+        ),
         (
             StmtKind::Write {
                 field,
@@ -3133,7 +3274,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 row_vals = updated(model, s, &vv, &updates, &at);
                 s.vals = s.put("vs", &vals, r, &row_vals);
             }
-            if stmt.in_tx {
+            if model.has_tx && stmt.in_tx {
                 s.rl = s.put("rl", &rl, r, "me");
             } else if model.has_tx {
                 s.cm = s.put("cm", &cm, r, &t);
@@ -3142,10 +3283,21 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 }
             }
             if let Some(stamp) = stamp {
-                take(model, proc, *stamp, any.as_deref(), stmt.in_tx, s);
+                take(
+                    model,
+                    proc,
+                    *stamp,
+                    any.as_deref(),
+                    model.has_tx && stmt.in_tx,
+                    s,
+                );
             }
             if model.promise.is_none() {
-                let stale = format!("{from} \\notin {}.{KNOWN}", s.l);
+                let stale = if has_field(proc, KNOWN) {
+                    format!("{from} \\notin {}.{KNOWN}", s.l)
+                } else {
+                    "FALSE".into()
+                };
                 s.ev = s.bind(
                     "ev",
                     format!(
@@ -3198,7 +3350,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
             if model.has_tx {
                 s.guard(format!("Free({}, me)", s.at(&s.rl, r)));
             }
-            if stmt.in_tx {
+            if model.has_tx && stmt.in_tx {
                 let rl = s.rl.clone();
                 s.rl = s.put("rl", &rl, r, "me");
             }
@@ -3224,7 +3376,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                     _ => f,
                 };
                 s.guard(format!("{}.{path} \\in {{NONE, me}}", s.adv));
-                if stmt.in_tx {
+                if model.has_tx && stmt.in_tx {
                     s.adv = s.bind("adv", format!("[{} EXCEPT !.{path} = me]", s.adv));
                 }
             }
@@ -3294,7 +3446,7 @@ fn run(model: &Model, proc: &Proc, stmt: &super::model::Stmt, outcome: Outcome, 
                 s.rl.clone(),
             );
             let from;
-            if stmt.in_tx {
+            if model.has_tx && stmt.in_tx {
                 // Inside a transaction, unknown code may write through it or
                 // through another connection that commits at once.
                 let inner = s.choose("inner", "BOOLEAN");

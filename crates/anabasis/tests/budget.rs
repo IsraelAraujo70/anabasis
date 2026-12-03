@@ -403,13 +403,13 @@ fn check_exits_with_the_configured_code_when_a_model_is_too_large() {
 
 #[test]
 fn a_model_out_of_time_is_killed_with_its_checker() {
-    // Four runs of each process take the checker far past a second, already
-    // while it builds the model (the symmetry group of four interchangeable
-    // runs of each process): it must stop there too.
+    // Nine runs of the stateful process (`WalletsController.close`, 9! =
+    // 362,880 symmetry permutations) take the checker far past a second,
+    // already while it builds the model: it must stop there too.
     let (_dir, app) = project("kill", "seconds = 1\ntotal = 2");
     let toml = app.join("anabasis.toml");
     let text = fs::read_to_string(&toml).expect("anabasis.toml");
-    fs::write(&toml, format!("[check]\ninstances = 4\n\n{text}")).expect("anabasis.toml");
+    fs::write(&toml, format!("[check]\ninstances = 9\n\n{text}")).expect("anabasis.toml");
     let start = std::time::Instant::now();
     let out = run(&app, &[]);
     assert_eq!(

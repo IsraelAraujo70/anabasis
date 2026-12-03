@@ -219,6 +219,23 @@ milestone: unsupported patterns from the field test ([#57][#57] to
 [#65][#65]), state explosion ([#61][#61], [#93][#93], [#113][#113]) and
 the follow-ups of shipped work.
 
+- Try/catch state-space reductions ([#113][#113]), done in the PR that closes
+  it: sound local CFG/action reductions in `check/model/reduce.rs` (dead
+  post-outcome branch pruning, empty `known` narrowing suppression, backward/forward
+  `known`-reset tightening, unobserved non-narrowing read bypass, strong
+  bisimulation PC merging, idle-subsumed PC collapse, single-step committing
+  transaction folding), stateless process emission without per-process `p{pid}`/
+  `Sym`, and single-active-run decomposition on built-in status models with
+  subsumed `Havoc` (`docs/model.md`). On Cloud Run (`--type large`, release
+  builds, default 60 s budget, 5–7 interleaved A/B trials, 0 errors),
+  `.github/scripts/catch-project.py` drops from `1,728` to `5` states at
+  `M = 3` (`0.585 → 0.011 s`, 53× faster, identical verdicts/findings) and
+  graduates from `too-large` (>60 s) at `M = 8` to real verdicts in `0.020 s`
+  (`18` states, issue shape) and `0.465 s` (`1,098` states, default shape) on
+  `everystate`, with exact `TLC` parity (`1.095 s` and `2.638 s`), scaling to
+  `M = 40` (`66` states, `0.060 s`). Every corpus twin (108/108) stays
+  unchanged (verdicts, findings, and traces) on `everystate` and TLC;
+  extractor precision on after-commit hook loops remains tracked in [#109][#109].
 - Collapsed havoc-only scaling ([#110][#110]), done in the PR that closes
   it: collapsed havoc-only processes emit compact place tokens
   (`*<pid>.<stmt>`) in TLA+ without `Places`/`Expand`, and Rust expands
@@ -416,6 +433,7 @@ request.
 [#105]: https://github.com/IsraelAraujo70/anabasis/pull/105
 [#106]: https://github.com/IsraelAraujo70/anabasis/issues/106
 [#108]: https://github.com/IsraelAraujo70/anabasis/pull/108
+[#109]: https://github.com/IsraelAraujo70/anabasis/issues/109
 [#110]: https://github.com/IsraelAraujo70/anabasis/issues/110
 [#111]: https://github.com/IsraelAraujo70/anabasis/issues/111
 [#112]: https://github.com/IsraelAraujo70/anabasis/pull/112
