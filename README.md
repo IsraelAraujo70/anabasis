@@ -405,8 +405,9 @@ TLC 1.8.0 with the TLA+ CommunityModules and the TLAPS library on its
 classpath.
 
 It runs specs that extend the TLAPS library (`TLAPS`, `NaturalsInduction`,
-`WellFoundedInduction`, `FiniteSetTheorems`, `SequenceTheorems`; proofs are
-skipped, as by TLC) and these 15 CommunityModules modules, which it embeds:
+`WellFoundedInduction`, `FiniteSetTheorems`, `SequenceTheorems`; proof bodies
+are parsed and scope-checked as by SANY, and not evaluated during model
+checking, as by TLC) and these 15 CommunityModules modules, which it embeds:
 `Functions`, `Folds`, `FiniteSetsExt`, `SequencesExt`, `UndirectedGraphs`,
 `Bitwise`, `BagsExt`, `Relation`, `FunctionTheorems`, `Graphs`,
 `Combinatorics`, `DyadicRationals`, `VectorClocks`, `SVG`, `IOUtils`. Their
@@ -425,9 +426,7 @@ registers run when read-only from `ASSUME` or mutated in invariants,
 constraints, action constraints or postconditions with one worker.
 
 What it cannot promise TLC's answer for, it refuses by name with status 255
-before checking, never with a verdict (the
-[known differences](docs/tla-parity.md#known-differences) are the
-exceptions found so far: a few proof-body or `EXTENDS` SANY edge cases):
+before checking, never with a verdict (0 [known differences](docs/tla-parity.md#known-differences)):
 
 - a TLC option other than the ones above (and those without effect:
   `-cleanup`, `-nowarning`, `-noTE`, `-noTEBin`, `-noGenerateSpecTE`,
@@ -441,8 +440,12 @@ exceptions found so far: a few proof-body or `EXTENDS` SANY edge cases):
   TLC 1.8.0 disagree on plain specs (invariants, constraints, views,
   properties, or primed) or under `-workers N`, `TLCGet("config")` outside
   `.mode`/`.deadlock`/`.worker` (or `.worker` under `-workers auto`), a
-  `VIEW` together with a `PROPERTY`, a theorem named in the configuration,
-  an `ALIAS` that is not a record written in the spec;
+  `VIEW` together with a `PROPERTY` (TLC's liveness lasso length under
+  `VIEW` is non-deterministic even with one worker), a theorem named in the
+  configuration, an `ALIAS` that is not a record written in the spec,
+  cross-class `EXTENDS` symbol conflicts (e.g. a `THEOREM` vs a definition,
+  where TLC 1.7.4 and 1.8.0 disagree), and shadowed `EXTENDS` declarations
+  referenced inside the shadowed module;
 - what changes TLC's answer from run to run, or the counterexample it can
   rebuild: `RandomElement`, `JavaTime`, `Randomization`, `TLCGet("distinct")`
   outside invariants/postconditions (or in invariants under `-workers N`),

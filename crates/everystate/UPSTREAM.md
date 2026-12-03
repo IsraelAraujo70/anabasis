@@ -212,6 +212,27 @@ Each change is marked with an `anabasis:` comment.
   - `IOUtils!atoi`: accept Java `Integer.parseInt`'s 37 BMP Unicode `Nd`
     decimal digit blocks (`Character.digit(char, 10)`).
 
+- `src/ast.rs`, `src/parser.rs`, `src/modules.rs`: theorem proof-body SANY
+  scope checking and first-`EXTENDS`-wins declaration resolution (#172):
+  - `Unit::Theorem` retains `proof: Option<Proof>` (`Proof` and `ProofStep`
+    in `ast.rs`) and `Unit::Use(Vec<Node>)` retains top-level `USE`/`HIDE`
+    expressions instead of discarding proof bodies during parsing.
+  - `parser.rs` parses proof bodies with step-level awareness
+    (`parse_proof_opt(Some(0))`, `StepKind::{Num, Plus, Star}`,
+    `parse_steps`, `parse_use_body`, `parse_take_bounds`, `parse_step_defs`
+    with `LOCAL`) so top-level `<+>`/`<*>` steps and nested step hierarchies
+    are preserved accurately.
+  - `modules.rs` collects `INSTANCE` module references inside proofs during
+    SANY Phase 1 (`collect_proof_insts`), enforces SANY proof-body scoping
+    via `Loader::check_proof_scope` (`DEFINE` defs and named `INSTANCE` with
+    `WITH` target checks, `TAKE`, `PICK`, `ASSUME ... PROVE`, `SUFFICES`,
+    `HAVE`, `WITNESS`, `CASE`, `BY`, `USE`/`HIDE`, unnamed `INSTANCE` with
+    module-level same-origin/same-arity/stdlib rules and `WITH` target
+    checks, bare step definitions, `QED`, and top-level `Unit::Use`), and
+    applies first-`EXTENDS`-wins to `consts`, `vars`, and `ext_decls` so an
+    unreferenced shadowed `CONSTANT` in `EXTENDS A, B` no longer fails setup
+    as unassigned.
+
 ## Library modules
 
 `lib/` holds the TLA+ modules `anabasis tla` loads when a spec extends them

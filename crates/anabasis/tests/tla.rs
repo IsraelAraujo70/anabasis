@@ -5036,3 +5036,768 @@ fn divergent_java_only_and_external_effect_community_ops_stay_refused() {
         );
     }
 }
+
+/// Issue #172 item 1: shadowing inside theorem proof bodies (`DEFINE`, `TAKE`,
+/// `PICK`, `ASSUME..PROVE`, `SUFFICES`, `HAVE`, `WITNESS`, `CASE`, `BY`, `USE`,
+/// `HIDE`, `INSTANCE`, and bare step definitions) fails semantic analysis with
+/// exit 150 as on TLC 1.7.4 and TLC 1.8.0, while valid proof scoping (sibling
+/// subproofs, `PICK`/`SUFFICES` subproof exclusion, omitted step proofs,
+/// post-theorem module defs) still exits 0.
+#[test]
+fn proof_body_shadowing_matches_tlc_1_7_4_and_1_8_0() {
+    let base =
+        "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nD == 1\nInit == x = 0\nNext == x' = x\n";
+    let rejected: &[(&str, &str)] = &[
+        (
+            "define_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE x == 1\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "define_param_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE F(x) == x\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "define_body_quant_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE F == \\A x \\in {1} : x = 1\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "define_outer_def",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE D == 2\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "define_theorem_self",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE T == 1\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "define_two_steps_same",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE y == 1\n  <1>2. DEFINE y == 2\n  <1>3. QED OBVIOUS\n",
+        ),
+        (
+            "define_same_block_dup",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE y == 1\n               y == 2\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "define_outer_then_subproof",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE y == 1\n  <1>2. TRUE\n    <2>1. DEFINE y == 2\n    <2>2. QED OBVIOUS\n  <1>3. QED OBVIOUS\n",
+        ),
+        (
+            "define_nested_let",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE y == LET x == 1 IN x\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "define_fn_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE f[x \\in {1}] == x\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "bare_def_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. x == 1\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "no_proof_kw",
+            "THEOREM T == TRUE\n  <1>1. DEFINE x == 1\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "take_in_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. TAKE x \\in {1}\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "take_unbound_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. TAKE x\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "take_tuple_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. TAKE <<y, x>> \\in {<<1, 2>>}\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "take_then_define_same",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. TAKE y \\in {1}\n  <1>2. DEFINE y == 2\n  <1>3. QED OBVIOUS\n",
+        ),
+        (
+            "take_twice",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. TAKE y \\in {1}\n  <1>2. TAKE y \\in {1}\n  <1>3. QED OBVIOUS\n",
+        ),
+        (
+            "take_dup_same_step",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. TAKE y \\in {1}, y \\in {1}\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "pick_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. PICK x \\in {1} : TRUE\n    OBVIOUS\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "pick_unbound_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. PICK x : TRUE\n    OBVIOUS\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "pick_set_shadow",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. PICK y \\in {z \\in {1} : \\A x \\in {1} : TRUE} : TRUE\n    OBVIOUS\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "pick_body_shadow_self",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. PICK y \\in {1} : \\A y \\in {1} : TRUE\n    OBVIOUS\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "pick_then_next_step_shadow",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. PICK y \\in {1} : TRUE\n    OBVIOUS\n  <1>2. DEFINE y == 2\n  <1>3. QED OBVIOUS\n",
+        ),
+        (
+            "pick_twice",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. PICK y \\in {1} : TRUE OBVIOUS\n  <1>2. PICK y \\in {1} : TRUE OBVIOUS\n  <1>3. QED OBVIOUS\n",
+        ),
+        (
+            "have_quant_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. HAVE \\A x \\in {1} : x = 1\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "witness_quant_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. WITNESS \\A x \\in {1} : x = 1\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "case_quant_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. CASE \\A x \\in {1} : x = 1\n    OBVIOUS\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "claim_quant_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. \\A x \\in {1} : x = 1\n    OBVIOUS\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "assume_prove_new_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. ASSUME NEW x \\in {1} PROVE TRUE\n    OBVIOUS\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "assume_prove_new_in_subproof",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. ASSUME NEW y \\in {1} PROVE TRUE\n    <2>1. DEFINE y == 2\n    <2>2. QED OBVIOUS\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "suffices_expr_quant",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. SUFFICES \\A x \\in {1} : x = 1\n    OBVIOUS\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "suffices_assume_new_after_step",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. SUFFICES ASSUME NEW y \\in {1} PROVE TRUE\n    OBVIOUS\n  <1>2. DEFINE y == 2\n  <1>3. QED OBVIOUS\n",
+        ),
+        (
+            "thm_assume_new_in_proof",
+            "THEOREM T == ASSUME NEW y \\in {1} PROVE TRUE\nPROOF\n  <1>1. DEFINE y == 2\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "unnamed_thm_assume_new_in_proof",
+            "THEOREM ASSUME NEW y \\in {1} PROVE TRUE\nPROOF\n  <1>1. DEFINE y == 2\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "proof_by_quant_var",
+            "THEOREM T == TRUE\nPROOF BY \\A x \\in {1} : x = 1\n",
+        ),
+        (
+            "use_quant_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. USE \\A x \\in {1} : x = 1\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "hide_quant_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. HIDE \\A x \\in {1} : x = 1\n  <1>2. QED OBVIOUS\n",
+        ),
+        ("top_use_quant_var", "USE \\A x \\in {1} : x = 1\n"),
+        (
+            "qed_by_quant_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. QED BY \\A x \\in {1} : x = 1\n",
+        ),
+        (
+            "qed_structured_shadow",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. QED\n    <2>1. DEFINE x == 1\n    <2>2. QED OBVIOUS\n",
+        ),
+        (
+            "qed_structured_outer_bind",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE y == 1\n  <1>2. QED\n    <2>1. DEFINE y == 2\n    <2>2. QED OBVIOUS\n",
+        ),
+        (
+            "plus_pick_sibling_shadow",
+            "THEOREM T == TRUE\nPROOF\n  <+>1. PICK y \\in {1} : TRUE\n  <*>2. DEFINE y == 2\n  <*>3. QED OBVIOUS\n",
+        ),
+    ];
+    for (label, extra) in rejected {
+        let dir = TempDir::new(&format!("tla-172-proof-rej-{label}"));
+        fs::write(dir.0.join("M.tla"), format!("{base}{extra}====\n")).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        let out = ends_in_both_tlcs(&dir.0, "M", &[], 150, None, 0);
+        assert!(
+            out.contains("Parsing or semantic analysis failed."),
+            "{label}:\n{out}"
+        );
+    }
+
+    // Proof-body INSTANCE shadowing (unnamed and named, plus substitution bodies).
+    let inst_rejected: &[(&str, &str, &str)] = &[
+        (
+            "unnamed_inst_var",
+            "x == 1\n",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. INSTANCE B\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "unnamed_inst_then_def",
+            "y == 1\n",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. INSTANCE B\n  <1>2. DEFINE y == 2\n  <1>3. QED OBVIOUS\n",
+        ),
+        (
+            "named_inst_var",
+            "y == 1\n",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE x == INSTANCE B\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "named_inst_then_shadow",
+            "y == 1\n",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE I == INSTANCE B\n  <1>2. DEFINE I == 1\n  <1>3. QED OBVIOUS\n",
+        ),
+        (
+            "named_inst_subst_shadow",
+            "CONSTANT c\nFoo == c\n",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE I == INSTANCE B WITH c <- \\A x \\in {1} : TRUE\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "unnamed_inst_subst_shadow",
+            "CONSTANT c\nFoo == c\n",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. INSTANCE B WITH c <- \\A x \\in {1} : TRUE\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "unnamed_inst_diff_arity_op",
+            "D(a) == a\n",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. INSTANCE B\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "unnamed_inst_bogus_with",
+            "Foo == 1\n",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. INSTANCE B WITH bogus <- 1\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "named_inst_bogus_with",
+            "Foo == 1\n",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE I == INSTANCE B WITH bogus <- 1\n  <1>2. QED OBVIOUS\n",
+        ),
+    ];
+    for (label, b_body, extra) in inst_rejected {
+        let dir = TempDir::new(&format!("tla-172-proof-inst-{label}"));
+        fs::write(
+            dir.0.join("B.tla"),
+            format!("---- MODULE B ----\n{b_body}====\n"),
+        )
+        .expect("writes B");
+        fs::write(dir.0.join("M.tla"), format!("{base}{extra}====\n")).expect("writes M");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        let out = ends_in_both_tlcs(&dir.0, "M", &[], 150, None, 0);
+        assert!(
+            out.contains("Parsing or semantic analysis failed."),
+            "{label}:\n{out}"
+        );
+    }
+
+    // Proof-body shadowing of a CONSTANT.
+    let dir = TempDir::new("tla-172-proof-const");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\nEXTENDS Naturals\nCONSTANT C\nVARIABLE x\nInit == x = C\nNext == x' = x\nTHEOREM T == TRUE\nPROOF\n  <1>1. DEFINE C == 1\n  <1>2. QED OBVIOUS\n====\n",
+    )
+    .expect("writes M");
+    fs::write(
+        dir.0.join("M.cfg"),
+        "CONSTANT C = 1\nINIT Init\nNEXT Next\n",
+    )
+    .expect("writes cfg");
+    let out = ends_in_both_tlcs(&dir.0, "M", &[], 150, None, 0);
+    assert!(out.contains("Multiply-defined symbol 'C'"), "{out}");
+
+    // Positive controls: valid proof-body scoping must exit 0 on both TLCs.
+    let accepted: &[(&str, &str)] = &[
+        (
+            "sibling_subproofs",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. TRUE\n    <2>1. DEFINE y == 1\n    <2>2. QED OBVIOUS\n  <1>2. DEFINE y == 2\n  <1>3. QED OBVIOUS\n",
+        ),
+        (
+            "define_then_module_def",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE y == 1\n  <1>2. QED OBVIOUS\ny == 2\n",
+        ),
+        (
+            "pick_own_subproof_ok",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. PICK y \\in {1} : TRUE\n    <2>1. DEFINE y == 2\n    <2>2. QED OBVIOUS\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "assume_prove_after_step_ok",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. ASSUME NEW y \\in {1} PROVE TRUE\n    OBVIOUS\n  <1>2. DEFINE y == 2\n  <1>3. QED OBVIOUS\n",
+        ),
+        (
+            "omitted_step_proof_sibling_ok",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. ASSUME NEW y \\in {1} PROVE TRUE\n  <1>2. DEFINE y == 2\n  <1>3. QED OBVIOUS\n",
+        ),
+        (
+            "suffices_own_subproof_ok",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. SUFFICES ASSUME NEW y \\in {1} PROVE TRUE\n    <2>1. DEFINE y == 2\n    <2>2. QED OBVIOUS\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "nested_assume_prove_does_not_leak",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. SUFFICES ASSUME NEW y \\in {1}, ASSUME NEW z \\in {1} PROVE TRUE PROVE TRUE\n    OBVIOUS\n  <1>2. DEFINE z == 2\n  <1>3. QED OBVIOUS\n",
+        ),
+        (
+            "define_local_and_sibling_param",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. DEFINE LOCAL f(y) == y\n               g == \\A y \\in {1} : TRUE\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "step_name_equals_var",
+            "THEOREM T == TRUE\nPROOF\n  <1>x. TRUE OBVIOUS\n  <1>2. QED OBVIOUS\n",
+        ),
+    ];
+    for (label, extra) in accepted {
+        let dir = TempDir::new(&format!("tla-172-proof-ok-{label}"));
+        fs::write(dir.0.join("M.tla"), format!("{base}{extra}====\n")).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "M", &[], 0, Some(1), 0);
+    }
+
+    // Proof-body INSTANCE positive controls: shared EXTENDS Naturals, repeated INSTANCE,
+    // same-arity operator, and same-origin theorem all exit 0 on both TLCs.
+    let inst_ok: &[(&str, &str, &str)] = &[
+        (
+            "shared_naturals",
+            "EXTENDS Naturals\nFoo == 1 + 1\n",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. INSTANCE B\n  <1>2. QED OBVIOUS\n",
+        ),
+        (
+            "inst_twice_and_same_origin_thm",
+            "Foo == 1\nTHEOREM Th == ASSUME TRUE PROVE TRUE\n",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. INSTANCE B\n  <1>2. INSTANCE B\n  <1>3. QED OBVIOUS\n",
+        ),
+        (
+            "same_arity_op",
+            "D == 2\n",
+            "THEOREM T == TRUE\nPROOF\n  <1>1. INSTANCE B\n  <1>2. QED OBVIOUS\n",
+        ),
+    ];
+    for (label, b_body, extra) in inst_ok {
+        let dir = TempDir::new(&format!("tla-172-proof-inst-ok-{label}"));
+        fs::write(
+            dir.0.join("B.tla"),
+            format!("---- MODULE B ----\n{b_body}====\n"),
+        )
+        .expect("writes B");
+        fs::write(dir.0.join("M.tla"), format!("{base}{extra}====\n")).expect("writes M");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "M", &[], 0, Some(1), 0);
+    }
+}
+
+/// Issue #172 item 2: `EXTENDS A, B` where `A` declares `VARIABLE x` and `B`
+/// declares `CONSTANT x` (or vice versa, or both declare `VARIABLE x`) follows
+/// SANY's first-`EXTENDS`-wins rule on both TLC 1.7.4 and TLC 1.8.0.
+#[test]
+fn extends_variable_vs_constant_matches_tlc_1_7_4_and_1_8_0() {
+    // A: VARIABLE x, B: CONSTANT x -> x is a variable (exit 0), not an unassigned constant.
+    let dir = TempDir::new("tla-172-ext-var-const");
+    fs::write(
+        dir.0.join("A.tla"),
+        "---- MODULE A ----\nVARIABLE x\n====\n",
+    )
+    .expect("writes A");
+    fs::write(
+        dir.0.join("B.tla"),
+        "---- MODULE B ----\nCONSTANT x\n====\n",
+    )
+    .expect("writes B");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\nEXTENDS A, B\nInit == x = 0\nNext == x' = x\n====\n",
+    )
+    .expect("writes M");
+    fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+    ends_in_both_tlcs(&dir.0, "M", &[], 0, Some(1), 0);
+
+    // Re-declaring `VARIABLE x` in M after `EXTENDS A, B` (A: VARIABLE x, B: CONSTANT x) also exits 0.
+    let dir = TempDir::new("tla-172-ext-var-const-redecl");
+    fs::write(
+        dir.0.join("A.tla"),
+        "---- MODULE A ----\nVARIABLE x\n====\n",
+    )
+    .expect("writes A");
+    fs::write(
+        dir.0.join("B.tla"),
+        "---- MODULE B ----\nCONSTANT x\n====\n",
+    )
+    .expect("writes B");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\nEXTENDS A, B\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+    )
+    .expect("writes M");
+    fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+    ends_in_both_tlcs(&dir.0, "M", &[], 0, Some(1), 0);
+
+    // Diamond EXTENDS sharing a single origin module C (`VARIABLE x`) with B referencing x runs as on TLC.
+    let dir = TempDir::new("tla-172-ext-diamond-var");
+    fs::write(
+        dir.0.join("C.tla"),
+        "---- MODULE C ----\nVARIABLE x\n====\n",
+    )
+    .expect("writes C");
+    fs::write(dir.0.join("A.tla"), "---- MODULE A ----\nEXTENDS C\n====\n").expect("writes A");
+    fs::write(
+        dir.0.join("B.tla"),
+        "---- MODULE B ----\nEXTENDS Naturals, C\nUseB == x + 1\n====\n",
+    )
+    .expect("writes B");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\nEXTENDS Naturals, A, B\nInit == x = 0\nNext == x' = (x + 1) % 2\nInv == UseB = x + 1\n====\n",
+    )
+    .expect("writes M");
+    fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("writes cfg");
+    ends_in_both_tlcs(&dir.0, "M", &[], 0, Some(2), 0);
+
+    // Reversed: A: CONSTANT x, B: VARIABLE x -> x is a constant (exit 151 unassigned, 0 when assigned).
+    let dir = TempDir::new("tla-172-ext-const-var-unassigned");
+    fs::write(
+        dir.0.join("A.tla"),
+        "---- MODULE A ----\nCONSTANT x\n====\n",
+    )
+    .expect("writes A");
+    fs::write(
+        dir.0.join("B.tla"),
+        "---- MODULE B ----\nVARIABLE x\n====\n",
+    )
+    .expect("writes B");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\nEXTENDS A, B\nInit == x = 0\nNext == x' = x\n====\n",
+    )
+    .expect("writes M");
+    fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+    ends_in_both_tlcs(&dir.0, "M", &[], 151, None, 0);
+
+    let dir = TempDir::new("tla-172-ext-const-var-assigned");
+    fs::write(
+        dir.0.join("A.tla"),
+        "---- MODULE A ----\nCONSTANT x\n====\n",
+    )
+    .expect("writes A");
+    fs::write(
+        dir.0.join("B.tla"),
+        "---- MODULE B ----\nVARIABLE x\n====\n",
+    )
+    .expect("writes B");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\nEXTENDS A, B\nVARIABLE y\nInit == y = x\nNext == y' = y\nInv == y = 5\n====\n",
+    )
+    .expect("writes M");
+    fs::write(
+        dir.0.join("M.cfg"),
+        "CONSTANT x = 5\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .expect("writes cfg");
+    ends_in_both_tlcs(&dir.0, "M", &[], 0, Some(1), 0);
+
+    // Conservative Round-2 closure: when a shadowed EXTENDS declaration from a
+    // distinct origin module is referenced inside the shadowed module (e.g.
+    // `UseB == x + 1`, `P == [](x' = x)`, `Bad == 11 \in {n \in Nat : n = x}`,
+    // or `Op == ENABLED (x' = 1)`), refuse by name (status 255) instead of
+    // mutating B's declaration globally.
+    for (label, b_body, m_extra) in [
+        (
+            "var_const_use_b",
+            "EXTENDS Naturals\nCONSTANT x\nUseB == x + 1\n",
+            "Inv == UseB = x + 1\n",
+        ),
+        (
+            "var_const_temporal_prime",
+            "CONSTANT x\nP == [](x' = x)\n",
+            "",
+        ),
+        (
+            "var_const_inst_setfilter",
+            "EXTENDS Naturals\nCONSTANT x\nBad == 11 \\in {n \\in Nat : n = x}\n",
+            "I == INSTANCE B WITH x <- 10\nInv == I!Bad\n",
+        ),
+        (
+            "var_const_inst_enabled",
+            "CONSTANT x\nOp == ENABLED (x' = 1)\n",
+            "I == INSTANCE B WITH x <- 10\nInv == ~I!Op\n",
+        ),
+    ] {
+        let dir = TempDir::new(&format!("tla-172-ext-shadowed-decl-refuse-{label}"));
+        fs::write(
+            dir.0.join("A.tla"),
+            "---- MODULE A ----\nVARIABLE x\n====\n",
+        )
+        .expect("writes A");
+        fs::write(
+            dir.0.join("B.tla"),
+            format!("---- MODULE B ----\n{b_body}====\n"),
+        )
+        .expect("writes B");
+        fs::write(
+            dir.0.join("M.tla"),
+            format!(
+                "---- MODULE M ----\nEXTENDS Naturals, A, B\nInit == x = 0\nNext == x' = x\n{m_extra}====\n"
+            ),
+        )
+        .expect("writes M");
+        let cfg = if m_extra.contains("Inv ==") {
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n"
+        } else {
+            "INIT Init\nNEXT Next\n"
+        };
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        assert_eq!(mine.exit, 255, "{label}:\n{stdout}");
+        assert!(
+            stdout.contains("shadowed EXTENDS declaration 'x' referenced in B (shadowed by A"),
+            "{label}:\n{stdout}"
+        );
+    }
+}
+
+/// Issue #172 item 3: cross-class `EXTENDS A, B` conflicts (e.g. `THEOREM T`
+/// vs `T == 1`, `ASSUME T` vs `T == 1`, `VARIABLE`/`CONSTANT` vs `Def` or
+/// `THEOREM`) cause TLC 1.7.4 to print a SANY error and continue while TLC
+/// 1.8.0 exits 150. `anabasis tla` refuses them by name (status 255) instead
+/// of giving a verdict that disagrees with either TLC, while allowing same-class
+/// `EXTENDS`, `LOCAL` symbols, and diamond `EXTENDS`.
+#[test]
+fn extends_cross_class_conflicts_are_refused_by_name() {
+    let refused_cases: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "thm_vs_def",
+            "THEOREM T == TRUE\n",
+            "T == 1\n",
+            "EXTENDS A, B\nVARIABLE x\nInit == x = 0\nNext == x' = x\n",
+            "EXTENDS conflict on 'T' between A and B",
+        ),
+        (
+            "def_vs_thm",
+            "T == 1\n",
+            "THEOREM T == TRUE\n",
+            "EXTENDS A, B\nVARIABLE x\nInit == x = 0\nNext == x' = x\n",
+            "EXTENDS conflict on 'T' between A and B",
+        ),
+        (
+            "thm_ap_vs_def",
+            "THEOREM T == ASSUME TRUE PROVE TRUE\n",
+            "T == 1\n",
+            "EXTENDS A, B\nVARIABLE x\nInit == x = 0\nNext == x' = x\n",
+            "EXTENDS conflict on 'T' between A and B",
+        ),
+        (
+            "assume_vs_def",
+            "ASSUME T == TRUE\n",
+            "T == 1\n",
+            "EXTENDS A, B\nVARIABLE x\nInit == x = 0\nNext == x' = x\n",
+            "EXTENDS conflict on 'T' between A and B",
+        ),
+        (
+            "var_vs_def",
+            "VARIABLE x\n",
+            "x == 1\n",
+            "EXTENDS A, B\nInit == x = 0\nNext == x' = x\n",
+            "EXTENDS conflict on 'x' between A and B",
+        ),
+        (
+            "const_vs_def",
+            "CONSTANT c\n",
+            "c == 1\n",
+            "EXTENDS A, B\nVARIABLE x\nInit == x = 0\nNext == x' = x\n",
+            "EXTENDS conflict on 'c' between A and B",
+        ),
+        (
+            "thm_vs_var",
+            "THEOREM T == TRUE\n",
+            "VARIABLE T\n",
+            "EXTENDS A, B\nInit == T = 0\nNext == T' = T\n",
+            "EXTENDS conflict on 'T' between A and B",
+        ),
+        (
+            "thm_vs_inst",
+            "THEOREM I == TRUE\n",
+            "I == INSTANCE C\n",
+            "EXTENDS A, B\nVARIABLE x\nInit == x = 0\nNext == x' = x\n",
+            "EXTENDS conflict on 'I' between A and B",
+        ),
+        (
+            "var_vs_inst",
+            "VARIABLE I\n",
+            "I == INSTANCE C\n",
+            "EXTENDS A, B\nInit == I = 0\nNext == I' = I\n",
+            "EXTENDS conflict on 'I' between A and B",
+        ),
+        (
+            "transitive_ext_thm_vs_def",
+            "EXTENDS C\n",
+            "T == 1\n",
+            "EXTENDS A, B\nVARIABLE x\nInit == x = 0\nNext == x' = x\n",
+            "EXTENDS conflict on 'T' between A and B",
+        ),
+        (
+            "transitive_inst_thm_vs_def",
+            "INSTANCE C\n",
+            "T == 1\n",
+            "EXTENDS A, B\nVARIABLE x\nInit == x = 0\nNext == x' = x\n",
+            "EXTENDS conflict on 'T' between A and B",
+        ),
+    ];
+    for (label, a_body, b_body, m_body, needle) in refused_cases {
+        let dir = TempDir::new(&format!("tla-172-ext-refuse-{label}"));
+        fs::write(
+            dir.0.join("C.tla"),
+            "---- MODULE C ----\nTHEOREM T == TRUE\nFoo == 1\n====\n",
+        )
+        .expect("writes C");
+        fs::write(
+            dir.0.join("A.tla"),
+            format!("---- MODULE A ----\n{a_body}====\n"),
+        )
+        .expect("writes A");
+        fs::write(
+            dir.0.join("B.tla"),
+            format!("---- MODULE B ----\n{b_body}====\n"),
+        )
+        .expect("writes B");
+        fs::write(
+            dir.0.join("M.tla"),
+            format!("---- MODULE M ----\n{m_body}====\n"),
+        )
+        .expect("writes M");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        assert_eq!(mine.exit, 255, "{label}:\n{stdout}");
+        assert!(stdout.contains(needle), "{label}:\n{stdout}");
+        // Verify empirically on the canonical #172 item 3 case that TLC 1.7.4 and TLC 1.8.0 disagree.
+        if *label == "thm_vs_def" {
+            if let Some(tlc) = tlc_checker() {
+                assert_eq!(tlc_in(&tlc, &dir.0, "M", &[]).exit, 0);
+            }
+            if let Some(lib) = library_tlc_checker() {
+                assert_eq!(library_tlc_in(&lib, &dir.0, "M", &[]).0.exit, 150);
+            }
+        }
+    }
+
+    // Conflict against a built-in standard module export (`Naturals!Nat` vs `THEOREM Nat`).
+    let dir = TempDir::new("tla-172-ext-refuse-nat");
+    fs::write(
+        dir.0.join("A.tla"),
+        "---- MODULE A ----\nTHEOREM Nat == TRUE\n====\n",
+    )
+    .expect("writes A");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\nEXTENDS Naturals, A\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+    )
+    .expect("writes M");
+    fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+    let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+    assert_eq!(mine.exit, 255, "nat_vs_thm:\n{stdout}");
+    assert!(
+        stdout.contains("EXTENDS conflict on 'Nat' between Naturals and A"),
+        "nat_vs_thm:\n{stdout}"
+    );
+
+    // Positive controls: LOCAL defs, diamond EXTENDS, and same-class EXTENDS run as on both TLCs.
+    let ok_cases: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "local_no_conflict",
+            "LOCAL T == 1\n",
+            "THEOREM T == TRUE\n",
+            "EXTENDS A, B\nVARIABLE x\nInit == x = 0\nNext == x' = x\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "diamond_thm",
+            "EXTENDS C\n",
+            "EXTENDS C\n",
+            "EXTENDS A, B\nVARIABLE x\nInit == x = 0\nNext == x' = x\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "thm_vs_assume_same_class",
+            "THEOREM T == TRUE\n",
+            "ASSUME T == TRUE\n",
+            "EXTENDS A, B\nVARIABLE x\nInit == x = 0\nNext == x' = x\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "def_vs_def_first_wins",
+            "Op == 1\n",
+            "Op == 2\n",
+            "EXTENDS A, B\nVARIABLE x\nInit == x = Op\nNext == x' = x\nInv == x = 1\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "inst_vs_def_same_class",
+            "I == INSTANCE C\n",
+            "I == 1\n",
+            "EXTENDS A, B\nVARIABLE x\nInit == x = 0\nNext == x' = x\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+    ];
+    for (label, a_body, b_body, m_body, cfg) in ok_cases {
+        let dir = TempDir::new(&format!("tla-172-ext-ok-{label}"));
+        fs::write(
+            dir.0.join("C.tla"),
+            "---- MODULE C ----\nTHEOREM T == TRUE\nFoo == 1\n====\n",
+        )
+        .expect("writes C");
+        fs::write(
+            dir.0.join("A.tla"),
+            format!("---- MODULE A ----\n{a_body}====\n"),
+        )
+        .expect("writes A");
+        fs::write(
+            dir.0.join("B.tla"),
+            format!("---- MODULE B ----\n{b_body}====\n"),
+        )
+        .expect("writes B");
+        fs::write(
+            dir.0.join("M.tla"),
+            format!("---- MODULE M ----\n{m_body}====\n"),
+        )
+        .expect("writes M");
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "M", &[], 0, Some(1), 0);
+    }
+}
+
+/// Issue #159: `VIEW` with `PROPERTY` or `PROPERTIES` stays refused by name
+/// (status 255) because TLC rebuilds liveness counterexamples from the view
+/// (non-deterministic across single-worker runs on real specs, tlaplus/tlaplus#1045,
+/// and 3 vs 4 states on `ViewProp`).
+#[test]
+fn view_with_properties_is_refused_and_viewprop_tlc_lasso_is_pinned() {
+    let dir = TempDir::new("tla-159-view-properties");
+    fs::write(
+        dir.0.join("ViewPropPlural.tla"),
+        fs::read_to_string(fixtures().join("ViewProp.tla"))
+            .expect("reads ViewProp.tla")
+            .replace("MODULE ViewProp", "MODULE ViewPropPlural"),
+    )
+    .expect("writes spec");
+    fs::write(
+        dir.0.join("ViewPropPlural.cfg"),
+        "SPECIFICATION Spec\nVIEW View\nPROPERTIES Often\n",
+    )
+    .expect("writes cfg");
+    let (mine, stdout) = anabasis_in(&dir.0, "ViewPropPlural", &[]);
+    assert_eq!(mine.exit, 255, "plural PROPERTIES:\n{stdout}");
+    assert!(
+        stdout.contains("the configuration keyword VIEW with a PROPERTY (ViewPropPlural.cfg)"),
+        "{stdout}"
+    );
+    // Confirm on real TLC 1.7.4 and 1.8.0 that ViewProp itself violates with a 3-state lasso.
+    let want_tlc = Outcome {
+        exit: 13,
+        distinct: Some(3),
+        trace: 3,
+    };
+    if let Some(tlc) = tlc_checker() {
+        assert_eq!(tlc_in(&tlc, &dir.0, "ViewPropPlural", &[]), want_tlc);
+    }
+    if let Some(lib) = library_tlc_checker() {
+        assert_eq!(
+            library_tlc_in(&lib, &dir.0, "ViewPropPlural", &[]).0,
+            want_tlc
+        );
+    }
+}

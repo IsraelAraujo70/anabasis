@@ -196,6 +196,27 @@ impl Node {
     }
 }
 
+// anabasis: keep proof bodies for SANY scope checking (#172)
+pub enum Proof {
+    Leaf(Vec<Node>),
+    Steps(Vec<ProofStep>),
+}
+
+pub enum ProofStep {
+    Use(Vec<Node>),
+    Define(Vec<LetDef>),
+    Take(Vec<Bound>, Loc),
+    Pick { bounds: Vec<Bound>, body: Node, proof: Option<Proof>, loc: Loc },
+    Have(Node),
+    Witness(Vec<Node>),
+    Case(Node, Option<Proof>),
+    Suffices { e: Node, proof: Option<Proof> },
+    AssumeProve { e: Node, proof: Option<Proof> },
+    Instance(InstNode),
+    Claim(Node, Option<Proof>),
+    Qed(Option<Proof>),
+}
+
 pub enum Unit {
     Variables(Vec<Name>),
     Constants(Vec<Param>),
@@ -204,7 +225,9 @@ pub enum Unit {
     Def(DefNode),
     Instance(InstNode),
     Assume { name: Option<Name>, e: Node, loc: Loc, axiom: bool },
-    Theorem { name: Option<Name>, e: Node, loc: Loc },
+    Theorem { name: Option<Name>, e: Node, proof: Option<Proof>, loc: Loc },
+    // anabasis: keep top-level USE/HIDE fact expressions for SANY scope checking (#172)
+    Use(Vec<Node>),
     Module(ModuleNode),
 }
 

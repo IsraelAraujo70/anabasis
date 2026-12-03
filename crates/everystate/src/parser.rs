@@ -6,6 +6,14 @@ use crate::lexer::{lex, Tok, T};
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
+// anabasis: proof step level marker (`<N>`, `<+>`, `<*>`) for proof-body block nesting (#172)
+#[derive(Copy, Clone)]
+enum StepKind {
+    Num(u32),
+    Plus,
+    Star,
+}
+
 // (lo, hi)
 fn infix(op: &str) -> Option<(i32, i32)> {
     Some(match op {
@@ -336,8 +344,8 @@ impl Parser {
                 }
                 "USE" | "HIDE" => {
                     self.next()?;
-                    self.parse_use_body()?;
-                    return Ok(None);
+                    let exprs = self.parse_use_body()?;
+                    return Ok(Some(Unit::Use(exprs)));
                 }
                 _ => {}
             }
@@ -350,8 +358,8 @@ impl Parser {
                 }
                 let e = if self.iskw("ASSUME") { self.parse_assume_prove()? } else { self.parse_expr()? };
                 let loc = [t.line, t.col, self.last.line, self.last.ec];
-                self.parse_proof_opt()?;
-                return Ok(Some(Unit::Theorem { name: nm, e, loc }));
+                let proof = self.parse_proof_opt(Some(0))?;
+                return Ok(Some(Unit::Theorem { name: nm, e, proof, loc }));
             }
         }
         Ok(Some(match self.parse_def()? {
@@ -541,14 +549,15 @@ impl Parser {
         Ok(self.mk_t(&t, E::AssumeProve(items, Box::new(prove))))
     }
 
-    fn parse_use_body(&mut self) -> R<()> {
+    fn parse_use_body(&mut self) -> R<Vec<Node>> {
+        let mut exprs = vec![];
         self.eat_kw("ONLY")?;
         if !(self.iskw("DEF") || self.iskw("DEFS")) {
             loop {
                 if self.eat_kw("MODULE")? {
                     self.expect_id()?;
                 } else {
-                    self.parse_expr()?;
+                    exprs.push(self.parse_expr()?);
                 }
                 if !self.eat_op(",")? {
                     break;
@@ -563,126 +572,189 @@ impl Parser {
                 } else if self.peek().t == T::Op && &*self.peek().v != "(" {
                     self.next()?;
                 } else {
-                    self.parse_op_arg()?;
+                    exprs.push(self.parse_op_arg()?);
                 }
                 if !self.eat_op(",")? {
                     break;
                 }
             }
         }
-        Ok(())
+        Ok(exprs)
     }
 
-    fn parse_proof_opt(&mut self) -> R<()> {
+    // anabasis: classify `<N>...`, `<+>...`, `<*>...` proof step levels so omitted step proofs
+    // do not swallow sibling steps into a child subproof scope (#172).
+    fn step_kind(tok: &Tok) -> Option<StepKind> {
+        if tok.t != T::Step {
+            return None;
+        }
+        let s = tok.v.strip_prefix('<')?;
+        let end = s.find('>')?;
+        let lvl = &s[..end];
+        if lvl == "+" {
+            Some(StepKind::Plus)
+        } else if lvl == "*" {
+            Some(StepKind::Star)
+        } else {
+            lvl.parse::<u32>().ok().map(StepKind::Num)
+        }
+    }
+
+    fn parse_proof_opt(&mut self, parent_level: Option<u32>) -> R<Option<Proof>> {
         let t = self.peek().clone();
         if t.t == T::Kw {
             match &*t.v {
                 "PROOF" => {
                     self.next()?;
-                    return self.parse_proof_opt();
+                    return self.parse_proof_opt(parent_level);
                 }
                 "OBVIOUS" | "OMITTED" => {
                     self.next()?;
-                    return Ok(());
+                    return Ok(None);
                 }
                 "BY" => {
                     self.next()?;
-                    return self.parse_use_body();
+                    return Ok(Some(Proof::Leaf(self.parse_use_body()?)));
                 }
                 _ => {}
             }
         }
         if t.t == T::Step {
-            self.parse_steps()?;
+            if let Some(pl) = parent_level {
+                match Self::step_kind(&t) {
+                    Some(StepKind::Num(lv)) if lv <= pl => return Ok(None),
+                    Some(StepKind::Star) => return Ok(None),
+                    _ => {}
+                }
+            }
+            let expected = match Self::step_kind(&t) {
+                Some(StepKind::Num(lv)) => Some(lv),
+                Some(StepKind::Plus) => parent_level.map(|pl| pl + 1),
+                _ => parent_level,
+            };
+            return Ok(Some(Proof::Steps(self.parse_steps(expected)?)));
         }
-        Ok(())
+        Ok(None)
     }
 
-    fn parse_steps(&mut self) -> R<()> {
+    fn parse_steps(&mut self, expected_level: Option<u32>) -> R<Vec<ProofStep>> {
+        let mut steps = vec![];
+        let block_level = match Self::step_kind(self.peek()) {
+            Some(StepKind::Num(lv)) => Some(lv),
+            _ => expected_level,
+        };
         loop {
             if self.peek().t != T::Step {
-                return Ok(());
+                return Ok(steps);
             }
-            self.next()?;
+            if let (Some(bl), Some(StepKind::Num(lv))) = (block_level, Self::step_kind(self.peek())) {
+                if lv < bl {
+                    return Ok(steps);
+                }
+            }
+            let st = self.next()?;
             let k = self.peek().clone();
             if k.t == T::Kw {
                 match &*k.v {
                     "QED" => {
                         self.next()?;
-                        return self.parse_proof_opt();
+                        let p = self.parse_proof_opt(block_level)?;
+                        steps.push(ProofStep::Qed(p));
+                        return Ok(steps);
                     }
                     "USE" | "HIDE" => {
                         self.next()?;
-                        self.parse_use_body()?;
+                        steps.push(ProofStep::Use(self.parse_use_body()?));
                         continue;
                     }
                     "DEFINE" => {
                         self.next()?;
-                        self.parse_step_defs()?;
+                        steps.push(ProofStep::Define(self.parse_step_defs()?));
                         continue;
                     }
                     "HAVE" => {
                         self.next()?;
-                        self.parse_expr()?;
+                        steps.push(ProofStep::Have(self.parse_expr()?));
                         continue;
                     }
                     "WITNESS" => {
                         self.next()?;
+                        let mut exprs = vec![];
                         loop {
-                            self.parse_expr()?;
+                            exprs.push(self.parse_expr()?);
                             if !self.eat_op(",")? {
                                 break;
                             }
                         }
+                        steps.push(ProofStep::Witness(exprs));
                         continue;
                     }
                     "TAKE" => {
                         self.next()?;
-                        self.parse_take_bounds()?;
+                        let bounds = self.parse_take_bounds()?;
+                        let loc = [st.line, st.col, self.last.line, self.last.ec];
+                        steps.push(ProofStep::Take(bounds, loc));
                         continue;
                     }
                     "PICK" => {
                         self.next()?;
-                        self.parse_take_bounds()?;
+                        let bounds = self.parse_take_bounds()?;
                         self.expect_op(":")?;
-                        self.parse_expr()?;
-                        self.parse_proof_opt()?;
+                        let body = self.parse_expr()?;
+                        let loc = [st.line, st.col, self.last.line, self.last.ec];
+                        let proof = self.parse_proof_opt(block_level)?;
+                        steps.push(ProofStep::Pick { bounds, body, proof, loc });
                         continue;
                     }
                     "CASE" => {
                         self.next()?;
-                        self.parse_expr()?;
-                        self.parse_proof_opt()?;
+                        let e = self.parse_expr()?;
+                        let proof = self.parse_proof_opt(block_level)?;
+                        steps.push(ProofStep::Case(e, proof));
                         continue;
                     }
                     "SUFFICES" => {
                         self.next()?;
-                        if self.iskw("ASSUME") {
-                            self.parse_assume_prove()?;
+                        let e = if self.iskw("ASSUME") {
+                            self.parse_assume_prove()?
                         } else {
-                            self.parse_expr()?;
-                        }
-                        self.parse_proof_opt()?;
+                            self.parse_expr()?
+                        };
+                        let proof = self.parse_proof_opt(block_level)?;
+                        steps.push(ProofStep::Suffices { e, proof });
                         continue;
                     }
                     "ASSUME" => {
-                        self.parse_assume_prove()?;
-                        self.parse_proof_opt()?;
+                        let e = self.parse_assume_prove()?;
+                        let proof = self.parse_proof_opt(block_level)?;
+                        steps.push(ProofStep::AssumeProve { e, proof });
+                        continue;
+                    }
+                    "LOCAL" => {
+                        self.next()?;
+                        if self.iskw("INSTANCE") {
+                            let mut i = self.parse_instance()?;
+                            i.local = true;
+                            steps.push(ProofStep::Instance(i));
+                        } else {
+                            steps.push(ProofStep::Define(self.parse_step_defs()?));
+                        }
                         continue;
                     }
                     "INSTANCE" => {
-                        self.parse_instance()?;
+                        steps.push(ProofStep::Instance(self.parse_instance()?));
                         continue;
                     }
                     _ => {}
                 }
             }
             if self.looks_like_def() {
-                self.parse_step_defs()?;
+                steps.push(ProofStep::Define(self.parse_step_defs()?));
                 continue;
             }
-            self.parse_expr()?;
-            self.parse_proof_opt()?;
+            let e = self.parse_expr()?;
+            let proof = self.parse_proof_opt(block_level)?;
+            steps.push(ProofStep::Claim(e, proof));
         }
     }
 
@@ -690,6 +762,7 @@ impl Parser {
         let save = self.p;
         let save_last = self.last.clone();
         let js = self.js.clone();
+        let _ = self.eat_kw("LOCAL");
         let t = self.peek().clone();
         let r = if t.t != T::Id && !(t.t == T::Op && prefix(&t.v).is_some()) { false } else { self.parse_def().is_ok() };
         self.p = save;
@@ -698,31 +771,45 @@ impl Parser {
         r
     }
 
-    fn parse_step_defs(&mut self) -> R<()> {
+    fn parse_step_defs(&mut self) -> R<Vec<LetDef>> {
+        let mut defs = vec![];
         loop {
-            self.parse_def()?;
-            if !(self.peek().t == T::Id && self.looks_like_def()) {
+            let local = self.eat_kw("LOCAL")?;
+            let mut d = self.parse_def()?;
+            if local {
+                match &mut d {
+                    LetDef::Def(dn) => dn.local = true,
+                    LetDef::Inst(i) => i.local = true,
+                }
+            }
+            defs.push(d);
+            if !((self.peek().t == T::Id || self.iskw("LOCAL")) && self.looks_like_def()) {
                 break;
             }
         }
-        Ok(())
+        Ok(defs)
     }
 
-    fn parse_take_bounds(&mut self) -> R<()> {
+    fn parse_take_bounds(&mut self) -> R<Vec<Bound>> {
         let save = self.p;
+        let save_last = self.last.clone();
+        let js = self.js.clone();
         if let Ok(b) = self.parse_bounds() {
             if !b.is_empty() {
-                return Ok(());
+                return Ok(b);
             }
         }
         self.p = save;
+        self.last = save_last;
+        self.js = js;
+        let mut names = vec![];
         loop {
-            self.expect_id()?;
+            names.push(name(&self.expect_id()?.v));
             if !self.eat_op(",")? {
                 break;
             }
         }
-        Ok(())
+        Ok(vec![Bound { names: Some(names), tuple: None, set: None }])
     }
 
     // ---------- expressions ----------

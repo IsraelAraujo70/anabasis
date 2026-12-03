@@ -179,6 +179,55 @@ fn sem_err<T>(msg: String, loc: Option<Loc>, module: Name) -> R<T> {
     Err(Box::new(Fail::Tla(TlaError { msg, loc, module: Some(name_str(module).to_string()), kind: "semantic" })))
 }
 
+// anabasis: module context and lexical scope stack for SANY proof-body checking (#172).
+struct ProofEnv<'a> {
+    info: &'a ModuleInfo,
+    own_decls: &'a HashSet<Name>,
+    ext_decls: &'a HashMap<Name, (bool, usize)>,
+    rec_decls: &'a HashMap<Name, usize>,
+    inst_prefixes: &'a HashSet<Name>,
+    facts: &'a HashMap<Name, Name>,
+    inner: &'a HashMap<Name, Rc<ModuleInfo>>,
+}
+
+#[derive(Default)]
+struct ProofScope {
+    local: Vec<Name>,
+    local_non_def: Vec<Name>,
+    local_arities: Vec<(Name, usize)>,
+    local_facts: Vec<(Name, Name)>,
+}
+
+impl ProofScope {
+    fn mark(&self) -> (usize, usize, usize, usize) {
+        (self.local.len(), self.local_non_def.len(), self.local_arities.len(), self.local_facts.len())
+    }
+    fn truncate(&mut self, m: (usize, usize, usize, usize)) {
+        self.local.truncate(m.0);
+        self.local_non_def.truncate(m.1);
+        self.local_arities.truncate(m.2);
+        self.local_facts.truncate(m.3);
+    }
+    fn push_non_def(&mut self, nm: Name) {
+        self.local.push(nm);
+        self.local_non_def.push(nm);
+    }
+    fn push_def(&mut self, nm: Name, arity: usize) {
+        self.local.push(nm);
+        self.local_arities.push((nm, arity));
+    }
+    fn push_fact(&mut self, nm: Name, origin: Name) {
+        self.local.push(nm);
+        self.local_facts.push((nm, origin));
+    }
+    fn def_arity(&self, nm: Name) -> Option<usize> {
+        self.local_arities.iter().rev().find(|(n, _)| *n == nm).map(|(_, a)| *a)
+    }
+    fn fact_origin(&self, nm: Name) -> Option<Name> {
+        self.local_facts.iter().rev().find(|(n, _)| *n == nm).map(|(_, o)| *o)
+    }
+}
+
 // anabasis: SANY rejects any local binding (bound variable, parameter, LET definition/instance)
 // whose name is already declared or defined in the enclosing scope.
 fn check_local_bind(nm: Name, loc: Loc, visible: &HashSet<Name>, local: &mut Vec<Name>, me: Name) -> R<()> {
@@ -477,13 +526,97 @@ fn collect_expr_insts(n: &Node, insts: &mut Vec<Name>) {
     }
 }
 
+fn collect_proof_insts(p: &Proof, insts: &mut Vec<Name>) {
+    match p {
+        Proof::Leaf(exprs) => {
+            for e in exprs {
+                collect_expr_insts(e, insts);
+            }
+        }
+        Proof::Steps(steps) => {
+            for step in steps {
+                match step {
+                    ProofStep::Use(es) | ProofStep::Witness(es) => {
+                        for e in es {
+                            collect_expr_insts(e, insts);
+                        }
+                    }
+                    ProofStep::Define(defs) => {
+                        for d in defs {
+                            match d {
+                                LetDef::Def(dn) => collect_expr_insts(&dn.body, insts),
+                                LetDef::Inst(u) => {
+                                    insts.push(u.module);
+                                    for (_, se) in &u.substs {
+                                        collect_expr_insts(se, insts);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ProofStep::Take(bounds, _) => {
+                        for b in bounds {
+                            if let Some(s) = &b.set {
+                                collect_expr_insts(s, insts);
+                            }
+                        }
+                    }
+                    ProofStep::Pick { bounds, body, proof, .. } => {
+                        for b in bounds {
+                            if let Some(s) = &b.set {
+                                collect_expr_insts(s, insts);
+                            }
+                        }
+                        collect_expr_insts(body, insts);
+                        if let Some(p) = proof {
+                            collect_proof_insts(p, insts);
+                        }
+                    }
+                    ProofStep::Have(e) => collect_expr_insts(e, insts),
+                    ProofStep::Case(e, proof)
+                    | ProofStep::Claim(e, proof)
+                    | ProofStep::Suffices { e, proof }
+                    | ProofStep::AssumeProve { e, proof } => {
+                        collect_expr_insts(e, insts);
+                        if let Some(p) = proof {
+                            collect_proof_insts(p, insts);
+                        }
+                    }
+                    ProofStep::Instance(u) => {
+                        insts.push(u.module);
+                        for (_, se) in &u.substs {
+                            collect_expr_insts(se, insts);
+                        }
+                    }
+                    ProofStep::Qed(proof) => {
+                        if let Some(p) = proof {
+                            collect_proof_insts(p, insts);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn collect_module_refs(ast: &ModuleNode, exts: &mut Vec<Name>, insts: &mut Vec<Name>, inner: &mut HashSet<Name>) {
     exts.extend(ast.extends.iter().copied());
     for u in &ast.units {
         match u {
             Unit::Variables(_) | Unit::Constants(_) | Unit::Recursive(_) => {}
             Unit::Def(d) => collect_expr_insts(&d.body, insts),
-            Unit::Assume { e, .. } | Unit::Theorem { e, .. } => collect_expr_insts(e, insts),
+            Unit::Assume { e, .. } => collect_expr_insts(e, insts),
+            Unit::Theorem { e, proof, .. } => {
+                collect_expr_insts(e, insts);
+                if let Some(p) = proof {
+                    collect_proof_insts(p, insts);
+                }
+            }
+            Unit::Use(exprs) => {
+                for e in exprs {
+                    collect_expr_insts(e, insts);
+                }
+            }
             Unit::Instance(u) => {
                 insts.push(u.module);
                 for (_, se) in &u.substs {
@@ -854,7 +987,8 @@ impl Loader {
                 add(&mut info, outer, me, *k, *v, false, [0; 4])?;
                 visible.insert(*k);
                 if let Sym::Decl(d) = v {
-                    ext_decls.insert(*k, (d.is_var, d.arity));
+                    // anabasis: first EXTENDS declaration wins in SANY; keep earlier decl kind/arity (#172)
+                    ext_decls.entry(*k).or_insert((d.is_var, d.arity));
                 }
             }
             for nm in &ext.exported_insts {
@@ -875,13 +1009,19 @@ impl Loader {
                 facts.entry(nm).or_insert(origin);
                 info.exported_facts.entry(nm).or_insert(origin);
             }
+            // anabasis: only add a declaration from EXTENDS to consts/vars when it won in info.syms
+            // (first EXTENDS wins in SANY, #172).
             for c in &ext.consts {
-                if !contains_ptr(&info.consts, c) {
+                if matches!(info.syms.get(c.name), Some(Sym::Decl(winner)) if std::ptr::eq(winner, *c))
+                    && !contains_ptr(&info.consts, c)
+                {
                     info.consts.push(c);
                 }
             }
             for v in &ext.vars {
-                if !contains_ptr(&info.vars, v) {
+                if matches!(info.syms.get(v.name), Some(Sym::Decl(winner)) if std::ptr::eq(winner, *v))
+                    && !contains_ptr(&info.vars, v)
+                {
                     info.vars.push(v);
                 }
             }
@@ -1086,8 +1226,8 @@ impl Loader {
                         add(&mut info, outer, me, *nm, Sym::Def(def), false, *loc)?;
                     }
                 }
-                Unit::Theorem { name: nm, e, loc } => {
-                    // anabasis: check shadowing inside THEOREM expression (including ASSUME..PROVE) and name
+                Unit::Theorem { name: nm, e, proof, loc } => {
+                    // anabasis: check shadowing inside THEOREM expression (including ASSUME..PROVE), name, and proof body (#172)
                     check_expr_scope(e, &visible, &mut vec![], me)?;
                     if let Some(nm) = nm {
                         if visible.contains(nm) {
@@ -1106,6 +1246,31 @@ impl Loader {
                             info.own_defs.push(def);
                             theorem_defs.push(def);
                         }
+                    }
+                    if let Some(proof) = proof {
+                        let mut ps = ProofScope::default();
+                        if let E::AssumeProve(items, _) = &e.e {
+                            for item in items {
+                                if let AssumeItem::New(n, _) = item {
+                                    ps.push_non_def(*n);
+                                }
+                            }
+                        }
+                        let env = ProofEnv {
+                            info: &info,
+                            own_decls: &own_decls,
+                            ext_decls: &ext_decls,
+                            rec_decls: &rec_decls,
+                            inst_prefixes: &inst_prefixes,
+                            facts: &facts,
+                            inner: &inner,
+                        };
+                        self.check_proof_scope(proof, &visible, &mut ps, me, &env)?;
+                    }
+                }
+                Unit::Use(exprs) => {
+                    for e in exprs {
+                        check_expr_scope(e, &visible, &mut vec![], me)?;
                     }
                 }
                 Unit::Module(m) => {
@@ -1165,6 +1330,237 @@ impl Loader {
             }
         }
         Ok(info)
+    }
+
+    // anabasis: SANY scope checking for theorem proof bodies (#172).
+    fn check_proof_scope(
+        &mut self,
+        proof: &Proof,
+        visible: &HashSet<Name>,
+        ps: &mut ProofScope,
+        me: Name,
+        env: &ProofEnv<'_>,
+    ) -> R<()> {
+        match proof {
+            Proof::Leaf(exprs) => {
+                for e in exprs {
+                    check_expr_scope(e, visible, &mut ps.local, me)?;
+                }
+                Ok(())
+            }
+            Proof::Steps(steps) => {
+                let mark = ps.mark();
+                for step in steps {
+                    match step {
+                        ProofStep::Use(exprs) | ProofStep::Witness(exprs) => {
+                            for e in exprs {
+                                check_expr_scope(e, visible, &mut ps.local, me)?;
+                            }
+                        }
+                        ProofStep::Have(e) => {
+                            check_expr_scope(e, visible, &mut ps.local, me)?;
+                        }
+                        ProofStep::Define(defs) => {
+                            for d in defs {
+                                match d {
+                                    LetDef::Def(dn) => {
+                                        if visible.contains(&dn.name) || ps.local.contains(&dn.name) {
+                                            return sem_err(format!("Multiply-defined symbol '{}' in module {}", dn.name, me), Some(dn.loc), me);
+                                        }
+                                        let pmark = ps.local.len();
+                                        for p in &dn.params {
+                                            if p.name == dn.name {
+                                                return sem_err(format!("Multiply-defined symbol '{}' in module {}", p.name, me), Some(dn.loc), me);
+                                            }
+                                            check_local_bind(p.name, dn.loc, visible, &mut ps.local, me)?;
+                                        }
+                                        check_expr_scope(&dn.body, visible, &mut ps.local, me)?;
+                                        ps.local.truncate(pmark);
+                                        ps.push_def(dn.name, dn.params.len());
+                                    }
+                                    LetDef::Inst(inst) => {
+                                        if let Some(nm) = inst.name {
+                                            if visible.contains(&nm) || ps.local.contains(&nm) {
+                                                return sem_err(format!("Multiply-defined symbol '{}' in module {}", nm, me), Some(inst.loc), me);
+                                            }
+                                        }
+                                        let pmark = ps.local.len();
+                                        for p in &inst.params {
+                                            if inst.name == Some(p.name) {
+                                                return sem_err(format!("Multiply-defined symbol '{}' in module {}", p.name, me), Some(inst.loc), me);
+                                            }
+                                            check_local_bind(p.name, inst.loc, visible, &mut ps.local, me)?;
+                                        }
+                                        for (_, se) in &inst.substs {
+                                            check_expr_scope(se, visible, &mut ps.local, me)?;
+                                        }
+                                        ps.local.truncate(pmark);
+                                        // Validate WITH substitution targets against the instantiated module's declarations.
+                                        let m = match env.inner.get(&inst.module) {
+                                            Some(m) => m.clone(),
+                                            None => self.load(inst.module, Some(me))?,
+                                        };
+                                        for (sn, _) in &inst.substs {
+                                            if !m.consts.iter().any(|c| c.name == *sn) && !m.vars.iter().any(|v| v.name == *sn) {
+                                                return sem_err(format!("Substitution target '{}' is not a CONSTANT or VARIABLE of module {}", sn, inst.module), Some(inst.loc), me);
+                                            }
+                                        }
+                                        if let Some(nm) = inst.name {
+                                            ps.push_non_def(nm);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ProofStep::Take(bounds, loc) => {
+                            for b in bounds {
+                                if let Some(s) = &b.set {
+                                    check_expr_scope(s, visible, &mut ps.local, me)?;
+                                }
+                            }
+                            let bmark = ps.local.len();
+                            for b in bounds {
+                                check_bound_vars(b, *loc, visible, &mut ps.local, me)?;
+                            }
+                            let added: Vec<Name> = ps.local[bmark..].to_vec();
+                            ps.local_non_def.extend(added);
+                        }
+                        ProofStep::Pick { bounds, body, proof, loc } => {
+                            for b in bounds {
+                                if let Some(s) = &b.set {
+                                    check_expr_scope(s, visible, &mut ps.local, me)?;
+                                }
+                            }
+                            let pmark = ps.local.len();
+                            for b in bounds {
+                                check_bound_vars(b, *loc, visible, &mut ps.local, me)?;
+                            }
+                            check_expr_scope(body, visible, &mut ps.local, me)?;
+                            // In TLA+ proofs, PICK's subproof proves `\E x \in S : P(x)` (so `x` is
+                            // not in scope in PICK's own subproof) and then `x` stays in scope for
+                            // subsequent steps of the enclosing proof block.
+                            let picked: Vec<Name> = ps.local.drain(pmark..).collect();
+                            if let Some(p) = proof {
+                                self.check_proof_scope(p, visible, ps, me, env)?;
+                            }
+                            for nm in picked {
+                                ps.push_non_def(nm);
+                            }
+                        }
+                        ProofStep::Case(e, proof) | ProofStep::Claim(e, proof) => {
+                            check_expr_scope(e, visible, &mut ps.local, me)?;
+                            if let Some(p) = proof {
+                                self.check_proof_scope(p, visible, ps, me, env)?;
+                            }
+                        }
+                        ProofStep::AssumeProve { e, proof } => {
+                            check_expr_scope(e, visible, &mut ps.local, me)?;
+                            if let Some(p) = proof {
+                                let pmark = ps.mark();
+                                if let E::AssumeProve(items, _) = &e.e {
+                                    for item in items {
+                                        if let AssumeItem::New(nm, _) = item {
+                                            ps.push_non_def(*nm);
+                                        }
+                                    }
+                                }
+                                self.check_proof_scope(p, visible, ps, me, env)?;
+                                ps.truncate(pmark);
+                            }
+                        }
+                        ProofStep::Suffices { e, proof } => {
+                            check_expr_scope(e, visible, &mut ps.local, me)?;
+                            // SUFFICES ASSUME NEW x PROVE P: `x` is not in scope in SUFFICES' own
+                            // subproof, and enters scope for subsequent sibling steps.
+                            if let Some(p) = proof {
+                                self.check_proof_scope(p, visible, ps, me, env)?;
+                            }
+                            if let E::AssumeProve(items, _) = &e.e {
+                                for item in items {
+                                    if let AssumeItem::New(nm, _) = item {
+                                        ps.push_non_def(*nm);
+                                    }
+                                }
+                            }
+                        }
+                        ProofStep::Instance(inst) => {
+                            for (_, se) in &inst.substs {
+                                check_expr_scope(se, visible, &mut ps.local, me)?;
+                            }
+                            let m = match env.inner.get(&inst.module) {
+                                Some(m) => m.clone(),
+                                None => self.load(inst.module, Some(me))?,
+                            };
+                            for (sn, _) in &inst.substs {
+                                if !m.consts.iter().any(|c| c.name == *sn) && !m.vars.iter().any(|v| v.name == *sn) {
+                                    return sem_err(format!("Substitution target '{}' is not a CONSTANT or VARIABLE of module {}", sn, inst.module), Some(inst.loc), me);
+                                }
+                            }
+                            // Match module-level unnamed INSTANCE rules: reject collisions with
+                            // declarations, RECURSIVE, named INSTANCE prefixes, proof non-def bindings,
+                            // different-origin facts, or different-arity operators; allow re-importing
+                            // same-arity operators (e.g. shared EXTENDS Naturals) and same-origin theorems.
+                            let mut imported_defs: Vec<(Name, usize)> = Vec::new();
+                            for (nm, sym) in &m.exports.items {
+                                let Sym::Def(sd) = sym else { continue };
+                                if env.own_decls.contains(nm)
+                                    || env.ext_decls.contains_key(nm)
+                                    || env.rec_decls.contains_key(nm)
+                                    || env.inst_prefixes.contains(nm)
+                                    || ps.local_non_def.contains(nm)
+                                {
+                                    return sem_err(format!("Multiply-defined symbol '{}' in module {}", nm, me), Some(inst.loc), me);
+                                }
+                                let incoming_fact = m.exported_facts.get(nm).copied();
+                                let existing_fact = ps.fact_origin(*nm).or_else(|| env.facts.get(nm).copied());
+                                if (incoming_fact.is_some() || existing_fact.is_some())
+                                    && (visible.contains(nm) || ps.local.contains(nm))
+                                    && (incoming_fact.is_none() || existing_fact != incoming_fact)
+                                {
+                                    return sem_err(format!("Multiply-defined symbol '{}' in module {}", nm, me), Some(inst.loc), me);
+                                }
+                                let prev_arity = ps.def_arity(*nm).or_else(|| {
+                                    match env.info.syms.get(*nm).or_else(|| self.globals.get(*nm)) {
+                                        Some(Sym::Def(prev)) => Some(prev.params.len()),
+                                        _ => None,
+                                    }
+                                });
+                                if let Some(pa) = prev_arity {
+                                    if pa != sd.params.len() {
+                                        return sem_err(format!("Multiply-defined symbol '{}' in module {}", nm, me), Some(inst.loc), me);
+                                    }
+                                }
+                                imported_defs.push((*nm, sd.params.len()));
+                            }
+                            let mut imported_thms: Vec<(Name, Name)> = Vec::new();
+                            for &(nm, origin) in &m.exported_theorems {
+                                let existing_fact = ps.fact_origin(nm).or_else(|| env.facts.get(&nm).copied());
+                                if (visible.contains(&nm) || ps.local.contains(&nm)) && existing_fact != Some(origin) {
+                                    return sem_err(format!("Multiply-defined symbol '{}' in module {}", nm, me), Some(inst.loc), me);
+                                }
+                                imported_thms.push((nm, origin));
+                            }
+                            for (nm, arity) in imported_defs {
+                                ps.push_def(nm, arity);
+                            }
+                            for (nm, origin) in imported_thms {
+                                ps.push_fact(nm, origin);
+                            }
+                            for (&nm, &origin) in &m.exported_facts {
+                                ps.local_facts.push((nm, origin));
+                            }
+                        }
+                        ProofStep::Qed(proof) => {
+                            if let Some(p) = proof {
+                                self.check_proof_scope(p, visible, ps, me, env)?;
+                            }
+                        }
+                    }
+                }
+                ps.truncate(mark);
+                Ok(())
+            }
+        }
     }
 
     fn resolve_bounds(&mut self, bs: &'static [Bound], scope: &mut Scope, m: &ModuleInfo) -> R<()> {

@@ -1,6 +1,6 @@
 # `anabasis tla` against TLC
 
-`anabasis tla` (#145, #153, #156, #157, #158, #160) runs a hand-written spec on the checker built
+`anabasis tla` (#145, #153, #156, #157, #158, #159, #160, #172) runs a hand-written spec on the checker built
 into anabasis. This page is the evidence that it answers as TLC does: on
 every model below it gives TLC's exit status, the same number of distinct
 states, the same violated invariant and the same counterexample length, and
@@ -209,7 +209,9 @@ and TLC without the jar runs the file as written.
 | `TLCGet("level")` in version-divergent plain-spec positions, `SYMMETRY`, `CONSTANT` substitutions, or search roles under `-workers N` (`N > 1` / `auto`) | On plain specs, TLC 1.7.4 and TLC 1.8.0 disagree on `INVARIANT` (`d - 1` vs `d`), `CONSTRAINT` (`d - 1` vs `d`), `VIEW`, `PROPERTY` (1.7.4 throws `TLCGet(level) was undefined.`, exit 255 on `[]<>`), and primed `TLCGet("level")'` (including through operator parameters, `LAMBDA`, and `INSTANCE`); under `-workers N`, TLC workers explore levels concurrently without level barriers. |
 | `TLCGet("config")` outside `.mode`/`.deadlock`/`.worker`, `.worker` under `-workers auto`, or in `SYMMETRY` | `.seed` and `.fingerprint` change between runs, `.install` is the jar path, Java and Rust can report different core counts under container CPU quotas for `-workers auto` (measured 8 vs 7 on Cloud Run), and `SYMMETRY` fails during setup before `config` is active. |
 | mutable TLC registers in `Init`/`Next`/`VIEW`/`PROPERTY`/`ALIAS` or under `-workers N` (`N > 1` / `auto`), registers in `SYMMETRY`/`CONSTANT` substitutions, and `TLCGet("distinct")` outside `INVARIANT`/`POSTCONDITION` (or in `INVARIANT` under `-workers N`) | TLC evaluates `Init`, `Next`, and `VIEW` again to rebuild a counterexample and fails ("Failed to recover the initial state from its fingerprint", exit 1) when a register was mutated during search; under `-workers N`, TLC keeps registers per worker (5 vs 16 distinct states on a register counter in `ACTION_CONSTRAINT`) and updates `distinct` concurrently across workers. |
-| `VIEW` with a `PROPERTY` | TLC rebuilds the counterexample of a temporal property from the view: on a 3-state spec under `VIEW x`, `[]<>(y = 2)` is violated with a lasso of 3 states on TLC 1.7.4 and 1.8.0, 4 on the checker (`FiniteMonotonic/MCDistributedReplicatedLog.cfg`: 6 or 4 on TLC from one run to another, 23 on the checker). New refusal. |
+| `VIEW` with a `PROPERTY` (or `PROPERTIES`) | TLC rebuilds the counterexample of a temporal property from the view (`tlaplus/tlaplus#1045`): on a 3-state spec (`ViewProp`) under `VIEW x`, `[]<>(y = 2)` is violated with a 3-state lasso (`Back to state 1`) on TLC 1.7.4 and 1.8.0 vs 4 states (`Back to state 2`) on the checker; on `FiniteMonotonic/MCDistributedReplicatedLog.cfg`, eight consecutive single-worker (`-workers 1`) runs on TLC 1.8.0+lib produced non-deterministic counterexample lengths of 6, 4, 6, 6, 4, 5, 4, and 4 states (all exit 13), making exact counterexample-length parity under `VIEW` ill-defined. Kept refused by name as a documented limit (#159, decision on [#33](https://github.com/IsraelAraujo70/anabasis/issues/33)). |
+| cross-class `EXTENDS` symbol conflicts (e.g. `EXTENDS A, B` where `A` declares `THEOREM T == TRUE` and `B` defines `T == 1`, or a `VARIABLE`/`CONSTANT` collides with a definition, `INSTANCE`, or `THEOREM`/`ASSUME` from another extended module) | TLC 1.7.4 prints a SANY error in global context and continues (exit 0 or 75), whereas TLC 1.8.0 rejects it with exit 150. Refused by name (status 255) so `anabasis tla` never disagrees with either TLC version (#172, decision on [#33](https://github.com/IsraelAraujo70/anabasis/issues/33)). |
+| shadowed `EXTENDS` declarations referenced inside the shadowed module (e.g. `EXTENDS A, B` where `A` declares `VARIABLE x`, `B` declares `CONSTANT x`, and `B` uses `x` in an expression) | When `B` does not reference `x`, first-`EXTENDS`-wins matches TLC 1.7.4 and 1.8.0 (exit 0; reversed `CONSTANT`/`VARIABLE` exits 151 unassigned / 0 assigned). When `B` references `x`, TLC binds `B`'s `x` to `A`'s declaration inside `B` while preserving `CONSTANT` semantics for `INSTANCE B WITH x <- ...` and temporal level checks, and TLC 1.7.4 itself can exit 12 with 0 distinct states on `I!UseB`. Refused by name (status 255) (#172, decision on [#33](https://github.com/IsraelAraujo70/anabasis/issues/33)). |
 | a theorem named in the configuration | `THEOREM Small == x < 3` with `INVARIANT Small`: TLC exits 151 (not a definition), the checker took it as one and gave a verdict. New refusal. |
 | a file next to the spec named like an embedded module with native code (`Functions.tla`, `Folds.tla`, ...) | With copies of the embedded `Functions.tla` and `Folds.tla` next to the spec, `FoldFunctionOnSet(LAMBDA a, b : <<a>> \o b, <<>>, <<1, 2>>, {1, 2})` is `<<1, 2>>` on TLC 1.7.4, which runs the text, and `<<2, 1>>` on TLC 1.8.0 with the jar and on the checker, which run their own code: an invariant on it is violated (12) on one and holds on the other. Found by the cross-review. `ewd998/EWD998PCal.cfg`, which has a `Folds.tla` next to it, gave TLC 1.8.0's answer before this refusal (321,370 distinct states). |
 | a module written inside another, and a spec named like a module with code of its own | The checker looks for a module in the spec's directory, then among the ones it embeds, then inside the files it read: a `Functions` written inside the spec lost to the embedded one (12 on the checker, 0 on TLC 1.7.4 and 1.8.0), and so did a `Relation`; a commented-out copy of an inner module was loaded in place of the real one; a spec extending a module written inside itself ran where TLC exits 150. And the checker replaces `Range` of a spec named `Functions.tla` (12, TLC 1.7.4: 0). Found by the cross-review; none of the models here has a module inside another. New refusals. |
@@ -223,35 +225,44 @@ and TLC without the jar runs the file as written.
 | `AnySet`, `TransitiveClosure`, `_TLCTrace`, `_JsonTrace`, with or without a file of that name next to the spec | TLC has built-in Java overrides for these modules (`tlc2.module.*`) that the checker does not implement (#160). A root spec named `TransitiveClosure.tla` that does not mention `Warshall` still runs as on TLC (`TransitiveClosure/TransitiveClosure.cfg` below); an unused `TLCExt.tla` or `_TLCTrace.tla` next to a spec is refused because TLC 1.8.0 loads them unconditionally. |
 | `RandomElement`, `Randomization` | TLC's counts change from run to run (`SpanningTree/SpanTreeRandom.cfg`: 32,419, 57,254, 141,460 distinct states on three runs). |
 
-Follow-up: the lasso under a view ([#159](https://github.com/IsraelAraujo70/anabasis/issues/159)).
-
 ## Known differences
 
-Where `anabasis tla` gives a verdict and TLC another answer. None shows on
-the models of this page or of the corpus; all were there before #153 and
-are in the checker, not in what `tla` refuses. (String ordering of
-standard-module words, [#156](https://github.com/IsraelAraujo70/anabasis/issues/156),
-is fixed: plain specs follow TLC 1.7.4's SANY interning order and specs that
-use embedded library modules, `ALIAS`, `POSTCONDITION`, or `TLCGet("config")`
-follow TLC 1.8.0's; on the rare plain spec whose result depends on a string
-that TLC 1.8.0 interns only through its implicit `_TLCTrace` / `TLCExt` /
-un-extended standard modules, TLC 1.7.4 and TLC 1.8.0 themselves disagree and
-`anabasis tla` follows TLC 1.7.4. Multi-worker TLC registers,
-[#158](https://github.com/IsraelAraujo70/anabasis/issues/158), are now
-refused by name instead of giving a silent one-worker verdict.)
+None. Every verdict-affecting difference tracked under #153 is now either
+fixed with TLC 1.7.4 and TLC 1.8.0 parity or refused by name (status 255):
 
+- **String ordering of standard-module words**
+  ([#156](https://github.com/IsraelAraujo70/anabasis/issues/156)): fixed.
+  Plain specs follow TLC 1.7.4's SANY interning order and specs that use
+  embedded library modules, `ALIAS`, `POSTCONDITION`, or `TLCGet("config")`
+  follow TLC 1.8.0's; on the rare plain spec whose result depends on a
+  string that TLC 1.8.0 interns only through its implicit `_TLCTrace` /
+  `TLCExt` / un-extended standard modules, TLC 1.7.4 and TLC 1.8.0
+  themselves disagree and `anabasis tla` follows TLC 1.7.4.
+- **Multi-worker TLC registers and `TLCGet`/`POSTCONDITION`**
+  ([#158](https://github.com/IsraelAraujo70/anabasis/issues/158)): resolved.
+  Version-invariant and TLC 1.8.0 forms run with parity; version-divergent
+  and non-deterministic forms are refused by name.
+- **Pre-check and parsing parity**
+  ([#160](https://github.com/IsraelAraujo70/anabasis/issues/160)): fixed
+  (duplicate/shadowed symbols in scope, trailing text/unbalanced quotes
+  after `====`, constant invariants evaluated during setup, and local files
+  named like TLC built-in Java modules).
 - **Remaining SANY edge cases**
-  ([#172](https://github.com/IsraelAraujo70/anabasis/issues/172)): shadowing
-  inside theorem proof bodies (proofs are skipped during parsing) and
-  `EXTENDS A, B` conflicts between a `VARIABLE` and a `CONSTANT` (or a
-  `THEOREM` and a definition on TLC 1.8.0). The four pre-check/parsing
-  differences tracked in
-  [#160](https://github.com/IsraelAraujo70/anabasis/issues/160) — duplicate
-  or shadowed symbols in scope, trailing text/unbalanced quotes after a
-  module's closing `====`, constant invariants that evaluate to `FALSE` (or
-  non-boolean non-literal constants), and local files named like TLC
-  built-in Java modules (`TransitiveClosure`, `AnySet`, `_TLCTrace`,
-  `_JsonTrace`) — are fixed and verified against TLC 1.7.4 and 1.8.0.
+  ([#172](https://github.com/IsraelAraujo70/anabasis/issues/172)): resolved.
+  Theorem proof bodies (`DEFINE`, `TAKE`, `PICK`, `ASSUME ... PROVE`,
+  `SUFFICES`, `HAVE`, `WITNESS`, `CASE`, `BY`, `USE`/`HIDE`, `INSTANCE`
+  with `WITH` target checks, and `QED`, with step-level nesting) are parsed
+  and scope-checked as in SANY (exit 150 on shadowing, matching TLC 1.7.4
+  and 1.8.0); unreferenced `EXTENDS A, B` `VARIABLE` vs `CONSTANT` shadowing
+  follows first-`EXTENDS`-wins (matching both TLCs); and cross-class
+  `EXTENDS` conflicts (where TLC 1.7.4 exits 0/75 and TLC 1.8.0 exits 150)
+  as well as shadowed `EXTENDS` declarations referenced inside the shadowed
+  module are refused by name (status 255).
+- **`VIEW` with `PROPERTY` / `PROPERTIES`**
+  ([#159](https://github.com/IsraelAraujo70/anabasis/issues/159)): closed as
+  a documented refusal because TLC's own liveness counterexample length
+  under `VIEW` is non-deterministic across single-worker runs (see table
+  above).
 
 What the 16 refusals name (a model can name several):
 
