@@ -87,10 +87,34 @@ pub struct Event {
 }
 
 pub fn module_name(model: &Model) -> String {
+    if model.refine {
+        let name = model
+            .promise
+            .as_ref()
+            .map_or(model.entity.as_str(), |p| p.name.as_str());
+        return format!("Anabasis_Refine_{}_Concrete", ident(name));
+    }
     module_name_of(
         &model.entity,
         model.promise.as_ref().map(|p| p.name.as_str()),
     )
+}
+
+/// Sanitizes `s` into a TLA+ identifier suffix.
+pub(crate) fn ident_of(s: &str) -> String {
+    ident(s)
+}
+
+pub(crate) fn refine_model_values(model: &Model) -> Vec<String> {
+    model_values(model, false)
+}
+
+pub(crate) fn refine_has_symmetry(model: &Model) -> bool {
+    has_symmetry(model, false)
+}
+
+pub(crate) fn refine_has_vals(model: &Model) -> bool {
+    has_vals(model)
 }
 
 /// The module of the model of `entity`'s built-in promises, or of `promise`.
@@ -891,7 +915,7 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
     let fingerprint: Vec<&str> = vars
         .iter()
         .map(String::as_str)
-        .filter(|v| *v != "step" && (*v != "event" || !report))
+        .filter(|v| *v != "step" && (*v != "event" || (!report && !model.refine)))
         .collect();
     let _ = writeln!(
         out,
@@ -1212,10 +1236,15 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
     }
     if has_vals(model) {
         if model.starts_absent && !observe {
+            let init_val = if model.refine {
+                0_i64.clamp(model.values.0, model.values.1)
+            } else {
+                0
+            };
             let zero: Vec<String> = model
                 .nums
                 .iter()
-                .map(|f| format!("{f} |-> 0"))
+                .map(|f| format!("{f} |-> {init_val}"))
                 .chain(
                     model
                         .refs
@@ -1521,7 +1550,7 @@ fn provider_text(model: &Model, i: usize, provider: &super::model::ModelProvider
         ),
     ];
     let event = match &model.promise {
-        Some(_) => {
+        Some(p) if p.holds.is_some() => {
             let (st, vs) = if model.has_tx {
                 ("committed", "cvals")
             } else {
@@ -1534,7 +1563,7 @@ fn provider_text(model: &Model, i: usize, provider: &super::model::ModelProvider
                 string(&provider.at.to_string())
             )
         }
-        None => "{}".into(),
+        _ => "{}".into(),
     };
     conj.push(format!("event' = {event}"));
     conj.push(format!("step' = [p |-> 0, k |-> 0, a |-> {}]", i + 1));
@@ -1638,6 +1667,7 @@ fn havoc_text(model: &Model) -> String {
                 row_args(model, "t", nv, "did", h, "cnt")
             )
         }
+        Some(_) if model.refine => "{}".into(),
         Some(_) => unreachable!("a lease's model keeps a step per havoc"),
     };
     conj.push(format!("event' = {event}"));
@@ -2362,14 +2392,32 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
                 ),
             );
         }
-        if has_vals(model) {
-            // A value outside the range ends the exploration here, once the
-            // step has said what it broke.
-            let mut ranges = vec![format!("InRange({})", s.vals)];
-            if model.has_tx {
-                ranges.push(format!("InRange({})", s.cvals));
-            }
-            s.halt_unless(Some(format!("({})", ranges.join(" /\\ "))));
+    }
+    if model.promise.is_some()
+        && has_vals(model)
+        && (model.refine || model.promise.as_ref().is_some_and(|p| p.holds.is_some()))
+    {
+        // A value outside the range ends the exploration here, once the
+        // step has said what it broke.
+        let mut ranges = vec![format!("InRange({})", s.vals)];
+        if model.has_tx {
+            ranges.push(format!("InRange({})", s.cvals));
+        }
+        let go_on = format!("({})", ranges.join(" /\\ "));
+        if model.refine {
+            // Refinements check INVARIANT / PROPERTY directly on the transition
+            // rather than emitting events into `event'`, so we must NOT emit
+            // `ev # {Halt}` as an action guard (that would silently disable
+            // out-of-range transitions in `Next`). Instead we only tag `event'`
+            // with `Halt` so `ACTION_CONSTRAINT AnabasisNoHalt` stops exploring
+            // *after* invariants and `[][Abs!Next]_absVars` check the step.
+            let ev = s.ev.clone();
+            s.ev = s.bind(
+                "ev",
+                format!("IF {go_on} THEN {ev} ELSE {ev} \\cup {{Halt}}"),
+            );
+        } else {
+            s.halt_unless(Some(go_on));
         }
     }
     // The end of the step: where the instance stops, and what it forgets.

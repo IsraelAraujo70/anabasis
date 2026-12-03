@@ -1,0 +1,11 @@
+[entities.Escrow]
+terminal = ["RELEASED", "REFUNDED"]
+
+[[refinements]]
+name = "escrow-lifecycle"
+spec = "specs/EscrowStrong.tla"
+entity = "Escrow"
+invariants = ["TypeOK"]
+
+[refinements.mapping]
+state = "committed"

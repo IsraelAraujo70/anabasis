@@ -347,6 +347,7 @@ mod tests {
             checker: "everystate".into(),
             entities: Vec::new(),
             promises: Vec::new(),
+            refinements: Vec::new(),
             unchanged: Vec::new(),
             not_selected: Vec::new(),
             since: None,

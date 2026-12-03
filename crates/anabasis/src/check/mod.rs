@@ -6,6 +6,7 @@
 
 mod guarded;
 pub mod model;
+pub mod refine;
 mod related;
 pub mod report;
 pub(crate) mod run;
@@ -23,7 +24,10 @@ use std::{env, fs};
 
 use miette::{Report as Error, miette};
 
-pub use report::{EntityReport, Finding, Promise, Report, UserReport, Verdict};
+pub use report::{
+    EntityReport, Finding, Promise, RefinementFinding, RefinementReport, RefinementViolationKind,
+    Report, UserReport, Verdict,
+};
 pub use run::Checker;
 pub use scope::{Pattern, Scope, TriggerKind};
 
@@ -1020,6 +1024,7 @@ pub(crate) fn check_since_of(
             checker: opts.checker.name().into(),
             entities,
             promises,
+            refinements: Vec::new(),
             unchanged,
             not_selected: Vec::new(),
             since: None,
