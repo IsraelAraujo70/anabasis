@@ -1736,13 +1736,41 @@ be left with no message and never run.
 
 Leaving out entry points only takes behaviours away, with one exception
 handled here: a field that stays empty until a write sets it (`set_later`)
-keeps lookups by it from finding the row before that. When an entry point
-out of scope writes an entity (it may be what sets the field, or the only
-setter in scope may need the field itself), the entity has no `set_later`
-field in the scoped check: a lookup may find the row at any time, as if a
-write left out had set it, and a note says so. Otherwise the lookups could
-never find a row, and their promises would hold on no run. This gives up
-precision for soundness; following which setters stay in scope is #107.
+keeps lookups by it from finding the row before that. When no entry point out
+of scope writes an entity, every `set_later` field of it stays as in the
+unscoped check. When an entry point out of scope writes an entity, each
+`set_later` field `f` of it stays only when **both** hold (#107):
+
+1. no entry point out of scope can set `f` — no excluded `write` names `f` in
+   `sets`, and no excluded `havoc` of the entity omits `fields` or includes
+   `f`; and
+2. some admitted entry point (not gated by an outbox `delivery` or a provider
+   `callback`) has a unique-row `write` on the entity with `f` in `sets`, no
+   `match` or `related` filters, and a status filter matching a state in the
+   in-scope reachable status graph, along a control-flow path that uses no
+   `set_later` field of the entity (zero-dependency setter: neither directly on
+   the write's row, nor through a bind resolved from a `set_later` lookup, nor
+   after any earlier statement or condition on that path that touches a
+   `set_later` field).
+
+*Soundness argument.* Removing a field from `set_later` only drops the guard
+`f \in given` on lookups by `f`, which is monotone and only adds behaviours
+(never hiding a safety violation). Keeping `f` requires both conditions above
+to hold: (1) ensures no excluded entry point can populate `f` in a state where
+no in-scope setter runs; (2) under-approximates the in-scope reachable states
+by a monotone fixpoint over clean in-scope `create` and `write` operations
+(starting from all states when no admitted process creates or havocs the
+entity, where `given \in SUBSET set_later` already lets lookups hit at init).
+To prevent false passes, the analysis conservatively drops `f` whenever the
+only in-scope setter depends on another `set_later` field (zero-dependency
+instead of a least fixed point across `set_later` fields, avoiding multi-hop
+chains where an excluded status writer bridges two setters), depends on a
+control-dependent bind (`PathBinds` is intersected at join points), tests an
+unmodeled or multi-bind `if` condition (`cmp`, `elapsed`, `outcome`, `some`, or
+more than one entity bind), runs after a throwing unique-keyed child `create`,
+or relies on a rolled-back, `serializable` multi-step, or row-locked filtered
+transaction. Every `set_later` field the scope drops lets lookups by it find
+the row at any time, and the report's note lists those dropped fields by name.
 
 The scope is an assumption of the check, not a fact about the code: the IR
 keeps every process, and `extract` and `conform` ignore the scope. `check`
