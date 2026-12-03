@@ -230,6 +230,13 @@ milestone: unsupported patterns from the field test ([#57][#57] to
 [#65][#65]), state explosion ([#61][#61], [#93][#93], [#113][#113]) and
 the follow-ups of shipped work.
 
+- Rolled-back transaction conformance ([#89][#89]), done in the PR that closes
+  it: queries of a transaction rolled back by an unmodeled failure (Prisma
+  error or forced crash `57P01`) still report unmapped or no-step tracked
+  writes as outside the IR while remaining excluded from projected steps and
+  commit pauses; `Tracked::new` skips failed events and keeps uncommitted
+  transaction writes isolated until `Commit` so rolled-back or unclosed writes
+  never pollute unique lookup field tracking (`docs/model.md`).
 - Try/catch state-space reductions ([#113][#113]), done in the PR that closes
   it: sound local CFG/action reductions in `check/model/reduce.rs` (dead
   post-outcome branch pruning, empty `known` narrowing suppression, backward/forward
@@ -427,6 +434,7 @@ request.
 [#86]: https://github.com/IsraelAraujo70/anabasis/issues/86
 [#87]: https://github.com/IsraelAraujo70/anabasis/pull/87
 [#88]: https://github.com/IsraelAraujo70/anabasis/pull/88
+[#89]: https://github.com/IsraelAraujo70/anabasis/issues/89
 [#90]: https://github.com/IsraelAraujo70/anabasis/pull/90
 [#91]: https://github.com/IsraelAraujo70/anabasis/issues/91
 [#92]: https://github.com/IsraelAraujo70/anabasis/issues/92

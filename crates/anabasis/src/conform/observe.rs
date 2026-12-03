@@ -123,11 +123,14 @@ pub fn failed(events: &[Event], database: &dyn Database) -> BTreeSet<usize> {
     out
 }
 
-/// Every row of `entity` some query found, changed or named by id, in
-/// order: a row an `updateMany` by id changed returns only a count.
-pub fn rows(events: &[Event], entity: &str) -> Vec<String> {
+/// Every row of `entity` some non-failed query found, changed or named by id,
+/// in order: a row an `updateMany` by id changed returns only a count.
+pub fn rows(events: &[Event], entity: &str, failed: &BTreeSet<usize>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for e in events {
+    for (i, e) in events.iter().enumerate() {
+        if failed.contains(&i) {
+            continue;
+        }
         let EventKind::Query(q) = &e.kind else {
             continue;
         };
@@ -191,13 +194,28 @@ pub struct Context<'a> {
 /// (`*` for every field, after raw SQL that writes).
 type Fields = Vec<(String, Option<Option<String>>)>;
 
+struct Fact {
+    /// Event index when this fact becomes visible to its scope.
+    at: usize,
+    /// `Some(tx)` while uncommitted inside `tx` (visible only to `tx`);
+    /// `None` once committed, or for autocommit queries and committed reads.
+    only_tx: Option<u64>,
+    /// Whether this fact came from a write (autocommit write, `Commit` flush,
+    /// or uncommitted write in `tx`) rather than a read of committed state.
+    from_write: bool,
+    /// Whether `only_tx` held the row lock on `id` when this fact was recorded
+    /// (so no concurrent committed write can modify `id` before `only_tx` ends).
+    locked: bool,
+    fields: Fields,
+}
+
 /// The tracked row: its id, and what the trace showed of its fields as it
 /// went (a unique field such as a payment reference may be set later).
 struct Tracked<'a> {
     id: &'a str,
     /// Per event, field values the trace shows the row had after it (`None`
     /// for `null`).
-    facts: Vec<(usize, Fields)>,
+    facts: Vec<Fact>,
 }
 
 impl<'a> Tracked<'a> {
@@ -207,8 +225,27 @@ impl<'a> Tracked<'a> {
         id: &'a str,
         ir: &Ir,
         database: &dyn Database,
+        failed: &BTreeSet<usize>,
     ) -> Tracked<'a> {
         let mut facts = Vec::new();
+        // Uncommitted facts per transaction, flushed at `Commit` and dropped
+        // on `Rollback` (or if the transaction never settles).
+        let mut tx_writes: BTreeMap<u64, Vec<Fields>> = BTreeMap::new();
+        // Fields each open transaction may have modified on this row (`"*"`
+        // for any field: raw SQL, nested writes, or deletes).
+        let mut dirty_fields: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+        // Transactions that ran a direct Prisma write on `id` (holding its row
+        // lock until `Commit`/`Rollback`, so later reads of `id` in the same
+        // transaction can safely be flushed at `Commit`).
+        let mut locked_tx = BTreeSet::new();
+        let is_tx_dirty = |dirty: &BTreeMap<u64, BTreeSet<String>>, t: u64| {
+            dirty.get(&t).is_some_and(|s| !s.is_empty())
+        };
+        let is_field_dirty = |dirty: &BTreeMap<u64, BTreeSet<String>>, t: u64, k: &str| {
+            dirty
+                .get(&t)
+                .is_some_and(|s| s.contains("*") || s.contains(k))
+        };
         // What `data` sets, as far as a value says; a value it computes
         // (`{ increment }`) makes the field unknown.
         let known = |o: &Map<String, Value>| -> Fields {
@@ -227,46 +264,249 @@ impl<'a> Tracked<'a> {
         };
         let unknown =
             |o: &Map<String, Value>| -> Fields { o.keys().map(|k| (k.clone(), None)).collect() };
+        let push_write = |facts: &mut Vec<Fact>,
+                          tx_writes: &mut BTreeMap<u64, Vec<Fields>>,
+                          dirty: &mut BTreeMap<u64, BTreeSet<String>>,
+                          locked_tx: &BTreeSet<u64>,
+                          e: usize,
+                          tx: Option<u64>,
+                          fs: Fields| {
+            if let Some(t) = tx {
+                let entry = dirty.entry(t).or_default();
+                for (k, _) in &fs {
+                    entry.insert(k.clone());
+                }
+                tx_writes.entry(t).or_default().push(fs.clone());
+                facts.push(Fact {
+                    at: e,
+                    only_tx: Some(t),
+                    from_write: true,
+                    locked: locked_tx.contains(&t),
+                    fields: fs,
+                });
+            } else {
+                facts.push(Fact {
+                    at: e,
+                    only_tx: None,
+                    from_write: true,
+                    locked: false,
+                    fields: fs,
+                });
+            }
+        };
+        let push_read = |facts: &mut Vec<Fact>,
+                         tx_writes: &mut BTreeMap<u64, Vec<Fields>>,
+                         dirty: &BTreeMap<u64, BTreeSet<String>>,
+                         locked_tx: &BTreeSet<u64>,
+                         e: usize,
+                         tx: Option<u64>,
+                         fs: Fields| {
+            if let Some(t) = tx
+                && is_tx_dirty(dirty, t)
+            {
+                let (dirty_part, clean_part): (Fields, Fields) = fs
+                    .into_iter()
+                    .partition(|(k, _)| is_field_dirty(dirty, t, k));
+                if !clean_part.is_empty() {
+                    facts.push(Fact {
+                        at: e,
+                        only_tx: None,
+                        from_write: false,
+                        locked: false,
+                        fields: clean_part,
+                    });
+                }
+                if !dirty_part.is_empty() {
+                    if locked_tx.contains(&t) {
+                        tx_writes.entry(t).or_default().push(dirty_part.clone());
+                    }
+                    facts.push(Fact {
+                        at: e,
+                        only_tx: Some(t),
+                        from_write: false,
+                        locked: locked_tx.contains(&t),
+                        fields: dirty_part,
+                    });
+                }
+            } else {
+                facts.push(Fact {
+                    at: e,
+                    only_tx: None,
+                    from_write: false,
+                    locked: false,
+                    fields: fs,
+                });
+            }
+        };
         for (e, event) in events.iter().enumerate() {
+            match &event.kind {
+                EventKind::Commit { tx } => {
+                    dirty_fields.remove(tx);
+                    locked_tx.remove(tx);
+                    if let Some(buffered) = tx_writes.remove(tx) {
+                        for fields in buffered {
+                            facts.push(Fact {
+                                at: e,
+                                only_tx: None,
+                                from_write: true,
+                                locked: false,
+                                fields,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                EventKind::Rollback { tx, .. } => {
+                    dirty_fields.remove(tx);
+                    locked_tx.remove(tx);
+                    tx_writes.remove(tx);
+                    continue;
+                }
+                EventKind::Query(_) => {}
+            }
             let EventKind::Query(q) = &event.kind else {
-                continue;
+                unreachable!()
             };
-            if q.error.is_some() {
+            if q.error.is_some() || failed.contains(&e) {
                 continue;
             }
             if q.model.is_none() {
                 // Raw SQL that writes may change any field of any row.
                 if changes(q, ir, database) {
-                    facts.push((e, vec![("*".to_owned(), None)]));
+                    push_write(
+                        &mut facts,
+                        &mut tx_writes,
+                        &mut dirty_fields,
+                        &locked_tx,
+                        e,
+                        q.tx,
+                        vec![("*".to_owned(), None)],
+                    );
                 }
                 continue;
             }
             if q.model.as_deref() != Some(entity) {
+                // A nested write on another model may change any field of any
+                // row of `entity`.
+                let has_nested = q.args.get("data").is_some_and(prisma::nested)
+                    || (q.op == "upsert"
+                        && (q.args.get("create").is_some_and(prisma::nested)
+                            || q.args.get("update").is_some_and(prisma::nested)));
+                if has_nested {
+                    push_write(
+                        &mut facts,
+                        &mut tx_writes,
+                        &mut dirty_fields,
+                        &locked_tx,
+                        e,
+                        q.tx,
+                        vec![("*".to_owned(), None)],
+                    );
+                }
                 continue;
             }
+            let is_read = prisma::is_read(&q.op);
+            let is_create = matches!(q.op.as_str(), "create" | "createManyAndReturn");
+            let is_update = prisma::is_update(&q.op);
             let rows: Vec<&Value> = match &q.result {
                 Some(Value::Array(items)) => items.iter().collect(),
                 Some(v) => vec![v],
                 None => vec![],
             };
+            let mut saw_id_in_result = false;
             for r in &rows {
                 if id_of(r).as_deref() == Some(id)
                     && let Some(o) = r.as_object()
                 {
-                    facts.push((e, known(o)));
+                    saw_id_in_result = true;
+                    if is_read {
+                        push_read(
+                            &mut facts,
+                            &mut tx_writes,
+                            &dirty_fields,
+                            &locked_tx,
+                            e,
+                            q.tx,
+                            known(o),
+                        );
+                    } else if let Some(t) = q.tx {
+                        if is_create && !is_tx_dirty(&dirty_fields, t) {
+                            // Primary-key uniqueness on `INSERT` proves `id`
+                            // does not exist in the committed DB until `t`
+                            // commits (so outside lookups cannot match it).
+                            facts.push(Fact {
+                                at: e,
+                                only_tx: None,
+                                from_write: false,
+                                locked: false,
+                                fields: vec![("*".to_owned(), Some(None))],
+                            });
+                        }
+                        if is_update
+                            && let Some(data) = q.args.get("data").and_then(Value::as_object)
+                            && !q.args.get("data").is_some_and(prisma::nested)
+                        {
+                            // Fields of an existing row not in plain scalar
+                            // `data` and not already dirtied by `t` still hold
+                            // their committed values.
+                            let (modified, unmodified): (Fields, Fields) =
+                                known(o).into_iter().partition(|(k, _)| {
+                                    data.contains_key(k) || is_field_dirty(&dirty_fields, t, k)
+                                });
+                            if !unmodified.is_empty() {
+                                facts.push(Fact {
+                                    at: e,
+                                    only_tx: None,
+                                    from_write: false,
+                                    locked: false,
+                                    fields: unmodified,
+                                });
+                            }
+                            locked_tx.insert(t);
+                            if !modified.is_empty() {
+                                push_write(
+                                    &mut facts,
+                                    &mut tx_writes,
+                                    &mut dirty_fields,
+                                    &locked_tx,
+                                    e,
+                                    Some(t),
+                                    modified,
+                                );
+                            }
+                        } else {
+                            locked_tx.insert(t);
+                            push_write(
+                                &mut facts,
+                                &mut tx_writes,
+                                &mut dirty_fields,
+                                &locked_tx,
+                                e,
+                                Some(t),
+                                known(o),
+                            );
+                        }
+                    } else {
+                        push_write(
+                            &mut facts,
+                            &mut tx_writes,
+                            &mut dirty_fields,
+                            &locked_tx,
+                            e,
+                            None,
+                            known(o),
+                        );
+                    }
                 }
             }
             // A write that changed a row says what it set: on this row when
             // its `where` or its result names it, on no row we can tell
             // otherwise, which makes those fields unknown on every row.
-            let Some(data) = q.args.get("data").and_then(Value::as_object) else {
-                continue;
-            };
             let changed = match &q.result {
                 Some(r) => count_of(r).map_or(!r.is_null(), |n| n > 0),
                 None => false,
             };
-            if !changed || q.op.starts_with("find") {
+            if !changed || is_read {
                 continue;
             }
             let named = q
@@ -275,31 +515,177 @@ impl<'a> Tracked<'a> {
                 .and_then(|w| w.get("id"))
                 .and_then(scalar)
                 .or_else(|| q.result.as_ref().and_then(id_of));
-            match named {
-                Some(n) if n == id => facts.push((e, known(data))),
-                Some(_) => {}
-                None => facts.push((e, unknown(data))),
+            if let Some(data) = q.args.get("data").and_then(Value::as_object) {
+                if q.args.get("data").is_some_and(prisma::nested)
+                    && (!saw_id_in_result || named.as_deref() != Some(id))
+                {
+                    push_write(
+                        &mut facts,
+                        &mut tx_writes,
+                        &mut dirty_fields,
+                        &locked_tx,
+                        e,
+                        q.tx,
+                        vec![("*".to_owned(), None)],
+                    );
+                }
+                match named {
+                    Some(n) if n == id => {
+                        if let Some(t) = q.tx {
+                            locked_tx.insert(t);
+                        }
+                        push_write(
+                            &mut facts,
+                            &mut tx_writes,
+                            &mut dirty_fields,
+                            &locked_tx,
+                            e,
+                            q.tx,
+                            known(data),
+                        );
+                    }
+                    Some(_) => {}
+                    None => {
+                        push_write(
+                            &mut facts,
+                            &mut tx_writes,
+                            &mut dirty_fields,
+                            &locked_tx,
+                            e,
+                            q.tx,
+                            unknown(data),
+                        );
+                    }
+                }
+            } else if q.op == "upsert" {
+                let has_nested = q.args.get("create").is_some_and(prisma::nested)
+                    || q.args.get("update").is_some_and(prisma::nested);
+                if has_nested && (!saw_id_in_result || named.as_deref() != Some(id)) {
+                    push_write(
+                        &mut facts,
+                        &mut tx_writes,
+                        &mut dirty_fields,
+                        &locked_tx,
+                        e,
+                        q.tx,
+                        vec![("*".to_owned(), None)],
+                    );
+                }
+                let mut fields = Fields::new();
+                for branch in ["create", "update"] {
+                    if let Some(obj) = q.args.get(branch).and_then(Value::as_object) {
+                        for k in obj.keys() {
+                            if !fields.iter().any(|(f, _)| f == k) {
+                                fields.push((k.clone(), None));
+                            }
+                        }
+                    }
+                }
+                if !fields.is_empty() {
+                    match named {
+                        Some(n) if n == id => {
+                            if let Some(t) = q.tx {
+                                locked_tx.insert(t);
+                            }
+                            if !saw_id_in_result {
+                                push_write(
+                                    &mut facts,
+                                    &mut tx_writes,
+                                    &mut dirty_fields,
+                                    &locked_tx,
+                                    e,
+                                    q.tx,
+                                    fields,
+                                );
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            push_write(
+                                &mut facts,
+                                &mut tx_writes,
+                                &mut dirty_fields,
+                                &locked_tx,
+                                e,
+                                q.tx,
+                                fields,
+                            );
+                        }
+                    }
+                }
+            } else if !matches!(q.op.as_str(), "createMany" | "createManyAndReturn") {
+                // `delete`, `deleteMany`, or another non-read op without a
+                // plain `data` object: conservatively mark fields unknown and
+                // dirty `q.tx` so a later `create` in the same tx cannot
+                // assume `id` was absent from the committed DB.
+                match named {
+                    Some(n) if n == id => {
+                        if let Some(t) = q.tx {
+                            locked_tx.insert(t);
+                        }
+                        push_write(
+                            &mut facts,
+                            &mut tx_writes,
+                            &mut dirty_fields,
+                            &locked_tx,
+                            e,
+                            q.tx,
+                            vec![("*".to_owned(), None)],
+                        );
+                    }
+                    Some(_) => {}
+                    None => {
+                        push_write(
+                            &mut facts,
+                            &mut tx_writes,
+                            &mut dirty_fields,
+                            &locked_tx,
+                            e,
+                            q.tx,
+                            vec![("*".to_owned(), None)],
+                        );
+                    }
+                }
             }
         }
         Tracked { id, facts }
     }
 
-    /// The value of `field` before event `e`: `Some(None)` for `null`, `None`
-    /// when the trace never showed it.
-    fn field(&self, field: &str, e: usize) -> Option<Option<String>> {
+    /// The value of `field` before event `e` as seen by transaction `tx`:
+    /// `Some(None)` for `null` (or absent row), `None` when the trace never
+    /// showed it or an unattributed write made it unknown.
+    fn field(&self, field: &str, e: usize, tx: Option<u64>) -> Option<Option<String>> {
         if field == "id" {
             return Some(Some(self.id.to_owned()));
         }
-        self.facts
-            .iter()
-            .rev()
-            .filter(|(at, _)| *at < e)
-            .find_map(|(_, fs)| {
-                fs.iter()
-                    .find(|(k, _)| k == field || k == "*")
-                    .map(|(_, v)| v.clone())
-            })
-            .flatten()
+        let latest = |only_tx: Option<u64>, writes_only: bool| {
+            self.facts
+                .iter()
+                .rev()
+                .filter(|f| f.at < e && f.only_tx == only_tx && (!writes_only || f.from_write))
+                .find_map(|f| {
+                    f.fields
+                        .iter()
+                        .find(|(k, _)| k == field || k == "*")
+                        .map(|(_, v)| (f.at, f.locked, v.clone()))
+                })
+        };
+        if let Some(t) = tx
+            && let Some((own_at, own_locked, own_val)) = latest(Some(t), false)
+        {
+            // Under READ COMMITTED, when `t` does not hold the row lock on
+            // `id`, a committed write newer than `t`'s own fact overrides it;
+            // a concurrent committed read never overrides `t`'s own write, and
+            // an unattributed commit never overrides a locked write by `t`.
+            if !own_locked
+                && let Some((gw_at, _, gw_val)) = latest(None, true)
+                && gw_at > own_at
+            {
+                return gw_val;
+            }
+            return own_val;
+        }
+        latest(None, false).and_then(|(_, _, v)| v)
     }
 
     /// Whether the row query `e` names by `field` is this one: the row it
@@ -313,13 +699,13 @@ impl<'a> Tracked<'a> {
             .get("where")
             .and_then(|w| w.get(field))
             .and_then(scalar)?;
-        Some(Some(given) == self.field(field, e)?)
+        Some(Some(given) == self.field(field, e, q.tx)?)
     }
 }
 
 pub fn project(cx: &Context<'_>, entity: &str, id: &str) -> Projection {
     let model = cx.model;
-    let tracked = Tracked::new(cx.events, entity, id, cx.ir, cx.database);
+    let tracked = Tracked::new(cx.events, entity, id, cx.ir, cx.database, cx.failed);
     let status = model
         .promise
         .as_ref()
@@ -342,6 +728,9 @@ pub fn project(cx: &Context<'_>, entity: &str, id: &str) -> Projection {
     // or not.
     let mut creating: BTreeMap<u64, (u64, usize)> = BTreeMap::new();
     for &(e, run, proc, _) in &queries {
+        if cx.failed.contains(&e) {
+            continue;
+        }
         let EventKind::Query(q) = &cx.events[e].kind else {
             continue;
         };
@@ -402,9 +791,6 @@ pub fn project(cx: &Context<'_>, entity: &str, id: &str) -> Projection {
             continue;
         }
         qi += 1;
-        if cx.failed.contains(&e) {
-            continue;
-        }
         let EventKind::Query(q) = &event.kind else {
             unreachable!("mapped events are queries")
         };
@@ -440,18 +826,20 @@ pub fn project(cx: &Context<'_>, entity: &str, id: &str) -> Projection {
             if let Some(p) = looks
                 && where_names(&q.args, id)
             {
-                out.obs.push(Obs {
-                    event: e,
-                    run,
-                    pid: p.pid,
-                    k: 0,
-                    site: Some(all[0]),
-                    key: Some(key),
-                    t: Some("read"),
-                    o: None,
-                    v: None,
-                    n: None,
-                });
+                if !cx.failed.contains(&e) {
+                    out.obs.push(Obs {
+                        event: e,
+                        run,
+                        pid: p.pid,
+                        k: 0,
+                        site: Some(all[0]),
+                        key: Some(key),
+                        t: Some("read"),
+                        o: None,
+                        v: None,
+                        n: None,
+                    });
+                }
                 continue;
             }
             // Every statement there is of another entity: a write of this one
@@ -482,6 +870,9 @@ pub fn project(cx: &Context<'_>, entity: &str, id: &str) -> Projection {
             }
             continue;
         };
+        if cx.failed.contains(&e) {
+            continue;
+        }
         let kinds: Vec<&SiteKind> = sites.iter().map(|s| &cx.index.sites[*s].kind).collect();
         let one_row = kinds.iter().any(|k| {
             matches!(
@@ -743,7 +1134,7 @@ fn step_of(
             if let [KeyPart::Text(t), KeyPart::Row { .. }] = parts.as_slice()
                 && let Some((_, fk)) = crate::ir::parse_parent_lock(t)
             {
-                let Some(value) = tracked.field(fk, e).flatten() else {
+                let Some(value) = tracked.field(fk, e, q.tx).flatten() else {
                     return Some(None);
                 };
                 return values(&q.args)
@@ -760,7 +1151,7 @@ fn step_of(
                 match part {
                     KeyPart::Text(t) => whole.push_str(t),
                     KeyPart::Row { field, .. } => {
-                        let Some(value) = tracked.field(field, e).flatten() else {
+                        let Some(value) = tracked.field(field, e, q.tx).flatten() else {
                             return Some(None);
                         };
                         each &= given.contains(&value);

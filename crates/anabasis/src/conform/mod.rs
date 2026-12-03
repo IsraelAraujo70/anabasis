@@ -143,11 +143,9 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
         unchecked: Vec::new(),
     };
     for u in &mapping.unmapped {
-        // A query that failed for a reason the model does not show did
-        // nothing, matched or not.
-        if failed.contains(&u.event) {
-            continue;
-        }
+        // Queries of rolled-back or failed transactions still have a known
+        // call site and must match a statement of the IR; only their steps
+        // and tracked field values are left out.
         let EventKind::Query(q) = &events[u.event].kind else {
             unreachable!("only queries are mapped")
         };
@@ -218,7 +216,7 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
             ));
             continue;
         }
-        let rows = observe::rows(events, &entity);
+        let rows = observe::rows(events, &entity, &failed);
         // Statements on one named row that found or changed a row, and the
         // ones some row's projection placed (as a step, or untold).
         let mut named = BTreeSet::new();
@@ -251,9 +249,10 @@ pub fn conform(ir: &Ir, root: &Path, events: &[Event], opts: &Options) -> Result
                 .iter()
                 .flat_map(|r| &r.queries)
                 .filter(|m| {
-                    m.sites
-                        .iter()
-                        .any(|s| index.sites[*s].entity.as_deref() == Some(entity.as_str()))
+                    !failed.contains(&m.event)
+                        && m.sites
+                            .iter()
+                            .any(|s| index.sites[*s].entity.as_deref() == Some(entity.as_str()))
                 })
                 .map(|m| events[m.event].line.to_string())
                 .collect();
