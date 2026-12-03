@@ -292,14 +292,14 @@ the reports and holds every one to the invariants of a report):
 | `drop-status-guard` | 97 | 93 | 2 | 1 | 1 |
 | `relax-conditional-update` | 20 | 13 | 1 | 6 | 0 |
 | `drop-row-lock` | 22 | 22 | 0 | 0 | 0 |
-| `unwrap-transaction` | 36 | 6 | 10 | 1 | 19 |
-| **all** | **175** | **134** | **13** | **8** | **20** |
+| `unwrap-transaction` | 36 | 7 | 9 | 1 | 19 |
+| **all** | **175** | **135** | **12** | **8** | **20** |
 
-No mutant is invalid and none is unknown. The score is 86.5% (134 of 155),
-and 91.2% of the covered ones (134 of 147). The fixed twins have no finding
+No mutant is invalid and none is unknown. The score is 87.1% (135 of 155),
+and 91.8% of the covered ones (135 of 147). The fixed twins have no finding
 of their own, so every kill is a finding the mutation made.
 
-The 13 survivors, each read by hand:
+The 12 survivors, each read by hand:
 
 - **Nine are gaps in the promises.** Eight are a transaction unwrapped
   whose second write is to a table no promise is about, so that a run
@@ -316,14 +316,16 @@ The 13 survivors, each read by hand:
 - **Three make no difference**, and the model agrees with the code: the
   two of `09` above, and `24-ledger-entry-type`, where the `type` removed
   from the `where` is never written after the row is created.
-- **One is a false pass of `check`**, which this run found
-  ([#162][#162]): `34-job-claim-parent-filter`. Without the transaction,
-  the write that stamps the queue lets go of the queue's row when its
-  statement ends, so a pause can mark the queue and list its jobs, not yet
-  committed, while the claim reads the queue as ACTIVE and starts the job.
-  The model takes that write as a row lock and keeps the lock outside a
-  transaction, so the promise still holds there. The survivor is real: the
-  mutant is a bug, and nothing notices it.
+
+The first run had a thirteenth, and it was neither: the claim of
+`34-job-claim-parent-filter` without its transaction, a real bug that
+`check` passed. The write that stamps the queue lets go of the queue's row
+when its statement ends, so a pause can mark the queue and list its jobs,
+not yet committed, while the claim reads the queue as ACTIVE and starts
+the job; the model took that write as a row lock and kept the lock outside
+a transaction ([#162][#162]). With that fixed, the mutant is killed by
+`no-job-runs-in-a-paused-queue`. A survivor is worth reading even when the
+promises are right.
 
 The 8 not covered: six conditions on a date or a foreign key that no
 promise names (`04`, `06`, `07` twice, and the `queueId` next to the `id`
@@ -348,23 +350,24 @@ reads as a transaction. The twentieth is a status guard dropped in
 value the extractor does not follow: the missing guard is real there, but
 a finding at such code is not taken for a kill.
 
-**What the built-in promises give for free.** 16 of the 134 kills (15
+**What the built-in promises give for free.** 16 of the 135 kills (15
 `drop-status-guard`, one `drop-row-lock`) are noticed by
 `transition-is-guarded` alone, which looks at each write for a guard and
-so sees a dropped guard by construction. The other 118 are noticed by at
+so sees a dropped guard by construction. The other 119 are noticed by at
 least one more promise: 92 mutants by `terminal-is-final`, 34 by
-`no-stale-transition`, 4 by `follows-transition-table`, 40 by a promise
+`no-stale-transition`, 4 by `follows-transition-table`, 41 by a promise
 the project wrote. A team reads `noticed by` to see which of its own
 promises earn the score.
 
 **A project that already has findings.** The same run on the 46 buggy
 twins, which have 174 findings between them: 138 mutants, 96 killed, every
-one by a finding its twin does not have, 22 survived, 9 not covered, 10 not
-modeled, 1 unknown. The unknown one is a checker error on the mutant, which
-is a bug of `check` this run found ([#163][#163]), reported as no verdict.
+one by a finding its twin does not have, 23 survived, 9 not covered, 10 not
+modeled. On the first run one of them was unknown: the checker failed on
+the mutant, a bug of `check` ([#163][#163]) reported as no verdict, and
+fixed since.
 
 The 175 mutants of the fixed twins took 13 to 18 s on a Cloud Run job with
-8 vCPUs, over four runs (a ballpark: the corpus projects are small, and
+8 vCPUs, over six runs (a ballpark: the corpus projects are small, and
 this says nothing of a real backend).
 
 ## Next
