@@ -1,0 +1,5 @@
+[entities.Booking]
+terminal = ["CHECKED_IN", "CANCELLED"]
+
+[entry_points]
+mode = "generic"

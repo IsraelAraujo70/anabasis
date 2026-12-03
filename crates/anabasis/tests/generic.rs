@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anabasis::check::{self, Checker, Options, Pattern, Promise, Report, Scope, Verdict};
-use anabasis::ir::{FoundBy, Ir, Trigger};
+use anabasis::ir::{FoundBy, Ir, Op, Trigger};
 use common::{BIN, TempDir};
 use serde_json::Value;
 
@@ -240,14 +240,16 @@ fn generic_mode_takes_exactly_the_exported_code_that_reaches_the_database() {
         "src/runner.ts",
         "src/more.ts",
         "src/round2.ts",
+        "src/recovered.ts",
     ] {
         let text = fs::read_to_string(tmp.0.join(file)).expect("source");
         for (i, line) in text.lines().enumerate() {
             if let Some((_, id)) = line.split_once("// entry: ") {
-                want_entries.insert((id.trim().to_owned(), file.to_owned(), i + 1));
+                let id = id.split(" //").next().unwrap_or(id).trim();
+                want_entries.insert((id.to_owned(), file.to_owned(), i + 1));
             }
             for (k, (marker, _)) in markers.iter().enumerate() {
-                if line.ends_with(marker) {
+                if line.contains(marker) {
                     want[k].insert((file.to_owned(), i + 1));
                 }
             }
@@ -282,4 +284,160 @@ fn generic_mode_takes_exactly_the_exported_code_that_reaches_the_database() {
         .find(|p| p.id == "cancelWith")
         .expect("cancelWith");
     assert!(!cancel.body.is_empty(), "{:#?}", cancel.body);
+
+    // Every recovered shape resolves to concrete database operations with no
+    // havoc (union parameters explore every branch; destructured parameters
+    // resolve each property member-by-member).
+    for id in [
+        "shorthand.forceDone",
+        "shorthandApi.go",
+        "nested.sub.go",
+        "deep.a.b.run",
+        "aliasedNested.subHandlers.go",
+        "frozenHandlers.run",
+        "wrappedExt",
+        "wrappedSafe",
+        "wrappedCurried",
+        "Legacy.touch",
+        "Aliased.go",
+        "LocalAlias.run",
+        "viaOverload",
+        "FieldAlias.cancel",
+        "FieldShapes.move",
+        "FieldShapes.wrapped",
+        "destructured",
+        "unionRepos",
+        "nullableRepo",
+        "optionalRepo",
+        "destructuredIface",
+        "destructuredAlias",
+        "destructuredUnion",
+        "destructuredDeepIface",
+        "FieldChild.cancel",
+        "SelfRefExpr.doWrite",
+        "SelfRefExpr.run",
+        "frozenWithInit.run",
+        "ParenHeritage.go",
+    ] {
+        let p = ir
+            .processes
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap_or_else(|| panic!("missing process {id}"));
+        assert!(
+            count_writes(&p.body) > 0,
+            "{id} should have concrete writes: {:#?}",
+            p.body
+        );
+        assert!(
+            !has_havoc(&p.body),
+            "{id} should have no havoc: {:#?}",
+            p.body
+        );
+    }
+
+    // Union parameters explore every concrete class branch (both RepoA and RepoB).
+    for id in ["unionRepos", "destructuredAlias", "destructuredUnion"] {
+        let p = ir
+            .processes
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap_or_else(|| panic!("missing process {id}"));
+        assert_eq!(
+            count_writes(&p.body),
+            2,
+            "{id} should follow both RepoA and RepoB: {:#?}",
+            p.body
+        );
+    }
+
+    // Side-effecting parameter defaults and computed destructuring keys must be
+    // modeled (non-empty body), never silently dropped.
+    for id in ["sideEffectDefault", "computedKeyDestructure"] {
+        let p = ir
+            .processes
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap_or_else(|| panic!("missing process {id}"));
+        assert!(
+            has_havoc(&p.body) || count_writes(&p.body) > 0,
+            "{id} should model the parameter side effect: {:#?}",
+            p.body
+        );
+    }
+
+    // A public class field that is also reassigned is still reported as unread.
+    assert!(
+        ir.uncovered.iter().any(|u| {
+            u.at.file == "src/recovered.ts"
+                && u.why
+                    .contains("generic mode does not take as an entry point")
+                && fs::read_to_string(tmp.0.join("src/recovered.ts"))
+                    .expect("source")
+                    .lines()
+                    .nth(u.at.line as usize - 1)
+                    .is_some_and(|l| l.contains("mutable = overloadedMove"))
+        }),
+        "reassigned public function field should be marked unread: {:#?}",
+        ir.uncovered
+    );
+
+    // Unwrapped safe wrapper exports must not be falsely flagged as module-load DB code,
+    // while side-effecting `Object.freeze({ init: setStatus(...) })` MUST be flagged.
+    let recovered_text = fs::read_to_string(tmp.0.join("src/recovered.ts")).expect("source");
+    let module_load_lines: Vec<&str> = ir
+        .uncovered
+        .iter()
+        .filter(|u| u.at.file == "src/recovered.ts" && u.why.contains("when the module loads"))
+        .filter_map(|u| recovered_text.lines().nth(u.at.line as usize - 1))
+        .collect();
+    assert!(
+        !module_load_lines.iter().any(|l| {
+            l.contains("wrappedExt")
+                || l.contains("wrappedSafe")
+                || l.contains("wrappedCurried")
+                || l.contains("frozenHandlers")
+        }),
+        "safe wrapped exports should not trigger module-load uncovered: {module_load_lines:#?}",
+    );
+    assert!(
+        module_load_lines
+            .iter()
+            .any(|l| l.contains("frozenWithInit")),
+        "Object.freeze with a side-effecting property must be flagged at module load: {:#?}",
+        ir.uncovered
+    );
+    assert!(
+        module_load_lines.iter().any(|l| l.contains("wrappedDbCfg")),
+        "wrapper receiving an object carrying a DB client must be flagged at module load: {:#?}",
+        ir.uncovered
+    );
+}
+
+fn count_writes(ops: &[Op]) -> usize {
+    ops.iter()
+        .map(|op| match op {
+            Op::Write { .. } => 1,
+            Op::If {
+                then, otherwise, ..
+            } => count_writes(then) + count_writes(otherwise),
+            Op::ForEach { body, .. } | Op::Transaction { body, .. } | Op::Block { body, .. } => {
+                count_writes(body)
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+fn has_havoc(ops: &[Op]) -> bool {
+    ops.iter().any(|op| match op {
+        Op::Havoc { .. } => true,
+        Op::If {
+            then, otherwise, ..
+        } => has_havoc(then) || has_havoc(otherwise),
+        Op::ForEach { body, .. } | Op::Transaction { body, .. } | Op::Block { body, .. } => {
+            has_havoc(body)
+        }
+        _ => false,
+    })
 }

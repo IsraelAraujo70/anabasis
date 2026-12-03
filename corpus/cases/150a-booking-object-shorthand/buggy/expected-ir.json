@@ -1,0 +1,159 @@
+{
+  "ir": 17,
+  "entities": [
+    {
+      "name": "Booking",
+      "status": {
+        "field": "status",
+        "enum": "BookingStatus",
+        "at": "prisma/schema.prisma:20:3"
+      },
+      "states": [
+        {
+          "name": "PENDING",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "CONFIRMED",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "CHECKED_IN",
+          "at": "prisma/schema.prisma:13:3"
+        },
+        {
+          "name": "CANCELLED",
+          "at": "prisma/schema.prisma:14:3"
+        }
+      ],
+      "default": "PENDING",
+      "terminal": [
+        "CHECKED_IN",
+        "CANCELLED"
+      ],
+      "generated": [
+        "id"
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "bookingHandlers.create",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/bookings.ts:4:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Booking",
+          "status": {
+            "default": true
+          },
+          "at": "src/bookings.ts:5:12"
+        }
+      ]
+    },
+    {
+      "id": "bookingHandlers.confirm",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/bookings.ts:8:3",
+      "body": [
+        {
+          "op": "read",
+          "entity": "Booking",
+          "row": {
+            "id": "id"
+          },
+          "where": "any",
+          "bind": "booking",
+          "on_no_match": "noop",
+          "at": "src/bookings.ts:9:27"
+        },
+        {
+          "op": "if",
+          "cond": {
+            "and": [
+              {
+                "matched": "booking"
+              },
+              {
+                "status": "booking",
+                "in": [
+                  "PENDING"
+                ]
+              }
+            ]
+          },
+          "at": "src/bookings.ts:10:5",
+          "then": [
+            {
+              "op": "write",
+              "entity": "Booking",
+              "row": {
+                "id": "id"
+              },
+              "where": "any",
+              "to": "CONFIRMED",
+              "on_no_match": "noop",
+              "at": "src/bookings.ts:11:29"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "bookingHandlers.checkIn",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/bookings.ts:18:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Booking",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "CONFIRMED"
+            ]
+          },
+          "to": "CHECKED_IN",
+          "on_no_match": "noop",
+          "at": "src/bookings.ts:19:29"
+        }
+      ]
+    },
+    {
+      "id": "bookingHandlers.cancel",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/bookings.ts:26:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Booking",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "PENDING",
+              "CONFIRMED"
+            ]
+          },
+          "to": "CANCELLED",
+          "on_no_match": "noop",
+          "at": "src/bookings.ts:27:29"
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

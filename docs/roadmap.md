@@ -100,9 +100,20 @@ its own model checker.
   written inline in `router.post(...)`, a timer at the top of a file) is no
   entry point; its writes are listed as not covered when no entry point
   reaches them, and what it adds by calling them differently is not in the
-  model. Exported shapes it does not read (a method shorthand, a function
-  handed to a wrapper, a class expression) are listed as not covered;
-  winning them back is [#150][#150].
+  model.
+- Generic entry-point shapes recovered ([#150][#150]), done in the PR that
+  closes it: generic mode now reads method shorthands in exported objects,
+  nested exported objects (including local aliases and `Object.freeze`),
+  functions handed to pure pass-through or external non-data-access wrapper
+  calls (`asyncHandler(...)`, curried wrappers with inert arguments), exported
+  class expressions and aliases, aliases of overloaded functions and public
+  class fields holding functions (`cancel = doCancel`), and parameter types
+  that are unions holding classes or destructured object types holding classes
+  (resolved member-by-member, keeping `any`, untyped, merged interfaces,
+  `...rest`, and non-destructured object types as havoc). Six new clean-origin
+  corpus cases (`150a`–`150f`) check both everystate and TLC with matching
+  verdicts and state counts and zero false alarms on the fixed twins; shapes
+  outside the sound rules remain havoc or `uncovered`.
 - Soundness fixes from `anabasis mutate` ([#147][#147]): a `lock` outside a
   transaction waits (when the model has transactions) and holds nothing after
   its statement, fixing a false pass on an `update` taken as a row lock outside

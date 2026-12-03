@@ -801,14 +801,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// `super.method(...)`: the parent of the class that declares the running method.
     fn super_call(&mut self, call: &'a CallExpression<'a>, prop: &str) -> Value<'a> {
         let home = self.frame().home;
-        let parent = home.and_then(|home| self.super_class(home));
         let this = self.frame().this.clone();
+        // `super.m(...)` inside an object literal method (no declaring class)
+        // or on a receiver whose prototype may be anything: havoc.
+        if home.is_none() || matches!(this, Value::Reaching(_)) {
+            self.eval_args(&call.arguments);
+            self.havoc_all(
+                call.span,
+                format!("`super.{prop}` on an object whose prototype the extractor cannot pin down: anything may happen to tracked rows here"),
+            );
+            return Value::Unknown;
+        }
+        let parent = home.and_then(|home| self.super_class(home));
         let mut class = parent;
         while let Some(c) = class {
             for element in &c.class.body.body {
                 if let ClassElement::MethodDefinition(m) = element
                     && !m.r#static
                     && m.kind == MethodDefinitionKind::Method
+                    && m.value.body.is_some()
                     && m.key.is_specific_static_name(prop)
                 {
                     let f = class_method(c, &m.value, this, Some(prop));
@@ -958,7 +969,7 @@ pub(super) fn callee_set<'a>(values: &[Value<'a>]) -> Option<Value<'a>> {
 }
 
 /// One of `values`: the value itself when there is one, else a `OneOf`.
-pub(super) fn one_of(mut values: Vec<Value<'_>>) -> Value<'_> {
+pub(crate) fn one_of(mut values: Vec<Value<'_>>) -> Value<'_> {
     let mut distinct: Vec<Value<'_>> = Vec::new();
     let mut flat = Vec::new();
     for v in values.drain(..) {

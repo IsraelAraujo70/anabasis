@@ -14,6 +14,7 @@
 mod callees;
 mod escape;
 mod finalize;
+mod generic;
 mod inject;
 pub(crate) mod interp;
 mod lookup;
@@ -29,11 +30,10 @@ use std::rc::Rc;
 
 use oxc_ast::ast::{
     Argument, Class, ClassElement, Declaration, Decorator, ExportDefaultDeclarationKind,
-    Expression, MethodDefinition, MethodDefinitionKind, ObjectPropertyKind, Statement,
-    TSAccessibility, TSType,
+    Expression, MethodDefinition, MethodDefinitionKind, Statement, TSAccessibility, TSType,
 };
 use oxc_semantic::SymbolId;
-use oxc_span::{GetSpan, Span};
+use oxc_span::Span;
 
 use crate::adapter::{self, Framework};
 use crate::check::report::CallCounts;
@@ -156,6 +156,11 @@ pub(crate) struct Extractor<'p, 'a> {
     pub uncovered: BTreeSet<Uncovered>,
     /// Database call sites the interpreter went through: (file, span start).
     pub visited: HashSet<(FileId, u32)>,
+    /// Export wrapper calls cleanly unwrapped by generic mode: (file, span start).
+    pub unwrapped_exports: HashSet<(FileId, u32)>,
+    /// Bare identifier arguments inside `unwrapped_exports` whose callbacks were
+    /// already extracted as entry points: (file, span start).
+    pub unwrapped_export_args: HashSet<(FileId, u32)>,
     /// What each call site ran: one target, several, or havoc.
     pub callees: callees::Callees,
     module_values: HashMap<(FileId, SymbolId), Value<'a>>,
@@ -297,7 +302,7 @@ struct Entry<'a> {
     func: usize,
     span: Span,
     /// Where it starts, past its decorators.
-    start: u32,
+    at: Loc,
     /// Parameters bound by their declared types (generic mode).
     typed: HashMap<SymbolId, Value<'a>>,
 }
@@ -365,25 +370,58 @@ fn extract_once(
     ex.resolve_links(promises)?;
     let mut processes = Vec::new();
     let mut processed = HashSet::new();
+    let mut exported_classes = HashSet::new();
     for file in 0..project.files.len() {
         for class in top_level_classes(project, file) {
-            ex.extract_class(ClassRef { file, class }, &mut processes, &mut processed);
+            let cref = ClassRef { file, class };
+            ex.extract_class(cref, None, false, &mut processes, &mut processed);
+            if ex.framework.exported_trigger().is_some()
+                && !class.r#abstract
+                && generic::is_exported(project, cref)
+            {
+                exported_classes.insert(cref.key());
+            }
         }
         if let Some(trigger) = ex.framework.exported_trigger() {
-            let (functions, unread) = exported_functions(project, file);
-            for (id, kind, start, member) in functions {
-                // A method of an object may reach anything through `this`.
-                let this = match kind {
-                    FuncKind::Function(_) if member => Value::Reaching(Rc::new(Vec::new())),
-                    _ => Value::Unknown,
-                };
-                let process = ex.generic_entry(file, None, this, kind, id, start, trigger.clone());
-                processes.extend(process);
+            let (items, unread) = ex.exported_generic(file);
+            for item in items {
+                match item {
+                    generic::GenericExport::Func {
+                        id,
+                        func_file,
+                        kind,
+                        at,
+                        any_this,
+                    } => {
+                        // A method of an object or a callback handed to a wrapper
+                        // may reach anything through `this`.
+                        let this = match kind {
+                            FuncKind::Function(_) if any_this => {
+                                Value::Reaching(Rc::new(Vec::new()))
+                            }
+                            _ => Value::Unknown,
+                        };
+                        let process =
+                            ex.generic_entry(func_file, None, this, kind, id, at, trigger.clone());
+                        processes.extend(process);
+                    }
+                    generic::GenericExport::Class { name, class } => {
+                        if !class.class.r#abstract && exported_classes.insert(class.key()) {
+                            ex.extract_class(
+                                class,
+                                Some(&name),
+                                true,
+                                &mut processes,
+                                &mut processed,
+                            );
+                        }
+                    }
+                }
             }
-            for start in unread {
+            for at in unread {
                 ex.uncovered.insert(Uncovered {
-                    at: project.loc(file, start),
-                    why: UNREAD.to_owned(),
+                    at,
+                    why: generic::UNREAD.to_owned(),
                 });
             }
         }
@@ -442,253 +480,6 @@ fn this_of<'a>(class: ClassRef<'a>, method: &MethodDefinition<'a>) -> Value<'a> 
             fields: None,
             container: true,
         }))
-    }
-}
-
-/// The top-level declarations a file exports (`export class`, `export
-/// function`, `export const`, `export default`, `export { name }`), by
-/// their binding.
-fn exported_symbols(project: &Project<'_>, file: FileId) -> HashSet<SymbolId> {
-    project.files[file]
-        .exports
-        .values()
-        .filter_map(|e| match e {
-            crate::project::Export::Local(symbol) => Some(*symbol),
-            crate::project::Export::From { .. } => None,
-        })
-        .collect()
-}
-
-/// Whether a top-level class is exported from its file. An anonymous
-/// `export default class` is.
-fn is_exported(project: &Project<'_>, class: ClassRef<'_>) -> bool {
-    match class.class.id.as_ref().and_then(|id| id.symbol_id.get()) {
-        Some(symbol) => exported_symbols(project, class.file).contains(&symbol),
-        None => true,
-    }
-}
-
-/// A function generic mode may take as an entry point: its id, its code,
-/// where it starts, and whether it is a member of an object (its `this` is
-/// that object).
-type GenericFn<'a> = (String, FuncKind<'a>, u32, bool);
-
-/// What `uncovered` says of exported code generic mode does not read.
-const UNREAD: &str = "exported code generic mode does not take as an entry point: what it does is in the model only where an entry point calls it";
-
-/// The exported top-level functions of a file: declarations, `const`
-/// bindings of a function or arrow (or of another such function of the
-/// file), the function members of an exported object literal (`obj.key`),
-/// and the default export. Any other exported value holding code (a class
-/// expression, a method shorthand, a nested object, a function handed to a
-/// call) is not read: its start, for `uncovered`, is in the second list.
-fn exported_functions<'a>(project: &Project<'a>, file: FileId) -> (Vec<GenericFn<'a>>, Vec<u32>) {
-    let exported = exported_symbols(project, file);
-    let is_exported = |id: &oxc_ast::ast::BindingIdentifier<'_>| {
-        id.symbol_id.get().is_some_and(|s| exported.contains(&s))
-    };
-    let mut out = Vec::new();
-    let mut unread = Vec::new();
-    for stmt in &project.files[file].program.body {
-        let decl = match stmt {
-            Statement::ExportDeclaration(e) => &e.declaration,
-            Statement::ExportDefaultDeclaration(e) => {
-                match &e.declaration {
-                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
-                        let name = f.id.as_ref().map_or("default", |id| id.name.as_str());
-                        out.push((name.to_owned(), FuncKind::Function(f), f.span.start, false));
-                    }
-                    other => {
-                        if let Some(e) = other.as_expression() {
-                            generic_value(project, file, "default", e, &mut out, &mut unread);
-                        }
-                    }
-                }
-                continue;
-            }
-            // Exported by a list (`export { name }`).
-            other => match other.as_declaration() {
-                Some(d) => d,
-                None => continue,
-            },
-        };
-        match decl {
-            Declaration::FunctionDeclaration(f) => {
-                // An overload signature has no body: the implementation
-                // comes as a declaration of its own.
-                if let Some(id) = f.id.as_ref().filter(|id| is_exported(id))
-                    && f.body.is_some()
-                {
-                    out.push((
-                        id.name.as_str().to_owned(),
-                        FuncKind::Function(f),
-                        f.span.start,
-                        false,
-                    ));
-                }
-            }
-            Declaration::VariableDeclaration(v) => {
-                for d in &v.declarations {
-                    let Some(id) = d.id.get_binding_identifier().filter(|id| is_exported(id))
-                    else {
-                        continue;
-                    };
-                    if let Some(init) = &d.init {
-                        generic_value(project, file, id.name.as_str(), init, &mut out, &mut unread);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    (out, unread)
-}
-
-/// The functions of an exported value named `name`.
-fn generic_value<'a>(
-    project: &Project<'a>,
-    file: FileId,
-    name: &str,
-    e: &'a Expression<'a>,
-    out: &mut Vec<GenericFn<'a>>,
-    unread: &mut Vec<u32>,
-) {
-    match interp::strip_parens(e) {
-        Expression::ArrowFunctionExpression(f) => {
-            out.push((name.to_owned(), FuncKind::Arrow(f), f.span.start, false));
-        }
-        Expression::FunctionExpression(f) => {
-            out.push((name.to_owned(), FuncKind::Function(f), f.span.start, false));
-        }
-        Expression::Identifier(id) => match local_function(project, file, id) {
-            Some(kind) => out.push((name.to_owned(), kind, id.span.start, false)),
-            None if names_code(project, file, id) => unread.push(id.span.start),
-            None => {}
-        },
-        Expression::ObjectExpression(o) => {
-            for prop in &o.properties {
-                let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                    if prop_has_code(prop) {
-                        unread.push(prop.span().start);
-                    }
-                    continue;
-                };
-                let key = interp::key_name(&p.key);
-                let read = key.and_then(|key| {
-                    let member = format!("{name}.{key}");
-                    match interp::strip_parens(&p.value) {
-                        Expression::ArrowFunctionExpression(f) => {
-                            Some((member, FuncKind::Arrow(f), p.span.start, true))
-                        }
-                        Expression::FunctionExpression(f) => {
-                            Some((member, FuncKind::Function(f), p.span.start, true))
-                        }
-                        Expression::Identifier(id) => local_function(project, file, id)
-                            .map(|kind| (member, kind, p.span.start, true)),
-                        _ => None,
-                    }
-                });
-                match read {
-                    Some(entry) => out.push(entry),
-                    None => {
-                        let value_names_code = match interp::strip_parens(&p.value) {
-                            Expression::Identifier(id) => names_code(project, file, id),
-                            _ => false,
-                        };
-                        if value_names_code || has_code(&p.value) {
-                            unread.push(p.span.start);
-                        }
-                    }
-                }
-            }
-        }
-        other => {
-            if has_code(other) {
-                unread.push(other.span().start);
-            }
-        }
-    }
-}
-
-/// Finds code (a function, an arrow or a class) anywhere in a node.
-#[derive(Default)]
-struct CodeFinder(bool);
-
-impl<'a> oxc_ast_visit::Visit<'a> for CodeFinder {
-    fn visit_function(&mut self, _: &oxc_ast::ast::Function<'a>, _: oxc_semantic::ScopeFlags) {
-        self.0 = true;
-    }
-    fn visit_arrow_function_expression(&mut self, _: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
-        self.0 = true;
-    }
-    fn visit_class(&mut self, _: &oxc_ast::ast::Class<'a>) {
-        self.0 = true;
-    }
-}
-
-/// Whether an expression holds code anywhere inside it.
-fn has_code(e: &Expression<'_>) -> bool {
-    use oxc_ast_visit::Visit;
-    let mut f = CodeFinder::default();
-    f.visit_expression(e);
-    f.0
-}
-
-/// Whether a member of an object literal holds code (a method shorthand,
-/// a getter, a spread of an object holding methods).
-fn prop_has_code(p: &ObjectPropertyKind<'_>) -> bool {
-    use oxc_ast_visit::Visit;
-    let mut f = CodeFinder::default();
-    f.visit_object_property_kind(p);
-    f.0
-}
-
-/// Whether a top-level identifier of `file` that is no function generic
-/// mode reads names code anyway: a function overload signature, or a
-/// `const` whose value holds code (a class expression, an object of
-/// methods).
-fn names_code<'a>(
-    project: &Project<'a>,
-    file: FileId,
-    id: &oxc_ast::ast::IdentifierReference<'a>,
-) -> bool {
-    let sem = &project.files[file].semantic;
-    let Some(symbol) = id
-        .reference_id
-        .get()
-        .and_then(|r| sem.scoping().get_reference(r).symbol_id())
-    else {
-        return false;
-    };
-    match sem.symbol_declaration(symbol).kind() {
-        oxc_ast::AstKind::Function(_) => true,
-        oxc_ast::AstKind::VariableDeclarator(d) => d.init.as_ref().is_some_and(|e| has_code(e)),
-        _ => false,
-    }
-}
-
-/// The function a top-level identifier of `file` names: a function
-/// declaration, or a `const` bound to a function or arrow.
-fn local_function<'a>(
-    project: &Project<'a>,
-    file: FileId,
-    id: &oxc_ast::ast::IdentifierReference<'a>,
-) -> Option<FuncKind<'a>> {
-    let sem = &project.files[file].semantic;
-    let symbol = sem
-        .scoping()
-        .get_reference(id.reference_id.get()?)
-        .symbol_id()?;
-    match sem.symbol_declaration(symbol).kind() {
-        oxc_ast::AstKind::Function(f) if f.body.is_some() => Some(FuncKind::Function(f)),
-        oxc_ast::AstKind::VariableDeclarator(d) => {
-            match d.init.as_ref().map(interp::strip_parens)? {
-                Expression::ArrowFunctionExpression(f) => Some(FuncKind::Arrow(f)),
-                Expression::FunctionExpression(f) => Some(FuncKind::Function(f)),
-                _ => None,
-            }
-        }
-        _ => None,
     }
 }
 
@@ -931,6 +722,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             model_entity,
             uncovered: BTreeSet::new(),
             visited: HashSet::new(),
+            unwrapped_exports: HashSet::new(),
+            unwrapped_export_args: HashSet::new(),
             callees: callees::Callees::default(),
             module_values: HashMap::new(),
             module_pending: HashSet::new(),
@@ -1128,87 +921,42 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn extract_class(
         &mut self,
         class: ClassRef<'a>,
+        name_override: Option<&str>,
+        force_exported: bool,
         processes: &mut Vec<ir::Process>,
         processed: &mut HashSet<(usize, String)>,
     ) {
+        let class_name = name_override
+            .map(str::to_owned)
+            .unwrap_or_else(|| class.name());
         let class_decorators = self.decorators(class.file, &class.class.decorators);
         // Generic mode: every public method of an exported concrete class
         // that reaches the database, unless the framework says more.
-        let exported = self
-            .framework
-            .exported_trigger()
-            .filter(|_| !class.class.r#abstract && is_exported(self.p, class));
+        let exported = self.framework.exported_trigger().filter(|_| {
+            !class.class.r#abstract && (force_exported || generic::is_exported(self.p, class))
+        });
         // Entry points can be inherited: walk the class and its parents, the
-        // nearest declaration of each method name winning.
-        let mut seen = HashSet::new();
+        // nearest declaration of each name winning within fields and within
+        // methods separately (a subclass prototype method does not override an
+        // inherited own-property field, and a field does not hide a method).
+        let mut seen_fields = HashSet::new();
+        let mut seen_methods = HashSet::new();
         let mut home = Some(class);
         while let Some(declaring) = home {
             for element in &declaring.class.body.body {
                 if let ClassElement::PropertyDefinition(prop) = element
                     && let Some(trigger) = &exported
                 {
-                    // A function field (`cancel = async (id) => ...`).
-                    let kind = match prop.value.as_ref().map(interp::strip_parens) {
-                        Some(Expression::ArrowFunctionExpression(f)) => FuncKind::Arrow(f),
-                        Some(Expression::FunctionExpression(f)) => FuncKind::Function(f),
-                        // A public field that may hold a function generic
-                        // mode does not read (`cancel = doCancel`).
-                        Some(value)
-                            if prop.accessibility != Some(TSAccessibility::Private)
-                                && !prop.key.is_private_identifier()
-                                && (has_code(value)
-                                    || matches!(
-                                        value,
-                                        Expression::Identifier(_)
-                                            | Expression::StaticMemberExpression(_)
-                                            | Expression::ComputedMemberExpression(_)
-                                            | Expression::CallExpression(_)
-                                            | Expression::ConditionalExpression(_)
-                                            | Expression::LogicalExpression(_)
-                                    )) =>
-                        {
-                            self.uncovered.insert(Uncovered {
-                                at: self.p.loc(declaring.file, prop.span.start),
-                                why: UNREAD.to_owned(),
-                            });
-                            continue;
-                        }
-                        _ => continue,
-                    };
-                    let Some(name) = interp::key_name(&prop.key) else {
-                        continue;
-                    };
-                    if prop.accessibility == Some(TSAccessibility::Private)
-                        || !seen.insert((prop.r#static, name.clone()))
-                    {
-                        continue;
-                    }
-                    let this = if prop.r#static {
-                        Value::Class(class)
-                    } else {
-                        Value::Instance(Rc::new(Instance {
-                            class,
-                            fields: None,
-                            container: true,
-                        }))
-                    };
-                    let id = format!("{}.{}", class.name(), name);
-                    let start = prop.span.start;
-                    let entry = self.generic_entry(
-                        declaring.file,
-                        Some(declaring),
-                        this,
-                        kind,
-                        id,
-                        start,
-                        trigger.clone(),
+                    self.extract_class_prop_generic(
+                        class,
+                        &class_name,
+                        declaring,
+                        prop,
+                        trigger,
+                        &mut seen_fields,
+                        processes,
+                        processed,
                     );
-                    if let Some(process) = entry {
-                        processes.push(process);
-                        if !prop.r#static {
-                            processed.insert((declaring.key(), name));
-                        }
-                    }
                     continue;
                 }
                 let ClassElement::MethodDefinition(method) = element else {
@@ -1226,7 +974,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let Some(name) = interp::key_name(&method.key) else {
                     continue;
                 };
-                if !seen.insert((method.r#static, name.clone())) {
+                if !seen_methods.insert((method.r#static, name.clone())) {
                     continue;
                 }
                 let method_decorators = self.decorators(declaring.file, &method.decorators);
@@ -1237,7 +985,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         .trigger(&class_decorators, &name, &method_decorators)
                 };
                 if let Some(trigger) = framework {
-                    let process = self.run_process(class, declaring, method, &name, trigger);
+                    let process =
+                        self.run_process(class, &class_name, declaring, method, &name, trigger);
                     processes.push(process);
                     processed.insert((declaring.key(), name.clone()));
                     continue;
@@ -1260,7 +1009,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 let typed = self.typed_params(declaring.file, &method.value.params);
                 let reaches = self.generic_reaches_db(&f, &typed);
                 let before = self.uncovered.len();
-                let process = self.run_process(class, declaring, method, &name, trigger);
+                let process =
+                    self.run_process(class, &class_name, declaring, method, &name, trigger);
                 if let Some(process) = keep_generic(reaches, process, before, self.uncovered.len())
                 {
                     processes.push(process);
@@ -1322,6 +1072,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     fn run_process(
         &mut self,
         class: ClassRef<'a>,
+        class_name: &str,
         home: ClassRef<'a>,
         method: &'a MethodDefinition<'a>,
         name: &str,
@@ -1343,197 +1094,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
             arrow: None,
             func: std::ptr::from_ref(&*method.value) as usize,
             span: method.span,
-            start: method_start(self.p, home.file, method),
+            at: self
+                .p
+                .loc(home.file, method_start(self.p, home.file, method)),
         };
         let delivery = |ex: &mut Self, params: &[String]| ex.delivery_of(home, method, params);
         let callback = |ex: &mut Self| ex.callback_of(home, method);
         self.run_entry(
             &entry,
-            format!("{}.{}", class.name(), name),
+            format!("{class_name}.{name}"),
             trigger,
             &delivery,
             &callback,
         )
-    }
-
-    /// The parameters of an entry point of generic mode, by what their
-    /// declared types say. One that holds database access (an instance of a
-    /// project class that reaches it, the client, an interface some project
-    /// class implements) is that value, as an injected dependency is. Plain
-    /// data stays an input. Anything else (no type, `any`, a union holding
-    /// a class, a destructured object of such) is a value that may reach the
-    /// database: a call through it is a havoc, never silence.
-    fn typed_params(
-        &mut self,
-        file: FileId,
-        params: &'a oxc_ast::ast::FormalParameters<'a>,
-    ) -> HashMap<SymbolId, Value<'a>> {
-        let mut out = HashMap::new();
-        for param in &params.items {
-            let ty = param.type_annotation.as_deref();
-            let ids = param.pattern.get_binding_identifiers();
-            let single = param.pattern.get_binding_identifier();
-            if let (Some(id), Some(ty)) = (single, ty)
-                && let Some(symbol) = id.symbol_id.get()
-            {
-                let v = self.value_of_type(file, ty);
-                let holds = match &v {
-                    Value::Db(_) => true,
-                    Value::Instance(_) => self.value_reaches_db(&v),
-                    Value::Unresolved(dep) => {
-                        let dep = dep.clone();
-                        !self.implementations(&dep).is_empty()
-                    }
-                    _ => false,
-                };
-                if holds {
-                    if !self.is_mutated(file, symbol) {
-                        out.insert(symbol, v);
-                    } else {
-                        out.insert(symbol, Value::Reaching(Rc::new(Vec::new())));
-                    }
-                    continue;
-                }
-            }
-            let plain = match ty {
-                Some(ty) => self.plain_data(file, &ty.type_annotation, 0),
-                // `now = new Date()`: what the default makes.
-                None => param.initializer.is_some(),
-            };
-            if !plain {
-                for id in ids {
-                    if let Some(symbol) = id.symbol_id.get() {
-                        out.insert(symbol, Value::Reaching(Rc::new(Vec::new())));
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// Whether a declared type holds only data: primitives, literals,
-    /// `Date`, arrays and object types of those, and project interfaces,
-    /// type aliases and classes that do not reach the database.
-    fn plain_data(&mut self, file: FileId, ty: &'a TSType<'a>, depth: u32) -> bool {
-        if depth > 8 {
-            return false;
-        }
-        match ty {
-            TSType::TSStringKeyword(_)
-            | TSType::TSNumberKeyword(_)
-            | TSType::TSBooleanKeyword(_)
-            | TSType::TSBigIntKeyword(_)
-            | TSType::TSNullKeyword(_)
-            | TSType::TSUndefinedKeyword(_)
-            | TSType::TSVoidKeyword(_)
-            | TSType::TSLiteralType(_)
-            | TSType::TSTemplateLiteralType(_) => true,
-            TSType::TSArrayType(a) => self.plain_data(file, &a.element_type, depth + 1),
-            TSType::TSUnionType(u) => u.types.iter().all(|t| self.plain_data(file, t, depth + 1)),
-            TSType::TSTypeLiteral(l) => l.members.iter().all(|m| match m {
-                oxc_ast::ast::TSSignature::TSPropertySignature(p) => p
-                    .type_annotation
-                    .as_ref()
-                    .is_some_and(|t| self.plain_data(file, &t.type_annotation, depth + 1)),
-                _ => false,
-            }),
-            TSType::TSTypeReference(r) => {
-                let oxc_ast::ast::TSTypeName::IdentifierReference(id) = &r.type_name else {
-                    return false;
-                };
-                if matches!(
-                    id.name.as_str(),
-                    "Date" | "Array" | "ReadonlyArray" | "Record" | "Partial" | "Readonly"
-                ) {
-                    return r.type_arguments.as_ref().is_none_or(|args| {
-                        args.params
-                            .iter()
-                            .all(|t| self.plain_data(file, t, depth + 1))
-                    });
-                }
-                let Some((f, symbol)) = self.declaration(file, id) else {
-                    return false;
-                };
-                match self.p.files[f].semantic.symbol_declaration(symbol).kind() {
-                    oxc_ast::AstKind::TSInterfaceDeclaration(_)
-                    | oxc_ast::AstKind::TSTypeAliasDeclaration(_)
-                    | oxc_ast::AstKind::TSEnumDeclaration(_) => {
-                        let dep = value::Unresolved {
-                            name: id.name.as_str().to_owned(),
-                            file: f,
-                            symbol,
-                        };
-                        self.implementations(&dep).is_empty()
-                    }
-                    oxc_ast::AstKind::Class(_) => {
-                        let v = self.lookup_in(file, id);
-                        !self.value_reaches_db(&v)
-                    }
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
-
-    /// Whether the code of an entry point of generic mode reaches the
-    /// database, its parameters bound by their declared types.
-    fn generic_reaches_db(
-        &mut self,
-        f: &Rc<Func<'a>>,
-        typed: &HashMap<SymbolId, Value<'a>>,
-    ) -> bool {
-        if typed.is_empty() {
-            self.func_reaches_db(f)
-        } else {
-            self.counted_calls(f.key()).is_some() || self.scan_func_with(f, false, typed.clone())
-        }
-    }
-
-    /// A function of generic mode (exported, a member of an exported
-    /// object, a function field of an exported class) as an entry point,
-    /// when its code reaches the database.
-    #[allow(clippy::too_many_arguments)]
-    fn generic_entry(
-        &mut self,
-        file: FileId,
-        home: Option<ClassRef<'a>>,
-        this: Value<'a>,
-        kind: FuncKind<'a>,
-        id: String,
-        start: u32,
-        trigger: Trigger,
-    ) -> Option<ir::Process> {
-        let (params, body, arrow, span) = match kind {
-            FuncKind::Function(f) => (&*f.params, f.body.as_deref(), None, f.span),
-            FuncKind::Arrow(f) => (&*f.params, None, Some(f), f.span),
-        };
-        let typed = self.typed_params(file, params);
-        let f = Rc::new(Func {
-            file,
-            kind,
-            this: this.clone(),
-            lexical_via: None,
-            name: None,
-            home,
-            bound: Vec::new(),
-        });
-        let reaches = self.generic_reaches_db(&f, &typed);
-        let entry = Entry {
-            file,
-            home,
-            this,
-            params,
-            body,
-            arrow,
-            func: f.key(),
-            span,
-            start,
-            typed,
-        };
-        let before = self.uncovered.len();
-        let process = self.run_entry(&entry, id, trigger, &|_, _| None, &|_| None);
-        keep_generic(reaches, process, before, self.uncovered.len())
     }
 
     fn run_entry(
@@ -1589,10 +1162,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 params.push(pname);
             }
         }
+        if let Some(rest) = &entry.params.rest {
+            for id in rest.rest.argument.get_binding_identifiers() {
+                let pname = id.name.as_str().to_owned();
+                if let Some(symbol) = id.symbol_id.get() {
+                    let v = if let Some(v) = entry.typed.get(&symbol) {
+                        v.clone()
+                    } else if self.is_mutated(entry.file, symbol) {
+                        Value::Unknown
+                    } else {
+                        Value::Name(Name::param(&pname))
+                    };
+                    self.frames[0].locals.insert(symbol, v);
+                }
+                params.push(pname);
+            }
+        }
         let delivery = delivery_of(self, &params);
         let callback = callback_of(self);
         if let Some(cb) = &callback {
             self.callback_outcome = Some(cb.outcome.clone());
+        }
+        if trigger == Trigger::Exported {
+            self.eval_entry_param_defaults(entry.params);
         }
         if let Some(body) = entry.body {
             self.exec_block(&body.statements);
@@ -1608,7 +1200,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         ir::Process {
             id,
             trigger,
-            at: self.p.loc(entry.file, entry.start),
+            at: entry.at.clone(),
             callback: callback.map(|cb| ir::Callback {
                 provider: cb.provider,
                 row: ir::Row::Unique {
@@ -2071,6 +1663,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         ClassElement::MethodDefinition(m)
                             if m.r#static == is_static
                                 && m.kind == MethodDefinitionKind::Method
+                                && m.value.body.is_some()
                                 && interp::key_name(&m.key).as_deref() == Some(method) =>
                         {
                             Some(std::ptr::from_ref(&*m.value) as usize)

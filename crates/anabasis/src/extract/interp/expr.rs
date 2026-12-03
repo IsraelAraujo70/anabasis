@@ -5,14 +5,17 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, ChainElement, ConditionalExpression, Expression,
-    LogicalExpression, LogicalOperator, NewExpression, ObjectExpression, ObjectMethodKind,
-    ObjectPropertyKind, PropertyKey, TaggedTemplateExpression, TemplateLiteral, UnaryOperator,
+    Argument, ArrayExpressionElement, ChainElement, Class, ClassElement, ConditionalExpression,
+    Expression, LogicalExpression, LogicalOperator, NewExpression, ObjectExpression,
+    ObjectMethodKind, ObjectPropertyKind, PropertyKey, TaggedTemplateExpression, TemplateLiteral,
+    UnaryOperator,
 };
 
 use super::super::ops::{self, ICond, IOp, Name};
-use super::super::value::{Func, FuncKind, Handle, Instance, Obj, Sql, TPart, TimeLin, Value};
-use super::super::{BindKind, Extractor};
+use super::super::value::{
+    ClassRef, Func, FuncKind, Handle, Instance, Obj, Sql, TPart, TimeLin, Value,
+};
+use super::super::{BindKind, Extractor, Frame};
 use super::call::callee_set;
 use super::{constructor, key_name, strip_parens};
 
@@ -69,6 +72,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Expression::ObjectExpression(o) => self.eval_object(o),
             Expression::ArrowFunctionExpression(f) => self.closure(FuncKind::Arrow(f), true),
             Expression::FunctionExpression(f) => self.closure(FuncKind::Function(f), false),
+            Expression::ClassExpression(c) => self.eval_class_expr(c),
             Expression::CallExpression(c) => self.eval_call(c, awaited),
             Expression::NewExpression(n) => self.eval_new(n),
             Expression::AwaitExpression(a) => {
@@ -169,8 +173,110 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 Value::Unknown
             }
+            Expression::Super(_)
+                if self.frame().home.is_none()
+                    || matches!(self.frame().this, Value::Reaching(_)) =>
+            {
+                Value::Reaching(Rc::new(Vec::new()))
+            }
             _ => Value::Unknown,
         }
+    }
+    fn eval_decorator(&mut self, dec: &'a oxc_ast::ast::Decorator<'a>) {
+        let v = self.eval(&dec.expression);
+        if self.value_reaches_db(&v) {
+            self.mark_value_sites(&v);
+            self.havoc_all(
+                dec.span,
+                "decorator on a class expression reaches the database: anything may happen to tracked rows here",
+            );
+        }
+    }
+    fn eval_class_expr(&mut self, c: &'a Class<'a>) -> Value<'a> {
+        let cref = ClassRef {
+            file: self.file(),
+            class: c,
+        };
+        if self.pure == 0 {
+            if let Some(heritage) = &c.heritage {
+                self.eval(&heritage.expression);
+            }
+            for dec in &c.decorators {
+                self.eval_decorator(dec);
+            }
+            for el in &c.body.body {
+                match el {
+                    ClassElement::MethodDefinition(m) => {
+                        for dec in &m.decorators {
+                            self.eval_decorator(dec);
+                        }
+                        if m.key.static_name().is_none()
+                            && let Some(e) = m.key.as_expression()
+                        {
+                            self.eval(e);
+                        }
+                    }
+                    ClassElement::PropertyDefinition(p) => {
+                        for dec in &p.decorators {
+                            self.eval_decorator(dec);
+                        }
+                        if p.key.static_name().is_none()
+                            && let Some(e) = p.key.as_expression()
+                        {
+                            self.eval(e);
+                        }
+                        if p.r#static
+                            && let Some(init) = &p.value
+                        {
+                            self.eval_in_class_static(cref, |x| {
+                                x.eval(init);
+                            });
+                        }
+                    }
+                    ClassElement::AccessorProperty(a) => {
+                        for dec in &a.decorators {
+                            self.eval_decorator(dec);
+                        }
+                        if a.key.static_name().is_none()
+                            && let Some(e) = a.key.as_expression()
+                        {
+                            self.eval(e);
+                        }
+                        if a.r#static
+                            && let Some(init) = &a.value
+                        {
+                            self.eval_in_class_static(cref, |x| {
+                                x.eval(init);
+                            });
+                        }
+                    }
+                    ClassElement::StaticBlock(b) => {
+                        self.eval_in_class_static(cref, |x| {
+                            x.exec_block(&b.body);
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Value::Class(cref)
+    }
+    fn eval_in_class_static(&mut self, cref: ClassRef<'a>, run: impl FnOnce(&mut Self)) {
+        let exit = self.fresh_id();
+        let via = self.frame().via.clone();
+        self.frames.push(Frame {
+            file: cref.file,
+            locals: HashMap::new(),
+            this: Value::Class(cref),
+            via,
+            exit,
+            returns: Vec::new(),
+            func: 0,
+            breakables: Vec::new(),
+            home: Some(cref),
+        });
+        run(self);
+        self.frames.pop();
     }
     fn eval_template(&mut self, t: &'a TemplateLiteral<'a>) -> Value<'a> {
         let mut parts = Vec::new();

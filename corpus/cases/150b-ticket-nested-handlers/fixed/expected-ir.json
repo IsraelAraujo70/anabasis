@@ -1,0 +1,163 @@
+{
+  "ir": 17,
+  "entities": [
+    {
+      "name": "Ticket",
+      "status": {
+        "field": "status",
+        "enum": "TicketStatus",
+        "at": "prisma/schema.prisma:20:3"
+      },
+      "states": [
+        {
+          "name": "OPEN",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "IN_PROGRESS",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "RESOLVED",
+          "at": "prisma/schema.prisma:13:3"
+        },
+        {
+          "name": "CLOSED",
+          "at": "prisma/schema.prisma:14:3"
+        }
+      ],
+      "default": "OPEN",
+      "terminal": [
+        "CLOSED"
+      ],
+      "generated": [
+        "id"
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "api.tickets.lifecycle.open",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/api.ts:6:7",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Ticket",
+          "status": {
+            "default": true
+          },
+          "at": "src/api.ts:7:9"
+        }
+      ]
+    },
+    {
+      "id": "api.tickets.lifecycle.start",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/api.ts:9:7",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Ticket",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "OPEN"
+            ]
+          },
+          "to": "IN_PROGRESS",
+          "on_no_match": "noop",
+          "at": "src/api.ts:10:33"
+        }
+      ]
+    },
+    {
+      "id": "api.tickets.lifecycle.resolve",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/api.ts:17:7",
+      "body": [
+        {
+          "op": "read",
+          "entity": "Ticket",
+          "row": {
+            "id": "id"
+          },
+          "where": "any",
+          "bind": "ticket",
+          "on_no_match": "noop",
+          "at": "src/api.ts:18:30"
+        },
+        {
+          "op": "if",
+          "cond": {
+            "and": [
+              {
+                "matched": "ticket"
+              },
+              {
+                "status": "ticket",
+                "in": [
+                  "IN_PROGRESS"
+                ]
+              }
+            ]
+          },
+          "at": "src/api.ts:19:9",
+          "then": [
+            {
+              "op": "write",
+              "entity": "Ticket",
+              "row": {
+                "id": "id"
+              },
+              "where": {
+                "in": [
+                  "IN_PROGRESS"
+                ]
+              },
+              "to": "RESOLVED",
+              "on_no_match": "noop",
+              "at": "src/api.ts:20:33"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "api.tickets.lifecycle.close",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/api.ts:27:7",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Ticket",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "OPEN",
+              "IN_PROGRESS",
+              "RESOLVED"
+            ]
+          },
+          "to": "CLOSED",
+          "on_no_match": "noop",
+          "at": "src/api.ts:28:33"
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

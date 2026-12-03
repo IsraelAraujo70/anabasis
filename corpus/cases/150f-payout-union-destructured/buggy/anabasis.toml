@@ -1,0 +1,5 @@
+[entities.Payout]
+terminal = ["SETTLED", "RETURNED"]
+
+[entry_points]
+mode = "generic"

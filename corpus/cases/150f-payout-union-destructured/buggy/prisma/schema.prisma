@@ -1,0 +1,23 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum PayoutStatus {
+  PENDING
+  SENT
+  SETTLED
+  RETURNED
+}
+
+model Payout {
+  id        String       @id @default(uuid())
+  accountId String
+  status    PayoutStatus @default(PENDING)
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+}
