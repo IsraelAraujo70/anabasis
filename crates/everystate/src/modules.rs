@@ -82,7 +82,8 @@ impl Def {
     }
 }
 pub fn leak<T>(x: T) -> &'static T {
-    Box::leak(Box::new(x))
+    // anabasis: allocate in the per-run arena so in-process runs free leaked AST/module objects
+    crate::arena::leak(x)
 }
 
 #[derive(Copy, Clone)]

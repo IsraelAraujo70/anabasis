@@ -76,6 +76,25 @@ Each change is marked with an `anabasis:` comment.
   trace state prints its variables plus `_ALIASEvalError = "..."` through
   the same path as an alias whose evaluation fails, as in TLC 1.8.0 (#153).
 
+- `src/arena.rs`, `src/lib.rs`, `src/modules.rs`, `src/eval.rs`,
+  `src/parser.rs`, `src/compile.rs`: upstream runs as a one-shot binary that
+  exits after one check, so it leaks parsed modules, definitions,
+  declarations, builtins, `LET` AST slices/bodies and the `Evaluator` with
+  `Box::leak` / `Vec::leak` to get `&'static` references. Because anabasis
+  calls everystate in-process across repeated checks (`anabasis watch`), those
+  allocations piled up (~0.45–0.55 MB per check). `src/arena.rs` adds a
+  per-run thread-local arena (`arena::run`, `arena::leak`, `arena::leak_slice`)
+  that records allocations while a run is open on the thread, clears
+  `eval`'s thread-local `EV`, and drops and frees them newest first when the
+  run returns or unwinds (with no run open, such as `anabasis tla`, it falls
+  back to plain leaking, unchanged); `Comp` in `src/compile.rs` also clears
+  the compile-time `ScK::Let` `ce` caches on drop so fallback closures that
+  capture `Sc` do not form `Rc` cycles. Covered by the unit tests in
+  `src/arena.rs` and `repeated_in_process_checks_do_not_leak_resident_memory`
+  in anabasis's `tests/watch_leak.rs` (#141). Known limit: `src/par.rs` still
+  calls `mem::forget` on the per-worker `Checker` and `Model` of parallel
+  worker threads; in-process callers that run many checks pass `par: None`.
+
 ## Library modules
 
 `lib/` holds the TLA+ modules `anabasis tla` loads when a spec extends them

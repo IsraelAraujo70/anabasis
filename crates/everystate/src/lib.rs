@@ -1,7 +1,8 @@
 //! everystate: a TLA+ model checker (TLC-compatible). The core is free of direct file-system, clock
 //! and process access (see `host`), so it also builds for WebAssembly.
-// anabasis: every module is `#[rustfmt::skip]`, so that `cargo fmt --all` leaves upstream's code as
-// it is (see UPSTREAM.md).
+// anabasis: every upstream module is `#[rustfmt::skip]`, so that `cargo fmt --all` leaves
+// upstream's code as it is (see UPSTREAM.md). `arena` is anabasis's own module.
+pub mod arena;
 #[rustfmt::skip]
 pub mod ast;
 #[rustfmt::skip]
