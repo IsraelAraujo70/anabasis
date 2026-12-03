@@ -9,7 +9,8 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anabasis::check::{self, Checker, Finding, Options, Promise, Report, Verdict};
+use anabasis::check::report::PlaceFinding;
+use anabasis::check::{self, Checker, Options, Promise, Report, Verdict};
 use anabasis::ir::Ir;
 use common::{BIN, TempDir, copy_project, edit, edits};
 use serde_json::{Value, json};
@@ -42,7 +43,7 @@ fn user_verdict(ir: &Ir) -> (Verdict, Vec<u32>) {
         let p = r.promises.first().expect("one user promise");
         (
             p.verdict,
-            p.findings.iter().map(|f| f.at.line).collect::<Vec<_>>(),
+            p.per_place().map(|f| f.at.line).collect::<Vec<_>>(),
             p.states,
         )
     };
@@ -90,17 +91,17 @@ fn offending(report: &Report, promise: Promise) -> Vec<(u32, String)> {
     let mut out = Vec::new();
     for e in &report.entities {
         for p in e.promises.iter().filter(|p| p.promise == promise) {
-            for f in &p.findings {
+            for f in p.per_place() {
                 match f {
-                    Finding::Write {
+                    PlaceFinding::Write {
                         at, transitions, ..
                     } => {
                         for t in transitions {
                             out.push((at.line, format!("{} -> {}", t.from, t.to)));
                         }
                     }
-                    Finding::Unguarded { at, .. } => out.push((at.line, String::new())),
-                    Finding::State { state, .. } => out.push((0, state.clone())),
+                    PlaceFinding::Unguarded { at, .. } => out.push((at.line, String::new())),
+                    PlaceFinding::State { state, .. } => out.push((0, state.to_owned())),
                 }
             }
         }

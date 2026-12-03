@@ -136,6 +136,24 @@ fn message_has(result: &Value, trace: &Value) -> bool {
         .all(|t| text.contains(t["what"].as_str().expect("what")))
 }
 
+/// Rebinds the last step of a havoc group's shared trace to `place`.
+fn rebind_json_trace(trace: &Value, place: &Value) -> Value {
+    let mut trace = trace.clone();
+    if let Some(last) = trace.as_array_mut().and_then(|a| a.last_mut()) {
+        last["at"] = place["at"].clone();
+        last["process"] = place["process"].clone();
+        match place.get("via") {
+            Some(via) => last["via"] = via.clone(),
+            None => {
+                if let Some(obj) = last.as_object_mut() {
+                    obj.remove("via");
+                }
+            }
+        }
+    }
+    trace
+}
+
 /// Everything the report holds that the text report shows is in `log`, and
 /// the log has no result the report does not explain. `prefix` is the
 /// project's directory relative to the root the log's paths start from.
@@ -167,6 +185,35 @@ fn complete(log: &Value, prefix: &str, name: &str) {
         for p in e["promises"].as_array().expect("promises") {
             let rule = p["promise"].as_str().expect("promise");
             for f in p["findings"].as_array().unwrap_or(&vec![]) {
+                if f["kind"] == "havoc" {
+                    let transitions = f["transitions"].as_array().expect("transitions");
+                    for place in f["places"].as_array().expect("places") {
+                        let r = find(rule, &place["at"], &|r| {
+                            r["properties"]["entity"] == e["entity"]
+                        });
+                        assert_eq!(r["level"], "error", "{name}");
+                        notes_in_message(&r, &e["notes"], name);
+                        let flows = r["codeFlows"].as_array().expect("code flows");
+                        assert_eq!(flows.len(), transitions.len(), "{name}: {r}");
+                        for (flow, t) in flows.iter().zip(transitions) {
+                            let title = format!(
+                                "{} -> {}",
+                                t["from"].as_str().expect("from"),
+                                t["to"].as_str().expect("to")
+                            );
+                            let trace = rebind_json_trace(&t["trace"], place);
+                            assert_eq!(flow["message"]["text"], title, "{name}");
+                            assert!(
+                                flow_has(flow, prefix, &trace, e.get("at").unwrap_or(&place["at"])),
+                                "{name}: {flow}"
+                            );
+                            assert!(message_has(&r, &trace), "{name}: {r}");
+                            let text = r["message"]["text"].as_str().expect("a message");
+                            assert!(text.contains(&title), "{name}: {text}");
+                        }
+                    }
+                    continue;
+                }
                 let r = find(rule, &f["at"], &|r| {
                     r["properties"]["entity"] == e["entity"]
                 });
@@ -202,6 +249,24 @@ fn complete(log: &Value, prefix: &str, name: &str) {
     for p in report["promises"].as_array().unwrap_or(&vec![]) {
         let rule = format!("promise/{}", p["promise"].as_str().expect("promise"));
         for f in p["findings"].as_array().unwrap_or(&vec![]) {
+            if let Some(places) = f.get("places").and_then(Value::as_array) {
+                for place in places {
+                    let r = find(&rule, &place["at"], &|_| true);
+                    assert_eq!(r["level"], "error", "{name}");
+                    notes_in_message(&r, &p["notes"], name);
+                    assert!(
+                        points_at(&r["relatedLocations"][0], prefix, &p["at"]),
+                        "{r}"
+                    );
+                    let trace = rebind_json_trace(&f["trace"], place);
+                    assert!(
+                        flow_has(&r["codeFlows"][0], prefix, &trace, &p["at"]),
+                        "{r}"
+                    );
+                    assert!(message_has(&r, &trace), "{name}: {r}");
+                }
+                continue;
+            }
             let r = find(&rule, &f["at"], &|_| true);
             assert_eq!(r["level"], "error", "{name}");
             notes_in_message(&r, &p["notes"], name);

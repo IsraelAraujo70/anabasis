@@ -12,9 +12,9 @@ format; its value is the format's version.
 | Format | Printed by | Field | Version |
 |---|---|---|---|
 | IR | `anabasis extract` | `ir` | 17 |
-| check report | `anabasis check --format json` | `check` | 9 |
+| check report | `anabasis check --format json` | `check` | 10 |
 | conform report | `anabasis conform --format json` | `conform` | 1 |
-| watch line | `anabasis watch --format json`, one per check | `watch` | 3 |
+| watch line | `anabasis watch --format json`, one per check | `watch` | 4 |
 
 The IR's fields and its history (v0 to v17) are in [`ir.md`](ir.md). A
 watch line holds a check report, which carries its own `check` field.
@@ -47,6 +47,51 @@ The rule is strict on purpose (an added field counts): the IR is compared
 with hand-written files field by field and read with unknown fields denied,
 and a reader should be able to trust that the same number means the same
 shape.
+
+## Findings of the havoc step
+
+In a model where the havocs of a row (code the extractor cannot follow) run
+as one step ([`model.md`](model.md), "Havoc subsumption"), what that step
+breaks is true at every havoc of the row. The JSON report (`check` 10)
+says it once, with the places it stands for, instead of once per place
+with a counterexample each (#143):
+
+```json
+{ "kind": "havoc",
+  "places": [
+    { "process": "LegacyController.batch0", "at": "src/legacy.controller.ts:9:13",
+      "function": "LegacyController.batch0" },
+    { "process": "OrdersController.sync", "at": "src/orders.service.ts:40:12",
+      "via": ["src/orders.controller.ts:21:12"], "function": "OrdersService.sync" }
+  ],
+  "transitions": [
+    { "from": "CANCELLED", "to": "OPEN", "trace": [
+      { "process": "LegacyController.batch0", "run": 1, "at": "src/legacy.controller.ts:9:13",
+        "what": "runs code anabasis cannot follow, which leaves the row OPEN" }
+    ] }
+  ] }
+```
+
+A finding of kind `havoc`, the last of a built-in promise's findings when
+there is one, reads: at each of `places`, the row can make each of
+`transitions`. A place is what a `write` finding's `at` is, with the
+`process` it runs in and the call path to it (`via`, outermost first,
+absent when empty). Each transition has one `trace`, whose last step is
+the havoc step, shown at the first place; at another place it is the same
+step with that place's `process`, `at` and `via`. A user promise's
+findings end the same way, with a finding that has `places` and one
+`trace` in place of `at`.
+
+Nothing is left out: a reader that wants one finding per place, as version
+9 gave, repeats the transitions (or the trace) for each place. A place
+that also breaks a built-in promise on its own (a statement that is a
+write and a havoc at once) is not among `places`: it keeps a `write`
+finding with its own transitions and the havoc step's. A user promise's
+finding has one counterexample per place, the first one found: such a
+place is among `places` when that one is the havoc step's, and keeps a
+finding with `at` when it is its own step's. The text report and the SARIF
+log still show every place, each with its transitions and its
+counterexample.
 
 ## The baseline of known findings
 
@@ -121,7 +166,12 @@ counts `known` and `new` (one per offending transition, unguarded write,
 dead status, or step breaking a user promise) and the `stale` entries, as
 in the file; each transition of a write finding, each other finding and
 each user-promise finding has `baseline`: `known` or `new`. Every write and
-user-promise finding has its `function`, with or without a baseline. The
+user-promise finding has its `function`, with or without a baseline. A
+finding of the havoc step is one finding per place and transition (per
+place, for a user promise), named by the place's file and `function`, as
+before `check` 10: each place has its `function` and, with a baseline, its
+`baseline`, a list with one mark per transition, in the order of
+`transitions` (one mark, for a user promise). The
 text report marks each finding `(known)` or `(new)` and ends with the
 counts.
 
@@ -143,10 +193,10 @@ under the `check` version.
 |---|---|
 | a built-in promise | a rule, id `terminal-is-final`, `transition-is-guarded`, ... |
 | a user promise | a rule, id `promise/<name>` (the prefix keeps a user's name apart from the built-in ones) |
-| a write that breaks a promise | an `error` result at the write's TypeScript line; the message lists every offending transition and how each one happens, step by step, and each transition is also a `codeFlow` (one thread flow, steps in order, each naming its run; the call path as the step's `stack`) |
+| a write that breaks a promise, or a place of a `havoc` finding | an `error` result at the write's TypeScript line; the message lists every offending transition and how each one happens, step by step, and each transition is also a `codeFlow` (one thread flow, steps in order, each naming its run; the call path as the step's `stack`) |
 | a write that constrains no status (`transition-is-guarded`) | an `error` result at the write |
 | a status no run reaches, or one with no way out (`no-dead-state`) | an `error` result at the status in `prisma/schema.prisma` |
-| a step that breaks a user promise | an `error` result at the step, with the promise's line as a related location and the counterexample in the message and a `codeFlow` |
+| a step that breaks a user promise (each place, for the havoc step) | an `error` result at the step, with the promise's line as a related location and the counterexample in the message and a `codeFlow` |
 | a not-covered entry | a `warning` result, rule `not-covered`, at its line |
 | a note on an entity or a user promise (a row that may start in any state, a value that left the range) | a `note` result, rule `caveat`, at the entity's status field in `schema.prisma` or at the promise, so code scanning shows it even when every promise holds; also in the messages of that entity's or promise's results, and in the notifications |
 | notes about the run, where the paths start | the invocation's `toolExecutionNotifications` |

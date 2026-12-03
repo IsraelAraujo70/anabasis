@@ -7,6 +7,43 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### What the havoc step breaks is reported once (#143)
+
+**Formats**
+
+- check report **v10**: in a model whose havocs run as one step, what that
+  step breaks is one finding with the places it stands for, instead of one
+  write finding per place with a counterexample per place and transition.
+  For a built-in promise it is a finding of the new kind `havoc`, with
+  `places` (each with `process`, `at`, `via`, `function` and, with a
+  baseline, `baseline`: one mark per transition) and `transitions` (each
+  with one `trace`, shown at the first place); for a user promise, a
+  finding with `places` and one `trace` in place of `at`. Per place it
+  says what v9 said: a reader repeats the transitions for each place
+  ([`docs/formats.md`](docs/formats.md), "Findings of the havoc step"). A
+  report with no such finding differs from v9 in its version alone.
+- watch line **v4**: its `report` is a check report v10.
+
+**Changed**
+
+- `check` no longer builds a counterexample for every havoc place. On the
+  `performance` job's large project (430 routes of 8 calls the extractor
+  cannot follow, 3,440 havoc places), `check --entity Payment --format
+  json` writes 4.3 MB instead of 80.2 MB, peaks at 252 MB instead of 434 MB
+  and takes 4.5 s instead of 45.2 s (medians of 7 interleaved runs per
+  side, release builds on 4 cores of an 8 vCPU machine; what is left is
+  building and checking the three models). Both sides report the same
+  3,440 places under each of the five violated promises, with the same
+  96,320 transitions and counterexamples.
+- The text report, the SARIF log (results, messages, code flows,
+  fingerprints, `baselineState`) and `anabasis.baseline.toml` are what they
+  were, byte for byte: every havoc place is still a finding of its own
+  there, one per place and transition in the baseline.
+- For a user of the Rust library: `check::report::Finding` has the variant
+  `Havoc`, `UserFinding` is an enum (`Step`, `Havoc`), and
+  `PromiseReport::per_place` and `UserReport::per_place` give one finding
+  per place.
+
 ### A lock outside a transaction holds nothing (#162, #163)
 
 **Fixed**

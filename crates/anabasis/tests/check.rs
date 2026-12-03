@@ -14,7 +14,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use anabasis::check::{self, Checker, Finding, Options, Promise, Report, Verdict};
+use anabasis::check::report::PlaceFinding;
+use anabasis::check::{self, Checker, Options, Promise, Report, Verdict};
 use anabasis::ir::Ir;
 use anabasis_corpus::{Project, cases_dir, load};
 
@@ -90,9 +91,9 @@ fn reported(report: &Report, promise: Promise) -> Places {
     let mut out = Places::new();
     for entity in &report.entities {
         for p in entity.promises.iter().filter(|p| p.promise == promise) {
-            for f in &p.findings {
+            for f in p.per_place() {
                 match f {
-                    Finding::Write {
+                    PlaceFinding::Write {
                         at, transitions, ..
                     } => {
                         out.entry(format!("{}:{}", at.file, at.line))
@@ -103,11 +104,11 @@ fn reported(report: &Report, promise: Promise) -> Places {
                                     .map(|t| format!("{} -> {}", t.from, t.to)),
                             );
                     }
-                    Finding::Unguarded { at, .. } => {
+                    PlaceFinding::Unguarded { at, .. } => {
                         out.entry(format!("{}:{}", at.file, at.line)).or_default();
                     }
-                    Finding::State { state, .. } => {
-                        out.entry(state.clone()).or_default();
+                    PlaceFinding::State { state, .. } => {
+                        out.entry(state.to_owned()).or_default();
                     }
                 }
             }
@@ -180,8 +181,7 @@ fn user_places(report: &Report) -> BTreeMap<String, (Verdict, BTreeSet<String>)>
         .iter()
         .map(|p| {
             let places = p
-                .findings
-                .iter()
+                .per_place()
                 .map(|f| format!("{}:{}", f.at.file, f.at.line))
                 .collect();
             (p.promise.clone(), (p.verdict, places))
@@ -221,9 +221,10 @@ fn every_user_promise_gets_the_expected_verdict_at_the_expected_places() {
         }
         // A counterexample ends at the step it is reported for.
         for p in &report.promises {
-            for f in &p.findings {
-                let last = f.trace.last().map(|s| &s.at);
-                if last != Some(&f.at) {
+            for f in p.per_place() {
+                let trace = f.trace();
+                let last = trace.last().map(|s| &s.at);
+                if last != Some(f.at) {
                     failures.push(format!(
                         "{} {}: the counterexample ends at {last:?}, not {}",
                         project.id(),
@@ -246,15 +247,16 @@ fn counterexamples_end_at_the_offending_write() {
         let report = run(&ir_of(&project), checker.clone(), scope_of(&project));
         for entity in &report.entities {
             for p in &entity.promises {
-                for f in &p.findings {
-                    let Finding::Write {
+                for f in p.per_place() {
+                    let PlaceFinding::Write {
                         at, transitions, ..
                     } = f
                     else {
                         continue;
                     };
                     for t in transitions {
-                        let last = t.trace.last().unwrap_or_else(|| {
+                        let trace = t.trace();
+                        let last = trace.last().unwrap_or_else(|| {
                             panic!("{} {}: empty counterexample", project.id(), p.promise)
                         });
                         assert_eq!(&last.at, at, "{} {}", project.id(), p.promise);

@@ -12,7 +12,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::report::{Finding, Mark, Promise, Report, ScopeReport, Step};
+use super::report::{Mark, PlaceFinding, Promise, Report, ScopeReport, Step};
 use crate::baseline::TOP_LEVEL;
 use crate::ir::Loc;
 
@@ -147,38 +147,39 @@ pub fn render(report: &Report, root: &Root) -> Value {
     let mut results = Vec::new();
     for p in &report.promises {
         let rule = user_rule(&p.promise);
-        for f in &p.findings {
+        for f in p.per_place() {
+            let trace = f.trace();
             let mut text = format!(
                 "{} on {} is violated: this step can leave the row breaking the promise ({}).",
                 p.promise, p.entity, p.at
             );
             push_notes(&mut text, &caveats(&p.notes, p.scope.as_ref()));
             text.push_str("\n\nHow it happens:");
-            push_trace(&mut text, &f.trace);
+            push_trace(&mut text, &trace);
             results.push(json!({
                 "ruleId": rule,
                 "ruleIndex": index(&rule),
                 "level": "error",
                 "message": { "text": text },
-                "locations": [location(root, &f.at, None)],
+                "locations": [location(root, f.at, None)],
                 "relatedLocations": [{
                     "id": 1,
                     "physicalLocation": physical(root, &p.at),
                     "message": { "text": format!("the promise {}", p.promise) },
                 }],
-                "codeFlows": [code_flow(root, "how it happens", &f.trace, &p.at)],
+                "codeFlows": [code_flow(root, "how it happens", &trace, &p.at)],
                 "properties": { "entity": p.entity, "promise": p.promise },
             }));
             let name = [
                 rule.as_str(),
                 p.entity.as_str(),
                 f.at.file.as_str(),
-                function(f.function.as_ref()),
+                function(f.function),
             ];
             mark(
                 results.last_mut().expect("just pushed"),
                 &name,
-                Some(&f.at),
+                Some(f.at),
                 report,
                 &[f.baseline],
             );
@@ -187,10 +188,10 @@ pub fn render(report: &Report, root: &Root) -> Value {
     for e in &report.entities {
         for p in &e.promises {
             let rule = p.promise.name();
-            for f in &p.findings {
+            for f in p.per_place() {
                 let mut text = format!("{rule} is violated on {}: ", e.entity);
-                let (at, flows, extra) = match f {
-                    Finding::Write {
+                let (at, flows, extra) = match &f {
+                    PlaceFinding::Write {
                         at, transitions, ..
                     } => {
                         let list: Vec<String> = transitions
@@ -199,30 +200,27 @@ pub fn render(report: &Report, root: &Root) -> Value {
                             .collect();
                         let _ = write!(text, "this write can make {}.", list.join(", "));
                         push_notes(&mut text, &caveats(&e.notes, e.scope.as_ref()));
+                        let mut flows = Vec::with_capacity(transitions.len());
                         for t in transitions {
+                            let trace = t.trace();
                             let _ = write!(text, "\n\nHow {} -> {} happens:", t.from, t.to);
-                            push_trace(&mut text, &t.trace);
+                            push_trace(&mut text, &trace);
+                            flows.push(code_flow(
+                                root,
+                                &format!("{} -> {}", t.from, t.to),
+                                &trace,
+                                e.at.as_ref().unwrap_or(at),
+                            ));
                         }
-                        let flows: Vec<Value> = transitions
-                            .iter()
-                            .map(|t| {
-                                code_flow(
-                                    root,
-                                    &format!("{} -> {}", t.from, t.to),
-                                    &t.trace,
-                                    e.at.as_ref().unwrap_or(at),
-                                )
-                            })
-                            .collect();
                         let extra = json!({ "transitions": list });
-                        (at, flows, extra)
+                        (*at, flows, extra)
                     }
-                    Finding::Unguarded { at, .. } => {
+                    PlaceFinding::Unguarded { at, .. } => {
                         text.push_str("this write constrains no status, and no lock taken before a tested read guards it.");
                         push_notes(&mut text, &caveats(&e.notes, e.scope.as_ref()));
-                        (at, vec![], json!({}))
+                        (*at, vec![], json!({}))
                     }
-                    Finding::State {
+                    PlaceFinding::State {
                         state,
                         at,
                         unreachable,
@@ -236,7 +234,7 @@ pub fn render(report: &Report, root: &Root) -> Value {
                         let _ = write!(text, "the status {state}: {why}.");
                         push_notes(&mut text, &caveats(&e.notes, e.scope.as_ref()));
                         (
-                            at,
+                            *at,
                             vec![],
                             json!({ "state": state, "unreachable": unreachable }),
                         )
@@ -253,34 +251,24 @@ pub fn render(report: &Report, root: &Root) -> Value {
                 if !flows.is_empty() {
                     result["codeFlows"] = Value::Array(flows);
                 }
-                let (name, marks): (Vec<&str>, Vec<Option<Mark>>) = match f {
-                    Finding::Write {
+                let (name, marks): (Vec<&str>, Vec<Option<Mark>>) = match &f {
+                    PlaceFinding::Write {
                         at,
                         function: fun,
                         transitions,
                     } => (
-                        vec![
-                            rule,
-                            e.entity.as_str(),
-                            at.file.as_str(),
-                            function(fun.as_ref()),
-                        ],
+                        vec![rule, e.entity.as_str(), at.file.as_str(), function(*fun)],
                         transitions.iter().map(|t| t.baseline).collect(),
                     ),
-                    Finding::Unguarded {
+                    PlaceFinding::Unguarded {
                         at,
                         function: fun,
                         baseline,
                     } => (
-                        vec![
-                            rule,
-                            e.entity.as_str(),
-                            at.file.as_str(),
-                            function(fun.as_ref()),
-                        ],
+                        vec![rule, e.entity.as_str(), at.file.as_str(), function(*fun)],
                         vec![*baseline],
                     ),
-                    Finding::State {
+                    PlaceFinding::State {
                         state,
                         unreachable,
                         baseline,
@@ -289,7 +277,7 @@ pub fn render(report: &Report, root: &Root) -> Value {
                         vec![
                             rule,
                             e.entity.as_str(),
-                            state.as_str(),
+                            state,
                             if *unreachable {
                                 "unreachable"
                             } else {
@@ -299,9 +287,11 @@ pub fn render(report: &Report, root: &Root) -> Value {
                         vec![*baseline],
                     ),
                 };
-                let place = match f {
-                    Finding::Write { at, .. } | Finding::Unguarded { at, .. } => Some(at),
-                    Finding::State { .. } => None,
+                let place = match &f {
+                    PlaceFinding::Write { at, .. } | PlaceFinding::Unguarded { at, .. } => {
+                        Some(*at)
+                    }
+                    PlaceFinding::State { .. } => None,
                 };
                 mark(&mut result, &name, place, report, &marks);
                 results.push(result);
@@ -433,8 +423,8 @@ pub fn render(report: &Report, root: &Root) -> Value {
     })
 }
 
-fn function(f: Option<&String>) -> &str {
-    f.map_or(TOP_LEVEL, String::as_str)
+fn function(f: Option<&str>) -> &str {
+    f.unwrap_or(TOP_LEVEL)
 }
 
 /// Gives a violation result its fingerprint (the finding's name, without
