@@ -293,13 +293,15 @@ impl Parser {
                 }
                 "RECURSIVE" => {
                     self.next()?;
+                    // anabasis: keep RECURSIVE names and arities for textual-order scope checking
+                    let mut decls = vec![];
                     loop {
-                        self.parse_op_decl()?;
+                        decls.push(self.parse_op_decl()?);
                         if !self.eat_op(",")? {
                             break;
                         }
                     }
-                    return Ok(Some(Unit::Recursive));
+                    return Ok(Some(Unit::Recursive(decls)));
                 }
                 "LOCAL" => {
                     self.next()?;
@@ -378,6 +380,15 @@ impl Parser {
         if is_op(&t, "_") {
             self.next()?;
             let op = self.next()?;
+            // anabasis: SANY rejects declaring built-in fixed TLA+ operators as parameters, NEW decls, CONSTANTs, or RECURSIVEs
+            if fixed(&op.v).is_some() || &*op.v == "\\X" {
+                return Err(Box::new(Fail::Tla(TlaError {
+                    msg: format!("Operator {} already defined or declared.", op.v),
+                    loc: Some([t.line, t.col, self.last.line, self.last.ec]),
+                    module: Some(self.module.clone()),
+                    kind: "semantic",
+                })));
+            }
             if self.eat_op("_")? {
                 return Ok(Param { name: name(&op.v), arity: 2 });
             }
@@ -386,7 +397,17 @@ impl Parser {
         if t.t == T::Op || t.t == T::Kw {
             self.next()?;
             self.expect_op("_")?;
-            return Ok(Param { name: name(if &*t.v == "-" { "-." } else { &t.v }), arity: 1 });
+            let nm = if &*t.v == "-" { "-." } else { &*t.v };
+            // anabasis: SANY rejects declaring built-in fixed TLA+ operators as prefix parameters/declarations
+            if fixed(nm).is_some() || nm == "\\X" || t.t == T::Kw {
+                return Err(Box::new(Fail::Tla(TlaError {
+                    msg: format!("Operator {} already defined or declared.", t.v),
+                    loc: Some([t.line, t.col, self.last.line, self.last.ec]),
+                    module: Some(self.module.clone()),
+                    kind: "semantic",
+                })));
+            }
+            return Ok(Param { name: name(nm), arity: 1 });
         }
         self.fail("Expected operator declaration")
     }
@@ -415,6 +436,7 @@ impl Parser {
             name: None,
             params: vec![],
             loc: [t.line, t.col, self.last.line, self.last.ec],
+            let_rec: vec![],
             inst_defs: OnceCell::new(),
             inst_substs: OnceCell::new(),
         })
@@ -465,6 +487,15 @@ impl Parser {
         } else {
             return self.fail("Expected a definition or declaration");
         }
+        // anabasis: SANY rejects redefining built-in fixed TLA+ operators (`=`, `\in`, `/\`, `\X`, `~`, `[]`, `<>`, `'`, etc.)
+        if fixed(&nm).is_some() || &*nm == "\\X" {
+            return Err(Box::new(Fail::Tla(TlaError {
+                msg: format!("Operator {} already defined or declared.", nm),
+                loc: Some([t.line, t.col, self.last.line, self.last.ec]),
+                module: Some(self.module.clone()),
+                kind: "semantic",
+            })));
+        }
         self.expect_op("==")?;
         if self.iskw("INSTANCE") {
             let mut inst = self.parse_instance()?;
@@ -478,35 +509,36 @@ impl Parser {
             let loc = body.loc;
             body = Node::new(loc, E::FnDef { bounds: b, body: Box::new(body), recname: Some(name(&nm)), is_rec: Cell::new(false) });
         }
-        Ok(LetDef::Def(DefNode { name: name(&nm), params, body, local: false, loc: [t.line, t.col, self.last.line, self.last.ec], closed: Cell::new(-1), cval: Default::default() }))
+        Ok(LetDef::Def(DefNode { name: name(&nm), params, body, local: false, loc: [t.line, t.col, self.last.line, self.last.ec], let_rec: vec![], closed: Cell::new(-1), cval: Default::default() }))
     }
 
-    // ---------- proofs (parsed and discarded) ----------
+    // ---------- proofs (parsed; ASSUME/PROVE items kept for SANY scope checking) ----------
     fn parse_assume_prove(&mut self) -> R<Node> {
         let t = self.expect_kw("ASSUME")?;
+        // anabasis: keep ASSUME ... PROVE ... items so SANY scope checking covers theorem statements
+        let mut items = vec![];
         loop {
             if self.iskw("ASSUME") {
-                self.parse_assume_prove()?;
+                items.push(AssumeItem::Expr(self.parse_assume_prove()?));
             } else if self.iskw("NEW") || self.iskw("CONSTANT") || self.iskw("VARIABLE") || self.iskw("STATE") || self.iskw("ACTION") || self.iskw("TEMPORAL") {
                 self.eat_kw("NEW")?;
                 let lvl = self.peek().clone();
                 if lvl.t == T::Kw && matches!(&*lvl.v, "CONSTANT" | "VARIABLE" | "STATE" | "ACTION" | "TEMPORAL") {
                     self.next()?;
                 }
-                self.parse_op_decl()?;
-                if self.eat_op("\\in")? {
-                    self.parse_expr()?;
-                }
+                let decl = self.parse_op_decl()?;
+                let set = if self.eat_op("\\in")? { Some(self.parse_expr()?) } else { None };
+                items.push(AssumeItem::New(decl.name, set));
             } else {
-                self.parse_expr()?;
+                items.push(AssumeItem::Expr(self.parse_expr()?));
             }
             if !self.eat_op(",")? {
                 break;
             }
         }
         self.expect_kw("PROVE")?;
-        self.parse_expr()?;
-        Ok(self.mk_t(&t, E::AssumeProve))
+        let prove = self.parse_expr()?;
+        Ok(self.mk_t(&t, E::AssumeProve(items, Box::new(prove))))
     }
 
     fn parse_use_body(&mut self) -> R<()> {
@@ -1238,19 +1270,37 @@ impl Parser {
             "LET" => {
                 self.next()?;
                 let mut defs = vec![];
+                // anabasis: record RECURSIVE declarations in LET order for scope checking
+                let mut pending_rec = vec![];
                 self.js.push(-1);
                 while !self.iskw("IN") {
                     if self.iskw("RECURSIVE") {
                         self.next()?;
                         loop {
-                            self.parse_op_decl()?;
+                            pending_rec.push(self.parse_op_decl()?);
                             if !self.eat_op(",")? {
                                 break;
                             }
                         }
                         continue;
                     }
-                    defs.push(self.parse_def()?);
+                    let mut def = self.parse_def()?;
+                    if !pending_rec.is_empty() {
+                        match &mut def {
+                            LetDef::Def(d) => d.let_rec = std::mem::take(&mut pending_rec),
+                            LetDef::Inst(i) => i.let_rec = std::mem::take(&mut pending_rec),
+                        }
+                    }
+                    defs.push(def);
+                }
+                // anabasis: a trailing RECURSIVE before IN has no matching definition (SANY error, exit 150)
+                if let Some(p) = pending_rec.first() {
+                    return Err(Box::new(Fail::Tla(TlaError {
+                        msg: format!("RECURSIVE declaration '{}' has no matching definition.", p.name),
+                        loc: Some([t.line, t.col, self.last.line, self.last.ec]),
+                        module: Some(self.module.clone()),
+                        kind: "semantic",
+                    })));
                 }
                 self.js.pop();
                 self.expect_kw("IN")?;

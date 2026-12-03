@@ -1886,7 +1886,7 @@ impl Evaluator {
             },
             E::TQuant { .. } => self.fail("TLC attempted to evaluate a temporal formula where a state or action-level expression was expected.".into(), n),
             E::StepRef => self.fail("TLC does not support the construct 'stepref' here.".into(), n),
-            E::AssumeProve => self.fail("TLC does not support the construct 'assumeprove' here.".into(), n),
+            E::AssumeProve(..) => self.fail("TLC does not support the construct 'assumeprove' here.".into(), n),
         }
     }
 

@@ -103,6 +103,42 @@ Each change is marked with an `anabasis:` comment.
   many times in one process uses workers (`check` and `conform` pass
   `par: None`).
 
+- `src/ast.rs`, `src/parser.rs`, `src/modules.rs`: SANY's textual-order
+  duplicate/shadowed symbol check (#160). `Unit::Recursive` and `LET`
+  definitions (`DefNode::let_rec`, `InstNode::let_rec`) keep `RECURSIVE`
+  forward-declared names and arities in textual order (rejecting missing
+  definitions, trailing `RECURSIVE` before `IN`, and arity mismatches),
+  `E::AssumeProve` keeps `ASSUME ... PROVE ...` items for scope checking,
+  `parser::parse_def` and `parser::parse_op_decl` reject redefining or
+  declaring fixed TLA+ operators (`=`, `\in`, `/\`, `\X`, `~`, `[]`, `<>`,
+  `'`, ...), and `Loader::process` rejects duplicate or shadowed
+  declarations, definitions, operator/instance parameters (including
+  colliding with the operator's own name), bound variables, `LAMBDA`/`\EE`
+  bindings, `LET` definitions, unnamed `INSTANCE` collisions (with
+  declarations, `RECURSIVE`, named `INSTANCE` prefixes, named
+  `THEOREM`/`ASSUME` from another origin, or different-arity operators),
+  and `EXTENDS`-inherited named `INSTANCE`/theorem names against everything
+  already visible in scope (with exit 150, matching TLC 1.7.4 and 1.8.0).
+  Re-declaring a `VARIABLE` or `CONSTANT` from an `EXTENDS` module reuses
+  the inherited declaration, as in SANY.
+
+- `src/lexer.rs`: lexing stops at the closing `====` of the first top-level
+  module (#160). Upstream lexed trailing prose after `====`, causing
+  unbalanced quotes there to fail with `"Unterminated string"` (exit 150)
+  where TLC ignores text after `====` and checks the spec.
+
+- `src/model.rs`, `src/stdlib.rs`: constant-level invariants listed in
+  `INVARIANT` are evaluated during setup (`build_model`, on the main
+  thread) when pure and not overridden by another operator (#160). A
+  constant invariant that evaluates to `FALSE` (or a non-boolean
+  configuration constant / non-literal constant expression, unwrapping
+  `INSTANCE ... WITH` wrappers when checking for bare literals) now fails
+  setup with `"The invariant of <name> is equal to <val>"` (exit 151),
+  matching TLC 1.7.4 and 1.8.0 instead of reporting a state violation
+  (exit 12) or passing on an empty initial predicate. `TLCSet` now
+  increments `ev.st_touch` like `TLCGet`, so definitions touching impure
+  state or failing evaluation are left to model checking, as in TLC.
+
 ## Library modules
 
 `lib/` holds the TLA+ modules `anabasis tla` loads when a spec extends them

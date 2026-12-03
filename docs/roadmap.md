@@ -63,6 +63,16 @@ same answers as TLC and a faster CI.
   (the rest of the CommunityModules), [#158][#158] (`POSTCONDITION` and the
   `TLCGet` keys), [#159][#159] (the lasso under a view), [#160][#160] (specs
   TLC rejects before checking).
+- [#160][#160]: close the four pre-check and parsing parity gaps against TLC
+  1.7.4 and 1.8.0. Done in the PR that closes it: textual-order SANY scope
+  checking for duplicate/shadowed symbols (exit 150), ignoring text and
+  unbalanced quotes after a top-level module's closing `====`, setup-time
+  evaluation of pure constant invariants (exit 151 on `FALSE` or non-boolean
+  non-literal constants), and refusing local files named like TLC built-in
+  Java modules (`AnySet`, `TransitiveClosure`, `_TLCTrace`, `_JsonTrace`).
+  Every corpus model and the 132/149 `tlaplus/Examples` parity suite stay
+  intact (0 differ). Remaining proof-body / `EXTENDS` edge cases are tracked
+  in [#172][#172].
 - [#141][#141]: `watch` leaked each parsed model; a long-running process
   must not. In review: a checker run frees what it allocates when it ends
   (an arena per run in `crates/everystate`, opened where `check`, `watch`
@@ -423,3 +433,4 @@ request.
 [#163]: https://github.com/IsraelAraujo70/anabasis/issues/163
 [#164]: https://github.com/IsraelAraujo70/anabasis/issues/164
 [#165]: https://github.com/IsraelAraujo70/anabasis/issues/165
+[#172]: https://github.com/IsraelAraujo70/anabasis/issues/172

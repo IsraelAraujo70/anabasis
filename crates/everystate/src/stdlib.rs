@@ -686,6 +686,8 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         }
     });
     m.op("TLCSet", 2, |ev, a| {
+        // anabasis: TLCSet mutates register state and must not be treated as a pure constant
+        ev.st_touch.set(ev.st_touch.get() + 1);
         if worker_impure("TLCSet") {
             return impure_err();
         }
