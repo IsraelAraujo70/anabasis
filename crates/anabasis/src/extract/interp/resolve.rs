@@ -145,17 +145,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 _ => Value::Unknown,
             };
         };
-        let found = self.frames.iter().rev().find_map(|frame| {
-            if frame.file != file {
-                return None;
+        let found = self
+            .frames
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, frame)| {
+                if frame.file != file {
+                    return None;
+                }
+                frame
+                    .locals
+                    .get(&symbol)
+                    .or_else(|| frame.env.as_ref().and_then(|env| env.get(&symbol)))
+                    .map(|v| (idx, v.clone()))
+            });
+        if let Some((idx, v)) = found {
+            if self.taint_query_depth > 0 {
+                self.taint_min_frame = self.taint_min_frame.min(idx + 1);
             }
-            frame
-                .locals
-                .get(&symbol)
-                .or_else(|| frame.env.as_ref().and_then(|env| env.get(&symbol)))
-                .cloned()
-        });
-        if let Some(v) = found {
             if let Some(mut vals) = self
                 .process_db
                 .assigned_locals
@@ -169,6 +177,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 return Value::Reaching(Rc::new(vals));
             }
             return v;
+        }
+        if self.taint_query_depth > 0 {
+            let scoping = self.p.files[file].semantic.scoping();
+            if scoping.symbol_scope_id(symbol) != scoping.root_scope_id() {
+                self.taint_min_frame = 0;
+            }
         }
         if let Some(vals) = self
             .process_db
