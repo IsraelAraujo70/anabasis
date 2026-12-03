@@ -482,7 +482,7 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
                     str_id(s);
                     // anabasis: SANY interns `$$_void` while parsing the first definition's RHS
                     // (after `==` and before subsequent definitions like `Next`, #156).
-                    if s == "==" {
+                    if *s == "==" {
                         str_id("$$_void");
                     }
                 }
