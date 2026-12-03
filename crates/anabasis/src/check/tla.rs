@@ -886,42 +886,6 @@ fn spec_with(model: &Model, observe: bool, pass: Pass) -> String {
         out,
         "Ev(k, at, from, to) == [k |-> k, at |-> at, from |-> from, to |-> to]"
     );
-    let collapsed: Vec<(String, Vec<String>)> = model
-        .procs
-        .iter()
-        .flat_map(|p| {
-            p.stmts
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| !s.places.is_empty())
-                .map(|(i, s)| {
-                    // Places of one helper reached from several processes
-                    // differ only in their call path: one event each.
-                    let places: BTreeSet<String> = s
-                        .places
-                        .iter()
-                        .map(|pl| string(&pl.at.to_string()))
-                        .collect();
-                    (place_token(p.pid, i), places.into_iter().collect())
-                })
-        })
-        .collect();
-    if !collapsed.is_empty() {
-        // A step of a process that stands for several havoc-only ones
-        // raises its events at every place it stands for.
-        let mut cases = String::from("{at}");
-        for (token, places) in collapsed.iter().rev() {
-            cases = format!(
-                "IF at = {} THEN {{{}}}\n    ELSE {cases}",
-                string(token),
-                places.join(", ")
-            );
-        }
-        let _ = writeln!(
-            out,
-            "\\* The places an event of a step stands for: every place of the havoc-only processes one step runs for.\nPlaces(at) ==\n    {cases}\nExpand(evs) == UNION {{{{[e EXCEPT !.at = a] : a \\in Places(e.at)}} : e \\in evs}}"
-        );
-    }
     if !observe {
         let _ = writeln!(
             out,
@@ -2387,13 +2351,11 @@ fn action_text(model: &Model, proc: &Proc, action: &Action, observe: bool) -> St
         finals.push(format!("mark' = {}", s.mark));
         finals.push(format!("markBy' = {}", s.mark_by));
     }
-    // A step that stands for several havoc-only processes raises its
-    // events at each of their places.
-    if stmt.places.is_empty() {
-        finals.push(format!("event' = {}", s.ev));
-    } else {
-        finals.push(format!("event' = Expand({})", s.ev));
-    }
+    // A step that stands for several havoc-only processes emits its compact
+    // place token (`*<pid>.<stmt>`) in TLA+; `run::explore` expands it back to
+    // every place when reading checker output so checker step cost stays O(1)
+    // in the number of collapsed processes (#110).
+    finals.push(format!("event' = {}", s.ev));
     if observe {
         let (v, n) = s
             .seen
@@ -2482,8 +2444,8 @@ fn block(lets: &[(String, String)], conj: &[String], ind: usize) -> String {
 }
 
 /// Where a step of `stmt` raises its events: its place, or, for a statement
-/// that stands for several places ([`Stmt::places`]), a token `Places` maps
-/// to all of them.
+/// that stands for several places ([`Stmt::places`]), a compact token that
+/// [`super::run`] expands back to every place when reading checker output.
 fn event_at(proc: &Proc, stmt: &super::model::Stmt) -> String {
     if stmt.places.is_empty() {
         return string(&stmt.at.to_string());
@@ -2498,7 +2460,7 @@ fn event_at(proc: &Proc, stmt: &super::model::Stmt) -> String {
 
 /// The token of statement `i` of process `pid` that stands for several
 /// places; no place is written like it.
-fn place_token(pid: usize, i: usize) -> String {
+pub(crate) fn place_token(pid: usize, i: usize) -> String {
     format!("*{pid}.{i}")
 }
 

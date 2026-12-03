@@ -7,6 +7,35 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Collapsed havoc-only scaling and shared slice processes (#110)
+
+**Changed**
+
+- Collapsed havoc-only processes no longer emit `Places(at)` / `Expand(evs)`
+  in TLA+: the model raises each step's compact place token (`*<pid>.<stmt>`)
+  directly, and Rust expands tokens back to every distinct place when reading
+  checker output, keeping the first trace per `(kind, at, from, to)` event.
+  Generated `.tla` modules and checker step cost stay constant as the number
+  of collapsed havoc-only processes K grows.
+- `check::Slice` shares kept processes across slices via `Arc<Process>`
+  instead of cloning every kept process whole into each slice, materializing
+  `Ir` lazily only for callers of `Slice::ir` / `Slice::processes`.
+- On Cloud Run (`--type large`, 9 vCPU, release builds, 5–7 interleaved A/B
+  trials, 0 errors, identical verdicts/states/findings/places):
+  - Non-subsumed collapsed havoc-only `Payment` built-in verdicts (`M = 6`,
+    1 in-transaction havoc, `instances = 1`, 2,688 states): `Payment` model
+    time stayed flat at 1.357 / 1.401 / 1.459 s across `K = 1 / 20 / 100`
+    (vs 1.357 / 5.055 / 25.882 s on `origin/main`, 17.7× faster at `K = 100`).
+  - Large-IR `check --entity Payment` (`M = 8`, 3 slices): peak RSS dropped
+    from 246.1 to 154.8 MB (−37.1%) at `K = 430` and from 463.5 to 280.0 MB
+    (−39.6%) at `K = 860`.
+- Corpus and `havoc-places` verdicts, state counts, findings, and traces are
+  unchanged on both `everystate` and TLC.
+
+**Formats**
+
+- No IR, check report (v10), SARIF, or baseline format version changed.
+
 ### Generic entry-point shapes recovered (#150)
 
 **Added**

@@ -51,7 +51,11 @@ struct Number<'r> {
 type Valuation = BTreeMap<String, Vec<String>>;
 
 /// Rewrites `ir` for `promise`, a promise on `entity` with related-rows terms.
-pub fn lower(ir: &Ir, entity: &Entity, promise: &UserPromise) -> Lowered {
+pub(crate) fn lower(
+    ir: super::model::IrRef<'_>,
+    entity: &Entity,
+    promise: &UserPromise,
+) -> Lowered {
     let mut terms: Vec<&RelatedRows> = Vec::new();
     for r in promise.related() {
         if !terms.contains(&r) {
@@ -147,10 +151,10 @@ pub fn lower(ir: &Ir, entity: &Entity, promise: &UserPromise) -> Lowered {
             ir: ir.ir,
             entities,
             processes,
-            transition_tables: ir.transition_tables.clone(),
+            transition_tables: ir.transition_tables.to_vec(),
             promises: vec![lowered_promise.clone()],
-            providers: ir.providers.clone(),
-            uncovered: ir.uncovered.clone(),
+            providers: ir.providers.to_vec(),
+            uncovered: Vec::new(),
         },
         entity: lowered_entity,
         promise: lowered_promise,

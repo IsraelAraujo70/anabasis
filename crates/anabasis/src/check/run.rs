@@ -8,7 +8,7 @@
 //! deadline, stops, and the exploration says so ([`Over`]).
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -184,8 +184,9 @@ pub fn explore(
         return Ok(result);
     };
     // A run stopped by its distinct states printed what it found until then.
-    result.found = found(&outcome.stdout, &tla::trace_vars(model), traces)
+    let raw = found(&outcome.stdout, &tla::trace_vars(model), traces)
         .map_err(|e| RunError(format!("{name}: {e}\n{}", outcome.stdout)))?;
+    result.found = expand_places(model, raw);
     if probed && result.over.is_none() && result.found.is_empty() {
         return Err(RunError(format!(
             "{name}: the probe found an event and the full run printed none\n{}",
@@ -202,6 +203,7 @@ fn found(stdout: &str, vars: &[String], traces: bool) -> Result<Vec<Found>, Stri
     // TLC breaks a long value over lines, `<< "anabasis-found",`.
     let mark = format!("\"{}\"", tla::FOUND_MARK);
     let mut out: Vec<Found> = Vec::new();
+    let mut seen: BTreeSet<Event> = BTreeSet::new();
     let mut rest = stdout;
     while let Some(found_at) = rest.find(&mark) {
         let at = rest[..found_at]
@@ -250,7 +252,7 @@ fn found(stdout: &str, vars: &[String], traces: bool) -> Result<Vec<Found>, Stri
         let trace = Rc::new(trace);
         let events = events_of(events)?;
         for event in events {
-            if out.iter().any(|f| f.event == event) {
+            if !seen.insert(event.clone()) {
                 return Err(format!("the event {event:?} was printed twice"));
             }
             out.push(Found {
@@ -260,6 +262,50 @@ fn found(stdout: &str, vars: &[String], traces: bool) -> Result<Vec<Found>, Stri
         }
     }
     Ok(out)
+}
+
+/// Expands compact place tokens (`*<pid>.<stmt>`) emitted by collapsed
+/// havoc-only statements back to every distinct place they stand for, keeping
+/// the first trace found for each `(kind, at, from, to)` event (#110).
+fn expand_places(model: &Model, raw: Vec<Found>) -> Vec<Found> {
+    let mut tokens: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for proc in &model.procs {
+        for (i, stmt) in proc.stmts.iter().enumerate() {
+            if !stmt.places.is_empty() {
+                // Places of one helper reached from several processes differ
+                // only in their call path: one event each, in sorted order.
+                let places: BTreeSet<String> =
+                    stmt.places.iter().map(|pl| pl.at.to_string()).collect();
+                tokens.insert(tla::place_token(proc.pid, i), places.into_iter().collect());
+            }
+        }
+    }
+    if tokens.is_empty() {
+        return raw;
+    }
+    let mut seen: BTreeSet<Event> = BTreeSet::new();
+    let mut out: Vec<Found> = Vec::with_capacity(raw.len());
+    for item in raw {
+        if let Some(places) = tokens.get(&item.event.at) {
+            for at in places {
+                let event = Event {
+                    kind: item.event.kind,
+                    at: at.clone(),
+                    from: item.event.from.clone(),
+                    to: item.event.to.clone(),
+                };
+                if seen.insert(event.clone()) {
+                    out.push(Found {
+                        event,
+                        trace: item.trace.clone(),
+                    });
+                }
+            }
+        } else if seen.insert(item.event.clone()) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 fn events_of(event: &Value) -> Result<Vec<Event>, String> {
@@ -704,7 +750,7 @@ mod tests {
             let out = run(checker, dir, &name, far()).unwrap_or_else(|e| panic!("{e}"));
             let new = found(&out.stdout, &tla::trace_vars(model), true).unwrap();
             if new.is_empty() {
-                return seen;
+                return super::expand_places(model, seen);
             }
             seen.extend(new);
         }
@@ -775,7 +821,7 @@ mod tests {
                     _ => (Target::Status, DEFAULT_VALUES, 1),
                 };
                 let mut m = model::compile(
-                    &slice.ir,
+                    slice.ir(),
                     slice.entity(),
                     slice.instances,
                     values,
@@ -985,5 +1031,197 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_places_expands_tokens_and_keeps_first_trace_per_place() {
+        use std::rc::Rc;
+
+        use super::super::model::{Place, Proc, Stmt, StmtKind};
+        use super::{EventKind, TraceState, expand_places};
+        use crate::ir::Loc;
+
+        let loc = |file: &str, line: u32| Loc {
+            file: file.into(),
+            line,
+            column: 1,
+        };
+        let ir: Ir = serde_json::from_value(serde_json::json!({
+            "ir": 17,
+            "entities": [{
+                "name": "Doc",
+                "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:1:1"},
+                "default": "OPEN",
+                "terminal": ["DONE"],
+                "generated": ["id"],
+                "states": [
+                    {"name": "OPEN", "at": "prisma/schema.prisma:2:1"},
+                    {"name": "DONE", "at": "prisma/schema.prisma:3:1"},
+                ],
+            }],
+            "processes": [],
+            "transition_tables": [],
+            "uncovered": [],
+        }))
+        .unwrap();
+        let mut model = model::compile(&ir, &ir.entities[0], 1, (-1, 1), Target::Status, 1);
+        let mk_stmt = |line: u32, places: Vec<Place>| Stmt {
+            kind: StmtKind::Havoc,
+            at: loc("src/legacy.ts", line),
+            via: Vec::new(),
+            in_tx: false,
+            atomic: false,
+            needs_born: false,
+            needs_set: None,
+            parent: false,
+            in_loop: false,
+            places,
+        };
+        model.procs.push(Proc {
+            pid: 2,
+            id: "Legacy.a".into(),
+            fields: Vec::new(),
+            stmts: vec![
+                // Token *2.0 stands for shared helper + unique place A (duplicate helper loc deduped)
+                mk_stmt(
+                    10,
+                    vec![
+                        Place {
+                            process: "Legacy.a".into(),
+                            at: loc("src/helper.ts", 50),
+                            via: vec![loc("src/legacy.ts", 10)],
+                        },
+                        Place {
+                            process: "Legacy.b".into(),
+                            at: loc("src/helper.ts", 50),
+                            via: vec![loc("src/legacy.ts", 20)],
+                        },
+                        Place {
+                            process: "Legacy.b".into(),
+                            at: loc("src/legacy.ts", 21),
+                            via: Vec::new(),
+                        },
+                    ],
+                ),
+                // Token *2.1 also reaches shared helper + unique place C
+                mk_stmt(
+                    11,
+                    vec![
+                        Place {
+                            process: "Legacy.a".into(),
+                            at: loc("src/helper.ts", 50),
+                            via: vec![loc("src/legacy.ts", 11)],
+                        },
+                        Place {
+                            process: "Legacy.c".into(),
+                            at: loc("src/legacy.ts", 31),
+                            via: Vec::new(),
+                        },
+                    ],
+                ),
+            ],
+            actions: Vec::new(),
+        });
+
+        let trace = |tag: i64| {
+            let mut vars = BTreeMap::new();
+            vars.insert("tag".into(), super::super::value::Value::Int(tag));
+            Rc::new(vec![TraceState { vars }])
+        };
+        let t_direct = trace(1);
+        let t_tok0 = trace(2);
+        let t_tok1 = trace(3);
+        let t_direct_late = trace(4);
+
+        let raw = vec![
+            // Direct event hits helper first for OPEN->DONE
+            Found {
+                event: Event {
+                    kind: EventKind::Stale,
+                    at: "src/helper.ts:50:1".into(),
+                    from: "OPEN".into(),
+                    to: "DONE".into(),
+                },
+                trace: t_direct.clone(),
+            },
+            // Token *2.0 hits helper + legacy:21 for OPEN->DONE (helper must keep t_direct!)
+            Found {
+                event: Event {
+                    kind: EventKind::Stale,
+                    at: tla::place_token(2, 0),
+                    from: "OPEN".into(),
+                    to: "DONE".into(),
+                },
+                trace: t_tok0.clone(),
+            },
+            // Token *2.0 hits helper + legacy:21 first for DONE->OPEN
+            Found {
+                event: Event {
+                    kind: EventKind::Terminal,
+                    at: tla::place_token(2, 0),
+                    from: "DONE".into(),
+                    to: "OPEN".into(),
+                },
+                trace: t_tok0.clone(),
+            },
+            // Token *2.1 hits helper + legacy:31 for DONE->OPEN (helper must keep t_tok0!)
+            Found {
+                event: Event {
+                    kind: EventKind::Terminal,
+                    at: tla::place_token(2, 1),
+                    from: "DONE".into(),
+                    to: "OPEN".into(),
+                },
+                trace: t_tok1.clone(),
+            },
+            // Late direct event at helper for DONE->OPEN (must keep t_tok0!)
+            Found {
+                event: Event {
+                    kind: EventKind::Terminal,
+                    at: "src/helper.ts:50:1".into(),
+                    from: "DONE".into(),
+                    to: "OPEN".into(),
+                },
+                trace: t_direct_late,
+            },
+            // Reach event passes through untouched
+            Found {
+                event: Event {
+                    kind: EventKind::Reach,
+                    at: "-".into(),
+                    from: "-".into(),
+                    to: "OPEN".into(),
+                },
+                trace: t_tok0.clone(),
+            },
+        ];
+
+        let expanded = expand_places(&model, raw);
+        let tags: Vec<(EventKind, &str, &str, &str, i64)> = expanded
+            .iter()
+            .map(|f| {
+                let tag = f.trace[0].vars["tag"].as_int().unwrap();
+                (
+                    f.event.kind,
+                    f.event.at.as_str(),
+                    f.event.from.as_str(),
+                    f.event.to.as_str(),
+                    tag,
+                )
+            })
+            .collect();
+        assert_eq!(
+            tags,
+            vec![
+                (EventKind::Stale, "src/helper.ts:50:1", "OPEN", "DONE", 1),
+                (EventKind::Stale, "src/legacy.ts:21:1", "OPEN", "DONE", 2),
+                (EventKind::Terminal, "src/helper.ts:50:1", "DONE", "OPEN", 2),
+                (EventKind::Terminal, "src/legacy.ts:21:1", "DONE", "OPEN", 2),
+                (EventKind::Terminal, "src/legacy.ts:31:1", "DONE", "OPEN", 3),
+                (EventKind::Reach, "-", "-", "OPEN", 2),
+            ]
+        );
+        // Expanded places from the same token share the Rc trace without cloning states.
+        assert!(Rc::ptr_eq(&expanded[2].trace, &expanded[3].trace));
     }
 }

@@ -21,11 +21,69 @@ mod summaries;
 mod units;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::related;
 use super::run::{Budget, Over};
 
-use crate::ir::{CmpOp, Entity, Expr, Ir, LeaseKind, Loc, PromiseKind, Term, UserPromise};
+use crate::ir::{
+    CmpOp, Entity, Expr, Ir, LeaseKind, Loc, Process, PromiseKind, Provider, Term, TransitionTable,
+    UserPromise,
+};
+
+/// Processes borrowed either directly from an [`Ir`] or shared across
+/// [`crate::check::Slice`]s via [`Arc`].
+#[derive(Clone, Copy)]
+pub(crate) enum Processes<'a> {
+    Plain(&'a [Process]),
+    Shared(&'a [Arc<Process>]),
+}
+
+impl<'a> Processes<'a> {
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Processes::Plain(p) => p.len(),
+            Processes::Shared(p) => p.len(),
+        }
+    }
+
+    pub(crate) fn get(self, i: usize) -> &'a Process {
+        match self {
+            Processes::Plain(p) => &p[i],
+            Processes::Shared(p) => p[i].as_ref(),
+        }
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a Process> + 'a {
+        (0..self.len()).map(move |i| self.get(i))
+    }
+}
+
+/// Borrowed view of an IR's contents so model compilation can read a
+/// [`crate::check::Slice`]'s shared `Arc<Process>` list without cloning
+/// processes back into a full [`Ir`].
+#[derive(Clone, Copy)]
+pub(crate) struct IrRef<'a> {
+    pub ir: u32,
+    pub entities: &'a [Entity],
+    pub processes: Processes<'a>,
+    pub transition_tables: &'a [TransitionTable],
+    pub promises: &'a [UserPromise],
+    pub providers: &'a [Provider],
+}
+
+impl<'a> From<&'a Ir> for IrRef<'a> {
+    fn from(ir: &'a Ir) -> Self {
+        IrRef {
+            ir: ir.ir,
+            entities: &ir.entities,
+            processes: Processes::Plain(&ir.processes),
+            transition_tables: &ir.transition_tables,
+            promises: &ir.promises,
+            providers: &ir.providers,
+        }
+    }
+}
 
 use compile::compile_with;
 
@@ -815,7 +873,16 @@ pub fn compile_in(
     step: i64,
 ) -> Model {
     compile_with(
-        ir, entity, instances, values, target, rows, step, false, false, None,
+        IrRef::from(ir),
+        entity,
+        instances,
+        values,
+        target,
+        rows,
+        step,
+        false,
+        false,
+        None,
     )
     .unwrap_or_else(|_| unreachable!("no bound, never over it"))
 }
@@ -832,8 +899,8 @@ pub fn compile_in(
 /// is a state of its own), it stops with what went over, and the model is
 /// too large.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compile_collapsed(
-    ir: &Ir,
+pub(crate) fn compile_collapsed<'a>(
+    ir: impl Into<IrRef<'a>>,
     entity: &Entity,
     instances: u32,
     values: (i64, i64),
@@ -843,6 +910,15 @@ pub(crate) fn compile_collapsed(
     bound: Option<Budget>,
 ) -> Result<Model, Over> {
     compile_with(
-        ir, entity, instances, values, target, rows, 1, named_only, true, bound,
+        ir.into(),
+        entity,
+        instances,
+        values,
+        target,
+        rows,
+        1,
+        named_only,
+        true,
+        bound,
     )
 }

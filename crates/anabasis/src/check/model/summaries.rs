@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use super::Target;
+use super::{IrRef, Target};
 use crate::ir::{Cond, Entity, Expr, Ir, Op, Rule, UserPromise};
 
 /// Visits every operation of `ops` in pre-order.
@@ -62,11 +62,7 @@ pub(super) fn exact_read_fields(ops: &[Op], entity: &str, out: &mut BTreeSet<Str
 /// one the model may read, else a havoc of the whole entity, as code the
 /// extractor cannot follow is. `docs/model.md`, "Write summaries", says why
 /// that keeps every behaviour.
-pub(super) fn resolve_summaries<'i>(
-    ir: &'i Ir,
-    entity: &Entity,
-    target: Target<'_>,
-) -> std::borrow::Cow<'i, Ir> {
+pub(super) fn resolve_summaries(ir: IrRef<'_>, entity: &Entity, target: Target<'_>) -> Option<Ir> {
     fn resolve(ops: &[Op], reads: &dyn Fn(&str, &[String]) -> bool) -> Vec<Op> {
         let mut out = Vec::with_capacity(ops.len());
         for op in ops {
@@ -154,7 +150,7 @@ pub(super) fn resolve_summaries<'i>(
             )
         })
     }) {
-        return std::borrow::Cow::Borrowed(ir);
+        return None;
     }
     // The fields of the promise's own entity its model may read besides its
     // relations, `set_later` and time fields: the status, for the built-in
@@ -210,7 +206,9 @@ pub(super) fn resolve_summaries<'i>(
             }
         })
     };
-    std::borrow::Cow::Owned(Ir {
+    Some(Ir {
+        ir: ir.ir,
+        entities: ir.entities.to_vec(),
         processes: ir
             .processes
             .iter()
@@ -219,7 +217,10 @@ pub(super) fn resolve_summaries<'i>(
                 ..p.clone()
             })
             .collect(),
-        ..ir.clone()
+        transition_tables: ir.transition_tables.to_vec(),
+        promises: ir.promises.to_vec(),
+        providers: ir.providers.to_vec(),
+        uncovered: Vec::new(),
     })
 }
 
@@ -242,13 +243,13 @@ pub(super) fn mutated(ops: &[Op], out: &mut BTreeSet<(String, String)>) {
 /// of them or the status the promise names, until the set closes. Such a
 /// filter decides what the promise sees; left out, it would only match more
 /// rows, and the model would show changes the code cannot make.
-pub(super) fn promise_fields(ir: &Ir, entity: &Entity, holds: &Expr) -> BTreeSet<String> {
+pub(super) fn promise_fields(ir: IrRef<'_>, entity: &Entity, holds: &Expr) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
     holds.fields(&mut set);
     let status = entity.status.as_ref().map(|s| s.field.as_str());
     loop {
         let mut grew = false;
-        for p in &ir.processes {
+        for p in ir.processes.iter() {
             walk_ops(&p.body, &mut |op| {
                 if let Op::Write {
                     entity: e,

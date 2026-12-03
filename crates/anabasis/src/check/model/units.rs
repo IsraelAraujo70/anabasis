@@ -3,8 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use super::{MAX_SPAN, Micro, NExpr, PCond, Proc, StmtKind};
-use crate::ir::{Expr, Ir};
+use super::{IrRef, MAX_SPAN, Micro, NExpr, PCond, Proc, StmtKind};
+use crate::ir::Expr;
 
 /// A Decimal may be NaN: `new Decimal('NaN')` is one, every
 /// Decimal.js comparison with it is false, arithmetic with it gives NaN,
@@ -120,7 +120,7 @@ pub fn promise_fits(e: &Expr, unit: Unit) -> bool {
 
 /// Every literal of the processes that is not a whole number of units
 /// of `10^-scale` (or does not fit): the model cannot hold it.
-pub(super) fn off_grid(ir: &Ir, unit: Unit) -> Vec<String> {
+pub(super) fn off_grid(ir: IrRef<'_>, unit: Unit) -> Vec<String> {
     fn walk(v: &serde_json::Value, unit: Unit, out: &mut BTreeSet<String>) {
         match v {
             serde_json::Value::Object(o) => {
@@ -150,7 +150,7 @@ pub(super) fn off_grid(ir: &Ir, unit: Unit) -> Vec<String> {
     // One process at a time: the whole IR as a JSON value would take
     // several times its memory on a large project.
     let mut out = BTreeSet::new();
-    for process in &ir.processes {
+    for process in ir.processes.iter() {
         let process = serde_json::to_value(process).expect("IR serializes");
         walk(&process, unit, &mut out);
     }

@@ -223,13 +223,15 @@ and neither does `conform` (a trace names every process).
 **The one process and its places.** The first process of each shape
 stays. Each of its statements carries the places of the matching statement
 in every process of that shape (`Stmt::places`), and its events are raised
-under a token that `Places(at)` in the module turns into all of them:
-the step's `event` is `Expand` of its events, one at each place, and
-`Report` prints each the first time a step does it. So a violation of
-the separate processes is still reported at each of their places. Its
-trace is the collapsed process's, with the last step shown as the process
-whose place the event is at; the report has a note listing the processes
-that ran as another one.
+under a compact token (`*<pid>.<stmt>`) in the TLA+ module so checker step
+cost and module size stay constant in the number of collapsed processes
+(#110). `Report` prints each token event the first time a step does it,
+and Rust (`run::expand_places`) expands each token back to every distinct
+place it stands for, keeping the first trace per `(kind, at, from, to)`
+event. So a violation of the separate processes is still reported at each
+of their places. Its trace is the collapsed process's, with the last step
+shown as the process whose place the event is at; the report has a note
+listing the processes that ran as another one.
 
 **Why it keeps every behaviour, and adds none.** Write M for the model with
 the processes P1..Pn of one shape, M' for the model where only P1 runs.

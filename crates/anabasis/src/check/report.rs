@@ -1810,7 +1810,13 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str, last_at: &s
         // shown as the one that raised the event, when it did: any of them
         // could have taken the step (`docs/model.md`).
         let place = (i + 1 == steps_total)
-            .then(|| stmt.places.iter().find(|p| p.at.to_string() == last_at))
+            .then(|| {
+                let target = Loc::try_from(last_at.to_owned()).ok();
+                stmt.places.iter().find(|p| match &target {
+                    Some(loc) => p.at == *loc,
+                    None => p.at.to_string() == last_at,
+                })
+            })
             .flatten();
         let (process, at, via) = match place {
             Some(p) => (p.process.clone(), p.at.clone(), p.via.clone()),
