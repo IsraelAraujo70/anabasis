@@ -1054,7 +1054,7 @@ fn build_user_mod_index(parsed_users: &[(PathBuf, ModuleNode)]) -> UserModIndex 
                         direct_prime.insert(mname.clone());
                     }
                 }
-                Unit::Recursive(_) | Unit::Module(_) => {}
+                Unit::Recursive(_) | Unit::Use(_) | Unit::Module(_) => {}
             }
         }
     }
@@ -2123,7 +2123,7 @@ fn walk_user_module(
     let mut let_scopes = Vec::new();
     for unit in &module.units {
         match unit {
-            Unit::Variables(_) | Unit::Constants(_) | Unit::Recursive(_) => {}
+            Unit::Variables(_) | Unit::Constants(_) | Unit::Recursive(_) | Unit::Use(_) => {}
             Unit::Def(def) => {
                 let owner = if top_level {
                     let raw = name_str(def.name).to_string();
@@ -2470,8 +2470,11 @@ fn index_library_module(
     }
     for unit in &module.units {
         match unit {
-            Unit::Variables(_) | Unit::Constants(_) | Unit::Recursive(_) | Unit::Theorem { .. } => {
-            }
+            Unit::Variables(_)
+            | Unit::Constants(_)
+            | Unit::Recursive(_)
+            | Unit::Use(_)
+            | Unit::Theorem { .. } => {}
             Unit::Def(def) => {
                 let mut callees = BTreeSet::new();
                 visit_expr(
@@ -2623,6 +2626,243 @@ impl ModuleState<'_> {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ExtExport {
+    Decl,
+    Def,
+    Inst,
+    Fact,
+}
+
+impl ExtExport {
+    /// SANY's symbol-table conflict class for `EXTENDS`: two extended modules
+    /// exporting the same name in the same class warn and let the first win on
+    /// both TLC 1.7.4 and TLC 1.8.0 (`VARIABLE` vs `CONSTANT`, `Def` vs `Def`
+    /// or named `INSTANCE`, `THEOREM` vs `ASSUME`). Cross-class conflicts
+    /// (`Decl` vs `Def`, `Decl` vs `Fact`, `Def` vs `Fact`) cause TLC 1.7.4 to
+    /// print a SANY error and continue (exit 0 or 75) while TLC 1.8.0 exits 150.
+    fn sany_class(self) -> u8 {
+        match self {
+            ExtExport::Decl => 0,
+            ExtExport::Def | ExtExport::Inst => 1,
+            ExtExport::Fact => 2,
+        }
+    }
+}
+
+/// Refuses `EXTENDS` symbol conflicts where TLC 1.7.4, TLC 1.8.0, or the
+/// checker diverge (#172):
+/// 1. Cross-class conflicts (`Decl` vs `Def`, `Decl` vs `Fact`, `Def` vs `Fact`
+///    across two extended modules): TLC 1.7.4 prints a SANY error and continues
+///    while TLC 1.8.0 aborts with exit 150.
+/// 2. Shadowed `EXTENDS` declarations (`VARIABLE`/`CONSTANT` from distinct
+///    origin modules) that are referenced inside the shadowed module's
+///    operators/assumptions: TLC re-binds shadowed declarations dynamically by
+///    name while keeping SANY's per-module declaration levels and `INSTANCE`
+///    substitutions separate.
+fn check_extends_conflicts(
+    parsed_users: &[(PathBuf, ModuleNode)],
+    parsed_libs: &BTreeMap<String, ModuleNode>,
+    refused: &mut Vec<String>,
+) {
+    if !parsed_users.iter().any(|(_, m)| m.extends.len() >= 2) {
+        return;
+    }
+    let stdlib_exports: BTreeMap<String, BTreeMap<String, (ExtExport, String)>> =
+        everystate::arena::run(|| {
+            everystate::stdlib::build_stdlib()
+                .into_iter()
+                .map(|(mname, info)| {
+                    let ms = name_str(mname).to_string();
+                    let syms = info
+                        .exports
+                        .items
+                        .iter()
+                        .map(|(k, _)| (name_str(*k).to_string(), (ExtExport::Def, ms.clone())))
+                        .collect();
+                    (ms, syms)
+                })
+                .collect()
+        });
+
+    let mut by_name: BTreeMap<String, (Option<&Path>, &ModuleNode)> = BTreeMap::new();
+    for (name, m) in parsed_libs {
+        by_name.insert(name.clone(), (None, m));
+    }
+    for (file, m) in parsed_users {
+        by_name.insert(name_str(m.name).to_string(), (Some(file.as_path()), m));
+    }
+
+    fn module_subtree_mentions_ident(
+        mname: &str,
+        ident: &str,
+        by_name: &BTreeMap<String, (Option<&Path>, &ModuleNode)>,
+        seen: &mut BTreeSet<String>,
+    ) -> bool {
+        if !seen.insert(mname.to_string()) {
+            return false;
+        }
+        let Some(&(_, module)) = by_name.get(mname) else {
+            return false;
+        };
+        let check_expr = |expr: &Node| -> bool {
+            let mut found = false;
+            visit_expr(
+                expr,
+                &mut |node| {
+                    if let E::App { name, .. } = &node.e
+                        && &*name_str(*name) == ident
+                    {
+                        found = true;
+                    }
+                },
+                &mut |_| {},
+            );
+            found
+        };
+        for unit in &module.units {
+            let hit = match unit {
+                Unit::Def(def) => check_expr(&def.body),
+                Unit::Assume { e, .. } | Unit::Theorem { e, .. } => check_expr(e),
+                Unit::Instance(inst) => inst.substs.iter().any(|(_, se)| check_expr(se)),
+                _ => false,
+            };
+            if hit {
+                return true;
+            }
+        }
+        for ext in &module.extends {
+            if module_subtree_mentions_ident(&name_str(*ext), ident, by_name, seen) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn exports_of(
+        mname: &str,
+        by_name: &BTreeMap<String, (Option<&Path>, &ModuleNode)>,
+        stdlib: &BTreeMap<String, BTreeMap<String, (ExtExport, String)>>,
+        cache: &mut BTreeMap<String, BTreeMap<String, (ExtExport, String)>>,
+        visiting: &mut BTreeSet<String>,
+        refused: &mut Vec<String>,
+    ) -> BTreeMap<String, (ExtExport, String)> {
+        if let Some(hit) = cache.get(mname) {
+            return hit.clone();
+        }
+        if let Some(std_syms) = stdlib.get(mname) {
+            return std_syms.clone();
+        }
+        let Some(&(file_opt, module)) = by_name.get(mname) else {
+            return BTreeMap::new();
+        };
+        if !visiting.insert(mname.to_string()) {
+            return BTreeMap::new();
+        }
+
+        let mut ext_seen: BTreeMap<String, (ExtExport, String, String)> = BTreeMap::new();
+        let mut reported: BTreeSet<String> = BTreeSet::new();
+        for ext in &module.extends {
+            let ext_name = name_str(*ext).to_string();
+            let sub = exports_of(&ext_name, by_name, stdlib, cache, visiting, refused);
+            for (sym, (kind, origin)) in sub {
+                if let Some((prev_kind, prev_origin, prev_mod)) = ext_seen.get(&sym) {
+                    if prev_kind.sany_class() != kind.sany_class() {
+                        if let Some(file) = file_opt
+                            && reported.insert(sym.clone())
+                        {
+                            refused.push(format!(
+                                "EXTENDS conflict on '{sym}' between {prev_mod} and {ext_name} ({}): TLC 1.7.4 prints a SANY error and continues while TLC 1.8.0 exits 150",
+                                file.display()
+                            ));
+                        }
+                    } else if *prev_kind == ExtExport::Decl
+                        && kind == ExtExport::Decl
+                        && *prev_origin != origin
+                        && let Some(file) = file_opt
+                        && module_subtree_mentions_ident(
+                            &ext_name,
+                            &sym,
+                            by_name,
+                            &mut BTreeSet::new(),
+                        )
+                        && reported.insert(sym.clone())
+                    {
+                        refused.push(format!(
+                            "shadowed EXTENDS declaration '{sym}' referenced in {ext_name} (shadowed by {prev_mod}, {}): TLC re-binds shadowed declarations dynamically while keeping per-module declaration levels",
+                            file.display()
+                        ));
+                    }
+                } else {
+                    ext_seen.insert(sym, (kind, origin, ext_name.clone()));
+                }
+            }
+        }
+
+        let mut out: BTreeMap<String, (ExtExport, String)> = ext_seen
+            .into_iter()
+            .map(|(k, (v, origin, _))| (k, (v, origin)))
+            .collect();
+        for unit in &module.units {
+            match unit {
+                Unit::Variables(vs) => {
+                    for v in vs {
+                        out.entry(name_str(*v).to_string())
+                            .or_insert_with(|| (ExtExport::Decl, mname.to_string()));
+                    }
+                }
+                Unit::Constants(cs) => {
+                    for c in cs {
+                        out.entry(name_str(c.name).to_string())
+                            .or_insert_with(|| (ExtExport::Decl, mname.to_string()));
+                    }
+                }
+                Unit::Def(def) if !def.local => {
+                    out.entry(name_str(def.name).to_string())
+                        .or_insert_with(|| (ExtExport::Def, mname.to_string()));
+                }
+                Unit::Instance(inst) if !inst.local => {
+                    if let Some(iname) = inst.name {
+                        out.entry(name_str(iname).to_string())
+                            .or_insert_with(|| (ExtExport::Inst, mname.to_string()));
+                    } else {
+                        let target = name_str(inst.module).to_string();
+                        let sub = exports_of(&target, by_name, stdlib, cache, visiting, refused);
+                        for (sym, (kind, origin)) in sub {
+                            if matches!(kind, ExtExport::Def | ExtExport::Fact) {
+                                out.entry(sym).or_insert((kind, origin));
+                            }
+                        }
+                    }
+                }
+                Unit::Assume { name: Some(nm), .. } | Unit::Theorem { name: Some(nm), .. } => {
+                    out.entry(name_str(*nm).to_string())
+                        .or_insert_with(|| (ExtExport::Fact, mname.to_string()));
+                }
+                _ => {}
+            }
+        }
+
+        visiting.remove(mname);
+        cache.insert(mname.to_string(), out.clone());
+        out
+    }
+
+    let mut cache = BTreeMap::new();
+    let mut visiting = BTreeSet::new();
+    for (_, module) in parsed_users {
+        let mname = name_str(module.name).to_string();
+        exports_of(
+            &mname,
+            &by_name,
+            &stdlib_exports,
+            &mut cache,
+            &mut visiting,
+            refused,
+        );
+    }
+}
+
 /// What `tla` refuses in `spec` and the modules it loads from its
 /// directory, each with where it is. A file that does not lex or parse is
 /// left to the checker, which reports the parse error as TLC does.
@@ -2666,6 +2906,7 @@ fn unsupported(
     let mut used_names: Vec<(String, String)> = Vec::new();
     let mut written: BTreeMap<String, usize> = Default::default();
     let mut parsed_users: Vec<(PathBuf, ModuleNode)> = Vec::new();
+    let mut parsed_libs: BTreeMap<String, ModuleNode> = BTreeMap::new();
     // a file that does not parse: the checker stops there, as TLC
     let mut unparsed = false;
     let mut lib_defs: BTreeMap<String, Vec<(String, Vec<String>)>> = Default::default();
@@ -2792,6 +3033,7 @@ fn unsupported(
             };
             let mut refs = Vec::new();
             index_library_module(&module, &mod_name, &mut refs, &mut lib_defs);
+            parsed_libs.insert(mod_name.clone(), module);
             let where_at = mods.loaded_lib[&mod_name].clone();
             let empty = BTreeSet::new();
             for r in refs {
@@ -2814,6 +3056,8 @@ fn unsupported(
             root_file.display()
         ));
     }
+    check_extends_conflicts(&parsed_users, &parsed_libs, &mut refused);
+
     let mod_index = build_user_mod_index(&parsed_users);
     // Pre-populate top-level named `INSTANCE` targets before walking any module
     // so `S!Op` and chained `S!T!Op` resolve regardless of module walk order.

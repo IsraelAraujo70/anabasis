@@ -7,6 +7,46 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### `anabasis tla`: final SANY edge cases (#172), `VIEW` + `PROPERTY` limit (#159), and #153 parity completion
+
+**Added**
+
+- Parsed and scope-checked `THEOREM ... PROOF` bodies and top-level `USE`/`HIDE`
+  units in `crates/everystate/src/{ast,parser,modules}.rs` (step-level nesting,
+  `DEFINE`, `TAKE`, `PICK`, `ASSUME ... PROVE`, `SUFFICES`, `HAVE`, `WITNESS`,
+  `CASE`, `BY`, `USE`/`HIDE`, `INSTANCE` with `WITH` target validation, and
+  `QED`), exiting 150 on proof-body shadowing as TLC 1.7.4 and 1.8.0 do.
+- Added `check_extends_conflicts` in `crates/anabasis/src/tla.rs` to refuse by
+  name (status 255) cross-class `EXTENDS` symbol conflicts (e.g. `THEOREM T`
+  vs `T == 1`, where TLC 1.7.4 exits 0/75 and TLC 1.8.0 exits 150) and
+  shadowed `EXTENDS` declarations referenced inside the shadowed module.
+- Added direct TLC 1.7.4 and TLC 1.8.0+lib regression tests in
+  `crates/anabasis/tests/tla.rs` for proof-body scoping, `EXTENDS` shadowing
+  and cross-class conflicts, and `VIEW` + `PROPERTY`/`PROPERTIES` refusal.
+
+**Fixed**
+
+- Fixed `EXTENDS` declaration precedence in `crates/everystate/src/modules.rs`
+  so `consts`, `vars`, and `ext_decls` follow first-`EXTENDS`-wins, matching
+  TLC 1.7.4 and 1.8.0 on unreferenced `VARIABLE` vs `CONSTANT` shadowing
+  (exit 0 / 151 instead of a spurious unassigned-constant setup failure).
+
+**Documented**
+
+- Closed `#159` as a documented limit (keeping `VIEW` + `PROPERTY`/`PROPERTIES`
+  refused by name) after measuring non-deterministic single-worker TLC 1.8.0+lib
+  lasso lengths (4, 5, and 6 states across 8 consecutive runs on
+  `FiniteMonotonic/MCDistributedReplicatedLog.cfg`, `tlaplus/tlaplus#1045`).
+- Recorded the `#159`, `#172`, and `#153` parity completion decisions in
+  `docs/tla-parity.md`, `docs/plan.md`, `docs/roadmap.md`, `README.md`,
+  `crates/everystate/UPSTREAM.md`, and issue `#33` (133/149 `tlaplus/Examples`
+  agree, 16 refused by name, 0 differ; 130/130 corpus models agree; 0 known
+  differences).
+
+**Formats**
+
+- No IR (v17), check report (v10), mutate report (v1), SARIF, or baseline format version changed.
+
 ### `anabasis tla`: TLA+ CommunityModules parity (#157)
 
 **Added**

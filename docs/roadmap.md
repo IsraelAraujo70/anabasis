@@ -42,27 +42,23 @@ same answers as TLC and a faster CI.
   maps TLC's exit codes, and the README shows how to replace TLC in CI.
   Merged (PR #154): the same as TLC 1.7.4 on all 130 corpus models and on
   101 of 149 small tlaplus/Examples models, the other 48 refused by name.
-- [#153][#153]: run what `tla` refused (TLAPS, CommunityModules, `ALIAS`),
-  each once a parity run against TLC with it agrees. In review: 132 of the
-  149 models the same as TLC (was 101), 17 refused, 0 different. The TLAPS
-  library and nine CommunityModules modules are embedded; of the operators
-  the checker replaces with native code, the 10 compared with TLC run and
-  the other 38 are refused by name; `ALIAS` runs as on TLC 1.8.0 when it is
-  a record written in the spec. Kept refused because TLC answers
-  differently: `POSTCONDITION`, `TLCGet("level")` (TLC 1.7.4 and 1.8.0
-  disagree), `TLCGet("config")`. Four answers of #145 that differed from
-  TLC are now refused: a `VIEW` with a `PROPERTY`, a theorem named in the
-  configuration, `TLCGet` in an indented definition, a file named like a
-  standard module next to the spec ([tla-parity.md](tla-parity.md)).
-  Two review rounds found more, now refused too: a module the jar has Java
-  for and the checker has not (`CBOR`, `GraphViz`), a copy of an embedded
-  module with native code next to the spec, a module written inside
-  another, a spec named like a module with code of its own.
-  Follow-ups: [#156][#156] (the order of strings that are words of a
-  standard module, a difference the checker has since #145), [#157][#157]
-  (the rest of the CommunityModules), [#158][#158] (`POSTCONDITION` and the
-  `TLCGet` keys), [#159][#159] (the lasso under a view), [#160][#160] (specs
-  TLC rejects before checking).
+- [#153][#153]: run what `tla` refused (TLAPS, CommunityModules, `ALIAS`,
+  `POSTCONDITION`, `TLCGet`, pre-check/parsing, string ordering, and SANY
+  edge cases), each once a parity run against TLC agrees. Done (with all
+  follow-ups [#156][#156], [#157][#157], [#158][#158], [#159][#159],
+  [#160][#160], and [#172][#172] resolved): 133 of the 149 `tlaplus/Examples`
+  models give the exact same verdict, distinct states, violated invariant,
+  and counterexample length as TLC (was 101), 16 are refused by name
+  (status 255), 0 differ, all 130 corpus models match TLC 1.7.4, and there
+  are 0 known differences ([tla-parity.md](tla-parity.md)). Five TLAPS
+  modules and 15 CommunityModules modules (48 compared native operators)
+  are embedded; `ALIAS` (spec records), `POSTCONDITION`/`POSTCONDITIONS`,
+  `TLCGet("config")` deterministic fields, `TLCGet("level")` (version-invariant
+  plain positions and TLC 1.8.0 specs), and safe TLC register/distinct uses
+  run with TLC parity; divergent/Java-only/external-effect library ops,
+  non-deterministic constructs, cross-class/referenced shadowed `EXTENDS`
+  conflicts, and `VIEW` + `PROPERTY` stay refused by name with decisions
+  recorded on [#33][#33].
 - [#160][#160]: close the four pre-check and parsing parity gaps against TLC
   1.7.4 and 1.8.0. Done in the PR that closes it: textual-order SANY scope
   checking for duplicate/shadowed symbols (exit 150), ignoring text and
@@ -123,6 +119,27 @@ same answers as TLC and a faster CI.
   agree (16 refused with narrower per-operator diagnostics, 0 differ) on TLC
   1.8.0+lib and 101/101 agree on TLC 1.7.4-runnable models
   ([tla-parity.md](tla-parity.md)).
+- [#172][#172]: close the three remaining SANY edge cases against TLC 1.7.4
+  and 1.8.0. Done in the PR that closes it: `everystate` now parses and
+  scope-checks `THEOREM ... PROOF` bodies (including step-level nesting,
+  `DEFINE`, `TAKE`, `PICK`, `ASSUME ... PROVE`, `SUFFICES`, `HAVE`,
+  `WITNESS`, `CASE`, `BY`, `USE`/`HIDE`, `INSTANCE` with `WITH` target
+  validation, and `QED`), exiting 150 on proof-body shadowing as both TLCs
+  do; `EXTENDS A, B` declaration shadowing (`VARIABLE x` vs `CONSTANT x`)
+  uses first-`EXTENDS`-wins when unreferenced (matching both TLCs); and
+  referenced shadowed `EXTENDS` declarations plus cross-class `EXTENDS`
+  conflicts (e.g. `THEOREM T` vs `T == 1`, where TLC 1.7.4 exits 0/75 and
+  TLC 1.8.0 exits 150) are refused by name (status 255) so `anabasis tla`
+  maintains 0 disagreements against both TLC versions and 0 known
+  differences ([tla-parity.md](tla-parity.md)).
+- [#159][#159]: `VIEW` + `PROPERTY` liveness counterexample length. Closed
+  as a documented limit (decision on [#33][#33]): empirical testing on Boat
+  showed TLC 1.8.0+lib itself produces non-deterministic counterexample
+  lengths (6, 4, 6, 6, 4, 5, 4, and 4 states across 8 consecutive
+  `-workers 1` runs on `FiniteMonotonic/MCDistributedReplicatedLog.cfg`;
+  `tlaplus/tlaplus#1045`), making exact counterexample-length parity under
+  `VIEW` ill-defined; the `VIEW` + `PROPERTY`/`PROPERTIES` refusal stays
+  pinned by name and regression-tested ([tla-parity.md](tla-parity.md)).
 - [#141][#141]: `watch` leaked each parsed model; a long-running process
   must not. In review: a checker run frees what it allocates when it ends
   (an arena per run in `crates/everystate`, opened where `check`, `watch`
