@@ -7,6 +7,42 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Bounded `extract/` IR size, nesting depth, and memory on nested `try/catch` and multi-entity havocs (#192)
+
+**Performance**
+
+- Bounded `try/catch` IR size, nesting depth, and handler duplication in
+  `crates/anabasis/src/extract/ops.rs`: capped sequential tail-absorbing
+  `copy_tails` nesting at `MAX_COPY_TAIL_DEPTH = 8` before emitting a flat
+  `IOp::Block { catch_body: false }`; forced `once = true` in `route_to_catch`
+  when `op_count(handler) > MAX_INLINE_HANDLER_OPS (2)` or catch places exceed
+  `MAX_INLINE_CATCH_PLACES (4)`; tagged inner `try` bodies with an internal
+  `catch_body: true` flag so enclosing `Router::block` and `rollback_kept`
+  place one catch point at inner `catch` entry (preserving it before `Tx`
+  rollbacks with havocs via `plain_rollback`) instead of multiplying catch
+  points across nesting layers; and grouped contiguous same-site distinct-entity
+  `IOp::Havoc` runs under one catch place before and after the group.
+- Added sound IR compaction and linear-time loop pruning in
+  `crates/anabasis/src/extract/finalize.rs`: replaced `prune`'s cloning
+  `ForEach` pre-scan with read-only `has_effect` (resetting `after = false` on
+  dead `IOp::Exit`), deduplicated adjacent same-target `if (opaque) { Exit(t) }`
+  and redundant opaque exits before unconditional `Exit(t)`, truncated
+  unreachable ops after `IOp::Exit(t)`, stripped trailing block exits /
+  collapsed directly tail-nested blocks / unwrapped unused blocks, and coalesced
+  duplicate `IOp::Havoc` ops strictly within a contiguous same-site `(at, via)`
+  run.
+- Cleared per-process `ProcessDbState` at the end of `run_entry` in
+  `crates/anabasis/src/extract/mod.rs` so pinned `Rc<Func>` handles and mutable
+  container maps are released immediately between entry points.
+- Added synthetic blowup reproducers and soundness regression tests in
+  `crates/anabasis/tests/extract_ir_blowup.rs` (plus unit tests in
+  `extract/{ops,finalize}.rs`). All 114 corpus projects produce byte-identical
+  IRs with unchanged `everystate` and TLC verdicts.
+
+**Formats**
+
+- No IR (v17), check report (v11), mutate report (v1), SARIF, or baseline format version changed.
+
 ### Refinement checking against hand-written TLA+ specs (#25)
 
 **Added**

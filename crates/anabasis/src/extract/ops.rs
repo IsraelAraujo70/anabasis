@@ -2,7 +2,7 @@
 //! are ids, names are structured, early exits are still there, and nothing
 //! has been pruned yet. `finalize` turns it into `ir::Op`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::ir::{CmpOp, CreateStatus, Isolation, Loc, OnNoMatch, To, Where};
 
@@ -340,10 +340,16 @@ pub enum IOp {
     /// tree could only write by copying what follows into each way that
     /// gets there (`eliminate_exits`, `route_to_catch`). Never around an
     /// exit from inside a loop or a transaction.
+    /// `catch_body`: true when emitted as the inner `try`-body block of
+    /// `route_to_catch(..., Some(catch))`, where every throwable point inside
+    /// already exits to `label`. An enclosing `try` routes exceptions out of
+    /// it via a catch point immediately after this block instead of
+    /// duplicating catch points at every inner statement.
     /// `site`: where the code that joins is (the function, the `try`, the
     /// loop, the labeled block), which its `leave`s report too.
     Block {
         label: ExitId,
+        catch_body: bool,
         site: Site,
         body: Vec<IOp>,
     },
@@ -390,16 +396,30 @@ fn block_leaves(block: &[IOp], target: ExitId) -> bool {
     false
 }
 
+/// Maximum number of sequential tail-absorbing exit branches `copy_tails` may
+/// nest before `eliminate_exits` emits a flat `Block(target)` (#192).
+const MAX_COPY_TAIL_DEPTH: usize = 8;
+
+/// Maximum catch sites and catch-handler ops for the inline (`once == false`)
+/// `route_to_catch` form (#192); larger `try/catch` blocks write the handler
+/// once in a `Block` so handler size and nesting depth stay `O(1)`.
+const MAX_INLINE_CATCH_PLACES: usize = 4;
+const MAX_INLINE_HANDLER_OPS: usize = 2;
+
 /// Restructures `block` so that no `Exit(target)` is left: whatever follows
 /// a branch that may exit moves into the branches that do not. When that
 /// would copy it into two branches, it would be copied again for each such
-/// branch after them, the IR growing as the product (#115): the block is
-/// `Block(target)` then, its exits leaving it, written once.
+/// branch after them, the IR growing as the product (#115); and when a long
+/// sequence of single-exit guards (`if (c) return;`) would nest the tail past
+/// `MAX_COPY_TAIL_DEPTH`, pretty-printed IR and recursive passes grow as
+/// `O(N^2)` (#192): the block is `Block(target)` then, its exits leaving it,
+/// written once.
 /// `site`: where the code `target` leaves is.
 pub fn eliminate_exits(block: Vec<IOp>, target: ExitId, site: &Site) -> Vec<IOp> {
-    if copies_tail(&[&block], target) {
+    if needs_block(&[&block], target, 0) {
         return vec![IOp::Block {
             label: target,
+            catch_body: false,
             site: site.clone(),
             body: lift_loop_exits(block, target),
         }];
@@ -408,15 +428,28 @@ pub fn eliminate_exits(block: Vec<IOp>, target: ExitId, site: &Site) -> Vec<IOp>
 }
 
 /// Whether `copy_tails` on the concatenation of `parts` would copy what
-/// follows a branch into both of its sides, or meets a block it may leave
-/// through (whose exits it could not move).
-fn copies_tail(parts: &[&[IOp]], target: ExitId) -> bool {
+/// follows a branch into both of its sides, nest tail-absorbing branches past
+/// `MAX_COPY_TAIL_DEPTH`, or meet a block it may leave through (whose exits
+/// it could not move).
+fn needs_block(parts: &[&[IOp]], target: ExitId, depth: usize) -> bool {
     for (i, part) in parts.iter().enumerate() {
         for (j, op) in part.iter().enumerate() {
             match op {
                 IOp::Exit(t) if *t == target => return false,
                 IOp::Throw { .. } => return false,
                 IOp::Block { .. } if op.may_exit(target) => return true,
+                IOp::ForEach { .. } if op.may_exit(target) => {
+                    let mut tail: Vec<&[IOp]> = vec![&part[j + 1..]];
+                    tail.extend(&parts[i + 1..]);
+                    let follows = tail.iter().any(|p| !p.is_empty());
+                    if follows {
+                        if depth >= MAX_COPY_TAIL_DEPTH {
+                            return true;
+                        }
+                        return needs_block(&tail, target, depth + 1);
+                    }
+                    return false;
+                }
                 IOp::If {
                     then, otherwise, ..
                 } if op.may_exit(target) => {
@@ -425,11 +458,17 @@ fn copies_tail(parts: &[&[IOp]], target: ExitId) -> bool {
                     let follows = tail.iter().any(|p| !p.is_empty());
                     let side = |branch: &[IOp]| {
                         if block_leaves(branch, target) {
-                            (false, copies_tail(&[branch], target))
+                            (false, needs_block(&[branch], target, depth))
+                        } else if follows {
+                            if depth >= MAX_COPY_TAIL_DEPTH {
+                                (true, true)
+                            } else {
+                                let mut all = vec![branch];
+                                all.extend(tail.iter().copied());
+                                (true, needs_block(&all, target, depth + 1))
+                            }
                         } else {
-                            let mut all = vec![branch];
-                            all.extend(tail.iter().copied());
-                            (follows, copies_tail(&all, target))
+                            (false, needs_block(&[branch], target, depth))
                         }
                     };
                     let (then_gets, then_copies) = side(then);
@@ -480,8 +519,14 @@ pub fn lift_loop_exits(ops: Vec<IOp>, target: ExitId) -> Vec<IOp> {
                 then: lift_loop_exits(then, target),
                 otherwise: lift_loop_exits(otherwise, target),
             }),
-            IOp::Block { label, site, body } => out.push(IOp::Block {
+            IOp::Block {
                 label,
+                catch_body,
+                site,
+                body,
+            } => out.push(IOp::Block {
+                label,
+                catch_body,
                 site,
                 body: lift_loop_exits(body, target),
             }),
@@ -625,7 +670,90 @@ pub fn route_to_catch(
             _ => false,
         })
     }
-    let once = nested || exits_or_blocks(&body) || exits_or_blocks(handler);
+    fn op_count(ops: &[IOp]) -> usize {
+        ops.iter()
+            .map(|op| {
+                1 + match op {
+                    IOp::If {
+                        then, otherwise, ..
+                    } => op_count(then) + op_count(otherwise),
+                    IOp::ForEach { body, .. } | IOp::Tx { body, .. } | IOp::Block { body, .. } => {
+                        op_count(body)
+                    }
+                    _ => 0,
+                }
+            })
+            .sum()
+    }
+    /// Upper-bound count of catch places `Router::body` will emit for `ops`,
+    /// short-circuiting past `limit`. Contiguous same-site distinct-entity
+    /// `Havoc` ops count as a single place, matching `Router::block`.
+    fn exceeds_inline_places(ops: &[IOp], limit: usize) -> bool {
+        fn count(ops: &[IOp], places: &mut usize, limit: usize) -> bool {
+            let mut havoc_group: Option<(&Site, HashSet<usize>)> = None;
+            for op in ops {
+                match op {
+                    IOp::Havoc { entity, site, .. } => {
+                        let same_group = match &mut havoc_group {
+                            Some((gsite, seen)) if gsite.at == site.at && gsite.via == site.via => {
+                                seen.insert(*entity)
+                            }
+                            _ => false,
+                        };
+                        if !same_group {
+                            *places += 1;
+                            if *places > limit {
+                                return true;
+                            }
+                            let mut seen = HashSet::new();
+                            seen.insert(*entity);
+                            havoc_group = Some((site, seen));
+                        }
+                    }
+                    IOp::If {
+                        then, otherwise, ..
+                    } => {
+                        havoc_group = None;
+                        if count(then, places, limit) || count(otherwise, places, limit) {
+                            return true;
+                        }
+                    }
+                    IOp::ForEach { body, .. } | IOp::Block { body, .. } => {
+                        havoc_group = None;
+                        if count(body, places, limit) {
+                            return true;
+                        }
+                    }
+                    IOp::Exit(_) => {
+                        havoc_group = None;
+                    }
+                    _ => {
+                        havoc_group = None;
+                        *places += 1;
+                        if *places > limit {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        let mut places = 0;
+        if count(ops, &mut places, limit) {
+            return true;
+        }
+        // Account for the trailing catch place when `body` does not end with
+        // an unconditional `throw` or `exit`.
+        if !matches!(ops.last(), Some(IOp::Throw { .. } | IOp::Exit(_))) {
+            places += 1;
+        }
+        places > limit
+    }
+    let once = nested
+        || exits_or_blocks(&body)
+        || exits_or_blocks(handler)
+        || op_count(handler) > MAX_INLINE_HANDLER_OPS
+        || exceeds_inline_places(&body, MAX_INLINE_CATCH_PLACES);
     route(body, handler, site, after, once.then_some(catch))
 }
 
@@ -657,6 +785,9 @@ fn route(
             IOp::If {
                 then, otherwise, ..
             } => rollback_kept(then) || rollback_kept(otherwise),
+            IOp::Block {
+                catch_body: true, ..
+            } => false,
             IOp::ForEach { body, .. } | IOp::Block { body, .. } => rollback_kept(body),
             IOp::Tx { body, .. } => keeps_after_rollback(body),
             _ => false,
@@ -740,31 +871,46 @@ fn route(
             }
         }
         /// A transaction the catch leaves: `if opaque [its havocs; take]
-        /// else [the transaction]`, which takes the place before it.
-        fn rollback(&self, tx: IOp) -> IOp {
+        /// else [the transaction]`. Returns `(op, true)` when the transaction
+        /// has no havocs (so its `then` branch is identical to `push_place`
+        /// and can replace an immediately preceding catch place).
+        fn rollback(&self, tx: IOp) -> (IOp, bool) {
             let IOp::Tx { body, .. } = &tx else {
                 unreachable!("called on a transaction");
             };
             let mut entities = BTreeSet::new();
             let mut sites = Vec::new();
             havocked(body, &mut entities, &mut sites);
+            let plain = sites.is_empty();
             let mut ops = sites;
             ops.extend(self.take());
-            IOp::If {
-                cond: ICond::Opaque,
-                site: self.site.clone(),
-                then: ops,
-                otherwise: vec![tx],
-            }
+            (
+                IOp::If {
+                    cond: ICond::Opaque,
+                    site: self.site.clone(),
+                    then: ops,
+                    otherwise: vec![tx],
+                },
+                plain,
+            )
         }
         /// The catch at each place it may be taken. `inner`: the labels of
         /// the blocks around `ops` inside the `try`, whose exits stay in it.
         fn block(&self, ops: Vec<IOp>, inner: &[ExitId]) -> Vec<IOp> {
             let mut out = Vec::with_capacity(ops.len() * 2);
+            // Active contiguous same-site distinct-entity `Havoc` run (emitted
+            // by one `havoc_all` or `emit_summary` statement): one catch place
+            // before the run and one after it cover throwing before or after
+            // the statement without inserting `O(entities)` catch checks.
+            let mut havoc_group: Option<(Site, HashSet<usize>)> = None;
             for op in ops {
                 match op {
-                    IOp::Throw { .. } => out.extend(self.take()),
+                    IOp::Throw { .. } => {
+                        havoc_group = None;
+                        out.extend(self.take());
+                    }
                     IOp::Exit(t) => {
+                        havoc_group = None;
                         if !inner.contains(&t) {
                             self.push_place(&mut out);
                         }
@@ -775,39 +921,102 @@ fn route(
                         site,
                         then,
                         otherwise,
-                    } => out.push(IOp::If {
-                        cond,
-                        site,
-                        then: self.block(then, inner),
-                        otherwise: self.block(otherwise, inner),
-                    }),
+                    } => {
+                        havoc_group = None;
+                        out.push(IOp::If {
+                            cond,
+                            site,
+                            then: self.block(then, inner),
+                            otherwise: self.block(otherwise, inner),
+                        });
+                    }
                     IOp::ForEach {
                         source,
                         bind,
                         site,
                         body,
-                    } => out.push(IOp::ForEach {
-                        source,
-                        bind,
+                    } => {
+                        havoc_group = None;
+                        out.push(IOp::ForEach {
+                            source,
+                            bind,
+                            site,
+                            body: self.block(body, inner),
+                        });
+                    }
+                    IOp::Block {
+                        label,
+                        catch_body: true,
                         site,
-                        body: self.block(body, inner),
-                    }),
-                    IOp::Block { label, site, body } => {
+                        body,
+                    } => {
+                        havoc_group = None;
+                        out.push(IOp::Block {
+                            label,
+                            catch_body: true,
+                            site,
+                            body,
+                        });
+                        // Every throwable point inside `body` already exits to
+                        // `label`, landing right here (at the inner catch's
+                        // entry). One catch point here covers throwing from any
+                        // inner statement directly to this enclosing catch
+                        // without duplicating `O(depth)` places or rollbacks.
+                        self.push_place(&mut out);
+                    }
+                    IOp::Block {
+                        label,
+                        catch_body: false,
+                        site,
+                        body,
+                    } => {
+                        havoc_group = None;
                         let mut around = inner.to_vec();
                         around.push(label);
                         out.push(IOp::Block {
                             label,
+                            catch_body: false,
                             site,
                             body: self.block(body, &around),
                         });
                     }
                     tx @ IOp::Tx { .. } => {
-                        if out.last().is_some_and(|op| self.is_place(op)) {
+                        havoc_group = None;
+                        let (rolled, plain_rollback) = self.rollback(tx);
+                        // Keep a preceding catch place when rollback runs
+                        // havocs (e.g. `CountHavoc` halts without a skip edge),
+                        // so throwing before the transaction still reaches the
+                        // enclosing catch (#192 R1).
+                        if plain_rollback && out.last().is_some_and(|op| self.is_place(op)) {
                             out.pop();
                         }
-                        out.push(self.rollback(tx));
+                        out.push(rolled);
+                    }
+                    IOp::Havoc {
+                        entity,
+                        fields,
+                        site,
+                    } => {
+                        let same_group = match &mut havoc_group {
+                            Some((gsite, seen)) if gsite.at == site.at && gsite.via == site.via => {
+                                seen.insert(entity)
+                            }
+                            _ => false,
+                        };
+                        if !same_group {
+                            self.push_place(&mut out);
+                            let mut seen = HashSet::new();
+                            seen.insert(entity);
+                            havoc_group = Some((site.clone(), seen));
+                        }
+                        out.push(IOp::Havoc {
+                            entity,
+                            fields,
+                            site,
+                        });
                     }
                     other => {
+                        havoc_group = None;
                         self.push_place(&mut out);
                         out.push(other);
                     }
@@ -853,12 +1062,14 @@ fn route(
     }
     let mut ops = vec![IOp::Block {
         label: catch,
+        catch_body: true,
         site: site.clone(),
         body: lift_loop_exits(cut, catch),
     }];
     ops.extend(handler.iter().cloned());
     Some(vec![IOp::Block {
         label: after,
+        catch_body: false,
         site: site.clone(),
         body: ops,
     }])
@@ -1129,7 +1340,7 @@ mod tests {
         assert_eq!(
             routed(inner, vec![havoc(2)]).as_deref(),
             Some(
-                "block99[block97[if[exit97][] block98[block96[if[exit96][] if[exit97][] h0 \
+                "block99[block97[if[exit97][] block98[block96[if[exit96][] h0 \
                  if[exit96][] exit98] if[exit97][] h1] if[exit97][] exit99] h2]"
             )
         );
@@ -1549,5 +1760,32 @@ mod tests {
             let routed = routed(body, vec![havoc(1)]).unwrap();
             assert!(routed.contains("s0"), "{routed}");
         }
+    }
+
+    /// Round 1 soundness regression (#192 R1 #1):
+    /// When an inner `try` (`Block { catch_body: true }`) is followed by an
+    /// inner `catch` starting with a `Tx` whose rollback contains a `Havoc`,
+    /// the outer `Router::block` must keep the catch place right after
+    /// `Block { catch_body: true }` (never popping it when `!plain_rollback`)
+    /// so throwing mid-inner-`try` can still reach the outer `catch` directly
+    /// without executing the inner `Tx`'s havoc (which for `CountHavoc` halts
+    /// without a skip edge).
+    #[test]
+    fn nested_try_with_inner_catch_havoc_tx_reaches_outer_catch_without_tx_havoc() {
+        let inner = route_to_catch(
+            vec![call("s1"), IOp::Throw { site: site() }],
+            &[tx(vec![havoc(2)]), call("s2")],
+            &site(),
+            10,
+            11,
+            true,
+        )
+        .unwrap();
+        let outer = route_to_catch(inner, &[call("outer")], &site(), 20, 21, false).unwrap();
+        let got = runs(&outer);
+        assert!(
+            got.contains(&(vec!["s1".into(), "outer".into()], None)),
+            "outer catch must be directly reachable after s1 without executing inner Tx havoc; got runs: {got:?}"
+        );
     }
 }
