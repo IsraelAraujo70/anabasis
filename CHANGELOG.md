@@ -25,6 +25,43 @@ a change to a format's version is always listed here, under **Formats**.
   and `-workers` runs with 0 regressions on the corpus and `tlaplus/Examples`
   (132/149 agree, 17 refused, 0 differ).
 
+### Sound CFG and checker reductions for `try/catch`-heavy entities (#113)
+
+**Changed**
+
+- Added sound local CFG and action reductions in `anabasis check` (`docs/model.md`):
+  exact pruning of statically impossible post-outcome branches and empty `known`
+  narrowings, backward/forward `known`-reset tightening when every future write
+  filter is covered, unobserved non-narrowing read bypass with precision guards,
+  strong-bisimulation PC merging, idle-subsumed PC collapse, and folding of
+  single-step committing transactions so `committed`/`rowLock` are omitted when
+  no transaction stays open across steps or rolls back a write in the same step.
+- Processes whose every action transitions `idle -> idle` with no retained local
+  state are emitted as stateless actions without `p{pid}` variables or `Sym`
+  permutations, preserving `model.procs` action order in `Next`.
+- Built-in status models with subsumed `Havoc` and no providers use a single
+  active stateful run (`active` + single-record `p{pid}`), replacing the
+  exponential Cartesian product across stateful entry points with linear
+  `O(sum L_i)` exploration.
+- On Cloud Run (`--type large`, 9 vCPU, release builds, default 60 s budget,
+  5–7 interleaved A/B trials, 0 errors, exact `everystate`/TLC parity on
+  states, verdicts, and findings):
+  - `.github/scripts/catch-project.py` issue shape (`--services 1 --throws 2 --depth 1 --tries 1`):
+    `M = 3` dropped from `1,728` to `5` states (`0.585 → 0.011 s`, 53.0× faster,
+    identical verdicts/findings); `M = 8` moved from `too-large` (>60 s) to
+    real verdicts in `0.020 s` (`18` states; TLC `1.095 s`), and `M = 40`
+    finished in `0.060 s` (`66` states; TLC `1.377 s`).
+  - `.github/scripts/catch-project.py` default shape (`--services 1 --throws 6 --depth 2 --tries 2`):
+    `M = 1` dropped from `2,264` to `838` states (`0.522 → 0.137 s`, 3.81×
+    faster, identical verdicts/findings); `M = 8` moved from `too-large` (>60 s)
+    to real verdicts in `0.465 s` (`1,098` states; TLC `2.638 s`).
+- All 108 corpus projects (54 fixed + 54 buggy, including #98 and #99) keep
+  identical verdicts, findings, and traces on `everystate` and TLC.
+
+**Formats**
+
+- No IR (v17), check report (v10), SARIF, or baseline format version changed.
+
 ### Mutate report v1, score threshold, cheap `--entity` filtering, and per-mutant `tsc` (part of #165)
 
 **Added**
@@ -69,10 +106,6 @@ a change to a format's version is always listed here, under **Formats**.
 **Changed**
 
 - Dynamic or incomplete DI graphs, DI `useValue` object-literal singletons, overloaded or non-trivial constructors, late-bound or escaping callbacks, spread-tail `.call`/`.apply`, and choices exceeding 8 targets stay `havoc` + `uncovered` so no call is silently dropped.
-
-**Formats**
-
-- No IR (v17), check report (v10), SARIF, or baseline format version changed.
 
 ### Next concurrency mutation operators and over-budget slice skip (part of #165)
 

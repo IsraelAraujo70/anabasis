@@ -112,7 +112,7 @@ anabasis check examples/quickstart
 <!-- quickstart: output -->
 ```text
 Invoice (4 processes, 2 concurrent runs each; 5 states, 1 everystate run, 0.1 s)
-  states: 1 row(s), 2 runs each, symmetry on; local states per run, largest first: InvoicesController.issue (16), InvoicesController.pay (16), InvoicesController.void (16)
+  states: 1 row(s), 2 runs each, symmetry on; local states per run, largest first: InvoicesController.create (1), InvoicesController.issue (1), InvoicesController.pay (1)
   terminal-is-final         violated
     src/invoices/invoices.service.ts:27:24  VOID -> PAID
       how VOID -> PAID happens:
@@ -157,7 +157,7 @@ anabasis check examples/quickstart
 <!-- quickstart: output -->
 ```text
 Invoice (4 processes, 2 concurrent runs each; 5 states, 1 everystate run, 0.1 s)
-  states: 1 row(s), 2 runs each, symmetry on; local states per run, largest first: InvoicesController.issue (16), InvoicesController.pay (16), InvoicesController.void (16)
+  states: 1 row(s), 2 runs each, symmetry on; local states per run, largest first: InvoicesController.create (1), InvoicesController.issue (1), InvoicesController.pay (1)
   terminal-is-final         holds
   transition-is-guarded     holds
   no-stale-transition       holds

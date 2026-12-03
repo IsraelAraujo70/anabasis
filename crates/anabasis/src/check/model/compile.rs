@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::proc::{Mode, Outbox, ProcCompiler};
+use super::reduce::{all_txs_single_step, reduce_proc};
 use super::summaries::{
     any_op, exact_read_fields, mutated, promise_fields, resolve_summaries, waits,
 };
@@ -494,6 +495,13 @@ pub(super) fn compile_with(
         && subsumable(&procs))
     .then(|| subsume(&mut procs, &mut collapsed))
     .flatten();
+    if collapse {
+        let is_promise = promise.is_some();
+        let has_lease = lease.is_some();
+        for proc in &mut procs {
+            reduce_proc(proc, &states, is_promise, has_lease);
+        }
+    }
     // A provider is in the model when the promise reads what it did, or
     // when a step hears from it honestly about the tracked row. Otherwise
     // what it says is any value, which needs no state.
@@ -511,7 +519,7 @@ pub(super) fn compile_with(
             }
         }
     }
-    let providers = providers
+    let providers: Vec<ModelProvider> = providers
         .iter()
         .filter(|p| read.contains(&p.name) || heard.contains(&p.name))
         .map(|p| ModelProvider {
@@ -544,12 +552,17 @@ pub(super) fn compile_with(
             })
         }),
     );
-    let has_tx = stmts().any(|s| s.in_tx);
-    let has_atomic = stmts().any(|s| s.atomic);
+    let has_tx = stmts().any(|s| s.in_tx) && !(collapse && all_txs_single_step(&procs));
+    let has_atomic = has_tx && stmts().any(|s| s.atomic);
     let has_born = stmts().any(|s| s.needs_born);
     let has_inputs = procs
         .iter()
         .any(|p| p.fields.iter().any(|f| f.kind == FieldKind::Input));
+    let single_active_run = collapse
+        && havoc.is_some()
+        && promise.is_none()
+        && providers.is_empty()
+        && procs.iter().any(|p| !p.is_stateless(lease.is_some()));
     let starts_absent = havoc.is_some()
         || stmts()
             .any(|s| !s.parent && matches!(s.kind, StmtKind::Create { .. } | StmtKind::Havoc));
@@ -646,6 +659,7 @@ pub(super) fn compile_with(
         counters,
         collapsed,
         havoc,
+        single_active_run,
     })
 }
 

@@ -393,7 +393,11 @@ impl<'m> ProcCompiler<'m> {
                 .filter(|s| allowed.contains(*s))
                 .cloned()
                 .collect();
-            if statuses.len() < self.states.len() {
+            let dead_on_statuses = statuses.is_empty()
+                && self.states.iter().all(|s| {
+                    kleene(cond, &BTreeMap::from([(field.as_str(), s.as_str())])) == Some(!value)
+                });
+            if statuses.len() < self.states.len() && !dead_on_statuses {
                 out.push((field.clone(), statuses));
             }
         }
