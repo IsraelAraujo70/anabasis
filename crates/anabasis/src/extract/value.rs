@@ -197,26 +197,6 @@ impl<'a> CondObj<'a> {
         }
     }
 
-    pub fn any_obj(&self, f: &mut impl FnMut(&Obj<'a>) -> bool) -> bool {
-        match self {
-            CondObj::Leaf(CondLeaf::Obj(o)) => f(o),
-            CondObj::Leaf(_) => false,
-            CondObj::Branch {
-                then, otherwise, ..
-            } => then.any_obj(f) || otherwise.any_obj(f),
-        }
-    }
-
-    pub fn all_objs(&self, f: &mut impl FnMut(&Obj<'a>) -> bool) -> bool {
-        match self {
-            CondObj::Leaf(CondLeaf::Obj(o)) => f(o),
-            CondObj::Leaf(_) => true,
-            CondObj::Branch {
-                then, otherwise, ..
-            } => then.all_objs(f) && otherwise.all_objs(f),
-        }
-    }
-
     pub fn visit_leaves(&self, f: &mut impl FnMut(&CondLeaf<'a>)) {
         match self {
             CondObj::Leaf(leaf) => f(leaf),
@@ -640,49 +620,68 @@ impl<'a> Value<'a> {
     /// Whether two values are known to be the same, for merging the return
     /// values of different paths.
     pub fn same(&self, other: &Value<'a>) -> bool {
-        match (self, other) {
-            (Value::Undefined, Value::Undefined)
-            | (Value::Null, Value::Null)
-            | (Value::Missing, Value::Missing) => true,
-            (Value::Bool(a), Value::Bool(b)) => a == b,
-            (Value::Num(a), Value::Num(b)) => a == b,
-            (Value::Str(a), Value::Str(b)) => a == b,
-            (Value::Name(a), Value::Name(b)) => a == b,
-            (Value::Status(a), Value::Status(b))
-            | (Value::WriteResult(a), Value::WriteResult(b))
-            | (Value::Count(a), Value::Count(b)) => a == b,
-            (Value::Cond(a), Value::Cond(b)) => a == b,
-            (Value::Db(a), Value::Db(b)) => a == b,
-            (Value::Row(a), Value::Row(b)) => a.bind == b.bind,
-            (Value::Rows { bind: a, .. }, Value::Rows { bind: b, .. }) => a == b,
-            (Value::Delegate(h1, m1), Value::Delegate(h2, m2)) => h1 == h2 && m1 == m2,
-            (Value::DbDynamic(h1, m1), Value::DbDynamic(h2, m2)) => h1 == h2 && m1 == m2,
-            (Value::Enum(a), Value::Enum(b)) => a == b,
-            (Value::Class(a), Value::Class(b)) => a.key() == b.key(),
-            (Value::Instance(a), Value::Instance(b)) => {
-                a.container == b.container
-                    && a.class.key() == b.class.key()
-                    && match (&a.fields, &b.fields) {
+        fn inner<'a>(
+            a: &Value<'a>,
+            b: &Value<'a>,
+            seen: &mut std::collections::HashSet<(usize, usize)>,
+        ) -> bool {
+            match (a, b) {
+                (Value::Undefined, Value::Undefined)
+                | (Value::Null, Value::Null)
+                | (Value::Missing, Value::Missing) => true,
+                (Value::Bool(a), Value::Bool(b)) => a == b,
+                (Value::Num(a), Value::Num(b)) => a == b,
+                (Value::Str(a), Value::Str(b)) => a == b,
+                (Value::Name(a), Value::Name(b)) => a == b,
+                (Value::Status(a), Value::Status(b))
+                | (Value::WriteResult(a), Value::WriteResult(b))
+                | (Value::Count(a), Value::Count(b)) => a == b,
+                (Value::Cond(a), Value::Cond(b)) => a == b,
+                (Value::Db(a), Value::Db(b)) => a == b,
+                (Value::Row(a), Value::Row(b)) => a.bind == b.bind,
+                (Value::Rows { bind: a, .. }, Value::Rows { bind: b, .. }) => a == b,
+                (Value::Delegate(h1, m1), Value::Delegate(h2, m2)) => h1 == h2 && m1 == m2,
+                (Value::DbDynamic(h1, m1), Value::DbDynamic(h2, m2)) => h1 == h2 && m1 == m2,
+                (Value::Enum(a), Value::Enum(b)) => a == b,
+                (Value::Class(a), Value::Class(b)) => a.key() == b.key(),
+                (Value::Instance(a), Value::Instance(b)) => {
+                    if Rc::ptr_eq(a, b) {
+                        return true;
+                    }
+                    if a.container != b.container || a.class.key() != b.class.key() {
+                        return false;
+                    }
+                    let pair = (Rc::as_ptr(a) as usize, Rc::as_ptr(b) as usize);
+                    if !seen.insert(pair) {
+                        return true;
+                    }
+                    match (&a.fields, &b.fields) {
                         (None, None) => true,
                         (Some(fa), Some(fb)) => {
                             fa.len() == fb.len()
                                 && fa
                                     .iter()
-                                    .all(|(k, va)| fb.get(k).is_some_and(|vb| va.same(vb)))
+                                    .all(|(k, va)| fb.get(k).is_some_and(|vb| inner(va, vb, seen)))
                         }
                         _ => false,
                     }
+                }
+                (Value::Func(a), Value::Func(b)) => Rc::ptr_eq(a, b),
+                (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),
+                (Value::CondObj(a), Value::CondObj(b)) => Rc::ptr_eq(a, b),
+                (Value::Array(a), Value::Array(b)) => Rc::ptr_eq(a, b),
+                (Value::Reaching(a), Value::Reaching(b)) => Rc::ptr_eq(a, b),
+                (Value::OneOf(a), Value::OneOf(b)) => Rc::ptr_eq(a, b),
+                (Value::Namespace, Value::Namespace) => true,
+                (Value::DecimalCtor, Value::DecimalCtor) => true,
+                (Value::Decimal(a), Value::Decimal(b)) => Rc::ptr_eq(a, b) || inner(a, b, seen),
+                (Value::Number(a), Value::Number(b)) => a == b,
+                (Value::Mutable(a), Value::Mutable(b)) => a == b,
+                _ => false,
             }
-            (Value::Func(a), Value::Func(b)) => Rc::ptr_eq(a, b),
-            (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),
-            (Value::CondObj(a), Value::CondObj(b)) => Rc::ptr_eq(a, b),
-            (Value::Namespace, Value::Namespace) => true,
-            (Value::DecimalCtor, Value::DecimalCtor) => true,
-            (Value::Decimal(a), Value::Decimal(b)) => a.same(b),
-            (Value::Number(a), Value::Number(b)) => a == b,
-            (Value::Mutable(a), Value::Mutable(b)) => a == b,
-            _ => false,
         }
+        // `HashSet::new()` allocates nothing until two distinct `Rc<Instance>`s are compared.
+        inner(self, other, &mut std::collections::HashSet::new())
     }
 }
 

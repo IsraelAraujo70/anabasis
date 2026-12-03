@@ -317,6 +317,7 @@ the follow-ups of shipped work.
   peak RSS drops from 246 to 155 MB at `K = 430` and from 464 to 280 MB at
   `K = 860`. Corpus parity holds on `everystate` and TLC.
 
+- *Linear-time `extract/` DAG memoization and `shared_db` class index (done in the PR that closes [#185][#185]).* Eliminates exponential `Rc` DAG re-traversal (`value_reaches_db*`, `func_reaches_db`, `mark_value_sites`, `value_contains`, `collect_mutable_ids`, `forget_random`, `nesting`, `object_may_change`, `make_dirty`, `split_first_cond`, `unwrap_cond_leaves`, `collapse_cond_to_unknown`, `Value::same`, `plain_data`, `plain`) and `O(F^2)` full-project AST scans in `class_field_db_written*` (replaced by an immutable `Rc<ClassIndex>` and `Rc<WriteSet>` shared across `extract_once` fixed-point passes, while keeping `ModuleGraph` rebuilt per pass). Per-query negative taint memoization guards against pointer-reuse ABA (`taint_pinned`), mutual-recursion cycles (`taint_min_cycle`), and enclosing-frame reads (`taint_min_frame > base_frame` in `lookup_in`), verified across two clean-context soundness reviews. On Cloud Run (`--type large`, `--release --locked`, 7 interleaved rounds/side, 0 errors, byte-identical IR across all cases and all 114/114 corpus twins, full `everystate` == TLC parity): `dag_closure` (`N = 20`) drops from `632.44` to `3.91 ms` (161.9×), `dag_reaching` (`N = 22`) from `349.82` to `3.44 ms` (101.7×), `dag_instance` (`N = 22`) from `1,399.92` to `3.64 ms` (384.2×), `dag_mut_inst` (`N = 20`) from `537.40` to `3.55 ms` (151.2×), and `shared_db` (`F = 120`) from `1,049.32` to `69.00 ms` (15.2×); `catch-stress` runs in `0.7 s` / `100 MB` (catch) and `0.1 s` / `23 MB` (consumer).
 - *Precision on common write shapes (done in the PR that closes [#100][#100]).*
   Preserves precision in `extract/` for three common real-code write patterns
   without weakening soundness or changing IR v17: (1) conditional spreads in
@@ -585,3 +586,4 @@ request.
 [#164]: https://github.com/IsraelAraujo70/anabasis/issues/164
 [#165]: https://github.com/IsraelAraujo70/anabasis/issues/165
 [#172]: https://github.com/IsraelAraujo70/anabasis/issues/172
+[#185]: https://github.com/IsraelAraujo70/anabasis/issues/185

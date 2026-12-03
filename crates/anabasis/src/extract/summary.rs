@@ -364,27 +364,60 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// A value no database work can be reached through: what an argument must
     /// be for a summary computed with unknown arguments to stand for the call.
     fn plain_data(&self, v: &Value<'_>) -> bool {
-        match v {
-            Value::Unknown
-            | Value::Missing
-            | Value::Undefined
-            | Value::Null
-            | Value::Bool(_)
-            | Value::Num(_)
-            | Value::Str(_)
-            | Value::Template(_)
-            | Value::Name(_)
-            | Value::Status(_)
-            | Value::Row(_)
-            | Value::Count(_)
-            | Value::Enum(_) => true,
-            Value::Array(items) => items.iter().all(|item| self.plain_data(item)),
-            Value::Object(o) => !o.opaque && o.props.iter().all(|(_, v)| self.plain_data(v)),
-            Value::CondObj(c) => {
-                c.all_objs(&mut |o| !o.opaque && o.props.iter().all(|(_, v)| self.plain_data(v)))
+        fn walk_cond(
+            c: &super::value::CondObj<'_>,
+            seen: &mut std::collections::HashSet<(u8, usize)>,
+        ) -> bool {
+            let ptr = std::ptr::from_ref(c) as usize;
+            if !seen.insert((2, ptr)) {
+                return true;
             }
-            _ => false,
+            match c {
+                super::value::CondObj::Leaf(super::value::CondLeaf::Obj(o)) => {
+                    let optr = Rc::as_ptr(o) as usize;
+                    if !seen.insert((1, optr)) {
+                        return true;
+                    }
+                    !o.opaque && o.props.iter().all(|(_, v)| walk(v, seen))
+                }
+                super::value::CondObj::Leaf(_) => true,
+                super::value::CondObj::Branch {
+                    then, otherwise, ..
+                } => walk_cond(then, seen) && walk_cond(otherwise, seen),
+            }
         }
+        fn walk(v: &Value<'_>, seen: &mut std::collections::HashSet<(u8, usize)>) -> bool {
+            match v {
+                Value::Unknown
+                | Value::Missing
+                | Value::Undefined
+                | Value::Null
+                | Value::Bool(_)
+                | Value::Num(_)
+                | Value::Str(_)
+                | Value::Template(_)
+                | Value::Name(_)
+                | Value::Status(_)
+                | Value::Row(_)
+                | Value::Count(_)
+                | Value::Enum(_) => true,
+                Value::Array(items) => {
+                    if !seen.insert((0, Rc::as_ptr(items) as usize)) {
+                        return true;
+                    }
+                    items.iter().all(|item| walk(item, seen))
+                }
+                Value::Object(o) => {
+                    if !seen.insert((1, Rc::as_ptr(o) as usize)) {
+                        return true;
+                    }
+                    !o.opaque && o.props.iter().all(|(_, v)| walk(v, seen))
+                }
+                Value::CondObj(c) => walk_cond(c, seen),
+                _ => false,
+            }
+        }
+        walk(v, &mut std::collections::HashSet::new())
     }
 }
 

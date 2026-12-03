@@ -394,32 +394,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             cur = self.super_class(c);
         }
-        for file in 0..self.p.files.len() {
+        let candidates: Vec<ClassRef<'a>> = {
             let fields = if is_static {
                 &self.shared_db.static_fields
             } else {
                 &self.shared_db.fields
             };
-            let candidates: Vec<&'a oxc_ast::ast::Class<'a>> = self.p.files[file]
-                .semantic
-                .nodes()
+            fields
                 .iter()
-                .filter_map(|n| match n.kind() {
-                    oxc_ast::AstKind::Class(c)
-                        if fields.contains(&(std::ptr::from_ref(c) as usize, key.to_owned())) =>
-                    {
-                        Some(c)
-                    }
-                    _ => None,
-                })
-                .collect();
-            for c in candidates {
-                let other = ClassRef { file, class: c };
-                if other.key() != class.key()
-                    && (self.descends(other, class) || self.descends(class, other))
-                {
-                    return true;
-                }
+                .filter(|(ckey, f)| *ckey != class.key() && f == key)
+                .filter_map(|(ckey, _)| self.classes.by_key.get(ckey).copied())
+                .collect()
+        };
+        for other in candidates {
+            if self.descends(other, class) || self.descends(class, other) {
+                return true;
             }
         }
         false
@@ -447,31 +436,37 @@ impl<'p, 'a> Extractor<'p, 'a> {
             cur = self.super_class(c);
         }
         // Also check subclasses / mixin targets whose field was written (#73 R1 #13).
-        for file in 0..self.p.files.len() {
-            let candidates: Vec<&'a oxc_ast::ast::Class<'a>> = self.p.files[file]
-                .semantic
-                .nodes()
-                .iter()
-                .filter_map(|n| match n.kind() {
-                    oxc_ast::AstKind::Class(c)
-                        if self.class_key_db_written(
-                            std::ptr::from_ref(c) as usize,
-                            key,
-                            is_static,
-                        ) =>
-                    {
-                        Some(c)
-                    }
-                    _ => None,
-                })
-                .collect();
-            for c in candidates {
-                let other = ClassRef { file, class: c };
-                if other.key() != class.key()
-                    && (self.descends(other, class) || self.descends(class, other))
+        let candidates: Vec<ClassRef<'a>> = {
+            let (fields, any_field) = if is_static {
+                (
+                    &self.shared_db.static_fields,
+                    &self.shared_db.any_static_field,
+                )
+            } else {
+                (&self.shared_db.fields, &self.shared_db.any_field)
+            };
+            let mut out = Vec::new();
+            for &ckey in any_field {
+                if ckey != class.key()
+                    && let Some(&cref) = self.classes.by_key.get(&ckey)
                 {
-                    return true;
+                    out.push(cref);
                 }
+            }
+            for (ckey, f) in fields {
+                if *ckey != class.key()
+                    && key.is_none_or(|k| f == k)
+                    && !any_field.contains(ckey)
+                    && let Some(&cref) = self.classes.by_key.get(ckey)
+                {
+                    out.push(cref);
+                }
+            }
+            out
+        };
+        for other in candidates {
+            if self.descends(other, class) || self.descends(class, other) {
+                return true;
             }
         }
         false
@@ -842,10 +837,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if self.writes.writes_field(key) {
             return true;
         }
-        let marked = self.writes.this_any.clone();
-        marked
-            .into_iter()
-            .any(|m| self.descends(class, m) || self.descends(m, class))
+        for i in 0..self.writes.this_any.len() {
+            let m = self.writes.this_any[i];
+            if self.descends(class, m) || self.descends(m, class) {
+                return true;
+            }
+        }
+        false
     }
     /// Whether `class` is `ancestor` or extends it, through classes of the
     /// project. A parent the extractor cannot name (a mixin's result, a
@@ -1090,51 +1088,40 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return lost();
         }
         let mut found = Vec::new();
-        for file in 0..self.p.files.len() {
-            let classes: Vec<&'a oxc_ast::ast::Class<'a>> = self.p.files[file]
-                .semantic
-                .nodes()
-                .iter()
-                .filter_map(|n| match n.kind() {
-                    oxc_ast::AstKind::Class(c) => Some(c),
-                    _ => None,
-                })
-                .collect();
-            for class in classes {
-                let class = ClassRef { file, class };
-                let maybe_client = match class
-                    .class
-                    .heritage
-                    .as_ref()
-                    .map(|h| strip_parens(&h.expression))
-                {
-                    None => false,
-                    Some(Expression::Identifier(_)) => self.extends_client(class),
-                    Some(_) => true,
-                };
-                if !maybe_client {
-                    continue;
-                }
-                for element in &class.class.body.body {
-                    let named = match element {
-                        ClassElement::MethodDefinition(m) => {
-                            m.key.is_specific_static_name(key)
-                                || (m.kind == MethodDefinitionKind::Constructor
-                                    && m.value.params.items.iter().any(|p| {
-                                        p.has_modifier()
-                                            && p.pattern
-                                                .get_binding_identifier()
-                                                .is_some_and(|id| id.name == key)
-                                    }))
-                        }
-                        ClassElement::PropertyDefinition(p) => p.key.is_specific_static_name(key),
-                        ClassElement::AccessorProperty(p) => p.key.is_specific_static_name(key),
-                        ClassElement::TSIndexSignature(_) => true,
-                        _ => false,
-                    };
-                    if named {
-                        found.push((class, element));
+        for i in 0..self.classes.all.len() {
+            let class = self.classes.all[i];
+            let maybe_client = match class
+                .class
+                .heritage
+                .as_ref()
+                .map(|h| strip_parens(&h.expression))
+            {
+                None => false,
+                Some(Expression::Identifier(_)) => self.extends_client(class),
+                Some(_) => true,
+            };
+            if !maybe_client {
+                continue;
+            }
+            for element in &class.class.body.body {
+                let named = match element {
+                    ClassElement::MethodDefinition(m) => {
+                        m.key.is_specific_static_name(key)
+                            || (m.kind == MethodDefinitionKind::Constructor
+                                && m.value.params.items.iter().any(|p| {
+                                    p.has_modifier()
+                                        && p.pattern
+                                            .get_binding_identifier()
+                                            .is_some_and(|id| id.name == key)
+                                }))
                     }
+                    ClassElement::PropertyDefinition(p) => p.key.is_specific_static_name(key),
+                    ClassElement::AccessorProperty(p) => p.key.is_specific_static_name(key),
+                    ClassElement::TSIndexSignature(_) => true,
+                    _ => false,
+                };
+                if named {
+                    found.push((class, element));
                 }
             }
         }

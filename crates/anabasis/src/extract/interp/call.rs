@@ -15,7 +15,7 @@ use super::super::value::{
     CondObj, Func, FuncKind, Handle, MAX_COND_LEAVES, Obj, RowVal, Sql, TimeLin, Value, name_of,
 };
 use super::super::{BindId, BindKind, Extractor, Frame};
-use super::bind::{forget_random, path_value};
+use super::bind::{forget_random, path_value, value_contains};
 use super::compare::predicate_states;
 use super::member::class_method;
 use super::{chain_opaque, prop_name, strip_parens};
@@ -1256,8 +1256,9 @@ fn split_first_cond_in_args<'a>(
     args: &[Value<'a>],
     depth: u32,
 ) -> Option<(ICond, ops::Site, Vec<Value<'a>>, Vec<Value<'a>>)> {
+    let mut visited = HashMap::new();
     for (i, arg) in args.iter().enumerate() {
-        if let Some((cond, site, tv, ev)) = split_first_cond(arg, depth) {
+        if let Some((cond, site, tv, ev)) = split_first_cond(arg, depth, &mut visited) {
             let mut then_args = args.to_vec();
             let mut else_args = args.to_vec();
             then_args[i] = tv;
@@ -1272,6 +1273,7 @@ fn split_first_cond_in_args<'a>(
 fn split_first_cond<'a>(
     v: &Value<'a>,
     depth: u32,
+    visited: &mut HashMap<(u8, usize), u32>,
 ) -> Option<(ICond, ops::Site, Value<'a>, Value<'a>)> {
     if depth > 6 {
         return None;
@@ -1281,7 +1283,7 @@ fn split_first_cond<'a>(
             CondObj::Leaf(leaf) => {
                 let plain = CondObj::leaf_to_value(leaf);
                 // Recurse into leaf's inner values in case a nested CondObj exists.
-                split_first_cond(&plain, depth + 1)
+                split_first_cond(&plain, depth + 1, visited)
             }
             CondObj::Branch {
                 cond,
@@ -1301,12 +1303,16 @@ fn split_first_cond<'a>(
             }
         },
         Value::Object(o) => {
+            let key = (0, Rc::as_ptr(o) as usize);
+            if visited.get(&key).is_some_and(|&d| d <= depth) {
+                return None;
+            }
             for (i, (k, pv)) in o.props.iter().enumerate() {
                 // Skip a property shadowed by a later entry with the same key.
                 if o.props[i + 1..].iter().any(|(k2, _)| k2 == k) {
                     continue;
                 }
-                if let Some((cond, site, tv, ev)) = split_first_cond(pv, depth + 1) {
+                if let Some((cond, site, tv, ev)) = split_first_cond(pv, depth + 1, visited) {
                     let mut then_o = (**o).clone();
                     let mut else_o = (**o).clone();
                     then_o.props[i].1 = tv;
@@ -1319,11 +1325,16 @@ fn split_first_cond<'a>(
                     ));
                 }
             }
+            visited.insert(key, depth);
             None
         }
         Value::Array(items) => {
+            let key = (1, Rc::as_ptr(items) as usize);
+            if visited.get(&key).is_some_and(|&d| d <= depth) {
+                return None;
+            }
             for (i, iv) in items.iter().enumerate() {
-                if let Some((cond, site, tv, ev)) = split_first_cond(iv, depth + 1) {
+                if let Some((cond, site, tv, ev)) = split_first_cond(iv, depth + 1, visited) {
                     let mut then_items = (**items).clone();
                     let mut else_items = (**items).clone();
                     then_items[i] = tv;
@@ -1336,6 +1347,7 @@ fn split_first_cond<'a>(
                     ));
                 }
             }
+            visited.insert(key, depth);
             None
         }
         _ => None,
@@ -1343,48 +1355,95 @@ fn split_first_cond<'a>(
 }
 
 fn unwrap_cond_leaves<'a>(v: Value<'a>) -> Value<'a> {
-    match v {
-        Value::CondObj(c) => match c.as_ref() {
-            CondObj::Leaf(leaf) => unwrap_cond_leaves(CondObj::leaf_to_value(leaf)),
-            CondObj::Branch { .. } => Value::Unknown,
-        },
-        Value::Object(o) => {
-            let mut next = (*o).clone();
-            next.props = next
-                .props
-                .into_iter()
-                .map(|(k, pv)| (k, unwrap_cond_leaves(pv)))
-                .collect();
-            Value::Object(Rc::new(next))
-        }
-        Value::Array(items) => Value::Array(Rc::new(
-            items.iter().cloned().map(unwrap_cond_leaves).collect(),
-        )),
-        other => other,
+    if !value_contains(&v, &|x| matches!(x, Value::CondObj(_))) {
+        return v;
     }
+    // Borrow `v` for the entire rewrite so every `Rc` address in `memo` stays
+    // alive until `memo` is dropped (no pointer-reuse ABA).
+    fn walk<'a>(v: &Value<'a>, memo: &mut HashMap<(u8, usize), Value<'a>>) -> Value<'a> {
+        match v {
+            Value::CondObj(c) => {
+                let key = (0, Rc::as_ptr(c) as usize);
+                if let Some(cached) = memo.get(&key) {
+                    return cached.clone();
+                }
+                let out = match c.as_ref() {
+                    CondObj::Leaf(leaf) => {
+                        let lv = CondObj::leaf_to_value(leaf);
+                        walk(&lv, memo)
+                    }
+                    CondObj::Branch { .. } => Value::Unknown,
+                };
+                memo.insert(key, out.clone());
+                out
+            }
+            Value::Object(o) => {
+                let key = (1, Rc::as_ptr(o) as usize);
+                if let Some(cached) = memo.get(&key) {
+                    return cached.clone();
+                }
+                let mut next = (**o).clone();
+                next.props = o
+                    .props
+                    .iter()
+                    .map(|(k, pv)| (k.clone(), walk(pv, memo)))
+                    .collect();
+                let out = Value::Object(Rc::new(next));
+                memo.insert(key, out.clone());
+                out
+            }
+            Value::Array(items) => {
+                let key = (2, Rc::as_ptr(items) as usize);
+                if let Some(cached) = memo.get(&key) {
+                    return cached.clone();
+                }
+                let out = Value::Array(Rc::new(items.iter().map(|x| walk(x, memo)).collect()));
+                memo.insert(key, out.clone());
+                out
+            }
+            other => other.clone(),
+        }
+    }
+    walk(&v, &mut HashMap::new())
 }
 
 fn collapse_cond_to_unknown<'a>(v: Value<'a>) -> Value<'a> {
-    match v {
-        Value::CondObj(_) => Value::Unknown,
-        Value::Object(o) => {
-            let mut next = (*o).clone();
-            next.props = next
-                .props
-                .into_iter()
-                .map(|(k, pv)| (k, collapse_cond_to_unknown(pv)))
-                .collect();
-            Value::Object(Rc::new(next))
-        }
-        Value::Array(items) => Value::Array(Rc::new(
-            items
-                .iter()
-                .cloned()
-                .map(collapse_cond_to_unknown)
-                .collect(),
-        )),
-        other => other,
+    if !value_contains(&v, &|x| matches!(x, Value::CondObj(_))) {
+        return v;
     }
+    // Borrow `v` for the entire rewrite so every `Rc` address in `memo` stays
+    // alive until `memo` is dropped (no pointer-reuse ABA).
+    fn walk<'a>(v: &Value<'a>, memo: &mut HashMap<(u8, usize), Value<'a>>) -> Value<'a> {
+        match v {
+            Value::CondObj(_) => Value::Unknown,
+            Value::Object(o) => {
+                let key = (1, Rc::as_ptr(o) as usize);
+                if let Some(cached) = memo.get(&key) {
+                    return cached.clone();
+                }
+                let mut next = (**o).clone();
+                next.props = o
+                    .props
+                    .iter()
+                    .map(|(k, pv)| (k.clone(), walk(pv, memo)))
+                    .collect();
+                let out = Value::Object(Rc::new(next));
+                memo.insert(key, out.clone());
+                out
+            }
+            Value::Array(items) => {
+                let key = (2, Rc::as_ptr(items) as usize);
+                if let Some(cached) = memo.get(&key) {
+                    return cached.clone();
+                }
+                let out = Value::Array(Rc::new(items.iter().map(|x| walk(x, memo)).collect()));
+                memo.insert(key, out.clone());
+                out
+            }
+            other => other.clone(),
+        }
+    }
+    walk(&v, &mut HashMap::new())
 }
 
 /// What a key missing from a table may still find: the members of

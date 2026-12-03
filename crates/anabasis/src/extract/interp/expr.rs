@@ -1051,8 +1051,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
             LogicalOperator::And => None,
             _ => fallback_set(&left, &right),
         };
-        let reaching = (self.value_reaches_db(&left) || self.value_reaches_db(&right))
-            .then(|| Value::Reaching(Rc::new(vec![left.clone(), right.clone()])));
+        let reaching = (self.value_reaches_db(&left) || self.value_reaches_db(&right)).then(|| {
+            if left.same(&right) {
+                if matches!(left, Value::Reaching(_)) {
+                    left.clone()
+                } else {
+                    Value::Reaching(Rc::new(vec![left.clone()]))
+                }
+            } else {
+                Value::Reaching(Rc::new(vec![left.clone(), right.clone()]))
+            }
+        });
         let lc = self.to_cond(&left);
         let rc = self.to_cond(&right);
         let site = self.site(l.span);

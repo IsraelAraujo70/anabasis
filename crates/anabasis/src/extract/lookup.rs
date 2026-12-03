@@ -548,12 +548,25 @@ fn choice_key(key: &Value<'_>) -> Option<ChoiceKey> {
 
 /// Data a table may hold: nothing that runs or reaches the database.
 fn plain(v: &Value<'_>) -> bool {
-    match v {
-        Value::Str(_) | Value::Num(_) | Value::Bool(_) | Value::Null | Value::Undefined => true,
-        Value::Array(items) => items.iter().all(plain),
-        Value::Object(o) => !o.opaque && o.props.iter().all(|(_, v)| plain(v)),
-        _ => false,
+    fn walk(v: &Value<'_>, seen: &mut std::collections::HashSet<(u8, usize)>) -> bool {
+        match v {
+            Value::Str(_) | Value::Num(_) | Value::Bool(_) | Value::Null | Value::Undefined => true,
+            Value::Array(items) => {
+                if !seen.insert((0, Rc::as_ptr(items) as usize)) {
+                    return true;
+                }
+                items.iter().all(|item| walk(item, seen))
+            }
+            Value::Object(o) => {
+                if !seen.insert((1, Rc::as_ptr(o) as usize)) {
+                    return true;
+                }
+                !o.opaque && o.props.iter().all(|(_, v)| walk(v, seen))
+            }
+            _ => false,
+        }
     }
+    walk(v, &mut std::collections::HashSet::new())
 }
 
 /// What a table may map a key to: data, or code the run follows once the

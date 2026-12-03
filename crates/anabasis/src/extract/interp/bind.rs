@@ -1,6 +1,6 @@
 //! Pattern destructuring, local bindings, mutation and dirtiness tracking.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use oxc_ast::ast::{
@@ -300,9 +300,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .push(a);
     }
     fn link_nested_mutables(&mut self, parent: u32, value: &Value<'a>) {
-        let mut children = Vec::new();
-        let mut visited_funcs = HashSet::new();
-        collect_mutable_ids(value, &mut children, &mut visited_funcs);
+        let children = collect_mutable_ids_dedup(std::slice::from_ref(value));
         for child in children {
             self.link_mutable_pair(parent, child);
         }
@@ -319,9 +317,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         b: &[Value<'a>],
     ) -> Option<Value<'a>> {
         let mut ids = Vec::new();
-        let mut visited_funcs = HashSet::new();
+        let mut visited = HashSet::new();
         for v in a.iter().chain(b.iter()) {
-            collect_mutable_ids(v, &mut ids, &mut visited_funcs);
+            collect_mutable_ids(v, &mut ids, &mut visited);
         }
         ids.sort_unstable();
         ids.dedup();
@@ -410,9 +408,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Taints any `Value::Mutable` embedded inside `v` (used when an unknown
     /// call like `Object.assign(box, { d })` or `arr.push(d)` receives DB access).
     pub(crate) fn taint_mutables_in(&mut self, v: &Value<'a>, rhs: &Value<'a>) {
-        let mut ids = Vec::new();
-        let mut visited_funcs = HashSet::new();
-        collect_mutable_ids(v, &mut ids, &mut visited_funcs);
+        let ids = collect_mutable_ids_dedup(std::slice::from_ref(v));
         for id in ids {
             self.taint_mutable(id, rhs);
         }
@@ -1019,9 +1015,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Links an untainted `Value::Mutable` assigned to a `let` or module-level
     /// binding so later writes to the container propagate to that binding (#73 R2 #1).
     fn record_binding_mutable_write(&mut self, id: &IdentifierReference<'a>, rhs: &Value<'a>) {
-        let mut ids = Vec::new();
-        let mut visited_funcs = HashSet::new();
-        collect_mutable_ids(rhs, &mut ids, &mut visited_funcs);
+        let ids = collect_mutable_ids_dedup(std::slice::from_ref(rhs));
         if ids.is_empty() {
             return;
         }
@@ -1074,9 +1068,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         prop: Option<&str>,
         rhs: &Value<'a>,
     ) {
-        let mut ids = Vec::new();
-        let mut visited_funcs = HashSet::new();
-        collect_mutable_ids(rhs, &mut ids, &mut visited_funcs);
+        let ids = collect_mutable_ids_dedup(std::slice::from_ref(rhs));
         if ids.is_empty() {
             return;
         }
@@ -1436,41 +1428,54 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Whether code may give this object a property it is read for: some
     /// property it holds, or the status, is written in memory somewhere.
     pub(crate) fn object_may_change(&self, value: &Value<'a>) -> bool {
-        fn keys<'v>(v: &'v Value<'_>, out: &mut Vec<&'v str>) {
+        fn has_written_key(
+            v: &Value<'_>,
+            writes: &super::super::writes::WriteSet<'_>,
+            seen: &mut HashSet<(u8, usize)>,
+        ) -> bool {
+            fn walk_cond(
+                c: &CondObj<'_>,
+                writes: &super::super::writes::WriteSet<'_>,
+                seen: &mut HashSet<(u8, usize)>,
+            ) -> bool {
+                if !seen.insert((1, std::ptr::from_ref(c) as usize)) {
+                    return false;
+                }
+                match c {
+                    CondObj::Leaf(CondLeaf::Obj(o)) => {
+                        if !seen.insert((0, Rc::as_ptr(o) as usize)) {
+                            return false;
+                        }
+                        o.props
+                            .iter()
+                            .any(|(k, v)| writes.writes(k) || has_written_key(v, writes, seen))
+                    }
+                    CondObj::Leaf(_) => false,
+                    CondObj::Branch {
+                        then, otherwise, ..
+                    } => walk_cond(then, writes, seen) || walk_cond(otherwise, writes, seen),
+                }
+            }
             match v {
                 Value::Object(o) => {
-                    for (k, v) in &o.props {
-                        out.push(k);
-                        keys(v, out);
+                    if !seen.insert((0, Rc::as_ptr(o) as usize)) {
+                        return false;
                     }
+                    o.props
+                        .iter()
+                        .any(|(k, v)| writes.writes(k) || has_written_key(v, writes, seen))
                 }
-                Value::CondObj(c) => {
-                    fn walk_cond<'v>(c: &'v CondObj<'_>, out: &mut Vec<&'v str>) {
-                        match c {
-                            CondObj::Leaf(CondLeaf::Obj(o)) => {
-                                for (k, v) in &o.props {
-                                    out.push(k);
-                                    keys(v, out);
-                                }
-                            }
-                            CondObj::Leaf(_) => {}
-                            CondObj::Branch {
-                                then, otherwise, ..
-                            } => {
-                                walk_cond(then, out);
-                                walk_cond(otherwise, out);
-                            }
-                        }
+                Value::CondObj(c) => walk_cond(c, writes, seen),
+                Value::OneOf(alts) => {
+                    if !seen.insert((2, Rc::as_ptr(alts) as usize)) {
+                        return false;
                     }
-                    walk_cond(c, out);
+                    alts.iter().any(|a| has_written_key(a, writes, seen))
                 }
-                Value::OneOf(alts) => alts.iter().for_each(|a| keys(a, out)),
-                _ => {}
+                _ => false,
             }
         }
-        let mut found = Vec::new();
-        keys(value, &mut found);
-        found.iter().any(|k| self.writes.writes(k))
+        has_written_key(value, &self.writes, &mut HashSet::new())
             || self.ents.iter().any(|e| {
                 e.status_field
                     .iter()
@@ -1495,41 +1500,62 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Code the extractor cannot follow may change what this read or input
     /// holds in memory.
     pub(crate) fn make_dirty(&mut self, value: &Value<'a>) {
-        match value {
-            Value::Row(r) => {
-                self.dirty.insert(Name::bind(r.bind));
+        fn walk_cond<'a>(
+            c: &CondObj<'a>,
+            dirty: &mut HashSet<Name>,
+            seen: &mut HashSet<(u8, usize)>,
+        ) {
+            if !seen.insert((1, std::ptr::from_ref(c) as usize)) {
+                return;
             }
-            Value::Name(n) => {
-                self.dirty.insert(n.clone());
-            }
-            // The `Date` a time field of a read holds.
-            Value::Time(t) => {
-                if let Some((n, _)) = &t.stamp {
-                    self.dirty.insert(n.clone());
-                }
-            }
-            Value::Object(o) => {
-                let o = o.clone();
-                o.props.iter().for_each(|(_, v)| self.make_dirty(v));
-            }
-            Value::CondObj(c) => {
-                let c = c.clone();
-                let mut objs = Vec::new();
-                c.visit_leaves(&mut |leaf| {
-                    if let CondLeaf::Obj(o) = leaf {
-                        objs.push(o.clone());
+            match c {
+                CondObj::Leaf(CondLeaf::Obj(o)) => {
+                    if seen.insert((0, Rc::as_ptr(o) as usize)) {
+                        for (_, v) in &o.props {
+                            walk(v, dirty, seen);
+                        }
                     }
-                });
-                for o in objs {
-                    o.props.iter().for_each(|(_, v)| self.make_dirty(v));
+                }
+                CondObj::Leaf(_) => {}
+                CondObj::Branch {
+                    then, otherwise, ..
+                } => {
+                    walk_cond(then, dirty, seen);
+                    walk_cond(otherwise, dirty, seen);
                 }
             }
-            Value::Array(items) => {
-                let items = items.clone();
-                items.iter().for_each(|v| self.make_dirty(v));
-            }
-            _ => {}
         }
+        fn walk<'a>(value: &Value<'a>, dirty: &mut HashSet<Name>, seen: &mut HashSet<(u8, usize)>) {
+            match value {
+                Value::Row(r) => {
+                    dirty.insert(Name::bind(r.bind));
+                }
+                Value::Name(n) => {
+                    dirty.insert(n.clone());
+                }
+                // The `Date` a time field of a read holds.
+                Value::Time(t) => {
+                    if let Some((n, _)) = &t.stamp {
+                        dirty.insert(n.clone());
+                    }
+                }
+                Value::Object(o) => {
+                    if seen.insert((0, Rc::as_ptr(o) as usize)) {
+                        for (_, v) in &o.props {
+                            walk(v, dirty, seen);
+                        }
+                    }
+                }
+                Value::CondObj(c) => walk_cond(c, dirty, seen),
+                Value::Array(items) if seen.insert((2, Rc::as_ptr(items) as usize)) => {
+                    for v in items.iter() {
+                        walk(v, dirty, seen);
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk(value, &mut self.dirty, &mut HashSet::new());
     }
     /// Whether some assignment to `symbol` gives it a value that reaches the database.
     fn assigned_values_reach_db(&mut self, file: FileId, symbol: SymbolId) -> bool {
@@ -1598,22 +1624,74 @@ fn value_is_this_free_fn(v: &Value<'_>) -> bool {
 /// Levels of objects and arrays in a value: 0 for a primitive, 1 for an
 /// array of strings, 2 for an object of such arrays.
 fn nesting(v: &Value<'_>) -> u32 {
-    match v {
-        Value::Object(o) => 1 + o.props.iter().map(|(_, v)| nesting(v)).max().unwrap_or(0),
-        Value::CondObj(c) => {
-            let mut max_n = 1;
-            c.visit_leaves(&mut |leaf| {
-                if let CondLeaf::Obj(o) = leaf {
-                    let n = 1 + o.props.iter().map(|(_, v)| nesting(v)).max().unwrap_or(0);
-                    max_n = max_n.max(n);
-                }
-            });
-            max_n
+    fn walk_cond(c: &CondObj<'_>, memo: &mut HashMap<(u8, usize), u32>) -> u32 {
+        let key = (1, std::ptr::from_ref(c) as usize);
+        if let Some(&n) = memo.get(&key) {
+            return n;
         }
-        Value::Array(items) => 1 + items.iter().map(nesting).max().unwrap_or(0),
-        Value::OneOf(alts) => alts.iter().map(nesting).max().unwrap_or(0),
-        _ => 0,
+        let n = match c {
+            CondObj::Leaf(CondLeaf::Obj(o)) => {
+                let okey = (0, Rc::as_ptr(o) as usize);
+                if let Some(&on) = memo.get(&okey) {
+                    on
+                } else {
+                    let on = 1 + o
+                        .props
+                        .iter()
+                        .map(|(_, v)| walk(v, memo))
+                        .max()
+                        .unwrap_or(0);
+                    memo.insert(okey, on);
+                    on
+                }
+            }
+            CondObj::Leaf(_) => 1,
+            CondObj::Branch {
+                then, otherwise, ..
+            } => walk_cond(then, memo).max(walk_cond(otherwise, memo)),
+        };
+        memo.insert(key, n);
+        n
     }
+    fn walk(v: &Value<'_>, memo: &mut HashMap<(u8, usize), u32>) -> u32 {
+        match v {
+            Value::Object(o) => {
+                let key = (0, Rc::as_ptr(o) as usize);
+                if let Some(&n) = memo.get(&key) {
+                    return n;
+                }
+                let n = 1 + o
+                    .props
+                    .iter()
+                    .map(|(_, v)| walk(v, memo))
+                    .max()
+                    .unwrap_or(0);
+                memo.insert(key, n);
+                n
+            }
+            Value::CondObj(c) => walk_cond(c, memo),
+            Value::Array(items) => {
+                let key = (2, Rc::as_ptr(items) as usize);
+                if let Some(&n) = memo.get(&key) {
+                    return n;
+                }
+                let n = 1 + items.iter().map(|v| walk(v, memo)).max().unwrap_or(0);
+                memo.insert(key, n);
+                n
+            }
+            Value::OneOf(alts) => {
+                let key = (3, Rc::as_ptr(alts) as usize);
+                if let Some(&n) = memo.get(&key) {
+                    return n;
+                }
+                let n = alts.iter().map(|v| walk(v, memo)).max().unwrap_or(0);
+                memo.insert(key, n);
+                n
+            }
+            _ => 0,
+        }
+    }
+    walk(v, &mut HashMap::new())
 }
 
 pub(super) fn name_hint(pattern: &BindingPattern<'_>) -> Option<String> {
@@ -1630,57 +1708,135 @@ pub(super) fn name_hint(pattern: &BindingPattern<'_>) -> Option<String> {
 
 /// `v` with every random id it holds (`uuidv7()`) made an ordinary unknown
 /// value: one the code may hand on before a create writes it.
-pub(super) fn forget_random(v: Value<'_>) -> Value<'_> {
-    let is_random = |v: &Value<'_>| matches!(v, Value::RandomId);
-    match v {
-        Value::RandomId => Value::Unknown,
-        Value::Object(o) if o.props.iter().any(|(_, v)| value_contains(v, &is_random)) => {
-            let mut o = (*o).clone();
-            o.props = o
-                .props
-                .into_iter()
-                .map(|(k, v)| (k, forget_random(v)))
-                .collect();
-            Value::Object(Rc::new(o))
-        }
-        Value::CondObj(c)
-            if c.any_obj(&mut |o| o.props.iter().any(|(_, v)| value_contains(v, &is_random))) =>
-        {
-            let next = c.map_leaves(&mut |leaf| match leaf {
-                CondLeaf::Obj(o) => {
-                    let mut o = (**o).clone();
-                    o.props = o
-                        .props
-                        .into_iter()
-                        .map(|(k, v)| (k, forget_random(v)))
-                        .collect();
-                    CondLeaf::Obj(Rc::new(o))
-                }
-                other => other.clone(),
-            });
-            Value::CondObj(Rc::new(next))
-        }
-        Value::Array(items) if items.iter().any(|v| value_contains(v, &is_random)) => {
-            Value::Array(Rc::new(items.iter().cloned().map(forget_random).collect()))
-        }
-        other => other,
+pub(super) fn forget_random<'a>(v: Value<'a>) -> Value<'a> {
+    if !value_contains(&v, &|x| matches!(x, Value::RandomId)) {
+        return v;
     }
+    // Borrow `v` for the entire rewrite so every `Rc` address in `memo` stays
+    // alive until `memo` is dropped (no pointer-reuse ABA).
+    fn rewrite_obj<'a>(o: &Rc<Obj<'a>>, memo: &mut HashMap<(u8, usize), Value<'a>>) -> Rc<Obj<'a>> {
+        let key = (0, Rc::as_ptr(o) as usize);
+        if let Some(Value::Object(cached)) = memo.get(&key) {
+            return cached.clone();
+        }
+        let mut next = (**o).clone();
+        next.props = o
+            .props
+            .iter()
+            .map(|(k, v)| (k.clone(), rewrite(v, memo)))
+            .collect();
+        let rc = Rc::new(next);
+        memo.insert(key, Value::Object(rc.clone()));
+        rc
+    }
+    fn rewrite_cond<'a>(
+        c: &Rc<CondObj<'a>>,
+        memo: &mut HashMap<(u8, usize), Value<'a>>,
+    ) -> Rc<CondObj<'a>> {
+        let key = (1, Rc::as_ptr(c) as usize);
+        if let Some(Value::CondObj(cached)) = memo.get(&key) {
+            return cached.clone();
+        }
+        let next = match c.as_ref() {
+            CondObj::Leaf(CondLeaf::Obj(o)) => CondObj::Leaf(CondLeaf::Obj(rewrite_obj(o, memo))),
+            CondObj::Leaf(other) => CondObj::Leaf(other.clone()),
+            CondObj::Branch {
+                cond,
+                site,
+                then,
+                otherwise,
+            } => CondObj::Branch {
+                cond: cond.clone(),
+                site: site.clone(),
+                then: rewrite_cond(then, memo),
+                otherwise: rewrite_cond(otherwise, memo),
+            },
+        };
+        let rc = Rc::new(next);
+        memo.insert(key, Value::CondObj(rc.clone()));
+        rc
+    }
+    fn rewrite<'a>(v: &Value<'a>, memo: &mut HashMap<(u8, usize), Value<'a>>) -> Value<'a> {
+        match v {
+            Value::RandomId => Value::Unknown,
+            Value::Object(o) => Value::Object(rewrite_obj(o, memo)),
+            Value::CondObj(c) => Value::CondObj(rewrite_cond(c, memo)),
+            Value::Array(items) => {
+                let key = (2, Rc::as_ptr(items) as usize);
+                if let Some(cached) = memo.get(&key) {
+                    return cached.clone();
+                }
+                let next = Value::Array(Rc::new(items.iter().map(|x| rewrite(x, memo)).collect()));
+                memo.insert(key, next.clone());
+                next
+            }
+            other => other.clone(),
+        }
+    }
+    rewrite(&v, &mut HashMap::new())
 }
 
 /// Whether `v`, or any value nested in its objects and arrays, satisfies `pred`.
 pub(super) fn value_contains(v: &Value<'_>, pred: &impl Fn(&Value<'_>) -> bool) -> bool {
-    pred(v)
-        || match v {
-            Value::Object(o) => o.props.iter().any(|(_, v)| value_contains(v, pred)),
-            Value::CondObj(c) => {
-                c.any_obj(&mut |o| o.props.iter().any(|(_, v)| value_contains(v, pred)))
+    fn walk_cond(
+        c: &CondObj<'_>,
+        pred: &impl Fn(&Value<'_>) -> bool,
+        seen: &mut HashSet<(u8, usize)>,
+    ) -> bool {
+        if !seen.insert((1, std::ptr::from_ref(c) as usize)) {
+            return false;
+        }
+        match c {
+            CondObj::Leaf(CondLeaf::Obj(o)) => {
+                if !seen.insert((0, Rc::as_ptr(o) as usize)) {
+                    return false;
+                }
+                o.props.iter().any(|(_, v)| walk(v, pred, seen))
             }
-            Value::Array(items) => items.iter().any(|v| value_contains(v, pred)),
-            Value::Reaching(items) | Value::OneOf(items) => {
-                items.iter().any(|v| value_contains(v, pred))
+            CondObj::Leaf(_) => false,
+            CondObj::Branch {
+                then, otherwise, ..
+            } => walk_cond(then, pred, seen) || walk_cond(otherwise, pred, seen),
+        }
+    }
+    fn walk(
+        v: &Value<'_>,
+        pred: &impl Fn(&Value<'_>) -> bool,
+        seen: &mut HashSet<(u8, usize)>,
+    ) -> bool {
+        if pred(v) {
+            return true;
+        }
+        match v {
+            Value::Object(o) => {
+                if !seen.insert((0, Rc::as_ptr(o) as usize)) {
+                    return false;
+                }
+                o.props.iter().any(|(_, v)| walk(v, pred, seen))
+            }
+            Value::CondObj(c) => walk_cond(c, pred, seen),
+            Value::Array(items) => {
+                if !seen.insert((2, Rc::as_ptr(items) as usize)) {
+                    return false;
+                }
+                items.iter().any(|v| walk(v, pred, seen))
+            }
+            Value::Reaching(items) => {
+                if !seen.insert((3, Rc::as_ptr(items) as usize)) {
+                    return false;
+                }
+                items.iter().any(|v| walk(v, pred, seen))
+            }
+            Value::OneOf(items) => {
+                if !seen.insert((4, Rc::as_ptr(items) as usize)) {
+                    return false;
+                }
+                items.iter().any(|v| walk(v, pred, seen))
             }
             _ => false,
         }
+    }
+    walk(v, pred, &mut HashSet::new())
 }
 
 /// The value at a property path inside `v`, when the extractor can follow it.
@@ -1712,47 +1868,91 @@ pub(super) fn has_default(pattern: &BindingPattern<'_>) -> bool {
     }
 }
 
+fn collect_mutable_ids_dedup(values: &[Value<'_>]) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut visited = HashSet::new();
+    for v in values {
+        collect_mutable_ids(v, &mut ids, &mut visited);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// Collects every `Value::Mutable(id)` nested in `v`, including through
 /// captured closure environments and constructed class instances (#73 R1 #14).
-fn collect_mutable_ids(v: &Value<'_>, out: &mut Vec<u32>, visited_funcs: &mut HashSet<usize>) {
+fn collect_mutable_ids(v: &Value<'_>, out: &mut Vec<u32>, visited: &mut HashSet<(u8, usize)>) {
+    fn walk_cond(c: &CondObj<'_>, out: &mut Vec<u32>, visited: &mut HashSet<(u8, usize)>) {
+        if !visited.insert((1, std::ptr::from_ref(c) as usize)) {
+            return;
+        }
+        match c {
+            CondObj::Leaf(CondLeaf::Obj(o)) => {
+                if visited.insert((0, Rc::as_ptr(o) as usize)) {
+                    for (_, val) in &o.props {
+                        collect_mutable_ids(val, out, visited);
+                    }
+                }
+            }
+            CondObj::Leaf(_) => {}
+            CondObj::Branch {
+                then, otherwise, ..
+            } => {
+                walk_cond(then, out, visited);
+                walk_cond(otherwise, out, visited);
+            }
+        }
+    }
     match v {
         Value::Mutable(id) => out.push(*id),
         Value::Object(o) => {
-            for (_, val) in &o.props {
-                collect_mutable_ids(val, out, visited_funcs);
+            if visited.insert((0, Rc::as_ptr(o) as usize)) {
+                for (_, val) in &o.props {
+                    collect_mutable_ids(val, out, visited);
+                }
             }
         }
-        Value::CondObj(c) => {
-            c.visit_leaves(&mut |leaf| {
-                if let CondLeaf::Obj(o) = leaf {
-                    for (_, val) in &o.props {
-                        collect_mutable_ids(val, out, visited_funcs);
-                    }
+        Value::CondObj(c) => walk_cond(c, out, visited),
+        Value::Array(items) => {
+            if visited.insert((2, Rc::as_ptr(items) as usize)) {
+                for item in items.iter() {
+                    collect_mutable_ids(item, out, visited);
                 }
-            });
+            }
         }
-        Value::Array(items) | Value::OneOf(items) | Value::Reaching(items) => {
-            for item in items.iter() {
-                collect_mutable_ids(item, out, visited_funcs);
+        Value::OneOf(items) => {
+            if visited.insert((3, Rc::as_ptr(items) as usize)) {
+                for item in items.iter() {
+                    collect_mutable_ids(item, out, visited);
+                }
+            }
+        }
+        Value::Reaching(items) => {
+            if visited.insert((4, Rc::as_ptr(items) as usize)) {
+                for item in items.iter() {
+                    collect_mutable_ids(item, out, visited);
+                }
             }
         }
         Value::Func(f) => {
-            if visited_funcs.insert(Rc::as_ptr(f) as usize) {
+            if visited.insert((5, Rc::as_ptr(f) as usize)) {
                 for b in &f.bound {
-                    collect_mutable_ids(b, out, visited_funcs);
+                    collect_mutable_ids(b, out, visited);
                 }
-                collect_mutable_ids(&f.this, out, visited_funcs);
+                collect_mutable_ids(&f.this, out, visited);
                 if let Some(env) = &f.env {
                     for val in env.values() {
-                        collect_mutable_ids(val, out, visited_funcs);
+                        collect_mutable_ids(val, out, visited);
                     }
                 }
             }
         }
         Value::Instance(inst) => {
-            if let Some(fields) = &inst.fields {
+            if visited.insert((6, Rc::as_ptr(inst) as usize))
+                && let Some(fields) = &inst.fields
+            {
                 for val in fields.values() {
-                    collect_mutable_ids(val, out, visited_funcs);
+                    collect_mutable_ids(val, out, visited);
                 }
             }
         }
