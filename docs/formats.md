@@ -26,6 +26,10 @@ added, removed or renamed fails that test until the version goes up and
 the new shape is pinned (`ANABASIS_UPDATE_KEYS=1 cargo test --test
 formats`).
 
+`anabasis mutate --format json` opens with `"mutate": 0`: the format of a
+prototype, which may change without a version and is not in the table
+([`stryker.md`](stryker.md#the-report)).
+
 ## When a version goes up
 
 By one, on any change to a format's shape that a reader of the previous

@@ -7,6 +7,33 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Stryker for TLA+: the design and a first prototype (#147)
+
+**Added**
+
+- `anabasis mutate <project>`, a prototype: it plants one small
+  concurrency bug at a time in the project's TypeScript, checks the
+  promises on each mutant with the built-in checker, and reports the score
+  and every mutant no promise noticed. Four operators: `drop-status-guard`
+  (the status condition of a conditional write), `relax-conditional-update`
+  (another condition of it), `drop-row-lock` (a `FOR UPDATE` or advisory
+  lock statement) and `unwrap-transaction` (a `$transaction` callback run
+  on the plain client). `--operator` and `--entity` narrow a run,
+  `--format json` prints the report. Nothing is written to the project: a
+  mutant is read from memory.
+- A mutant is `killed` only by a finding the original does not have. One
+  whose code the extractor does not follow is `not_modeled`, one that does
+  not parse is `invalid`, one whose model went over its budget is
+  `unknown`: none of the three is ever counted as killed or as survived.
+- [`docs/stryker.md`](docs/stryker.md): the operators, how a mutant maps
+  to the promises that cover it, the statuses, the score, the report, and
+  the numbers on the corpus twins.
+
+**Formats**
+
+- The mutate report opens with `"mutate": 0`: a prototype's format, which
+  may change without a version. No other format changed.
+
 ### `watch` holds a steady memory (#141)
 
 **Fixed**

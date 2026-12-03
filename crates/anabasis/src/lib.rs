@@ -6,7 +6,8 @@
 //! per promise out. M3 checks again only what changed: [`check_changed`]
 //! against an earlier commit, [`watch`] on every save. M4 adds the promises
 //! a user writes in `anabasis.promises.ts` ([`promises`]), each checked on a
-//! model of its own slice.
+//! model of its own slice. [`mutate`] asks the opposite question: which
+//! small concurrency bugs, planted in the code, the promises would notice.
 
 pub mod adapter;
 pub mod baseline;
@@ -17,6 +18,7 @@ pub(crate) mod extract;
 mod git;
 pub mod ir;
 pub mod mermaid;
+pub mod mutate;
 mod project;
 pub mod promises;
 pub mod tla;
@@ -122,15 +124,7 @@ pub fn check_entities(
         ..
     } = load(dir)?;
     let opts = options(checker, &config, out)?;
-    let keys = check::slice_keys(&ir);
-    let known: std::collections::BTreeSet<&str> = keys.iter().map(|(e, _)| *e).collect();
-    if let Some(unknown) = names.iter().find(|n| !known.contains(n.as_str())) {
-        let list: Vec<&str> = known.into_iter().collect();
-        return Err(miette!(
-            "--entity {unknown}: not an entity anabasis checks in this project (it checks: {})",
-            list.join(", ")
-        ));
-    }
+    let keys = validate_entities(&ir, names)?;
     // Only the selected entities' slices are built: on a large project the
     // others' models would take the memory and time of the whole check.
     let selected = |entity: &str| names.iter().any(|n| n == entity);
@@ -256,6 +250,26 @@ pub fn conform_project(
     )
 }
 
+/// Validates `--entity` names against the entities `ir` checks, returning
+/// every `(entity, slice_key)` of `ir`. Empty `names` selects all entities.
+pub(crate) fn validate_entities<'a>(
+    ir: &'a ir::Ir,
+    names: &[String],
+) -> Result<Vec<(&'a str, String)>, Report> {
+    let keys = check::slice_keys(ir);
+    if !names.is_empty() {
+        let known: std::collections::BTreeSet<&str> = keys.iter().map(|(e, _)| *e).collect();
+        if let Some(unknown) = names.iter().find(|n| !known.contains(n.as_str())) {
+            let list: Vec<&str> = known.into_iter().collect();
+            return Err(miette!(
+                "--entity {unknown}: not an entity anabasis checks in this project (it checks: {})",
+                list.join(", ")
+            ));
+        }
+    }
+    Ok(keys)
+}
+
 /// The check options `anabasis.toml` asks for.
 fn options(
     checker: check::Checker,
@@ -334,8 +348,14 @@ struct Loaded {
 }
 
 fn load(dir: &Path) -> Result<Loaded, Report> {
+    load_with(dir, None)
+}
+
+/// [`load`], with one source file's text replaced in memory
+/// ([`project::Project::load_with`]).
+fn load_with(dir: &Path, replaced: Option<(&str, &str)>) -> Result<Loaded, Report> {
     let allocator = Allocator::default();
-    let project = project::Project::load(&allocator, dir)?;
+    let project = project::Project::load_with(&allocator, dir, replaced)?;
     check_config(&project)?;
     let promises = promises::read(&project)?;
     let (ir, calls) = extract::extract(&project, &promises)?;

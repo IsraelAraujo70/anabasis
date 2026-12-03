@@ -1,0 +1,35 @@
+datasource db {
+  provider = "postgresql"
+}
+
+enum OrderStatus {
+  PENDING
+  PAID
+  SHIPPED
+  CANCELLED
+}
+
+model Customer {
+  id     String  @id @default(uuid())
+  active Boolean @default(true)
+  orders Order[]
+}
+
+model Order {
+  id         String      @id @default(uuid())
+  code       String      @unique
+  status     OrderStatus @default(PENDING)
+  amount     Int         @default(0)
+  note       String      @default("")
+  customerId String
+  customer   Customer    @relation(fields: [customerId], references: [id])
+  lines      OrderLine[]
+}
+
+model OrderLine {
+  id       String      @id @default(uuid())
+  orderId  String
+  order    Order       @relation(fields: [orderId], references: [id])
+  quantity Int
+  status   OrderStatus @default(PENDING)
+}

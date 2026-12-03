@@ -5,7 +5,47 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use oxc_allocator::Allocator;
+use oxc_parser::Parser;
+use oxc_span::SourceType;
+
 pub const BIN: &str = env!("CARGO_BIN_EXE_anabasis");
+
+/// Path to `corpus/cases/<case>/<variant>`.
+pub fn case_twin(case: &str, variant: &str) -> PathBuf {
+    anabasis_corpus::cases_dir().join(case).join(variant)
+}
+
+/// Strips `//` and `/* */` comments (via oxc comment spans, respecting strings
+/// and template literals) and removes all whitespace.
+pub fn normalize_source(source: &str, path: &Path) -> String {
+    let allocator = Allocator::default();
+    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
+    let parsed = Parser::new(&allocator, source, source_type).parse();
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "failed to parse {} while normalizing",
+        path.display()
+    );
+    let mut out = String::with_capacity(source.len());
+    let mut from = 0usize;
+    for comment in &parsed.program.comments {
+        let start = comment.span.start as usize;
+        let end = comment.span.end as usize;
+        for c in source[from..start].chars() {
+            if !c.is_whitespace() {
+                out.push(c);
+            }
+        }
+        from = end;
+    }
+    for c in source[from..].chars() {
+        if !c.is_whitespace() {
+            out.push(c);
+        }
+    }
+    out
+}
 
 /// A directory under the system's temporary directory, removed on drop.
 pub struct TempDir(pub PathBuf);
