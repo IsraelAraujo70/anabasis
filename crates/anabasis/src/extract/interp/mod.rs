@@ -15,6 +15,7 @@ mod member;
 mod resolve;
 
 pub(crate) use ambient::AmbientStore;
+pub(crate) use call::one_of;
 
 use oxc_ast::ast::{
     ClassElement, Expression, Function, MemberExpression, MethodDefinitionKind, PropertyKey,
@@ -33,7 +34,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     pub(crate) fn exec_block(&mut self, stmts: &'a [Statement<'a>]) {
         for stmt in stmts {
-            if let Statement::FunctionDeclaration(f) = stmt {
+            if let Statement::FunctionDeclaration(f) = stmt
+                && f.body.is_some()
+            {
                 self.bind_function_decl(f);
             }
         }

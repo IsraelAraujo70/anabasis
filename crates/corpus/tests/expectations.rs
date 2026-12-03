@@ -17,8 +17,8 @@ fn corpus() -> Vec<Project> {
 fn the_corpus_stays_small() {
     let cases: BTreeSet<_> = corpus().into_iter().map(|p| p.case).collect();
     assert!(
-        // v1.x adds a case per pattern (#36 to #47 plan cases up to 46).
-        (5..=48).contains(&cases.len()),
+        // v1.x and v0.8 add a case per pattern (46 through #136, plus 6 for #150).
+        (5..=56).contains(&cases.len()),
         "{} cases: {cases:?}",
         cases.len()
     );

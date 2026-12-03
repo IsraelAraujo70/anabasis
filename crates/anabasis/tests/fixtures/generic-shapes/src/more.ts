@@ -43,8 +43,8 @@ export default (async (id: string) => { // entry: default
   await prisma.job.updateMany({ where: { id, status: 'QUEUED' }, data: { status: 'RUNNING' } });
 });
 
-export const Legacy = class { // unread
-  async touch(id: string) {
-    await prisma.job.updateMany({ where: { id, status: 'QUEUED' }, data: { status: 'DONE' } }); // uncovered
+export const Legacy = class {
+  async touch(id: string) { // entry: Legacy.touch
+    await prisma.job.updateMany({ where: { id, status: 'QUEUED' }, data: { status: 'DONE' } });
   }
 };

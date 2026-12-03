@@ -1,0 +1,164 @@
+{
+  "ir": 17,
+  "entities": [
+    {
+      "name": "Job",
+      "status": {
+        "field": "status",
+        "enum": "JobStatus",
+        "at": "prisma/schema.prisma:20:3"
+      },
+      "states": [
+        {
+          "name": "QUEUED",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "RUNNING",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "DONE",
+          "at": "prisma/schema.prisma:13:3"
+        },
+        {
+          "name": "CANCELLED",
+          "at": "prisma/schema.prisma:14:3"
+        }
+      ],
+      "default": "QUEUED",
+      "terminal": [
+        "DONE",
+        "CANCELLED"
+      ],
+      "generated": [
+        "id"
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "claim",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/jobs.ts:13:22",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Job",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "QUEUED"
+            ]
+          },
+          "to": "RUNNING",
+          "on_no_match": "noop",
+          "at": "src/jobs.ts:6:27"
+        }
+      ]
+    },
+    {
+      "id": "JobRunner.enqueue",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/jobs.ts:38:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Job",
+          "status": {
+            "default": true
+          },
+          "at": "src/jobs.ts:16:10"
+        }
+      ]
+    },
+    {
+      "id": "JobRunner.finish",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/jobs.ts:39:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Job",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "RUNNING"
+            ]
+          },
+          "to": "DONE",
+          "on_no_match": "noop",
+          "at": "src/jobs.ts:20:27"
+        }
+      ]
+    },
+    {
+      "id": "JobRunner.cancel",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/jobs.ts:40:3",
+      "body": [
+        {
+          "op": "read",
+          "entity": "Job",
+          "row": {
+            "id": "id"
+          },
+          "where": "any",
+          "bind": "job",
+          "on_no_match": "noop",
+          "at": "src/jobs.ts:28:21"
+        },
+        {
+          "op": "if",
+          "cond": {
+            "and": [
+              {
+                "matched": "job"
+              },
+              {
+                "status": "job",
+                "not_in": [
+                  "DONE",
+                  "CANCELLED"
+                ]
+              }
+            ]
+          },
+          "at": "src/jobs.ts:29:3",
+          "then": [
+            {
+              "op": "write",
+              "entity": "Job",
+              "row": {
+                "id": "id"
+              },
+              "where": {
+                "in": [
+                  "QUEUED",
+                  "RUNNING"
+                ]
+              },
+              "to": "CANCELLED",
+              "on_no_match": "noop",
+              "at": "src/jobs.ts:30:27"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

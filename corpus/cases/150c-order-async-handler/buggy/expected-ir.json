@@ -1,0 +1,167 @@
+{
+  "ir": 17,
+  "entities": [
+    {
+      "name": "Order",
+      "status": {
+        "field": "status",
+        "enum": "OrderStatus",
+        "at": "prisma/schema.prisma:20:3"
+      },
+      "states": [
+        {
+          "name": "PENDING",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "PAID",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "SHIPPED",
+          "at": "prisma/schema.prisma:13:3"
+        },
+        {
+          "name": "CANCELLED",
+          "at": "prisma/schema.prisma:14:3"
+        }
+      ],
+      "default": "PENDING",
+      "terminal": [
+        "SHIPPED",
+        "CANCELLED"
+      ],
+      "generated": [
+        "id"
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "placeOrder",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/handlers/orders.ts:4:40",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Order",
+          "status": {
+            "default": true
+          },
+          "at": "src/handlers/orders.ts:5:10"
+        }
+      ]
+    },
+    {
+      "id": "payOrder",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/handlers/orders.ts:8:38",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "PENDING"
+            ]
+          },
+          "to": "PAID",
+          "on_no_match": "noop",
+          "at": "src/handlers/orders.ts:9:27"
+        }
+      ]
+    },
+    {
+      "id": "shipOrder",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/handlers/orders.ts:16:39",
+      "body": [
+        {
+          "op": "read",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": "any",
+          "bind": "order",
+          "on_no_match": "noop",
+          "at": "src/handlers/orders.ts:17:23"
+        },
+        {
+          "op": "if",
+          "cond": {
+            "and": [
+              {
+                "matched": "order"
+              },
+              {
+                "status": "order",
+                "in": [
+                  "PAID"
+                ]
+              }
+            ]
+          },
+          "at": "src/handlers/orders.ts:18:3",
+          "then": [
+            {
+              "op": "write",
+              "entity": "Order",
+              "row": {
+                "id": "id"
+              },
+              "where": "any",
+              "to": "SHIPPED",
+              "on_no_match": "noop",
+              "at": "src/handlers/orders.ts:19:27"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cancelOrder",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/handlers/orders.ts:26:41",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "PENDING",
+              "PAID"
+            ]
+          },
+          "to": "CANCELLED",
+          "on_no_match": "noop",
+          "at": "src/handlers/orders.ts:27:27"
+        }
+      ]
+    },
+    {
+      "id": "asyncHandler",
+      "trigger": {
+        "kind": "exported"
+      },
+      "at": "src/middleware/async-handler.ts:1:8",
+      "body": []
+    }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

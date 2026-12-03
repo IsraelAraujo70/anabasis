@@ -17,7 +17,7 @@ export async function cancelWith(id: string, o: Opts) { // entry: cancelWith
 }
 
 export const shorthand = {
-  async forceDone(id: string) { // unread
+  async forceDone(id: string) { // entry: shorthand.forceDone
     await setStatus(id, 'DONE');
   },
 };
@@ -42,28 +42,28 @@ export const viaField = (r: Repo, id: string) => r.cancel(id); // entry: viaFiel
 export const viaStatic = (id: string) => Repo.reset(id); // entry: viaStatic
 
 export async function destructured({ repo, id }: { repo: Repo; id: string }) { // entry: destructured
-  await repo.cancel(id); // havoc
+  await repo.cancel(id);
 }
 
 export const nested = {
-  sub: { go: (id: string) => setStatus(id, 'DONE') }, // unread
+  sub: { go: (id: string) => setStatus(id, 'DONE') }, // entry: nested.sub.go
 };
 
 const Anonymous = class {
-  async go(id: string) {
+  async go(id: string) { // entry: Aliased.go
     await setStatus(id, 'DONE');
   }
 };
-export const Aliased = Anonymous; // unread
+export const Aliased = Anonymous;
 
 function overloaded(id: string): Promise<void>;
 async function overloaded(id: string) {
   await setStatus(id, 'RUNNING');
 }
-export const viaOverload = overloaded; // unread
+export const viaOverload = overloaded; // entry: viaOverload
 
 export class FieldAlias {
-  cancel = setStatus; // unread
+  cancel = setStatus; // entry: FieldAlias.cancel
 }
 
 const OnEvent = (_: string) => (_t: object, _k: string) => {};

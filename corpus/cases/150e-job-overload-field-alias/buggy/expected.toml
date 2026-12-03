@@ -1,0 +1,34 @@
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = "JobRunner.cancel (aliased to doCancel) writes CANCELLED by id alone after reading the job, overwriting DONE."
+[[promises.terminal-is-final.at]]
+file = "src/jobs.ts"
+line = 30
+snippet = "db.job.updateMany({"
+transitions = ["DONE -> CANCELLED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "doCancel filters on id only, with no status predicate or lock."
+[[promises.transition-is-guarded.at]]
+file = "src/jobs.ts"
+line = 30
+snippet = "db.job.updateMany({"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = "doCancel decided the job was not DONE or CANCELLED; finishJob moved it to DONE before the update landed."
+[[promises.no-stale-transition.at]]
+file = "src/jobs.ts"
+line = 30
+snippet = "db.job.updateMany({"
+transitions = ["DONE -> CANCELLED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

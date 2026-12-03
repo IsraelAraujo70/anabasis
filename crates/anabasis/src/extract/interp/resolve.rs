@@ -33,7 +33,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     /// `declaration`, following `export * from` re-exports too (a barrel
     /// file): the name is the one binding exactly one of them provides.
-    pub(super) fn declaration_through_barrels(
+    pub(crate) fn declaration_through_barrels(
         &self,
         file: FileId,
         id: &IdentifierReference<'a>,
@@ -114,7 +114,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     /// The name an identifier was imported under, if it is an import that
     /// does not resolve to a project file.
-    pub(super) fn imported_name(
+    pub(crate) fn imported_name(
         &self,
         file: FileId,
         id: &IdentifierReference<'a>,
@@ -156,6 +156,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if scoping.symbol_scope_id(symbol) == scoping.root_scope_id() {
             return self.module_value(file, symbol);
         }
+        // A named class expression binds its own name in its inner scope
+        // (`const S = class Inner { static run() {} m() { Inner.run(); } }`).
+        if let oxc_ast::AstKind::Class(class) = self.p.files[file]
+            .semantic
+            .symbol_declaration(symbol)
+            .kind()
+        {
+            return Value::Class(ClassRef { file, class });
+        }
         Value::Unknown
     }
     pub(crate) fn module_value(&mut self, file: FileId, symbol: SymbolId) -> Value<'a> {
@@ -184,15 +193,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let semantic = &self.p.files[file].semantic;
         let node = semantic.symbol_declaration(symbol);
         match node.kind() {
-            oxc_ast::AstKind::Function(f) => Value::Func(Rc::new(Func {
-                home: None,
-                bound: Vec::new(),
-                file,
-                kind: FuncKind::Function(f),
-                this: Value::Unknown,
-                lexical_via: None,
-                name: f.id.as_ref().map(|id| id.name.as_str().to_owned()),
-            })),
+            oxc_ast::AstKind::Function(f) => {
+                let f = if f.body.is_some() {
+                    Some(f)
+                } else {
+                    super::super::generic::function_impl(self.p, file, symbol)
+                };
+                match f {
+                    Some(f) => Value::Func(Rc::new(Func {
+                        home: None,
+                        bound: Vec::new(),
+                        file,
+                        kind: FuncKind::Function(f),
+                        this: Value::Unknown,
+                        lexical_via: None,
+                        name: f.id.as_ref().map(|id| id.name.as_str().to_owned()),
+                    })),
+                    None => Value::Unknown,
+                }
+            }
             oxc_ast::AstKind::Class(class) => Value::Class(ClassRef { file, class }),
             oxc_ast::AstKind::VariableDeclarator(d) => {
                 let named =
@@ -293,7 +312,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.eval_pure_this(file, e, Value::Unknown)
     }
     /// `eval_pure` for a class field initializer, where `this` is the instance.
-    pub(super) fn eval_pure_this(
+    pub(crate) fn eval_pure_this(
         &mut self,
         file: FileId,
         e: &'a Expression<'a>,
@@ -327,7 +346,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         v
     }
     /// Whether `e` is the global `name` (not shadowed by a binding).
-    pub(super) fn is_global(&self, e: &Expression<'a>, name: &str) -> bool {
+    pub(crate) fn is_global(&self, e: &Expression<'a>, name: &str) -> bool {
         match strip_parens(e) {
             Expression::Identifier(id) => {
                 id.name == name && self.symbol_of(self.file(), id).is_none()
