@@ -164,6 +164,9 @@ pub(crate) fn exit_code(status: &str) -> i32 {
 
 /// TLC's exit status for the result of a run (EC.errorConstantToExitStatus).
 pub(crate) fn exit_of(res: &CheckResult) -> i32 {
+    if let Some((code, _)) = &res.post_err {
+        return *code;
+    }
     if res.call_stack.is_some() {
         return 75;
     }
@@ -899,17 +902,21 @@ fn print_trace(rep: &Reporter, model: &Model, res: &CheckResult) {
             };
             // the successor used for primed variables in an ALIAS: the next trace state, the state the
             // lasso returns to, or the state itself
-            let nxt = match tr.get(i + 1) {
-                Some(n) => &n.state,
+            // anabasis: track the successor's trace level so primed TLCGet("level")' matches TLC 1.8.0
+            // on the final state (same level) and on a liveness lasso (loop target's level) (#158).
+            let (nxt, nxt_level) = match tr.get(i + 1) {
+                Some(n) => (&n.state, i as i64 + 2),
                 None => match res.loop_to {
-                    Some(l) if l >= 0 && (l as usize) < tr.len() => &tr[l as usize].state,
-                    _ => &t.state,
+                    Some(l) if l >= 0 && (l as usize) < tr.len() => (&tr[l as usize].state, l as i64 + 1),
+                    _ => (&t.state, i as i64 + 1),
                 },
             };
             // (TLCGet("level") in an ALIAS is the position of the state in the trace, as in TLC)
             let level = model.ev.stats.level.replace(i as i64 + 1);
+            let prev_next_level = model.ev.stats.next_level.replace(Some(nxt_level));
             let alias = alias_text(model, &t.state, nxt);
             model.ev.stats.level.set(level);
+            model.ev.stats.next_level.set(prev_next_level);
             let text = match alias {
                 Ok(Some(x)) => x,
                 Ok(None) => state_text(model, &t.state),
@@ -992,10 +999,18 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
         }
         "invariant-init" => {
             rep.msg(2107, 1, &format!("Invariant {} is violated by the initial state:\n{}", name, first_state()));
+            if let Some((_, msg)) = &res.post_err {
+                rep.msg(1000, 1, msg);
+                summary();
+            }
             return;
         }
         "implied-init" => {
             rep.msg(2108, 1, &format!("Property {} is violated by the initial state:\n{}", name, first_state()));
+            if let Some((_, msg)) = &res.post_err {
+                rep.msg(1000, 1, msg);
+                summary();
+            }
             return;
         }
         "invariant" => rep.msg(2110, 1, &format!("Invariant {} is violated.", name)),
@@ -1030,6 +1045,13 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
                 progress_line();
             }
             rep.msg(2199, 0, &format!("{} states generated, {} distinct states found, {} states left on queue.", res.generated, res.distinct, res.queue));
+            if let Some((_, msg)) = &res.post_err {
+                rep.msg(
+                    1000,
+                    1,
+                    &format!("TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.RuntimeException\n: {}", msg),
+                );
+            }
             return;
         }
         "incomplete" => rep.msg(2109, 1, &format!("{}\n", res.message.as_deref().unwrap_or(""))),

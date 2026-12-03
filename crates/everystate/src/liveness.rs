@@ -173,10 +173,12 @@ impl<'a, 'b> Liveness<'a, 'b> {
 
     fn const_eval(&self, e: N, ctx: &C) -> Option<bool> {
         let ev = self.model.ev;
+        let (s0, p0) = (ev.st_touch.get(), ev.pr_touch.get());
         ev.set_state(&StateData::blank(0), None);
         ev.init_mode.set(false);
         match ev.eval(e, ctx) {
-            Ok(Value::Bool(b)) => Some(b),
+            // anabasis: do not constant-fold impure/state-dependent atoms such as TLCGet("level") (#158).
+            Ok(Value::Bool(b)) if ev.st_touch.get() == s0 && ev.pr_touch.get() == p0 => Some(b),
             _ => None,
         }
     }
@@ -544,7 +546,12 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     if hit != 0 {
                         return Ok(hit == 2);
                     }
-                    let v = self.eval_atom(*id, &c.state_at(s), None)?;
+                    // anabasis: expose the state's BFS discovery level to TLCGet("level") during
+                    // liveness evaluation, matching TLC 1.8.0 (#158).
+                    let prev_lvl = c.ev.stats.level.replace(c.level_of(s) as i64);
+                    let res = self.eval_atom(*id, &c.state_at(s), None);
+                    c.ev.stats.level.set(prev_lvl);
+                    let v = res?;
                     self.state_cache[*id][s] = if v { 2 } else { 1 };
                     return Ok(v);
                 }
@@ -563,7 +570,12 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     Some(t) => t,
                     None => c.state_at(self.e_to[e] as usize),
                 };
-                let v = self.eval_atom(*id, &c.state_at(s), Some(&next))?;
+                // anabasis: expose the source state's BFS discovery level to TLCGet("level")
+                // during action-atom liveness evaluation, matching TLC 1.8.0 (#158).
+                let prev_lvl = c.ev.stats.level.replace(c.level_of(s) as i64);
+                let res = self.eval_atom(*id, &c.state_at(s), Some(&next));
+                c.ev.stats.level.set(prev_lvl);
+                let v = res?;
                 self.edge_cache[*id][e] = if v { 2 } else { 1 };
                 Ok(v)
             }
@@ -662,6 +674,16 @@ impl<'a, 'b> Liveness<'a, 'b> {
 
     // ---- tableau ----
     fn build_tableau(&self, tf: &L) -> R<Tableau> {
+        // anabasis: a trivial tableau (`tf == TRUE`, e.g. pure []<> / <>[] formulas) needs a
+        // single looping empty particle, matching TLC's non-tableau liveness graph rather than
+        // adding a transient initial particle that shifts the lasso entry by one state (#158).
+        if matches!(&**tf, LE::Bool(true)) {
+            return Ok(Tableau {
+                init: vec![0],
+                parts: vec![Part { preds: vec![], succ: vec![0], set: vec![], next: vec![] }],
+                promises: vec![],
+            });
+        }
         #[derive(PartialEq, Clone, Copy)]
         enum Kind {
             Pred,
@@ -1433,7 +1455,11 @@ impl OnflyGroup {
         let s = load(ck, sid);
         let mut stack: Vec<(u32, u32)> = vec![];
         for (p, parent) in cand {
-            if self.consistent(live, p, &s)? {
+            // anabasis: expose state BFS level to TLCGet("level") in on-the-fly liveness (#158).
+            let prev_lvl = ck.ev.stats.level.replace(ck.level_of(sid) as i64);
+            let ok = self.consistent(live, p, &s);
+            ck.ev.stats.level.set(prev_lvl);
+            if ok? {
                 let m = self.add(sid, parent);
                 if self.to_sink[p as usize] {
                     return Ok(Some(m));
@@ -1457,7 +1483,10 @@ impl OnflyGroup {
                         continue;
                     }
                     let us = if u == sid { s.clone() } else { load(ck, u) };
-                    if self.consistent(live, q, &us)? {
+                    let prev_lvl = ck.ev.stats.level.replace(ck.level_of(u) as i64);
+                    let ok = self.consistent(live, q, &us);
+                    ck.ev.stats.level.set(prev_lvl);
+                    if ok? {
                         let m2 = self.add(u, m);
                         if self.to_sink[q as usize] {
                             return Ok(Some(m2));
@@ -1609,6 +1638,17 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
         if let Some(r) = check_postconditions(model, &checker) {
             result = r;
         }
+    } else if (result.status == "liveness" && !result.finite) || result.status == "invariant-init" || result.status == "implied-init" {
+        // anabasis: on TLC 1.8.0, an invalid POSTCONDITION (undefined, parameterized, or constant)
+        // throws after a liveness violation (exit 1) or initial-state invariant/property violation
+        // (exit 151) (#158).
+        for pc in &model.postconditions {
+            if let PostCondKind::Invalid(msg) = &pc.kind {
+                let code = if result.status == "liveness" { 1 } else { 151 };
+                result.post_err = Some((code, msg.clone()));
+                break;
+            }
+        }
     }
     result.live_branches = branches;
     (result, checker)
@@ -1618,20 +1658,33 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
 /// one that does not hold.
 pub fn check_postconditions(model: &Model, checker: &Checker) -> Option<CheckResult> {
     let ev = model.ev;
+    // anabasis: sync stats and reset level to 0 before evaluating POSTCONDITION, matching TLC 1.8.0 (#158).
+    checker.sync_stats();
+    ev.stats.level.set(0);
+    ev.stats.next_level.set(None);
+    // anabasis: TLC 1.8.0 validates all POSTCONDITIONs before evaluating any of them (#158).
     for pc in &model.postconditions {
-        let at = format!("{} at {}", pc.pred.name, loc_str(&pc.loc, &pc.module));
+        if let PostCondKind::Invalid(msg) = &pc.kind {
+            return Some(checker.error(msg.clone(), None));
+        }
+    }
+    for pc in &model.postconditions {
+        let PostCondKind::Valid(pred) = &pc.kind else {
+            continue;
+        };
+        let at = format!("{} at {}", pred.name, loc_str(&pc.loc, &pc.module));
         ev.set_state(&StateData::blank(0), None);
         ev.init_mode.set(false);
         ev.prime_depth.set(0);
         ev.call_depth.set(0);
-        match ev.eval(pc.pred.e, &pc.pred.ctx) {
+        match ev.eval(pred.e, &pred.ctx) {
             Err(e) => {
                 let mut result = checker.error(format!("Evaluating postcondition {} failed.\n{}", at, describe(&e)), None);
                 result.code = Some(2405);
                 return Some(result);
             }
             Ok(Value::Bool(true)) => {}
-            Ok(_) => {
+            Ok(Value::Bool(false)) => {
                 let mut result;
                 if pc.possible {
                     result = checker.error(
@@ -1643,6 +1696,13 @@ pub fn check_postconditions(model: &Model, checker: &Checker) -> Option<CheckRes
                     result = checker.error(format!("Postcondition {} is false.", at), None);
                     result.code = Some(2404);
                 }
+                return Some(result);
+            }
+            Ok(_) => {
+                // anabasis: non-boolean postcondition is an evaluation error (code 2405, exit 10),
+                // matching TLC 1.8.0 (#158).
+                let mut result = checker.error(format!("Evaluating postcondition {} failed.\nTLC expected a boolean value, but did not find one.", at), None);
+                result.code = Some(2405);
                 return Some(result);
             }
         }

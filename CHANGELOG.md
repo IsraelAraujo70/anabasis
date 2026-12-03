@@ -7,6 +7,48 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### `anabasis tla`: `POSTCONDITION`, `TLCGet("level")`, `TLCGet("config")`, and TLC registers (#158)
+
+**Added**
+
+- `anabasis tla` now runs `POSTCONDITION` / `POSTCONDITIONS` with TLC 1.8.0
+  semantics: deferred postcondition validation (all configured postconditions
+  validated before evaluation), constant-folding detection (skipping dynamic
+  TLC operators, including through `LET INSTANCE`), variable-as-postcondition
+  handling, and exact exit statuses across passing runs (0 / 10 / 255),
+  non-finite liveness violations (1 on invalid postcondition, 13 otherwise),
+  initial-state invariant/property violations (151 on invalid postcondition),
+  and non-initial safety/deadlock/finite-liveness violations (12 / 11).
+- `TLCGet("config")` now runs against TLC 1.8.0 on the deterministic BFS
+  fields `.mode`, `.deadlock`, and `.worker` (preserving `-workers N` instead
+  of dropping back to 1 worker); `.worker` under `-workers auto`,
+  non-deterministic/machine-specific fields (`.seed`, `.fingerprint`,
+  `.install`, bare record), and `SYMMETRY` uses stay refused by name.
+- `TLCGet("level")` now runs with TLC 1.8.0 semantics (including primed
+  `TLCGet("level")'` in `ALIAS`, `ENABLED`, and liveness, with trivial
+  `LE::Bool(true)` tableaux matching TLC's lasso length) on specs that use
+  TLC 1.8.0 features (embedded library modules, `ALIAS`, `POSTCONDITION`,
+  `TLCGet("config")`), and on version-invariant positions of plain specs
+  (`ASSUME`, `Init`, unprimed `Next`/`SPEC`/`ACTION_CONSTRAINT` without
+  `PROPERTY`, single worker), while keeping version-divergent plain-spec
+  positions and multi-worker search uses refused by name.
+- Call-graph reachability in `crates/anabasis/src/tla.rs` (handling named
+  `ASSUME`/`AXIOM`, `EXTENDS` vs `INSTANCE`-only modules, non-root `LOCAL`
+  definitions, implicit `INSTANCE` substitutions, `!` subexpression selectors,
+  and call-by-name priming through parameters/`LAMBDA`/parameterized
+  `INSTANCE`) now ignores unreachable definitions (lifting
+  `DieHard/MCDieHardest.cfg` to 133/149 `tlaplus/Examples` agreeing, 16
+  refused, 0 differing), runs read-only `ASSUME` registers everywhere except
+  `SYMMETRY`/`CONSTANT` substitutions, and runs mutable registers in
+  `INVARIANT`/`CONSTRAINT`/`ACTION_CONSTRAINT`/`POSTCONDITION` with one
+  worker while refusing mutable registers in `Init`/`Next`/`VIEW`/`PROPERTY`/
+  `ALIAS`, under `-workers > 1` / `auto`, and `TLCGet("distinct")` in
+  `INVARIANT` under `-workers > 1` / `auto`.
+
+**Formats**
+
+- No IR (v17), check report (v10), mutate report (v1), SARIF, or baseline format version changed.
+
 ### Declared scope: keep `set_later` fields whose setters remain reachable in scope (#107)
 
 **Changed**

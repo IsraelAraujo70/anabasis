@@ -299,20 +299,32 @@ fn a_spec_using_what_tla_does_not_support_is_refused_by_name_with_255() {
     );
 }
 
-/// TLC 1.7.4 stops on `POSTCONDITION`, and TLC 1.8.0 answers differently from the checker.
+/// Configuration keywords not compared with TLC (such as `_PERIODIC`) are refused by name.
 #[test]
 fn a_configuration_keyword_tlc_does_not_read_is_refused_by_name_with_255() {
-    let (mine, stdout) = anabasis("Postcond", &[]);
+    let dir = TempDir::new("tla-periodic-cfg");
+    fs::write(
+        dir.0.join("M.tla"),
+        "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nDone == TRUE\n====\n",
+    )
+    .expect("writes spec");
+    fs::write(
+        dir.0.join("M.cfg"),
+        "INIT Init\nNEXT Next\n\\* _PERIODIC in a comment is not a use\n_PERIODIC Done\n",
+    )
+    .expect("writes cfg");
+    let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
     assert_eq!(mine.exit, 255, "{stdout}");
     assert_eq!(
         stdout,
-        "Error: unsupported: the configuration keyword POSTCONDITION (Postcond.cfg:4): TLC 1.8.0 reads it and the checker answers differently (a constant postcondition, a liveness violation)\n\
+        "Error: unsupported: the configuration keyword _PERIODIC (M.cfg:4): it has not been compared with TLC\n\
          anabasis tla stops here instead of giving a verdict that could differ from TLC's.\n"
     );
-    if let Some(theirs) = tlc("Postcond", &[]) {
+    if let Some(tlc) = tlc_checker() {
         assert_eq!(
-            theirs.exit, 255,
-            "TLC 1.7.4 reads POSTCONDITION: re-check refusal"
+            tlc_in(&tlc, &dir.0, "M", &[]).exit,
+            255,
+            "TLC 1.7.4 reads _PERIODIC: re-check refusal"
         );
     }
 }
@@ -393,7 +405,7 @@ fn the_configuration_refusals_read_is_the_one_the_checker_reads() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(255), "{stdout}");
     assert!(
-        stdout.contains("the configuration keyword POSTCONDITION (nested/Holds.cfg:3)"),
+        stdout.contains("the configuration keyword _PERIODIC (nested/Holds.cfg:3)"),
         "{stdout}"
     );
 }
@@ -459,11 +471,11 @@ fn a_refused_operator_substituted_in_the_configuration_is_refused() {
 
 #[test]
 fn the_last_config_is_the_one_scanned_as_the_checker_reads_the_last() {
-    // `-config Holds.cfg -config Postcond.cfg Holds.tla`
+    // `-config Holds.cfg -config nested/Holds.cfg Holds.tla`
     refused(
         "Holds",
-        &["-config", "Postcond.cfg"],
-        "the configuration keyword POSTCONDITION (Postcond.cfg:4)",
+        &["-config", "nested/Holds.cfg"],
+        "the configuration keyword _PERIODIC (nested/Holds.cfg:3)",
         false,
     );
 }
@@ -1132,19 +1144,14 @@ fn tlcget_level_is_refused_because_tlc_versions_disagree() {
     refused(
         "Level",
         &[],
-        "TLCGet(\"level\") (Level.tla:7): TLC 1.7.4 and TLC 1.8.0 give different levels, so tla has no single answer to give",
+        "TLCGet(\"level\") (Level.tla:7): TLC 1.7.4 and TLC 1.8.0 give different levels here",
         false,
     );
 }
 
 #[test]
-fn tlcget_config_is_refused() {
-    refused(
-        "TlcGetConfig",
-        &[],
-        "TLCGet (TlcGetConfig.tla:7): only TLCGet(\"distinct\") and integer registers have been compared with TLC",
-        false,
-    );
+fn tlcget_config_fixture_matches_tlc_1_8_0() {
+    ends_as_library_tlc("TlcGetConfig", &[], 0, Some(3), 0);
 }
 
 #[test]
@@ -2673,5 +2680,1667 @@ fn string_ordering_matches_tlc_for_standard_and_library_modules() {
             let (theirs, lib_out) = library_tlc_in(&lib, &dir.0, "Order", &[]);
             assert_eq!(theirs, want, "library TLC on r1-lib {name}:\n{lib_out}");
         }
+    }
+}
+
+/// Runs `anabasis tla` on `spec` in `dir`, and compares against TLC 1.8.0 + library.
+fn ends_in_library_tlc(
+    dir: &Path,
+    spec: &str,
+    flags: &[&str],
+    exit: i32,
+    distinct: Option<u64>,
+    trace: usize,
+) -> (String, Option<String>) {
+    let (mine, stdout) = anabasis_in(dir, spec, flags);
+    let want = Outcome {
+        exit,
+        distinct,
+        trace,
+    };
+    assert_eq!(mine, want, "anabasis tla {spec} {flags:?}:\n{stdout}");
+    let tlc_out = library_tlc_checker().map(|lib| {
+        let (theirs, out) = library_tlc_in(&lib, dir, spec, flags);
+        assert_eq!(
+            theirs,
+            want,
+            "TLC 1.8.0+lib on {spec} in {} {flags:?}:\n{out}",
+            dir.display()
+        );
+        out
+    });
+    (stdout, tlc_out)
+}
+
+/// Issue #158 item 1: `POSTCONDITION` / `POSTCONDITIONS` match TLC 1.8.0
+/// across passing, failing, constant, undefined, parameterized, non-boolean,
+/// eval-error, lazy-constant, liveness, safety, deadlock, assumption, and
+/// multi-worker cases.
+#[test]
+fn postcondition_matches_tlc_1_8_0() {
+    // Existing Postcond fixture has `Done == TRUE`: constant postcondition -> exit 255 on TLC 1.8.0.
+    let (out, _) = ends_as_library_tlc("Postcond", &[], 255, Some(3), 0);
+    assert!(
+        out.contains("The post condition Done cannot be a constant."),
+        "{out}"
+    );
+    assert!(!out.contains("Error: unsupported:"), "{out}");
+
+    let base = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\n";
+
+    type PostCase<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a [&'a str],
+        i32,
+        Option<u64>,
+        usize,
+        &'a str,
+    );
+    let cases: &[PostCase<'_>] = &[
+        (
+            "pass_distinct",
+            &format!("{base}Post == TLCGet(\"distinct\") = 3\n====\n"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            0,
+            Some(3),
+            0,
+            "Model checking completed. No error has been found.",
+        ),
+        (
+            "fail_distinct",
+            &format!("{base}Post == TLCGet(\"distinct\") = 9\n====\n"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            10,
+            Some(3),
+            0,
+            "Postcondition Post",
+        ),
+        (
+            "plural_second_fails",
+            &format!(
+                "{base}P1 == TLCGet(\"distinct\") = 3\nP2 == TLCGet(\"distinct\") = 9\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nPOSTCONDITIONS P1 P2\n",
+            &[],
+            10,
+            Some(3),
+            0,
+            "Postcondition P2",
+        ),
+        (
+            "two_lines_second_fails",
+            &format!(
+                "{base}P1 == TLCGet(\"distinct\") = 3\nP2 == TLCGet(\"distinct\") = 9\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nPOSTCONDITION P1\nPOSTCONDITION P2\n",
+            &[],
+            10,
+            Some(3),
+            0,
+            "Postcondition P2",
+        ),
+        (
+            "const_true",
+            &format!("{base}Post == TRUE\n====\n"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            255,
+            Some(3),
+            0,
+            "The post condition Post cannot be a constant.",
+        ),
+        (
+            "const_false",
+            &format!("{base}Post == FALSE\n====\n"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            255,
+            Some(3),
+            0,
+            "The post condition Post cannot be a constant.",
+        ),
+        (
+            "const_expr",
+            &format!("{base}Post == 1 = 1\n====\n"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            255,
+            Some(3),
+            0,
+            "The post condition Post cannot be a constant.",
+        ),
+        (
+            "const_print",
+            &format!("{base}Post == PrintT(\"hi\")\n====\n"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            255,
+            Some(3),
+            0,
+            "The post condition Post cannot be a constant.",
+        ),
+        (
+            "const_decl",
+            "---- MODULE M ----\nCONSTANT Post\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "CONSTANT Post = TRUE\nINIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            255,
+            Some(1),
+            0,
+            "The post condition Post cannot be a constant.",
+        ),
+        (
+            "undefined",
+            &format!("{base}====\n"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Nope\n",
+            &[],
+            255,
+            Some(3),
+            0,
+            "The post condition Nope specified in the configuration file",
+        ),
+        (
+            "has_params",
+            &format!("{base}Post(a) == TLCGet(\"distinct\") = a\n====\n"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            255,
+            Some(3),
+            0,
+            "TLC requires post condition not to take any argument",
+        ),
+        (
+            "non_bool",
+            &format!("{base}Post == TLCGet(\"distinct\")\n====\n"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            10,
+            Some(3),
+            0,
+            "Evaluating postcondition Post",
+        ),
+        (
+            "eval_err_undef_reg",
+            &format!("{base}Post == TLCGet(999) = 0\n====\n"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            10,
+            Some(3),
+            0,
+            "Evaluating postcondition Post",
+        ),
+        (
+            "eval_err_state_var",
+            &format!("{base}Post == x = 0\n====\n"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            10,
+            Some(3),
+            0,
+            "Evaluating postcondition Post",
+        ),
+        (
+            "eval_err_div_zero",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x\nPost == (1 \\div 0) = 0\n====\n",
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            10,
+            Some(1),
+            0,
+            "Evaluating postcondition Post",
+        ),
+        (
+            "eval_err_temporal",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x\nPost == [][x' = x]_x\n====\n",
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            10,
+            Some(1),
+            0,
+            "Evaluating postcondition Post",
+        ),
+        (
+            "lazy_if_false_tlcget",
+            &format!("{base}Post == IF FALSE THEN TLCGet(\"distinct\") = 0 ELSE TRUE\n====\n"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            0,
+            Some(3),
+            0,
+            "Model checking completed.",
+        ),
+        (
+            "lazy_let_tlcget",
+            &format!("{base}Post == LET a == TLCGet(\"distinct\") IN TRUE\n====\n"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            0,
+            Some(3),
+            0,
+            "Model checking completed.",
+        ),
+        (
+            "level_is_zero",
+            &format!("{base}Post == TLCGet(\"level\") = 0\n====\n"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            0,
+            Some(3),
+            0,
+            "Model checking completed.",
+        ),
+        (
+            "no_vars",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nPost == TLCGet(\"distinct\") = 0\n====\n",
+            "POSTCONDITION Post\n",
+            &[],
+            0,
+            Some(0),
+            0,
+            "Model checking completed.",
+        ),
+        (
+            "workers_4_distinct",
+            &format!("{base}Post == TLCGet(\"distinct\") = 3\n====\n"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &["-workers", "4"],
+            0,
+            Some(3),
+            0,
+            "Model checking completed.",
+        ),
+        (
+            "liveness_holds_post_true",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nLive == <>(x = 1)\nPost == TLCGet(\"distinct\") = 2\n====\n",
+            "SPECIFICATION Spec\nPROPERTY Live\nPOSTCONDITION Post\n",
+            &[],
+            0,
+            Some(2),
+            0,
+            "Model checking completed.",
+        ),
+        (
+            "liveness_holds_post_false",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nLive == <>(x = 1)\nPost == TLCGet(\"distinct\") = 99\n====\n",
+            "SPECIFICATION Spec\nPROPERTY Live\nPOSTCONDITION Post\n",
+            &[],
+            10,
+            Some(2),
+            0,
+            "Postcondition Post",
+        ),
+        (
+            "liveness_viol_valid_post_true",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nNever == <>(x = 2)\nPost == TLCGet(\"distinct\") = 2\n====\n",
+            "SPECIFICATION Spec\nPROPERTY Never\nPOSTCONDITION Post\n",
+            &[],
+            13,
+            Some(2),
+            2,
+            "Back to state 1:",
+        ),
+        (
+            "liveness_viol_valid_post_false",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nNever == <>(x = 2)\nPost == TLCGet(\"distinct\") = 99\n====\n",
+            "SPECIFICATION Spec\nPROPERTY Never\nPOSTCONDITION Post\n",
+            &[],
+            13,
+            Some(2),
+            2,
+            "Back to state 1:",
+        ),
+        (
+            "liveness_viol_const_post",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nNever == <>(x = 2)\nPost == TRUE\n====\n",
+            "SPECIFICATION Spec\nPROPERTY Never\nPOSTCONDITION Post\n",
+            &[],
+            1,
+            Some(2),
+            2,
+            "The post condition Post cannot be a constant.",
+        ),
+        (
+            "liveness_viol_undef_post",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nNever == <>(x = 2)\n====\n",
+            "SPECIFICATION Spec\nPROPERTY Never\nPOSTCONDITION Nope\n",
+            &[],
+            1,
+            Some(2),
+            2,
+            "The post condition Nope specified in the configuration file",
+        ),
+        (
+            "init_inv_viol_const_post",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x > 0\nPost == TRUE\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n",
+            &[],
+            151,
+            Some(1),
+            0,
+            "The post condition Post cannot be a constant.",
+        ),
+        (
+            "init_inv_viol_valid_post_false",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x > 0\nPost == TLCGet(\"distinct\") = 99\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n",
+            &[],
+            12,
+            None,
+            0,
+            "Invariant Inv is violated by the initial state:",
+        ),
+        (
+            "safety_viol_const_post",
+            &format!("{base}Small == x < 2\nPost == TRUE\n====\n"),
+            "INIT Init\nNEXT Next\nINVARIANT Small\nPOSTCONDITION Post\n",
+            &[],
+            12,
+            Some(3),
+            3,
+            "Invariant Small is violated.",
+        ),
+        (
+            "safety_viol_undef_post",
+            &format!("{base}Small == x < 2\n====\n"),
+            "INIT Init\nNEXT Next\nINVARIANT Small\nPOSTCONDITION Nope\n",
+            &[],
+            12,
+            Some(3),
+            3,
+            "Invariant Small is violated.",
+        ),
+        (
+            "deadlock_const_post",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nPost == TRUE\n====\n",
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            11,
+            Some(3),
+            3,
+            "Deadlock reached.",
+        ),
+        (
+            "false_assume_skips_post",
+            &format!("{base}ASSUME FALSE\nPost == TRUE\n====\n"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &[],
+            10,
+            None,
+            0,
+            "Assumption",
+        ),
+    ];
+
+    for (name, spec, cfg, flags, exit, distinct, trace, needle) in cases {
+        let dir = TempDir::new(&format!("tla-postcond-{name}"));
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        let (out, _) = ends_in_library_tlc(&dir.0, "M", flags, *exit, *distinct, *trace);
+        assert!(out.contains(needle), "{name}:\n{out}");
+    }
+}
+
+/// Issue #158 item 2: `TLCGet("level")` agrees with both TLC 1.7.4 and TLC 1.8.0
+/// on version-invariant plain-spec positions (`ASSUME`, `Init`, unprimed `Next`,
+/// unprimed `ACTION_CONSTRAINT`), stays refused on version-divergent plain-spec
+/// positions (`INVARIANT`, `CONSTRAINT`, `VIEW`, `PROPERTY`, primed), and runs
+/// everywhere with TLC 1.8.0 semantics on TLC 1.8.0 specs (library, `ALIAS`,
+/// `POSTCONDITION`, `TLCGet("config")`).
+#[test]
+fn tlcget_level_matches_tlc_and_refuses_version_divergent_plain_specs() {
+    // 1. Plain-spec positions where TLC 1.7.4 and TLC 1.8.0 agree identically.
+    let plain_both: &[(&str, &str, &str, i32, u64, usize)] = &[
+        (
+            "assume_zero",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"level\") = 0\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\n",
+            0,
+            1,
+            0,
+        ),
+        (
+            "init_zero_with_viol",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = TLCGet(\"level\")\nNext == x < 5 /\\ x' = x + 1\nInv == x < 3\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            12,
+            4,
+            4,
+        ),
+        (
+            "next_assign_with_viol",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 5 /\\ x' = TLCGet(\"level\") + 1\nInv == x < 4\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            12,
+            4,
+            4,
+        ),
+        (
+            "next_branch_rebuild",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == (x' = x + 1 \\/ x' = TLCGet(\"level\") * 10)\nInv == x < 30\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            12,
+            8,
+            4,
+        ),
+        (
+            "next_via_helper",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nCurLvl == TLCGet(\"level\")\nInit == x = 0\nNext == x < 5 /\\ x' = CurLvl + 1\nInv == x < 4\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            12,
+            4,
+            4,
+        ),
+        (
+            "action_constraint_unprimed",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 10 /\\ x' = x + 1\nAC == TLCGet(\"level\") < 4\n====\n",
+            "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\nCHECK_DEADLOCK FALSE\n",
+            0,
+            4,
+            0,
+        ),
+    ];
+    for (name, spec, cfg, exit, distinct, trace) in plain_both {
+        let dir = TempDir::new(&format!("tla-lvl-plain-{name}"));
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "M", &[], *exit, Some(*distinct), *trace);
+    }
+
+    // 2. Plain-spec positions where TLC 1.7.4 and TLC 1.8.0 disagree stay refused by name.
+    let plain_refused: &[(&str, &str, &str)] = &[
+        (
+            "inv_level",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 10 /\\ x' = x + 1\nInv == TLCGet(\"level\") < 4\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "constraint_level",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 10 /\\ x' = x + 1\nC == TLCGet(\"level\") < 5\n====\n",
+            "INIT Init\nNEXT Next\nCONSTRAINT C\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "view_level",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 5 /\\ x' = x + 1\nV == <<x, TLCGet(\"level\")>>\n====\n",
+            "INIT Init\nNEXT Next\nVIEW V\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "property_level",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 6 /\\ x' = x + 1\nP == [](TLCGet(\"level\") < 4)\n====\n",
+            "INIT Init\nNEXT Next\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "primed_direct",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 5 /\\ x' = TLCGet(\"level\")'\n====\n",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "primed_via_helper",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nL == TLCGet(\"level\")\nInit == x = 0\nNext == x < 5 /\\ x' = L'\n====\n",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "primed_via_let",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == LET L == TLCGet(\"level\") IN x < 5 /\\ x' = L'\n====\n",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "unchanged_level",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED TLCGet(\"level\") /\\ x' = x\n====\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "next_level_with_liveness_prop",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (TLCGet(\"level\") + x) % 2\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nP == []<>(x = 1)\n====\n",
+            "SPECIFICATION Spec\nPROPERTY P\n",
+        ),
+    ];
+    for (name, spec, cfg) in plain_refused {
+        let dir = TempDir::new(&format!("tla-lvl-refuse-{name}"));
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        assert_eq!(mine.exit, 255, "{name}:\n{stdout}");
+        assert!(
+            stdout.contains("Error: unsupported: TLCGet(\"level\")"),
+            "{name}:\n{stdout}"
+        );
+    }
+
+    // 3. TLC 1.8.0 specs (library / ALIAS / POSTCONDITION / TLCGet("config")) run TLCGet("level")
+    //    everywhere with TLC 1.8.0 semantics.
+    type Level180Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a [&'a str],
+        i32,
+        Option<u64>,
+        usize,
+    );
+    let tlc180_cases: &[Level180Case<'_>] = &[
+        (
+            "inv_with_postcond",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 10 /\\ x' = x + 1\nInv == TLCGet(\"level\") < 4\nPost == TLCGet(\"distinct\") >= 0\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+            &[],
+            12,
+            Some(4),
+            4,
+        ),
+        (
+            "constraint_with_lib",
+            "---- MODULE M ----\nEXTENDS Naturals, Functions, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 10 /\\ x' = x + 1\nC == TLCGet(\"level\") < 5\n====\n",
+            "INIT Init\nNEXT Next\nCONSTRAINT C\nCHECK_DEADLOCK FALSE\n",
+            &[],
+            0,
+            Some(4),
+            0,
+        ),
+        (
+            "primed_with_config",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").mode = \"bfs\"\nVARIABLE x\nInit == x = 0\nNext == x < 5 /\\ x' = TLCGet(\"level\")'\nInv == x < 4\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            &[],
+            12,
+            Some(4),
+            4,
+        ),
+        (
+            "view_and_constraint_with_config",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").mode = \"bfs\"\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nV == <<x, TLCGet(\"level\")>>\nC == TLCGet(\"level\") < 5\n====\n",
+            "INIT Init\nNEXT Next\nVIEW V\nCONSTRAINT C\n",
+            &[],
+            0,
+            Some(4),
+            0,
+        ),
+        (
+            "liveness_prop_with_config_holds",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").mode = \"bfs\"\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nP == []<>(TLCGet(\"level\") = 2)\n====\n",
+            "SPECIFICATION Spec\nPROPERTY P\n",
+            &[],
+            0,
+            Some(2),
+            0,
+        ),
+        (
+            "liveness_prop_with_config_viol",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").mode = \"bfs\"\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nP == []<>(TLCGet(\"level\") = 99)\n====\n",
+            "SPECIFICATION Spec\nPROPERTY P\n",
+            &[],
+            13,
+            Some(2),
+            2,
+        ),
+        (
+            "liveness_action_primed_level_holds",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").mode = \"bfs\"\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nP == []<>(<<Next /\\ TLCGet(\"level\")' = 3>>_x)\n====\n",
+            "SPECIFICATION Spec\nPROPERTY P\n",
+            &[],
+            0,
+            Some(2),
+            0,
+        ),
+        (
+            "liveness_action_primed_level_viol",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").mode = \"bfs\"\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nP == []<>(<<Next /\\ TLCGet(\"level\")' = 1>>_x)\n====\n",
+            "SPECIFICATION Spec\nPROPERTY P\n",
+            &[],
+            13,
+            Some(2),
+            2,
+        ),
+        (
+            "enabled_primed_level_is_1",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").mode = \"bfs\"\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == ENABLED (x' = TLCGet(\"level\")' /\\ x' = 1) /\\ ENABLED (x' = TLCGet(\"level\") /\\ x' = x + 1)\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            &[],
+            0,
+            Some(4),
+            0,
+        ),
+        (
+            "enabled_primed_level_not_0",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").mode = \"bfs\"\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == ENABLED (x' = TLCGet(\"level\")' /\\ x' = 0)\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            &[],
+            12,
+            None,
+            0,
+        ),
+        (
+            "parallel_workers_level_in_postcond_ok",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 10 /\\ x' = x + 1\nPost == TLCGet(\"level\") = 0 /\\ TLCGet(\"distinct\") = 11\n====\n",
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+            &["-workers", "4"],
+            0,
+            Some(11),
+            0,
+        ),
+    ];
+    for (name, spec, cfg, flags, exit, distinct, trace) in tlc180_cases {
+        let dir = TempDir::new(&format!("tla-lvl-180-{name}"));
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        ends_in_library_tlc(&dir.0, "M", flags, *exit, *distinct, *trace);
+    }
+
+    // 4. ALIAS with both TLCGet("level") and primed TLCGet("level")' on safety violation,
+    //    liveness lasso, and stuttering liveness: exact printed levels must match TLC 1.8.0.
+    type AliasLevelCase<'a> = (&'a str, &'a str, &'a str, i32, u64, usize, &'a [&'a str]);
+    let alias_cases: &[AliasLevelCase<'_>] = &[
+        (
+            "safety_last_state_same_level",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nInv == x < 3\nAl == [x |-> x, lvl |-> TLCGet(\"level\"), lvlp |-> TLCGet(\"level\")']\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Al\n",
+            12,
+            4,
+            4,
+            &[
+                "/\\ x = 0\n/\\ lvl = 1\n/\\ lvlp = 2",
+                "/\\ x = 3\n/\\ lvl = 4\n/\\ lvlp = 4",
+            ],
+        ),
+        (
+            "liveness_lasso_loops_to_level_1",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nNever == <>(x = 2)\nAl == [x |-> x, lvl |-> TLCGet(\"level\"), lvlp |-> TLCGet(\"level\")']\n====\n",
+            "SPECIFICATION Spec\nPROPERTY Never\nALIAS Al\n",
+            13,
+            2,
+            2,
+            &[
+                "/\\ x = 0\n/\\ lvl = 1\n/\\ lvlp = 2",
+                "/\\ x = 1\n/\\ lvl = 2\n/\\ lvlp = 1",
+            ],
+        ),
+        (
+            "liveness_stutter_same_level",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nNever == <>(x = 2)\nAl == [x |-> x, lvl |-> TLCGet(\"level\"), lvlp |-> TLCGet(\"level\")']\n====\n",
+            "INIT Init\nNEXT Next\nPROPERTY Never\nALIAS Al\n",
+            13,
+            2,
+            2,
+            &["/\\ x = 0\n/\\ lvl = 1\n/\\ lvlp = 1"],
+        ),
+    ];
+    for (name, spec, cfg, exit, distinct, trace, needles) in alias_cases {
+        let dir = TempDir::new(&format!("tla-lvl-alias-{name}"));
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        let (out, tlc_out) = ends_in_library_tlc(&dir.0, "M", &[], *exit, Some(*distinct), *trace);
+        for needle in *needles {
+            assert!(out.contains(needle), "{name} anabasis:\n{out}");
+            if let Some(ref to) = tlc_out {
+                assert!(to.contains(needle), "{name} TLC 1.8.0:\n{to}");
+            }
+        }
+    }
+}
+
+/// Issue #158 item 3: `TLCGet("config")` matches TLC 1.8.0 on deterministic BFS
+/// fields (`mode`, `deadlock`, `worker`) under `-workers N`, `-workers auto`,
+/// `-deadlock`, and `CHECK_DEADLOCK FALSE`, while refusing non-deterministic or
+/// machine-specific accesses (`seed`, `fingerprint`, `install`, bare record).
+#[test]
+fn tlcget_config_matches_tlc_1_8_0_and_refuses_nondeterministic_fields() {
+    type ConfigCase<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], i32, Option<u64>);
+    let cases: &[ConfigCase<'_>] = &[
+        (
+            "mode_bfs_ok",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").mode = \"bfs\"\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\n",
+            &[],
+            0,
+            Some(1),
+        ),
+        (
+            "mode_sim_fail",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").mode = \"simulate\"\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\n",
+            &[],
+            10,
+            None,
+        ),
+        (
+            "worker_1_default_ok",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").worker = 1\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\n",
+            &[],
+            0,
+            Some(1),
+        ),
+        (
+            "worker_1_with_workers_4_fails",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").worker = 1\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\n",
+            &["-workers", "4"],
+            10,
+            None,
+        ),
+        (
+            "worker_4_with_workers_4_ok",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").worker = 4\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nInv == TLCGet(\"config\").worker = 4\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            &["-workers", "4"],
+            0,
+            Some(3),
+        ),
+        (
+            "worker_bracket_syntax",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\")[\"worker\"] = 4\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\n",
+            &["-workers", "4"],
+            0,
+            Some(1),
+        ),
+        (
+            "deadlock_true_default",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").deadlock = TRUE\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\n",
+            &[],
+            0,
+            Some(1),
+        ),
+        (
+            "deadlock_false_flag",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").deadlock = FALSE\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\n",
+            &["-deadlock"],
+            0,
+            Some(1),
+        ),
+        (
+            "deadlock_false_cfg",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").deadlock = FALSE\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            &[],
+            0,
+            Some(1),
+        ),
+        (
+            "deadlock_true_with_flag_fails",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").deadlock = TRUE\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            "INIT Init\nNEXT Next\n",
+            &["-deadlock"],
+            10,
+            None,
+        ),
+        (
+            "deadlock_true_cfg_overridden_by_flag",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").deadlock = FALSE\nVARIABLE x\nInit == x = 0\nNext == x = 99 /\\ x' = x\n====\n",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK TRUE\n",
+            &["-deadlock"],
+            0,
+            Some(1),
+        ),
+        (
+            "worker_in_postcondition",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nPost == TLCGet(\"config\").worker = 4\n====\n",
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+            &["-workers", "4"],
+            0,
+            Some(3),
+        ),
+    ];
+    for (name, spec, cfg, flags, exit, distinct) in cases {
+        let dir = TempDir::new(&format!("tla-cfg-{name}"));
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        ends_in_library_tlc(&dir.0, "M", flags, *exit, *distinct, 0);
+    }
+
+    // Parallel workers (EVERYSTATE_PAR_MIN=1) reading TLCGet("config").worker in INVARIANT.
+    {
+        let dir = TempDir::new("tla-cfg-par-workers");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 5\nInv == TLCGet(\"config\").worker = 4\n====\n",
+        )
+        .expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n")
+            .expect("writes cfg");
+        let out = Command::new(BIN)
+            .arg("tla")
+            .args(args("M", &["-workers", "4"]))
+            .env("EVERYSTATE_PAR_MIN", "1")
+            .current_dir(&dir.0)
+            .output()
+            .expect("anabasis runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            outcome(out.status.code(), &stdout),
+            Outcome {
+                exit: 0,
+                distinct: Some(5),
+                trace: 0,
+            },
+            "{stdout}"
+        );
+    }
+
+    // `-workers auto` with `TLCGet("config").worker` is refused by name because Java and
+    // Rust can report different core counts under container CPU quotas (e.g. 8 vs 7);
+    // `.mode` and `.deadlock` still run under `-workers auto`.
+    {
+        let dir = TempDir::new("tla-cfg-workers-auto");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").worker >= 1\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+        )
+        .expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &["-workers", "auto"]);
+        assert_eq!(mine.exit, 255, "{stdout}");
+        assert!(
+            stdout.contains(
+                "Error: unsupported: TLCGet(\"config\").worker (M.tla:3) with -workers auto"
+            ),
+            "{stdout}"
+        );
+    }
+    {
+        let dir = TempDir::new("tla-cfg-mode-workers-auto");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").mode = \"bfs\" /\\ TLCGet(\"config\").deadlock = TRUE\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+        )
+        .expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        ends_in_library_tlc(&dir.0, "M", &["-workers", "auto"], 0, Some(1), 0);
+    }
+
+    // Non-deterministic / machine-specific config accesses stay refused by name.
+    let refused_cases: &[(&str, &str)] = &[
+        (
+            "bare_record",
+            "ASSUME TLCGet(\"config\") = TLCGet(\"config\")\n",
+        ),
+        (
+            "domain_record",
+            "ASSUME \"mode\" \\in DOMAIN TLCGet(\"config\")\n",
+        ),
+        ("seed", "ASSUME TLCGet(\"config\").seed # \"\"\n"),
+        (
+            "fingerprint",
+            "ASSUME TLCGet(\"config\").fingerprint # \"\"\n",
+        ),
+        ("install", "ASSUME TLCGet(\"config\").install # \"\"\n"),
+        ("unknown_field", "ASSUME TLCGet(\"config\").depth = -1\n"),
+        (
+            "dynamic_key",
+            "K == \"mode\"\nASSUME TLCGet(\"config\")[K] = \"bfs\"\n",
+        ),
+    ];
+    for (name, assume) in refused_cases {
+        let dir = TempDir::new(&format!("tla-cfg-refuse-{name}"));
+        fs::write(
+            dir.0.join("M.tla"),
+            format!(
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\n{assume}VARIABLE x\nInit == x = 0\nNext == x' = x\n====\n"
+            ),
+        )
+        .expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        assert_eq!(mine.exit, 255, "{name}:\n{stdout}");
+        assert!(
+            stdout.contains("Error: unsupported: TLCGet(\"config\")"),
+            "{name}:\n{stdout}"
+        );
+    }
+}
+
+/// Issue #158 item 4: TLC registers (`TLCSet` / `TLCGet(i)`):
+/// - unreachable definitions with registers/level do not cause refusals (e.g. DieHardest);
+/// - read-only registers written in `ASSUME` run in all roles including actions;
+/// - mutable registers run in `INVARIANT`, `CONSTRAINT`, `ACTION_CONSTRAINT`, and
+///   `POSTCONDITION` with one worker;
+/// - mutable registers read or written in `Init`/`Next`/`VIEW` (where TLC can fail
+///   counterexample recovery) and mutable registers under `-workers N` (N > 1 or auto,
+///   where TLC keeps per-worker registers) stay refused by name.
+#[test]
+fn tlc_registers_in_actions_and_constraints_match_tlc() {
+    // 1. Unreachable definition containing registers & TLCGet("level") (shape of DieHard/MCDieHardest.cfg).
+    {
+        let dir = TempDir::new("tla-reg-dead-def");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\n\
+             EXTENDS Naturals, TLC\n\
+             ASSUME TLCSet(2, 999)\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             DeadNext == IF TLCGet(\"level\") >= TLCGet(2) THEN x' = x ELSE TLCSet(2, TLCGet(\"level\") + 1) /\\ x' = x + 1\n\
+             Next == x' = x + 1\n\
+             Inv == x < 3\n\
+             ====\n",
+        )
+        .expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n")
+            .expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "M", &[], 12, Some(4), 4);
+        // TLC inherits ASSUME registers to worker threads under `-workers 4`, too.
+        ends_in_both_tlcs(&dir.0, "M", &["-workers", "4"], 12, Some(4), 4);
+    }
+
+    // 2. Read-only register set in ASSUME and read in Init/Next/INVARIANT (both TLCs).
+    {
+        let dir = TempDir::new("tla-reg-readonly-action");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\n\
+             EXTENDS Naturals, TLC\n\
+             ASSUME TLCSet(1, 2)\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == x < TLCGet(1) + 1 /\\ x' = x + 1\n\
+             Inv == x < 3\n\
+             ====\n",
+        )
+        .expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n")
+            .expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "M", &[], 12, Some(4), 4);
+        // TLC inherits ASSUME registers to worker threads under `-workers 4`, too.
+        ends_in_both_tlcs(&dir.0, "M", &["-workers", "4"], 12, Some(4), 4);
+    }
+
+    // 3. Mutable registers in INVARIANT, CONSTRAINT, and ACTION_CONSTRAINT (with violation
+    //    AND with POSTCONDITION verifying exact evaluation counts on TLC 1.8.0).
+    let mut_cases: &[(&str, &str, &str, i32, u64, usize)] = &[
+        (
+            "inv_mut_viol",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCSet(1, 0)\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nInv == TLCSet(1, x) /\\ x < 3\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            12,
+            4,
+            4,
+        ),
+        (
+            "constraint_mut_tight_viol",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCSet(1, 0)\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nC == TLCSet(1, TLCGet(1) + 1) /\\ TLCGet(1) <= 4\nInv == x < 3\n====\n",
+            "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANT Inv\n",
+            12,
+            4,
+            4,
+        ),
+        (
+            "ac_mut_viol",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCSet(1, 0)\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nAC == TLCSet(1, TLCGet(1) + 1) /\\ TLCGet(1) < 5\nInv == x < 3\n====\n",
+            "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\nINVARIANT Inv\n",
+            12,
+            4,
+            4,
+        ),
+    ];
+    for (name, spec, cfg, exit, distinct, trace) in mut_cases {
+        let dir = TempDir::new(&format!("tla-reg-mut-{name}"));
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "M", &[], *exit, Some(*distinct), *trace);
+    }
+
+    // Exact register counts checked in POSTCONDITION against TLC 1.8.0.
+    let mut_post_cases: &[(&str, &str, &str, i32, u64)] = &[
+        (
+            "inv_count_post",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCSet(1, 0)\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nInv == TLCSet(1, TLCGet(1) + 1) /\\ x < 10\nPost == TLCGet(1) = 3\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n",
+            0,
+            3,
+        ),
+        (
+            "constraint_count_post",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCSet(1, 0)\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nC == TLCSet(1, TLCGet(1) + 1) /\\ x < 10\nPost == TLCGet(1) = 4\n====\n",
+            "INIT Init\nNEXT Next\nCONSTRAINT C\nPOSTCONDITION Post\n",
+            0,
+            3,
+        ),
+        (
+            "ac_count_post",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCSet(1, 0)\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nAC == TLCSet(1, TLCGet(1) + 1) /\\ TRUE\nPost == TLCGet(1) = 3\n====\n",
+            "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\nPOSTCONDITION Post\n",
+            0,
+            3,
+        ),
+        (
+            "c_before_ac_post",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCSet(1, 0)\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nC == x < 2\nAC == TLCSet(1, TLCGet(1) + 1)\nPost == TLCGet(1) = 1\n====\n",
+            "INIT Init\nNEXT Next\nCONSTRAINT C\nACTION_CONSTRAINT AC\nPOSTCONDITION Post\n",
+            0,
+            2,
+        ),
+    ];
+    for (name, spec, cfg, exit, distinct) in mut_post_cases {
+        let dir = TempDir::new(&format!("tla-reg-post-{name}"));
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        ends_in_library_tlc(&dir.0, "M", &[], *exit, Some(*distinct), 0);
+    }
+
+    // 4. Genuinely divergent cases stay refused by name:
+    //    (a) mutable register in Next / Init / VIEW (TLC fails trace recovery with exit 1 or NPE)
+    let refused_action_cases: &[(&str, &str, &str)] = &[
+        (
+            "next_mutates_and_reads",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCSet(1, 0)\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ TLCSet(1, TLCGet(1) + 1) /\\ x' = TLCGet(1)\nInv == x < 3\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        ),
+        (
+            "ac_mutates_next_reads",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCSet(1, 0)\nVARIABLE x\nInit == x = 0\nNext == x' = TLCGet(1) + 1\nAC == TLCSet(1, TLCGet(1) + 1)\nInv == x < 3\n====\n",
+            "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\nINVARIANT Inv\n",
+        ),
+        (
+            "view_mutates",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCSet(1, 0)\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nV == <<x, TLCSet(1, TLCGet(1) + 1), TLCGet(1)>>\nInv == x < 3\n====\n",
+            "INIT Init\nNEXT Next\nVIEW V\nINVARIANT Inv\n",
+        ),
+    ];
+    for (name, spec, cfg) in refused_action_cases {
+        let dir = TempDir::new(&format!("tla-reg-refuse-{name}"));
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        assert_eq!(mine.exit, 255, "{name}:\n{stdout}");
+        assert!(
+            stdout.contains("Error: unsupported: a TLC register"),
+            "{name}:\n{stdout}"
+        );
+    }
+
+    //    (b) multi-worker register race (-workers 4 and -workers auto): refused by name,
+    //        while -workers 1 runs and matches TLC.
+    {
+        let dir = TempDir::new("tla-reg-multiworker-race");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\n\
+             EXTENDS Naturals, TLC\n\
+             ASSUME TLCSet(3, 0)\n\
+             VARIABLES x, y\n\
+             Init == x = 0 /\\ y = 0\n\
+             Next == (x < 5 /\\ x' = x + 1 /\\ y' = y) \\/ (y < 5 /\\ y' = y + 1 /\\ x' = x)\n\
+             AC == TLCSet(3, TLCGet(3) + 1) /\\ TLCGet(3) < 6\n\
+             ====\n",
+        )
+        .expect("writes spec");
+        fs::write(
+            dir.0.join("M.cfg"),
+            "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("writes cfg");
+        // Single worker agrees with both TLC 1.7.4 and TLC 1.8.0 (5 distinct states).
+        ends_in_both_tlcs(&dir.0, "M", &["-workers", "1"], 0, Some(5), 0);
+        // Multi-worker (-workers 4 and -workers auto) is refused by name.
+        for w in ["4", "auto"] {
+            let (mine, stdout) = anabasis_in(&dir.0, "M", &["-workers", w]);
+            assert_eq!(mine.exit, 255, "-workers {w}:\n{stdout}");
+            assert!(
+                stdout.contains(&format!(
+                    "with -workers {w}: TLC keeps registers per worker"
+                )),
+                "-workers {w}:\n{stdout}"
+            );
+        }
+    }
+}
+
+/// Regression tests for Soundness Review Round 1 (#158):
+/// - named `ASSUME`/`AXIOM`, `INSTANCE`-only `ASSUME`, `LOCAL` cross-module collisions,
+///   unused `LET`, and model value `POSTCONDITION` cannot bypass refusals or falsely flip `uses_tlc_180`;
+/// - `LET` and call-by-name operator arguments with `TLCSet`/`TLCGet(i)` are not cached per state;
+/// - constant-level `INVARIANT` with `TLCSet`/lazy `TLCGet` is not evaluated during setup;
+/// - priming via operator params, higher-order ops, `LAMBDA`, and parameterized `INSTANCE` is caught;
+/// - multiple `POSTCONDITION`s validate all before evaluating any, `implied-init` + invalid `POSTCONDITION`
+///   exits 151, `Onfly` finite liveness + invalid `POSTCONDITION` exits 12, empty `Init` runs `POSTCONDITION`,
+///   `LET INSTANCE` in `POSTCONDITION` is not constant-folded, and `POSTCONDITION x` for `VARIABLE x` reports undefined;
+/// - `TLCGet("config")` in `SYMMETRY` is refused (exit 255) and `CONSTANT` subst exits 151 as on TLC 1.8.0;
+/// - `TLCGet("distinct")` in `INVARIANT` and `TLCGet("level")` in search roles are refused under `-workers N`.
+#[test]
+fn issue_158_soundness_review_regressions() {
+    // 1. Named ASSUME / AXIOM bypasses (Findings 1 & 7).
+    {
+        let dir = TempDir::new("tla-r1-named-assume-level");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nASSUME Bad == TLCGet(\"level\") < 4\nInit == x = 0\nNext == x < 10 /\\ x' = x + 1\nInv == Bad\n====\n",
+        )
+        .expect("writes spec");
+        fs::write(
+            dir.0.join("M.cfg"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        assert_eq!(mine.exit, 255, "{stdout}");
+        assert!(stdout.contains("TLCGet(\"level\")"), "{stdout}");
+    }
+    {
+        let dir = TempDir::new("tla-r1-named-assume-reg");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCSet(1, 0)\nASSUME Bump == TLCSet(1, TLCGet(1) + 1)\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ Bump /\\ x' = TLCGet(1)\nInv == x < 3\n====\n",
+        )
+        .expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n")
+            .expect("writes cfg");
+        for flags in [&[][..], &["-workers", "4"][..]] {
+            let (mine, stdout) = anabasis_in(&dir.0, "M", flags);
+            assert_eq!(mine.exit, 255, "{flags:?}:\n{stdout}");
+            assert!(
+                stdout.contains("Error: unsupported: a TLC register"),
+                "{stdout}"
+            );
+        }
+    }
+
+    // 2. Call-by-need parity for LET and operator arguments with TLCSet/TLCGet(i):
+    //    both TLC 1.7.4 and TLC 1.8.0 memoize LazyValue within a single evaluation,
+    //    matching everystate's per-state force_cell cache.
+    {
+        type CacheCase<'a> = (&'a str, &'a str, i32, Option<u64>, usize);
+        let cases: &[CacheCase<'_>] = &[
+            (
+                "let_bump_twice",
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCSet(1, 0)\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nInv == LET bump == TLCSet(1, TLCGet(1) + 1) IN bump /\\ bump /\\ TLCGet(1) <= 4\n====\n",
+                0,
+                Some(3),
+                0,
+            ),
+            (
+                "op_arg_bump_twice",
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCSet(1, 0)\nVARIABLE x\nTwice(a) == a /\\ a\nInit == x = 0\nNext == x' = (x + 1) % 3\nInv == Twice(TLCSet(1, TLCGet(1) + 1)) /\\ TLCGet(1) <= 4\n====\n",
+                0,
+                Some(3),
+                0,
+            ),
+            (
+                "let_rereads_mutated_reg",
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCSet(1, 0)\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == LET r == TLCGet(1) IN r = 0 /\\ TLCSet(1, 1) /\\ r = 1\n====\n",
+                12,
+                None,
+                0,
+            ),
+            (
+                "op_arg_rereads_mutated_reg",
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCSet(1, 0)\nVARIABLE x\nCheck(r) == r = 0 /\\ TLCSet(1, 1) /\\ r = 1\nInit == x = 0\nNext == x' = x\nInv == Check(TLCGet(1))\n====\n",
+                12,
+                None,
+                0,
+            ),
+        ];
+        for (name, spec, exit, distinct, trace) in cases {
+            let dir = TempDir::new(&format!("tla-r1-cache-{name}"));
+            fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+            fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n")
+                .expect("writes cfg");
+            ends_in_both_tlcs(&dir.0, "M", &[], *exit, *distinct, *trace);
+        }
+    }
+
+    // 3. Constant-level INVARIANT with TLCSet / lazy TLCGet (Finding 3).
+    {
+        let dir = TempDir::new("tla-r1-const-inv-tlcset");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nInv == TLCSet(1, 42)\nASSUME TLCGet(1) = 42\n====\n",
+        )
+        .expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n")
+            .expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "M", &[], 10, None, 0);
+    }
+    {
+        // Plain spec follows TLC 1.7.4 (exit 151); TLC 1.8.0 spec follows TLC 1.8.0 (exit 12).
+        let dir = TempDir::new("tla-r1-const-inv-lazy-tlcget-174");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nInv == IF FALSE THEN TLCGet(\"distinct\") = 0 ELSE FALSE\n====\n",
+        )
+        .expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n")
+            .expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        let want = Outcome {
+            exit: 151,
+            distinct: None,
+            trace: 0,
+        };
+        assert_eq!(mine, want, "{stdout}");
+        if let Some(tlc) = tlc_checker() {
+            assert_eq!(tlc_in(&tlc, &dir.0, "M", &[]), want);
+        }
+    }
+    {
+        let dir = TempDir::new("tla-r1-const-inv-lazy-tlcget-180");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").mode = \"bfs\"\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nInv == IF FALSE THEN TLCGet(\"distinct\") = 0 ELSE FALSE\n====\n",
+        )
+        .expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n")
+            .expect("writes cfg");
+        ends_in_library_tlc(&dir.0, "M", &[], 12, None, 0);
+    }
+
+    // 4. Priming through operator params, higher-order ops, LAMBDA, and parameterized INSTANCE (Finding 4).
+    let primed_bypasses: &[(&str, &str)] = &[
+        (
+            "value_param",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nPrimeIt(e) == e'\nInit == x = 0\nNext == x < 5 /\\ x' = PrimeIt(TLCGet(\"level\"))\n====\n",
+        ),
+        (
+            "unchanged_param",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nUnchIt(e) == UNCHANGED e\nInit == x = 0\nNext == x < 5 /\\ x' = x + 1 /\\ UnchIt(TLCGet(\"level\"))\n====\n",
+        ),
+        (
+            "higher_order_op",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nL(a) == TLCGet(\"level\") + a\nPrimeCall(F(_)) == F(0)'\nInit == x = 0\nNext == x < 5 /\\ x' = PrimeCall(L)\n====\n",
+        ),
+        (
+            "higher_order_lambda",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nPrimeCall(F(_)) == F(0)'\nInit == x = 0\nNext == x < 5 /\\ x' = PrimeCall(LAMBDA a : TLCGet(\"level\") + a)\n====\n",
+        ),
+        (
+            "apply_priming_lambda",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nApply(F(_), e) == F(e)\nInit == x = 0\nNext == x < 5 /\\ x' = Apply(LAMBDA a : a', TLCGet(\"level\"))\n====\n",
+        ),
+    ];
+    for (name, spec) in primed_bypasses {
+        let dir = TempDir::new(&format!("tla-r1-prime-{name}"));
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(
+            dir.0.join("M.cfg"),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        assert_eq!(mine.exit, 255, "{name}:\n{stdout}");
+        assert!(
+            stdout.contains("Error: unsupported: TLCGet(\"level\")"),
+            "{name}:\n{stdout}"
+        );
+    }
+    {
+        let dir = TempDir::new("tla-r1-prime-param-inst");
+        fs::write(
+            dir.0.join("Sub.tla"),
+            "---- MODULE Sub ----\nCONSTANT P\nOp == P'\n====\n",
+        )
+        .expect("writes Sub");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nI(a) == INSTANCE Sub WITH P <- a\nInit == x = 0\nNext == x < 5 /\\ x' = I(TLCGet(\"level\"))!Op\n====\n",
+        )
+        .expect("writes M");
+        fs::write(
+            dir.0.join("M.cfg"),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        assert_eq!(mine.exit, 255, "{stdout}");
+        assert!(
+            stdout.contains("Error: unsupported: TLCGet(\"level\")"),
+            "{stdout}"
+        );
+    }
+
+    // 5. Multiple POSTCONDITIONs, implied-init, Onfly finite, empty Init, LET INSTANCE, VARIABLE postcond (Findings 5, 9, 11, 13).
+    {
+        type PostRegCase<'a> = (&'a str, &'a str, &'a str, i32, Option<u64>, usize);
+        let cases: &[PostRegCase<'_>] = &[
+            (
+                "multi_false_then_const",
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nP1 == TLCGet(\"distinct\") = 99\nP2 == TRUE\n====\n",
+                "INIT Init\nNEXT Next\nPOSTCONDITIONS P1 P2\n",
+                255,
+                Some(3),
+                0,
+            ),
+            (
+                "implied_init_plus_invalid_post",
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nProp == x > 0\nPost == TRUE\n====\n",
+                "INIT Init\nNEXT Next\nPROPERTY Prop\nPOSTCONDITION Post\n",
+                151,
+                Some(1),
+                0,
+            ),
+            (
+                "onfly_finite_plus_invalid_post",
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nProp == [](x = 1 => [](x < 2))\nPost == TRUE\n====\n",
+                "INIT Init\nNEXT Next\nPROPERTY Prop\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+                12,
+                Some(4),
+                3,
+            ),
+            (
+                "empty_init_valid_post",
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x \\in {}\nNext == x' = x\nPost == TLCGet(\"distinct\") = 0\n====\n",
+                "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+                0,
+                Some(0),
+                0,
+            ),
+            (
+                "empty_init_invalid_post",
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x \\in {}\nNext == x' = x\nPost == TRUE\n====\n",
+                "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+                255,
+                Some(0),
+                0,
+            ),
+            (
+                "post_variable_undefined",
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+                "INIT Init\nNEXT Next\nPOSTCONDITION x\n",
+                255,
+                Some(1),
+                0,
+            ),
+        ];
+        for (name, spec, cfg, exit, distinct, trace) in cases {
+            let dir = TempDir::new(&format!("tla-r1-post-{name}"));
+            fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+            fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+            let (out, _) = ends_in_library_tlc(&dir.0, "M", &[], *exit, *distinct, *trace);
+            if *name == "post_variable_undefined" {
+                assert!(
+                    out.contains("is not defined in the specification."),
+                    "{out}"
+                );
+            }
+        }
+    }
+    {
+        let dir = TempDir::new("tla-r1-post-let-inst");
+        fs::write(
+            dir.0.join("Sub.tla"),
+            "---- MODULE Sub ----\nEXTENDS Naturals, TLC\nOp == IF FALSE THEN TLCGet(\"distinct\") = 0 ELSE TRUE\n====\n",
+        )
+        .expect("writes Sub");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nPost == LET I == INSTANCE Sub IN I!Op\n====\n",
+        )
+        .expect("writes M");
+        fs::write(
+            dir.0.join("M.cfg"),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+        )
+        .expect("writes cfg");
+        ends_in_library_tlc(&dir.0, "M", &[], 0, Some(3), 0);
+    }
+
+    // 6. False uses_tlc_180 triggers (Finding 7): AXIOM, INSTANCE-only ASSUME, LOCAL collision,
+    //    unused LET, and model value named POSTCONDITION must NOT lift plain-spec TLCGet("level") refusal.
+    {
+        type No180Case<'a> = (&'a str, Option<(&'a str, &'a str)>, &'a str, &'a str);
+        let plain_cases: &[No180Case<'_>] = &[
+            (
+                "axiom_config",
+                None,
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\nAXIOM TLCGet(\"config\").mode = \"bfs\"\nVARIABLE x\nInit == x = 0\nNext == x < 10 /\\ x' = x + 1\nInv == TLCGet(\"level\") < 4\n====\n",
+                "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            ),
+            (
+                "inst_only_assume",
+                Some((
+                    "Sub.tla",
+                    "---- MODULE Sub ----\nEXTENDS TLC\nASSUME TLCGet(\"config\").mode = \"bfs\"\nOk == TRUE\n====\n",
+                )),
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nI == INSTANCE Sub\nInit == x = 0 /\\ I!Ok\nNext == x < 10 /\\ x' = x + 1\nInv == TLCGet(\"level\") < 4\n====\n",
+                "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            ),
+            (
+                "local_name_collision",
+                Some((
+                    "Sub.tla",
+                    "---- MODULE Sub ----\nEXTENDS TLC\nLOCAL Helper == TLCGet(\"config\").mode = \"bfs\"\nOk == TRUE\n====\n",
+                )),
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nI == INSTANCE Sub\nHelper == x = 0\nInit == Helper /\\ I!Ok\nNext == x < 10 /\\ x' = x + 1\nInv == TLCGet(\"level\") < 4\n====\n",
+                "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            ),
+            (
+                "unused_let_config",
+                None,
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == LET dead == TLCGet(\"config\").mode IN x = 0\nNext == x < 10 /\\ x' = x + 1\nInv == TLCGet(\"level\") < 4\n====\n",
+                "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            ),
+            (
+                "model_value_postcondition",
+                None,
+                "---- MODULE M ----\nEXTENDS Naturals, TLC\nCONSTANT C\nVARIABLE x\nInit == x = 0\nNext == x < 10 /\\ x' = x + 1\nInv == TLCGet(\"level\") < 4 /\\ C = C\n====\n",
+                "CONSTANT C = { POSTCONDITION }\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            ),
+        ];
+        for (name, extra, spec, cfg) in plain_cases {
+            let dir = TempDir::new(&format!("tla-r1-no180-{name}"));
+            if let Some((f, c)) = extra {
+                fs::write(dir.0.join(f), c).expect("writes helper module");
+            }
+            fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+            fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+            let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+            assert_eq!(mine.exit, 255, "{name}:\n{stdout}");
+            assert!(
+                stdout.contains("Error: unsupported: TLCGet(\"level\")"),
+                "{name}:\n{stdout}"
+            );
+        }
+    }
+
+    // 7. Multi-worker refusals for TLCGet("distinct") in INVARIANT and TLCGet("level") in search roles (Finding 8).
+    {
+        let dir = TempDir::new("tla-r1-multiworker-distinct-inv");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == (x < 5 /\\ x' = x + 1 /\\ y' = y) \\/ (y < 5 /\\ y' = y + 1 /\\ x' = x)\nInv == TLCGet(\"distinct\") < 10\n====\n",
+        )
+        .expect("writes spec");
+        fs::write(
+            dir.0.join("M.cfg"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &["-workers", "4"]);
+        assert_eq!(mine.exit, 255, "{stdout}");
+        assert!(
+            stdout.contains("Error: unsupported: TLCGet(\"distinct\")")
+                && stdout.contains("with -workers 4"),
+            "{stdout}"
+        );
+    }
+    {
+        let dir = TempDir::new("tla-r1-multiworker-level-search");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nASSUME TLCGet(\"config\").mode = \"bfs\"\nVARIABLE x\nInit == x = 0\nNext == x < 10 /\\ x' = x + 1\nC == TLCGet(\"level\") < 5\n====\n",
+        )
+        .expect("writes spec");
+        fs::write(
+            dir.0.join("M.cfg"),
+            "INIT Init\nNEXT Next\nCONSTRAINT C\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &["-workers", "4"]);
+        assert_eq!(mine.exit, 255, "{stdout}");
+        assert!(
+            stdout.contains("Error: unsupported: TLCGet(\"level\")")
+                && stdout.contains("with -workers 4"),
+            "{stdout}"
+        );
+    }
+
+    // 8. TLCGet("config") in SYMMETRY (refused, exit 255) and CONSTANT subst (exit 151 matching TLC 1.8.0) (Finding 10).
+    {
+        let dir = TempDir::new("tla-r1-config-symmetry");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nCONSTANT S\nVARIABLE x\nSym == IF TLCGet(\"config\").mode = \"bfs\" THEN Permutations(S) ELSE {}\nInit == x \\in S\nNext == x' = x\n====\n",
+        )
+        .expect("writes spec");
+        fs::write(
+            dir.0.join("M.cfg"),
+            "CONSTANT S = {a, b}\nSYMMETRY Sym\nINIT Init\nNEXT Next\n",
+        )
+        .expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        assert_eq!(mine.exit, 255, "{stdout}");
+        assert!(
+            stdout.contains("Error: unsupported: TLCGet(\"config\")"),
+            "{stdout}"
+        );
+    }
+    {
+        let dir = TempDir::new("tla-r1-config-const-subst");
+        fs::write(
+            dir.0.join("M.tla"),
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nCONSTANT Mode\nGetMode == TLCGet(\"config\").mode\nVARIABLE x\nInit == x = Mode\nNext == x' = x\n====\n",
+        )
+        .expect("writes spec");
+        fs::write(
+            dir.0.join("M.cfg"),
+            "CONSTANT Mode <- GetMode\nINIT Init\nNEXT Next\n",
+        )
+        .expect("writes cfg");
+        ends_in_library_tlc(&dir.0, "M", &[], 151, None, 0);
+    }
+}
+
+/// Regression tests for Soundness Review Round 2 (#158):
+/// - implicit `INSTANCE` substitutions binding `LET` or non-root `LOCAL` definitions;
+/// - `!` subexpression selectors (`Box!Bad`, `Box!lab` on `LET`);
+/// - formal parameter shadowing a standard non-priming op (`Max`) or later definition (`F`);
+/// - dead `INSTANCE ... WITH` / `INSTANCE`-only module defs not flipping `uses_tlc_180`;
+/// - `.cfg` `CONSTANT C <- Op` with `TLCSet` / `TLCGet("level")`;
+/// - read-only `TLCGet(i)` in `SYMMETRY`.
+#[test]
+fn issue_158_soundness_review_r2_regressions() {
+    type RefusalCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, &'a str, &'a str);
+    let cases: &[RefusalCase<'_>] = &[
+        // R2-1(a): LET + implicit LetDef::Inst
+        (
+            "implicit_inst_let",
+            &[(
+                "Sub.tla",
+                "---- MODULE Sub ----\nCONSTANT P\nOp == P\n====\n",
+            )],
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 10 /\\ x' = x + 1\nInv == LET P == TLCGet(\"level\") < 4\n           S == INSTANCE Sub\n       IN S!Op\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "Error: unsupported: TLCGet(\"level\")",
+        ),
+        // R2-1(b): non-root LOCAL + implicit Unit::Instance
+        (
+            "implicit_inst_local",
+            &[
+                (
+                    "Sub.tla",
+                    "---- MODULE Sub ----\nCONSTANT P\nOp == P\n====\n",
+                ),
+                (
+                    "Helper.tla",
+                    "---- MODULE Helper ----\nEXTENDS TLC\nLOCAL P == TLCGet(\"level\") < 4\nS == INSTANCE Sub\nCheck == S!Op\n====\n",
+                ),
+            ],
+            "---- MODULE M ----\nEXTENDS Naturals, Helper\nVARIABLE x\nInit == x = 0\nNext == x < 10 /\\ x' = x + 1\nInv == Check\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "Error: unsupported: TLCGet(\"level\")",
+        ),
+        // R2-2(a): Box!Bad selecting LET def via `!`
+        (
+            "selector_let_def",
+            &[],
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nBox == LET Bad == TLCGet(\"level\") < 4 IN TRUE\nInit == x = 0\nNext == x < 10 /\\ x' = x + 1\nInv == Box!Bad\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "Error: unsupported: TLCGet(\"level\")",
+        ),
+        // R2-2(b): Box!lab on LET definition
+        (
+            "selector_let_label",
+            &[],
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 10 /\\ x' = x + 1\nInv == LET Box == lab:: (TLCGet(\"level\") < 4) IN Box!lab\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "Error: unsupported: TLCGet(\"level\")",
+        ),
+        // R2-3(a): formal param shadowing is_std_non_priming_op (`Max`)
+        (
+            "param_shadows_std_op",
+            &[],
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nApply(Max(_), e) == Max(e)\nPrimeIt(z) == z'\nInit == x = 0\nNext == x < 5 /\\ x' = Apply(PrimeIt, TLCGet(\"level\"))\nInv == x # 1\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "Error: unsupported: TLCGet(\"level\")",
+        ),
+        // R2-3(b): formal param shadowing later user def (`F`)
+        (
+            "param_shadows_user_def",
+            &[],
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nApply(F(_), e) == F(e)\nF(y) == y\nPrimeIt(z) == z'\nInit == x = 0\nNext == x < 5 /\\ x' = Apply(PrimeIt, TLCGet(\"level\"))\nInv == x # 1\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "Error: unsupported: TLCGet(\"level\")",
+        ),
+        // R2-4(a): dead INSTANCE ... WITH P <- TLCGet("config").mode colliding with live P
+        (
+            "dead_inst_with_collision",
+            &[(
+                "Sub.tla",
+                "---- MODULE Sub ----\nCONSTANT P\nOp == P\n====\n",
+            )],
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nDead == INSTANCE Sub WITH P <- TLCGet(\"config\").mode\nP == x = 0\nInit == P\nNext == x < 10 /\\ x' = x + 1\nInv == TLCGet(\"level\") < 4\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "Error: unsupported: TLCGet(\"level\")",
+        ),
+        // R2-4(b): dead Sub!Op in INSTANCE-only module colliding with live Op in root
+        (
+            "dead_inst_mod_op_collision",
+            &[(
+                "Sub.tla",
+                "---- MODULE Sub ----\nEXTENDS TLC\nOk == TRUE\nOp == TLCGet(\"config\").mode = \"bfs\"\n====\n",
+            )],
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nS == INSTANCE Sub\nOp == x = 0\nInit == Op /\\ S!Ok\nNext == x < 10 /\\ x' = x + 1\nInv == TLCGet(\"level\") < 4\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "Error: unsupported: TLCGet(\"level\")",
+        ),
+        // R2-5(a): CONSTANT C <- SetIt with TLCSet
+        (
+            "const_subst_tlcset",
+            &[],
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nCONSTANT C\nSetIt == TLCSet(1, 99)\nASSUME TLCSet(1, 0)\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nInv == C /\\ TLCGet(1) = 0\n====\n",
+            "CONSTANT C <- SetIt\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+            "Error: unsupported: a TLC register",
+        ),
+        // R2-5(b): CONSTANT C <- GetLevel with TLCGet("level")
+        (
+            "const_subst_level",
+            &[],
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nCONSTANT C\nGetLevel == TLCGet(\"level\")\nVARIABLE x\nInit == x = C\nNext == x' = x\n====\n",
+            "CONSTANT C <- GetLevel\nINIT Init\nNEXT Next\n",
+            "Error: unsupported: TLCGet(\"level\")",
+        ),
+        // R2-6: read-only TLCGet(i) in SYMMETRY
+        (
+            "readonly_reg_in_symmetry",
+            &[],
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nCONSTANT S\nASSUME TLCSet(1, 1)\nSym == IF TLCGet(1) = 1 THEN Permutations(S) ELSE {}\nVARIABLE x\nInit == x \\in S\nNext == x' = x\n====\n",
+            "CONSTANT S = {a, b}\nSYMMETRY Sym\nINIT Init\nNEXT Next\n",
+            "Error: unsupported: a TLC register",
+        ),
+    ];
+
+    for (name, extras, spec, cfg, needle) in cases {
+        let dir = TempDir::new(&format!("tla-r2-{name}"));
+        for (fname, content) in *extras {
+            fs::write(dir.0.join(fname), content).expect("writes helper module");
+        }
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        assert_eq!(mine.exit, 255, "{name}:\n{stdout}");
+        assert!(stdout.contains(needle), "{name}:\n{stdout}");
     }
 }
