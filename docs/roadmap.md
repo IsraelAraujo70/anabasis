@@ -117,7 +117,12 @@ its own model checker.
   nothing was checked (no model with a `status` enum field, and no promise in
   `anabasis.promises.ts`) and keeps exit 0; JSON and SARIF formats are
   unchanged.
-- Small items for new contributors: [#49][#49], [#51][#51], [#52][#52].
+- Onboarding and configuration diagnostics ([#49][#49], [#51][#51], [#52][#52]),
+  done in the PR that closes them: `anabasis init` refuses a directory without
+  `prisma/schema.prisma` before writing anything, writes a starter commented
+  `anabasis.toml` listing each model's `status` enum when absent (and the
+  quickstart uncomments it), and `anabasis.toml` entity errors list models with
+  a `status` enum and suggest a close match.
 
 ## Cleanup before Stryker
 

@@ -70,10 +70,11 @@ cd anabasis
 cargo install --path crates/anabasis --locked
 ```
 
-**2. Initialize the project.** `init` writes `anabasis.d.ts` and a starter
-`anabasis.promises.ts` (add both to your `tsconfig` `include`; the sample
-already has them), and `anabasis.trace.ts`, which you can ignore until you
-want [trace conformance](#usage). It never touches your code.
+**2. Initialize the project.** `init` writes a starter `anabasis.toml`
+listing each model's statuses (all commented out), `anabasis.d.ts` and a
+starter `anabasis.promises.ts` (add both to your `tsconfig` `include`; the
+sample already has them), and `anabasis.trace.ts`, which you can ignore until
+you want [trace conformance](#usage). It never touches your code.
 
 <!-- quickstart: run -->
 ```sh
@@ -81,15 +82,21 @@ anabasis init examples/quickstart
 ```
 
 **3. Say which statuses are final.** The schema cannot tell anabasis that
-a paid or voided invoice must stay that way; `anabasis.toml` does. On your
-project, name each model with a `status` enum and its terminal statuses.
+a paid or voided invoice must stay that way; `anabasis.toml` does.
+Uncomment the statuses that are final in the `anabasis.toml` that `init`
+wrote:
 
-<!-- quickstart: run -->
-```sh
-cat > examples/quickstart/anabasis.toml <<'EOF'
-[entities.Invoice]
-terminal = ["PAID", "VOID"]
-EOF
+<!-- quickstart: patch examples/quickstart -->
+```diff
+--- a/anabasis.toml
++++ b/anabasis.toml
+@@ -1,4 +1,4 @@
+ # Which statuses are final: once there, a row never leaves them.
+ # Uncomment and keep the terminal ones.
+-# [entities.Invoice]
+-# terminal = ["DRAFT", "ISSUED", "PAID", "VOID"]
++[entities.Invoice]
++terminal = ["PAID", "VOID"]
 ```
 
 **4. Check.** anabasis extracts every entry point that touches the invoice
@@ -231,7 +238,7 @@ jobs:
 ## Usage
 
 ```sh
-anabasis init path/to/project                       # anabasis.d.ts, anabasis.trace.ts and a starter anabasis.promises.ts
+anabasis init path/to/project                       # anabasis.d.ts, anabasis.trace.ts, and starter anabasis.promises.ts and anabasis.toml
 anabasis check path/to/project                      # every promise, with counterexamples
 anabasis check path/to/project --format json        # the same, every counterexample included
 anabasis check path/to/project --format sarif       # SARIF 2.1.0, for GitHub code scanning
