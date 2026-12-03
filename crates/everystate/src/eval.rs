@@ -487,6 +487,10 @@ const NO_CDOT: &str = "The current version of TLC does not support action compos
 pub fn ev() -> &'static Evaluator {
     EV.with(|e| e.get()).expect("evaluator not initialised")
 }
+// anabasis: clear the thread-local evaluator before the per-run arena frees it
+pub(crate) fn clear_ev() {
+    EV.with(|e| e.set(None));
+}
 
 enum Looked {
     Val(Value),
@@ -577,7 +581,8 @@ fn undefined_ident<T>(name: Name) -> R<T> {
 
 impl Evaluator {
     pub fn create() -> &'static Evaluator {
-        let e: &'static Evaluator = Box::leak(Box::new(Evaluator {
+        // anabasis: allocate in the per-run arena so in-process runs free the evaluator
+        let e: &'static Evaluator = crate::arena::leak(Evaluator {
             nvars: Cell::new(0),
             var_names: RefCell::new(vec![]),
             cur: RefCell::new(StateData::blank(0)),
@@ -606,7 +611,7 @@ impl Evaluator {
             at: name("@"),
             lambda: name("LAMBDA"),
             enabled_mark: name("\u{0}enabled"),
-        }));
+        });
         EV.with(|c| c.set(Some(e)));
         e
     }

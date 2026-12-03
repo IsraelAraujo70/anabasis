@@ -626,6 +626,18 @@ struct Comp {
     /// the one a structural node of `act_inner1` leaves for `act_inner0` to pass on
     skel: Option<Skel>,
     skel_out: Option<Skel>,
+    // anabasis: LET scopes whose compile-time `ce` cache was filled; cleared on drop to break Rc<Sc> -> CE -> Rc<Sc> cycles
+    let_caches: Vec<Rc<Sc>>,
+}
+// anabasis: break compile-time Rc<Sc> -> ce -> CE -> Rc<Sc> cycles once compilation finishes
+impl Drop for Comp {
+    fn drop(&mut self) {
+        for sc in &self.let_caches {
+            if let ScK::Let { ce, .. } = &sc.k {
+                *ce.borrow_mut() = None;
+            }
+        }
+    }
 }
 pub struct UnitStat {
     loc: Loc4,
@@ -894,7 +906,8 @@ fn var_of(n: N) -> Option<usize> {
 
 impl Comp {
     fn new(cache: bool, plan_id: u32) -> Comp {
-        Comp { nslots: 0, stack: vec![], budget: 20_000, unstable: false, shape: None, shape_ok: false, dshape: None, dshape_ok: false, cache, top: false, descend: false, cache_slots: vec![], top_slots: vec![], units: 0, unit_stats: vec![], plan_id, skel: None, skel_out: None }
+        // anabasis: initialise `let_caches`
+        Comp { nslots: 0, stack: vec![], budget: 20_000, unstable: false, shape: None, shape_ok: false, dshape: None, dshape_ok: false, cache, top: false, descend: false, cache_slots: vec![], top_slots: vec![], units: 0, unit_stats: vec![], plan_id, skel: None, skel_out: None, let_caches: vec![] }
     }
     /// The compiled bounds of a quantifier and the scope of its body. None when a bound has no set.
     fn bounds(&mut self, bounds: &'static [Bound], sc: &Rc<Sc>) -> Option<(Bnds, Rc<Sc>)> {
@@ -1012,6 +1025,8 @@ impl Comp {
                 self.unstable |= was;
                 self.stack.pop();
                 *ce.borrow_mut() = Some((Rc::new(body), stable));
+                // anabasis: clear after compilation so fallback closures capturing `head` do not form an Rc cycle
+                self.let_caches.push(def_sc.clone());
             }
             let (c, stable) = ce.borrow().as_ref().unwrap().clone();
             if !stable {
