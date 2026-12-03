@@ -117,6 +117,10 @@ pub enum Value<'a> {
     /// The after-commit queue of the ambient transaction with this id:
     /// `push` queues a hook.
     AfterCommit(u32),
+    /// An escaped or mutated object/array whose exact properties are unknown.
+    /// Behaves like `Unknown` until a DB-reaching value is written into it,
+    /// after which it behaves like `Reaching` across all aliases (#73).
+    Mutable(u32),
 }
 
 /// `now·clock + stamp·(a time field of a read) + k` milliseconds. `Date`
@@ -438,6 +442,7 @@ impl<'a> Value<'a> {
             (Value::DecimalCtor, Value::DecimalCtor) => true,
             (Value::Decimal(a), Value::Decimal(b)) => a.same(b),
             (Value::Number(a), Value::Number(b)) => a == b,
+            (Value::Mutable(a), Value::Mutable(b)) => a == b,
             _ => false,
         }
     }

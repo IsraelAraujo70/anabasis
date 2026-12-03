@@ -86,6 +86,12 @@ fn callbacks_unrecognized_fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unrecognized-callbacks")
 }
 
+/// Dynamic-property, `Object.assign(this, ...)`, `Object.defineProperty`,
+/// `Reflect.set`, and subclass field taint scenarios (#73).
+fn delegates_unrecognized_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unrecognized-delegates")
+}
+
 /// `(file, line)` of every marker in the fixture's sources.
 fn markers(root: &Path) -> BTreeMap<(String, u32), Expect> {
     let mut out = BTreeMap::new();
@@ -177,7 +183,7 @@ fn any_value_ops(ops: &[Op], out: &mut BTreeSet<(String, u32)>) {
 
 #[test]
 fn every_pattern_the_extractor_does_not_understand_is_reported() {
-    check_uncovered(&fixture(), 40);
+    check_uncovered(&fixture(), 98);
     check_uncovered(&memory_fixture(), 5);
     check_uncovered(&narrowing_fixture(), 13);
     check_uncovered(&values_fixture(), 9);
@@ -186,6 +192,86 @@ fn every_pattern_the_extractor_does_not_understand_is_reported() {
     check_uncovered(&di_budget_fixture(), 6);
     check_uncovered(&di_dynamic_fixture(), 2);
     check_uncovered(&callbacks_unrecognized_fixture(), 9);
+    check_uncovered(&delegates_unrecognized_fixture(), 18);
+}
+
+/// Issue #73: every entry point in `DelegateClosureController` that performs a
+/// write through a stored delegate or a transaction-escaping closure must emit
+/// a `havoc` operation (never an empty process body).
+#[test]
+fn delegate_in_object_property_and_tx_closure_emit_havoc() {
+    let ir = anabasis::extract(&fixture()).unwrap_or_else(|e| panic!("{e:?}"));
+    let expected = [
+        "DelegateClosureController.boxDirect",
+        "DelegateClosureController.boxAmbient",
+        "DelegateClosureController.arrDirect",
+        "DelegateClosureController.fieldDirect",
+        "DelegateClosureController.outerLetTx",
+        "DelegateClosureController.boxAlias",
+        "DelegateClosureController.boxHelper",
+        "DelegateClosureController.boxLogical",
+        "DelegateClosureController.boxDestructure",
+        "DelegateClosureController.boxForOf",
+        "DelegateClosureController.boxSpread",
+        "DelegateClosureController.crossFieldRead",
+        "DelegateClosureController.sharedBoxRead",
+        "DelegateClosureController.preCapturedLet",
+        "DelegateClosureController.closureDirect",
+        "DelegateClosureController.closureAmbient",
+        "DelegateClosureController.closureOuterLetDirect",
+        "DelegateClosureController.closureOuterLetAmbient",
+        "DelegateClosureController.closureBoxDirect",
+        "DelegateClosureController.closureTxDirect",
+        "DelegateClosureController.boxAfterRollback",
+        "DelegateClosureController.hookBeforeBoxWrite",
+        "DelegateClosureController.nullProtoAlias",
+        "DelegateClosureController.mergedSharedBoxRead",
+        "DelegateClosureController.arrayDestructuredBox",
+        "DelegateClosureController.forOfSharedBoxRead",
+        "DelegateClosureController.holderClosure",
+        "DelegateClosureController.voidStashBox",
+        "DelegateClosureController.ctorHolder",
+        "DelegateClosureController.computedDestructure",
+        "DelegateClosureController.numericAndDynamicMember",
+        "DelegateClosureController.importedBoxRead",
+        "DelegateClosureController.objectAssignBox",
+        "DelegateClosureController.overwrittenReaderRun",
+        "DelegateClosureController.logicalLhsReturn",
+        "DelegateClosureController.accessorWrites",
+        "DelegateClosureController.fieldBoxRead",
+        "DelegateClosureController.mapRead",
+        "DelegateClosureController.wrapRead",
+        "DelegateClosureController.tryFinallyBox",
+        "DelegateClosureController.tryAndWhileSetter",
+        "DelegateClosureController.getterVariants",
+        "DelegateClosureController.newVariants",
+        "DelegateClosureController.spreadAndComputedMutable",
+        "DelegateClosureController.coalesceInst",
+    ];
+    for id in expected {
+        let process = ir
+            .processes
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap_or_else(|| panic!("missing process {id}"));
+        let mut ops = BTreeSet::new();
+        any_status_ops(&process.body, &mut ops);
+        assert!(
+            !ops.is_empty(),
+            "process {id} vanished silently (no havoc/any-status op in body): {:#?}",
+            process.body
+        );
+    }
+    // Factory-returned object method reading `this.d` must extract its real write (#73 R2 #6b).
+    let factory_proc = ir
+        .processes
+        .iter()
+        .find(|p| p.id == "DelegateClosureController.factoryObjMethod")
+        .expect("missing DelegateClosureController.factoryObjMethod");
+    assert!(
+        !factory_proc.body.is_empty(),
+        "factoryObjMethod vanished silently"
+    );
 }
 
 fn check_uncovered(root: &Path, at_least: usize) {

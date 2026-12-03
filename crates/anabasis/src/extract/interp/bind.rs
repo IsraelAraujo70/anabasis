@@ -1,16 +1,20 @@
 //! Pattern destructuring, local bindings, mutation and dirtiness tracking.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
-use oxc_ast::ast::{BindingPattern, Expression, Function};
+use oxc_ast::ast::{
+    Argument, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty,
+    BindingPattern, Expression, Function, IdentifierReference, SimpleAssignmentTarget,
+};
 use oxc_semantic::SymbolId;
 use oxc_span::{GetSpan, Span};
 
 use super::super::Extractor;
 use super::super::ops::{self, ICond, IOp, Name};
-use super::super::value::{Func, FuncKind, Obj, Value};
+use super::super::value::{ClassRef, Func, FuncKind, Obj, Value};
 use super::call::callee_set;
-use super::key_name;
+use super::{key_name, strip_parens};
 use crate::project::FileId;
 
 impl<'p, 'a> Extractor<'p, 'a> {
@@ -29,10 +33,40 @@ impl<'p, 'a> Extractor<'p, 'a> {
             BindingPattern::ObjectPattern(p) => {
                 self.missing_may_throw(&value, p.span);
                 for prop in &p.properties {
-                    let sub = match key_name(&prop.key) {
-                        Some(key) => self.member(&value, &key),
-                        None => Value::Unknown,
+                    let (key_str, sub) = match key_name(&prop.key) {
+                        Some(key) => {
+                            let v = self.member(&value, &key);
+                            (Some(key), v)
+                        }
+                        None => {
+                            let key_val = prop
+                                .key
+                                .as_expression()
+                                .map_or(Value::Unknown, |e| self.eval(e));
+                            match key_val {
+                                Value::Str(k) => {
+                                    let v = self.member(&value, &k);
+                                    (Some(k), v)
+                                }
+                                Value::Num(n) if n.is_finite() => {
+                                    let k = js_num_key(n);
+                                    let v = self.member(&value, &k);
+                                    (Some(k), v)
+                                }
+                                _ => {
+                                    let v = match &value {
+                                        Value::Mutable(id) => self.mutable_member(*id, None),
+                                        other if self.value_reaches_db(other) => {
+                                            Value::Reaching(Rc::new(vec![other.clone()]))
+                                        }
+                                        _ => Value::Unknown,
+                                    };
+                                    (None, v)
+                                }
+                            }
+                        }
                     };
+                    self.maybe_getter_havoc(&value, key_str.as_deref(), &sub, prop.span);
                     self.bind_pattern(&prop.value, sub);
                 }
                 if let Some(rest) = &p.rest {
@@ -44,16 +78,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         .map(|prop| key_name(&prop.key))
                         .collect();
                     let rest_value = match (&value, taken) {
-                        (Value::Undefined | Value::Null, _) | (_, None) => Value::Unknown,
+                        (Value::Undefined | Value::Null, _) => Value::Unknown,
                         (Value::Object(o), Some(taken)) => {
                             Value::Object(Rc::new(o.without(&taken)))
                         }
+                        (_, _) if self.value_reaches_db(&value) => {
+                            Value::Reaching(Rc::new(vec![value.clone()]))
+                        }
+                        (Value::Mutable(id), _) => Value::Mutable(*id),
                         (_, Some(taken)) => Value::Object(Rc::new(Obj {
                             opaque: true,
                             absent: taken,
                             ..Obj::default()
                         })),
+                        (_, None) => Value::Unknown,
                     };
+                    self.maybe_getter_havoc(&value, None, &rest_value, rest.span);
                     self.bind_pattern(&rest.argument, rest_value);
                 }
             }
@@ -63,13 +103,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     let sub = match &value {
                         Value::Array(items) => items.get(i).cloned().unwrap_or(Value::Undefined),
                         reaching @ Value::Reaching(_) => reaching.clone(),
+                        Value::Mutable(id) => self.mutable_member(*id, Some(&i.to_string())),
                         Value::OneOf(alts) => self.unsure(alts),
+                        other if self.value_reaches_db(other) => {
+                            Value::Reaching(Rc::new(vec![other.clone()]))
+                        }
                         _ => Value::Unknown,
                     };
                     self.bind_pattern(element, sub);
                 }
                 if let Some(rest) = &p.rest {
-                    self.bind_pattern(&rest.argument, Value::Unknown);
+                    let rest_val = match &value {
+                        Value::Array(items) => {
+                            let tail: Vec<_> =
+                                items.iter().skip(p.elements.len()).cloned().collect();
+                            Value::Array(Rc::new(tail))
+                        }
+                        Value::Mutable(id) => self.mutable_member(*id, None),
+                        other if self.value_reaches_db(other) => {
+                            Value::Reaching(Rc::new(vec![other.clone()]))
+                        }
+                        _ => Value::Unknown,
+                    };
+                    self.bind_pattern(&rest.argument, rest_val);
                 }
             }
             BindingPattern::AssignmentPattern(p) => {
@@ -97,7 +153,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
             | Value::Array(_)
             | Value::Object(_)
             | Value::Func(_)
-            | Value::Instance(_)
             | Value::Class(_)
             | Value::Enum(_)
             | Value::Db(_)
@@ -110,6 +165,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             | Value::Cond(_)
             | Value::Sql(_)
             | Value::Namespace => value,
+            Value::Instance(ref i) if i.fields.is_some() || i.container => value,
             // Maybe `undefined`: the default may run, and what it runs may not.
             maybe => {
                 let mut taken = Value::Unknown;
@@ -146,7 +202,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                     }
                     other if self.value_reaches_db(&taken) => self.merge(taken, other),
-                    other => other,
+                    other => self.merge_mutables(&taken, &other).unwrap_or(other),
                 }
             }
         }
@@ -197,7 +253,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             _ => false,
         };
         if unstable {
-            return self.reaching_or_unknown(value);
+            if self.value_reaches_db(&value) {
+                return Value::Reaching(Rc::new(vec![value]));
+            }
+            let id = self.fresh_mutable(file, symbol);
+            self.link_nested_mutables(id, &value);
+            return Value::Mutable(id);
         }
         match &value {
             Value::Name(_) | Value::Row(_) if self.written_through(file, symbol) => {
@@ -206,6 +267,1134 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
             _ => value,
         }
+    }
+    fn fresh_mutable(&mut self, file: FileId, symbol: SymbolId) -> u32 {
+        let id = self.fresh_id();
+        let scoping = self.p.files[file].semantic.scoping();
+        if scoping.symbol_scope_id(symbol) == scoping.root_scope_id() {
+            self.mutable_globals
+                .entry(id)
+                .or_default()
+                .push((file, symbol));
+        }
+        id
+    }
+    fn link_mutable_pair(&mut self, a: u32, b: u32) {
+        if a == b {
+            return;
+        }
+        self.process_db
+            .container_links
+            .entry(a)
+            .or_default()
+            .push(b);
+        self.process_db
+            .container_links
+            .entry(b)
+            .or_default()
+            .push(a);
+    }
+    fn link_nested_mutables(&mut self, parent: u32, value: &Value<'a>) {
+        let mut children = Vec::new();
+        let mut visited_funcs = HashSet::new();
+        collect_mutable_ids(value, &mut children, &mut visited_funcs);
+        for child in children {
+            self.link_mutable_pair(parent, child);
+        }
+    }
+    /// Preserves untainted `Value::Mutable` identities across merges/conditionals
+    /// so mutating the merged value still taints every origin container (#73 R1 #1).
+    pub(super) fn merge_mutables(&mut self, a: &Value<'a>, b: &Value<'a>) -> Option<Value<'a>> {
+        self.merge_mutables_slice(std::slice::from_ref(a), std::slice::from_ref(b))
+    }
+    /// Same as [`Self::merge_mutables`] over two slices of values (#73 R2 #9b).
+    pub(super) fn merge_mutables_slice(
+        &mut self,
+        a: &[Value<'a>],
+        b: &[Value<'a>],
+    ) -> Option<Value<'a>> {
+        let mut ids = Vec::new();
+        let mut visited_funcs = HashSet::new();
+        for v in a.iter().chain(b.iter()) {
+            collect_mutable_ids(v, &mut ids, &mut visited_funcs);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        match ids.as_slice() {
+            [] => None,
+            [single] => Some(Value::Mutable(*single)),
+            many => {
+                let merged = self.fresh_id();
+                for &child in many {
+                    self.link_mutable_pair(merged, child);
+                }
+                Some(Value::Mutable(merged))
+            }
+        }
+    }
+    /// Marks `id` (and every linked nested container) as holding database access.
+    pub(crate) fn taint_mutable(&mut self, id: u32, rhs: &Value<'a>) {
+        let mut stack = vec![id];
+        let mut visited = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            self.process_db
+                .container_sites
+                .entry(cur)
+                .or_default()
+                .push(rhs.clone());
+            self.process_db.containers.insert(cur);
+            if let Some(globals) = self.mutable_globals.get(&cur).cloned() {
+                for (file, sym) in globals {
+                    self.shared_db.globals.insert((file, sym));
+                }
+            }
+            if let Some(fields) = self.process_db.mutable_fields.get(&cur).cloned() {
+                for (ckey, field, is_static) in fields {
+                    match (field, is_static) {
+                        (Some(k), false) => {
+                            self.shared_db.fields.insert((ckey, k));
+                        }
+                        (None, false) => {
+                            self.shared_db.any_field.insert(ckey);
+                        }
+                        (Some(k), true) => {
+                            self.shared_db.static_fields.insert((ckey, k));
+                        }
+                        (None, true) => {
+                            self.shared_db.any_static_field.insert(ckey);
+                        }
+                    }
+                }
+            }
+            if let Some(props) = self.process_db.mutable_props.get(&cur).cloned() {
+                for prop in props {
+                    match prop {
+                        Some(k) => {
+                            self.process_db.written_props.insert(k.clone());
+                            self.shared_db.props.insert(k);
+                        }
+                        None => {
+                            self.process_db.written_any_prop = true;
+                            self.shared_db.any_prop = true;
+                        }
+                    }
+                }
+            }
+            if let Some(neighbors) = self.process_db.container_links.get(&cur).cloned() {
+                stack.extend(neighbors);
+            }
+        }
+    }
+    /// Taints any `Value::Mutable` embedded inside `v` (used when an unknown
+    /// call like `Object.assign(box, { d })` or `arr.push(d)` receives DB access).
+    pub(crate) fn taint_mutables_in(&mut self, v: &Value<'a>, rhs: &Value<'a>) {
+        let mut ids = Vec::new();
+        let mut visited_funcs = HashSet::new();
+        collect_mutable_ids(v, &mut ids, &mut visited_funcs);
+        for id in ids {
+            self.taint_mutable(id, rhs);
+        }
+    }
+    /// Propagates DB taint from an unknown call (`Object.assign`,
+    /// `Object.defineProperty`, `Reflect.set`, `map.set`, `arr.push`, or an
+    /// external mutator) into any target container, class instance, or unknown
+    /// object passed alongside DB-reaching arguments (#73 R1 #9, R2 #2).
+    pub(super) fn taint_unknown_call_targets(
+        &mut self,
+        member: Option<(&'a Expression<'a>, &str)>,
+        arg_nodes: &'a [Argument<'a>],
+        args: &[Value<'a>],
+        receiver: Option<&Value<'a>>,
+        db_arg: &Value<'a>,
+        span: Span,
+    ) {
+        for arg in args {
+            self.taint_mutables_in(arg, db_arg);
+        }
+        if let Some(recv) = receiver {
+            self.taint_mutables_in(recv, db_arg);
+        }
+        let is_builtin = |obj_expr: &'a Expression<'a>, name: &str| {
+            self.is_global(obj_expr, name)
+                || strip_parens(obj_expr)
+                    .as_member_expression()
+                    .and_then(|m| m.static_property_name())
+                    .and_then(|n| n.as_str())
+                    == Some(name)
+        };
+        let is_object_call = member.is_some_and(|(o, _)| is_builtin(o, "Object"));
+        let is_reflect_call = member.is_some_and(|(o, _)| is_builtin(o, "Reflect"));
+        let prop = member.map(|(_, p)| p);
+        match prop {
+            Some("assign") if is_object_call && args.len() >= 2 => {
+                let mut named_keys: Vec<String> = Vec::new();
+                let mut dynamic_source = false;
+                for src in &args[1..] {
+                    if !self.value_reaches_db(src) {
+                        continue;
+                    }
+                    match src {
+                        Value::Object(o) if !o.opaque => {
+                            let props = o.props.clone();
+                            for (k, v) in props {
+                                if self.value_reaches_db(&v) {
+                                    named_keys.push(k);
+                                }
+                            }
+                        }
+                        _ => {
+                            dynamic_source = true;
+                        }
+                    }
+                }
+                if dynamic_source || !named_keys.is_empty() {
+                    let keys = (!dynamic_source).then_some(named_keys.as_slice());
+                    self.taint_target_object(&args[0], keys);
+                    if let Some(target_expr) = arg_nodes.first().and_then(Argument::as_expression) {
+                        self.taint_expr_target(target_expr, &args[0], db_arg, span);
+                    }
+                }
+            }
+            Some("defineProperty") if (is_object_call || is_reflect_call) && args.len() >= 2 => {
+                let key = match &args[1] {
+                    Value::Str(s) => Some(s.clone()),
+                    Value::Num(n) if n.is_finite() => Some(js_num_key(*n)),
+                    _ => None,
+                };
+                let keys_arr;
+                let keys = match key {
+                    Some(k) => {
+                        keys_arr = [k];
+                        Some(keys_arr.as_slice())
+                    }
+                    None => None,
+                };
+                self.taint_target_object(&args[0], keys);
+                if let Some(target_expr) = arg_nodes.first().and_then(Argument::as_expression) {
+                    self.taint_expr_target(target_expr, &args[0], db_arg, span);
+                }
+            }
+            Some("set") if is_reflect_call && args.len() >= 2 => {
+                let key = match &args[1] {
+                    Value::Str(s) => Some(s.clone()),
+                    Value::Num(n) if n.is_finite() => Some(js_num_key(*n)),
+                    _ => None,
+                };
+                let keys_arr;
+                let keys = match key {
+                    Some(k) => {
+                        keys_arr = [k];
+                        Some(keys_arr.as_slice())
+                    }
+                    None => None,
+                };
+                self.taint_target_object(&args[0], keys);
+                if let Some(target_expr) = arg_nodes.first().and_then(Argument::as_expression) {
+                    self.taint_expr_target(target_expr, &args[0], db_arg, span);
+                }
+                if let Some(recv_arg) = args.get(3) {
+                    self.taint_target_object(recv_arg, keys);
+                }
+            }
+            Some("defineProperties" | "setPrototypeOf")
+                if (is_object_call || is_reflect_call) && !args.is_empty() =>
+            {
+                self.taint_target_object(&args[0], None);
+                if let Some(target_expr) = arg_nodes.first().and_then(Argument::as_expression) {
+                    self.taint_expr_target(target_expr, &args[0], db_arg, span);
+                }
+            }
+            _ => {
+                // Collection mutator on a receiver (`registry.set('order', d)`,
+                // `this.map.set(...)`, `set.add(d)`, `list.push(d)`): taint the
+                // receiver binding or `this.<field>` (#73 R2 #2a). Avoid tainting
+                // framework routers (`router.post`, `app.use`) whose subsequent
+                // unrelated calls (`app.listen`) do not read stored delegates.
+                if let Some((obj_expr, method)) = member
+                    && matches!(
+                        method,
+                        "set" | "add" | "push" | "unshift" | "splice" | "fill" | "copyWithin"
+                    )
+                    && let Some(recv) = receiver
+                    && !matches!(recv, Value::Instance(_) | Value::Class(_))
+                {
+                    self.taint_expr_target(obj_expr, recv, db_arg, span);
+                }
+                // Unknown function or aliased writer (`assign(this, { hidden: d })`,
+                // `stash(globalMap, d)`): taint passed instances, classes, and
+                // non-DB container bindings (#73 R2 #2b).
+                for (i, arg) in args.iter().enumerate() {
+                    if matches!(arg, Value::Instance(_) | Value::Class(_) | Value::OneOf(_)) {
+                        self.taint_target_object(arg, None);
+                    } else if matches!(arg, Value::Unknown | Value::Name(_) | Value::Row(_))
+                        && let Some(arg_expr) = arg_nodes.get(i).and_then(Argument::as_expression)
+                    {
+                        self.taint_expr_target(arg_expr, arg, db_arg, span);
+                    }
+                }
+            }
+        }
+    }
+    /// Taints a receiver/argument expression (`registry`, `this.map`, `ns.box`)
+    /// mutated by an unknown call such as `registry.set('k', d)`.
+    fn taint_expr_target(
+        &mut self,
+        expr: &'a Expression<'a>,
+        val: &Value<'a>,
+        db_arg: &Value<'a>,
+        span: Span,
+    ) {
+        if matches!(
+            val,
+            Value::Instance(_) | Value::Class(_) | Value::Mutable(_)
+        ) {
+            return;
+        }
+        if let Some(root_id) = root_identifier(expr)
+            && self.symbol_of(self.file(), root_id).is_some()
+        {
+            self.record_binding_db_write(root_id, db_arg, span);
+            let file = self.file();
+            if let Some(sym) = self.symbol_of(file, root_id) {
+                let scoping = self.p.files[file].semantic.scoping();
+                if scoping.symbol_scope_id(sym) == scoping.root_scope_id() {
+                    self.record_namespace_member_write(file, sym, expr);
+                }
+            }
+        } else if let Some((class, field)) = self.root_this_field(expr) {
+            self.shared_db.fields.insert((class.key(), field));
+        }
+    }
+    fn taint_target_object(&mut self, target: &Value<'a>, keys: Option<&[String]>) {
+        match target {
+            Value::Instance(inst) => match keys {
+                Some(ks) => {
+                    for k in ks {
+                        self.shared_db.fields.insert((inst.class.key(), k.clone()));
+                    }
+                }
+                None => {
+                    self.shared_db.any_field.insert(inst.class.key());
+                }
+            },
+            Value::Class(class) => match keys {
+                Some(ks) => {
+                    for k in ks {
+                        self.shared_db
+                            .static_fields
+                            .insert((class.key(), k.clone()));
+                    }
+                }
+                None => {
+                    self.shared_db.any_static_field.insert(class.key());
+                }
+            },
+            Value::OneOf(alts) => {
+                let alts = alts.clone();
+                for alt in alts.iter() {
+                    self.taint_target_object(alt, keys);
+                }
+            }
+            Value::Mutable(_) => match keys {
+                Some(ks) => {
+                    for k in ks {
+                        self.process_db.written_props.insert(k.clone());
+                    }
+                }
+                None => {
+                    self.process_db.written_any_prop = true;
+                }
+            },
+            Value::Unknown | Value::Name(_) | Value::Row(_) => match keys {
+                Some(ks) => {
+                    for k in ks {
+                        self.process_db.written_props.insert(k.clone());
+                        self.shared_db.props.insert(k.clone());
+                    }
+                }
+                None => {
+                    self.process_db.written_any_prop = true;
+                    self.shared_db.any_prop = true;
+                }
+            },
+            _ => {}
+        }
+    }
+    /// Evaluates a `SimpleAssignmentTarget` (used by `UpdateExpression` `++`/`--`
+    /// so getter side effects on the operand are not skipped, #73 R2 #10).
+    pub(super) fn eval_simple_assignment_target(
+        &mut self,
+        target: &'a SimpleAssignmentTarget<'a>,
+    ) -> Value<'a> {
+        match target {
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => self.lookup(id),
+            SimpleAssignmentTarget::StaticMemberExpression(s) => {
+                let obj = self.eval(&s.object);
+                let prop = s.property.name.as_str();
+                let res = self.member(&obj, prop);
+                self.maybe_getter_havoc(&obj, Some(prop), &res, s.span);
+                res
+            }
+            SimpleAssignmentTarget::ComputedMemberExpression(c) => {
+                let obj = self.eval(&c.object);
+                let key = self.eval(&c.expression);
+                let (key_str, res) = match key {
+                    Value::Str(s) => {
+                        let v = self.member(&obj, &s);
+                        (Some(s), v)
+                    }
+                    Value::Num(n) if n.is_finite() => {
+                        let k = js_num_key(n);
+                        let v = self.member(&obj, &k);
+                        (Some(k), v)
+                    }
+                    _ => (None, Value::Unknown),
+                };
+                self.maybe_getter_havoc(&obj, key_str.as_deref(), &res, c.span);
+                res
+            }
+            SimpleAssignmentTarget::PrivateFieldExpression(p) => {
+                let obj = self.eval(&p.object);
+                let key = format!("#{}", p.field.name);
+                let res = self.member(&obj, &key);
+                self.maybe_getter_havoc(&obj, Some(&key), &res, p.span);
+                res
+            }
+            SimpleAssignmentTarget::TSAsExpression(t) => self.eval(&t.expression),
+            SimpleAssignmentTarget::TSSatisfiesExpression(t) => self.eval(&t.expression),
+            SimpleAssignmentTarget::TSNonNullExpression(t) => self.eval(&t.expression),
+            SimpleAssignmentTarget::TSTypeAssertion(t) => self.eval(&t.expression),
+        }
+    }
+    /// Applies setter havoc checks for a `SimpleAssignmentTarget` (`++`/`--`).
+    pub(super) fn assign_simple_target(
+        &mut self,
+        target: &'a SimpleAssignmentTarget<'a>,
+        rhs: &Value<'a>,
+        span: Span,
+    ) {
+        match target {
+            SimpleAssignmentTarget::StaticMemberExpression(s) => {
+                let obj = self.eval(&s.object);
+                self.maybe_setter_havoc(&obj, Some(s.property.name.as_str()), span);
+            }
+            SimpleAssignmentTarget::ComputedMemberExpression(c) => {
+                let obj = self.eval(&c.object);
+                let key = self.eval(&c.expression);
+                let prop = match &key {
+                    Value::Str(s) => Some(s.clone()),
+                    Value::Num(n) if n.is_finite() => Some(js_num_key(*n)),
+                    _ => None,
+                };
+                self.maybe_setter_havoc(&obj, prop.as_deref(), span);
+            }
+            SimpleAssignmentTarget::PrivateFieldExpression(p) => {
+                let obj = self.eval(&p.object);
+                let key = format!("#{}", p.field.name);
+                self.maybe_setter_havoc(&obj, Some(&key), span);
+            }
+            SimpleAssignmentTarget::TSAsExpression(t) => {
+                self.assign_expr_target(&t.expression, rhs, span)
+            }
+            SimpleAssignmentTarget::TSSatisfiesExpression(t) => {
+                self.assign_expr_target(&t.expression, rhs, span)
+            }
+            SimpleAssignmentTarget::TSNonNullExpression(t) => {
+                self.assign_expr_target(&t.expression, rhs, span)
+            }
+            SimpleAssignmentTarget::TSTypeAssertion(t) => {
+                self.assign_expr_target(&t.expression, rhs, span)
+            }
+            SimpleAssignmentTarget::AssignmentTargetIdentifier(_) => {}
+        }
+    }
+    /// Evaluates the current value of an assignment target (used by logical
+    /// assignments `??=`, `||=`, `&&=` so a prior DB-reaching LHS is preserved).
+    pub(super) fn eval_assignment_target(&mut self, target: &'a AssignmentTarget<'a>) -> Value<'a> {
+        match target {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => self.lookup(id),
+            AssignmentTarget::StaticMemberExpression(s) => {
+                let obj = self.eval(&s.object);
+                let prop = s.property.name.as_str();
+                let res = self.member(&obj, prop);
+                self.maybe_getter_havoc(&obj, Some(prop), &res, s.span);
+                res
+            }
+            AssignmentTarget::ComputedMemberExpression(c) => {
+                let obj = self.eval(&c.object);
+                let key = self.eval(&c.expression);
+                let (key_str, res) = match key {
+                    Value::Str(s) => {
+                        let v = self.member(&obj, &s);
+                        (Some(s), v)
+                    }
+                    Value::Num(n) if n.is_finite() => {
+                        let k = js_num_key(n);
+                        let v = match &obj {
+                            Value::Array(items) if n >= 0.0 && n.fract() == 0.0 => {
+                                items.get(n as usize).cloned().unwrap_or(Value::Undefined)
+                            }
+                            _ => self.member(&obj, &k),
+                        };
+                        (Some(k), v)
+                    }
+                    _ => {
+                        let v = match &obj {
+                            Value::Mutable(id) => self.mutable_member(*id, None),
+                            other if self.value_reaches_db(other) => {
+                                Value::Reaching(Rc::new(vec![other.clone()]))
+                            }
+                            _ => Value::Unknown,
+                        };
+                        (None, v)
+                    }
+                };
+                self.maybe_getter_havoc(&obj, key_str.as_deref(), &res, c.span);
+                res
+            }
+            AssignmentTarget::PrivateFieldExpression(p) => {
+                let obj = self.eval(&p.object);
+                let key = format!("#{}", p.field.name);
+                let res = self.member(&obj, &key);
+                self.maybe_getter_havoc(&obj, Some(&key), &res, p.span);
+                res
+            }
+            AssignmentTarget::TSAsExpression(t) => self.eval(&t.expression),
+            AssignmentTarget::TSSatisfiesExpression(t) => self.eval(&t.expression),
+            AssignmentTarget::TSNonNullExpression(t) => self.eval(&t.expression),
+            AssignmentTarget::TSTypeAssertion(t) => self.eval(&t.expression),
+            _ => Value::Unknown,
+        }
+    }
+    /// Whether `rhs` being assigned may reach the DB, including a NestJS class
+    /// value whose methods/fields reach the DB (`box.C = class { ... }`, #73 R2 #7a).
+    fn rhs_reaches_db(&mut self, rhs: &Value<'a>) -> bool {
+        self.value_reaches_db(rhs)
+            || matches!(rhs, Value::Class(c) if self.class_reaches_db(*c, *c, false))
+    }
+    /// Walks an assignment target so DB-reaching values (and untainted
+    /// `Value::Mutable` aliases) written to locals, object properties, array
+    /// elements, or class fields never vanish (#73).
+    pub(crate) fn assign_target(
+        &mut self,
+        target: &'a AssignmentTarget<'a>,
+        rhs: &Value<'a>,
+        span: Span,
+    ) {
+        match target {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                if self.rhs_reaches_db(rhs) {
+                    self.record_binding_db_write(id, rhs, span);
+                } else {
+                    self.record_binding_mutable_write(id, rhs);
+                }
+            }
+            AssignmentTarget::StaticMemberExpression(s) => {
+                let obj = self.eval(&s.object);
+                let prop = s.property.name.as_str();
+                self.maybe_setter_havoc(&obj, Some(prop), span);
+                if self.rhs_reaches_db(rhs) {
+                    self.record_member_db_write(&s.object, &obj, Some(prop), rhs, span);
+                } else {
+                    self.record_member_mutable_write(&s.object, &obj, Some(prop), rhs);
+                }
+            }
+            AssignmentTarget::ComputedMemberExpression(c) => {
+                let obj = self.eval(&c.object);
+                let key = self.eval(&c.expression);
+                let prop = match &key {
+                    Value::Str(s) => Some(s.clone()),
+                    Value::Num(n) if n.is_finite() => Some(js_num_key(*n)),
+                    _ => None,
+                };
+                self.maybe_setter_havoc(&obj, prop.as_deref(), span);
+                if self.rhs_reaches_db(rhs) {
+                    self.record_member_db_write(&c.object, &obj, prop.as_deref(), rhs, span);
+                } else {
+                    self.record_member_mutable_write(&c.object, &obj, prop.as_deref(), rhs);
+                }
+            }
+            AssignmentTarget::PrivateFieldExpression(p) => {
+                let obj = self.eval(&p.object);
+                let key = format!("#{}", p.field.name);
+                self.maybe_setter_havoc(&obj, Some(&key), span);
+                if self.rhs_reaches_db(rhs) {
+                    self.record_member_db_write(&p.object, &obj, Some(&key), rhs, span);
+                } else {
+                    self.record_member_mutable_write(&p.object, &obj, Some(&key), rhs);
+                }
+            }
+            AssignmentTarget::TSAsExpression(t) => {
+                self.assign_expr_target(&t.expression, rhs, span)
+            }
+            AssignmentTarget::TSSatisfiesExpression(t) => {
+                self.assign_expr_target(&t.expression, rhs, span)
+            }
+            AssignmentTarget::TSNonNullExpression(t) => {
+                self.assign_expr_target(&t.expression, rhs, span)
+            }
+            AssignmentTarget::TSTypeAssertion(t) => {
+                self.assign_expr_target(&t.expression, rhs, span)
+            }
+            AssignmentTarget::ObjectAssignmentTarget(o) => {
+                for prop in &o.properties {
+                    match prop {
+                        AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
+                            let prop_name = p.binding.name.as_str();
+                            let mut sub = self.member(rhs, prop_name);
+                            self.maybe_getter_havoc(rhs, Some(prop_name), &sub, span);
+                            if let Some(init) = &p.init {
+                                sub = self.with_default(sub, init);
+                            }
+                            if self.value_reaches_db(&sub) {
+                                self.record_binding_db_write(&p.binding, &sub, span);
+                            }
+                        }
+                        AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                            let (key_str, sub) = match key_name(&p.name) {
+                                Some(key) => {
+                                    let v = self.member(rhs, &key);
+                                    (Some(key), v)
+                                }
+                                None => {
+                                    let key_val = p
+                                        .name
+                                        .as_expression()
+                                        .map_or(Value::Unknown, |k| self.eval(k));
+                                    match key_val {
+                                        Value::Str(k) => {
+                                            let v = self.member(rhs, &k);
+                                            (Some(k), v)
+                                        }
+                                        Value::Num(n) if n.is_finite() => {
+                                            let k = js_num_key(n);
+                                            let v = self.member(rhs, &k);
+                                            (Some(k), v)
+                                        }
+                                        _ => {
+                                            let v = match rhs {
+                                                Value::Mutable(id) => {
+                                                    self.mutable_member(*id, None)
+                                                }
+                                                other if self.value_reaches_db(other) => {
+                                                    Value::Reaching(Rc::new(vec![other.clone()]))
+                                                }
+                                                _ => Value::Unknown,
+                                            };
+                                            (None, v)
+                                        }
+                                    }
+                                }
+                            };
+                            self.maybe_getter_havoc(rhs, key_str.as_deref(), &sub, span);
+                            self.assign_maybe_default(&p.binding, sub, span);
+                        }
+                    }
+                }
+                if let Some(rest) = &o.rest {
+                    self.maybe_getter_havoc(rhs, None, rhs, span);
+                    self.assign_target(&rest.target, rhs, span);
+                }
+            }
+            AssignmentTarget::ArrayAssignmentTarget(a) => {
+                for (i, elem) in a.elements.iter().enumerate() {
+                    let Some(elem) = elem else { continue };
+                    let sub = match rhs {
+                        Value::Array(items) => items.get(i).cloned().unwrap_or(Value::Undefined),
+                        reaching @ Value::Reaching(_) => reaching.clone(),
+                        Value::Mutable(id) => self.mutable_member(*id, Some(&i.to_string())),
+                        Value::OneOf(alts) => self.unsure(alts),
+                        other if self.value_reaches_db(other) => {
+                            Value::Reaching(Rc::new(vec![other.clone()]))
+                        }
+                        _ => Value::Unknown,
+                    };
+                    self.assign_maybe_default(elem, sub, span);
+                }
+                if let Some(rest) = &a.rest {
+                    let rest_val = match rhs {
+                        Value::Array(items) => {
+                            let tail: Vec<_> =
+                                items.iter().skip(a.elements.len()).cloned().collect();
+                            Value::Array(Rc::new(tail))
+                        }
+                        Value::Mutable(id) => self.mutable_member(*id, None),
+                        other if self.value_reaches_db(other) => {
+                            Value::Reaching(Rc::new(vec![other.clone()]))
+                        }
+                        _ => Value::Unknown,
+                    };
+                    self.assign_target(&rest.target, &rest_val, span);
+                }
+            }
+        }
+    }
+    fn assign_maybe_default(
+        &mut self,
+        target: &'a AssignmentTargetMaybeDefault<'a>,
+        value: Value<'a>,
+        span: Span,
+    ) {
+        match target {
+            AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+                let value = self.with_default(value, &d.init);
+                self.assign_target(&d.binding, &value, span);
+            }
+            other => {
+                if let Some(t) = other.as_assignment_target() {
+                    self.assign_target(t, &value, span);
+                }
+            }
+        }
+    }
+    fn assign_expr_target(&mut self, expr: &'a Expression<'a>, rhs: &Value<'a>, span: Span) {
+        match strip_parens(expr) {
+            Expression::Identifier(id) => {
+                if self.rhs_reaches_db(rhs) {
+                    self.record_binding_db_write(id, rhs, span);
+                } else {
+                    self.record_binding_mutable_write(id, rhs);
+                }
+            }
+            Expression::StaticMemberExpression(s) => {
+                let obj = self.eval(&s.object);
+                let prop = s.property.name.as_str();
+                self.maybe_setter_havoc(&obj, Some(prop), span);
+                if self.rhs_reaches_db(rhs) {
+                    self.record_member_db_write(&s.object, &obj, Some(prop), rhs, span);
+                } else {
+                    self.record_member_mutable_write(&s.object, &obj, Some(prop), rhs);
+                }
+            }
+            Expression::ComputedMemberExpression(c) => {
+                let obj = self.eval(&c.object);
+                let key = self.eval(&c.expression);
+                let prop = match &key {
+                    Value::Str(s) => Some(s.clone()),
+                    Value::Num(n) if n.is_finite() => Some(js_num_key(*n)),
+                    _ => None,
+                };
+                self.maybe_setter_havoc(&obj, prop.as_deref(), span);
+                if self.rhs_reaches_db(rhs) {
+                    self.record_member_db_write(&c.object, &obj, prop.as_deref(), rhs, span);
+                } else {
+                    self.record_member_mutable_write(&c.object, &obj, prop.as_deref(), rhs);
+                }
+            }
+            Expression::PrivateFieldExpression(p) => {
+                let obj = self.eval(&p.object);
+                let key = format!("#{}", p.field.name);
+                self.maybe_setter_havoc(&obj, Some(&key), span);
+                if self.rhs_reaches_db(rhs) {
+                    self.record_member_db_write(&p.object, &obj, Some(&key), rhs, span);
+                } else {
+                    self.record_member_mutable_write(&p.object, &obj, Some(&key), rhs);
+                }
+            }
+            _ => {}
+        }
+    }
+    /// Links an untainted `Value::Mutable` assigned to a `let` or module-level
+    /// binding so later writes to the container propagate to that binding (#73 R2 #1).
+    fn record_binding_mutable_write(&mut self, id: &IdentifierReference<'a>, rhs: &Value<'a>) {
+        let mut ids = Vec::new();
+        let mut visited_funcs = HashSet::new();
+        collect_mutable_ids(rhs, &mut ids, &mut visited_funcs);
+        if ids.is_empty() {
+            return;
+        }
+        let file = self.file();
+        let Some(sym) = self.symbol_of(file, id) else {
+            return;
+        };
+        let scoping = self.p.files[file].semantic.scoping();
+        if scoping.symbol_scope_id(sym) == scoping.root_scope_id() {
+            let decl = self.declaration_through_barrels(file, id);
+            for mut_id in ids {
+                let entry = self.mutable_globals.entry(mut_id).or_default();
+                entry.push((file, sym));
+                if let Some(d) = decl {
+                    entry.push(d);
+                }
+            }
+            return;
+        }
+        let existing = self.frames.iter().rev().find_map(|f| {
+            if f.file == file {
+                f.locals.get(&sym).cloned()
+            } else {
+                None
+            }
+        });
+        if matches!(existing, Some(Value::Reaching(_))) {
+            return;
+        }
+        let merged = match existing {
+            Some(prev) => self.merge_mutables(&prev, rhs),
+            None => self.merge_mutables(rhs, &Value::Unknown),
+        };
+        if let Some(val) = merged {
+            for frame in self.frames.iter_mut().rev() {
+                if frame.file == file && frame.locals.contains_key(&sym) {
+                    frame.locals.insert(sym, val);
+                    break;
+                }
+            }
+        }
+    }
+    /// Links an untainted `Value::Mutable` assigned to an object property or
+    /// class field so later writes to the container propagate through the alias
+    /// (#73 R2 #1).
+    fn record_member_mutable_write(
+        &mut self,
+        object_expr: &'a Expression<'a>,
+        obj: &Value<'a>,
+        prop: Option<&str>,
+        rhs: &Value<'a>,
+    ) {
+        let mut ids = Vec::new();
+        let mut visited_funcs = HashSet::new();
+        collect_mutable_ids(rhs, &mut ids, &mut visited_funcs);
+        if ids.is_empty() {
+            return;
+        }
+        match obj {
+            Value::Mutable(lhs_id) => {
+                for id in ids {
+                    self.link_mutable_pair(*lhs_id, id);
+                }
+            }
+            Value::OneOf(alts) => {
+                let alts = alts.clone();
+                for alt in alts.iter() {
+                    if !matches!(alt, Value::Null | Value::Undefined) {
+                        self.record_member_mutable_write(object_expr, alt, prop, rhs);
+                    }
+                }
+            }
+            Value::Instance(inst) => {
+                for id in ids {
+                    self.process_db.mutable_fields.entry(id).or_default().push((
+                        inst.class.key(),
+                        prop.map(str::to_owned),
+                        false,
+                    ));
+                }
+            }
+            Value::Class(class) => {
+                for id in ids {
+                    self.process_db.mutable_fields.entry(id).or_default().push((
+                        class.key(),
+                        prop.map(str::to_owned),
+                        true,
+                    ));
+                }
+            }
+            _ => {
+                if let Some((class, field)) = self.root_this_field(object_expr) {
+                    for id in ids {
+                        self.process_db.mutable_fields.entry(id).or_default().push((
+                            class.key(),
+                            Some(field.clone()),
+                            false,
+                        ));
+                    }
+                } else if let Some(root_id) = root_identifier(object_expr)
+                    && let Some(sym) = self.symbol_of(self.file(), root_id)
+                {
+                    let file = self.file();
+                    let scoping = self.p.files[file].semantic.scoping();
+                    if scoping.symbol_scope_id(sym) == scoping.root_scope_id() {
+                        let decl = self.declaration_through_barrels(file, root_id);
+                        for id in &ids {
+                            let entry = self.mutable_globals.entry(*id).or_default();
+                            entry.push((file, sym));
+                            if let Some(d) = decl {
+                                entry.push(d);
+                            }
+                        }
+                    }
+                    for id in ids {
+                        self.process_db
+                            .mutable_props
+                            .entry(id)
+                            .or_default()
+                            .push(prop.map(str::to_owned));
+                    }
+                } else {
+                    for id in ids {
+                        self.process_db
+                            .mutable_props
+                            .entry(id)
+                            .or_default()
+                            .push(prop.map(str::to_owned));
+                    }
+                }
+            }
+        }
+    }
+    fn mark_after_commit_lost_if_queued(&mut self) {
+        if let Some(tx) = self.ambient
+            && self.after_commit.contains_key(&tx)
+        {
+            self.lost_queues.insert(tx);
+        }
+    }
+    fn record_binding_db_write(
+        &mut self,
+        id: &IdentifierReference<'a>,
+        rhs: &Value<'a>,
+        span: Span,
+    ) {
+        self.mark_after_commit_lost_if_queued();
+        let file = self.file();
+        let Some(sym) = self.symbol_of(file, id) else {
+            self.mark_value_sites(rhs);
+            self.havoc_all(
+                span,
+                "stores database access in an undeclared global: anything may happen to tracked rows here",
+            );
+            return;
+        };
+        let scoping = self.p.files[file].semantic.scoping();
+        if scoping.symbol_scope_id(sym) == scoping.root_scope_id() {
+            self.shared_db.globals.insert((file, sym));
+            if let Some((decl_file, decl_sym)) = self.declaration_through_barrels(file, id) {
+                self.shared_db.globals.insert((decl_file, decl_sym));
+            }
+            self.process_db
+                .assigned_locals
+                .entry((file, sym))
+                .or_default()
+                .push(rhs.clone());
+            return;
+        }
+        self.process_db
+            .assigned_locals
+            .entry((file, sym))
+            .or_default()
+            .push(rhs.clone());
+        let reaching = Value::Reaching(Rc::new(vec![rhs.clone()]));
+        for frame in self.frames.iter_mut().rev() {
+            if frame.file == file && frame.locals.contains_key(&sym) {
+                if !matches!(frame.locals.get(&sym), Some(Value::Reaching(_))) {
+                    frame.locals.insert(sym, reaching);
+                }
+                break;
+            }
+        }
+    }
+    fn record_member_db_write(
+        &mut self,
+        object_expr: &'a Expression<'a>,
+        obj: &Value<'a>,
+        prop: Option<&str>,
+        rhs: &Value<'a>,
+        span: Span,
+    ) {
+        self.mark_after_commit_lost_if_queued();
+        match obj {
+            Value::Mutable(id) => {
+                self.taint_mutable(*id, rhs);
+                match prop {
+                    Some(key) => {
+                        self.process_db.written_props.insert(key.to_owned());
+                    }
+                    None => {
+                        self.process_db.written_any_prop = true;
+                    }
+                }
+            }
+            Value::OneOf(alts) => {
+                let alts = alts.clone();
+                for alt in alts.iter() {
+                    if !matches!(alt, Value::Null | Value::Undefined) {
+                        self.record_member_db_write(object_expr, alt, prop, rhs, span);
+                    }
+                }
+            }
+            Value::Instance(inst) => match prop {
+                Some(key) => {
+                    self.shared_db
+                        .fields
+                        .insert((inst.class.key(), key.to_owned()));
+                }
+                None => {
+                    self.shared_db.any_field.insert(inst.class.key());
+                }
+            },
+            Value::Class(class) => match prop {
+                Some(key) => {
+                    self.shared_db
+                        .static_fields
+                        .insert((class.key(), key.to_owned()));
+                }
+                None => {
+                    self.shared_db.any_static_field.insert(class.key());
+                }
+            },
+            Value::AmbientCtx(tx) => {
+                self.lost_queues.insert(*tx);
+                self.mark_value_sites(rhs);
+                self.havoc_all(
+                    span,
+                    "writes database access into an ambient transaction context: anything may happen to tracked rows here",
+                );
+            }
+            _ => {
+                match prop {
+                    Some(key) => {
+                        self.process_db.written_props.insert(key.to_owned());
+                    }
+                    None => {
+                        self.process_db.written_any_prop = true;
+                    }
+                }
+                if let Some(root_id) = root_identifier(object_expr)
+                    && self.symbol_of(self.file(), root_id).is_some()
+                {
+                    self.record_binding_db_write(root_id, rhs, span);
+                    let file = self.file();
+                    if let Some(sym) = self.symbol_of(file, root_id) {
+                        let scoping = self.p.files[file].semantic.scoping();
+                        if scoping.symbol_scope_id(sym) == scoping.root_scope_id()
+                            && self.p.files[file].imports.get(&sym).is_some_and(|imp| {
+                                matches!(imp.name, crate::project::ImportName::Namespace)
+                            })
+                            && !self.record_namespace_member_write(file, sym, object_expr)
+                        {
+                            match prop {
+                                Some(key) => {
+                                    self.shared_db.props.insert(key.to_owned());
+                                }
+                                None => {
+                                    self.shared_db.any_prop = true;
+                                }
+                            }
+                        }
+                    }
+                } else if let Some((class, field)) = self.root_this_field(object_expr) {
+                    self.shared_db.fields.insert((class.key(), field));
+                    if let Some(key) = prop {
+                        self.shared_db.props.insert(key.to_owned());
+                    }
+                } else {
+                    match prop {
+                        Some(key) => {
+                            self.shared_db.props.insert(key.to_owned());
+                        }
+                        None => {
+                            self.shared_db.any_prop = true;
+                        }
+                    }
+                    self.mark_value_sites(rhs);
+                    self.havoc_all(
+                        span,
+                        "stores database access in a property of an object the extractor cannot track: anything may happen to tracked rows here",
+                    );
+                }
+            }
+        }
+    }
+    /// If `sym` is a namespace import (`import * as ns from './mod'`) and
+    /// `object_expr` accesses `ns.<export>` (or deeper), also taints the
+    /// underlying exported symbol in `./mod` (including through re-exports and
+    /// `export *` barrels) inside `shared_db.globals` (#73 R1 #9, R2 #8).
+    /// Returns `true` when resolved to a concrete module export.
+    fn record_namespace_member_write(
+        &mut self,
+        file: FileId,
+        sym: SymbolId,
+        mut expr: &'a Expression<'a>,
+    ) -> bool {
+        let Some(import) = self.p.files[file].imports.get(&sym) else {
+            return false;
+        };
+        if !matches!(import.name, crate::project::ImportName::Namespace) {
+            return false;
+        }
+        let Some(target) = self.p.resolve(file, &import.specifier) else {
+            return false;
+        };
+        let mut export_name: Option<String> = None;
+        loop {
+            match strip_parens(expr) {
+                Expression::Identifier(_) => break,
+                Expression::StaticMemberExpression(m) => {
+                    export_name = Some(m.property.name.as_str().to_owned());
+                    expr = &m.object;
+                }
+                Expression::ComputedMemberExpression(m) => {
+                    export_name = match &m.expression {
+                        Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
+                        _ => None,
+                    };
+                    expr = &m.object;
+                }
+                _ => return false,
+            }
+        }
+        if let Some(name) = export_name
+            && let Some(decl) = self.exported_declaration(target, &name, 0, true)
+        {
+            self.shared_db.globals.insert(decl);
+            if let Some(crate::project::Export::Local(export_sym)) =
+                self.p.files[target].exports.get(&name)
+            {
+                self.shared_db.globals.insert((target, *export_sym));
+            }
+            return true;
+        }
+        false
+    }
+    /// If `expr` is a member chain rooted at `this.<field>` (e.g. `this.box.inner`),
+    /// returns the current `this` class and outermost field name `"box"`.
+    fn root_this_field(&self, mut expr: &'a Expression<'a>) -> Option<(ClassRef<'a>, String)> {
+        let mut outer_field: Option<String> = None;
+        loop {
+            match strip_parens(expr) {
+                Expression::ThisExpression(_) => {
+                    let field = outer_field?;
+                    let class = match &self.frame().this {
+                        Value::Instance(inst) => inst.class,
+                        Value::Class(c) => *c,
+                        _ => return None,
+                    };
+                    return Some((class, field));
+                }
+                Expression::StaticMemberExpression(m) => {
+                    outer_field = Some(m.property.name.as_str().to_owned());
+                    expr = &m.object;
+                }
+                Expression::PrivateFieldExpression(m) => {
+                    outer_field = Some(format!("#{}", m.field.name));
+                    expr = &m.object;
+                }
+                Expression::ComputedMemberExpression(m) => {
+                    outer_field = match &m.expression {
+                        Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
+                        _ => None,
+                    };
+                    expr = &m.object;
+                }
+                _ => return None,
+            }
+        }
+    }
+    pub(crate) fn prop_db_written(&self, key: &str) -> bool {
+        self.process_db.written_any_prop
+            || self.shared_db.any_prop
+            || self.process_db.written_props.contains(key)
+            || self.shared_db.props.contains(key)
+    }
+    pub(crate) fn any_prop_db_written(&self) -> bool {
+        self.process_db.written_any_prop
+            || self.shared_db.any_prop
+            || !self.process_db.written_props.is_empty()
+            || !self.shared_db.props.is_empty()
     }
     /// Property names on a closed object literal whose values are `this`-free
     /// functions (or `OneOf` of them) and never written anywhere in the
@@ -436,5 +1625,68 @@ pub(super) fn has_default(pattern: &BindingPattern<'_>) -> bool {
             p.elements.iter().flatten().any(has_default)
                 || p.rest.as_ref().is_some_and(|r| has_default(&r.argument))
         }
+    }
+}
+
+/// Collects every `Value::Mutable(id)` nested in `v`, including through
+/// captured closure environments and constructed class instances (#73 R1 #14).
+fn collect_mutable_ids(v: &Value<'_>, out: &mut Vec<u32>, visited_funcs: &mut HashSet<usize>) {
+    match v {
+        Value::Mutable(id) => out.push(*id),
+        Value::Object(o) => {
+            for (_, val) in &o.props {
+                collect_mutable_ids(val, out, visited_funcs);
+            }
+        }
+        Value::Array(items) | Value::OneOf(items) | Value::Reaching(items) => {
+            for item in items.iter() {
+                collect_mutable_ids(item, out, visited_funcs);
+            }
+        }
+        Value::Func(f) => {
+            if visited_funcs.insert(Rc::as_ptr(f) as usize) {
+                for b in &f.bound {
+                    collect_mutable_ids(b, out, visited_funcs);
+                }
+                collect_mutable_ids(&f.this, out, visited_funcs);
+                if let Some(env) = &f.env {
+                    for val in env.values() {
+                        collect_mutable_ids(val, out, visited_funcs);
+                    }
+                }
+            }
+        }
+        Value::Instance(inst) => {
+            if let Some(fields) = &inst.fields {
+                for val in fields.values() {
+                    collect_mutable_ids(val, out, visited_funcs);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The root identifier of a member chain (`a.b[0].c` -> `a`), if any.
+fn root_identifier<'a>(mut expr: &'a Expression<'a>) -> Option<&'a IdentifierReference<'a>> {
+    loop {
+        match strip_parens(expr) {
+            Expression::Identifier(id) => return Some(id),
+            Expression::StaticMemberExpression(m) => expr = &m.object,
+            Expression::ComputedMemberExpression(m) => expr = &m.object,
+            Expression::PrivateFieldExpression(m) => expr = &m.object,
+            _ => return None,
+        }
+    }
+}
+
+/// JS property key string for a finite number (e.g. `0.0` -> `"0"`).
+pub(super) fn js_num_key(n: f64) -> String {
+    if n == 0.0 {
+        "0".to_owned()
+    } else if n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        n.to_string()
     }
 }

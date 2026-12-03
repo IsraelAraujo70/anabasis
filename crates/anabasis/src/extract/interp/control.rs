@@ -81,12 +81,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // or not: more runs than the code has, never fewer.
         if let Value::Array(items) = &source
             && items.len() <= super::lookup::MAX_UNROLL
-            && let ForStatementLeft::VariableDeclaration(d) = &s.left
-            && let Some(d) = d.declarations.first()
+            && let Some(left_decl) = match &s.left {
+                ForStatementLeft::VariableDeclaration(d) => {
+                    d.declarations.first().map(|d| Ok(&d.id))
+                }
+                other => other.as_assignment_target().map(Err),
+            }
         {
             let mut iterations = Vec::new();
             for item in items.iter() {
-                self.bind_pattern(&d.id, item.clone());
+                match left_decl {
+                    Ok(pat) => self.bind_pattern(pat, item.clone()),
+                    Err(target) => self.assign_target(target, item, s.span),
+                }
                 let exit = self.fresh_id();
                 self.frame_mut().breakables.push(Breakable {
                     exit,
@@ -147,10 +154,27 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     nums,
                 })),
                 None if self.value_reaches_db(&source) => Value::Reaching(Rc::new(vec![source])),
+                None if let Value::Mutable(id) = source => {
+                    let index_written = self.process_db.written_any_prop
+                        || self.shared_db.any_prop
+                        || self
+                            .process_db
+                            .written_props
+                            .iter()
+                            .chain(&self.shared_db.props)
+                            .any(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()));
+                    if self.process_db.containers.contains(&id) || index_written {
+                        self.mutable_member(id, None)
+                    } else {
+                        Value::Mutable(id)
+                    }
+                }
                 None => Value::Name(Name::bind(bind)),
             };
             if let Some(pattern) = pattern {
                 self.bind_pattern(pattern, element);
+            } else if let Some(target) = s.left.as_assignment_target() {
+                self.assign_target(target, &element, s.span);
             }
             let exit = self.fresh_id();
             self.frame_mut().breakables.push(Breakable {
@@ -208,8 +232,24 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .is_none_or(|f| !super::taint::leaves_early(&f.body));
         if !handler_db && !finalizer_db && rethrows {
             // A catch that only rethrows (and a finally that touches nothing)
-            // gives the database the same history as the block alone.
+            // gives the database the same history as the block alone — unless
+            // running the block itself tainted a container or local that the
+            // handler or finally then uses (#73 R2 #3).
             self.exec_block(&t.block.body);
+            let handler_now = t
+                .handler
+                .as_ref()
+                .is_some_and(|h| h.body.body.iter().any(|s| self.stmt_reaches_db(s, false)));
+            let finalizer_now = t
+                .finalizer
+                .as_ref()
+                .is_some_and(|f| f.body.iter().any(|s| self.stmt_reaches_db(s, false)));
+            if handler_now || finalizer_now {
+                self.unsupported_stmt(
+                    stmt,
+                    "try/catch/finally whose handler or finally reaches a database handle assigned inside try: anything may happen to tracked rows here",
+                );
+            }
             return;
         }
         let block_db = t.block.body.iter().any(|s| self.stmt_reaches_db(s, false));

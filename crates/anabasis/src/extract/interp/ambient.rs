@@ -462,7 +462,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Unknown
                 }
             }
-            _ => Value::Unknown,
+            _ => Value::Reaching(Rc::new(Vec::new())),
         }
     }
     /// An ambient wrapper: inside an open ambient transaction it joins it;

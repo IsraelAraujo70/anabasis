@@ -7,10 +7,12 @@ use oxc_ast::ast::{
     ClassElement, Expression, Function, MemberExpression, MethodDefinitionKind, Statement, TSType,
     TSTypeAnnotation, TSTypeName,
 };
+use oxc_span::Span;
 
 use super::super::Extractor;
 use super::super::ops::{self, Name};
 use super::super::value::{ClassRef, Func, FuncKind, Handle, Instance, TimeLin, Unresolved, Value};
+use super::bind::js_num_key;
 use super::call::{callee_set, one_of};
 use super::{constructor, strip_parens};
 use crate::project::FileId;
@@ -23,7 +25,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if !s.optional {
                     self.missing_may_throw(&object, s.span);
                 }
-                self.member(&object, s.property.name.as_str())
+                let prop = s.property.name.as_str();
+                let res = self.member(&object, prop);
+                self.maybe_getter_havoc(&object, Some(prop), &res, s.span);
+                res
             }
             MemberExpression::ComputedMemberExpression(c) => {
                 let object = self.eval(&c.object);
@@ -32,46 +37,88 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 let key = self.eval(&c.expression);
                 if let Some(v) = self.chosen_lookup(&object, &key) {
+                    let key_str = match &key {
+                        Value::Str(s) => Some(s.clone()),
+                        Value::Num(n) if n.is_finite() => Some(js_num_key(*n)),
+                        _ => None,
+                    };
+                    self.maybe_getter_havoc(&object, key_str.as_deref(), &v, c.span);
                     return v;
                 }
-                match key {
-                    Value::Str(key) => self.member(&object, &key),
-                    Value::Num(n) => match &object {
-                        Value::Array(items) if n >= 0.0 && n.fract() == 0.0 => {
-                            items.get(n as usize).cloned().unwrap_or(Value::Undefined)
-                        }
-                        reaching @ Value::Reaching(_) => reaching.clone(),
-                        Value::OneOf(alts) => self.unsure(alts),
-                        _ => Value::Unknown,
-                    },
-                    _ => match object {
-                        Value::Db(h) | Value::DbDynamic(h, None) => {
-                            Value::DbDynamic(self.here(h), None)
-                        }
-                        Value::Delegate(h, model) => Value::DbDynamic(h, Some(model)),
-                        Value::DbDynamic(h, model) => Value::DbDynamic(h, model),
-                        reaching @ Value::Reaching(_) => reaching,
-                        Value::OneOf(alts) => self.unsure(&alts),
-                        // Some element, unknown which.
-                        Value::Array(items)
-                            if self.value_reaches_db(&Value::Array(items.clone())) =>
-                        {
-                            Value::Reaching(items)
-                        }
-                        _ => Value::Unknown,
-                    },
-                }
+                let (key_str, res) = match key {
+                    Value::Str(key) => {
+                        let v = self.member(&object, &key);
+                        (Some(key), v)
+                    }
+                    Value::Num(n) => {
+                        let key_str = n.is_finite().then(|| js_num_key(n));
+                        let v = match &object {
+                            Value::Array(items) if n >= 0.0 && n.fract() == 0.0 => {
+                                items.get(n as usize).cloned().unwrap_or(Value::Undefined)
+                            }
+                            Value::Object(_) => match key_str.as_deref() {
+                                Some(k) => self.member(&object, k),
+                                None => Value::Unknown,
+                            },
+                            reaching @ Value::Reaching(_) => reaching.clone(),
+                            Value::Mutable(id) => self.mutable_member(*id, key_str.as_deref()),
+                            Value::OneOf(alts) => self.unsure(alts),
+                            _ => self.db_prop_fallback(&object, key_str.as_deref()),
+                        };
+                        (key_str, v)
+                    }
+                    _ => {
+                        let v = match &object {
+                            Value::Db(h) | Value::DbDynamic(h, None) => {
+                                Value::DbDynamic(self.here(*h), None)
+                            }
+                            Value::Delegate(h, model) => Value::DbDynamic(*h, Some(*model)),
+                            Value::DbDynamic(h, model) => Value::DbDynamic(*h, *model),
+                            reaching @ Value::Reaching(_) => reaching.clone(),
+                            Value::Mutable(id) => self.mutable_member(*id, None),
+                            Value::OneOf(alts) => self.unsure(alts),
+                            // Some element, unknown which.
+                            Value::Array(items)
+                                if self.value_reaches_db(&Value::Array(items.clone())) =>
+                            {
+                                Value::Reaching(items.clone())
+                            }
+                            Value::Object(o)
+                                if self.value_reaches_db(&Value::Object(o.clone())) =>
+                            {
+                                Value::Reaching(Rc::new(vec![Value::Object(o.clone())]))
+                            }
+                            other if self.value_reaches_db(other) => {
+                                Value::Reaching(Rc::new(vec![other.clone()]))
+                            }
+                            other => self.db_prop_fallback(other, None),
+                        };
+                        (None, v)
+                    }
+                };
+                self.maybe_getter_havoc(&object, key_str.as_deref(), &res, c.span);
+                res
             }
             MemberExpression::PrivateFieldExpression(p) => {
                 let object = self.eval(&p.object);
-                self.member(&object, &format!("#{}", p.field.name))
+                let key = format!("#{}", p.field.name);
+                let res = self.member(&object, &key);
+                self.maybe_getter_havoc(&object, Some(&key), &res, p.span);
+                res
             }
         }
     }
     /// `object.key`, without running anything.
     pub(crate) fn member(&mut self, object: &Value<'a>, key: &str) -> Value<'a> {
         match object {
-            Value::Object(o) => o.get(key),
+            Value::Object(o) => {
+                let v = o.get(key);
+                if matches!(v, Value::Unknown) && self.prop_db_written(key) {
+                    Value::Reaching(Rc::new(Vec::new()))
+                } else {
+                    v
+                }
+            }
             Value::Array(items) if key == "length" => Value::Num(items.len() as f64),
             Value::Rows { bind, entity, .. } if key == "length" => Value::Tally {
                 list: *bind,
@@ -82,12 +129,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 states: states.clone(),
             },
             Value::Name(n) => {
+                if self.prop_db_written(key) {
+                    return Value::Reaching(Rc::new(Vec::new()));
+                }
                 if self.writes.writes(key) || self.changed(&n.child(key)) {
                     return Value::Unknown;
                 }
                 Value::Name(n.child(key))
             }
             Value::Row(r) => {
+                if self.prop_db_written(key) {
+                    return Value::Reaching(Rc::new(Vec::new()));
+                }
                 if self.writes.writes(key) || self.changed(&Name::bind(r.bind).child(key)) {
                     return Value::Unknown;
                 }
@@ -136,9 +189,48 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 Some(model) => Value::Delegate(self.here(*h), model),
                 None => self.client_subclass_member(*h, key),
             },
-            Value::Instance(inst) => self.instance_member(inst, key),
+            Value::Instance(inst) => {
+                let v = self.instance_member(inst, key);
+                let named_prop = self.process_db.written_props.contains(key)
+                    || self.shared_db.props.contains(key)
+                    || self.process_db.written_any_prop;
+                let exact_field = self.class_field_db_written_exact(inst.class, key, false);
+                let any_field =
+                    !exact_field && self.class_field_db_written(inst.class, Some(key), false);
+                let written_db = exact_field
+                    || (any_field && !matches!(v, Value::Db(_) | Value::Delegate(..)))
+                    || (named_prop && self.field_written(key, inst.class))
+                    || (self.shared_db.any_prop
+                        && !self.value_reaches_db(&v)
+                        && self.field_written(key, inst.class));
+                if !matches!(v, Value::Reaching(_)) && written_db {
+                    Value::Reaching(Rc::new(vec![v]))
+                } else {
+                    v
+                }
+            }
             Value::AmbientCtx(tx) => self.ambient_member(*tx, key),
-            Value::Class(class) => self.static_member(*class, key),
+            Value::Class(class) => {
+                let v = self.static_member(*class, key);
+                let named_prop = self.process_db.written_props.contains(key)
+                    || self.shared_db.props.contains(key)
+                    || self.process_db.written_any_prop;
+                let exact_field = self.class_field_db_written_exact(*class, key, true);
+                let any_field =
+                    !exact_field && self.class_field_db_written(*class, Some(key), true);
+                let written_db = exact_field
+                    || (any_field && !matches!(v, Value::Db(_) | Value::Delegate(..)))
+                    || (named_prop && self.field_written(key, *class))
+                    || (self.shared_db.any_prop
+                        && !self.value_reaches_db(&v)
+                        && self.field_written(key, *class));
+                if !matches!(v, Value::Reaching(_)) && written_db {
+                    Value::Reaching(Rc::new(vec![v]))
+                } else {
+                    v
+                }
+            }
+            Value::Mutable(id) => self.mutable_member(*id, Some(key)),
             Value::Enum(name) => {
                 let known = self
                     .p
@@ -151,8 +243,379 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Unknown
                 }
             }
+            Value::Unknown if self.prop_db_written(key) => Value::Reaching(Rc::new(Vec::new())),
             _ => Value::Unknown,
         }
+    }
+    pub(super) fn mutable_member(&self, id: u32, key: Option<&str>) -> Value<'a> {
+        if self.process_db.containers.contains(&id) {
+            let sites = self
+                .process_db
+                .container_sites
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
+            return Value::Reaching(Rc::new(sites));
+        }
+        let prop_tainted = match key {
+            Some(k) => self.prop_db_written(k),
+            None => self.any_prop_db_written(),
+        };
+        if prop_tainted {
+            Value::Reaching(Rc::new(Vec::new()))
+        } else {
+            Value::Mutable(id)
+        }
+    }
+    fn db_prop_fallback(&mut self, object: &Value<'a>, key: Option<&str>) -> Value<'a> {
+        match object {
+            Value::Instance(inst) => {
+                let hit = self.class_field_db_written(inst.class, key, false)
+                    || match key {
+                        Some(k) => self.prop_db_written(k),
+                        None => self.any_prop_db_written(),
+                    };
+                if hit {
+                    Value::Reaching(Rc::new(Vec::new()))
+                } else {
+                    Value::Unknown
+                }
+            }
+            Value::Class(class) => {
+                let hit = self.class_field_db_written(*class, key, true)
+                    || match key {
+                        Some(k) => self.prop_db_written(k),
+                        None => self.any_prop_db_written(),
+                    };
+                if hit {
+                    Value::Reaching(Rc::new(Vec::new()))
+                } else {
+                    Value::Unknown
+                }
+            }
+            Value::Object(o) if o.opaque => {
+                let hit = match key {
+                    Some(k) => !o.absent.contains(&k.to_owned()) && self.prop_db_written(k),
+                    None => self.any_prop_db_written(),
+                };
+                if hit {
+                    Value::Reaching(Rc::new(Vec::new()))
+                } else {
+                    Value::Unknown
+                }
+            }
+            Value::Unknown | Value::Name(_) | Value::Row(_) => {
+                let hit = match key {
+                    Some(k) => self.prop_db_written(k),
+                    None => self.any_prop_db_written(),
+                };
+                if hit {
+                    Value::Reaching(Rc::new(Vec::new()))
+                } else {
+                    Value::Unknown
+                }
+            }
+            _ => Value::Unknown,
+        }
+    }
+    fn class_key_db_written(&self, ckey: usize, key: Option<&str>, is_static: bool) -> bool {
+        let (fields, any_field) = if is_static {
+            (
+                &self.shared_db.static_fields,
+                &self.shared_db.any_static_field,
+            )
+        } else {
+            (&self.shared_db.fields, &self.shared_db.any_field)
+        };
+        if any_field.contains(&ckey) {
+            return true;
+        }
+        match key {
+            Some(k) => fields.contains(&(ckey, k.to_owned())),
+            None => fields.iter().any(|(c, _)| *c == ckey),
+        }
+    }
+    fn class_field_db_written_exact(
+        &mut self,
+        class: ClassRef<'a>,
+        key: &str,
+        is_static: bool,
+    ) -> bool {
+        let empty = if is_static {
+            self.shared_db.static_fields.is_empty()
+        } else {
+            self.shared_db.fields.is_empty()
+        };
+        if empty {
+            return false;
+        }
+        let mut cur = Some(class);
+        for _ in 0..32 {
+            let Some(c) = cur else { break };
+            let fields = if is_static {
+                &self.shared_db.static_fields
+            } else {
+                &self.shared_db.fields
+            };
+            if fields.contains(&(c.key(), key.to_owned())) {
+                return true;
+            }
+            cur = self.super_class(c);
+        }
+        for file in 0..self.p.files.len() {
+            let fields = if is_static {
+                &self.shared_db.static_fields
+            } else {
+                &self.shared_db.fields
+            };
+            let candidates: Vec<&'a oxc_ast::ast::Class<'a>> = self.p.files[file]
+                .semantic
+                .nodes()
+                .iter()
+                .filter_map(|n| match n.kind() {
+                    oxc_ast::AstKind::Class(c)
+                        if fields.contains(&(std::ptr::from_ref(c) as usize, key.to_owned())) =>
+                    {
+                        Some(c)
+                    }
+                    _ => None,
+                })
+                .collect();
+            for c in candidates {
+                let other = ClassRef { file, class: c };
+                if other.key() != class.key()
+                    && (self.descends(other, class) || self.descends(class, other))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    pub(crate) fn class_field_db_written(
+        &mut self,
+        class: ClassRef<'a>,
+        key: Option<&str>,
+        is_static: bool,
+    ) -> bool {
+        let empty = if is_static {
+            self.shared_db.static_fields.is_empty() && self.shared_db.any_static_field.is_empty()
+        } else {
+            self.shared_db.fields.is_empty() && self.shared_db.any_field.is_empty()
+        };
+        if empty {
+            return false;
+        }
+        let mut cur = Some(class);
+        for _ in 0..32 {
+            let Some(c) = cur else { break };
+            if self.class_key_db_written(c.key(), key, is_static) {
+                return true;
+            }
+            cur = self.super_class(c);
+        }
+        // Also check subclasses / mixin targets whose field was written (#73 R1 #13).
+        for file in 0..self.p.files.len() {
+            let candidates: Vec<&'a oxc_ast::ast::Class<'a>> = self.p.files[file]
+                .semantic
+                .nodes()
+                .iter()
+                .filter_map(|n| match n.kind() {
+                    oxc_ast::AstKind::Class(c)
+                        if self.class_key_db_written(
+                            std::ptr::from_ref(c) as usize,
+                            key,
+                            is_static,
+                        ) =>
+                    {
+                        Some(c)
+                    }
+                    _ => None,
+                })
+                .collect();
+            for c in candidates {
+                let other = ClassRef { file, class: c };
+                if other.key() != class.key()
+                    && (self.descends(other, class) || self.descends(class, other))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    /// Emits `havoc_all` when reading a property may invoke a DB-reaching getter (#73 R1 #12).
+    pub(super) fn maybe_getter_havoc(
+        &mut self,
+        object: &Value<'a>,
+        key: Option<&str>,
+        result: &Value<'a>,
+        span: Span,
+    ) {
+        if self.pure > 0 {
+            return;
+        }
+        let accessor_match = match key {
+            Some(k) => self.writes.accessor(k),
+            None => self.writes.any_accessor(),
+        };
+        if !accessor_match {
+            return;
+        }
+        match object {
+            Value::Reaching(_) => {
+                self.mark_value_sites(object);
+                self.havoc_all(
+                    span,
+                    "reads a property that may invoke a getter reaching the database: anything may happen to tracked rows here",
+                );
+            }
+            Value::Mutable(id) if self.process_db.containers.contains(id) => {
+                self.mark_value_sites(object);
+                self.havoc_all(
+                    span,
+                    "reads a property on a mutated container that may invoke a getter reaching the database: anything may happen to tracked rows here",
+                );
+            }
+            Value::OneOf(alts) => {
+                let alts = alts.clone();
+                for alt in alts.iter() {
+                    self.maybe_getter_havoc(alt, key, result, span);
+                }
+            }
+            Value::Object(o) if o.opaque && self.value_reaches_db(object) => {
+                self.mark_value_sites(object);
+                self.havoc_all(
+                    span,
+                    "reads a property on an opaque object that may invoke a getter reaching the database: anything may happen to tracked rows here",
+                );
+            }
+            Value::Unknown | Value::Name(_) | Value::Row(_)
+                if matches!(result, Value::Reaching(_)) =>
+            {
+                self.mark_value_sites(result);
+                self.havoc_all(
+                    span,
+                    "reads a property that may invoke a defined getter reaching the database: anything may happen to tracked rows here",
+                );
+            }
+            Value::Instance(_) | Value::Class(_)
+                if self.class_db_accessor(object, key, MethodDefinitionKind::Get, true) =>
+            {
+                self.mark_value_sites(result);
+                self.havoc_all(
+                    span,
+                    "reads a property backed by a getter that reaches the database: anything may happen to tracked rows here",
+                );
+            }
+            _ => {}
+        }
+    }
+    /// Emits `havoc_all` when assigning to a property may invoke a DB-reaching setter (#73 R1 #12).
+    pub(super) fn maybe_setter_havoc(&mut self, object: &Value<'a>, key: Option<&str>, span: Span) {
+        if self.pure > 0 {
+            return;
+        }
+        let accessor_match = match key {
+            Some(k) => self.writes.accessor(k),
+            None => self.writes.any_accessor(),
+        };
+        if !accessor_match {
+            return;
+        }
+        match object {
+            Value::Reaching(_) => {
+                self.mark_value_sites(object);
+                self.havoc_all(
+                    span,
+                    "assigns a property that may invoke a setter reaching the database: anything may happen to tracked rows here",
+                );
+            }
+            Value::Mutable(id) if self.process_db.containers.contains(id) => {
+                self.mark_value_sites(object);
+                self.havoc_all(
+                    span,
+                    "assigns a property on a mutated container that may invoke a setter reaching the database: anything may happen to tracked rows here",
+                );
+            }
+            Value::OneOf(alts) => {
+                let alts = alts.clone();
+                for alt in alts.iter() {
+                    self.maybe_setter_havoc(alt, key, span);
+                }
+            }
+            Value::Object(o) if o.opaque && self.value_reaches_db(object) => {
+                self.mark_value_sites(object);
+                self.havoc_all(
+                    span,
+                    "assigns a property on an opaque object that may invoke a setter reaching the database: anything may happen to tracked rows here",
+                );
+            }
+            Value::Instance(_) | Value::Class(_)
+                if self.class_db_accessor(object, key, MethodDefinitionKind::Set, true) =>
+            {
+                self.havoc_all(
+                    span,
+                    "assigns a property backed by a setter that reaches the database: anything may happen to tracked rows here",
+                );
+            }
+            _ => {}
+        }
+    }
+    /// Whether `object` (an `Instance` or `Class`) defines a DB-reaching getter
+    /// or setter matching `key` (`None` = any). For getters, pure return-only
+    /// getters (like `get repo() { return this.prisma.order; }`) are excluded
+    /// because they perform no side effects on read.
+    pub(crate) fn class_db_accessor(
+        &mut self,
+        object: &Value<'a>,
+        key: Option<&str>,
+        kind: MethodDefinitionKind,
+        mark: bool,
+    ) -> bool {
+        let (start_class, is_static) = match object {
+            Value::Instance(inst) => (inst.class, false),
+            Value::Class(c) => (*c, true),
+            _ => return false,
+        };
+        let mut cur = Some(start_class);
+        for _ in 0..32 {
+            let Some(c) = cur else { break };
+            for element in &c.class.body.body {
+                let ClassElement::MethodDefinition(m) = element else {
+                    continue;
+                };
+                if m.r#static != is_static || m.kind != kind {
+                    continue;
+                }
+                let name_ok = match key {
+                    Some(k) => m.key.is_specific_static_name(k) || m.key.static_name().is_none(),
+                    None => true,
+                };
+                if !name_ok {
+                    continue;
+                }
+                if kind == MethodDefinitionKind::Get {
+                    let gv = self.getter_value(c, &m.value, object.clone());
+                    if matches!(gv, Value::Reaching(_)) {
+                        if mark {
+                            self.mark_value_sites(&gv);
+                        }
+                        return true;
+                    }
+                } else {
+                    let f = class_method(c, &m.value, object.clone(), None);
+                    if self.value_reaches_db(&f) {
+                        if mark {
+                            self.mark_value_sites(&f);
+                        }
+                        return true;
+                    }
+                }
+            }
+            cur = self.super_class(c);
+        }
+        false
     }
     fn instance_member(&mut self, inst: &Rc<Instance<'a>>, key: &str) -> Value<'a> {
         if let Some(fields) = &inst.fields
@@ -244,6 +707,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                     } else {
                                         iv
                                     };
+                                } else if self.pure == 0
+                                    && matches!(v, Value::Unknown)
+                                    && matches!(iv, Value::Object(_) | Value::Array(_))
+                                {
+                                    let id = self.fresh_id();
+                                    self.process_db.mutable_fields.entry(id).or_default().push((
+                                        inst.class.key(),
+                                        Some(key.to_owned()),
+                                        false,
+                                    ));
+                                    return Value::Mutable(id);
                                 }
                             }
                             let absent = prop.optional || self.optional(c.file, &prop.decorators);
@@ -258,7 +732,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 );
                                 match v {
                                     Value::Object(_) | Value::Array(_) => {
-                                        self.reaching_or_unknown(v)
+                                        if self.value_reaches_db(&v) {
+                                            Value::Reaching(Rc::new(vec![v]))
+                                        } else if self.pure == 0 {
+                                            let id = self.fresh_id();
+                                            self.process_db
+                                                .mutable_fields
+                                                .entry(id)
+                                                .or_default()
+                                                .push((
+                                                    inst.class.key(),
+                                                    Some(key.to_owned()),
+                                                    false,
+                                                ));
+                                            Value::Mutable(id)
+                                        } else {
+                                            Value::Unknown
+                                        }
                                     }
                                     other => other,
                                 }
@@ -353,7 +843,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// field somewhere: then any value (a database handle it starts with is
     /// kept, so its statements are still followed).
     fn unless_assigned(&mut self, key: &str, v: Value<'a>, class: ClassRef<'a>) -> Value<'a> {
-        if self.field_written(key, class) && !self.value_reaches_db(&v) {
+        if self.field_written(key, class)
+            && !self.value_reaches_db(&v)
+            && !matches!(v, Value::Mutable(_))
+        {
             Value::Unknown
         } else {
             v
@@ -380,7 +873,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     };
                     // Anything may change a shared object or array.
                     let v = match v {
-                        Value::Object(_) | Value::Array(_) => self.reaching_or_unknown(v),
+                        Value::Object(_) | Value::Array(_) => {
+                            if self.value_reaches_db(&v) {
+                                Value::Reaching(Rc::new(vec![v]))
+                            } else if self.pure == 0 {
+                                let id = self.fresh_id();
+                                self.process_db.mutable_fields.entry(id).or_default().push((
+                                    class.key(),
+                                    Some(key.to_owned()),
+                                    true,
+                                ));
+                                Value::Mutable(id)
+                            } else {
+                                Value::Unknown
+                            }
+                        }
                         other => other,
                     };
                     return self.unless_assigned(key, v, class);
@@ -413,6 +920,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             .unwrap_or_default();
         if let [Statement::ReturnStatement(r)] = body
             && let Some(e) = &r.argument
+            && !super::expr::expr_has_side_effect(e)
         {
             let v = self.eval_pure_this(class.file, e, this.clone());
             if !matches!(v, Value::Unknown) {

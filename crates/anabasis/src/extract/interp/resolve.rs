@@ -58,7 +58,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let name = import_key(&import.name)?;
         self.exported_declaration(target, name, depth + 1, stars)
     }
-    fn exported_declaration(
+    pub(super) fn exported_declaration(
         &self,
         file: FileId,
         name: &str,
@@ -145,17 +145,41 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 _ => Value::Unknown,
             };
         };
-        for frame in self.frames.iter().rev() {
-            if frame.file == file {
-                if let Some(v) = frame.locals.get(&symbol) {
-                    return v.clone();
-                }
-                if let Some(env) = &frame.env
-                    && let Some(v) = env.get(&symbol)
-                {
-                    return v.clone();
-                }
+        let found = self.frames.iter().rev().find_map(|frame| {
+            if frame.file != file {
+                return None;
             }
+            frame
+                .locals
+                .get(&symbol)
+                .or_else(|| frame.env.as_ref().and_then(|env| env.get(&symbol)))
+                .cloned()
+        });
+        if let Some(v) = found {
+            if let Some(mut vals) = self
+                .process_db
+                .assigned_locals
+                .get(&(file, symbol))
+                .cloned()
+                && !matches!(v, Value::Reaching(_))
+            {
+                if self.value_reaches_db(&v) {
+                    vals.push(v);
+                }
+                return Value::Reaching(Rc::new(vals));
+            }
+            return v;
+        }
+        if let Some(vals) = self
+            .process_db
+            .assigned_locals
+            .get(&(file, symbol))
+            .cloned()
+        {
+            return Value::Reaching(Rc::new(vals));
+        }
+        if self.shared_db.globals.contains(&(file, symbol)) {
+            return Value::Reaching(Rc::new(Vec::new()));
         }
         let scoping = self.p.files[file].semantic.scoping();
         if scoping.symbol_scope_id(symbol) == scoping.root_scope_id() {
@@ -174,6 +198,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     pub(crate) fn module_value(&mut self, file: FileId, symbol: SymbolId) -> Value<'a> {
         let key = (file, symbol);
+        if self.shared_db.globals.contains(&key) {
+            return Value::Reaching(Rc::new(Vec::new()));
+        }
         if let Some(v) = self.module_values.get(&key) {
             return v.clone();
         }
@@ -186,6 +213,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         value
     }
     fn compute_module_value(&mut self, file: FileId, symbol: SymbolId) -> Value<'a> {
+        if self.shared_db.globals.contains(&(file, symbol)) {
+            return Value::Reaching(Rc::new(Vec::new()));
+        }
         if let Some(import) = self.p.files[file].imports.get(&symbol).cloned() {
             return match self.p.resolve(file, &import.specifier) {
                 Some(target) => match import_key(&import.name) {

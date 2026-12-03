@@ -279,8 +279,43 @@ pub(crate) struct Extractor<'p, 'a> {
     pub summaries: HashMap<summary::SummaryKey, summary::Summary>,
     pub summarizing: Vec<summary::SummaryKey>,
     pub summary_read: usize,
+    /// Cross-process DB-reaching writes to shared state (class fields, module
+    /// bindings, or untracked objects), converged by `extract`'s fixed point.
+    pub(crate) shared_db: SharedDbState,
+    /// Module-level `Value::Mutable(id)` containers mapped back to their
+    /// declaring `(file, symbol)`s so mutating them promotes to `shared_db.globals`.
+    pub(crate) mutable_globals: HashMap<u32, Vec<(FileId, SymbolId)>>,
+    /// Per-process DB-reaching mutation tracking (#73).
+    pub(crate) process_db: ProcessDbState<'a>,
     /// The summary being computed called code it lost track of.
     pub summary_lost: bool,
+}
+
+#[derive(Default, Clone, PartialEq, Eq)]
+pub(crate) struct SharedDbState {
+    pub fields: HashSet<(usize, String)>,
+    pub any_field: HashSet<usize>,
+    pub static_fields: HashSet<(usize, String)>,
+    pub any_static_field: HashSet<usize>,
+    pub globals: HashSet<(FileId, SymbolId)>,
+    pub props: HashSet<String>,
+    pub any_prop: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ProcessDbState<'a> {
+    pub containers: HashSet<u32>,
+    pub container_links: HashMap<u32, Vec<u32>>,
+    pub container_sites: HashMap<u32, Vec<Value<'a>>>,
+    /// `(class_key, field_name_or_any, is_static)` targets holding a `Value::Mutable`.
+    pub mutable_fields: HashMap<u32, Vec<(usize, Option<String>, bool)>>,
+    /// Property names on unknown objects holding a `Value::Mutable`.
+    pub mutable_props: HashMap<u32, Vec<Option<String>>>,
+    pub marked_containers: HashSet<u32>,
+    pub marked_func_ptrs: HashSet<usize>,
+    pub assigned_locals: HashMap<(FileId, SymbolId), Vec<Value<'a>>>,
+    pub written_props: HashSet<String>,
+    pub written_any_prop: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -346,14 +381,20 @@ pub fn extract(
     // and so are the writes of it, until the set closes (backward slicing).
     // Extraction is cheap, so it runs again with the wider set.
     let mut extra: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut shared = SharedDbState::default();
     loop {
-        let (ir, wanted, counts) = extract_once(project, promises, &extra, framework)?;
+        let (ir, wanted, next_shared, counts) =
+            extract_once(project, promises, &extra, &shared, framework)?;
         let mut grew = false;
         for (entity, fields) in wanted {
             let set = extra.entry(entity).or_default();
             for f in fields {
                 grew |= set.insert(f);
             }
+        }
+        if next_shared != shared {
+            shared = next_shared;
+            grew = true;
         }
         if !grew {
             return Ok((ir, counts));
@@ -367,9 +408,10 @@ fn extract_once(
     project: &Project<'_>,
     promises: &Promises,
     extra: &Wanted,
+    shared: &SharedDbState,
     framework: Framework,
-) -> Result<(Ir, Wanted, CallCounts), miette::Report> {
-    let mut ex = Extractor::new(project, promises, extra, framework);
+) -> Result<(Ir, Wanted, SharedDbState, CallCounts), miette::Report> {
+    let mut ex = Extractor::new(project, promises, extra, shared, framework);
     ex.resolve_cuts(&promises.cuts)?;
     ex.resolve_links(promises)?;
     let mut processes = Vec::new();
@@ -442,6 +484,7 @@ fn extract_once(
         drop_moved_parent_locks(&mut process.body, &ex);
     }
     let transition_tables = ex.transition_tables();
+    ex.process_db = ProcessDbState::default();
     ex.report_unrecognized_entry_points(&processed);
     ex.report_unused_callbacks();
     ex.unused_deliveries()?;
@@ -458,7 +501,7 @@ fn extract_once(
         providers: promises.providers.clone(),
         uncovered: ex.uncovered.into_iter().collect(),
     };
-    Ok((ir, ex.wanted, ex.callees.counts()))
+    Ok((ir, ex.wanted, ex.shared_db, ex.callees.counts()))
 }
 
 /// Whether generic mode keeps an entry point: its code reaches the database
@@ -509,7 +552,13 @@ pub(crate) fn top_level_classes<'a>(project: &Project<'a>, file: FileId) -> Vec<
 }
 
 impl<'p, 'a> Extractor<'p, 'a> {
-    fn new(p: &'p Project<'a>, promises: &Promises, extra: &Wanted, framework: Framework) -> Self {
+    fn new(
+        p: &'p Project<'a>,
+        promises: &Promises,
+        extra: &Wanted,
+        shared: &SharedDbState,
+        framework: Framework,
+    ) -> Self {
         let mut ents = Vec::new();
         let mut model_entity = vec![None; p.schema.models.len()];
         // The foreign keys a count of related rows ties to a promise's row,
@@ -778,6 +827,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             summaries: HashMap::new(),
             summarizing: Vec::new(),
             summary_read: usize::MAX,
+            shared_db: shared.clone(),
+            mutable_globals: HashMap::new(),
+            process_db: ProcessDbState::default(),
             summary_lost: false,
             settled: 0,
             moved_keys: BTreeSet::new(),
@@ -1141,6 +1193,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.ambient_loops = 0;
         self.pending_name = None;
         self.callback_outcome = None;
+        self.process_db = ProcessDbState::default();
         let exit = self.fresh_id();
         self.frames = vec![Frame {
             file: entry.file,

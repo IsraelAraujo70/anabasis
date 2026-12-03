@@ -48,11 +48,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Expression::ArrayExpression(a) => {
                 let mut items = Vec::new();
                 let mut known = true;
+                let mut reaching = Vec::new();
+                let mut unknown_spreads = Vec::new();
                 for element in &a.elements {
                     match element {
                         ArrayExpressionElement::SpreadElement(s) => match self.eval(&s.argument) {
                             Value::Array(inner) => items.extend(inner.iter().cloned()),
-                            _ => known = false,
+                            other => {
+                                known = false;
+                                if self.value_reaches_db(&other) {
+                                    reaching.push(other);
+                                } else {
+                                    unknown_spreads.push(other);
+                                }
+                            }
                         },
                         ArrayExpressionElement::Elision(_) => items.push(Value::Undefined),
                         other => {
@@ -66,7 +75,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if known {
                     Value::Array(Rc::new(items))
                 } else {
-                    Value::Unknown
+                    for item in &items {
+                        if self.value_reaches_db(item) {
+                            reaching.push(item.clone());
+                        }
+                    }
+                    if !reaching.is_empty() {
+                        Value::Reaching(Rc::new(reaching))
+                    } else if let Some(m) = self.merge_mutables_slice(&items, &unknown_spreads) {
+                        m
+                    } else {
+                        Value::Unknown
+                    }
                 }
             }
             Expression::ObjectExpression(o) => self.eval_object(o),
@@ -148,15 +168,41 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     return Value::Unknown;
                 }
                 if a.operator.is_logical() {
-                    // `x ??= await f()`: f may or may not run.
+                    // `x ??= await f()`: f may or may not run, and the result
+                    // may be either the prior LHS value or the new RHS (#73).
+                    let lhs = self.eval_assignment_target(&a.left);
+                    let mut rhs = Value::Unknown;
                     let then = self.capture(|x| {
-                        x.eval(&a.right);
+                        rhs = x.eval(&a.right);
+                        x.assign_target(&a.left, &rhs, a.span);
                     });
                     let site = self.site(a.span);
                     self.emit_branch(ICond::Opaque, site, then);
+                    let mut alts = Vec::new();
+                    if self.value_reaches_db(&lhs) {
+                        alts.push(lhs.clone());
+                    }
+                    if self.value_reaches_db(&rhs) {
+                        alts.push(rhs.clone());
+                    }
+                    if !alts.is_empty() {
+                        return Value::Reaching(Rc::new(alts));
+                    }
+                    if let Some(m) = self.merge_mutables(&lhs, &rhs) {
+                        return m;
+                    }
                     return Value::Unknown;
                 }
-                self.eval(&a.right)
+                let rhs = self.eval(&a.right);
+                self.assign_target(&a.left, &rhs, a.span);
+                rhs
+            }
+            Expression::UpdateExpression(u) => {
+                if self.pure == 0 {
+                    self.eval_simple_assignment_target(&u.argument);
+                    self.assign_simple_target(&u.argument, &Value::Unknown, u.span);
+                }
+                Value::Unknown
             }
             Expression::SequenceExpression(s) => {
                 let mut last = Value::Undefined;
@@ -316,6 +362,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     fn eval_object(&mut self, o: &'a ObjectExpression<'a>) -> Value<'a> {
         let mut obj = Obj::default();
+        let mut opaque_db: Vec<Value<'a>> = Vec::new();
+        let mut opaque_vals: Vec<Value<'a>> = Vec::new();
+        let mut has_accessor = false;
         for prop in &o.properties {
             match prop {
                 ObjectPropertyKind::ObjectProperty(p) => {
@@ -340,11 +389,27 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     match key {
                         _ if proto => {
                             obj.opaque = true;
+                            if self.value_reaches_db(&value) {
+                                opaque_db.push(value.clone());
+                            } else {
+                                opaque_vals.push(value.clone());
+                            }
                             obj.props.push(("__proto__".into(), value));
                         }
                         Some(key) => obj.props.push((key, value)),
                         None => {
-                            obj.props.clear();
+                            if self.value_reaches_db(&value) {
+                                opaque_db.push(value);
+                            } else {
+                                opaque_vals.push(value);
+                            }
+                            for (_, v) in obj.props.drain(..) {
+                                if self.value_reaches_db(&v) {
+                                    opaque_db.push(v);
+                                } else {
+                                    opaque_vals.push(v);
+                                }
+                            }
                             obj.opaque = true;
                             obj.absent.clear();
                         }
@@ -370,7 +435,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         obj.props.extend(inner.props.iter().cloned());
                     }
                     Value::Undefined | Value::Null => {}
-                    _ => {
+                    other => {
+                        if self.value_reaches_db(&other) {
+                            opaque_db.push(other);
+                        } else {
+                            opaque_vals.push(other);
+                        }
                         self.overridable(&mut obj);
                         obj.absent.clear();
                     }
@@ -383,11 +453,50 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     // A getter or setter runs code on every access, and a
                     // computed name hides which property it is.
                     _ => {
-                        obj.props.clear();
+                        if m.kind != ObjectMethodKind::Method {
+                            has_accessor = true;
+                        }
+                        let f = self.closure(FuncKind::Function(&m.value), false);
+                        if self.value_reaches_db(&f) {
+                            opaque_db.push(f);
+                        } else {
+                            opaque_vals.push(f);
+                        }
+                        for (_, v) in obj.props.drain(..) {
+                            if self.value_reaches_db(&v) {
+                                opaque_db.push(v);
+                            } else {
+                                opaque_vals.push(v);
+                            }
+                        }
                         obj.opaque = true;
                         obj.absent.clear();
                     }
                 },
+            }
+        }
+        if has_accessor {
+            // A getter/setter declared before a DB-reaching property (e.g.
+            // `{ get run() { return this.d.update(...); }, d: prisma.order }`)
+            // can reach the DB via `this` (#73 R2 #6a).
+            for (_, v) in &obj.props {
+                if self.value_reaches_db(v) {
+                    opaque_db.push(v.clone());
+                }
+            }
+        }
+        if !opaque_db.is_empty() {
+            for (_, v) in obj.props {
+                if self.value_reaches_db(&v) {
+                    opaque_db.push(v);
+                }
+            }
+            return Value::Reaching(Rc::new(opaque_db));
+        }
+        if obj.opaque && !opaque_vals.is_empty() {
+            let prop_vals: Vec<Value<'a>> = obj.props.iter().map(|(_, v)| v.clone()).collect();
+            if let Some(m) = self.merge_mutables_slice(&opaque_vals, &prop_vals) {
+                return m;
             }
         }
         Value::Object(Rc::new(obj))
@@ -581,6 +690,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         if self.value_reaches_db(&a) || self.value_reaches_db(&b) {
             Value::Reaching(Rc::new(vec![a, b]))
+        } else if let Some(m) = self.merge_mutables(&a, &b) {
+            m
         } else {
             Value::Unknown
         }
@@ -606,6 +717,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if let Some(reaching) = reaching {
                     return reaching;
                 }
+                if let Some(m) = self.merge_mutables(&left, &right) {
+                    return m;
+                }
                 Value::Cond(ICond::And(vec![lc, rc]))
             }
             LogicalOperator::Or => {
@@ -615,6 +729,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 if let Some(reaching) = reaching {
                     return reaching;
+                }
+                if let Some(m) = self.merge_mutables(&left, &right) {
+                    return m;
                 }
                 Value::Cond(ICond::Or(vec![lc, rc]))
             }
@@ -648,7 +765,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             ..(*t).clone()
                         }))
                     }
-                    // Never nullish.
+                    // Never nullish (a type-only `Instance` with no container or
+                    // `new` fields may still be `undefined` at runtime, #73 R2 #10).
                     Value::Str(_)
                     | Value::Num(_)
                     | Value::Bool(_)
@@ -656,11 +774,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     | Value::Array(_)
                     | Value::Object(_)
                     | Value::Func(_)
-                    | Value::Instance(_)
                     | Value::Class(_)
                     | Value::Enum(_)
                     | Value::Db(_)
                     | Value::Delegate(..) => left,
+                    Value::Instance(ref i) if i.fields.is_some() || i.container => left,
                     // Some of several known values: each nullish one
                     // gives way to the right side.
                     Value::OneOf(_) if chosen.is_some() => chosen.unwrap_or(Value::Unknown),
@@ -740,31 +858,132 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match callee {
             Value::Class(class) => {
                 let mut fields = HashMap::new();
-                if let Some(ctor) = constructor(class) {
+                let mut non_prop_db = false;
+                let mut ctor_has_body = false;
+                let mut ctor_found = None;
+                let mut cur = Some(class);
+                for _ in 0..32 {
+                    let Some(c) = cur else { break };
+                    if let Some(ctor) = constructor(c) {
+                        ctor_found = Some((c, ctor));
+                        break;
+                    }
+                    cur = self.super_class(c);
+                }
+                if let Some((ctor_class, ctor)) = ctor_found {
+                    let mut prop_params = vec![false; ctor.params.items.len()];
                     for (i, param) in ctor.params.items.iter().enumerate() {
-                        if param.accessibility.is_some() || param.readonly {
-                            for id in param.pattern.get_binding_identifiers() {
-                                let v = args.get(i).cloned().unwrap_or(Value::Undefined);
-                                fields.insert(id.name.as_str().to_owned(), v);
+                        let mut v = args.get(i).cloned().unwrap_or(Value::Undefined);
+                        if let Some(init) = &param.initializer
+                            && self.pure == 0
+                        {
+                            let prev_file = self.frames.last().map(|f| f.file);
+                            if prev_file == Some(ctor_class.file) {
+                                v = self.with_default(v, init);
+                            } else {
+                                let dv = self.eval_pure_this(ctor_class.file, init, Value::Unknown);
+                                if matches!(v, Value::Undefined) {
+                                    v = dv;
+                                } else if self.value_reaches_db(&dv) {
+                                    v = self.merge(v, dv);
+                                }
                             }
                         }
+                        if param.accessibility.is_some() || param.readonly {
+                            prop_params[i] = true;
+                            for id in param.pattern.get_binding_identifiers() {
+                                fields.insert(id.name.as_str().to_owned(), v.clone());
+                            }
+                        } else if self.value_reaches_db(&v) {
+                            non_prop_db = true;
+                        }
                     }
+                    for (i, arg) in args.iter().enumerate() {
+                        if !prop_params.get(i).copied().unwrap_or(false)
+                            && self.value_reaches_db(arg)
+                        {
+                            non_prop_db = true;
+                        }
+                    }
+                    if let Some(body) = &ctor.body {
+                        ctor_has_body = !body.statements.is_empty();
+                    }
+                } else if args.iter().any(|a| self.value_reaches_db(a)) {
+                    non_prop_db = true;
                 }
-                Value::Instance(Rc::new(Instance {
+                let inst = Value::Instance(Rc::new(Instance {
                     class,
-                    fields: Some(fields),
+                    fields: Some(fields.clone()),
                     container: false,
-                }))
+                }));
+                if self.pure == 0 {
+                    if non_prop_db {
+                        self.shared_db.any_field.insert(class.key());
+                        let db_arg = args
+                            .iter()
+                            .find(|a| self.value_reaches_db(a))
+                            .cloned()
+                            .unwrap_or(Value::Reaching(Rc::new(Vec::new())));
+                        for arg in &args {
+                            self.taint_mutables_in(arg, &db_arg);
+                        }
+                        if ctor_has_body || ctor_found.is_none() {
+                            for arg in &args {
+                                if self.value_reaches_db(arg) {
+                                    self.mark_value_sites(arg);
+                                }
+                            }
+                            self.havoc_all(
+                                n.span,
+                                "passes database access to a constructor whose body the extractor does not execute: anything may happen to tracked rows here",
+                            );
+                        }
+                    } else if ctor_has_body && let Some((ctor_class, ctor)) = ctor_found {
+                        let ctor_fn = super::member::class_method(
+                            ctor_class,
+                            ctor,
+                            inst.clone(),
+                            Some("constructor"),
+                        );
+                        if self.value_reaches_db(&ctor_fn) {
+                            self.shared_db.any_field.insert(class.key());
+                            for arg in &args {
+                                self.taint_mutables_in(arg, &ctor_fn);
+                            }
+                            self.mark_value_sites(&ctor_fn);
+                            self.havoc_all(
+                                n.span,
+                                "constructs a class whose constructor body reaches the database: anything may happen to tracked rows here",
+                            );
+                        }
+                    }
+                    // Instance field initializers run during `new` (#73 R2 #7b).
+                    self.check_instance_field_initializers(class, &inst, n.span);
+                }
+                inst
             }
             _ => {
                 let db = args.iter().any(|a| self.value_reaches_db(a));
-                if db {
+                let reaches_callee = self.callee_class_reaches_db(&callee);
+                if db || reaches_callee {
+                    let db_arg = args
+                        .iter()
+                        .find(|a| self.value_reaches_db(a))
+                        .cloned()
+                        .unwrap_or_else(|| callee.clone());
+                    for arg in &args {
+                        self.taint_mutables_in(arg, &db_arg);
+                    }
+                    self.mark_sites(&n.callee);
+                    self.mark_arg_sites(&n.arguments);
                     self.havoc_all(
                         n.span,
                         "passes database access to a constructor the extractor cannot follow: anything may happen to tracked rows here",
                     );
+                    Value::Reaching(Rc::new(vec![db_arg]))
+                } else {
+                    Value::Unknown
                 }
-                Value::Unknown
             }
         }
     }
@@ -781,6 +1000,72 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match self.lookup(id) {
             Value::Class(class) => self.extends_client(class),
             _ => false,
+        }
+    }
+    /// Whether `callee` in `new callee(...)` may reach the DB, including
+    /// NestJS `Value::Class` / `Value::OneOf` of classes whose methods/fields
+    /// reach the DB (#73 R2 #7a).
+    fn callee_class_reaches_db(&mut self, callee: &Value<'a>) -> bool {
+        match callee {
+            Value::Class(c) => self.class_reaches_db(*c, *c, false),
+            Value::OneOf(alts) => {
+                let alts = alts.clone();
+                alts.iter().any(|a| self.callee_class_reaches_db(a))
+            }
+            other => self.value_reaches_db(other),
+        }
+    }
+    /// Checks instance field initializers along `class`'s inheritance chain
+    /// during `new Class(...)` so side-effecting DB writes in field initializers
+    /// never vanish (#73 R2 #7b).
+    fn check_instance_field_initializers(
+        &mut self,
+        class: ClassRef<'a>,
+        inst: &Value<'a>,
+        span: oxc_span::Span,
+    ) {
+        let mut cur = Some(class);
+        for _ in 0..32 {
+            let Some(c) = cur else { break };
+            for el in &c.class.body.body {
+                let init = match el {
+                    ClassElement::PropertyDefinition(p) if !p.r#static => p.value.as_ref(),
+                    ClassElement::AccessorProperty(a) if !a.r#static => a.value.as_ref(),
+                    _ => None,
+                };
+                let Some(init) = init else { continue };
+                if !expr_has_side_effect(init) {
+                    continue;
+                }
+                let exit = self.fresh_id();
+                let via = self.frame().via.clone();
+                self.frames.push(Frame {
+                    file: c.file,
+                    locals: HashMap::new(),
+                    env: None,
+                    this: inst.clone(),
+                    via,
+                    exit,
+                    returns: Vec::new(),
+                    func: 0,
+                    breakables: Vec::new(),
+                    home: Some(c),
+                });
+                let reaches = self.expr_reaches_db(init, false);
+                if reaches {
+                    self.mark_sites(init);
+                }
+                self.frames.pop();
+                if reaches {
+                    self.shared_db.any_field.insert(class.key());
+                    self.havoc_all(
+                        span,
+                        "constructs a class whose field initializer executes database code: anything may happen to tracked rows here",
+                    );
+                    return;
+                }
+            }
+            cur = self.super_class(c);
         }
     }
     pub(crate) fn eval_args(&mut self, args: &'a [Argument<'a>]) -> Vec<Value<'a>> {
@@ -891,6 +1176,38 @@ fn fallback_set<'a>(left: &Value<'a>, right: &Value<'a>) -> Option<Value<'a>> {
         }
     }
     callee_set(&out)
+}
+
+/// Whether evaluating `e` (without invoking nested functions) may run calls,
+/// assignments, or other side effects.
+pub(super) fn expr_has_side_effect(e: &Expression<'_>) -> bool {
+    struct Check(bool);
+    impl<'a> oxc_ast_visit::Visit<'a> for Check {
+        fn visit_function(
+            &mut self,
+            _it: &oxc_ast::ast::Function<'a>,
+            _flags: oxc_semantic::ScopeFlags,
+        ) {
+        }
+        fn visit_arrow_function_expression(
+            &mut self,
+            _it: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+        }
+        fn visit_expression(&mut self, it: &Expression<'a>) {
+            if self.0 {
+                return;
+            }
+            if may_run_code(it) {
+                self.0 = true;
+                return;
+            }
+            oxc_ast_visit::walk::walk_expression(self, it);
+        }
+    }
+    let mut check = Check(false);
+    oxc_ast_visit::Visit::visit_expression(&mut check, e);
+    check.0
 }
 
 /// An expression that may itself run code: whatever follows it may see an

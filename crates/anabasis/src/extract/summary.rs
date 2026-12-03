@@ -82,7 +82,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         span: Span,
     ) -> Option<Summary> {
         let key = summary_key(func)?;
-        if !args.iter().all(plain_data) {
+        if !args.iter().all(|a| self.plain_data(a)) {
             return None;
         }
         if !self.func_reaches_db(func) {
@@ -162,23 +162,47 @@ impl<'p, 'a> Extractor<'p, 'a> {
             std::mem::take(&mut self.ambient_loops),
             std::mem::take(&mut self.tries),
             self.summarize_at.take(),
+            std::mem::take(&mut self.process_db),
         );
         let ops = self.capture(|x| {
             x.call_func(func, vec![Value::Unknown; params], span);
         });
-        (
-            self.ambient,
-            self.ambient_ctx,
-            self.ambient_store,
-            self.ambient_pending,
-            self.ambient_body_depth,
-            self.txs,
-            self.choices,
-            self.loops,
-            self.ambient_loops,
-            self.tries,
-            self.summarize_at,
+        let (
+            ambient,
+            ambient_ctx,
+            ambient_store,
+            ambient_pending,
+            ambient_body_depth,
+            txs,
+            choices,
+            loops,
+            ambient_loops,
+            tries,
+            summarize_at,
+            saved_process_db,
         ) = saved;
+        self.ambient = ambient;
+        self.ambient_ctx = ambient_ctx;
+        self.ambient_store = ambient_store;
+        self.ambient_pending = ambient_pending;
+        self.ambient_body_depth = ambient_body_depth;
+        self.txs = txs;
+        self.choices = choices;
+        self.loops = loops;
+        self.ambient_loops = ambient_loops;
+        self.tries = tries;
+        self.summarize_at = summarize_at;
+        let detached_db = std::mem::replace(&mut self.process_db, saved_process_db);
+        if detached_db.written_any_prop
+            || !detached_db.written_props.is_empty()
+            || !detached_db.containers.is_empty()
+        {
+            self.summary_lost = true;
+            if detached_db.written_any_prop {
+                self.shared_db.any_prop = true;
+            }
+            self.shared_db.props.extend(detached_db.written_props);
+        }
         self.frames = frames;
         ops
     }
@@ -327,26 +351,28 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
 }
 
-/// A value no database work can be reached through: what an argument must
-/// be for a summary computed with unknown arguments to stand for the call.
-fn plain_data(v: &Value<'_>) -> bool {
-    match v {
-        Value::Unknown
-        | Value::Missing
-        | Value::Undefined
-        | Value::Null
-        | Value::Bool(_)
-        | Value::Num(_)
-        | Value::Str(_)
-        | Value::Template(_)
-        | Value::Name(_)
-        | Value::Status(_)
-        | Value::Row(_)
-        | Value::Count(_)
-        | Value::Enum(_) => true,
-        Value::Array(items) => items.iter().all(plain_data),
-        Value::Object(o) => !o.opaque && o.props.iter().all(|(_, v)| plain_data(v)),
-        _ => false,
+impl<'p, 'a> Extractor<'p, 'a> {
+    /// A value no database work can be reached through: what an argument must
+    /// be for a summary computed with unknown arguments to stand for the call.
+    fn plain_data(&self, v: &Value<'_>) -> bool {
+        match v {
+            Value::Unknown
+            | Value::Missing
+            | Value::Undefined
+            | Value::Null
+            | Value::Bool(_)
+            | Value::Num(_)
+            | Value::Str(_)
+            | Value::Template(_)
+            | Value::Name(_)
+            | Value::Status(_)
+            | Value::Row(_)
+            | Value::Count(_)
+            | Value::Enum(_) => true,
+            Value::Array(items) => items.iter().all(|item| self.plain_data(item)),
+            Value::Object(o) => !o.opaque && o.props.iter().all(|(_, v)| self.plain_data(v)),
+            _ => false,
+        }
     }
 }
 
