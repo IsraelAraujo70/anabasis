@@ -1631,7 +1631,7 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str, last_at: &s
             continue;
         };
         let stmt = &proc.stmts[action.stmt];
-        let outcome = action.micro.iter().find_map(|m| match m {
+        let outcome = action.micro.iter().rev().find_map(|m| match m {
             Micro::Run { outcome, .. } => Some(*outcome),
             _ => None,
         });
@@ -1773,7 +1773,7 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str, last_at: &s
         };
         // What a provider said on the way, when the run keeps it.
         let local = after.vars.get(&format!("p{pid}")).and_then(|runs| {
-            if model.single_active_run {
+            if model.single_active() {
                 Some(runs.clone())
             } else {
                 runs.items().get(k.wrapping_sub(1)).cloned()

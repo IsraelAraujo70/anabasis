@@ -273,10 +273,11 @@ pub struct Model {
     pub collapsed: Vec<(usize, String)>,
     /// The havocs of the row as one step of the model, when they can be.
     pub havoc: Option<HavocStep>,
-    /// Under a subsumed `Havoc` step on a built-in status model with no
-    /// providers, every shared-state change another process or concurrent run
-    /// could make outside a held lock is already subsumed by `Havoc`, so at
-    /// most one run across all processes needs to be non-idle at a time.
+    /// Under a subsumed `Havoc` step on a single-row model with no providers,
+    /// no rewritten related-row ops, and empty `set_later`, every shared-state
+    /// change another process or concurrent run could make outside a held lock
+    /// is already subsumed by `Havoc` whenever `follow == values`, so at most
+    /// one run across all processes needs to be non-idle at a time.
     pub single_active_run: bool,
 }
 
@@ -339,6 +340,13 @@ impl Model {
     /// The tracked fields of a row: numbers, then relations.
     pub fn tracked(&self) -> Vec<&String> {
         self.nums.iter().chain(&self.refs).collect()
+    }
+
+    /// Whether the model runs with at most one active stateful run at a time:
+    /// enabled under subsumed `Havoc` when `follow == values` (so every
+    /// non-halting state stays in `Havoc`'s chosen range).
+    pub fn single_active(&self) -> bool {
+        self.single_active_run && self.follow == self.values
     }
 }
 pub struct Proc {

@@ -4,113 +4,170 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::proc::{Mode, Outbox, ProcCompiler};
-use super::reduce::{all_txs_single_step, reduce_proc};
+use super::reduce::{ReduceOpts, all_txs_single_step, reduce_proc};
 use super::summaries::{
     any_op, exact_read_fields, mutated, promise_fields, resolve_summaries, waits,
 };
 use super::units::{Unit, in_units, off_grid, proc_ints, promise_ints, widen};
 use super::{
     Action, Counter, FieldKind, HavocStep, Heard, IrRef, LeaseModel, Micro, Model, ModelProvider,
-    PRESENT, ParentModel, Place, Proc, PromiseModel, Stmt, StmtKind, Target,
+    Outcome, PRESENT, ParentModel, Place, Proc, PromiseModel, Stmt, StmtKind, Target,
 };
 use crate::check::run::{Budget, Over};
 use crate::ir::{Entity, Loc, Op, PromiseKind, Provider, Rule, Term, UserPromise};
 
-/// Runs the havoc-only processes of the same shape as one, as the model's
-/// processes are built: the first stays, and each of its statements stands
-/// for the matching statement of every other one ([`Stmt::places`]), which
-/// leaves the model before it takes any memory. Why that keeps every
-/// behaviour is in `docs/model.md` ("Havoc-only processes"). Not for a
-/// lease's model, where a havoc may take the lease for the run it is in, nor
-/// for `conform`, whose traces name every process.
+/// Canonical effect key of a statement inside a havoc-only process: two
+/// statements with the same key produce identical TLA+ transitions (modulo
+/// their source location), so they collapse into one stateless `idle -> idle`
+/// action whose `places` collects every location.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum HavocKey {
+    Row { parent: bool },
+    Count { counter: usize, parent: bool },
+    Msg { parent: bool },
+}
+
+fn havoc_key(stmt: &Stmt) -> Option<HavocKey> {
+    if stmt.in_tx || stmt.atomic || stmt.needs_born || stmt.needs_set.is_some() {
+        return None;
+    }
+    match stmt.kind {
+        StmtKind::Havoc => Some(HavocKey::Row {
+            parent: stmt.parent,
+        }),
+        StmtKind::CountHavoc { counter } => Some(HavocKey::Count {
+            counter,
+            parent: stmt.parent,
+        }),
+        StmtKind::MsgHavoc => Some(HavocKey::Msg {
+            parent: stmt.parent,
+        }),
+        _ => None,
+    }
+}
+
+/// Runs havoc-only processes with the same canonical set of havoc effects as
+/// one stateless process, as the model's processes are built: the first stays
+/// with one `idle -> idle` action per distinct `(StmtKind, parent)` effect,
+/// and each canonical statement stands for every matching havoc statement
+/// across all collapsed processes ([`Stmt::places`]). Why that keeps every
+/// behaviour is in `docs/model.md` ("Havoc-only processes"). Not for a lease's
+/// model, where a havoc may take the lease for the run it is in, nor for
+/// `conform`, whose traces name every process.
 #[derive(Default)]
 struct Collapse {
-    /// The process standing for each shape, by its index in the model.
-    shapes: BTreeMap<String, usize>,
+    /// The canonical process standing for each havoc effect signature, by its
+    /// index in the model.
+    shapes: BTreeMap<Vec<HavocKey>, usize>,
     /// The processes that run as another one: pid and name.
     collapsed: Vec<(usize, String)>,
 }
 
 impl Collapse {
-    fn push(&mut self, procs: &mut Vec<Proc>, mut proc: Proc) {
-        let place = |s: &Stmt| Place {
-            process: proc.id.clone(),
-            at: s.at.clone(),
-            via: s.via.clone(),
-        };
-        let Some(shape) = havoc_only(&proc) else {
+    fn push(&mut self, procs: &mut Vec<Proc>, proc: Proc) {
+        let Some((shape, canon_stmts, canon_actions)) = canonicalize_havoc_only(&proc) else {
             procs.push(proc);
             return;
         };
         match self.shapes.get(&shape) {
             Some(&i) => {
-                for (kept, s) in procs[i].stmts.iter_mut().zip(&proc.stmts) {
-                    kept.places.push(place(s));
+                for (kept, s) in procs[i].stmts.iter_mut().zip(canon_stmts) {
+                    kept.places.extend(s.places);
                 }
-                self.collapsed.push((proc.pid, proc.id.clone()));
+                self.collapsed.push((proc.pid, proc.id));
             }
             None => {
-                let places: Vec<Place> = proc.stmts.iter().map(place).collect();
-                for (s, p) in proc.stmts.iter_mut().zip(places) {
-                    s.places = vec![p];
-                }
                 self.shapes.insert(shape, procs.len());
-                procs.push(proc);
+                procs.push(Proc {
+                    pid: proc.pid,
+                    id: proc.id,
+                    stmts: canon_stmts,
+                    fields: Vec::new(),
+                    actions: canon_actions,
+                });
             }
         }
     }
 
-    /// A process that stands for no other one stays as it was.
+    /// A statement that stands for only one place stays as it was.
     fn finish(self, procs: &mut [Proc]) -> Vec<(usize, String)> {
         for proc in procs {
-            if proc.stmts.iter().all(|s| s.places.len() < 2) {
-                proc.stmts.iter_mut().for_each(|s| s.places.clear());
+            for s in &mut proc.stmts {
+                if s.places.len() < 2 {
+                    s.places.clear();
+                }
             }
         }
         self.collapsed
     }
 }
 
-/// The shape of a havoc-only process, without its places; `None` for any
-/// other process. A havoc-only process has only havocs outside a
-/// transaction, its steps only run them and may end the run by throwing
-/// (no test, transaction end, loop, input or provider), and every step it can take from anywhere it can also
-/// take from idle and end idle: then a run of it never needs a state of its
-/// own to do what another run does. Two processes of the same shape have the
-/// same steps, with the same effects.
-fn havoc_only(proc: &Proc) -> Option<String> {
-    let havocs = proc.stmts.iter().all(|s| {
-        matches!(
-            s.kind,
-            StmtKind::Havoc | StmtKind::CountHavoc { .. } | StmtKind::MsgHavoc
-        ) && !s.in_tx
-            && !s.atomic
-            && !s.needs_born
-            && s.needs_set.is_none()
-    });
-    // A throw outside a transaction only ends the run.
+/// Canonicalizes a havoc-only process into one `idle -> idle` statement/action
+/// per distinct `(StmtKind, parent)` effect it executes, collecting every
+/// executed statement's [`Place`] into `Stmt::places`; returns `None` for any
+/// non-havoc-only process.
+///
+/// A havoc-only process has only havocs outside a transaction (with no
+/// `needs_born` or `needs_set`), its steps only run them and may end the run by
+/// throwing (no test, transaction end, loop, input, or provider), and every
+/// step it can take from anywhere it can also take from `idle` and end `idle`.
+fn canonicalize_havoc_only(proc: &Proc) -> Option<(Vec<HavocKey>, Vec<Stmt>, Vec<Action>)> {
+    if proc.actions.is_empty() {
+        return None;
+    }
+    if !proc.stmts.iter().all(|s| havoc_key(s).is_some()) {
+        return None;
+    }
     let only_runs = |a: &Action| {
         a.micro
             .iter()
             .all(|m| matches!(m, Micro::Run { .. } | Micro::Throw))
     };
-    let micro = |a: &Action| format!("{:?}", a.micro);
     let from_idle = |a: &Action| {
         proc.actions
             .iter()
-            .any(|b| b.from.is_none() && b.to.is_none() && b.stmt == a.stmt && micro(b) == micro(a))
+            .any(|b| b.from.is_none() && b.to.is_none() && b.stmt == a.stmt && b.micro == a.micro)
     };
-    let steps =
-        !proc.actions.is_empty() && proc.actions.iter().all(|a| only_runs(a) && from_idle(a));
-    (havocs && steps).then(|| {
-        let stmts: Vec<_> = proc.stmts.iter().map(|s| (&s.kind, s.parent)).collect();
-        let actions: Vec<_> = proc
-            .actions
+    if !proc.actions.iter().all(|a| only_runs(a) && from_idle(a)) {
+        return None;
+    }
+    let ran: BTreeSet<usize> = proc.actions.iter().map(|a| a.stmt).collect();
+    let mut grouped: BTreeMap<HavocKey, Vec<usize>> = BTreeMap::new();
+    for i in ran {
+        let key = havoc_key(&proc.stmts[i])?;
+        grouped.entry(key).or_default().push(i);
+    }
+    let mut shape = Vec::with_capacity(grouped.len());
+    let mut canon_stmts = Vec::with_capacity(grouped.len());
+    let mut canon_actions = Vec::with_capacity(grouped.len());
+    for (k, (key, indices)) in grouped.into_iter().enumerate() {
+        let mut stmt = proc.stmts[indices[0]].clone();
+        stmt.places = indices
             .iter()
-            .map(|a| (a.id, a.from, a.stmt, &a.micro, a.to, &a.resets))
+            .map(|&idx| {
+                let s = &proc.stmts[idx];
+                Place {
+                    process: proc.id.clone(),
+                    at: s.at.clone(),
+                    via: s.via.clone(),
+                }
+            })
             .collect();
-        format!("{stmts:?} {:?} {actions:?}", proc.fields)
-    })
+        shape.push(key);
+        canon_stmts.push(stmt);
+        canon_actions.push(Action {
+            id: k + 1,
+            from: None,
+            stmt: k,
+            micro: vec![Micro::Run {
+                stmt: k,
+                outcome: Outcome::Changed,
+            }],
+            to: None,
+            resets: Vec::new(),
+        });
+    }
+    Some((shape, canon_stmts, canon_actions))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -495,11 +552,32 @@ pub(super) fn compile_with(
         && subsumable(&procs))
     .then(|| subsume(&mut procs, &mut collapsed))
     .flatten();
+    let has_rewritten = procs.iter().flat_map(|p| &p.stmts).any(|s| {
+        matches!(
+            s.kind,
+            StmtKind::Write {
+                rewritten: true,
+                ..
+            } | StmtKind::Read {
+                rewritten: true,
+                ..
+            }
+        )
+    });
     if collapse {
-        let is_promise = promise.is_some();
-        let has_lease = lease.is_some();
+        let opts = ReduceOpts {
+            promise: promise.is_some(),
+            has_lease: lease.is_some(),
+            decimal,
+            can_merge_locked: rows == 1
+                && parent.is_none()
+                && lease.is_none()
+                && counters.is_empty()
+                && providers.is_empty()
+                && !has_rewritten,
+        };
         for proc in &mut procs {
-            reduce_proc(proc, &states, is_promise, has_lease);
+            reduce_proc(proc, &states, opts);
         }
     }
     // A provider is in the model when the promise reads what it did, or
@@ -528,12 +606,33 @@ pub(super) fn compile_with(
             at: p.at.clone(),
         })
         .collect();
-    let stmts = || procs.iter().flat_map(|p| p.stmts.iter());
+    let all_stmts = || procs.iter().flat_map(|p| p.stmts.iter());
+    let live_stmts = || {
+        procs.iter().flat_map(move |p| {
+            let live: Option<BTreeSet<usize>> = collapse.then(|| {
+                let mut set = BTreeSet::new();
+                for a in &p.actions {
+                    set.insert(a.stmt);
+                    for m in &a.micro {
+                        if let Micro::Run { stmt, .. } = m {
+                            set.insert(*stmt);
+                        }
+                    }
+                }
+                set
+            });
+            p.stmts
+                .iter()
+                .enumerate()
+                .filter(move |(i, _)| live.as_ref().is_none_or(|s| s.contains(i)))
+                .map(|(_, s)| s)
+        })
+    };
     // Whether some statement claims a delivered message's id, and whether
     // some statement writes or reads messages.
     let marks_or_msgs = (
-        stmts().any(|s| matches!(s.kind, StmtKind::Claim { .. })),
-        stmts().any(|s| {
+        live_stmts().any(|s| matches!(s.kind, StmtKind::Claim { .. })),
+        live_stmts().any(|s| {
             matches!(
                 s.kind,
                 StmtKind::Message | StmtKind::MsgHavoc | StmtKind::Claim { .. }
@@ -552,24 +651,25 @@ pub(super) fn compile_with(
             })
         }),
     );
-    let has_tx = stmts().any(|s| s.in_tx) && !(collapse && all_txs_single_step(&procs));
-    let has_atomic = has_tx && stmts().any(|s| s.atomic);
-    let has_born = stmts().any(|s| s.needs_born);
+    let has_tx = live_stmts().any(|s| s.in_tx) && !(collapse && all_txs_single_step(&procs));
+    let has_atomic = has_tx && live_stmts().any(|s| s.atomic);
+    let has_born = live_stmts().any(|s| s.needs_born);
     let has_inputs = procs
         .iter()
         .any(|p| p.fields.iter().any(|f| f.kind == FieldKind::Input));
-    let single_active_run = collapse
-        && havoc.is_some()
-        && promise.is_none()
-        && providers.is_empty()
-        && procs.iter().any(|p| !p.is_stateless(lease.is_some()));
     let starts_absent = havoc.is_some()
-        || stmts()
+        || all_stmts()
             .any(|s| !s.parent && matches!(s.kind, StmtKind::Create { .. } | StmtKind::Havoc));
-    let used: BTreeSet<usize> = stmts().filter_map(|s| s.needs_set).collect();
+    let used: BTreeSet<usize> = live_stmts().filter_map(|s| s.needs_set).collect();
     // Only the fields some statement finds the row by are kept; renumber.
     let renumber: BTreeMap<usize, usize> = used.iter().enumerate().map(|(n, o)| (*o, n)).collect();
     let set_later: Vec<String> = used.iter().map(|i| set_later[*i].clone()).collect();
+    let single_active_run = collapse
+        && havoc.is_some()
+        && providers.is_empty()
+        && !has_rewritten
+        && set_later.is_empty()
+        && procs.iter().any(|p| !p.is_stateless(lease.is_some()));
     for proc in &mut procs {
         for stmt in &mut proc.stmts {
             stmt.needs_set = stmt.needs_set.and_then(|i| renumber.get(&i).copied());

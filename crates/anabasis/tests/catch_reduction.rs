@@ -782,8 +782,8 @@ fn single_active_run_under_havoc_scales_linearly_and_preserves_soundness() {
         }
     }
 
-    // Soundness guard: user promise with numeric values and subsumed havoc must
-    // NOT enable `single_active_run` (refinement widens `Followed` past `Values`).
+    // User promise with subsumed havoc enables `single_active_run` while
+    // `follow == values` (#93) and keeps exact everystate/TLC parity.
     let user_ir = job_ir_with(
         &["OPEN", "CLOSED"],
         &["CLOSED"],
@@ -827,14 +827,19 @@ fn single_active_run_under_havoc_scales_linearly_and_preserves_soundness() {
     );
     let dir = std::env::temp_dir().join(format!("anabasis-sar-user-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let _ = run_check(&user_ir, Checker::everystate(), Some(dir.clone()));
+    let urep = run_check(&user_ir, Checker::everystate(), Some(dir.clone()));
     let ptla = std::fs::read_to_string(dir.join("Anabasis_Job_P_non_negative.tla"))
         .expect("user promise tla");
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
-        !ptla.contains("active = 0"),
-        "user promise with numeric fields must not use single_active_run"
+        ptla.contains("active = 0"),
+        "user promise under subsumed havoc with follow == values uses single_active_run:\n{ptla}"
     );
+    for checker in checkers() {
+        let rep = run_check(&user_ir, checker, None);
+        assert_eq!(rep.promises[0].verdict, urep.promises[0].verdict);
+        assert_eq!(rep.promises[0].states, urep.promises[0].states);
+    }
 }
 
 /// `.github/scripts/catch-project.py` with 8 methods on one entity finishes

@@ -33,6 +33,39 @@ a change to a format's version is always listed here, under **Formats**.
 
 - No IR (v17), check report (v10), mutate report (v1), SARIF, or baseline format version changed.
 
+### Model-level state-space reductions (#93)
+
+**Changed**
+
+- Canonical havoc-only collapsing and intra-process deduplication (`HavocKey`,
+  `check/model/compile.rs`): havoc-only processes sharing the same distinct
+  `(StmtKind, parent)` set collapse to one stateless `idle -> idle` action per
+  distinct key while preserving every original `Place`.
+- User-promise `single_active_run` under subsumed havoc (`Model::single_active`,
+  `check/model/compile.rs`, `check/tla.rs`, `check/report.rs`): enabled for
+  user promises when `collapse && havoc.is_some() && providers.is_empty() &&
+  !has_rewritten && set_later.is_empty() && has_stateful`, dynamically gated on
+  `follow == values` so CEGAR refinement falls back to full multi-run checking.
+- Dominated lock-free `in_tx` idle read bypass, read/lock-only process
+  elimination (`drop_read_only_proc`), and live-statement pruning (`live_stmts`,
+  `check/model/reduce.rs`, `check/model/compile.rs`): folds dominated guarded
+  reads inside transactions (with explicit guards for `decimal` JS/SQL `NaN`
+  semantics, `PCond::Elapsed`, and multi-row `needs_born`/`required_slot`),
+  drops pure read/lock-only non-atomic non-lease processes, and drops unused
+  transaction/born/set-later flags when no live action references them.
+- Row-locked transaction prefix merging (`merge_row_locked_steps`,
+  `check/model/reduce.rs`, `check/tla.rs`, `check/report.rs`): fuses
+  non-mutating `LockRow` prefixes with mergeable continuations (bounded at
+  `MAX_PRODUCT = 16`) into multi-`Micro::Run` actions when `rowLock = me`
+  freezes all shared variables, enabling `all_txs_single_step` folding.
+- Added `tests/state_space_reduction.rs` covering R1–R4, soundness guards, and
+  `everystate` == TLC parity, with explicit soundness proofs and Cloud Run
+  interleaved A/B benchmarks in `docs/model.md`.
+
+**Formats**
+
+- No IR (v17), check report (v10), mutate report (v1), SARIF, or baseline format version changed.
+
 ### Precision on common write shapes: conditional spreads, casts in `where`, and sync row helpers (#100)
 
 **Added**
