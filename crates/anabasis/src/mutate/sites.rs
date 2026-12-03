@@ -18,7 +18,8 @@ use oxc_span::GetSpan;
 
 use super::{Edit, Mutant, Operator};
 use crate::adapter::prisma::schema::ModelDef;
-use crate::extract::interp::{lower_first, strip_parens};
+use crate::adapter::table::Effect;
+use crate::extract::interp::strip_parens;
 use crate::project::{Export, FileId, ImportName, Project, SourceFile};
 
 /// Longest snippet quoted in [`Mutant::what`], in characters.
@@ -56,11 +57,12 @@ pub(super) fn find(project: &Project<'_>) -> Vec<Mutant> {
     out
 }
 
-/// Bindings in a file initialized directly from `<x>.<model>.(updateMany|createMany)`.
+/// Bindings in a file initialized directly from a count-returning bulk write
+/// method (per the project's data-access table).
 struct CountBindings {
-    /// Whole result object (`const moved = await ...updateMany(...)`).
+    /// Whole result object (`const moved = await ...<bulk_write>(...)`).
     objects: BTreeSet<SymbolId>,
-    /// Destructured `count` (`const { count } = await ...updateMany(...)`).
+    /// Destructured result count (`const { <count> } = await ...<bulk_write>(...)`).
     counts: BTreeSet<SymbolId>,
 }
 
@@ -68,14 +70,32 @@ struct CountBindings {
 struct AdvisoryHelper {
     /// Span start of the lock statement inside the helper.
     stmt_start: u32,
-    /// Raw method name (`$executeRaw` or `$queryRaw`).
-    method: &'static str,
-    /// SQL text before `${...}`.
-    sql_before: String,
-    /// SQL text after `${...}`.
-    sql_after: String,
+    kind: AdvisoryHelperKind,
     /// Whether the JS expression wrapped `key` in a static template prefix/suffix.
     js_prefixed: bool,
+}
+
+enum AdvisoryHelperKind {
+    RawTemplate {
+        /// Raw template method name from `[client.methods]` (`raw_template`).
+        method: String,
+        /// SQL text before `${...}`.
+        sql_before: String,
+        /// SQL text after `${...}`.
+        sql_after: String,
+    },
+    RawText {
+        /// Raw text method name from `[client.methods]` (`raw_text`).
+        method: String,
+        /// Original SQL string/template literal source including delimiters.
+        sql_lit: String,
+        /// Opening delimiter (`'`, `"`, or `` ` ``).
+        sql_quote: char,
+        /// Raw SQL text before `$1`.
+        sql_before_p1: String,
+        /// Raw SQL text after `$1`.
+        sql_after_p1: String,
+    },
 }
 
 fn find_in_file(
@@ -124,7 +144,8 @@ fn find_in_file(
             }
             AstKind::IfStatement(stmt) => {
                 let parent = nodes.parent_node(node.id()).kind();
-                if classify_count_test(file, &stmt.test, &count_bindings).is_none()
+                if classify_count_test(file, &stmt.test, &count_bindings, project.data.count_key())
+                    .is_none()
                     && let Some(m) =
                         find_drop_status_check(project, file_id, file, stmt, parent, &status_info)
                 {
@@ -153,32 +174,32 @@ fn find_in_file(
 }
 
 /// `drop-status-guard`, `relax-conditional-update`, and `widen-status-list` on
-/// `x.<model>.update` and `updateMany`.
+/// `x.<model>.<update_method>` calls described by the project's data-access table.
 fn find_write_mutants(
     project: &Project<'_>,
     file: &SourceFile<'_>,
     call: &CallExpression<'_>,
     out: &mut Vec<(u32, Mutant)>,
 ) {
+    let table = &project.data.table;
     let Expression::StaticMemberExpression(outer) = strip_parens(&call.callee) else {
         return;
     };
     let method = outer.property.name.as_str();
-    if !matches!(method, "update" | "updateMany") {
+    let Some(model_method) = table.model.get(method) else {
+        return;
+    };
+    if model_method.effect != Effect::Update {
         return;
     }
     let Expression::StaticMemberExpression(inner) = strip_parens(&outer.object) else {
         return;
     };
     let model_accessor = inner.property.name.as_str();
-    let Some(model) = project
-        .schema
-        .models
-        .iter()
-        .find(|m| lower_first(&m.name) == model_accessor)
-    else {
+    let Some(model_idx) = project.data.model_accessor(&project.schema, model_accessor) else {
         return;
     };
+    let model = &project.schema.models[model_idx];
 
     let Some(arg0) = call.arguments.first().and_then(|a| a.as_expression()) else {
         return;
@@ -187,6 +208,8 @@ fn find_write_mutants(
         return;
     };
 
+    let data_key = table.args.data.as_str();
+    let where_key = table.args.r#where.as_str();
     let mut has_data = false;
     let mut data_obj = None;
     let mut where_obj = None;
@@ -197,29 +220,27 @@ fn find_write_mutants(
         let PropertyKey::StaticIdentifier(id) = &p.key else {
             continue;
         };
-        match id.name.as_str() {
-            "data" => {
-                has_data = true;
-                if !p.shorthand
-                    && let Expression::ObjectExpression(obj) = strip_parens(&p.value)
-                {
-                    data_obj = Some(obj);
-                }
+        let key = id.name.as_str();
+        if key == data_key {
+            has_data = true;
+            if !p.shorthand
+                && let Expression::ObjectExpression(obj) = strip_parens(&p.value)
+            {
+                data_obj = Some(obj);
             }
-            "where" if !p.shorthand => {
-                if let Expression::ObjectExpression(obj) = strip_parens(&p.value) {
-                    where_obj = Some(obj);
-                }
-            }
-            _ => {}
+        } else if key == where_key
+            && !p.shorthand
+            && let Expression::ObjectExpression(obj) = strip_parens(&p.value)
+        {
+            where_obj = Some(obj);
         }
     }
     let (true, Some(where_obj)) = (has_data, where_obj) else {
         return;
     };
 
-    // `widen-status-list` works even when `status` is the only property of
-    // `where`, because it adds an element to `status: { in: [...] }` rather
+    // `widen-status-list` works even when `status` is the only property of the
+    // filter, because it adds an element to `status: { <in>: [...] }` rather
     // than removing the property.
     if let Some(m) = find_widen_status_list(
         project,
@@ -233,8 +254,8 @@ fn find_write_mutants(
         out.push(m);
     }
 
-    // A `where` with a spread cannot be safely narrowed by syntax alone, and
-    // removing the only property would leave `where: {}`.
+    // A filter with a spread cannot be safely narrowed by syntax alone, and
+    // removing the only property would leave an empty filter `{}`.
     if where_obj
         .properties
         .iter()
@@ -249,7 +270,7 @@ fn find_write_mutants(
         let Some(name) = names[i] else {
             continue;
         };
-        if matches!(name, "AND" | "OR" | "NOT") || model.field(name).is_none() {
+        if table.is_logical_filter_key(name) || model.field(name).is_none() {
             continue;
         }
         let operator = if name == "status" {
@@ -260,9 +281,10 @@ fn find_write_mutants(
             Operator::RelaxConditionalUpdate
         };
 
-        // `update` requires a unique key in its `where`: only remove a property
-        // if an `@id` or `@unique` field of the model remains.
-        if method == "update" {
+        // Methods with `unique_where = true` require a unique key in their
+        // filter: only remove a property if an `@id` or `@unique` field of the
+        // model remains.
+        if model_method.unique_where {
             let keeps_unique = names
                 .iter()
                 .enumerate()
@@ -320,14 +342,16 @@ fn find_write_mutants(
             Mutant {
                 operator,
                 at: project.loc_in(file, prop_span.start),
-                what: format!("removes `{quote}` from the `where` of {model_accessor}.{method}"),
+                what: format!(
+                    "removes `{quote}` from the `{where_key}` of {model_accessor}.{method}"
+                ),
                 edits,
             },
         ));
     }
 }
 
-/// `widen-status-list` on `status: { in: [...] }` in a write's `where`.
+/// `widen-status-list` on `status: { <in>: [...] }` in a write's filter.
 fn find_widen_status_list(
     project: &Project<'_>,
     file: &SourceFile<'_>,
@@ -337,6 +361,7 @@ fn find_widen_status_list(
     where_obj: &ObjectExpression<'_>,
     data_obj: Option<&ObjectExpression<'_>>,
 ) -> Option<(u32, Mutant)> {
+    let table = &project.data.table;
     let status_field = model.field("status")?;
     let enum_def = project.schema.enum_def(&status_field.ty)?;
     let enum_values: Vec<&str> = enum_def.values.iter().map(|(v, _)| v.as_str()).collect();
@@ -348,15 +373,17 @@ fn find_widen_status_list(
     let Expression::ObjectExpression(status_filter) = strip_parens(status_val) else {
         return None;
     };
-    let in_val = find_object_prop(status_filter, "in")?;
+    let in_key = table.filter.r#in.as_str();
+    let in_val = find_object_prop(status_filter, in_key)?;
     let Expression::ArrayExpression(arr) = strip_parens(in_val) else {
         return None;
     };
 
     let (style, present) = parse_status_array(file.text, arr, &enum_values)?;
+    let set_key = table.write.set.as_str();
     let target_status = data_obj
         .and_then(|d| find_object_prop(d, "status"))
-        .and_then(|e| status_value_of(e, &enum_values));
+        .and_then(|e| status_value_of(e, &enum_values, set_key));
     let terminals: &[String] = project
         .config
         .entities
@@ -415,7 +442,7 @@ fn find_widen_status_list(
         Mutant {
             operator: Operator::WidenStatusList,
             at: project.loc_in(file, arr.span.start),
-            what: format!("adds `{new_elem}` to `status.in` of {model_accessor}.{method}"),
+            what: format!("adds `{new_elem}` to `status.{in_key}` of {model_accessor}.{method}"),
             edits: vec![edit],
         },
     ))
@@ -484,21 +511,34 @@ fn parse_status_array<'a>(
     Some((style?, present))
 }
 
-fn status_value_of<'a>(expr: &'a Expression<'a>, enum_values: &[&str]) -> Option<&'a str> {
-    match strip_parens(expr) {
-        Expression::StringLiteral(s) => s.value.as_str().filter(|v| enum_values.contains(v)),
-        Expression::StaticMemberExpression(m)
-            if matches!(strip_parens(&m.object), Expression::Identifier(_))
-                && enum_values.contains(&m.property.name.as_str()) =>
-        {
-            Some(m.property.name.as_str())
+fn status_value_of<'a>(
+    expr: &'a Expression<'a>,
+    enum_values: &[&str],
+    set_key: &str,
+) -> Option<&'a str> {
+    fn plain<'a>(expr: &'a Expression<'a>, enum_values: &[&str]) -> Option<&'a str> {
+        match strip_parens(expr) {
+            Expression::StringLiteral(s) => s.value.as_str().filter(|v| enum_values.contains(v)),
+            Expression::StaticMemberExpression(m)
+                if matches!(strip_parens(&m.object), Expression::Identifier(_))
+                    && enum_values.contains(&m.property.name.as_str()) =>
+            {
+                Some(m.property.name.as_str())
+            }
+            _ => None,
         }
-        _ => None,
+    }
+    match strip_parens(expr) {
+        Expression::ObjectExpression(obj) => {
+            let set_val = find_object_prop(obj, set_key)?;
+            plain(set_val, enum_values)
+        }
+        other => plain(other, enum_values),
     }
 }
 
-/// `drop-row-lock` on a standalone `await x.$queryRaw\`...\`` or
-/// `await x.$executeRaw\`...\`` statement taking a row or advisory lock.
+/// `drop-row-lock` on a standalone `await x.<raw_template>\`...\`` or
+/// `await x.<raw_text>('...', ...)` statement taking a row or advisory lock.
 fn find_drop_row_lock(
     project: &Project<'_>,
     file: &SourceFile<'_>,
@@ -511,18 +551,44 @@ fn find_drop_row_lock(
     let Expression::AwaitExpression(awaited) = strip_parens(&stmt.expression) else {
         return None;
     };
-    let Expression::TaggedTemplateExpression(tagged) = strip_parens(&awaited.argument) else {
-        return None;
+    let inner = match strip_parens(&awaited.argument) {
+        Expression::TaggedTemplateExpression(tagged) => {
+            let Expression::StaticMemberExpression(member) = strip_parens(&tagged.tag) else {
+                return None;
+            };
+            if !project
+                .data
+                .is_raw_template_method(member.property.name.as_str())
+            {
+                return None;
+            }
+            if !is_lock_template(&tagged.quasi) {
+                return None;
+            }
+            let tpl_span = tagged.quasi.span;
+            file.text
+                .get(tpl_span.start as usize + 1..tpl_span.end as usize - 1)
+                .unwrap_or("")
+        }
+        Expression::CallExpression(call) if !call.optional => {
+            let Expression::StaticMemberExpression(member) = strip_parens(&call.callee) else {
+                return None;
+            };
+            if member.optional
+                || !project
+                    .data
+                    .is_raw_text_method(member.property.name.as_str())
+            {
+                return None;
+            }
+            let lit = static_sql_arg(file.text, call.arguments.first())?;
+            if !is_lock_sql(lit.sql) {
+                return None;
+            }
+            lit.raw_inner
+        }
+        _ => return None,
     };
-    let Expression::StaticMemberExpression(member) = strip_parens(&tagged.tag) else {
-        return None;
-    };
-    if !matches!(member.property.name.as_str(), "$queryRaw" | "$executeRaw") {
-        return None;
-    }
-    if !is_lock_template(&tagged.quasi) {
-        return None;
-    }
     // In code written without semicolons the statement may be all that
     // keeps its neighbours apart.
     let (start, end) = (stmt.span.start as usize, stmt.span.end as usize);
@@ -530,11 +596,6 @@ fn find_drop_row_lock(
         return None;
     }
 
-    let tpl_span = tagged.quasi.span;
-    let inner = file
-        .text
-        .get(tpl_span.start as usize + 1..tpl_span.end as usize - 1)
-        .unwrap_or("");
     let quote = one_line_quote(inner, MAX_QUOTE);
     Some((
         stmt.span.start,
@@ -551,8 +612,8 @@ fn find_drop_row_lock(
     ))
 }
 
-/// `unwrap-transaction` on `client.$transaction(callback[, options])` and on
-/// configured/ambient wrappers in `[transactions] wrappers`.
+/// `unwrap-transaction` on a client transaction method (`[client.methods]`
+/// `"transaction"`) and on configured/ambient wrappers in `[transactions] wrappers`.
 fn find_unwrap_transaction(
     project: &Project<'_>,
     file: &SourceFile<'_>,
@@ -565,7 +626,9 @@ fn find_unwrap_transaction(
     }
     if let Expression::StaticMemberExpression(member) = &call.callee
         && !member.optional
-        && member.property.name == "$transaction"
+        && project
+            .data
+            .opens_transaction(member.property.name.as_str())
     {
         return unwrap_direct_tx(project, file, call, member.object.span());
     }
@@ -1255,9 +1318,10 @@ fn is_status_rhs(expr: &Expression<'_>, status_info: &SchemaStatusInfo) -> bool 
     }
 }
 
-/// Collects every local binding initialized directly from
-/// `<x>.<model>.updateMany(...)` or `<x>.<model>.createMany(...)`.
+/// Collects every local binding initialized directly from a count-returning
+/// bulk model write (`[model]` `create_many`, or non-throwing non-unique `update`).
 fn collect_count_bindings(project: &Project<'_>, file: &SourceFile<'_>) -> CountBindings {
+    let count_key = project.data.count_key();
     let mut objects = BTreeSet::new();
     let mut counts = BTreeSet::new();
     for node in file.semantic.nodes().iter() {
@@ -1279,7 +1343,7 @@ fn collect_count_bindings(project: &Project<'_>, file: &SourceFile<'_>) -> Count
             BindingPattern::ObjectPattern(obj) => {
                 for prop in &obj.properties {
                     if let PropertyKey::StaticIdentifier(key) = &prop.key
-                        && key.name == "count"
+                        && key.name == count_key
                         && let BindingPattern::BindingIdentifier(val) = &prop.value
                         && let Some(sym) = val.symbol_id.get()
                     {
@@ -1304,7 +1368,11 @@ fn is_count_returning_db_call(project: &Project<'_>, expr: &Expression<'_>) -> b
     let Expression::StaticMemberExpression(outer) = strip_parens(&call.callee) else {
         return false;
     };
-    if !matches!(outer.property.name.as_str(), "updateMany" | "createMany") {
+    if !project
+        .data
+        .table
+        .is_count_returning_method(outer.property.name.as_str())
+    {
         return false;
     }
     let Expression::StaticMemberExpression(model_mem) = strip_parens(&outer.object) else {
@@ -1312,15 +1380,14 @@ fn is_count_returning_db_call(project: &Project<'_>, expr: &Expression<'_>) -> b
     };
     let accessor = model_mem.property.name.as_str();
     project
-        .schema
-        .models
-        .iter()
-        .any(|m| lower_first(&m.name) == accessor)
+        .data
+        .model_accessor(&project.schema, accessor)
+        .is_some()
 }
 
 /// Statement-list operators: `drop-count-check` (which inspects whether a
-/// `count === 0` bail-out actually guards later work) and
-/// `drop-idempotency-marker` (adjacent `createMany` + count check pairs).
+/// zero-count bail-out actually guards later work) and
+/// `drop-idempotency-marker` (adjacent `create_many` + count check pairs).
 fn find_stmt_list_mutants(
     project: &Project<'_>,
     file: &SourceFile<'_>,
@@ -1359,7 +1426,8 @@ fn find_drop_count_check(
     if stmt.alternate.is_some() {
         return None;
     }
-    let (kind, count_sym) = classify_count_test_with_sym(file, &stmt.test, bindings)?;
+    let count_key = project.data.count_key();
+    let (kind, count_sym) = classify_count_test_with_sym(file, &stmt.test, bindings, count_key)?;
     let stmt_start = stmt.span.start as usize;
     let stmt_end = stmt.span.end as usize;
     let test_span = stmt.test.span();
@@ -1367,8 +1435,8 @@ fn find_drop_count_check(
 
     match kind {
         CountTestKind::Zero => {
-            let guards_work = has_guarded_work(after)
-                || (is_throw_exit(&stmt.consequent) && has_prior_write(before, count_sym));
+            let guards_work = has_guarded_work(project, after)
+                || (is_throw_exit(&stmt.consequent) && has_prior_write(project, before, count_sym));
             if !guards_work
                 || !is_pure_early_exit(&stmt.consequent)
                 || !neighbours_stay_apart(file.text, stmt_start, stmt_end, &file.program.comments)
@@ -1411,26 +1479,26 @@ fn find_drop_count_check(
     }
 }
 
-/// Whether `after` contains work that a `count === 0` bail-out guards:
+/// Whether `after` contains work that a zero-count bail-out guards:
 /// anything other than an empty tail, a pure `return`, or a trailing
-/// read-only lookup (`findUnique`/`findUniqueOrThrow`/`findFirst`/`findMany`/`count`).
-fn has_guarded_work(after: &[Statement<'_>]) -> bool {
+/// read-only model lookup (per the project's data-access table).
+fn has_guarded_work(project: &Project<'_>, after: &[Statement<'_>]) -> bool {
     after.iter().any(|stmt| match stmt {
         Statement::ReturnStatement(ret) => ret
             .argument
             .as_ref()
-            .is_some_and(|e| expr_has_call_or_await(e) && !is_readonly_find_expr(e)),
+            .is_some_and(|e| expr_has_call_or_await(e) && !is_readonly_find_expr(project, e)),
         Statement::VariableDeclaration(vd) => vd.declarations.iter().any(|d| {
             d.init
                 .as_ref()
-                .is_some_and(|e| expr_has_call_or_await(e) && !is_readonly_find_expr(e))
+                .is_some_and(|e| expr_has_call_or_await(e) && !is_readonly_find_expr(project, e))
         }),
         Statement::EmptyStatement(_) => false,
         _ => true,
     })
 }
 
-fn is_readonly_find_expr(expr: &Expression<'_>) -> bool {
+fn is_readonly_find_expr(project: &Project<'_>, expr: &Expression<'_>) -> bool {
     let inner = match strip_parens(expr) {
         Expression::AwaitExpression(a) => strip_parens(&a.argument),
         other => other,
@@ -1438,18 +1506,10 @@ fn is_readonly_find_expr(expr: &Expression<'_>) -> bool {
     let Expression::CallExpression(call) = inner else {
         return false;
     };
-    let Expression::StaticMemberExpression(m) = strip_parens(&call.callee) else {
-        return false;
-    };
-    matches!(
-        m.property.name.as_str(),
-        "findUnique"
-            | "findUniqueOrThrow"
-            | "findFirst"
-            | "findFirstOrThrow"
-            | "findMany"
-            | "count"
-    )
+    project
+        .data
+        .model_call_effect(&project.schema, call)
+        .is_some_and(Effect::reads)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1468,8 +1528,8 @@ fn is_throw_exit(stmt: &Statement<'_>) -> bool {
 }
 
 /// Whether `before` has a write statement before the `VariableDeclaration`
-/// defining `count_sym`, so throwing on `count === 0` rolls back prior work.
-fn has_prior_write(before: &[Statement<'_>], count_sym: SymbolId) -> bool {
+/// defining `count_sym`, so throwing on zero count rolls back prior work.
+fn has_prior_write(project: &Project<'_>, before: &[Statement<'_>], count_sym: SymbolId) -> bool {
     before.iter().any(|stmt| {
         if let Statement::VariableDeclaration(vd) = stmt
             && vd.declarations.iter().any(|d| match &d.id {
@@ -1485,11 +1545,11 @@ fn has_prior_write(before: &[Statement<'_>], count_sym: SymbolId) -> bool {
         {
             return false;
         }
-        stmt_has_db_write(stmt)
+        stmt_has_db_write(project, stmt)
     })
 }
 
-fn stmt_has_db_write(stmt: &Statement<'_>) -> bool {
+fn stmt_has_db_write(project: &Project<'_>, stmt: &Statement<'_>) -> bool {
     let expr = match stmt {
         Statement::ExpressionStatement(e) => &e.expression,
         Statement::VariableDeclaration(vd) => {
@@ -1497,14 +1557,14 @@ fn stmt_has_db_write(stmt: &Statement<'_>) -> bool {
                 .declarations
                 .iter()
                 .filter_map(|d| d.init.as_ref())
-                .any(expr_is_db_write);
+                .any(|e| expr_is_db_write(project, e));
         }
         _ => return false,
     };
-    expr_is_db_write(expr)
+    expr_is_db_write(project, expr)
 }
 
-fn expr_is_db_write(expr: &Expression<'_>) -> bool {
+fn expr_is_db_write(project: &Project<'_>, expr: &Expression<'_>) -> bool {
     let inner = match strip_parens(expr) {
         Expression::AwaitExpression(a) => strip_parens(&a.argument),
         other => other,
@@ -1512,45 +1572,45 @@ fn expr_is_db_write(expr: &Expression<'_>) -> bool {
     let Expression::CallExpression(call) = inner else {
         return false;
     };
-    let Expression::StaticMemberExpression(m) = strip_parens(&call.callee) else {
-        return false;
-    };
-    matches!(
-        m.property.name.as_str(),
-        "create" | "createMany" | "update" | "updateMany" | "delete" | "deleteMany" | "upsert"
-    )
+    project
+        .data
+        .model_call_effect(&project.schema, call)
+        .is_some_and(|e| !e.reads())
 }
 
 fn classify_count_test(
     file: &SourceFile<'_>,
     expr: &Expression<'_>,
     bindings: &CountBindings,
+    count_key: &str,
 ) -> Option<CountTestKind> {
-    classify_count_test_with_sym(file, expr, bindings).map(|(k, _)| k)
+    classify_count_test_with_sym(file, expr, bindings, count_key).map(|(k, _)| k)
 }
 
 fn classify_count_test_with_sym(
     file: &SourceFile<'_>,
     expr: &Expression<'_>,
     bindings: &CountBindings,
+    count_key: &str,
 ) -> Option<(CountTestKind, SymbolId)> {
     let expr = strip_parens(expr);
-    if let Some(sym) = count_expr_symbol(file, expr, bindings) {
+    if let Some(sym) = count_expr_symbol(file, expr, bindings, count_key) {
         return Some((CountTestKind::Positive, sym));
     }
     if let Expression::UnaryExpression(u) = expr
         && u.operator == UnaryOperator::LogicalNot
-        && let Some(sym) = count_expr_symbol(file, &u.argument, bindings)
+        && let Some(sym) = count_expr_symbol(file, &u.argument, bindings, count_key)
     {
         return Some((CountTestKind::Zero, sym));
     }
     let Expression::BinaryExpression(bin) = expr else {
         return None;
     };
-    let (op, num, sym) = if let Some(sym) = count_expr_symbol(file, &bin.left, bindings) {
+    let (op, num, sym) = if let Some(sym) = count_expr_symbol(file, &bin.left, bindings, count_key)
+    {
         (bin.operator, numeric_literal(&bin.right)?, sym)
     } else {
-        let sym = count_expr_symbol(file, &bin.right, bindings)?;
+        let sym = count_expr_symbol(file, &bin.right, bindings, count_key)?;
         (
             flip_comparison(bin.operator)?,
             numeric_literal(&bin.left)?,
@@ -1574,9 +1634,10 @@ fn count_expr_symbol(
     file: &SourceFile<'_>,
     expr: &Expression<'_>,
     bindings: &CountBindings,
+    count_key: &str,
 ) -> Option<SymbolId> {
     match strip_parens(expr) {
-        Expression::StaticMemberExpression(m) if !m.optional && m.property.name == "count" => {
+        Expression::StaticMemberExpression(m) if !m.optional && m.property.name == count_key => {
             let Expression::Identifier(id) = strip_parens(&m.object) else {
                 return None;
             };
@@ -1624,7 +1685,7 @@ fn collect_advisory_helpers(project: &Project<'_>) -> BTreeMap<(FileId, SymbolId
                     if let Some(id) = &f.id
                         && let Some(sym) = id.symbol_id.get()
                         && let Some(body) = &f.body
-                        && let Some(h) = parse_advisory_helper(file, &f.params, body)
+                        && let Some(h) = parse_advisory_helper(project, file, &f.params, body)
                     {
                         helpers.insert((file_id, sym), h);
                     }
@@ -1635,7 +1696,7 @@ fn collect_advisory_helpers(project: &Project<'_>) -> BTreeMap<(FileId, SymbolId
                         && let Some(init) = &d.init
                         && let Expression::ArrowFunctionExpression(arrow) = strip_parens(init)
                         && let ArrowFunctionBody::FunctionBody(body) = &arrow.body
-                        && let Some(h) = parse_advisory_helper(file, &arrow.params, body)
+                        && let Some(h) = parse_advisory_helper(project, file, &arrow.params, body)
                     {
                         helpers.insert((file_id, sym), h);
                     }
@@ -1648,6 +1709,7 @@ fn collect_advisory_helpers(project: &Project<'_>) -> BTreeMap<(FileId, SymbolId
 }
 
 fn parse_advisory_helper(
+    project: &Project<'_>,
     file: &SourceFile<'_>,
     params: &FormalParameters<'_>,
     body: &FunctionBody<'_>,
@@ -1670,51 +1732,90 @@ fn parse_advisory_helper(
     let Expression::AwaitExpression(awaited) = strip_parens(&stmt.expression) else {
         return None;
     };
-    let Expression::TaggedTemplateExpression(tagged) = strip_parens(&awaited.argument) else {
-        return None;
-    };
-    let Expression::StaticMemberExpression(member) = strip_parens(&tagged.tag) else {
-        return None;
-    };
-    let method = match member.property.name.as_str() {
-        "$executeRaw" => "$executeRaw",
-        "$queryRaw" => "$queryRaw",
-        _ => return None,
-    };
-    let Expression::Identifier(obj) = strip_parens(&member.object) else {
-        return None;
-    };
-    if ident_symbol(file, obj) != Some(tx_sym) {
-        return None;
+    match strip_parens(&awaited.argument) {
+        Expression::TaggedTemplateExpression(tagged) => {
+            let Expression::StaticMemberExpression(member) = strip_parens(&tagged.tag) else {
+                return None;
+            };
+            let method = member.property.name.as_str();
+            if !project.data.is_raw_template_method(method) {
+                return None;
+            }
+            let Expression::Identifier(obj) = strip_parens(&member.object) else {
+                return None;
+            };
+            if ident_symbol(file, obj) != Some(tx_sym) {
+                return None;
+            }
+            if !is_advisory_lock_template(&tagged.quasi) || tagged.quasi.expressions.len() != 1 {
+                return None;
+            }
+            let js_prefixed =
+                advisory_key_is_prefixed(file, &tagged.quasi.expressions[0], key_sym)?;
+            Some(AdvisoryHelper {
+                stmt_start: stmt.span.start,
+                kind: AdvisoryHelperKind::RawTemplate {
+                    method: method.to_owned(),
+                    sql_before: tagged.quasi.quasis[0].value.raw.as_str().to_owned(),
+                    sql_after: tagged.quasi.quasis[1].value.raw.as_str().to_owned(),
+                },
+                js_prefixed,
+            })
+        }
+        Expression::CallExpression(call) if !call.optional && call.arguments.len() == 2 => {
+            let Expression::StaticMemberExpression(member) = strip_parens(&call.callee) else {
+                return None;
+            };
+            let method = member.property.name.as_str();
+            if member.optional || !project.data.is_raw_text_method(method) {
+                return None;
+            }
+            let Expression::Identifier(obj) = strip_parens(&member.object) else {
+                return None;
+            };
+            if ident_symbol(file, obj) != Some(tx_sym) {
+                return None;
+            }
+            let lit = static_sql_arg(file.text, call.arguments.first())?;
+            if !is_advisory_lock_sql(lit.sql) {
+                return None;
+            }
+            let (before_p1, after_p1) = split_single_param1(lit.raw_inner)?;
+            let arg1 = call.arguments[1].as_expression()?;
+            let js_prefixed = advisory_key_is_prefixed(file, arg1, key_sym)?;
+            Some(AdvisoryHelper {
+                stmt_start: stmt.span.start,
+                kind: AdvisoryHelperKind::RawText {
+                    method: method.to_owned(),
+                    sql_lit: lit.full_source.to_owned(),
+                    sql_quote: lit.quote,
+                    sql_before_p1: before_p1.to_owned(),
+                    sql_after_p1: after_p1.to_owned(),
+                },
+                js_prefixed,
+            })
+        }
+        _ => None,
     }
-    if !is_advisory_lock_template(&tagged.quasi) || tagged.quasi.expressions.len() != 1 {
-        return None;
-    }
+}
 
-    let expr0 = strip_parens(&tagged.quasi.expressions[0]);
-    let js_prefixed = match expr0 {
-        Expression::Identifier(id) if ident_symbol(file, id) == Some(key_sym) => false,
+fn advisory_key_is_prefixed(
+    file: &SourceFile<'_>,
+    expr: &Expression<'_>,
+    key_sym: SymbolId,
+) -> Option<bool> {
+    match strip_parens(expr) {
+        Expression::Identifier(id) if ident_symbol(file, id) == Some(key_sym) => Some(false),
         Expression::TemplateLiteral(inner) if inner.expressions.len() == 1 => {
             let has_static = inner.quasis.iter().any(|q| !q.value.raw.is_empty());
             let inner_ok = matches!(
                 strip_parens(&inner.expressions[0]),
                 Expression::Identifier(id) if ident_symbol(file, id) == Some(key_sym)
             );
-            if !(has_static && inner_ok) {
-                return None;
-            }
-            true
+            (has_static && inner_ok).then_some(true)
         }
-        _ => return None,
-    };
-
-    Some(AdvisoryHelper {
-        stmt_start: stmt.span.start,
-        method,
-        sql_before: tagged.quasi.quasis[0].value.raw.as_str().to_owned(),
-        sql_after: tagged.quasi.quasis[1].value.raw.as_str().to_owned(),
-        js_prefixed,
-    })
+        _ => None,
+    }
 }
 
 fn find_called_advisory_helpers(
@@ -1805,34 +1906,62 @@ fn find_change_lock_key_helper_call(
     let callee_span = call.callee.span();
     let callee_text = &file.text[callee_span.start as usize..callee_span.end as usize];
 
-    let replacement = if helper.js_prefixed {
-        format!(
-            "await {arg0}.{}`{}${{{arg1}}}{}`",
-            helper.method, helper.sql_before, helper.sql_after
-        )
-    } else if let Some(mutated_before) = mutate_sql_prefix(&helper.sql_before) {
-        format!(
-            "await {arg0}.{}`{mutated_before}${{{arg1}}}{}`",
-            helper.method, helper.sql_after
-        )
-    } else if let Expression::TemplateLiteral(inner) = strip_parens(arg1_expr) {
-        // Avoid nesting a template literal inside another template literal,
-        // which degrades the extracted lock key to `Key::Unknown`.
-        if inner.expressions.len() == 1 && inner.quasis.iter().any(|q| !q.value.raw.is_empty()) {
-            let inner_span = inner.expressions[0].span();
-            let inner_text = &file.text[inner_span.start as usize..inner_span.end as usize];
-            format!(
-                "await {arg0}.{}`{}${{{inner_text}}}{}`",
-                helper.method, helper.sql_before, helper.sql_after
-            )
-        } else {
-            return None;
+    let replacement = match &helper.kind {
+        AdvisoryHelperKind::RawTemplate {
+            method,
+            sql_before,
+            sql_after,
+        } => {
+            if helper.js_prefixed {
+                format!("await {arg0}.{method}`{sql_before}${{{arg1}}}{sql_after}`")
+            } else if let Some(mutated_before) = mutate_sql_prefix(sql_before) {
+                format!("await {arg0}.{method}`{mutated_before}${{{arg1}}}{sql_after}`")
+            } else if let Expression::TemplateLiteral(inner) = strip_parens(arg1_expr) {
+                // Avoid nesting a template literal inside another template literal,
+                // which degrades the extracted lock key to `Key::Unknown`.
+                if inner.expressions.len() == 1
+                    && inner.quasis.iter().any(|q| !q.value.raw.is_empty())
+                {
+                    let inner_span = inner.expressions[0].span();
+                    let inner_text = &file.text[inner_span.start as usize..inner_span.end as usize];
+                    format!("await {arg0}.{method}`{sql_before}${{{inner_text}}}{sql_after}`")
+                } else {
+                    return None;
+                }
+            } else {
+                format!("await {arg0}.{method}`{sql_before}${{`mutated:${{{arg1}}}`}}{sql_after}`")
+            }
         }
-    } else {
-        format!(
-            "await {arg0}.{}`{}${{`mutated:${{{arg1}}}`}}{}`",
-            helper.method, helper.sql_before, helper.sql_after
-        )
+        AdvisoryHelperKind::RawText {
+            method,
+            sql_lit,
+            sql_quote,
+            sql_before_p1,
+            sql_after_p1,
+        } => {
+            if helper.js_prefixed {
+                format!("await {arg0}.{method}({sql_lit}, {arg1})")
+            } else if *sql_quote != '\''
+                && !sql_before_p1.contains('\\')
+                && let Some(mutated_before) = mutate_sql_prefix(sql_before_p1)
+            {
+                format!(
+                    "await {arg0}.{method}({sql_quote}{mutated_before}$1{sql_after_p1}{sql_quote}, {arg1})"
+                )
+            } else if let Expression::TemplateLiteral(inner) = strip_parens(arg1_expr) {
+                if inner.expressions.len() == 1
+                    && inner.quasis.iter().any(|q| !q.value.raw.is_empty())
+                {
+                    let inner_span = inner.expressions[0].span();
+                    let inner_text = &file.text[inner_span.start as usize..inner_span.end as usize];
+                    format!("await {arg0}.{method}({sql_lit}, {inner_text})")
+                } else {
+                    return None;
+                }
+            } else {
+                format!("await {arg0}.{method}({sql_lit}, `mutated:${{{arg1}}}`)")
+            }
+        }
     };
 
     Some((
@@ -1853,9 +1982,9 @@ fn find_change_lock_key_helper_call(
     ))
 }
 
-/// `change-lock-key` on a direct `await tx.$executeRaw\`SELECT pg_advisory_xact_lock(...)\``
-/// statement (skipped inside a 1-statement helper whose call sites are mutated
-/// instead).
+/// `change-lock-key` on a direct `await tx.<raw_template>\`SELECT pg_advisory_xact_lock(...)\``
+/// or `await tx.<raw_text>('SELECT pg_advisory_xact_lock(...$1...)', key)` statement
+/// (skipped inside a 1-statement helper whose call sites are mutated instead).
 fn find_change_lock_key_direct(
     project: &Project<'_>,
     file_id: FileId,
@@ -1870,59 +1999,124 @@ fn find_change_lock_key_direct(
     let Expression::AwaitExpression(awaited) = strip_parens(&stmt.expression) else {
         return None;
     };
-    let Expression::TaggedTemplateExpression(tagged) = strip_parens(&awaited.argument) else {
-        return None;
-    };
-    let Expression::StaticMemberExpression(member) = strip_parens(&tagged.tag) else {
-        return None;
-    };
-    if !matches!(member.property.name.as_str(), "$queryRaw" | "$executeRaw") {
-        return None;
-    }
-    if !is_advisory_lock_template(&tagged.quasi) || tagged.quasi.expressions.len() != 1 {
-        return None;
-    }
-
-    let expr0 = &tagged.quasi.expressions[0];
-    let expr0_span = expr0.span();
-    let expr0_text = &file.text[expr0_span.start as usize..expr0_span.end as usize];
-    if expr0_text.contains('\n') || expr0_text.contains('\r') {
-        return None;
-    }
-
-    let edit = if let Expression::TemplateLiteral(inner) = strip_parens(expr0) {
-        if inner.expressions.len() == 1 && inner.quasis.iter().any(|q| !q.value.raw.is_empty()) {
-            let inner_span = inner.expressions[0].span();
-            Edit {
-                start: expr0_span.start as usize,
-                end: expr0_span.end as usize,
-                text: file.text[inner_span.start as usize..inner_span.end as usize].to_owned(),
+    let (edit, inner) = match strip_parens(&awaited.argument) {
+        Expression::TaggedTemplateExpression(tagged) => {
+            let Expression::StaticMemberExpression(member) = strip_parens(&tagged.tag) else {
+                return None;
+            };
+            if !project
+                .data
+                .is_raw_template_method(member.property.name.as_str())
+            {
+                return None;
             }
-        } else {
-            return None;
+            if !is_advisory_lock_template(&tagged.quasi) || tagged.quasi.expressions.len() != 1 {
+                return None;
+            }
+
+            let expr0 = &tagged.quasi.expressions[0];
+            let expr0_span = expr0.span();
+            let expr0_text = &file.text[expr0_span.start as usize..expr0_span.end as usize];
+            if expr0_text.contains('\n') || expr0_text.contains('\r') {
+                return None;
+            }
+
+            let edit = if let Expression::TemplateLiteral(inner) = strip_parens(expr0) {
+                if inner.expressions.len() == 1
+                    && inner.quasis.iter().any(|q| !q.value.raw.is_empty())
+                {
+                    let inner_span = inner.expressions[0].span();
+                    Edit {
+                        start: expr0_span.start as usize,
+                        end: expr0_span.end as usize,
+                        text: file.text[inner_span.start as usize..inner_span.end as usize]
+                            .to_owned(),
+                    }
+                } else {
+                    return None;
+                }
+            } else if let Some(mutated_before) =
+                mutate_sql_prefix(tagged.quasi.quasis[0].value.raw.as_str())
+            {
+                let q0_span = tagged.quasi.quasis[0].span;
+                Edit {
+                    start: q0_span.start as usize,
+                    end: q0_span.end as usize,
+                    text: mutated_before,
+                }
+            } else {
+                Edit {
+                    start: expr0_span.start as usize,
+                    end: expr0_span.end as usize,
+                    text: format!("`mutated:${{{expr0_text}}}`"),
+                }
+            };
+
+            let tpl_span = tagged.quasi.span;
+            let inner = file
+                .text
+                .get(tpl_span.start as usize + 1..tpl_span.end as usize - 1)
+                .unwrap_or("");
+            (edit, inner)
         }
-    } else if let Some(mutated_before) =
-        mutate_sql_prefix(tagged.quasi.quasis[0].value.raw.as_str())
-    {
-        let q0_span = tagged.quasi.quasis[0].span;
-        Edit {
-            start: q0_span.start as usize,
-            end: q0_span.end as usize,
-            text: mutated_before,
+        Expression::CallExpression(call) if !call.optional && call.arguments.len() == 2 => {
+            let Expression::StaticMemberExpression(member) = strip_parens(&call.callee) else {
+                return None;
+            };
+            if member.optional
+                || !project
+                    .data
+                    .is_raw_text_method(member.property.name.as_str())
+            {
+                return None;
+            }
+            let lit = static_sql_arg(file.text, call.arguments.first())?;
+            if !is_advisory_lock_sql(lit.sql) {
+                return None;
+            }
+            let (before_p1, _) = split_single_param1(lit.raw_inner)?;
+            let arg1 = call.arguments[1].as_expression()?;
+            let arg1_span = arg1.span();
+            let arg1_text = &file.text[arg1_span.start as usize..arg1_span.end as usize];
+            if arg1_text.contains('\n') || arg1_text.contains('\r') {
+                return None;
+            }
+
+            let edit = if let Expression::TemplateLiteral(inner) = strip_parens(arg1) {
+                if inner.expressions.len() == 1
+                    && inner.quasis.iter().any(|q| !q.value.raw.is_empty())
+                {
+                    let inner_span = inner.expressions[0].span();
+                    Edit {
+                        start: arg1_span.start as usize,
+                        end: arg1_span.end as usize,
+                        text: file.text[inner_span.start as usize..inner_span.end as usize]
+                            .to_owned(),
+                    }
+                } else {
+                    return None;
+                }
+            } else if lit.quote != '\''
+                && !before_p1.contains('\\')
+                && let Some(mutated_before) = mutate_sql_prefix(before_p1)
+            {
+                Edit {
+                    start: lit.inner_start,
+                    end: lit.inner_start + before_p1.len(),
+                    text: mutated_before,
+                }
+            } else {
+                Edit {
+                    start: arg1_span.start as usize,
+                    end: arg1_span.end as usize,
+                    text: format!("`mutated:${{{arg1_text}}}`"),
+                }
+            };
+            (edit, lit.raw_inner)
         }
-    } else {
-        Edit {
-            start: expr0_span.start as usize,
-            end: expr0_span.end as usize,
-            text: format!("`mutated:${{{expr0_text}}}`"),
-        }
+        _ => return None,
     };
 
-    let tpl_span = tagged.quasi.span;
-    let inner = file
-        .text
-        .get(tpl_span.start as usize + 1..tpl_span.end as usize - 1)
-        .unwrap_or("");
     Some((
         stmt.span.start,
         Mutant {
@@ -1974,15 +2168,16 @@ fn mutate_sql_prefix(sql_before: &str) -> Option<String> {
     ))
 }
 
-/// `drop-idempotency-marker` on `const m = await x.<model>.createMany({ ..., skipDuplicates: true })`
-/// immediately followed by its sole count check `if (m.count === 0) return/throw`
-/// (or positive `if (m.count === 1 / > 0) { ... }`).
+/// `drop-idempotency-marker` on a `create_many` call with
+/// `<skip_duplicates>: true` immediately followed by its sole count check
+/// `if (m.<count> === 0) return/throw` (or positive `if (m.<count> === 1 / > 0) { ... }`).
 fn find_drop_idempotency_marker_in_stmts(
     project: &Project<'_>,
     file: &SourceFile<'_>,
     stmts: &[Statement<'_>],
     out: &mut Vec<(u32, Mutant)>,
 ) {
+    let count_key = project.data.count_key();
     for pair in stmts.windows(2) {
         let Statement::VariableDeclaration(var_decl) = &pair[0] else {
             continue;
@@ -1993,7 +2188,7 @@ fn find_drop_idempotency_marker_in_stmts(
         if if_stmt.alternate.is_some() {
             continue;
         }
-        let Some((model_accessor, binding, is_destructured)) =
+        let Some((model_accessor, method, binding, is_destructured)) =
             match_skip_duplicates_create_many(project, var_decl)
         else {
             continue;
@@ -2020,7 +2215,8 @@ fn find_drop_idempotency_marker_in_stmts(
                 counts: BTreeSet::new(),
             }
         };
-        let Some(kind) = classify_count_test(file, &if_stmt.test, &single_bindings) else {
+        let Some(kind) = classify_count_test(file, &if_stmt.test, &single_bindings, count_key)
+        else {
             continue;
         };
 
@@ -2042,7 +2238,7 @@ fn find_drop_idempotency_marker_in_stmts(
                         operator: Operator::DropIdempotencyMarker,
                         at: project.loc_in(file, var_decl.span.start),
                         what: format!(
-                            "removes idempotency marker `{model_accessor}.createMany` and its count check"
+                            "removes idempotency marker `{model_accessor}.{method}` and its count check"
                         ),
                         edits: vec![
                             blank_edit(file.text, decl_start, decl_end),
@@ -2072,7 +2268,7 @@ fn find_drop_idempotency_marker_in_stmts(
                         operator: Operator::DropIdempotencyMarker,
                         at: project.loc_in(file, var_decl.span.start),
                         what: format!(
-                            "removes idempotency marker `{model_accessor}.createMany` and its count guard"
+                            "removes idempotency marker `{model_accessor}.{method}` and its count guard"
                         ),
                         edits: vec![
                             blank_edit(file.text, decl_start, decl_end),
@@ -2088,7 +2284,8 @@ fn find_drop_idempotency_marker_in_stmts(
 fn match_skip_duplicates_create_many<'a>(
     project: &Project<'_>,
     var_decl: &'a VariableDeclaration<'a>,
-) -> Option<(&'a str, SymbolId, bool)> {
+) -> Option<(&'a str, &'a str, SymbolId, bool)> {
+    let table = &project.data.table;
     if var_decl.declarations.len() != 1 {
         return None;
     }
@@ -2104,40 +2301,37 @@ fn match_skip_duplicates_create_many<'a>(
     let Expression::StaticMemberExpression(outer) = strip_parens(&call.callee) else {
         return None;
     };
-    if outer.property.name != "createMany" {
+    let method = outer.property.name.as_str();
+    if table.model_method(method).effect != Effect::CreateMany {
         return None;
     }
     let Expression::StaticMemberExpression(model_mem) = strip_parens(&outer.object) else {
         return None;
     };
     let accessor = model_mem.property.name.as_str();
-    if !project
-        .schema
-        .models
-        .iter()
-        .any(|m| lower_first(&m.name) == accessor)
-    {
-        return None;
-    }
+    project.data.model_accessor(&project.schema, accessor)?;
     let arg0 = call.arguments.first()?.as_expression()?;
     let Expression::ObjectExpression(obj) = strip_parens(arg0) else {
         return None;
     };
-    let skip_val = find_object_prop(obj, "skipDuplicates")?;
+    let skip_val = find_object_prop(obj, &table.args.skip_duplicates)?;
     if !matches!(strip_parens(skip_val), Expression::BooleanLiteral(b) if b.value) {
         return None;
     }
-    let _ = find_object_prop(obj, "data")?;
+    let _ = find_object_prop(obj, &table.args.data)?;
 
+    let count_key = project.data.count_key();
     match &decl.id {
-        BindingPattern::BindingIdentifier(id) => Some((accessor, id.symbol_id.get()?, false)),
+        BindingPattern::BindingIdentifier(id) => {
+            Some((accessor, method, id.symbol_id.get()?, false))
+        }
         BindingPattern::ObjectPattern(pat) if pat.properties.len() == 1 && pat.rest.is_none() => {
             let prop = &pat.properties[0];
             if let PropertyKey::StaticIdentifier(key) = &prop.key
-                && key.name == "count"
+                && key.name == count_key
                 && let BindingPattern::BindingIdentifier(val) = &prop.value
             {
-                Some((accessor, val.symbol_id.get()?, true))
+                Some((accessor, method, val.symbol_id.get()?, true))
             } else {
                 None
             }
@@ -2684,6 +2878,89 @@ fn is_unique_field(model: &ModelDef, name: &str) -> bool {
     model.unique_fields().any(|f| f.name == name)
 }
 
+// ----- SQL / Postgres lock syntax (database-level, not ORM-specific) --------
+
+/// A static SQL string literal or no-interpolation template literal passed as
+/// the first argument to a `raw_text` client method.
+struct StaticSqlLit<'a> {
+    sql: &'a str,
+    raw_inner: &'a str,
+    inner_start: usize,
+    quote: char,
+    full_source: &'a str,
+}
+
+fn static_sql_arg<'a>(
+    source: &'a str,
+    arg: Option<&'a oxc_ast::ast::Argument<'a>>,
+) -> Option<StaticSqlLit<'a>> {
+    let expr = strip_parens(arg?.as_expression()?);
+    match expr {
+        Expression::StringLiteral(s) => {
+            let sql = s.value.as_str()?;
+            let start = s.span.start as usize;
+            let end = s.span.end as usize;
+            let full_source = source.get(start..end)?;
+            let quote = full_source.chars().next()?;
+            let raw_inner = full_source.get(1..full_source.len().checked_sub(1)?)?;
+            Some(StaticSqlLit {
+                sql,
+                raw_inner,
+                inner_start: start + 1,
+                quote,
+                full_source,
+            })
+        }
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {
+            let q = &t.quasis[0];
+            let sql = q
+                .value
+                .cooked
+                .as_ref()
+                .and_then(|a| a.as_str())
+                .unwrap_or(q.value.raw.as_str());
+            let start = t.span.start as usize;
+            let end = t.span.end as usize;
+            let full_source = source.get(start..end)?;
+            let raw_inner = full_source.get(1..full_source.len().checked_sub(1)?)?;
+            Some(StaticSqlLit {
+                sql,
+                raw_inner,
+                inner_start: start + 1,
+                quote: '`',
+                full_source,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Splits `sql` around a unique `$1` parameter placeholder (refusing `$2`,
+/// `$10`, or repeated `$1`).
+fn split_single_param1(sql: &str) -> Option<(&str, &str)> {
+    let bytes = sql.as_bytes();
+    let mut found: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if &sql[start..i] == "$1" && found.is_none() {
+                found = Some(start);
+            } else {
+                return None;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let pos = found?;
+    Some((&sql[..pos], &sql[pos + 2..]))
+}
+
 /// A statement that only takes a lock: a `SELECT` with `FOR UPDATE` or an
 /// advisory lock. A lock taken inside a statement that also writes (a CTE
 /// before an `UPDATE`) is not one: removing it would remove the write.
@@ -2696,6 +2973,12 @@ fn is_lock_template(tpl: &TemplateLiteral<'_>) -> bool {
         })
 }
 
+fn is_lock_sql(sql: &str) -> bool {
+    starts_with_select_str(sql)
+        && (has_word_phrase(sql, &["FOR", "UPDATE"])
+            || has_word_phrase(sql, &["PG_ADVISORY_XACT_LOCK"]))
+}
+
 fn is_advisory_lock_template(tpl: &TemplateLiteral<'_>) -> bool {
     starts_with_select(tpl)
         && tpl
@@ -2704,13 +2987,21 @@ fn is_advisory_lock_template(tpl: &TemplateLiteral<'_>) -> bool {
             .any(|q| has_word_phrase(q.value.raw.as_str(), &["PG_ADVISORY_XACT_LOCK"]))
 }
 
+fn is_advisory_lock_sql(sql: &str) -> bool {
+    starts_with_select_str(sql) && has_word_phrase(sql, &["PG_ADVISORY_XACT_LOCK"])
+}
+
 fn starts_with_select(tpl: &TemplateLiteral<'_>) -> bool {
-    tpl.quasis.first().is_some_and(|q| {
-        let head = q.value.raw.trim_start().as_bytes();
-        head.len() >= 6
-            && head[..6].eq_ignore_ascii_case(b"select")
-            && head.get(6).is_none_or(|b| !is_ident_byte(*b))
-    })
+    tpl.quasis
+        .first()
+        .is_some_and(|q| starts_with_select_str(q.value.raw.as_str()))
+}
+
+fn starts_with_select_str(s: &str) -> bool {
+    let head = s.trim_start().as_bytes();
+    head.len() >= 6
+        && head[..6].eq_ignore_ascii_case(b"select")
+        && head.get(6).is_none_or(|b| !is_ident_byte(*b))
 }
 
 /// Whether `text` contains the ASCII identifier sequence `phrase` (case

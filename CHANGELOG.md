@@ -7,6 +7,27 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Table-driven mutation site discovery (part of #165)
+
+**Changed**
+
+- `anabasis mutate` now discovers and mutates write, read, count-returning,
+  `unique_where`, transaction, raw-query (`raw_template` and `raw_text`),
+  options (`where`, `data`, `skip_duplicates`), filter (`in`, `and`/`or`/
+  `negate`), write (`set`), and result-count (`[results] count`) sites from
+  the project's data-access table (`TableAccess`) instead of hardcoded Prisma
+  spellings, keeping SQL/Postgres lock syntax (`SELECT ... FOR UPDATE`,
+  `pg_advisory_xact_lock`) clearly separated as database-level syntax.
+- For Prisma projects, this also picks up table-modeled `updateManyAndReturn`,
+  `$queryRawUnsafe`, and `$executeRawUnsafe` sites while preserving exact
+  mutants and verdicts across every corpus twin.
+
+**Added**
+
+- `anabasis::mutate::{generate_with_data, check_mutants_with_data, mutate_project_with_data}`
+  so callers and tests can run `mutate` against any `TableAccess` without
+  ORM-specific code in `mutate/`.
+
 ### `anabasis tla` string-ordering parity with TLC (#156)
 
 **Fixed**
