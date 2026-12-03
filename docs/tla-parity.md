@@ -1,6 +1,6 @@
 # `anabasis tla` against TLC
 
-`anabasis tla` (#145, #153) runs a hand-written spec on the checker built
+`anabasis tla` (#145, #153, #160) runs a hand-written spec on the checker built
 into anabasis. This page is the evidence that it answers as TLC does: on
 every model below it gives TLC's exit status, the same number of distinct
 states, the same violated invariant and the same counterexample length, and
@@ -156,6 +156,7 @@ and TLC without the jar runs the file as written.
 | `ALIAS` that is not a record written in the spec | Compared: an alias written `[field \|-> ...]`, on a violation, a deadlock and a liveness lasso (primed variables included), one whose evaluation fails, and one the spec does not define (TLC 1.8.0 prints `_ALIASEvalError` and goes on, so does the checker): same numbers and same state text. Fields TLC treats specially (`_format`) were not compared, so an alias that could carry one is refused. |
 | the other CommunityModules modules (`SVG`, `IOUtils`, `Json`, `VectorClocks`, `CSV`, `Graphs`, ...) | Not embedded: they write files, read the environment, or have native code not compared. With the refusals off the three animation models (`SVG`, `ALIAS`) and `TLC/TestGraphs.cfg` (`IOUtils`) gave TLC 1.8.0's numbers ([#157](https://github.com/IsraelAraujo70/anabasis/issues/157)). |
 | `CBOR`, `GraphViz`, with or without a file of that name next to the spec | TLC with the CommunityModules jar replaces their operators with Java, by the module's name; the checker has no code for them. With a spec's own `CBOR.tla` defining `ToCBOR(v) == <<99>>`, the checker ran that definition (exit 0) and TLC its Java (exit 12). Found by the cross-review. |
+| `AnySet`, `TransitiveClosure`, `_TLCTrace`, `_JsonTrace`, with or without a file of that name next to the spec | TLC has built-in Java overrides for these modules (`tlc2.module.*`) that the checker does not implement (#160). A root spec named `TransitiveClosure.tla` that does not mention `Warshall` still runs as on TLC (`TransitiveClosure/TransitiveClosure.cfg` below); an unused `TLCExt.tla` or `_TLCTrace.tla` next to a spec is refused because TLC 1.8.0 loads them unconditionally. |
 | `RandomElement`, `Randomization` | TLC's counts change from run to run (`SpanningTree/SpanTreeRandom.cfg`: 32,419, 57,254, 141,460 distinct states on three runs). |
 
 Follow-ups: the operators and modules not compared
@@ -182,20 +183,24 @@ are in the checker, not in what `tla` refuses.
   of the 132 models above have such a string and all give TLC's answer, so
   refusing every one would refuse them; the difference needs a spec that
   picks among them.
-- **What TLC rejects before checking**
-  ([#160](https://github.com/IsraelAraujo70/anabasis/issues/160)): a bound
-  variable named like a declared one ("Multiply-defined symbol", TLC exits
-  150, the checker gives a verdict); an invariant without variables that is
-  false (TLC exits 151, the checker 12); a file next to the spec named like
-  a module TLC has Java for (`TransitiveClosure`, `AnySet`). And one error
-  where TLC gives a verdict: an unbalanced `"` in the text after a module's
-  `====`.
 - **A TLC register with several workers**
   ([#158](https://github.com/IsraelAraujo70/anabasis/issues/158)). TLC
   keeps its registers per worker; `anabasis tla -workers N` gives TLC's
   one-worker answer. A counter kept in a register by an
   `ACTION_CONSTRAINT` leaves 5 distinct states on TLC with one worker and
   on the checker with any number, 16 on TLC with `-workers 4`.
+- **Remaining SANY edge cases**
+  ([#172](https://github.com/IsraelAraujo70/anabasis/issues/172)): shadowing
+  inside theorem proof bodies (proofs are skipped during parsing) and
+  `EXTENDS A, B` conflicts between a `VARIABLE` and a `CONSTANT` (or a
+  `THEOREM` and a definition on TLC 1.8.0). The four pre-check/parsing
+  differences tracked in
+  [#160](https://github.com/IsraelAraujo70/anabasis/issues/160) — duplicate
+  or shadowed symbols in scope, trailing text/unbalanced quotes after a
+  module's closing `====`, constant invariants that evaluate to `FALSE` (or
+  non-boolean non-literal constants), and local files named like TLC
+  built-in Java modules (`TransitiveClosure`, `AnySet`, `_TLCTrace`,
+  `_JsonTrace`) — are fixed and verified against TLC 1.7.4 and 1.8.0.
 
 What the 17 refusals name (a model can name several):
 

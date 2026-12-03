@@ -144,6 +144,12 @@ pub struct ModuleInfo {
     pub name: Option<Name>,
     pub syms: OrdMap,
     pub exports: OrdMap,
+    // anabasis: exported non-local named INSTANCE prefixes (propagated by EXTENDS only),
+    // ASSUME..PROVE theorem names (propagated by EXTENDS and unnamed INSTANCE), and
+    // named ASSUME/THEOREM origin modules (for unnamed INSTANCE collision checks)
+    pub exported_insts: Vec<Name>,
+    pub exported_theorems: Vec<(Name, Name)>,
+    pub exported_facts: HashMap<Name, Name>,
     pub consts: Vec<&'static Decl>,
     pub vars: Vec<&'static Decl>,
     pub assumes: Vec<&'static Assume>,
@@ -168,6 +174,204 @@ pub struct Loader {
 
 fn sem_err<T>(msg: String, loc: Option<Loc>, module: Name) -> R<T> {
     Err(Box::new(Fail::Tla(TlaError { msg, loc, module: Some(name_str(module).to_string()), kind: "semantic" })))
+}
+
+// anabasis: SANY rejects any local binding (bound variable, parameter, LET definition/instance)
+// whose name is already declared or defined in the enclosing scope.
+fn check_local_bind(nm: Name, loc: Loc, visible: &HashSet<Name>, local: &mut Vec<Name>, me: Name) -> R<()> {
+    if visible.contains(&nm) || local.contains(&nm) {
+        return sem_err(format!("Multiply-defined symbol '{}' in module {}", nm, me), Some(loc), me);
+    }
+    local.push(nm);
+    Ok(())
+}
+
+fn check_bound_vars(b: &Bound, loc: Loc, visible: &HashSet<Name>, local: &mut Vec<Name>, me: Name) -> R<()> {
+    if let Some(ns) = &b.names {
+        for x in ns {
+            check_local_bind(*x, loc, visible, local, me)?;
+        }
+    } else if let Some(t) = &b.tuple {
+        for x in t {
+            check_local_bind(*x, loc, visible, local, me)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_expr_scope(n: &Node, visible: &HashSet<Name>, local: &mut Vec<Name>, me: Name) -> R<()> {
+    match &n.e {
+        E::Num(_) | E::Str(..) | E::Bool(_) | E::At | E::StepRef => {}
+        E::AssumeProve(items, prove) => {
+            let mark = local.len();
+            for item in items {
+                match item {
+                    AssumeItem::New(nm, set) => {
+                        if let Some(s) = set {
+                            check_expr_scope(s, visible, local, me)?;
+                        }
+                        check_local_bind(*nm, n.loc, visible, local, me)?;
+                    }
+                    AssumeItem::Expr(e) => check_expr_scope(e, visible, local, me)?,
+                }
+            }
+            check_expr_scope(prove, visible, local, me)?;
+            local.truncate(mark);
+        }
+        E::App { args, .. } | E::Op(_, args) => {
+            for a in args {
+                check_expr_scope(a, visible, local, me)?;
+            }
+        }
+        E::Case { arms, other } => {
+            for (c, e) in arms {
+                check_expr_scope(c, visible, local, me)?;
+                check_expr_scope(e, visible, local, me)?;
+            }
+            if let Some(o) = other {
+                check_expr_scope(o, visible, local, me)?;
+            }
+        }
+        E::Quant { bounds, body, .. } | E::SetMap { e: body, bounds } => {
+            for b in bounds {
+                if let Some(s) = &b.set {
+                    check_expr_scope(s, visible, local, me)?;
+                }
+            }
+            let mark = local.len();
+            for b in bounds {
+                check_bound_vars(b, n.loc, visible, local, me)?;
+            }
+            check_expr_scope(body, visible, local, me)?;
+            local.truncate(mark);
+        }
+        E::FnDef { bounds, body, recname, .. } => {
+            for b in bounds {
+                if let Some(s) = &b.set {
+                    check_expr_scope(s, visible, local, me)?;
+                }
+            }
+            let mark = local.len();
+            if let Some(rn) = recname {
+                local.push(*rn);
+            }
+            for b in bounds {
+                check_bound_vars(b, n.loc, visible, local, me)?;
+            }
+            check_expr_scope(body, visible, local, me)?;
+            local.truncate(mark);
+        }
+        E::Choose { bound, body } | E::SetFilter { bound, pred: body } => {
+            if let Some(s) = &bound.set {
+                check_expr_scope(s, visible, local, me)?;
+            }
+            let mark = local.len();
+            check_bound_vars(bound, n.loc, visible, local, me)?;
+            check_expr_scope(body, visible, local, me)?;
+            local.truncate(mark);
+        }
+        E::TQuant { names, body } => {
+            let mark = local.len();
+            for nm in names {
+                check_local_bind(*nm, n.loc, visible, local, me)?;
+            }
+            check_expr_scope(body, visible, local, me)?;
+            local.truncate(mark);
+        }
+        E::Lambda { params, body } => {
+            let mark = local.len();
+            for p in params {
+                check_local_bind(p.name, n.loc, visible, local, me)?;
+            }
+            check_expr_scope(body, visible, local, me)?;
+            local.truncate(mark);
+        }
+        E::Let { defs, body } => {
+            let mark = local.len();
+            let mut let_recs: HashMap<Name, usize> = HashMap::new();
+            for d in defs.iter() {
+                let recs = match d {
+                    LetDef::Def(dn) => &dn.let_rec,
+                    LetDef::Inst(inst) => &inst.let_rec,
+                };
+                for r in recs {
+                    check_local_bind(r.name, n.loc, visible, local, me)?;
+                    let_recs.insert(r.name, r.arity);
+                }
+                match d {
+                    LetDef::Def(dn) => {
+                        if let Some(&want) = let_recs.get(&dn.name) {
+                            if dn.params.len() != want {
+                                return sem_err(format!("RECURSIVE declaration '{}' has arity {}, but definition has {} in module {}", dn.name, want, dn.params.len(), me), Some(dn.loc), me);
+                            }
+                        } else if visible.contains(&dn.name) || local.contains(&dn.name) {
+                            return sem_err(format!("Multiply-defined symbol '{}' in module {}", dn.name, me), Some(dn.loc), me);
+                        }
+                        let pmark = local.len();
+                        for p in &dn.params {
+                            if p.name == dn.name {
+                                return sem_err(format!("Multiply-defined symbol '{}' in module {}", p.name, me), Some(dn.loc), me);
+                            }
+                            check_local_bind(p.name, dn.loc, visible, local, me)?;
+                        }
+                        check_expr_scope(&dn.body, visible, local, me)?;
+                        local.truncate(pmark);
+                        if let_recs.remove(&dn.name).is_none() {
+                            local.push(dn.name);
+                        }
+                    }
+                    LetDef::Inst(inst) => {
+                        if let Some(nm) = inst.name {
+                            if visible.contains(&nm) || local.contains(&nm) {
+                                return sem_err(format!("Multiply-defined symbol '{}' in module {}", nm, me), Some(inst.loc), me);
+                            }
+                        }
+                        let pmark = local.len();
+                        for p in &inst.params {
+                            if inst.name == Some(p.name) {
+                                return sem_err(format!("Multiply-defined symbol '{}' in module {}", p.name, me), Some(inst.loc), me);
+                            }
+                            check_local_bind(p.name, inst.loc, visible, local, me)?;
+                        }
+                        for (_, se) in &inst.substs {
+                            check_expr_scope(se, visible, local, me)?;
+                        }
+                        local.truncate(pmark);
+                        if let Some(nm) = inst.name {
+                            local.push(nm);
+                        }
+                    }
+                }
+            }
+            if let Some((&nm, _)) = let_recs.iter().next() {
+                return sem_err(format!("RECURSIVE declaration '{}' has no matching definition in module {}", nm, me), Some(n.loc), me);
+            }
+            check_expr_scope(body, visible, local, me)?;
+            local.truncate(mark);
+        }
+        E::Rec(fields, _) | E::RecSet(fields) => {
+            for (_, e) in fields {
+                check_expr_scope(e, visible, local, me)?;
+            }
+        }
+        E::Except { base, updates } => {
+            check_expr_scope(base, visible, local, me)?;
+            for (path, val) in updates {
+                for p in path {
+                    check_expr_scope(p, visible, local, me)?;
+                }
+                check_expr_scope(val, visible, local, me)?;
+            }
+        }
+        E::FnApp { f, args } => {
+            check_expr_scope(f, visible, local, me)?;
+            for a in args {
+                check_expr_scope(a, visible, local, me)?;
+            }
+        }
+        E::Dot { e, .. } => check_expr_scope(e, visible, local, me)?,
+    }
+    Ok(())
 }
 
 fn contains_ptr<T>(v: &[&'static T], x: &'static T) -> bool {
@@ -267,14 +471,14 @@ impl Loader {
         if ast.name != name {
             return sem_err(format!("File name '{}' does not match the name '{}' of the top level module it contains.", name, ast.name), None, name);
         }
-        let info = Rc::new(self.process(ast, None)?);
+        let info = Rc::new(self.process(ast, None, None)?);
         self.loading.remove(&name);
         self.modules.insert(name, info.clone());
         self.load_order.push(name);
         Ok(info)
     }
 
-    fn process(&mut self, ast: &'static ModuleNode, outer: Option<&ModuleInfo>) -> R<ModuleInfo> {
+    fn process(&mut self, ast: &'static ModuleNode, outer: Option<&ModuleInfo>, outer_visible: Option<&HashSet<Name>>) -> R<ModuleInfo> {
         let mut info = ModuleInfo { name: Some(ast.name), ..Default::default() };
         if let Some(o) = outer {
             for (k, v) in &o.syms.items {
@@ -282,6 +486,17 @@ impl Loader {
             }
         }
         let mut inner: HashMap<Name, Rc<ModuleInfo>> = HashMap::new();
+        // anabasis: track symbols visible in textual order to reject duplicate or shadowed
+        // declarations, definitions, parameters, bound variables, and LET bindings as SANY does.
+        let mut visible: HashSet<Name> = self.globals.items.iter().map(|(k, _)| *k).collect();
+        let mut ext_decls: HashMap<Name, (bool, usize)> = HashMap::new();
+        let mut own_decls: HashSet<Name> = HashSet::new();
+        let mut rec_decls: HashMap<Name, usize> = HashMap::new();
+        let mut inst_prefixes: HashSet<Name> = HashSet::new();
+        let mut facts: HashMap<Name, Name> = HashMap::new();
+        if let Some(ov) = outer_visible {
+            visible.extend(ov.iter().copied());
+        }
         fn add(info: &mut ModuleInfo, outer: Option<&ModuleInfo>, me: Name, name: Name, sym: Sym, local: bool, loc: Loc) -> R<()> {
             if let Some(prev) = info.syms.get(name) {
                 if !prev.same(&sym) {
@@ -306,6 +521,28 @@ impl Loader {
             let ext = self.load(*m, Some(me))?;
             for (k, v) in &ext.exports.items {
                 add(&mut info, outer, me, *k, *v, false, [0; 4])?;
+                visible.insert(*k);
+                if let Sym::Decl(d) = v {
+                    ext_decls.insert(*k, (d.is_var, d.arity));
+                }
+            }
+            for nm in &ext.exported_insts {
+                visible.insert(*nm);
+                inst_prefixes.insert(*nm);
+                if !info.exported_insts.contains(nm) {
+                    info.exported_insts.push(*nm);
+                }
+            }
+            for &(nm, origin) in &ext.exported_theorems {
+                visible.insert(nm);
+                facts.entry(nm).or_insert(origin);
+                if !info.exported_theorems.iter().any(|(n, _)| *n == nm) {
+                    info.exported_theorems.push((nm, origin));
+                }
+            }
+            for (&nm, &origin) in &ext.exported_facts {
+                facts.entry(nm).or_insert(origin);
+                info.exported_facts.entry(nm).or_insert(origin);
             }
             for c in &ext.consts {
                 if !contains_ptr(&info.consts, c) {
@@ -329,6 +566,17 @@ impl Loader {
             match u {
                 Unit::Variables(names) => {
                     for n in names {
+                        // anabasis: re-declaring an EXTENDS VARIABLE reuses the inherited decl;
+                        // shadowing anything else or declaring twice in one module is a SANY error
+                        if ext_decls.get(n) == Some(&(true, 0)) && !own_decls.contains(n) {
+                            own_decls.insert(*n);
+                            continue;
+                        }
+                        if visible.contains(n) {
+                            return sem_err(format!("Multiply-defined symbol '{}' in module {}", n, me), None, me);
+                        }
+                        visible.insert(*n);
+                        own_decls.insert(*n);
                         let d = leak(Decl { is_var: true, name: *n, arity: 0, idx: Cell::new(-1), module: me, value: RefCell::new(None), subst: Cell::new(None) });
                         info.vars.push(d);
                         add(&mut info, outer, me, *n, Sym::Decl(d), false, [0; 4])?;
@@ -336,17 +584,62 @@ impl Loader {
                 }
                 Unit::Constants(decls) => {
                     for p in decls {
+                        // anabasis: re-declaring an EXTENDS CONSTANT reuses the inherited decl;
+                        // shadowing anything else or declaring twice in one module is a SANY error
+                        if ext_decls.get(&p.name) == Some(&(false, p.arity)) && !own_decls.contains(&p.name) {
+                            own_decls.insert(p.name);
+                            continue;
+                        }
+                        if visible.contains(&p.name) {
+                            return sem_err(format!("Multiply-defined symbol '{}' in module {}", p.name, me), None, me);
+                        }
+                        visible.insert(p.name);
+                        own_decls.insert(p.name);
                         let d = leak(Decl { is_var: false, name: p.name, arity: p.arity, idx: Cell::new(-1), module: me, value: RefCell::new(None), subst: Cell::new(None) });
                         info.consts.push(d);
                         add(&mut info, outer, me, p.name, Sym::Decl(d), false, [0; 4])?;
                     }
                 }
                 Unit::Def(dn) => {
+                    // anabasis: reject redefining an in-scope symbol, RECURSIVE arity mismatch, or shadowing in params/body
+                    if let Some(&want) = rec_decls.get(&dn.name) {
+                        if dn.params.len() != want {
+                            return sem_err(format!("RECURSIVE declaration '{}' has arity {}, but definition has {} in module {}", dn.name, want, dn.params.len(), me), Some(dn.loc), me);
+                        }
+                    } else if visible.contains(&dn.name) {
+                        return sem_err(format!("Multiply-defined symbol '{}' in module {}", dn.name, me), Some(dn.loc), me);
+                    }
+                    let mut local = Vec::with_capacity(dn.params.len());
+                    for p in &dn.params {
+                        if p.name == dn.name {
+                            return sem_err(format!("Multiply-defined symbol '{}' in module {}", p.name, me), Some(dn.loc), me);
+                        }
+                        check_local_bind(p.name, dn.loc, &visible, &mut local, me)?;
+                    }
+                    check_expr_scope(&dn.body, &visible, &mut local, me)?;
+                    rec_decls.remove(&dn.name);
+                    visible.insert(dn.name);
                     let def = leak(Def::new(dn.name, dn.params.clone(), Some(&dn.body), me, dn.local, dn.loc));
                     add(&mut info, outer, me, dn.name, Sym::Def(def), dn.local, dn.loc)?;
                     info.own_defs.push(def);
                 }
                 Unit::Instance(u) => {
+                    // anabasis: reject shadowing in named instance name, parameters, or substitution bodies
+                    if let Some(nm) = u.name {
+                        if visible.contains(&nm) {
+                            return sem_err(format!("Multiply-defined symbol '{}' in module {}", nm, me), Some(u.loc), me);
+                        }
+                    }
+                    let mut local = Vec::with_capacity(u.params.len());
+                    for p in &u.params {
+                        if u.name == Some(p.name) {
+                            return sem_err(format!("Multiply-defined symbol '{}' in module {}", p.name, me), Some(u.loc), me);
+                        }
+                        check_local_bind(p.name, u.loc, &visible, &mut local, me)?;
+                    }
+                    for (_, se) in &u.substs {
+                        check_expr_scope(se, &visible, &mut local, me)?;
+                    }
                     // importInstance
                     let m = match inner.get(&u.module) {
                         Some(m) => m.clone(),
@@ -374,6 +667,27 @@ impl Loader {
                             Sym::Def(d) => *d,
                             _ => continue,
                         };
+                        // anabasis: unnamed INSTANCE cannot collide with VARIABLE, CONSTANT, RECURSIVE,
+                        // named INSTANCE prefixes, named THEOREM/ASSUME (unless same origin), or
+                        // an existing operator of different arity
+                        if prefix.is_none() {
+                            if own_decls.contains(nm) || ext_decls.contains_key(nm) || rec_decls.contains_key(nm) || inst_prefixes.contains(nm) {
+                                return sem_err(format!("Multiply-defined symbol '{}' in module {}", nm, me), Some(u.loc), me);
+                            }
+                            let incoming_fact = m.exported_facts.get(nm).copied();
+                            let existing_fact = facts.get(nm).copied();
+                            if (incoming_fact.is_some() || existing_fact.is_some())
+                                && visible.contains(nm)
+                                && (incoming_fact.is_none() || existing_fact != incoming_fact)
+                            {
+                                return sem_err(format!("Multiply-defined symbol '{}' in module {}", nm, me), Some(u.loc), me);
+                            }
+                            if let Some(Sym::Def(prev)) = info.syms.get(*nm) {
+                                if prev.params.len() != sd.params.len() + u.params.len() {
+                                    return sem_err(format!("Multiply-defined symbol '{}' in module {}", nm, me), Some(u.loc), me);
+                                }
+                            }
+                        }
                         if sd.builtin.get().is_some() && prefix.is_none() {
                             add(&mut info, outer, me, *nm, *sym, u.local, sd.loc)?;
                             continue;
@@ -393,9 +707,48 @@ impl Loader {
                         let def = leak(def);
                         add(&mut info, outer, me, dname, Sym::Def(def), u.local, sd.loc)?;
                     }
+                    if let Some(nm) = prefix {
+                        visible.insert(nm);
+                        inst_prefixes.insert(nm);
+                        if !u.local && !info.exported_insts.contains(&nm) {
+                            info.exported_insts.push(nm);
+                        }
+                    } else {
+                        for (nm, sym) in &m.exports.items {
+                            if matches!(sym, Sym::Def(_)) {
+                                visible.insert(*nm);
+                            }
+                        }
+                        for &(nm, origin) in &m.exported_theorems {
+                            if visible.contains(&nm) && facts.get(&nm).copied() != Some(origin) {
+                                return sem_err(format!("Multiply-defined symbol '{}' in module {}", nm, me), Some(u.loc), me);
+                            }
+                            visible.insert(nm);
+                            facts.insert(nm, origin);
+                            if !u.local && !info.exported_theorems.iter().any(|(n, _)| *n == nm) {
+                                info.exported_theorems.push((nm, origin));
+                            }
+                        }
+                        for (&nm, &origin) in &m.exported_facts {
+                            facts.entry(nm).or_insert(origin);
+                            if !u.local {
+                                info.exported_facts.entry(nm).or_insert(origin);
+                            }
+                        }
+                    }
                     resolve_later.push((u, substs));
                 }
                 Unit::Assume { name: nm, e, loc, axiom } => {
+                    // anabasis: check shadowing inside ASSUME/AXIOM expression and name
+                    check_expr_scope(e, &visible, &mut vec![], me)?;
+                    if let Some(nm) = nm {
+                        if visible.contains(nm) {
+                            return sem_err(format!("Multiply-defined symbol '{}' in module {}", nm, me), Some(*loc), me);
+                        }
+                        visible.insert(*nm);
+                        facts.insert(*nm, me);
+                        info.exported_facts.insert(*nm, me);
+                    }
                     info.assumes.push(leak(Assume { e, name: *nm, module: me, axiom: *axiom }));
                     if let Some(nm) = nm {
                         let def = leak(Def::new(*nm, vec![], Some(e), me, false, *loc));
@@ -403,8 +756,20 @@ impl Loader {
                     }
                 }
                 Unit::Theorem { name: nm, e, loc } => {
+                    // anabasis: check shadowing inside THEOREM expression (including ASSUME..PROVE) and name
+                    check_expr_scope(e, &visible, &mut vec![], me)?;
                     if let Some(nm) = nm {
-                        if !matches!(e.e, E::AssumeProve) {
+                        if visible.contains(nm) {
+                            return sem_err(format!("Multiply-defined symbol '{}' in module {}", nm, me), Some(*loc), me);
+                        }
+                        visible.insert(*nm);
+                        facts.insert(*nm, me);
+                        info.exported_facts.insert(*nm, me);
+                        if matches!(e.e, E::AssumeProve(..)) {
+                            if !info.exported_theorems.iter().any(|(n, _)| n == nm) {
+                                info.exported_theorems.push((*nm, me));
+                            }
+                        } else {
                             let def = leak(Def::new(*nm, vec![], Some(e), me, false, *loc));
                             add(&mut info, outer, me, *nm, Sym::Def(def), false, *loc)?;
                             info.own_defs.push(def);
@@ -413,11 +778,24 @@ impl Loader {
                     }
                 }
                 Unit::Module(m) => {
-                    let i = self.process(m, Some(&info))?;
+                    let i = self.process(m, Some(&info), Some(&visible))?;
                     inner.insert(m.name, Rc::new(i));
                 }
-                Unit::Recursive => {}
+                Unit::Recursive(decls) => {
+                    // anabasis: RECURSIVE puts names (and arities) in scope immediately in textual order
+                    for p in decls {
+                        if visible.contains(&p.name) {
+                            return sem_err(format!("Multiply-defined symbol '{}' in module {}", p.name, me), None, me);
+                        }
+                        visible.insert(p.name);
+                        rec_decls.insert(p.name, p.arity);
+                    }
+                }
             }
+        }
+        // anabasis: every module-level RECURSIVE declaration must have a matching definition (SANY error, exit 150)
+        if let Some((&nm, _)) = rec_decls.iter().next() {
+            return sem_err(format!("RECURSIVE declaration '{}' has no matching definition in module {}", nm, me), None, me);
         }
         // pass 2: resolve names
         for d in info.own_defs.clone() {
@@ -495,7 +873,7 @@ impl Loader {
             }
         }
         match &n.e {
-            E::Num(_) | E::Str(..) | E::Bool(_) | E::At | E::StepRef | E::AssumeProve => {}
+            E::Num(_) | E::Str(..) | E::Bool(_) | E::At | E::StepRef | E::AssumeProve(..) => {}
             E::App { name: nm, args, sel, r, .. } => {
                 let l = n.loc;
                 let me = m.name.unwrap();
@@ -940,7 +1318,7 @@ fn sub_def(full: Name, d: &'static Def, parts: &'static [Sel], exact: bool) -> R
         cur = (next, 0);
     }
     let mut e = cur.0;
-    if matches!(e.e, E::AssumeProve | E::StepRef) {
+    if matches!(e.e, E::AssumeProve(..) | E::StepRef) {
         return Err("ASSUME/PROVE used where an expression is required.".into());
     }
     let module = e.module.get().or(Some(d.module));
@@ -967,7 +1345,7 @@ pub fn level_of(n: N) -> i8 {
         }};
     }
     match &n.e {
-        E::Num(_) | E::Str(..) | E::Bool(_) | E::At | E::StepRef | E::AssumeProve => {}
+        E::Num(_) | E::Str(..) | E::Bool(_) | E::At | E::StepRef | E::AssumeProve(..) => {}
         E::App { args, r, .. } => {
             match r.get() {
                 Res::Decl(d) => {
@@ -1149,7 +1527,7 @@ pub fn for_children(n: N, f: &mut dyn FnMut(N)) {
         }
     };
     match &n.e {
-        E::Num(_) | E::Str(..) | E::Bool(_) | E::At | E::StepRef | E::AssumeProve => {}
+        E::Num(_) | E::Str(..) | E::Bool(_) | E::At | E::StepRef | E::AssumeProve(..) => {}
         E::App { args, .. } => {
             for a in args {
                 f(a);
@@ -1254,7 +1632,7 @@ pub fn let_closed(d: &'static DefNode) -> bool {
     fn ok(n: N, bound: &mut Vec<Name>) -> bool {
         let mark = bound.len();
         let r = match &n.e {
-            E::At | E::StepRef | E::AssumeProve | E::TQuant { .. } => false,
+            E::At | E::StepRef | E::AssumeProve(..) | E::TQuant { .. } => false,
             E::App { name, args, r, .. } => {
                 (match r.get() {
                     Res::Local => bound.contains(name),

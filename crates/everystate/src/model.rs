@@ -501,15 +501,53 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
     // ---- invariants / constraints ----
     for n in &cfg.invariants {
         let d = get_def(n, "invariant")?;
-        if let Sym::Def(dd) = d {
-            if !dd.params.is_empty() {
-                return config_err(format!("The invariant {} cannot take arguments.", n));
+        // anabasis: evaluate constant-level invariants during setup, as TLC's SpecProcessor does,
+        // so a constant invariant that is FALSE (or a non-boolean config constant / non-literal
+        // constant expression) stops with exit 151 instead of exit 12 / 75 / false pass.
+        let (is_const, is_literal_nonbool) = match d {
+            Sym::Def(dd) => {
+                if !dd.params.is_empty() {
+                    return config_err(format!("The invariant {} cannot take arguments.", n));
+                }
+                if def_level(dd) >= 2 {
+                    return config_err(format!("The invariant {} is not a state predicate (it has primed variables or temporal operators).", n));
+                }
+                let is_const = def_level(dd) == 0 && dd.over.get().map_or(true, |o| o.builtin.get().is_some());
+                let is_lit = dd.over.get().is_none() && {
+                    let mut orig = dd;
+                    while let Some(inst) = &orig.inst {
+                        orig = inst.orig;
+                    }
+                    matches!(orig.body.get().map(|b| &b.e), Some(E::Num(_) | E::Str(..)))
+                };
+                (is_const, is_lit)
             }
-            if def_level(dd) >= 2 {
-                return config_err(format!("The invariant {} is not a state predicate (it has primed variables or temporal operators).", n));
+            Sym::Decl(dc) => {
+                if dc.arity > 0 {
+                    return config_err(format!("The invariant {} cannot take arguments.", n));
+                }
+                (dc.subst.get().is_none(), false)
+            }
+        };
+        let pred_e = mk_app(n, d);
+        if is_const && !is_worker() {
+            let (s0, p0) = (ev.st_touch.get(), ev.pr_touch.get());
+            ev.set_state(&StateData::blank(0), None);
+            ev.init_mode.set(false);
+            match ev.eval(pred_e, &None) {
+                Ok(Value::Bool(true)) if ev.st_touch.get() == s0 && ev.pr_touch.get() == p0 => {
+                    continue;
+                }
+                Ok(v) if ev.st_touch.get() == s0 && ev.pr_touch.get() == p0 && !is_literal_nonbool => {
+                    return config_err(format!("The invariant of {} is equal to {}", n, fmt(&v)));
+                }
+                Err(e) if matches!(&*e, Fail::Tla(t) if t.msg == crate::host::CANCELLED) => {
+                    return Err(e);
+                }
+                _ => {}
             }
         }
-        b.invariants.push(Pred { name: n.clone(), e: mk_app(n, d), ctx: None });
+        b.invariants.push(Pred { name: n.clone(), e: pred_e, ctx: None });
     }
     for n in &cfg.constraints {
         constraints.push(Pred { name: n.clone(), e: mk_app(n, get_def(n, "constraint")?), ctx: None });

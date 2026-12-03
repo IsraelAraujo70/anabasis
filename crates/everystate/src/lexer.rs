@@ -198,6 +198,9 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
             }
         }
     }
+    // anabasis: track module nesting depth so lexing stops after the first top-level
+    // module's closing `====`, matching TLC's SANY lexer.
+    let mut mod_depth = 0usize;
     let kw: std::collections::HashSet<&str> = KEYWORDS.iter().copied().collect();
     macro_rules! push {
         ($t:expr, $v:expr, $start:expr, $end:expr, $num:expr) => {
@@ -257,6 +260,14 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
                 i += 1;
             }
             push!(T::End, "====", start, i, 0);
+            // anabasis: ignore everything after the first top-level module's closing `====`,
+            // matching TLC so trailing text or unbalanced quotes after `====` cannot error.
+            if mod_depth > 0 {
+                mod_depth -= 1;
+                if mod_depth == 0 {
+                    break;
+                }
+            }
             continue;
         }
         if c == '"' {
@@ -322,6 +333,10 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
                 str_id(&word);
             }
             let t = if kw.contains(word.as_str()) { T::Kw } else { T::Id };
+            // anabasis: count module headers (`---- MODULE`) to match their closing `====`.
+            if t == T::Kw && word == "MODULE" && toks.last().is_some_and(|p| p.t == T::Sep) {
+                mod_depth += 1;
+            }
             push!(t, word.as_str(), start, i, 0);
             continue;
         }

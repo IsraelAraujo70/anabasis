@@ -95,6 +95,8 @@ pub struct DefNode {
     pub body: Node,
     pub local: bool,
     pub loc: Loc,
+    // anabasis: RECURSIVE forward declarations preceding this definition in a LET block
+    pub let_rec: Vec<Param>,
     /// LET definitions: modules::let_closed (-1 not computed) and the value of a closed constant one
     pub closed: Cell<i8>,
     pub cval: std::cell::RefCell<Option<crate::value::Value>>,
@@ -113,6 +115,8 @@ pub struct InstNode {
     pub name: Option<Name>,
     pub params: Vec<Param>,
     pub loc: Loc,
+    // anabasis: RECURSIVE forward declarations preceding this instance in a LET block
+    pub let_rec: Vec<Param>,
     // filled in by name resolution when the instance appears in a LET
     pub inst_defs: OnceCell<Vec<&'static Def>>,
     pub inst_substs: OnceCell<Rc<Vec<InstSubst>>>,
@@ -128,13 +132,19 @@ pub enum LetDef {
     Inst(InstNode),
 }
 
+// anabasis: keep ASSUME ... PROVE ... items so SANY scope checking covers theorems
+pub enum AssumeItem {
+    New(Name, Option<Node>),
+    Expr(Node),
+}
+
 pub enum E {
     Num(i64),
     Str(Rc<str>, Cell<Option<StrId>>),
     Bool(bool),
     At,
     StepRef,
-    AssumeProve,
+    AssumeProve(Vec<AssumeItem>, Box<Node>),
     /// `sel` is what the parser saw when the name has a `!`; name resolution turns it into `r`, nothing else reads it.
     App { name: Name, args: Vec<Node>, sel: Option<Vec<Sel>>, r: Cell<Res>, implicit: bool },
     Op(K, Vec<Node>),
@@ -189,7 +199,8 @@ impl Node {
 pub enum Unit {
     Variables(Vec<Name>),
     Constants(Vec<Param>),
-    Recursive,
+    // anabasis: keep RECURSIVE names and arities for SANY textual-order scope checking
+    Recursive(Vec<Param>),
     Def(DefNode),
     Instance(InstNode),
     Assume { name: Option<Name>, e: Node, loc: Loc, axiom: bool },
