@@ -341,17 +341,22 @@ fn a_process_with_more_cases_than_states_is_too_large() {
     assert_too_large(&report, "everystate", "starts in 1099511627776 cases");
 }
 
-/// The fixed twin of case 09 with `[check.budget]` appended to its
-/// `anabasis.toml`.
-fn project(test: &str, budget: &str) -> (TempDir, std::path::PathBuf) {
+/// A twin of case 09 with `[check.budget]` appended to its `anabasis.toml`.
+fn project_variant(test: &str, variant: &str, budget: &str) -> (TempDir, std::path::PathBuf) {
     let dir = TempDir::new(&format!("budget-{test}"));
     let to = dir.0.join("app");
-    copy_project(&anabasis_corpus::cases_dir().join(CASE).join("fixed"), &to);
+    copy_project(&anabasis_corpus::cases_dir().join(CASE).join(variant), &to);
     let toml = to.join("anabasis.toml");
     let mut text = fs::read_to_string(&toml).expect("anabasis.toml");
     text.push_str(&format!("\n[check.budget]\n{budget}\n"));
     fs::write(&toml, text).expect("anabasis.toml");
     (dir, to)
+}
+
+/// The fixed twin of case 09 with `[check.budget]` appended to its
+/// `anabasis.toml`.
+fn project(test: &str, budget: &str) -> (TempDir, std::path::PathBuf) {
+    project_variant(test, "fixed", budget)
 }
 
 fn run(project: &Path, args: &[&str]) -> std::process::Output {
@@ -403,10 +408,11 @@ fn check_exits_with_the_configured_code_when_a_model_is_too_large() {
 
 #[test]
 fn a_model_out_of_time_is_killed_with_its_checker() {
-    // Nine runs of the stateful process (`WalletsController.close`, 9! =
-    // 362,880 symmetry permutations) take the checker far past a second,
-    // already while it builds the model: it must stop there too.
-    let (_dir, app) = project("kill", "seconds = 1\ntotal = 2");
+    // Nine runs of the stateful process (`WalletsController.close` in the buggy
+    // twin, whose undominated read stays stateful: 9! = 362,880 symmetry
+    // permutations) take the checker far past a second, already while it builds
+    // the model: it must stop there too.
+    let (_dir, app) = project_variant("kill", "buggy", "seconds = 1\ntotal = 2");
     let toml = app.join("anabasis.toml");
     let text = fs::read_to_string(&toml).expect("anabasis.toml");
     fs::write(&toml, format!("[check]\ninstances = 9\n\n{text}")).expect("anabasis.toml");

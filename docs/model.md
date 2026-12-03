@@ -214,11 +214,16 @@ that are havoc-only and of the same shape run as one of them.
 - every step it can take from any point, it can also take from idle,
   ending idle (the same statement and the same outcomes).
 
-Two such processes have the same shape when their statements (kind, and
-whether on the related row), steps and local fields are equal: they differ
-only in their names and places. A lease's model collapses nothing (a havoc
-may take the lease for the run it is in, so the run's identity matters),
-and neither does `conform` (a trace names every process).
+Two such processes collapse whenever they have the same canonical set of
+distinct `(StmtKind, parent)` havoc kinds (`HavocKey`: `Row`, `Count`, or
+`Msg`, `canonicalize_havoc_only` in `compile.rs`, #93): extra duplicate havocs
+of the same kind within a process and differences in internal havoc-only CFG
+shape do not change the set of reachable shared transitions. The representative
+process is reduced to one stateless `idle -> idle` action per distinct key, and
+every original process's `Place` entries for that key are collected into
+`Stmt::places`. A lease's model collapses nothing (a havoc may take the lease
+for the run it is in, so the run's identity matters), and neither does
+`conform` (a trace names every process).
 
 **The one process and its places.** The first process of each shape
 stays. Each of its statements carries the places of the matching statement
@@ -425,12 +430,37 @@ blocks whose write filter is already covered, and the Cartesian product
      `!read.needs_born` or every statement reachable from the target also
      carrying `needs_born` (since `needs_born` guards `Miss` as well as `Hit`),
    - bypassing a `Hit` edge requires either a bypassable `Miss` to the same
-     target or every statement reachable from the target being on the tracked
-     row, requiring existence (`Write`/`Read`/`LockRow` without `Outcome::Other`
+     target (requiring `!needs_born || required_slot.is_none()` on multi-row
+     models) or every statement reachable from the target being either a pure
+     `idle -> idle` stutter (with no `PCond::Elapsed`) or on the tracked row,
+     requiring existence (`Write`/`Read`/`LockRow` without `Outcome::Other`
      or absent-only `Outcome::Miss` into a non-idle continuation), and
      dominating the read's `needs_born` and `needs_set` guards; then whenever
      `M'` hits a reachable statement, `M` could run the read immediately before
      it.
+   - **Dominated lock-free `in_tx` idle read bypass and read/lock-only process
+     elimination (#93).** For a lock-free `StmtKind::Read` from `idle` inside a
+     transaction (`stmt.in_tx`), with dead `field`, no `nums`, no `known`
+     narrowing, no `Choose`/`Hear`/`IterStart`/`TxEnd`/`Pause`, and (on
+     `decimal` models) empty `matches` and no `PCond::Cmp` on `field` (so
+     Decimal.js and Postgres `NaN` semantics are never conflated), the read may
+     still carry status/integer filter constraints (`Read.matches` or
+     post-read `PCond::Status`/`PCond::Cmp` on `field`) and pure pre-read input
+     guards (`pre`). Bypassing it is sound whenever every non-stutter target
+     statement dominates those status, integer (`cmp_implied_by`), `slot`,
+     `needs_born`, and `needs_set` constraints, with pure input guards
+     prepended verbatim to each promoted action. Guarded `idle` read bypass is
+     restricted to `stmt.in_tx` reads (keeping outside-transaction guarded
+     reads unbypassed while folding read-then-guarded-write transactions into
+     single-step transactions). In addition, any non-lease process with no
+     `atomic` statements whose remaining statements are all `Read`,
+     `ReadMany`, or `LockRow` (no `Write`, `Create`, `Havoc`, `Claim`, `Call`,
+     `Msg`, or `Count` effects) modifies no shared state and raises no event;
+     `drop_read_only_proc` clears its actions (keeping the `Proc` shell for
+     `kept(model)`), and `compile.rs` computes `marks_or_msgs`, `has_tx`,
+     `has_atomic`, `has_born`, and `set_later` from statements referenced by
+     live actions (`live_stmts`, while `starts_absent` still scans all
+     statements).
 4. **Bisimilar PC merging, idle-subsumed PC collapse, and single-step
    transaction folding** (`reduce::merge_bisimilar_pcs`,
    `reduce::collapse_idle_subsumed`, `reduce::all_txs_single_step`).
@@ -462,33 +492,61 @@ blocks whose write filter is already covered, and the Cartesian product
    1>>`) in the process's original `Next` position is an exact 1-to-1
    isomorphism of the reachable state graph.
 6. **Single active run under subsumed havoc** (`Model::single_active_run`,
-   `compile.rs`, `tla.rs`).
-   When a built-in status model (`promise.is_none()`) has a subsumed `Havoc`
-   step (`havoc.is_some()`, which already requires one row, no lease, no
-   parent row, no counters/outbox/marks, and empty `set_later`) and no
-   providers (`providers.is_empty()`), every shared-state change that another
-   process or another concurrent run could make while `rowLock = NONE /\
-   atomic = NONE` is already subsumed by `Havoc`, and `Havoc` reaches every
-   `(status, born)` pair and every `ReachEv`/`Exit` event on its own. For any
-   trace of the full model `M` raising an event in step `e_n` of run `(P_i,
-   k)`, keeping only that single run's steps `a_1..a_r = e_n` and replacing
-   every interleaving of other runs between steps where `(P_i, k)` holds
-   neither `rowLock` nor `atomic` by `Havoc` steps produces a valid trace of
-   `M'` raising the exact same event at the exact same place with the exact
-   same `(from, to)`. Conversely, every trace of `M'` is a trace of `M` where
-   all other runs stay idle. Encoding this in one TLA+ module with a single
-   `active` variable (`0` when all stateful processes are idle, `pid` while
-   `p{pid}` is active; `Havoc` leaves `active` unchanged and runs freely
-   whenever `rowLock = NONE /\ atomic = NONE`) reduces the state space from
-   `O(\prod L_i)` to `O(\sum L_i)` and eliminates `SYMMETRY Sym` with exact
-   event parity on both `everystate` and TLC. User promises with tracked
-   numeric values do not enable `single_active_run` because refinement can
-   follow computed values in `Followed` outside the `Values` range that
-   `Havoc` chooses from.
+   `Model::single_active`, `compile.rs`, `tla.rs`, `report.rs`).
+   When a model has a subsumed `Havoc` step (`havoc.is_some()`, which already
+   requires one row, no lease, no parent row, and no counters/outbox/marks),
+   no providers (`providers.is_empty()`), no rewritten writes
+   (`!has_rewritten`), and empty `set_later`, every shared-state change that
+   another process or another concurrent run could make while `rowLock = NONE
+   /\ atomic = NONE` is already subsumed by `Havoc`, and `Havoc` reaches every
+   `(status, nums, born)` tuple in `Values` and every `ReachEv`/`Exit` (or
+   unlocked `Always`/`Step`) event on its own. For any trace of the full model
+   `M` raising an event in step `e_n` of run `(P_i, k)`, keeping only that
+   single run's steps `a_1..a_r = e_n` and replacing every interleaving of
+   other runs between steps where `(P_i, k)` holds neither `rowLock` nor
+   `atomic` by `Havoc` steps produces a valid trace of `M'` raising the exact
+   same event at the exact same place with the exact same `(from, to)`.
+   Conversely, every trace of `M'` is a trace of `M` where all other runs stay
+   idle. Encoding this in one TLA+ module with a single `active` variable (`0`
+   when all stateful processes are idle, `pid` while `p{pid}` is active;
+   `Havoc` leaves `active` unchanged and runs freely whenever `rowLock = NONE
+   /\ atomic = NONE`) reduces the state space from `O(\prod L_i)` to
+   `O(\sum L_i)` and eliminates `SYMMETRY Sym` with exact event parity on both
+   `everystate` and TLC. Since #93 this applies to both built-in status models
+   and user promises whenever `model.follow == model.values`
+   (`Model::single_active()`): during CEGAR refinement, widening `follow`
+   beyond `values` automatically disables `single_active()` so values in
+   `Followed \ Values` that `Havoc` does not pick from are still explored under
+   full multi-run concurrency.
+7. **Row-locked transaction prefix merging** (`reduce::merge_row_locked_steps`,
+   #93).
+   When a model has one row, no parent row, no lease, no counters, no
+   providers, and no rewritten operations (`can_merge_locked`), a non-atomic
+   transaction prefix starting at `idle` that acquires `rowLock = me` via a
+   non-mutating `LockRow` (`Outcome::Hit`, no `Write`/`Create`/`Havoc`, no
+   `TxEnd`/`Pause`, no `known` narrowing, no `PCond::Elapsed`) freezes every
+   shared variable (`status`, `nums`, `rowLock`) that any other process could
+   change until the transaction ends; lock-free reads or misses by other runs
+   modify no shared state and raise no events. Therefore, when every incoming
+   edge to an intermediate PC `u` is such a row-locking prefix and the
+   product of prefix and continuation actions stays within `MAX_PRODUCT = 16`,
+   each prefix is fused with each mergeable continuation (`Read`, `ReadMany`,
+   `Write`, `LockRow`, non-`Pause`) into a single multi-`Micro::Run` action
+   (preserving read-before-write local-field dependencies and `known` resets,
+   executing each `Micro::Run` sequentially in `tla.rs`, and attributing the
+   step in `report.rs` to the final `Micro::Run`). Any transaction whose
+   remaining steps now finish in one action is then folded by
+   `all_txs_single_step`, eliminating `rowLock` and `committed` completely.
+   *Soundness:* every interleaving of other processes between the lock prefix
+   and the merged continuation can only take stutter steps (unlocked reads or
+   misses), so moving them before the prefix or after the continuation yields
+   the exact same reachable events, verdicts, and traces on `everystate` and
+   TLC.
 
-`tests/catch_reduction.rs` tests every reduction and its soundness guards on
-hand-written IR and on `.github/scripts/catch-project.py` (8 methods on one
-entity, both shapes) across `everystate` and TLC.
+`tests/catch_reduction.rs` and `tests/state_space_reduction.rs` test every
+reduction and its soundness guards on hand-written IR and generated projects
+across `everystate` and TLC, with each reduction backed by a compiling mutation
+proof.
 
 ## Write summaries
 
@@ -1709,6 +1767,35 @@ tests). On small generated projects where 2007970's `check` finishes, the
 verdicts and findings are the same and the models have fewer states (code
 copied into each path was a different place in the model); one that was
 `too-large` on 2007970 now finishes. #113 stays open for larger ones.
+
+#93 adds four sound model-level reductions in `check/model/`: canonical
+havoc-only collapsing (`HavocKey`), user-promise `single_active_run` under
+subsumed havoc (dynamically disabled whenever CEGAR widens `follow != values`),
+dominated lock-free `in_tx` idle read bypass plus read/lock-only process
+elimination and live-statement pruning, and row-locked transaction prefix
+merging (`merge_row_locked_steps`). Measured on Cloud Run `--type large`
+(`9 vCPU`, `15 GiB RAM`, `Linux 6.18.60`, `rustc 1.99.1`), release builds
+(`--release --locked`), 5 interleaved A/B rounds after 1 warmup per workload,
+base `01bb1f4` vs head, `0` errors and `0` verdict mismatches across all
+workloads:
+
+| Workload | Base (`01bb1f4`) | After (#93) | States (Base → After) | Speedup |
+|---|---:|---:|---:|---:|
+| `synth_std_all` (32 entities, 224 procs, 68 user promises) | 1.251 s (1.238–1.416 s) | 0.452 s (0.443–0.491 s) | 3,632 → 928 | 2.77× |
+| `synth_large_Order` (654 procs, 430×8 unfollowed calls, 20 s budget) | 21.814 s (21.704–21.899 s, 1 `too-large`) | 2.926 s (2.835–3.028 s, 0 `too-large`) | 298 → 95 | 7.46× |
+| `synth_large_Payment` (654 procs, 430×8 unfollowed calls, peak 155 MB) | 1.709 s (1.683–1.747 s) | 1.281 s (1.267–1.331 s) | 298 → 46 | 1.33× |
+| `stress_r4_locked_tx` (multi-branch row-locked transactions) | 0.062 s (0.047–0.072 s) | 0.038 s (0.037–0.050 s) | 62 → 10 | 1.63× |
+| `stress_r2_user_havoc` (multi-process user promise under havoc) | 4.668 s (4.493–4.776 s) | 0.037 s (0.033–0.041 s) | 3,663 → 93 | 125.59× |
+| `stress_r1_hetero_havoc` (heterogeneous multi-havoc processes) | 0.077 s (0.068–0.084 s) | 0.037 s (0.029–0.046 s) | 120 → 120 | 2.10× |
+
+On `synth_large_Order`, `Order:order-one-active-per-owner` graduates from
+`too-large` (>20 s) to a real verdict in 2.93 s; on `performance.py`, the
+synthetic project runs in `0.5 s` (slowest model `0.1 s`, `928` states) and
+`check --entity Payment` stays at `155 MB` peak RSS (`1.3 s`, all 7 verdicts).
+Remaining limiters: extraction and report expansion dominate `synth_large_Payment`
+at 430×8 unfollowed calls; process startup + extraction dominate small models
+(~35 ms); two-row promises, guarded reads outside transactions, and multi-step
+non-dominated processes without row locks remain unreduced.
 
 ## Declared scope
 
