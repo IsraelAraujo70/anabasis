@@ -324,7 +324,9 @@ impl Builder {
 pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host: crate::host::HostRef) -> R<Model> {
     let mut loader = Loader::new(resolve, build_stdlib());
     loader.globals = global_defs();
-    let root = loader.load(name(root_name), None)?;
+    // anabasis: use SANY's two-phase BFS loader so standard modules and pre-module built-ins
+    // are interned in TLC's order before the spec's string literals (#156).
+    let root = loader.load_root(name(root_name))?;
     // native overrides for bundled modules
     apply_overrides(&loader);
     let ev = Evaluator::create();

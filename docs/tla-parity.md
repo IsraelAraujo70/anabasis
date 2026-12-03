@@ -1,6 +1,6 @@
 # `anabasis tla` against TLC
 
-`anabasis tla` (#145, #153, #160) runs a hand-written spec on the checker built
+`anabasis tla` (#145, #153, #156, #160) runs a hand-written spec on the checker built
 into anabasis. This page is the evidence that it answers as TLC does: on
 every model below it gives TLC's exit status, the same number of distinct
 states, the same violated invariant and the same counterexample length, and
@@ -11,9 +11,14 @@ what it cannot promise that for it refuses by name before checking (status
 
 - **TLC 1.7.4** (`tla2tools.jar`, sha256
   `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`), the
-  latest release: the answer for every spec TLC 1.7.4 runs.
+  latest release: the answer for every spec TLC 1.7.4 runs (including string
+  ordering for plain specs and `anabasis check` models: SANY's pre-module
+  built-ins, lexed tokens, and the standard modules the spec extends or
+  instantiates, parsed in SANY's `EXTENDS`-first DFS order before string
+  literals are unquoted).
 - **TLC 1.8.0 with the library** for what TLC 1.7.4 does not run: the
-  library modules and `ALIAS`. TLC 1.8.0 (`tla2tools.jar` of the `v1.8.0`
+  library modules and `ALIAS` (including TLC 1.8.0's string ordering with its
+  implicit `_TLCTrace` / `TLCExt` and transitive standard modules). TLC 1.8.0 (`tla2tools.jar` of the `v1.8.0`
   pre-release of 2026-12-01, sha256
   `71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7`) with,
   on its classpath, the TLA+ CommunityModules release `202612012002`
@@ -169,20 +174,15 @@ under a view ([#159](https://github.com/IsraelAraujo70/anabasis/issues/159)).
 
 Where `anabasis tla` gives a verdict and TLC another answer. None shows on
 the models of this page or of the corpus; all were there before #153 and
-are in the checker, not in what `tla` refuses.
+are in the checker, not in what `tla` refuses. (String ordering of
+standard-module words, [#156](https://github.com/IsraelAraujo70/anabasis/issues/156),
+is fixed: plain specs follow TLC 1.7.4's SANY interning order and specs that
+use embedded library modules or `ALIAS` follow TLC 1.8.0's; on the rare
+plain spec whose result depends on a string that TLC 1.8.0 interns only
+through its implicit `_TLCTrace` / `TLCExt` / un-extended standard modules,
+TLC 1.7.4 and TLC 1.8.0 themselves disagree and `anabasis tla` follows
+TLC 1.7.4.)
 
-- **The order of strings that are words of a standard module**
-  ([#156](https://github.com/IsraelAraujo70/anabasis/issues/156)). TLC
-  orders strings by when it first read them, and it reads the words of the
-  standard modules (`Nat`, `Int`, `Head`, `a`, `error`, ...) before a spec's
-  strings; the checker reads no text for those modules. `CHOOSE x \in
-  {"zz", "Nat"} : TRUE` is `"Nat"` on TLC and `"zz"` on the checker, and a
-  spec whose states depend on such a choice, or on the order a fold of the
-  CommunityModules visits such strings in, gets other counts (a deadlock
-  after 3 states on TLC 1.7.4 and 1.8.0, after 2 on the checker). About 30
-  of the 132 models above have such a string and all give TLC's answer, so
-  refusing every one would refuse them; the difference needs a spec that
-  picks among them.
 - **A TLC register with several workers**
   ([#158](https://github.com/IsraelAraujo70/anabasis/issues/158)). TLC
   keeps its registers per worker; `anabasis tla -workers N` gives TLC's
