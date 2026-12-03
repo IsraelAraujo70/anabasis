@@ -140,6 +140,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             vec![Frame {
                 file: func.file,
                 locals: HashMap::new(),
+                env: None,
                 this: Value::Undefined,
                 via: Rc::new(Vec::new()),
                 exit,
@@ -369,7 +370,7 @@ fn summary_key(func: &Func<'_>) -> Option<SummaryKey> {
         return None;
     };
     func.home?;
-    if !func.bound.is_empty() || func.lexical_via.is_some() {
+    if !func.bound.is_empty() || func.lexical_via.is_some() || func.env.is_some() {
         return None;
     }
     match &func.this {

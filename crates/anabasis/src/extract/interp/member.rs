@@ -188,19 +188,66 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             && let Some(ty) = &prop.type_annotation
                         {
                             let v = if self.field_written(key, inst.class) {
-                                self.value_of_type(c.file, ty)
+                                let tv = self.value_of_type(c.file, ty);
+                                if matches!(tv, Value::Unknown)
+                                    && self.is_function_type(c.file, &ty.type_annotation, 0)
+                                {
+                                    Value::Reaching(Rc::new(Vec::new()))
+                                } else {
+                                    tv
+                                }
                             } else {
-                                self.injected(
+                                let iv = self.injected(
                                     c.file,
                                     &prop.decorators,
                                     Some(ty),
                                     c,
                                     inst.container.then_some(inst.class),
                                     true,
-                                )
+                                );
+                                if matches!(iv, Value::Unknown)
+                                    && self.is_function_type(c.file, &ty.type_annotation, 0)
+                                {
+                                    Value::Reaching(Rc::new(Vec::new()))
+                                } else {
+                                    iv
+                                }
                             };
+                            // A typed non-decorated field with an initializer
+                            // (e.g. `hook: (id: string) => ... = (id) => ...` or
+                            // `fn: unknown = () => this.db...`) must keep any
+                            // DB-reaching value its initializer produces, while
+                            // plain primitive defaults like
+                            // `protected readonly exactlyOnce: boolean = true`
+                            // stay `Unknown` so base-class branches stay
+                            // covered.
+                            if prop.decorators.is_empty()
+                                && let Some(init) = &prop.value
+                            {
+                                let iv = self.eval_pure_this(
+                                    c.file,
+                                    init,
+                                    Value::Instance(inst.clone()),
+                                );
+                                if self.value_reaches_db(&iv) {
+                                    let iv = match iv {
+                                        Value::Object(_) | Value::Array(_) => {
+                                            self.reaching_or_unknown(iv)
+                                        }
+                                        other => other,
+                                    };
+                                    return if self.field_written(key, inst.class)
+                                        || (!matches!(v, Value::Unknown | Value::Reaching(_))
+                                            && !v.same(&iv))
+                                    {
+                                        self.reaching_or_unknown(iv)
+                                    } else {
+                                        iv
+                                    };
+                                }
+                            }
                             let absent = prop.optional || self.optional(c.file, &prop.decorators);
-                            return maybe_absent(v, absent);
+                            return self.maybe_absent(v, absent);
                         }
                         let v = match &prop.value {
                             Some(init) => {
@@ -246,8 +293,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 false,
                             )
                         };
+                        let v = if matches!(v, Value::Unknown)
+                            && ty.is_some_and(|t| {
+                                self.is_function_type(c.file, &t.type_annotation, 0)
+                            }) {
+                            Value::Reaching(Rc::new(Vec::new()))
+                        } else {
+                            v
+                        };
                         let absent = param.optional || self.optional(c.file, &param.decorators);
-                        return maybe_absent(v, absent);
+                        return self.maybe_absent(v, absent);
                     }
                 }
             }
@@ -573,19 +628,24 @@ pub(super) fn class_method<'a>(
         lexical_via: None,
         name: name.map(|key| format!("{}.{key}", class.name())),
         home: Some(class),
+        env: None,
+        this_bound: false,
     }))
 }
 
-/// An injected dependency the container may leave out (`@Optional()`, or a
-/// `?` on the parameter or field): it may also be `undefined` (#66 review).
-fn maybe_absent(v: Value<'_>, optional: bool) -> Value<'_> {
-    if !optional {
-        return v;
-    }
-    match callee_set(&[v.clone(), Value::Undefined]) {
-        Some(set) => set,
-        // Too many providers to add `undefined` to: no set (review round 2).
-        None if matches!(v, Value::OneOf(_)) => Value::Unknown,
-        None => v,
+impl<'p, 'a> Extractor<'p, 'a> {
+    /// An injected dependency the container may leave out (`@Optional()`, or a
+    /// `?` on the parameter or field): it may also be `undefined` (#66 review).
+    /// When `callee_set` overflows (e.g. 8 providers + `undefined`) or rejects
+    /// `OneOf`, keeps any DB-reaching alternatives as `Value::Reaching`.
+    fn maybe_absent(&mut self, v: Value<'a>, optional: bool) -> Value<'a> {
+        if !optional {
+            return v;
+        }
+        match callee_set(&[v.clone(), Value::Undefined]) {
+            Some(set) => set,
+            None if matches!(v, Value::OneOf(_)) => self.reaching_or_unknown(v),
+            None => v,
+        }
     }
 }

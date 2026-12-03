@@ -134,6 +134,8 @@ pub(crate) struct BindInfo {
 pub(crate) struct Frame<'a> {
     pub file: FileId,
     pub locals: HashMap<SymbolId, Value<'a>>,
+    /// Captured lexical environment of the closure running in this frame.
+    pub env: Option<Rc<HashMap<SymbolId, Value<'a>>>>,
     pub this: Value<'a>,
     pub via: Rc<Vec<Loc>>,
     /// Where `return` goes.
@@ -166,6 +168,8 @@ pub(crate) struct Extractor<'p, 'a> {
     module_values: HashMap<(FileId, SymbolId), Value<'a>>,
     module_pending: HashSet<(FileId, SymbolId)>,
     fn_taint: HashMap<(usize, usize), Option<bool>>,
+    active_taint_funcs: HashSet<usize>,
+    taint_depth: u32,
     class_taint: HashMap<(usize, usize), Option<bool>>,
     /// Functions whose database calls were already counted as reached.
     marked: HashSet<usize>,
@@ -728,6 +732,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             module_values: HashMap::new(),
             module_pending: HashSet::new(),
             fn_taint: HashMap::new(),
+            active_taint_funcs: HashSet::new(),
+            taint_depth: 0,
             class_taint: HashMap::new(),
             marked: HashSet::new(),
             framework,
@@ -1005,6 +1011,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     name: None,
                     home: Some(declaring),
                     bound: Vec::new(),
+                    env: None,
+                    this_bound: false,
                 });
                 let typed = self.typed_params(declaring.file, &method.value.params);
                 let reaches = self.generic_reaches_db(&f, &typed);
@@ -1137,6 +1145,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.frames = vec![Frame {
             file: entry.file,
             locals: HashMap::new(),
+            env: None,
             this: entry.this.clone(),
             via: Rc::new(Vec::new()),
             exit,
@@ -1147,11 +1156,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }];
         let mut params = Vec::new();
         for param in &entry.params.items {
+            let http_data_param = matches!(trigger, Trigger::Http { .. })
+                && self
+                    .decorators(entry.file, &param.decorators)
+                    .iter()
+                    .any(|d| {
+                        d.package == "@nestjs/common"
+                            && matches!(
+                                d.name.as_str(),
+                                "Body" | "Param" | "Query" | "Headers" | "Ip"
+                            )
+                    });
+            let fn_param = !http_data_param
+                && param
+                    .type_annotation
+                    .as_deref()
+                    .is_some_and(|t| self.is_function_type(entry.file, &t.type_annotation, 0));
             for id in param.pattern.get_binding_identifiers() {
                 let pname = id.name.as_str().to_owned();
                 if let Some(symbol) = id.symbol_id.get() {
                     let v = if let Some(v) = entry.typed.get(&symbol) {
                         v.clone()
+                    } else if fn_param {
+                        Value::Reaching(Rc::new(Vec::new()))
                     } else if self.is_mutated(entry.file, symbol) {
                         Value::Unknown
                     } else {
@@ -1163,11 +1190,22 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         if let Some(rest) = &entry.params.rest {
+            let fn_rest = rest
+                .type_annotation
+                .as_deref()
+                .is_some_and(|t| self.is_function_type(entry.file, &t.type_annotation, 0))
+                || (trigger == Trigger::Exported
+                    && rest
+                        .type_annotation
+                        .as_deref()
+                        .is_none_or(|t| !inject::is_primitive_ts_type(&t.type_annotation)));
             for id in rest.rest.argument.get_binding_identifiers() {
                 let pname = id.name.as_str().to_owned();
                 if let Some(symbol) = id.symbol_id.get() {
                     let v = if let Some(v) = entry.typed.get(&symbol) {
                         v.clone()
+                    } else if fn_rest {
+                        Value::Reaching(Rc::new(Vec::new()))
                     } else if self.is_mutated(entry.file, symbol) {
                         Value::Unknown
                     } else {

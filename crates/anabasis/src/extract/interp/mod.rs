@@ -15,7 +15,7 @@ mod member;
 mod resolve;
 
 pub(crate) use ambient::AmbientStore;
-pub(crate) use call::one_of;
+pub(crate) use call::{MAX_CALLEES, one_of};
 
 use oxc_ast::ast::{
     ClassElement, Expression, Function, MemberExpression, MethodDefinitionKind, PropertyKey,
@@ -272,7 +272,9 @@ pub(crate) fn constructor<'a>(class: ClassRef<'a>) -> Option<&'a Function<'a>> {
         .body
         .iter()
         .find_map(|element| match element {
-            ClassElement::MethodDefinition(m) if m.kind == MethodDefinitionKind::Constructor => {
+            ClassElement::MethodDefinition(m)
+                if m.kind == MethodDefinitionKind::Constructor && m.value.body.is_some() =>
+            {
                 Some(&*m.value)
             }
             _ => None,

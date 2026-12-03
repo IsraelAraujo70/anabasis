@@ -363,6 +363,12 @@ pub struct Func<'a> {
     pub home: Option<ClassRef<'a>>,
     /// Leading arguments fixed by `.bind`.
     pub bound: Vec<Value<'a>>,
+    /// Lexical locals captured from enclosing frames of `file` when the
+    /// closure was created, so callbacks that outlive their defining frame
+    /// keep their captured handles, services and names (#66).
+    pub env: Option<Rc<HashMap<oxc_semantic::SymbolId, Value<'a>>>>,
+    /// Whether `.bind(...)` already fixed `this` on a non-arrow function.
+    pub this_bound: bool,
 }
 
 impl Func<'_> {
@@ -413,10 +419,18 @@ impl<'a> Value<'a> {
             (Value::Enum(a), Value::Enum(b)) => a == b,
             (Value::Class(a), Value::Class(b)) => a.key() == b.key(),
             (Value::Instance(a), Value::Instance(b)) => {
-                a.fields.is_none()
-                    && b.fields.is_none()
-                    && a.container == b.container
+                a.container == b.container
                     && a.class.key() == b.class.key()
+                    && match (&a.fields, &b.fields) {
+                        (None, None) => true,
+                        (Some(fa), Some(fb)) => {
+                            fa.len() == fb.len()
+                                && fa
+                                    .iter()
+                                    .all(|(k, va)| fb.get(k).is_some_and(|vb| va.same(vb)))
+                        }
+                        _ => false,
+                    }
             }
             (Value::Func(a), Value::Func(b)) => Rc::ptr_eq(a, b),
             (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),

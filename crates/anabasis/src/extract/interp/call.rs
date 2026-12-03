@@ -407,8 +407,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     self.eval_args(&call.arguments);
                     return Value::Unknown;
                 }
-                let args = self.eval_args(&call.arguments);
-                self.call_func(&func, args, call.span)
+                let (args, spread_tail) = self.eval_args_spread(&call.arguments);
+                self.call_func_with_spread(&func, args, spread_tail, call.span)
             }
             _ => {
                 let callee_name = strip_parens(&call.callee)
@@ -488,6 +488,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
         args: Vec<Value<'a>>,
         span: Span,
     ) -> Value<'a> {
+        self.call_func_with_spread(func, args, None, span)
+    }
+    fn call_func_with_spread(
+        &mut self,
+        func: &Rc<Func<'a>>,
+        args: Vec<Value<'a>>,
+        spread_tail: Option<(usize, Value<'a>)>,
+        span: Span,
+    ) -> Value<'a> {
         // `void <call>`: the method's write summary stands for the call.
         if self.summarize_at == Some((self.file(), span))
             && let Some(summary) = self.detached_summary(func, &args, span)
@@ -547,6 +556,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.frames.push(Frame {
             file: func.file,
             locals: HashMap::new(),
+            env: func.env.clone(),
             this: func.this.clone(),
             via,
             exit,
@@ -555,10 +565,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
             breakables: Vec::new(),
             home: func.home,
         });
+        let bound_len = func.bound.len();
+        let spread_tail = spread_tail.map(|(idx, v)| (idx + bound_len, v));
         let args: Vec<Value<'a>> = func.bound.iter().cloned().chain(args).collect();
         let params = func_params(func.kind);
         for (i, param) in params.items.iter().enumerate() {
-            let mut value = args.get(i).cloned().unwrap_or(Value::Undefined);
+            let mut value = if let Some((spread_at, ref tail)) = spread_tail
+                && i >= spread_at
+            {
+                tail.clone()
+            } else {
+                args.get(i).cloned().unwrap_or(Value::Undefined)
+            };
             if let Some(init) = &param.initializer {
                 value = self.with_default(value, init);
             }
@@ -571,7 +589,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.bind_pattern(&param.pattern, value);
         }
         if let Some(rest) = &params.rest {
-            self.bind_pattern(&rest.rest.argument, Value::Unknown);
+            let rest_val = match &spread_tail {
+                Some((_, tail)) if self.value_reaches_db(tail) => tail.clone(),
+                Some(_) => Value::Unknown,
+                None => {
+                    let trailing: Vec<Value<'a>> =
+                        args.iter().skip(params.items.len()).cloned().collect();
+                    if trailing.iter().any(|v| self.value_reaches_db(v)) {
+                        Value::Array(Rc::new(trailing))
+                    } else {
+                        Value::Unknown
+                    }
+                }
+            };
+            self.bind_pattern(&rest.rest.argument, rest_val);
         }
         let ops = self.capture(|x| match func.kind {
             FuncKind::Function(f) => {
@@ -767,9 +798,44 @@ impl<'p, 'a> Extractor<'p, 'a> {
         f: &Rc<Func<'a>>,
         prop: &str,
     ) -> Value<'a> {
-        let args = self.eval_args(&call.arguments);
+        let (args, spread_tail) = self.eval_args_spread(&call.arguments);
+        // `fn.{bind,call,apply}(...unknownSpread)`: cannot track exact `thisArg`
+        // or bound arity, so collapse the whole class (#66 review round 2).
+        if let Some((_, ref tail)) = spread_tail {
+            let mut alts = Vec::new();
+            let fv = Value::Func(f.clone());
+            if self.value_reaches_db(&fv) {
+                alts.push(fv);
+            }
+            for a in &args {
+                if self.value_reaches_db(a) {
+                    alts.push(a.clone());
+                }
+            }
+            if self.value_reaches_db(tail) {
+                alts.push(tail.clone());
+            }
+            if prop == "bind" {
+                return if alts.is_empty() {
+                    Value::Unknown
+                } else {
+                    Value::Reaching(Rc::new(alts))
+                };
+            }
+            if !alts.is_empty() {
+                for alt in &alts {
+                    self.mark_value_sites(alt);
+                }
+                self.havoc_all(
+                    call.span,
+                    "calls code the extractor cannot pin down (chosen at run time, or held by a parameter of an entry point of generic mode) that may reach the database: anything may happen to tracked rows here",
+                );
+            }
+            return Value::Unknown;
+        }
         let this = match f.kind {
             FuncKind::Arrow(_) => f.this.clone(),
+            FuncKind::Function(_) if f.this_bound => f.this.clone(),
             FuncKind::Function(_) => args.first().cloned().unwrap_or(Value::Undefined),
         };
         let rest: Vec<Value<'a>> = args.iter().skip(1).cloned().collect();
@@ -785,16 +851,35 @@ impl<'p, 'a> Extractor<'p, 'a> {
             name: f.name.clone(),
             home: f.home,
             bound,
+            env: f.env.clone(),
+            this_bound: f.this_bound || prop == "bind",
         });
         match prop {
             "bind" => Value::Func(rebound),
-            "call" => self.call_func(&rebound, rest, call.span),
+            "call" => {
+                self.call_resolved(call.span, rebound.key());
+                let rest_spread = spread_tail.map(|(idx, v)| (idx.saturating_sub(1), v));
+                self.call_func_with_spread(&rebound, rest, rest_spread, call.span)
+            }
             _ => {
-                let list = match args.get(1) {
-                    Some(Value::Array(items)) => items.to_vec(),
-                    _ => vec![Value::Unknown; 8],
+                self.call_resolved(call.span, rebound.key());
+                let (list, apply_spread) = match args.get(1) {
+                    Some(Value::Array(items)) if spread_tail.is_none() => (items.to_vec(), None),
+                    Some(Value::Null | Value::Undefined) | None if spread_tail.is_none() => {
+                        (Vec::new(), None)
+                    }
+                    Some(other) if self.value_reaches_db(other) => {
+                        let reaching = Value::Reaching(Rc::new(vec![other.clone()]));
+                        (vec![reaching.clone(); 8], Some((0, reaching)))
+                    }
+                    _ => match spread_tail {
+                        Some((_, tail)) if self.value_reaches_db(&tail) => {
+                            (vec![tail.clone(); 8], Some((0, tail)))
+                        }
+                        _ => (vec![Value::Unknown; 8], Some((0, Value::Unknown))),
+                    },
                 };
-                self.call_func(&rebound, list, call.span)
+                self.call_func_with_spread(&rebound, list, apply_spread, call.span)
             }
         }
     }
@@ -927,7 +1012,7 @@ const BUILTIN_MEMBERS: [&str; 43] = [
 
 /// Alternatives in a [`callee_set`] past this many are too many to follow:
 /// the value stays one the code chose at run time (havoc when called).
-const MAX_CALLEES: usize = 8;
+pub(crate) const MAX_CALLEES: usize = 8;
 
 /// The values a run-time choice among `values` may give, as one value: a
 /// `OneOf` of every candidate, when each is exactly known (a project

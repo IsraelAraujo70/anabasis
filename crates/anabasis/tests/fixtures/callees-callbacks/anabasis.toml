@@ -1,0 +1,2 @@
+[entities.Job]
+terminal = ["DONE", "FAILED"]

@@ -66,6 +66,26 @@ fn narrowing_fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/narrowing")
 }
 
+/// NestJS DI patterns that must stay havoc + uncovered: over-budget providers,
+/// cyclic `useExisting`, opaque `useFactory`, non-trivial `useValue`, and
+/// missing function-typed custom `@Inject` tokens (#66).
+fn di_budget_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unrecognized-di-budget")
+}
+
+/// Dynamic NestJS modules and external-calling `useFactory` providers (#66).
+fn di_dynamic_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unrecognized-di-dynamic")
+}
+
+/// Callback patterns that must stay havoc + uncovered: external entry-point
+/// callbacks, escaping closures, mutated callback arrays, `this`-reading
+/// options callbacks, reassigned callback fields, escaped spreads, and
+/// over-budget callbacks (#66).
+fn callbacks_unrecognized_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unrecognized-callbacks")
+}
+
 /// `(file, line)` of every marker in the fixture's sources.
 fn markers(root: &Path) -> BTreeMap<(String, u32), Expect> {
     let mut out = BTreeMap::new();
@@ -163,6 +183,9 @@ fn every_pattern_the_extractor_does_not_understand_is_reported() {
     check_uncovered(&values_fixture(), 9);
     check_uncovered(&times_fixture(), 13);
     check_uncovered(&date_setters_fixture(), 2);
+    check_uncovered(&di_budget_fixture(), 6);
+    check_uncovered(&di_dynamic_fixture(), 2);
+    check_uncovered(&callbacks_unrecognized_fixture(), 9);
 }
 
 fn check_uncovered(root: &Path, at_least: usize) {
