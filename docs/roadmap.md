@@ -181,8 +181,20 @@ in the spec.
 Extract TLA+ models from the code precise enough to replace hand-written
 specs. The extractor's precision and model-size issues live in this
 milestone: unsupported patterns from the field test ([#57][#57] to
-[#65][#65]), state explosion ([#61][#61], [#93][#93], [#110][#110],
-[#113][#113]) and the follow-ups of shipped work.
+[#65][#65]), state explosion ([#61][#61], [#93][#93], [#113][#113]) and
+the follow-ups of shipped work.
+
+- Collapsed havoc-only scaling ([#110][#110]), done in the PR that closes
+  it: collapsed havoc-only processes emit compact place tokens
+  (`*<pid>.<stmt>`) in TLA+ without `Places`/`Expand`, and Rust expands
+  them back to every place when reading checker output (keeping the first
+  trace per place), while `check::Slice` shares kept processes across
+  slices via `Arc`. On Cloud Run (`--type large`, 5 interleaved A/B runs,
+  identical states/verdicts/places), non-subsumed `Payment` built-in time
+  stays flat across `K = 1 / 20 / 100` (1.36 / 1.40 / 1.46 s vs
+  1.36 / 5.06 / 25.88 s on base), and large-IR `check --entity Payment`
+  peak RSS drops from 246 to 155 MB at `K = 430` and from 464 to 280 MB at
+  `K = 860`. Corpus parity holds on `everystate` and TLC.
 
 Calls resolved through dependency injection and function values
 ([#66][#66]):
