@@ -1,0 +1,13 @@
+datasource db {
+  provider = "postgresql"
+}
+
+enum JobStatus {
+  QUEUED
+  DONE
+}
+
+model Job {
+  id     String    @id @default(uuid())
+  status JobStatus @default(QUEUED)
+}

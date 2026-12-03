@@ -146,6 +146,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     has_status,
                     nums,
                 })),
+                None if self.value_reaches_db(&source) => Value::Reaching(Rc::new(vec![source])),
                 None => Value::Name(Name::bind(bind)),
             };
             if let Some(pattern) = pattern {

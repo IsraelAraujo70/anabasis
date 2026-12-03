@@ -2150,6 +2150,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
             name: None,
             home,
             bound: Vec::new(),
+            env: None,
+            this_bound: false,
         });
         let reaches = self.generic_reaches_db(&f, &typed);
         let entry = super::Entry {

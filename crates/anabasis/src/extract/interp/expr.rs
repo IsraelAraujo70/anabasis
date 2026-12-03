@@ -267,6 +267,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.frames.push(Frame {
             file: cref.file,
             locals: HashMap::new(),
+            env: None,
             this: Value::Class(cref),
             via,
             exit,
@@ -412,6 +413,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         // Module-level arrows are named functions: their call sites go in `via`.
         let lexical_via = (self.pure == 0).then(|| self.frame().via.clone());
+        let env = self.capture_env(kind, None);
         Value::Func(Rc::new(Func {
             home: None,
             bound: Vec::new(),
@@ -420,7 +422,118 @@ impl<'p, 'a> Extractor<'p, 'a> {
             this,
             lexical_via,
             name: None,
+            env,
+            this_bound: false,
         }))
+    }
+    /// Captures enclosing lexical locals in the current file for a closure, so
+    /// callbacks that outlive their defining frame keep their captured handles,
+    /// services, functions and names (#66).
+    ///
+    /// Soundness collapses (#66 review round 2):
+    /// - Any loop-scoped `BindKind::Element` container that reaches the DB is
+    ///   collapsed to `Value::Reaching` instead of silently dropped.
+    /// - Any outer non-root local variable referenced by `kind` that is not yet
+    ///   bound in `frames` (late-bound `const`/`let`, hoisted function before
+    ///   later bindings) is bound to `Value::Reaching`.
+    pub(super) fn capture_env(
+        &mut self,
+        kind: FuncKind<'a>,
+        self_symbol: Option<oxc_semantic::SymbolId>,
+    ) -> Option<Rc<HashMap<oxc_semantic::SymbolId, Value<'a>>>> {
+        if self.pure > 0 {
+            return None;
+        }
+        let file = self.file();
+        let mut entries: Vec<(oxc_semantic::SymbolId, Value<'a>)> = Vec::new();
+        for frame in &self.frames {
+            if frame.file != file {
+                continue;
+            }
+            if let Some(captured) = &frame.env {
+                for (&sym, val) in captured.iter() {
+                    if self_symbol != Some(sym) {
+                        entries.push((sym, val.clone()));
+                    }
+                }
+            }
+            for (&sym, val) in &frame.locals {
+                if self_symbol != Some(sym) {
+                    entries.push((sym, val.clone()));
+                }
+            }
+        }
+        let mut env = HashMap::new();
+        let mut plain_loop_elems = std::collections::HashSet::new();
+        for (sym, val) in entries {
+            let loop_elem = super::bind::value_contains(&val, &|v| match v {
+                Value::Row(r) => self.binds[r.bind].kind == BindKind::Element,
+                Value::Status(b) => self.binds[*b].kind == BindKind::Element,
+                Value::Name(n) => {
+                    matches!(n.root, ops::Root::Bind(b) if self.binds[b].kind == BindKind::Element)
+                }
+                _ => false,
+            });
+            if loop_elem {
+                if self.value_reaches_db(&val) {
+                    env.insert(sym, Value::Reaching(Rc::new(vec![val])));
+                } else {
+                    plain_loop_elems.insert(sym);
+                }
+            } else {
+                env.insert(sym, val);
+            }
+        }
+        // Any outer non-root local referenced inside the closure that is not yet
+        // bound in `env` (late-bound `const`/`let` or hoisted function before
+        // later bindings) becomes `Value::Reaching` instead of `Value::Unknown`.
+        struct Refs(Vec<oxc_semantic::ReferenceId>);
+        impl<'b> oxc_ast_visit::Visit<'b> for Refs {
+            fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'b>) {
+                if let Some(r) = it.reference_id.get() {
+                    self.0.push(r);
+                }
+            }
+        }
+        let mut refs = Refs(Vec::new());
+        let fn_span = match kind {
+            FuncKind::Arrow(a) => {
+                oxc_ast_visit::Visit::visit_arrow_function_expression(&mut refs, a);
+                a.span
+            }
+            FuncKind::Function(f) => {
+                oxc_ast_visit::Visit::visit_function(
+                    &mut refs,
+                    f,
+                    oxc_semantic::ScopeFlags::empty(),
+                );
+                f.span
+            }
+        };
+        let scoping = self.p.files[file].semantic.scoping();
+        let nodes = self.p.files[file].semantic.nodes();
+        for r in refs.0 {
+            let reference = scoping.get_reference(r);
+            if !reference.is_value() {
+                continue;
+            }
+            let Some(sym) = reference.symbol_id() else {
+                continue;
+            };
+            if self_symbol == Some(sym)
+                || env.contains_key(&sym)
+                || plain_loop_elems.contains(&sym)
+                || scoping.symbol_scope_id(sym) == scoping.root_scope_id()
+            {
+                continue;
+            }
+            let decl_span = oxc_span::GetSpan::span(&nodes.kind(scoping.symbol_declaration(sym)));
+            let inside_fn = decl_span.start >= fn_span.start && decl_span.end <= fn_span.end;
+            if !inside_fn {
+                env.insert(sym, Value::Reaching(Rc::new(Vec::new())));
+            }
+        }
+        (!env.is_empty()).then(|| Rc::new(env))
     }
     fn eval_conditional(&mut self, c: &'a ConditionalExpression<'a>, awaited: bool) -> Value<'a> {
         let test = self.eval(&c.test);
@@ -671,17 +784,87 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
     pub(crate) fn eval_args(&mut self, args: &'a [Argument<'a>]) -> Vec<Value<'a>> {
-        args.iter()
-            .map(|a| match a {
+        let (mut out, spread_tail) = self.eval_args_spread(args);
+        if let Some((_, tail)) = spread_tail {
+            out.push(tail);
+        }
+        out
+    }
+    /// Evaluates call arguments, splicing known literal arrays on `...spread`.
+    /// Once an unknown spread occurs, every subsequent argument (spread or
+    /// positional) is folded into `spread_tail` so no DB-reaching argument or
+    /// `alts` are ever dropped (#66).
+    pub(crate) fn eval_args_spread(
+        &mut self,
+        args: &'a [Argument<'a>],
+    ) -> (Vec<Value<'a>>, Option<(usize, Value<'a>)>) {
+        let mut out = Vec::new();
+        let mut spread_tail: Option<(usize, Value<'a>)> = None;
+        for a in args {
+            match a {
                 Argument::SpreadElement(s) => {
-                    self.eval(&s.argument);
-                    Value::Unknown
+                    let v = self.eval(&s.argument);
+                    match v {
+                        Value::Array(items) if spread_tail.is_none() => {
+                            out.extend(items.iter().cloned());
+                        }
+                        Value::Array(items) => {
+                            let (first, mut acc) = spread_tail.take().expect("spread_tail is Some");
+                            for item in items.iter() {
+                                acc = self.merge_spread_tail(acc, item.clone());
+                            }
+                            spread_tail = Some((first, acc));
+                        }
+                        other => {
+                            let idx = out.len();
+                            let elem = self.reaching_or_unknown(other);
+                            match spread_tail {
+                                Some((first, prev)) => {
+                                    let combined = self.merge_spread_tail(prev, elem);
+                                    spread_tail = Some((first, combined));
+                                }
+                                None => {
+                                    out.push(elem.clone());
+                                    spread_tail = Some((idx, elem));
+                                }
+                            }
+                        }
+                    }
                 }
-                other => other
-                    .as_expression()
-                    .map_or(Value::Unknown, |e| self.eval(e)),
-            })
-            .collect()
+                other => {
+                    let v = other
+                        .as_expression()
+                        .map_or(Value::Unknown, |e| self.eval(e));
+                    if let Some((first, prev)) = spread_tail.take() {
+                        let combined = self.merge_spread_tail(prev, v.clone());
+                        spread_tail = Some((first, combined));
+                    }
+                    out.push(v);
+                }
+            }
+        }
+        (out, spread_tail)
+    }
+    fn merge_spread_tail(&mut self, prev: Value<'a>, next: Value<'a>) -> Value<'a> {
+        let mut alts = Vec::new();
+        let mut collect = |x: &mut Self, v: Value<'a>| match v {
+            Value::Reaching(inner) => {
+                if inner.is_empty() {
+                    alts.push(Value::Reaching(inner));
+                } else {
+                    alts.extend(inner.iter().cloned());
+                }
+            }
+            other if x.value_reaches_db(&other) => alts.push(other),
+            _ => {}
+        };
+        collect(self, prev);
+        collect(self, next);
+        if alts.is_empty() {
+            Value::Unknown
+        } else {
+            Value::Reaching(Rc::new(alts))
+        }
     }
 }
 
