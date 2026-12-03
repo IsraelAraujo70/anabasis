@@ -336,26 +336,84 @@ const LIBRARY: &[(&str, &[&str])] = &[
     ("Relation", &[]),
     ("Folds", &[]),
     ("BagsExt", &[]),
-    ("Functions", &["Range", "AntiFunction", "FoldFunctionOnSet"]),
-    ("FiniteSetsExt", &["Max", "Min"]),
-    ("SequencesExt", &["IsPrefix"]),
-    ("UndirectedGraphs", &["ConnectedComponents"]),
-    ("Bitwise", &["And", "Or", "Xor"]),
+    (
+        "Functions",
+        &["Range", "AntiFunction", "FoldFunction", "FoldFunctionOnSet"],
+    ),
+    (
+        "FiniteSetsExt",
+        &["FoldSet", "Quantify", "SumSet", "ProductSet", "Max", "Min"],
+    ),
+    (
+        "SequencesExt",
+        &[
+            "SetToSeq",
+            "SetToSeqs",
+            "Contains",
+            "FoldSeq",
+            "FoldLeft",
+            "FoldRight",
+            "FoldLeftDomain",
+            "FoldRightDomain",
+            "ToSet",
+            "Reverse",
+            "Cons",
+            "Front",
+            "Last",
+            "IsPrefix",
+            "IsSuffix",
+            "RemoveFirst",
+            "RemoveFirstMatch",
+            "SelectInSeq",
+            "SelectInSubSeq",
+            "SelectLastInSeq",
+            "SelectLastInSubSeq",
+            "Suffixes",
+            "AllSubSeqs",
+        ],
+    ),
+    (
+        "UndirectedGraphs",
+        &["SimplePath", "AreConnectedIn", "ConnectedComponents"],
+    ),
+    ("Bitwise", &["And", "Or", "Xor", "Not", "shiftR"]),
+    (
+        "Graphs",
+        &["SimplePath", "AreConnectedIn", "IsStronglyConnected"],
+    ),
+    ("Combinatorics", &["choose"]),
+    ("DyadicRationals", &["Reduce"]),
+    ("VectorClocks", &[]),
+    ("SVG", &["NodeOfRingNetwork"]),
+    ("IOUtils", &["atoi"]),
+];
+
+/// Operators of embedded `LIBRARY` modules that TLC overrides with Java code
+/// in the CommunityModules jar and the checker does not implement natively:
+/// refused by name so they never fall back to divergent plain TLA+.
+const JAVA_ONLY_LIBRARY_OPS: &[(&str, &str)] = &[
+    ("Combinatorics", "factorial"),
+    ("SVG", "NodesOfDirectedMultiGraph"),
+];
+
+/// Operators of embedded `LIBRARY` modules that read or write outside the run
+/// (files, process environment, or subprocesses): refused by name rather than
+/// promising TLC parity for external side effects (#157, #33).
+const EXTERNAL_EFFECT_LIBRARY_OPS: &[(&str, &str)] = &[
+    ("IOUtils", "IOEnv"),
+    ("IOUtils", "IOExec"),
+    ("IOUtils", "IOEnvExec"),
+    ("IOUtils", "IOExecTemplate"),
+    ("IOUtils", "IOEnvExecTemplate"),
+    ("IOUtils", "IOSerialize"),
+    ("IOUtils", "IODeserialize"),
+    ("IOUtils", "Serialize"),
+    ("IOUtils", "Deserialize"),
 ];
 
 /// CommunityModules modules with native overrides that are not embedded:
 /// refused even with the module's file next to the spec.
-const NATIVE_COMMUNITY: &[&str] = &[
-    "CSV",
-    "Combinatorics",
-    "DyadicRationals",
-    "Graphs",
-    "IOUtils",
-    "Json",
-    "SVG",
-    "Statistics",
-    "VectorClocks",
-];
+const NATIVE_COMMUNITY: &[&str] = &["CSV", "Json", "Statistics"];
 
 /// CommunityModules modules the checker has no native code for, and whose
 /// operators the CommunityModules jar replaces with Java: TLC does that by
@@ -1100,17 +1158,53 @@ fn is_std_non_priming_op(nm: &str) -> bool {
             | "BagCardinality"
             | "Range"
             | "AntiFunction"
+            | "FoldFunction"
             | "FoldFunctionOnSet"
+            | "FoldSet"
+            | "Quantify"
+            | "SumSet"
+            | "ProductSet"
             | "Max"
             | "Min"
+            | "SetToSeq"
+            | "SetToSeqs"
+            | "Contains"
+            | "FoldSeq"
+            | "FoldLeft"
+            | "FoldRight"
+            | "FoldLeftDomain"
+            | "FoldRightDomain"
+            | "ToSet"
+            | "Reverse"
+            | "Cons"
+            | "Front"
+            | "Last"
             | "IsPrefix"
+            | "IsSuffix"
+            | "RemoveFirst"
+            | "RemoveFirstMatch"
+            | "SelectInSeq"
+            | "SelectInSubSeq"
+            | "SelectLastInSeq"
+            | "SelectLastInSubSeq"
+            | "Suffixes"
+            | "AllSubSeqs"
+            | "SimplePath"
+            | "AreConnectedIn"
             | "ConnectedComponents"
+            | "IsStronglyConnected"
             | "And"
             | "Or"
             | "Xor"
+            | "Not"
+            | "shiftR"
             | "&"
             | "|"
             | "^^"
+            | "choose"
+            | "Reduce"
+            | "NodeOfRingNetwork"
+            | "atoi"
     )
 }
 
@@ -1453,11 +1547,11 @@ fn collect_user_expr(
             } else {
                 let target = resolve_name(&nm, let_scopes);
                 graph.add_edge(owner, target.clone(), prime_depth > 0);
-                // Check `target` (not raw `nm`) so a formal parameter shadowing
-                // a standard operator like `Max` still participates in `may_prime`.
-                if !is_std_non_priming_op(&target) {
-                    arg_callees.push(target);
-                }
+                // Always record `target` as an argument callee: a spec can define
+                // its own priming operator sharing a library/standard name (e.g.
+                // `Reduce(a) == a'`), and `propagate_roles` filters out built-ins
+                // only when `!defined.contains(callee)`.
+                arg_callees.push(target);
             }
             for a in args {
                 if !is_tlc_op && !arg_callees.is_empty() {
@@ -2549,6 +2643,10 @@ fn unsupported(
         .iter()
         .flat_map(|(m, ops)| ops.iter().map(move |op| (*m, *op)))
         .collect();
+    let java_only_pairs: BTreeSet<(&'static str, &'static str)> =
+        JAVA_ONLY_LIBRARY_OPS.iter().copied().collect();
+    let external_effect_pairs: BTreeSet<(&'static str, &'static str)> =
+        EXTERNAL_EFFECT_LIBRARY_OPS.iter().copied().collect();
 
     let mut refused = Vec::new();
     // TLC reads a module from the spec's directory before its own, also the
@@ -2935,8 +3033,31 @@ fn unsupported(
                 continue;
             };
             for (module, callees) in defs {
-                if native_pairs.contains(&(module.as_str(), item.name.as_str())) {
-                    if compared_pairs.contains(&(module.as_str(), item.name.as_str())) {
+                let pair = (module.as_str(), item.name.as_str());
+                if external_effect_pairs.contains(&pair) {
+                    if reported.insert((module.clone(), item.name.clone())) {
+                        let via = match &item.through {
+                            Some(first) => format!(" (through {first})"),
+                            None => String::new(),
+                        };
+                        refused.push(format!(
+                            "the operator {} of the module {} ({}): it reads or writes outside the run (files, environment, or processes){via}",
+                            item.name, module, item.origin
+                        ));
+                    }
+                } else if java_only_pairs.contains(&pair) {
+                    if reported.insert((module.clone(), item.name.clone())) {
+                        let via = match &item.through {
+                            Some(first) => format!(" (through {first})"),
+                            None => String::new(),
+                        };
+                        refused.push(format!(
+                            "the operator {} of the module {} ({}): TLC replaces it with Java code the checker does not have{via}",
+                            item.name, module, item.origin
+                        ));
+                    }
+                } else if native_pairs.contains(&pair) {
+                    if compared_pairs.contains(&pair) {
                         continue;
                     }
                     if reported.insert((module.clone(), item.name.clone())) {
@@ -3042,19 +3163,67 @@ mod tests {
 
         // Every bundled module is in LIBRARY and the reverse, and parses cleanly.
         assert_eq!(library_mods, bundled_mods);
+        let mut bundled_defs: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
         for (name, src) in everystate::bundled::BUNDLED {
-            parse_module(src, name)
+            let module = parse_module(src, name)
                 .unwrap_or_else(|e| panic!("bundled {name} failed to parse: {e:?}"));
+            let mut refs = Vec::new();
+            let mut defs = BTreeMap::new();
+            index_library_module(&module, name, &mut refs, &mut defs);
+            bundled_defs.insert(name, defs.into_keys().collect());
         }
 
-        // Every pair in LIBRARY's compared lists is a native override of that module.
+        // Every pair in LIBRARY's compared lists is a native override of that module
+        // and is not in JAVA_ONLY_LIBRARY_OPS or EXTERNAL_EFFECT_LIBRARY_OPS.
+        let mut compared_set: BTreeSet<(&str, &str)> = BTreeSet::new();
         for (module, ops) in LIBRARY {
             for op in *ops {
                 assert!(
                     native.contains(&(module, op)),
                     "({module}, {op}) in LIBRARY is not a native override"
                 );
+                assert!(
+                    compared_set.insert((module, op)),
+                    "({module}, {op}) listed twice in LIBRARY"
+                );
             }
+        }
+        let java_only_set: BTreeSet<(&str, &str)> = JAVA_ONLY_LIBRARY_OPS.iter().copied().collect();
+        for &(module, op) in JAVA_ONLY_LIBRARY_OPS {
+            assert!(
+                library_mods.contains(module),
+                "({module}, {op}) in JAVA_ONLY_LIBRARY_OPS is not in LIBRARY"
+            );
+            assert!(
+                !native.contains(&(module, op)),
+                "({module}, {op}) in JAVA_ONLY_LIBRARY_OPS has a native override"
+            );
+            assert!(
+                !compared_set.contains(&(module, op)),
+                "({module}, {op}) in JAVA_ONLY_LIBRARY_OPS is also in LIBRARY compared ops"
+            );
+            assert!(
+                bundled_defs[module].contains(op),
+                "({module}, {op}) in JAVA_ONLY_LIBRARY_OPS is not defined in bundled {module}"
+            );
+        }
+        for &(module, op) in EXTERNAL_EFFECT_LIBRARY_OPS {
+            assert!(
+                library_mods.contains(module),
+                "({module}, {op}) in EXTERNAL_EFFECT_LIBRARY_OPS is not in LIBRARY"
+            );
+            assert!(
+                native.contains(&(module, op)),
+                "({module}, {op}) in EXTERNAL_EFFECT_LIBRARY_OPS is not a native override"
+            );
+            assert!(
+                !compared_set.contains(&(module, op)),
+                "({module}, {op}) in EXTERNAL_EFFECT_LIBRARY_OPS is also in LIBRARY compared ops"
+            );
+            assert!(
+                bundled_defs[module].contains(op),
+                "({module}, {op}) in EXTERNAL_EFFECT_LIBRARY_OPS is not defined in bundled {module}"
+            );
         }
 
         // Every module with a native override is in LIBRARY or NATIVE_COMMUNITY (not both).
@@ -3080,7 +3249,8 @@ mod tests {
         }
 
         // Every Java override in the pinned CommunityModules jar for the
-        // embedded modules is also overridden natively by the checker.
+        // embedded modules is either overridden natively by the checker or
+        // refused by name in JAVA_ONLY_LIBRARY_OPS.
         let java_overrides: &[(&str, &[&str])] = &[
             (
                 "Functions",
@@ -3123,12 +3293,44 @@ mod tests {
             ),
             ("Bitwise", &["And", "Or", "Xor", "Not", "shiftR"]),
             ("BagsExt", &["FoldBag"]),
+            (
+                "Graphs",
+                &["SimplePath", "AreConnectedIn", "IsStronglyConnected"],
+            ),
+            ("Combinatorics", &["factorial", "choose"]),
+            ("DyadicRationals", &["Reduce"]),
+            ("VectorClocks", &["CausalOrder"]),
+            ("Statistics", &["ChiSquare"]),
+            (
+                "SVG",
+                &[
+                    "SVGElemToString",
+                    "NodeOfRingNetwork",
+                    "NodesOfDirectedMultiGraph",
+                    "PointOnLine",
+                ],
+            ),
+            (
+                "IOUtils",
+                &[
+                    "IODeserialize",
+                    "IOSerialize",
+                    "Serialize",
+                    "Deserialize",
+                    "atoi",
+                    "IOEnv",
+                    "IOExec",
+                    "IOEnvExec",
+                    "IOExecTemplate",
+                    "IOEnvExecTemplate",
+                ],
+            ),
         ];
         for (module, ops) in java_overrides {
             for op in *ops {
                 assert!(
-                    native.contains(&(module, op)),
-                    "TLC Java override ({module}, {op}) is missing from everystate native_overrides()"
+                    native.contains(&(module, op)) || java_only_set.contains(&(module, op)),
+                    "TLC Java override ({module}, {op}) is missing from everystate native_overrides() and JAVA_ONLY_LIBRARY_OPS"
                 );
             }
         }

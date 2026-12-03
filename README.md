@@ -406,12 +406,16 @@ classpath.
 
 It runs specs that extend the TLAPS library (`TLAPS`, `NaturalsInduction`,
 `WellFoundedInduction`, `FiniteSetTheorems`, `SequenceTheorems`; proofs are
-skipped, as by TLC) and these CommunityModules modules, which it embeds:
+skipped, as by TLC) and these 15 CommunityModules modules, which it embeds:
 `Functions`, `Folds`, `FiniteSetsExt`, `SequencesExt`, `UndirectedGraphs`,
-`Bitwise`, `BagsExt`, `Relation`, `FunctionTheorems`. Their operators
-written in plain TLA+ all run; of the ones the checker replaces with native
-code, the ones compared with TLC run (`Range`, `Max`, `Min`, `IsPrefix`,
-`&`, `^^`, ...) and the others are refused by name
+`Bitwise`, `BagsExt`, `Relation`, `FunctionTheorems`, `Graphs`,
+`Combinatorics`, `DyadicRationals`, `VectorClocks`, `SVG`, `IOUtils`. Their
+pure operators written in plain TLA+ all run; of the ones the checker replaces
+with native code, the 48 compared with TLC run (`Range`, `FoldSet`, `SetToSeq`,
+`Reverse`, `SimplePath`, `choose`, `Not`, `atoi`, `&`, `^^`, ...) while
+divergent native overrides, Java-only overrides (`factorial`,
+`NodesOfDirectedMultiGraph`), and external-effect operators (`IOEnv`,
+`IOExec`, `Serialize`, ...) are refused by name
 ([the list](docs/tla-parity.md#the-library-modules)). An `ALIAS` runs when
 it is a record written in the spec, `POSTCONDITION` / `POSTCONDITIONS` run
 as on TLC 1.8.0, `TLCGet("config")` runs on `.mode`, `.deadlock` and
@@ -445,18 +449,21 @@ exceptions found so far: a few proof-body or `EXTENDS` SANY edge cases):
   and mutated TLC registers in `Init`/`Next`/`VIEW`/`PROPERTY`/`ALIAS`, in
   `SYMMETRY`/`CONSTANT` substitutions, or under `-workers N` (`N > 1` or
   `auto`);
-- a library operator the checker replaces with code not compared with TLC
-  (`SetToSeq`, `FoldSet`, `IsInjective`, ...), the CommunityModules modules
-  it does not embed (`SVG`, `IOUtils`, `Json`, `CBOR`, ...), a file next to
-  the spec named like a standard module, a TLC built-in Java module
-  (`AnySet`, `TransitiveClosure`, `_TLCTrace`, `_JsonTrace`), or an
-  embedded module with native code, a spec named like one, a module written
-  inside another, and any module that is neither standard, embedded, nor a
-  `.tla` file next to the spec.
+- a library operator that diverges from TLC (`IsInjective`, `FoldBag`,
+  `kSubset`, `LongestCommonPrefix`, `CausalOrder`, `SVGElemToString`, ...),
+  has a TLC Java override the checker does not implement (`factorial`,
+  `NodesOfDirectedMultiGraph`), or performs external I/O (`IOEnv`, `IOExec`,
+  `Serialize`, ...); the CommunityModules modules it does not embed (`CSV`,
+  `Json`, `Statistics`, `CBOR`, `GraphViz`); a file next to the spec named
+  like a standard module, a TLC built-in Java module (`AnySet`,
+  `TransitiveClosure`, `_TLCTrace`, `_JsonTrace`), or an embedded module with
+  native code; a spec named like one; a module written inside another; and any
+  module that is neither standard, embedded, nor a `.tla` file next to the
+  spec.
 
 ```text
 $ anabasis tla Spec.tla -config Spec.cfg
-Error: unsupported: the operator SetToSeq of the module SequencesExt (Spec.tla:9): the checker replaces it with code not compared with TLC
+Error: unsupported: the operator FoldBag of the module BagsExt (Spec.tla:9): the checker replaces it with code not compared with TLC
 anabasis tla stops here instead of giving a verdict that could differ from TLC's.
 ```
 

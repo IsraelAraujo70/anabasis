@@ -1,8 +1,8 @@
 ---- MODULE RefuseInstance ----
-\* Uses IsInjective through a named INSTANCE of Functions.
-EXTENDS Naturals
-F == INSTANCE Functions
-VARIABLE b
-Init == b = F!IsInjective(<<1, 2>>)
-Next == UNCHANGED b
+\* Uses FoldBag through a named INSTANCE of BagsExt.
+EXTENDS Naturals, Bags
+B == INSTANCE BagsExt
+VARIABLE n
+Init == n = B!FoldBag(+, 0, SetToBag({1, 2}))
+Next == UNCHANGED n
 ====

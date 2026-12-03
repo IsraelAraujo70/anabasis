@@ -730,7 +730,7 @@ fn not_compared_native_operator_used_directly_is_refused() {
     refused(
         "RefuseDirect",
         &[],
-        "the operator SetToSeq of the module SequencesExt (RefuseDirect.tla:5): the checker replaces it with code not compared with TLC",
+        "the operator ReplaceAllSubSeqs of the module SequencesExt (RefuseDirect.tla:5): the checker replaces it with code not compared with TLC",
         false,
     );
 }
@@ -740,7 +740,7 @@ fn not_compared_native_operator_through_plain_library_operator_is_refused() {
     refused(
         "RefuseIndirect",
         &[],
-        "the operator IsInjective of the module Functions (RefuseIndirect.tla:5): the checker replaces it with code not compared with TLC (through Injection)",
+        "the operator FoldBag of the module BagsExt (RefuseIndirect.tla:5): the checker replaces it with code not compared with TLC (through SumBag)",
         false,
     );
 }
@@ -750,7 +750,7 @@ fn not_compared_native_operator_through_instance_is_refused() {
     refused(
         "RefuseInstance",
         &[],
-        "the operator IsInjective of the module Functions (RefuseInstance.tla:6): the checker replaces it with code not compared with TLC",
+        "the operator FoldBag of the module BagsExt (RefuseInstance.tla:6): the checker replaces it with code not compared with TLC",
         false,
     );
 }
@@ -760,19 +760,14 @@ fn not_compared_native_operator_named_in_config_is_refused() {
     refused(
         "RefuseCfgOp",
         &[],
-        "the operator IsInjective of the module Functions (named in the configuration (RefuseCfgOp.cfg:3)): the checker replaces it with code not compared with TLC",
+        "the operator FoldBag of the module BagsExt (named in the configuration (RefuseCfgOp.cfg:3)): the checker replaces it with code not compared with TLC",
         false,
     );
 }
 
 #[test]
-fn bitwise_not_is_refused_by_name() {
-    refused(
-        "RefuseBitwiseNot",
-        &[],
-        "the operator Not of the module Bitwise (RefuseBitwiseNot.tla:6): the checker replaces it with code not compared with TLC",
-        false,
-    );
+fn bitwise_not_runs_as_on_library_tlc() {
+    ends_as_library_tlc("RefuseBitwiseNot", &[], 0, Some(4), 0);
 }
 
 /// TLC with the CommunityModules jar replaces `ToCBOR` of any module named
@@ -835,7 +830,7 @@ fn named_theorem_referenced_by_definition_is_scanned() {
     refused(
         "TheoremRefOp",
         &[],
-        "the operator IsInjective of the module Functions (TheoremRefOp.tla:7): the checker replaces it with code not compared with TLC",
+        "the operator FoldBag of the module BagsExt (TheoremRefOp.tla:7): the checker replaces it with code not compared with TLC",
         false,
     );
 }
@@ -4342,5 +4337,702 @@ fn issue_158_soundness_review_r2_regressions() {
         let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
         assert_eq!(mine.exit, 255, "{name}:\n{stdout}");
         assert!(stdout.contains(needle), "{name}:\n{stdout}");
+    }
+}
+
+/// Issue #157: value-by-value parity with TLC 1.8.0 + CommunityModules jar for
+/// every one of the 36 newly lifted native operators across Functions,
+/// Issue #157: value-by-value parity with TLC 1.8.0 + CommunityModules jar for
+/// all 31 newly lifted native operators across Functions, FiniteSetsExt,
+/// SequencesExt, UndirectedGraphs, and Bitwise (normal values, empty/edge
+/// inputs, non-commutative fold orders, derived sets, `@@`, non-canonical
+/// interval/enum graph nodes, short-circuiting, and recursive `LazyFcn`
+/// sequences).
+#[test]
+fn lifted_community_operators_agree_value_by_value_with_tlc() {
+    let dir = TempDir::new("tla-157-lifted-values");
+    let spec = r#"---- MODULE M ----
+EXTENDS Integers, Sequences, FiniteSets, TLC,
+        Functions, FiniteSetsExt, SequencesExt,
+        UndirectedGraphs, Bitwise
+
+RecSeq[i \in 1..3] == IF i = 1 THEN 10 ELSE RecSeq[i - 1] + 5
+UGNonCanon == [node |-> {{1, 2}, {3}}, edge |-> {{1..2, {3}}}]
+
+\* Functions: FoldFunction (including derived-set domain & overflow order)
+ASSUME PrintT(<<"c01", FoldFunction(+, 0, <<>>), FoldFunction(+, 0, <<1, 2, 3>>), FoldFunction(+, 0, RecSeq)>>)
+ASSUME PrintT(<<"c02", FoldFunction(LAMBDA a, b : <<a, b>>, <<>>, (3 :> 30) @@ (1 :> 10) @@ (2 :> 20))>>)
+ASSUME PrintT(<<"c03", FoldFunction(LAMBDA a, b : <<a, b>>, <<>>, [c |-> 3, a |-> 1, b |-> 2])>>)
+ASSUME PrintT(<<"c04", FoldFunction(LAMBDA x, acc : Append(acc, x), <<>>, [x \in {3} \cup {1} |-> x * 10]), FoldFunction(+, 0, [x \in ({1500000000, 1500000001} \cup {-2000000000}) |-> x])>>)
+
+\* FiniteSetsExt: FoldSet, Quantify, SumSet, ProductSet (including derived sets)
+ASSUME PrintT(<<"c05", FoldSet(+, 42, {}), FoldSet(+, 0, 1..4)>>)
+ASSUME PrintT(<<"c06", FoldSet(LAMBDA a, b : <<a, b>>, <<>>, {3, 1, 2}), FoldSet(LAMBDA x, acc : Append(acc, x), <<>>, {2, 3} \cup {1}), FoldSet(LAMBDA x, acc : <<x, acc>>, <<>>, UNION {{3}, {1, 2}})>>)
+ASSUME PrintT(<<"c07", FoldSet(LAMBDA a, b : <<a, b>>, <<>>, {"zz", "aa", "mm"}), FoldSet(LAMBDA x, acc : Append(acc, x), <<>>, SUBSET {1, 2})>>)
+ASSUME PrintT(<<"c08", Quantify({}, LAMBDA x : x > 0), Quantify(1..9, LAMBDA n : n % 2 = 0), Quantify(SUBSET {1, 2, 3}, LAMBDA s : Cardinality(s) = 2)>>)
+ASSUME PrintT(<<"c09", Quantify({1, 2} \cup {3}, LAMBDA x : x > 1), Quantify({1, 2, 3} \ {2}, LAMBDA x : x > 1), Quantify({x \in 1..3 : x > 0}, LAMBDA x : x > 1), Quantify({1, 2} \cap {2, 3}, LAMBDA x : x > 1)>>)
+ASSUME PrintT(<<"c10", SumSet({}), SumSet({-3, 0, 5, 10}), SumSet(1..10), SumSet({1500000000, 1500000001} \cup {-2000000000})>>)
+ASSUME PrintT(<<"c11", ProductSet({}), ProductSet({2, 3, -4}), ProductSet({100000, 100001} \cup {0})>>)
+
+\* SequencesExt: all 22 newly lifted native operators
+ASSUME PrintT(<<"c12", SetToSeq({}), SetToSeq({3, 1, 2}), SetToSeq({"zz", "aa", "mm"})>>)
+ASSUME PrintT(<<"c13", SetToSeqs({}), SetToSeqs({"t", "l"}), Cardinality(SetToSeqs({1, 2, 3}))>>)
+ASSUME PrintT(<<"c14", Contains(<<1, 2, 3>>, 2), Contains(<<>>, 1), Contains((2 :> "b") @@ (1 :> "a"), "a"), Contains(RecSeq, 15)>>)
+ASSUME PrintT(<<"c15", FoldSeq(+, 7, <<>>), FoldSeq(LAMBDA a, b : <<a, b>>, <<>>, (2 :> 20) @@ (1 :> 10)), FoldSeq(+, 0, RecSeq), FoldSeq(LAMBDA x, acc : Append(acc, x), <<>>, [x \in {3} \cup {1} |-> x * 10])>>)
+ASSUME PrintT(<<"c16", FoldLeft(LAMBDA a, b : <<a, b>>, 0, <<3, 1, 2>>), FoldLeft(+, 0, RecSeq), FoldLeft(+, 5, <<>>)>>)
+ASSUME PrintT(<<"c17", FoldRight(LAMBDA a, b : <<a, b>>, <<3, 1, 2>>, 0), FoldRight(+, RecSeq, 0), FoldRight(+, <<>>, 5)>>)
+ASSUME PrintT(<<"c18", FoldLeftDomain(LAMBDA a, b : <<a, b>>, 0, <<"x", "y">>), FoldLeftDomain(+, 0, RecSeq)>>)
+ASSUME PrintT(<<"c19", FoldRightDomain(LAMBDA a, b : <<a, b>>, <<"x", "y">>, 0), FoldRightDomain(+, RecSeq, 0)>>)
+ASSUME PrintT(<<"c20", ToSet(<<>>), ToSet(<<1, 2, 1, 3>>), ToSet([a |-> 1, b |-> 2]), ToSet(RecSeq)>>)
+ASSUME PrintT(<<"c21", Reverse(<<>>), Reverse(""), Reverse(<<1, 2, 3>>), Reverse(RecSeq)>>)
+ASSUME PrintT(<<"c22", Cons(1, <<>>), Cons(0, <<1, 2>>), Cons(5, RecSeq)>>)
+ASSUME PrintT(<<"c23", Front(<<1, 2, 3>>), Front(<<>>), Front("abc"), Front(""), Front(RecSeq)>>)
+ASSUME PrintT(<<"c24", Last(<<1, 2, 3>>), Last(<<9>>), Last(RecSeq)>>)
+ASSUME PrintT(<<"c25", IsSuffix(<<2, 3>>, <<1, 2, 3>>), IsSuffix(<<1, 2>>, <<1, 2, 3>>), IsSuffix(<<>>, <<>>), IsSuffix("", ""), IsSuffix("", <<1, 2>>), IsSuffix(<<>>, ""), IsSuffix(<<"a", 1>>, <<2, 2>>), IsSuffix(<<15, 20>>, RecSeq)>>)
+ASSUME PrintT(<<"c26", RemoveFirst(<<1, 2, 3, 2>>, 2), RemoveFirst(<<1, 2>>, 9), RemoveFirst(RecSeq, 15)>>)
+ASSUME PrintT(<<"c27", RemoveFirstMatch(<<1, 4, 3, 6>>, LAMBDA x : x % 2 = 0), RemoveFirstMatch(RecSeq, LAMBDA x : x > 12)>>)
+ASSUME PrintT(<<"c28", SelectInSeq(<<1, 4, 3, 6>>, LAMBDA x : x % 2 = 0), SelectInSeq(<<>>, LAMBDA x : TRUE), SelectInSeq(RecSeq, LAMBDA x : x >= 15)>>)
+ASSUME PrintT(<<"c29", SelectInSubSeq(<<2, 4, 6, 8>>, 2, 4, LAMBDA x : x > 4), SelectInSubSeq(<<1, 2>>, 5, 3, LAMBDA x : TRUE), SelectInSubSeq(RecSeq, 2, 3, LAMBDA x : x > 15)>>)
+ASSUME PrintT(<<"c30", SelectLastInSeq(<<1, 4, 3, 6, 5>>, LAMBDA x : x % 2 = 0), SelectLastInSeq(RecSeq, LAMBDA x : x <= 15)>>)
+ASSUME PrintT(<<"c31", SelectLastInSubSeq(<<2, 4, 6, 8>>, 1, 3, LAMBDA x : x % 2 = 0), SelectLastInSubSeq(<<1, 2>>, 5, 3, LAMBDA x : TRUE), SelectLastInSubSeq(RecSeq, 1, 2, LAMBDA x : x >= 10)>>)
+ASSUME PrintT(<<"c32", Suffixes(<<>>), Suffixes(<<1, 2>>), Suffixes(RecSeq)>>)
+ASSUME PrintT(<<"c33", AllSubSeqs(<<>>), AllSubSeqs(<<1, 2>>), Cardinality(AllSubSeqs(RecSeq))>>)
+
+\* UndirectedGraphs: SimplePath, AreConnectedIn, ConnectedComponents (non-canonical 1..2 vs {1, 2} & short-circuit bsearch)
+ASSUME PrintT(<<"c34", SimplePath([node |-> {}, edge |-> {}]), SimplePath([node |-> {1, 2}, edge |-> {{1, 2}, {2, 99}}])>>)
+ASSUME PrintT(<<"c35", Cardinality(SimplePath([node |-> {1, 2, 3}, edge |-> {{1, 2}, {2, 3}, {1, 3}}])), Cardinality(SimplePath(UGNonCanon))>>)
+ASSUME PrintT(<<"c36", AreConnectedIn(1, 1, [node |-> {1, 2}, edge |-> {}]), AreConnectedIn(9, 9, [node |-> {1, 2}, edge |-> {}]), AreConnectedIn(99, "a", [node |-> {1, 2}, edge |-> {}]), AreConnectedIn(3, 1, [node |-> {1, 2, 3}, edge |-> {{1, 2}, {2, 3}}]), AreConnectedIn(1, 3, [node |-> {1, 2, 3}, edge |-> {{1, 2}}]), AreConnectedIn({1, 2}, {3}, UGNonCanon), ConnectedComponents(UGNonCanon)>>)
+
+\* Bitwise: Not, shiftR
+ASSUME PrintT(<<"c37", Not(0), Not(1), Not(5), Not(8), Not(2147483647), Not(-1), Not((-2147483647) - 1)>>)
+ASSUME PrintT(<<"c38", shiftR(8, 1), shiftR(8, 0), shiftR(8, 32), shiftR(8, 33), shiftR(-1, 1), shiftR(8, -1), shiftR((-2147483647) - 1, 1)>>)
+====
+"#;
+    fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+    fs::write(dir.0.join("M.cfg"), "").expect("writes cfg");
+
+    let (mine_out, mine_text) = anabasis_in(&dir.0, "M", &[]);
+    let want = Outcome {
+        exit: 0,
+        distinct: Some(0),
+        trace: 0,
+    };
+    assert_eq!(mine_out, want, "anabasis tla:\n{mine_text}");
+
+    let extract = |out: &str| -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut cur: Option<String> = None;
+        for line in out.lines() {
+            if line.starts_with("<<\"c") || line.starts_with("<< \"c") {
+                if let Some(prev) = cur.take() {
+                    lines.push(prev);
+                }
+                cur = Some(line.trim().to_string());
+            } else if let Some(ref mut buf) = cur {
+                if line.starts_with(' ') {
+                    buf.push(' ');
+                    buf.push_str(line.trim());
+                } else {
+                    lines.push(cur.take().unwrap());
+                }
+            }
+        }
+        if let Some(prev) = cur {
+            lines.push(prev);
+        }
+        lines
+            .into_iter()
+            .map(|s| {
+                s.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .replace("{ ", "{")
+                    .replace(" }", "}")
+                    .replace("<< ", "<<")
+                    .replace(" >>", ">>")
+            })
+            .collect()
+    };
+
+    let mine_lines = extract(&mine_text);
+    assert_eq!(mine_lines.len(), 38, "anabasis lines:\n{mine_text}");
+    assert_eq!(mine_lines[0], "<<\"c01\", 0, 6, 45>>");
+    assert_eq!(mine_lines[1], "<<\"c02\", <<30, <<20, <<10, <<>>>>>>>>>>");
+    assert_eq!(mine_lines[3], "<<\"c04\", <<10, 30>>, 1000000001>>");
+    assert_eq!(
+        mine_lines[5],
+        "<<\"c06\", <<3, <<2, <<1, <<>>>>>>>>, <<1, 2, 3>>, <<3, <<2, <<1, <<>>>>>>>>>>"
+    );
+    assert_eq!(mine_lines[8], "<<\"c09\", 2, 1, 2, 1>>");
+    assert_eq!(mine_lines[9], "<<\"c10\", 0, 12, 55, 1000000001>>");
+    assert_eq!(mine_lines[10], "<<\"c11\", 1, -24, 0>>");
+    assert_eq!(
+        mine_lines[11],
+        "<<\"c12\", <<>>, <<1, 2, 3>>, <<\"zz\", \"aa\", \"mm\">>>>"
+    );
+    assert_eq!(
+        mine_lines[20],
+        "<<\"c21\", <<>>, <<>>, <<3, 2, 1>>, <<20, 15, 10>>>>"
+    );
+    assert_eq!(
+        mine_lines[24],
+        "<<\"c25\", TRUE, FALSE, TRUE, TRUE, TRUE, TRUE, FALSE, TRUE>>"
+    );
+    assert_eq!(mine_lines[34], "<<\"c35\", 15, 4>>");
+    assert_eq!(
+        mine_lines[35],
+        "<<\"c36\", TRUE, FALSE, FALSE, TRUE, FALSE, TRUE, {{{3}, {1, 2}}}>>"
+    );
+    assert_eq!(mine_lines[36], "<<\"c37\", 0, 0, 2, 7, 0, 0, 0>>");
+    assert_eq!(
+        mine_lines[37],
+        "<<\"c38\", 4, 8, 8, 4, 2147483647, 0, 1073741824>>"
+    );
+
+    if let Some(tlc) = library_tlc_checker() {
+        let (theirs, tlc_text) = library_tlc_in(&tlc, &dir.0, "M", &[]);
+        assert_eq!(theirs, want, "library TLC:\n{tlc_text}");
+        assert_eq!(
+            extract(&tlc_text),
+            mine_lines,
+            "library TLC output mismatch:\n{tlc_text}"
+        );
+    }
+}
+
+/// Issue #157: value-by-value parity with TLC 1.8.0 + CommunityModules jar for
+/// all 6 newly embedded CommunityModules (`Graphs`, `Combinatorics`,
+/// `DyadicRationals`, `VectorClocks`, `SVG`, `IOUtils`).
+#[test]
+fn newly_embedded_community_modules_agree_value_by_value_with_tlc() {
+    let dir = TempDir::new("tla-157-embedded-modules");
+    let spec = r#"---- MODULE M ----
+EXTENDS Integers, Sequences, FiniteSets, TLC,
+        Graphs, Combinatorics, DyadicRationals,
+        VectorClocks, SVG, IOUtils
+
+GLine == [node |-> {1, 2, 3}, edge |-> {<<1, 2>>, <<2, 3>>}]
+GCycle == [node |-> {1, 2, 3}, edge |-> {<<1, 2>>, <<2, 3>>, <<3, 1>>}]
+GNonCanon == [node |-> {{1, 2}, {3}}, edge |-> {<<1..2, {3}>>}]
+GNonCanonSC == [node |-> {{1, 2}, {3}}, edge |-> {<<1..2, {3}>>, <<{3}, 1..2>>}]
+RecGraph[k \in {"node", "edge"}] == IF k = "node" THEN {1, 2} ELSE {<<1, 2>>, <<2, 1>>}
+RecEdge[i \in 1..2] == IF i = 1 THEN 1 ELSE RecEdge[i - 1] + 1
+GLazyEdge == [node |-> {1, 2}, edge |-> {RecEdge}]
+
+\* Graphs (non-canonical 1..2 vs {1, 2} nodes, LazyFcn edge, short-circuit bsearch)
+ASSUME PrintT(<<"m01", SimplePath(EmptyGraph), SimplePath([node |-> {1, 2}, edge |-> {<<1, 2>>, <<2, 99>>}]), SimplePath([node |-> {1, 2}, edge |-> {<<99, "a">>}]), Cardinality(SimplePath(GNonCanon)), Cardinality(SimplePath(GLazyEdge))>>)
+ASSUME PrintT(<<"m02", AreConnectedIn(1, 3, GLine), AreConnectedIn(3, 1, GLine), AreConnectedIn(1, 1, GLine), AreConnectedIn(9, 9, GLine), AreConnectedIn(99, "a", [node |-> {1, 2}, edge |-> {}]), AreConnectedIn({1, 2}, {3}, GNonCanon), AreConnectedIn(1, 2, GLazyEdge)>>)
+ASSUME PrintT(<<"m03", IsStronglyConnected(EmptyGraph), IsStronglyConnected(GCycle), IsStronglyConnected(GLine), IsStronglyConnected(RecGraph), IsStronglyConnected(GNonCanonSC), IsStronglyConnected([node |-> {1, 2}, edge |-> {<<1, 2>>, <<2, 1>>, <<99, "a">>}])>>)
+ASSUME PrintT(<<"m04", IsDag(GLine), Roots(GLine), Leaves(GLine), Ancestors(GLine, 3), Descendants(GLine, 1)>>)
+
+\* Combinatorics (pure choose)
+ASSUME PrintT(<<"m05", choose(5, 0), choose(5, 2), choose(5, 5), choose(5, 6), choose(0, 0), choose(30, 15), choose(2147483647, 1)>>)
+
+\* DyadicRationals (plain ops + native Reduce)
+ASSUME PrintT(<<"m06", Zero, One, Half(One), Half(Zero), Add(Half(One), Half(One)), Add(Half(One), Half(Half(One)))>>)
+ASSUME PrintT(<<"m07", IsDyadicRational(Half(One)), IsDyadicRational([num |-> 1, den |-> 3]), PrettyPrint(Zero), PrettyPrint(One), PrettyPrint(Half(Half(One)))>>)
+
+\* VectorClocks (pure IsCausalOrder)
+ASSUME PrintT(<<"m08", IsCausalOrder(<<[vc |-> [a |-> 1]], [vc |-> [a |-> 1, b |-> 1]]>>, LAMBDA e : e.vc), IsCausalOrder(<<[vc |-> [a |-> 2]], [vc |-> [a |-> 1]]>>, LAMBDA e : e.vc)>>)
+
+\* SVG (pure builders + NodeOfRingNetwork)
+ASSUME PrintT(<<"m09", Rect(1, 2, 3, 4, <<>>).name, Circle(1, 2, 3, <<>>).attrs.r, Text(1, 2, "hi", <<>>).innerText>>)
+ASSUME PrintT(<<"m10", NodeOfRingNetwork(100, 100, 50, 1, 4), NodeOfRingNetwork(100, 100, 50, 1, 0), NodeOfRingNetwork(-10, -20, 30, 3, 5)>>)
+
+\* IOUtils (pure atoi + zeroPadN)
+ASSUME PrintT(<<"m11", atoi("0"), atoi("42"), atoi("-17"), atoi("+5"), atoi("2147483647"), atoi("-2147483648"), atoi("١")>>)
+ASSUME PrintT(<<"m12", zeroPadN(42, 5), zeroPadN(123, 3), zeroPadN(7, 1), zeroPadN(0, 4)>>)
+====
+"#;
+    fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+    fs::write(dir.0.join("M.cfg"), "").expect("writes cfg");
+
+    let (mine_out, mine_text) = anabasis_in(&dir.0, "M", &[]);
+    let want = Outcome {
+        exit: 0,
+        distinct: Some(0),
+        trace: 0,
+    };
+    assert_eq!(mine_out, want, "anabasis tla:\n{mine_text}");
+
+    let extract = |out: &str| -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut cur: Option<String> = None;
+        for line in out.lines() {
+            if line.starts_with("<<\"m") || line.starts_with("<< \"m") {
+                if let Some(prev) = cur.take() {
+                    lines.push(prev);
+                }
+                cur = Some(line.trim().to_string());
+            } else if let Some(ref mut buf) = cur {
+                if line.starts_with(' ') {
+                    buf.push(' ');
+                    buf.push_str(line.trim());
+                } else {
+                    lines.push(cur.take().unwrap());
+                }
+            }
+        }
+        if let Some(prev) = cur {
+            lines.push(prev);
+        }
+        lines
+            .into_iter()
+            .map(|s| {
+                s.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .replace("{ ", "{")
+                    .replace(" }", "}")
+                    .replace("<< ", "<<")
+                    .replace(" >>", ">>")
+            })
+            .collect()
+    };
+
+    let mine_lines = extract(&mine_text);
+    assert_eq!(mine_lines.len(), 12, "anabasis lines:\n{mine_text}");
+    assert_eq!(
+        mine_lines[0],
+        "<<\"m01\", {}, {<<1>>, <<2>>, <<1, 2>>}, {<<1>>, <<2>>}, 3, 3>>"
+    );
+    assert_eq!(
+        mine_lines[1],
+        "<<\"m02\", TRUE, FALSE, TRUE, FALSE, FALSE, TRUE, TRUE>>"
+    );
+    assert_eq!(
+        mine_lines[2],
+        "<<\"m03\", TRUE, TRUE, FALSE, TRUE, TRUE, TRUE>>"
+    );
+    assert_eq!(
+        mine_lines[4],
+        "<<\"m05\", 1, 10, 1, 0, 1, 155117520, 2147483647>>"
+    );
+    assert_eq!(mine_lines[7], "<<\"m08\", TRUE, FALSE>>");
+    assert_eq!(mine_lines[8], "<<\"m09\", \"rect\", \"3\", \"hi\">>");
+    assert_eq!(
+        mine_lines[10],
+        "<<\"m11\", 0, 42, -17, 5, 2147483647, -2147483648, 1>>"
+    );
+    assert_eq!(
+        mine_lines[11],
+        "<<\"m12\", \"00042\", \"123\", \"7\", \"0000\">>"
+    );
+
+    if let Some(tlc) = library_tlc_checker() {
+        let (theirs, tlc_text) = library_tlc_in(&tlc, &dir.0, "M", &[]);
+        assert_eq!(theirs, want, "library TLC:\n{tlc_text}");
+        assert_eq!(
+            extract(&tlc_text),
+            mine_lines,
+            "library TLC output mismatch:\n{tlc_text}"
+        );
+    }
+}
+
+/// Issue #157: failing/error-input parity with TLC 1.8.0 + CommunityModules jar
+/// across all lifted native operators and newly embedded modules (both sides
+/// fail with exit 10 — never a false pass or false safety verdict).
+#[test]
+fn lifted_community_operators_and_modules_agree_on_failing_inputs_with_tlc() {
+    let cases: &[(&str, &str, &str)] = &[
+        // Functions
+        ("fn_fold_nonfcn", "Functions", "FoldFunction(+, 0, {1, 2})"),
+        // FiniteSetsExt
+        (
+            "fse_fold_nonset",
+            "FiniteSetsExt",
+            "FoldSet(+, 0, <<1, 2>>)",
+        ),
+        (
+            "fse_quant_nonbool",
+            "FiniteSetsExt",
+            "Quantify({1, 2}, LAMBDA x : x)",
+        ),
+        (
+            "fse_sum_overflow",
+            "FiniteSetsExt",
+            "SumSet({2147483647, 1})",
+        ),
+        (
+            "fse_prod_overflow",
+            "FiniteSetsExt",
+            "ProductSet({100000, 100001})",
+        ),
+        // SequencesExt
+        ("se_settoseq_nonset", "SequencesExt", "SetToSeq(<<1, 2>>)"),
+        ("se_settoseqs_inf", "SequencesExt", "SetToSeqs(Nat)"),
+        ("se_contains_nonseq", "SequencesExt", "Contains({1, 2}, 1)"),
+        ("se_foldseq_nonseq", "SequencesExt", "FoldSeq(+, 0, {1, 2})"),
+        (
+            "se_foldleft_nonseq",
+            "SequencesExt",
+            "FoldLeft(+, 0, [a |-> 1])",
+        ),
+        (
+            "se_foldright_nonseq",
+            "SequencesExt",
+            "FoldRight(+, {1, 2}, 0)",
+        ),
+        (
+            "se_foldleftdom_nonseq",
+            "SequencesExt",
+            "FoldLeftDomain(+, 0, {1, 2})",
+        ),
+        (
+            "se_foldrightdom_nonseq",
+            "SequencesExt",
+            "FoldRightDomain(+, {1, 2}, 0)",
+        ),
+        ("se_toset_str", "SequencesExt", "ToSet(\"ab\")"),
+        ("se_toset_empty_str", "SequencesExt", "ToSet(\"\")"),
+        ("se_rev_nonseq", "SequencesExt", "Reverse({1, 2})"),
+        ("se_cons_nonseq", "SequencesExt", "Cons(1, {2})"),
+        ("se_front_nonseq", "SequencesExt", "Front({1, 2})"),
+        ("se_last_empty", "SequencesExt", "Last(<<>>)"),
+        ("se_issuffix_str", "SequencesExt", "IsSuffix(\"b\", \"ab\")"),
+        (
+            "se_issuffix_backward_incomp",
+            "SequencesExt",
+            "IsSuffix(<<1, \"a\">>, <<2, 2>>)",
+        ),
+        (
+            "se_remfirst_nonseq",
+            "SequencesExt",
+            "RemoveFirst({1, 2}, 1)",
+        ),
+        (
+            "se_remfirstm_nonbool",
+            "SequencesExt",
+            "RemoveFirstMatch(<<1>>, LAMBDA x : x)",
+        ),
+        (
+            "se_selin_nonbool",
+            "SequencesExt",
+            "SelectInSeq(<<1>>, LAMBDA x : 1)",
+        ),
+        (
+            "se_selinsub_oob",
+            "SequencesExt",
+            "SelectInSubSeq(<<1, 2>>, 0, 2, LAMBDA x : TRUE)",
+        ),
+        (
+            "se_sellast_nonbool",
+            "SequencesExt",
+            "SelectLastInSeq(<<1>>, LAMBDA x : 1)",
+        ),
+        (
+            "se_sellastsub_oob",
+            "SequencesExt",
+            "SelectLastInSubSeq(<<1, 2>>, 1, 3, LAMBDA x : TRUE)",
+        ),
+        ("se_suffixes_str", "SequencesExt", "Suffixes(\"ab\")"),
+        ("se_allsubseqs_str", "SequencesExt", "AllSubSeqs(\"ab\")"),
+        // UndirectedGraphs
+        ("ug_sp_nonrec", "UndirectedGraphs", "SimplePath({1, 2})"),
+        (
+            "ug_conn_nonrec",
+            "UndirectedGraphs",
+            "AreConnectedIn(1, 2, 42)",
+        ),
+        // Bitwise
+        ("bw_not_nonint", "Bitwise", "Not(\"a\")"),
+        ("bw_shr_nonint", "Bitwise", "shiftR(\"a\", 1)"),
+        // Newly embedded: Graphs, Combinatorics, DyadicRationals, SVG, IOUtils
+        ("gr_sp_nonrec", "Graphs", "SimplePath(1)"),
+        ("gr_conn_nonrec", "Graphs", "AreConnectedIn(1, 2, 1)"),
+        ("gr_sc_nonrec", "Graphs", "IsStronglyConnected(1)"),
+        ("comb_choose_overflow", "Combinatorics", "choose(34, 17)"),
+        (
+            "comb_choose_huge_overflow",
+            "Combinatorics",
+            "choose(2000000000, 1000000000)",
+        ),
+        ("comb_choose_neg", "Combinatorics", "choose(-1, 0)"),
+        (
+            "dr_zero_den",
+            "DyadicRationals",
+            "Half([num |-> 0, den |-> 0])",
+        ),
+        (
+            "dr_i32_min_gcd",
+            "DyadicRationals",
+            "Half([num |-> (-2147483647) - 1, den |-> 0])",
+        ),
+        (
+            "svg_ring_nonint",
+            "SVG",
+            "NodeOfRingNetwork(\"a\", 0, 10, 1, 4)",
+        ),
+        ("io_atoi_overflow", "IOUtils", "atoi(\"2147483648\")"),
+        ("io_atoi_bad", "IOUtils", "atoi(\"abc\")"),
+    ];
+
+    let tlc = library_tlc_checker();
+    for (name, exts, expr) in cases {
+        let dir = TempDir::new(&format!("tla-157-err-{name}"));
+        let spec = format!(
+            "---- MODULE M ----\nEXTENDS Integers, Sequences, FiniteSets, TLC, {exts}\nASSUME PrintT({expr})\n====\n"
+        );
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), "").expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        assert_eq!(mine.exit, 10, "anabasis tla {name}:\n{stdout}");
+        if let Some(ref tlc) = tlc {
+            let (theirs, tlc_out) = library_tlc_in(tlc, &dir.0, "M", &[]);
+            assert_eq!(theirs.exit, 10, "library TLC {name}:\n{tlc_out}");
+        }
+    }
+}
+
+/// Issue #157: state-space model checking (exit status, distinct states,
+/// violated invariant, counterexample length) agrees with TLC 1.8.0 +
+/// CommunityModules jar when newly lifted operators and newly embedded modules
+/// drive Init/Next/INVARIANT.
+#[test]
+fn lifted_community_operators_and_modules_drive_state_space_as_on_tlc() {
+    let cases: &[(&str, &str, &str, i32, u64, usize)] = &[
+        (
+            "settoseq_and_reverse_holds",
+            "---- MODULE M ----\n\
+             EXTENDS Integers, Sequences, FiniteSets, FiniteSetsExt, SequencesExt\n\
+             VARIABLE s\n\
+             Init == s \\in {SetToSeq(sub) : sub \\in {u \\in SUBSET {1, 2, 3} : Cardinality(u) = 2}}\n\
+             Next == s' = Reverse(s)\n\
+             Inv == Len(s) = 2 /\\ SumSet(ToSet(s)) >= 3 /\\ Contains(s, Last(s))\n\
+             ====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            0,
+            6,
+            0,
+        ),
+        (
+            "graphs_and_combinatorics_violation",
+            "---- MODULE M ----\n\
+             EXTENDS Integers, Graphs, Combinatorics\n\
+             VARIABLE e\n\
+             G == [node |-> {1, 2, 3}, edge |-> e]\n\
+             Init == e = {}\n\
+             Next == \\E p \\in {<<1, 2>>, <<2, 3>>, <<3, 1>>} : e' = e \\cup {p}\n\
+             NotStrong == ~IsStronglyConnected(G) /\\ Cardinality(e) <= choose(3, 2)\n\
+             ====\n",
+            "INIT Init\nNEXT Next\nINVARIANT NotStrong\n",
+            12,
+            8,
+            4,
+        ),
+        (
+            "dyadic_svg_ioutils_vectorclocks_holds",
+            "---- MODULE M ----\n\
+             EXTENDS Integers, DyadicRationals, SVG, IOUtils, VectorClocks\n\
+             VARIABLE step\n\
+             Init == step = 0\n\
+             Next == step < 2 /\\ step' = step + 1\n\
+             Inv == /\\ IsDyadicRational(Half(One))\n\
+                    /\\ NodeOfRingNetwork(0, 0, 10, step, 4).x \\in -10..10\n\
+                    /\\ atoi(zeroPadN(step, 3)) = step\n\
+                    /\\ IsCausalOrder(<<[vc |-> [a |-> step]]>>, LAMBDA x : x.vc)\n\
+             ====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            0,
+            3,
+            0,
+        ),
+    ];
+
+    let tlc = library_tlc_checker();
+    for (name, spec, cfg, exit, distinct, trace) in cases {
+        let dir = TempDir::new(&format!("tla-157-model-{name}"));
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), cfg).expect("writes cfg");
+        let want = Outcome {
+            exit: *exit,
+            distinct: Some(*distinct),
+            trace: *trace,
+        };
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        assert_eq!(mine, want, "anabasis tla {name}:\n{stdout}");
+        if let Some(ref tlc) = tlc {
+            let (theirs, tlc_out) = library_tlc_in(tlc, &dir.0, "M", &[]);
+            assert_eq!(theirs, want, "library TLC {name}:\n{tlc_out}");
+        }
+    }
+}
+
+/// Issue #157: operators/modules that diverge from TLC 1.8.0+lib, have
+/// Java-only overrides missing from `everystate`, or perform external side
+/// effects (files, environment, processes) stay refused by name — as do local
+/// `.tla` files named like the newly embedded modules.
+#[test]
+fn divergent_java_only_and_external_effect_community_ops_stay_refused() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "foldbag_divergent",
+            "---- MODULE M ----\nEXTENDS Integers, Bags, BagsExt, TLC\nVARIABLE x\nInit == x = FoldBag(LAMBDA a, b : <<a, b>>, <<>>, (2 :> 1) @@ (1 :> 2))\nNext == UNCHANGED x\n====\n",
+            "the operator FoldBag of the module BagsExt (M.tla:4): the checker replaces it with code not compared with TLC",
+        ),
+        (
+            "functions_isinjective_divergent",
+            "---- MODULE M ----\nEXTENDS Integers, Functions\nVARIABLE x\nInit == x = IsInjective(<< <<1>>, [a |-> 1] >>)\nNext == UNCHANGED x\n====\n",
+            "the operator IsInjective of the module Functions (M.tla:4): the checker replaces it with code not compared with TLC",
+        ),
+        (
+            "finitesetsext_ksubset_divergent",
+            "---- MODULE M ----\nEXTENDS Integers, FiniteSetsExt\nVARIABLE x\nInit == x = (CHOOSE s \\in kSubset(10, 1..25) : TRUE)\nNext == UNCHANGED x\n====\n",
+            "the operator kSubset of the module FiniteSetsExt (M.tla:4): the checker replaces it with code not compared with TLC",
+        ),
+        (
+            "sequencesext_lcp_divergent",
+            "---- MODULE M ----\nEXTENDS Integers, SequencesExt\nVARIABLE x\nInit == x = LongestCommonPrefix({\"abcdef\", \"abc\"})\nNext == UNCHANGED x\n====\n",
+            "the operator LongestCommonPrefix of the module SequencesExt (M.tla:4): the checker replaces it with code not compared with TLC",
+        ),
+        (
+            "folds_mapthenfoldset_divergent",
+            "---- MODULE M ----\nEXTENDS Integers, Folds\nVARIABLE x\nInit == x = MapThenFoldSet(+, 0, LAMBDA z : z, LAMBDA s : CHOOSE y \\in s : TRUE, {1})\nNext == UNCHANGED x\n====\n",
+            "the operator MapThenFoldSet of the module Folds (M.tla:4): the checker replaces it with code not compared with TLC",
+        ),
+        (
+            "svg_pointonline_divergent",
+            "---- MODULE M ----\nEXTENDS Integers, TLC, SVG\nVARIABLE x\nInit == x = PointOnLine((\"x\" :> 0) @@ (\"y\" :> 0), [x |-> 10, y |-> 10], 2)\nNext == UNCHANGED x\n====\n",
+            "the operator PointOnLine of the module SVG (M.tla:4): the checker replaces it with code not compared with TLC",
+        ),
+        (
+            "replace_first_subseq_divergent",
+            "---- MODULE M ----\nEXTENDS Integers, SequencesExt\nVARIABLE x\nInit == x = ReplaceFirstSubSeq(42, \"z\", \"ab\")\nNext == UNCHANGED x\n====\n",
+            "the operator ReplaceFirstSubSeq of the module SequencesExt (M.tla:4): the checker replaces it with code not compared with TLC",
+        ),
+        (
+            "replace_all_subseqs_divergent",
+            "---- MODULE M ----\nEXTENDS Integers, SequencesExt\nVARIABLE x\nInit == x = ReplaceAllSubSeqs(<<9>>, <<2, 3>>, <<1, 2, 3, 4>>)\nNext == UNCHANGED x\n====\n",
+            "the operator ReplaceAllSubSeqs of the module SequencesExt (M.tla:4): the checker replaces it with code not compared with TLC",
+        ),
+        (
+            "user_shadow_priming_tlcget_level",
+            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nReduce(a) == a'\nInit == x = 0\nNext == x' = x + 1 /\\ Reduce(TLCGet(\"level\")) = 2 /\\ x < 1\n====\n",
+            "TLCGet(\"level\")",
+        ),
+        (
+            "vectorclocks_causalorder_divergent",
+            "---- MODULE M ----\nEXTENDS Integers, VectorClocks\nVARIABLE x\nInit == x = CausalOrder(<<>>, LAMBDA e : e, LAMBDA e : e, LAMBDA c : c)\nNext == UNCHANGED x\n====\n",
+            "the operator CausalOrder of the module VectorClocks (M.tla:4): the checker replaces it with code not compared with TLC",
+        ),
+        (
+            "combinatorics_factorial_java_only",
+            "---- MODULE M ----\nEXTENDS Naturals, Combinatorics\nVARIABLE x\nInit == x = factorial[5]\nNext == UNCHANGED x\n====\n",
+            "the operator factorial of the module Combinatorics (M.tla:4): TLC replaces it with Java code the checker does not have",
+        ),
+        (
+            "svg_elem_to_string_divergent",
+            "---- MODULE M ----\nEXTENDS Integers, SVG\nVARIABLE x\nInit == x = SVGElemToString(Rect(1, 2, 3, 4, <<>>))\nNext == UNCHANGED x\n====\n",
+            "the operator SVGElemToString of the module SVG (M.tla:4): the checker replaces it with code not compared with TLC",
+        ),
+        (
+            "svg_directed_multigraph_java_only",
+            "---- MODULE M ----\nEXTENDS Integers, SVG\nVARIABLE x\nInit == x = NodesOfDirectedMultiGraph({1}, {}, <<>>)\nNext == UNCHANGED x\n====\n",
+            "the operator NodesOfDirectedMultiGraph of the module SVG (M.tla:4): TLC replaces it with Java code the checker does not have",
+        ),
+        (
+            "svg_serialize_external_effect",
+            "---- MODULE M ----\nEXTENDS Integers, SVG\nVARIABLE x\nInit == x = SVGSerialize(Rect(1, 2, 3, 4, <<>>), \"frame_\", 1)\nNext == UNCHANGED x\n====\n",
+            "the operator Serialize of the module IOUtils (M.tla:4): it reads or writes outside the run (files, environment, or processes) (through SVGSerialize)",
+        ),
+        (
+            "ioutils_ioenv",
+            "---- MODULE M ----\nEXTENDS Integers, IOUtils\nVARIABLE x\nInit == x = (\"K\" \\in DOMAIN IOEnv)\nNext == UNCHANGED x\n====\n",
+            "the operator IOEnv of the module IOUtils (M.tla:4): it reads or writes outside the run (files, environment, or processes)",
+        ),
+        (
+            "ioutils_ioexec",
+            "---- MODULE M ----\nEXTENDS Integers, IOUtils\nVARIABLE x\nInit == x = IOExec(<<\"true\">>)\nNext == UNCHANGED x\n====\n",
+            "the operator IOExec of the module IOUtils (M.tla:4): it reads or writes outside the run (files, environment, or processes)",
+        ),
+        (
+            "ioutils_ioenvexec",
+            "---- MODULE M ----\nEXTENDS Integers, IOUtils\nVARIABLE x\nInit == x = IOEnvExec([a |-> \"1\"], <<\"true\">>)\nNext == UNCHANGED x\n====\n",
+            "the operator IOEnvExec of the module IOUtils (M.tla:4): it reads or writes outside the run (files, environment, or processes)",
+        ),
+        (
+            "ioutils_ioexectemplate",
+            "---- MODULE M ----\nEXTENDS Integers, IOUtils\nVARIABLE x\nInit == x = IOExecTemplate(<<\"%s\">>, <<\"true\">>)\nNext == UNCHANGED x\n====\n",
+            "the operator IOExecTemplate of the module IOUtils (M.tla:4): it reads or writes outside the run (files, environment, or processes)",
+        ),
+        (
+            "ioutils_ioenvexectemplate",
+            "---- MODULE M ----\nEXTENDS Integers, IOUtils\nVARIABLE x\nInit == x = IOEnvExecTemplate([a |-> \"1\"], <<\"%s\">>, <<\"true\">>)\nNext == UNCHANGED x\n====\n",
+            "the operator IOEnvExecTemplate of the module IOUtils (M.tla:4): it reads or writes outside the run (files, environment, or processes)",
+        ),
+        (
+            "ioutils_ioserialize",
+            "---- MODULE M ----\nEXTENDS Integers, IOUtils\nVARIABLE x\nInit == x = IOSerialize(1, \"out.bin\", FALSE)\nNext == UNCHANGED x\n====\n",
+            "the operator IOSerialize of the module IOUtils (M.tla:4): it reads or writes outside the run (files, environment, or processes)",
+        ),
+        (
+            "ioutils_iodeserialize",
+            "---- MODULE M ----\nEXTENDS Integers, IOUtils\nVARIABLE x\nInit == x = IODeserialize(\"in.bin\", FALSE)\nNext == UNCHANGED x\n====\n",
+            "the operator IODeserialize of the module IOUtils (M.tla:4): it reads or writes outside the run (files, environment, or processes)",
+        ),
+        (
+            "ioutils_serialize",
+            "---- MODULE M ----\nEXTENDS Integers, IOUtils\nVARIABLE x\nInit == x = Serialize(\"a\", \"out.txt\", [format |-> \"TXT\", charset |-> \"UTF-8\", openOptions |-> <<\"CREATE\">>])\nNext == UNCHANGED x\n====\n",
+            "the operator Serialize of the module IOUtils (M.tla:4): it reads or writes outside the run (files, environment, or processes)",
+        ),
+        (
+            "ioutils_deserialize",
+            "---- MODULE M ----\nEXTENDS Integers, IOUtils\nVARIABLE x\nInit == x = Deserialize(\"in.txt\", [format |-> \"TXT\", charset |-> \"UTF-8\"])\nNext == UNCHANGED x\n====\n",
+            "the operator Deserialize of the module IOUtils (M.tla:4): it reads or writes outside the run (files, environment, or processes)",
+        ),
+        (
+            "json_unembedded",
+            "---- MODULE M ----\nEXTENDS Integers, Json\nVARIABLE x\nInit == x = ToJson(1)\nNext == UNCHANGED x\n====\n",
+            "the module Json (M.tla:2), from the TLA+ CommunityModules: the checker replaces its operators with code not compared with TLC",
+        ),
+        (
+            "csv_unembedded",
+            "---- MODULE M ----\nEXTENDS Integers, CSV\nVARIABLE x\nInit == x = CSVRecords(\"a.csv\")\nNext == UNCHANGED x\n====\n",
+            "the module CSV (M.tla:2), from the TLA+ CommunityModules: the checker replaces its operators with code not compared with TLC",
+        ),
+        (
+            "statistics_unembedded",
+            "---- MODULE M ----\nEXTENDS Integers, Statistics\nVARIABLE x\nInit == x = ChiSquare(<<10, 10>>, <<15, 5>>, \"0.0253473186774675\")\nNext == UNCHANGED x\n====\n",
+            "the module Statistics (M.tla:2), from the TLA+ CommunityModules: the checker replaces its operators with code not compared with TLC",
+        ),
+    ];
+
+    for (name, spec, needle) in cases {
+        let dir = TempDir::new(&format!("tla-157-refuse-{name}"));
+        fs::write(dir.0.join("M.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        assert_eq!(mine.exit, 255, "{name}:\n{stdout}");
+        assert!(stdout.contains(needle), "{name}:\n{stdout}");
+    }
+
+    // Local copies of any newly embedded module next to the spec stay refused.
+    for mod_name in [
+        "Graphs",
+        "Combinatorics",
+        "DyadicRationals",
+        "VectorClocks",
+        "SVG",
+        "IOUtils",
+    ] {
+        let dir = TempDir::new(&format!("tla-157-local-{mod_name}"));
+        fs::write(
+            dir.0.join(format!("{mod_name}.tla")),
+            format!("---- MODULE {mod_name} ----\n====\n"),
+        )
+        .expect("writes local copy");
+        fs::write(
+            dir.0.join("M.tla"),
+            format!("---- MODULE M ----\nEXTENDS Naturals, {mod_name}\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n====\n"),
+        )
+        .expect("writes spec");
+        fs::write(dir.0.join("M.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        let (mine, stdout) = anabasis_in(&dir.0, "M", &[]);
+        assert_eq!(mine.exit, 255, "local {mod_name}:\n{stdout}");
+        assert!(
+            stdout.contains(&format!("the file {mod_name}.tla next to the spec")),
+            "local {mod_name}:\n{stdout}"
+        );
     }
 }

@@ -188,6 +188,30 @@ Each change is marked with an `anabasis:` comment.
     exit 151 vs TLC 1.8.0's exit 12 on lazy `IF FALSE THEN TLCGet(...) ELSE FALSE`),
     and `TLCGetOrDefault`/`TLCGetAndSet` bump `ev.st_touch`.
 
+- `src/stdlib.rs`, `src/community.rs`: CommunityModules parity fixes (#157):
+  - Force finite `Value::LazyFcn` arguments (recursive sequence, graph, and
+    dyadic-rational functions) across lifted sequence, graph, and rational
+    overrides (`FoldSeq`, `FoldLeft`, `FoldRight`, `FoldLeftDomain`,
+    `FoldRightDomain`, `Reverse`, `Cons`, `Front`, `Last`, `IsPrefix`,
+    `IsSuffix`, `Contains`, `RemoveFirst`, `RemoveFirstMatch`, `SelectIn*`,
+    `SelectLastIn*`, `Suffixes`, `AllSubSeqs`, `to_graph`, `tuple_edge`,
+    `DyadicRationals!Reduce`).
+  - `Graphs` and `UndirectedGraphs` (`SimplePath`, `AreConnectedIn`,
+    `IsStronglyConnected`, `ConnectedComponents`): replace non-canonical
+    `fmt(v)` node keys with `bsearch` positions in `g.nodes.elems()` so
+    distinct representations of equal values (such as `1..2` vs `{1, 2}`)
+    match TLC, and short-circuit the first `bsearch` before checking the
+    second endpoint.
+  - `SequencesExt!Reverse` and `IsSuffix`: treat `""` as `<<>>` (matching
+    TLC's `1..Len("") = {}`), and compare elements backward in `IsSuffix`
+    (matching TLC's `IsPrefix(Reverse(s), Reverse(t))`).
+  - `Combinatorics!choose`: fail inside the loop as soon as intermediate `r`
+    exceeds `i32::MAX` so huge `(n, k)` fails immediately instead of looping.
+  - `DyadicRationals!Reduce`: reject `gcd == 2^31` (`i32::MIN`) to match
+    Apache Commons Math `ArithmeticUtils.gcd(int, int)`.
+  - `IOUtils!atoi`: accept Java `Integer.parseInt`'s 37 BMP Unicode `Nd`
+    decimal digit blocks (`Character.digit(char, 10)`).
+
 ## Library modules
 
 `lib/` holds the TLA+ modules `anabasis tla` loads when a spec extends them
@@ -205,7 +229,8 @@ answers were compared with TLC on (`docs/tla-parity.md`):
   `8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d`), MIT
   license, copyright (c) 2019 TLA+ (`lib/LICENSE-CommunityModules`):
   `Functions`, `Folds`, `FiniteSetsExt`, `SequencesExt`, `UndirectedGraphs`,
-  `Bitwise`, `BagsExt`, `Relation`, `FunctionTheorems`.
+  `Bitwise`, `BagsExt`, `Relation`, `FunctionTheorems`, `Graphs`,
+  `Combinatorics`, `DyadicRationals`, `VectorClocks`, `SVG`, `IOUtils`.
 
 To move to another release, replace the files, update the versions here and
 in `.github/scripts/tla-parity-refs.sh`, and run the parity again.

@@ -60,9 +60,6 @@ fn unlazy(ev: &Evaluator, v: &Value) -> R<Value> {
         v => Ok(v.clone()),
     }
 }
-fn key(v: &Value) -> String {
-    fmt(v) // canonical values print identically iff they are equal
-}
 
 fn read_text(ev: &Evaluator, path: &str) -> R<String> {
     let h = ev.host.borrow().clone();
@@ -107,7 +104,9 @@ fn sub_seq_index(s: &[Value], t: &[Value], from: usize) -> R<Option<usize>> {
     Ok(None)
 }
 fn select_in(ev: &Evaluator, a: &[Value], op: &str, last: bool, sub: bool) -> R<Value> {
-    let s = match &a[0] {
+    // anabasis: force finite LazyFcn sequence arguments, as TLC does (#157).
+    let v0 = unlazy(ev, &a[0])?;
+    let s = match &v0 {
         Value::Tuple(t) => t,
         v => return arg_err(0, op, "sequence", v),
     };
@@ -126,10 +125,10 @@ fn select_in(ev: &Evaluator, a: &[Value], op: &str, last: bool, sub: bool) -> R<
             return Ok(Value::Int(0));
         }
         if from < 1 || from > s.len() as i64 {
-            return not_in_domain(1, op, &a[0], from);
+            return not_in_domain(1, op, &v0, from);
         }
         if to < 1 || to > s.len() as i64 {
-            return not_in_domain(2, op, &a[0], to);
+            return not_in_domain(2, op, &v0, to);
         }
     }
     let what = if last { "boolean-valued function" } else { "boolean-valued operator" };
@@ -154,14 +153,17 @@ fn select_in(ev: &Evaluator, a: &[Value], op: &str, last: bool, sub: bool) -> R<
 }
 
 // ---- graphs (Graphs and UndirectedGraphs share AbstractGraphs.java) ----
-type Endpoints = fn(&Value) -> R<Option<(Value, Value)>>;
-fn tuple_edge(e: &Value) -> R<Option<(Value, Value)>> {
+// anabasis: index nodes by position in g.nodes.elems() via bsearch (val_eq/compare), never fmt(v),
+// and force LazyFcn edges, so distinct representations of equal values (e.g. 1..2 vs {1, 2}) match TLC (#157).
+type Endpoints = fn(&Evaluator, &Value) -> R<Option<(Value, Value)>>;
+fn tuple_edge(ev: &Evaluator, e: &Value) -> R<Option<(Value, Value)>> {
+    let e = unlazy(ev, e)?;
     Ok(match e {
         Value::Tuple(t) if t.len() == 2 => Some((t[0].clone(), t[1].clone())),
         _ => None,
     })
 }
-fn pair_edge(e: &Value) -> R<Option<(Value, Value)>> {
+fn pair_edge(_ev: &Evaluator, e: &Value) -> R<Option<(Value, Value)>> {
     Ok(match e {
         Value::Set(s) if s.enumerable() => {
             let x = s.elems()?;
@@ -174,18 +176,20 @@ struct Graph {
     nodes: Rc<SetV>,
     edges: Vec<Value>,
 }
-fn to_graph(op: &str, pos: usize, kind: &str, v: &Value) -> R<Graph> {
-    let r = match v {
+fn to_graph(ev: &Evaluator, op: &str, pos: usize, kind: &str, v: &Value) -> R<Graph> {
+    // anabasis: force finite LazyFcn graph records, as TLC does (#157).
+    let v = unlazy(ev, v)?;
+    let r = match &v {
         Value::Record(r) => r,
-        _ => return arg_err(pos, op, &format!("{} record with a node and an edge field", kind), v),
+        _ => return arg_err(pos, op, &format!("{} record with a node and an edge field", kind), &v),
     };
     let node = match r.get(str_id("node")) {
         Some(Value::Set(s)) => s.clone(),
-        _ => return arg_err(pos, op, &format!("{} record whose node field is a set", kind), v),
+        _ => return arg_err(pos, op, &format!("{} record whose node field is a set", kind), &v),
     };
     let edge = match r.get(str_id("edge")) {
         Some(Value::Set(s)) => s.clone(),
-        _ => return arg_err(pos, op, &format!("{} record whose edge field is a set", kind), v),
+        _ => return arg_err(pos, op, &format!("{} record whose edge field is a set", kind), &v),
     };
     node.elems()?;
     Ok(Graph { nodes: node, edges: edge.elems()?.to_vec() })
@@ -196,47 +200,40 @@ enum Mode {
     Transpose,
     Symmetric,
 }
-type Adj = Vec<(String, Vec<Value>)>;
-fn adj_get<'a>(adj: &'a Adj, k: &str) -> &'a [Value] {
-    adj.iter().find(|x| x.0 == k).map(|x| &x.1[..]).unwrap_or(&[])
-}
-fn adjacency(g: &Graph, parse: Endpoints, mode: Mode) -> R<Adj> {
-    let mut adj: Adj = vec![];
-    let mut add = |from: &Value, to: &Value| {
-        let k = key(from);
-        match adj.iter_mut().find(|x| x.0 == k) {
-            Some(l) => l.1.push(to.clone()),
-            None => adj.push((k, vec![to.clone()])),
-        }
-    };
-    for e in &g.edges {
-        let (mut from, mut to) = match parse(e)? {
+type Adj = Vec<Vec<usize>>;
+fn adjacency(ev: &Evaluator, nodes: &[Value], edges: &[Value], parse: Endpoints, mode: Mode) -> R<Adj> {
+    let mut adj: Adj = vec![vec![]; nodes.len()];
+    for e in edges {
+        let (from, to) = match parse(ev, e)? {
             Some(p) => p,
             None => continue,
         };
-        if !g.nodes.contains(&from)? || !g.nodes.contains(&to)? {
+        let Some(mut fi) = bsearch(nodes, &from)? else {
             continue;
-        }
+        };
+        let Some(mut ti) = bsearch(nodes, &to)? else {
+            continue;
+        };
         if mode == Mode::Transpose {
-            std::mem::swap(&mut from, &mut to);
+            std::mem::swap(&mut fi, &mut ti);
         }
-        add(&from, &to);
-        if mode == Mode::Symmetric && !val_eq(&from, &to)? {
-            add(&to, &from);
+        adj[fi].push(ti);
+        if mode == Mode::Symmetric && fi != ti {
+            adj[ti].push(fi);
         }
     }
     Ok(adj)
 }
-fn reachable(source: &Value, adj: &Adj) -> Vec<String> {
-    let mut visited = vec![key(source)];
-    let mut frontier = vec![source.clone()];
+fn reachable(source: usize, adj: &Adj) -> Vec<bool> {
+    let mut visited = vec![false; adj.len()];
+    visited[source] = true;
+    let mut frontier = vec![source];
     let mut i = 0;
     while i < frontier.len() {
-        let succs = adj_get(adj, &key(&frontier[i])).to_vec();
-        for succ in succs {
-            let k = key(&succ);
-            if !visited.contains(&k) {
-                visited.push(k);
+        let cur = frontier[i];
+        for &succ in &adj[cur] {
+            if !visited[succ] {
+                visited[succ] = true;
                 frontier.push(succ);
             }
         }
@@ -244,44 +241,48 @@ fn reachable(source: &Value, adj: &Adj) -> Vec<String> {
     }
     visited
 }
-fn simple_path(kind: &str, parse: Endpoints, mode: Mode, graph: &Value) -> R<Value> {
-    let g = to_graph("SimplePath", 0, kind, graph)?;
-    let adj = adjacency(&g, parse, mode)?;
+fn simple_path(ev: &Evaluator, kind: &str, parse: Endpoints, mode: Mode, graph: &Value) -> R<Value> {
+    let g = to_graph(ev, "SimplePath", 0, kind, graph)?;
+    let nodes = g.nodes.elems()?;
+    let adj = adjacency(ev, nodes, &g.edges, parse, mode)?;
     let mut paths: Vec<Value> = vec![];
     let mut path: Vec<Value> = vec![];
-    let mut visited: Vec<String> = vec![];
-    fn extend(cur: &Value, adj: &Adj, paths: &mut Vec<Value>, path: &mut Vec<Value>, visited: &mut Vec<String>) {
+    let mut visited = vec![false; nodes.len()];
+    fn extend(cur: usize, nodes: &[Value], adj: &Adj, paths: &mut Vec<Value>, path: &mut Vec<Value>, visited: &mut [bool]) {
         paths.push(Value::Tuple(TupleV::rc(path.clone())));
-        for succ in adj_get(adj, &key(cur)).to_vec() {
-            let k = key(&succ);
-            if visited.contains(&k) {
+        for &succ in &adj[cur] {
+            if visited[succ] {
                 continue;
             }
-            visited.push(k.clone());
-            path.push(succ.clone());
-            extend(&succ, adj, paths, path, visited);
+            visited[succ] = true;
+            path.push(nodes[succ].clone());
+            extend(succ, nodes, adj, paths, path, visited);
             path.pop();
-            visited.retain(|x| *x != k);
+            visited[succ] = false;
         }
     }
-    for start in g.nodes.elems()? {
-        path.push(start.clone());
-        visited.push(key(start));
-        extend(start, &adj, &mut paths, &mut path, &mut visited);
-        visited.pop();
+    for (start, node) in nodes.iter().enumerate() {
+        path.push(node.clone());
+        visited[start] = true;
+        extend(start, nodes, &adj, &mut paths, &mut path, &mut visited);
+        visited[start] = false;
         path.pop();
     }
     mk_set(paths)
 }
-fn are_connected_in(kind: &str, parse: Endpoints, mode: Mode, m: &Value, n: &Value, graph: &Value) -> R<Value> {
-    let g = to_graph("AreConnectedIn", 2, kind, graph)?;
-    if !g.nodes.contains(m)? || !g.nodes.contains(n)? {
+fn are_connected_in(ev: &Evaluator, kind: &str, parse: Endpoints, mode: Mode, m: &Value, n: &Value, graph: &Value) -> R<Value> {
+    let g = to_graph(ev, "AreConnectedIn", 2, kind, graph)?;
+    let nodes = g.nodes.elems()?;
+    let Some(mi) = bsearch(nodes, m)? else {
         return Ok(Value::Bool(false));
-    }
-    if val_eq(m, n)? {
+    };
+    let Some(ni) = bsearch(nodes, n)? else {
+        return Ok(Value::Bool(false));
+    };
+    if mi == ni {
         return Ok(Value::Bool(true));
     }
-    Ok(Value::Bool(reachable(m, &adjacency(&g, parse, mode)?).contains(&key(n))))
+    Ok(Value::Bool(reachable(mi, &adjacency(ev, nodes, &g.edges, parse, mode)?)[ni]))
 }
 
 // ---- JSON (Json.java, which uses Gson) ----
@@ -1143,7 +1144,8 @@ pub fn overrides() -> Vec<Ov> {
     v.push(("SequencesExt", "SelectLastInSeq", 0b10, false, |ev, a| select_in(ev, a, "SelectLastInSeq", true, false)));
     v.push(("SequencesExt", "SelectLastInSubSeq", 0b1000, false, |ev, a| select_in(ev, a, "SelectLastInSubSeq", true, true)));
     v.push(("SequencesExt", "RemoveFirstMatch", 0b10, false, |ev, a| {
-        let s = match &a[0] {
+        let v0 = unlazy(ev, &a[0])?;
+        let s = match &v0 {
             Value::Tuple(t) => t,
             x => return arg_err(0, "RemoveFirstMatch", "sequence", x),
         };
@@ -1154,10 +1156,11 @@ pub fn overrides() -> Vec<Ov> {
                 return Ok(tuple_of(out));
             }
         }
-        Ok(a[0].clone())
+        Ok(v0)
     }));
-    v.push(("SequencesExt", "Suffixes", 0, false, |_, a| {
-        let s = match &a[0] {
+    v.push(("SequencesExt", "Suffixes", 0, false, |ev, a| {
+        let v0 = unlazy(ev, &a[0])?;
+        let s = match &v0 {
             Value::Tuple(t) => t,
             x => return one_arg_err("Suffixes", "sequence", x),
         };
@@ -1167,8 +1170,9 @@ pub fn overrides() -> Vec<Ov> {
         }
         mk_set(out)
     }));
-    v.push(("SequencesExt", "AllSubSeqs", 0, false, |_, a| {
-        let s = match &a[0] {
+    v.push(("SequencesExt", "AllSubSeqs", 0, false, |ev, a| {
+        let v0 = unlazy(ev, &a[0])?;
+        let s = match &v0 {
             Value::Tuple(t) => t,
             x => return one_arg_err("AllSubSeqs", "sequence", x),
         };
@@ -1182,7 +1186,8 @@ pub fn overrides() -> Vec<Ov> {
         mk_set(out)
     }));
     // ReplaceFirstSubSeq(r, s, t): replace the first occurrence of the subsequence s in t by r.
-    v.push(("SequencesExt", "ReplaceFirstSubSeq", 0, false, |_, a| {
+    // anabasis: only validate/force r when s is actually found in t, matching TLC's TLA+ fallback (#157).
+    v.push(("SequencesExt", "ReplaceFirstSubSeq", 0, false, |ev, a| {
         if let (Value::Str(r), Value::Str(s), Value::Str(t)) = (&a[0], &a[1], &a[2]) {
             let (r, s, t) = (str_of(*r), str_of(*s), str_of(*t));
             if s.is_empty() {
@@ -1193,10 +1198,13 @@ pub fn overrides() -> Vec<Ov> {
                 Some(i) => mk_str(&format!("{}{}{}", &t[..i], r, &t[i + s.len()..])),
             });
         }
-        let (rs, ss, ts) = (seq(&a[0], "ReplaceFirstSubSeq", 0)?, seq(&a[1], "ReplaceFirstSubSeq", 1)?, seq(&a[2], "ReplaceFirstSubSeq", 2)?);
+        let (v1, v2) = (unlazy(ev, &a[1])?, unlazy(ev, &a[2])?);
+        let (ss, ts) = (seq(&v1, "ReplaceFirstSubSeq", 1)?, seq(&v2, "ReplaceFirstSubSeq", 2)?);
         match sub_seq_index(ss, ts, 0)? {
-            None => Ok(a[2].clone()),
+            None => Ok(v2),
             Some(i) => {
+                let v0 = unlazy(ev, &a[0])?;
+                let rs = seq(&v0, "ReplaceFirstSubSeq", 0)?;
                 let mut out = ts[..i].to_vec();
                 out.extend_from_slice(rs);
                 out.extend_from_slice(&ts[i + ss.len()..]);
@@ -1262,12 +1270,13 @@ pub fn overrides() -> Vec<Ov> {
         }
         let mut r: u128 = 1;
         let mut j = n as u128;
+        // anabasis: exit as soon as intermediate r exceeds i32::MAX so huge (n, k) fails immediately (#157).
         for i in 1..=(k.min(n - k) as u128) {
             r = r.saturating_mul(j) / i;
+            if r > 2147483647 {
+                return fail(format!("Overflow when computing {}choose{}", n, k));
+            }
             j -= 1;
-        }
-        if r > 2147483647 {
-            return fail(format!("Overflow when computing {}choose{}", n, k));
         }
         Ok(Value::Int(r as i64))
     }));
@@ -1282,8 +1291,9 @@ pub fn overrides() -> Vec<Ov> {
         let n = (int(&a[1], "shiftR", 1)? as u32) & 31;
         Ok(Value::Int((x >> n) as i32 as i64))
     }));
-    v.push(("DyadicRationals", "Reduce", 0, false, |_, a| {
-        let p = match &a[0] {
+    v.push(("DyadicRationals", "Reduce", 0, false, |ev, a| {
+        let v0 = unlazy(ev, &a[0])?;
+        let p = match &v0 {
             Value::Record(r) => r,
             x => return one_arg_err("Half", "record", x),
         };
@@ -1301,10 +1311,14 @@ pub fn overrides() -> Vec<Ov> {
             y = t;
         }
         if x == 1 {
-            return Ok(a[0].clone());
+            return Ok(v0);
         }
         if x == 0 {
             return fail("The second argument of \\div is 0.".into());
+        }
+        // anabasis: Apache Commons Math ArithmeticUtils.gcd(int, int) throws when gcd == 2^31 (#157).
+        if x > i32::MAX as i64 {
+            return fail(format!("overflow: gcd({}, {}) is 2^31", num, den));
         }
         Ok(make_record(&js_names(&["den", "num"]), vec![Value::Int(den / x), Value::Int(num / x)]))
     }));
@@ -1360,24 +1374,24 @@ pub fn overrides() -> Vec<Ov> {
         let p = 1.0 - regularized_gamma_p((exp.len() as f64 - 1.0) / 2.0, chi / 2.0);
         Ok(Value::Bool(!(p < alpha)))
     }));
-    v.push(("Graphs", "SimplePath", 0, false, |_, a| simple_path("graph", tuple_edge, Mode::Forward, &a[0])));
-    v.push(("Graphs", "AreConnectedIn", 0, false, |_, a| are_connected_in("graph", tuple_edge, Mode::Forward, &a[0], &a[1], &a[2])));
-    v.push(("Graphs", "IsStronglyConnected", 0, false, |_, a| {
-        let g = to_graph("IsStronglyConnected", 0, "graph", &a[0])?;
+    v.push(("Graphs", "SimplePath", 0, false, |ev, a| simple_path(ev, "graph", tuple_edge, Mode::Forward, &a[0])));
+    v.push(("Graphs", "AreConnectedIn", 0, false, |ev, a| are_connected_in(ev, "graph", tuple_edge, Mode::Forward, &a[0], &a[1], &a[2])));
+    v.push(("Graphs", "IsStronglyConnected", 0, false, |ev, a| {
+        let g = to_graph(ev, "IsStronglyConnected", 0, "graph", &a[0])?;
         let nodes = g.nodes.elems()?;
         if nodes.is_empty() {
             return Ok(Value::Bool(true));
         }
         Ok(Value::Bool(
-            reachable(&nodes[0], &adjacency(&g, tuple_edge, Mode::Forward)?).len() == nodes.len() && reachable(&nodes[0], &adjacency(&g, tuple_edge, Mode::Transpose)?).len() == nodes.len(),
+            reachable(0, &adjacency(ev, nodes, &g.edges, tuple_edge, Mode::Forward)?).iter().all(|&b| b)
+                && reachable(0, &adjacency(ev, nodes, &g.edges, tuple_edge, Mode::Transpose)?).iter().all(|&b| b),
         ))
     }));
-    v.push(("UndirectedGraphs", "SimplePath", 0, false, |_, a| simple_path("undirected graph", pair_edge, Mode::Symmetric, &a[0])));
-    v.push(("UndirectedGraphs", "AreConnectedIn", 0, false, |_, a| are_connected_in("undirected graph", pair_edge, Mode::Symmetric, &a[0], &a[1], &a[2])));
-    v.push(("UndirectedGraphs", "ConnectedComponents", 0, false, |_, a| {
-        let g = to_graph("ConnectedComponents", 0, "undirected graph", &a[0])?;
+    v.push(("UndirectedGraphs", "SimplePath", 0, false, |ev, a| simple_path(ev, "undirected graph", pair_edge, Mode::Symmetric, &a[0])));
+    v.push(("UndirectedGraphs", "AreConnectedIn", 0, false, |ev, a| are_connected_in(ev, "undirected graph", pair_edge, Mode::Symmetric, &a[0], &a[1], &a[2])));
+    v.push(("UndirectedGraphs", "ConnectedComponents", 0, false, |ev, a| {
+        let g = to_graph(ev, "ConnectedComponents", 0, "undirected graph", &a[0])?;
         let nodes = g.nodes.elems()?;
-        let keys: Vec<String> = nodes.iter().map(key).collect();
         let mut parent: Vec<usize> = (0..nodes.len()).collect();
         fn find(parent: &mut [usize], mut k: usize) -> usize {
             let mut root = k;
@@ -1392,19 +1406,19 @@ pub fn overrides() -> Vec<Ov> {
             root
         }
         for e in &g.edges {
-            let (p0, p1) = match pair_edge(e)? {
+            let (p0, p1) = match pair_edge(ev, e)? {
                 Some(p) => p,
                 None => continue,
             };
-            if !g.nodes.contains(&p0)? || !g.nodes.contains(&p1)? {
+            let Some(i0) = bsearch(nodes, &p0)? else {
                 continue;
-            }
-            let (i0, i1) = (keys.iter().position(|k| *k == key(&p0)), keys.iter().position(|k| *k == key(&p1)));
-            if let (Some(i0), Some(i1)) = (i0, i1) {
-                let (x, y) = (find(&mut parent, i0), find(&mut parent, i1));
-                if x != y {
-                    parent[y] = x;
-                }
+            };
+            let Some(i1) = bsearch(nodes, &p1)? else {
+                continue;
+            };
+            let (x, y) = (find(&mut parent, i0), find(&mut parent, i1));
+            if x != y {
+                parent[y] = x;
             }
         }
         let mut comps: Vec<(usize, Vec<Value>)> = vec![];
