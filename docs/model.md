@@ -1922,12 +1922,17 @@ statement the model of a slice has no step for although it changed a field
 that model tracks, including one the IR files under another entity only.
 
 **Failures.** A query that fails for a reason the code does not show (any
-Prisma error but a missing row, `P2025`, which the model has) leaves the
-trace with the whole transaction it ran in (Postgres aborts it, and its
-`COMMIT` rolls back): as in the model, the run stopped before it. Only an
-error that never reached the database (a validation error the code caught)
-leaves a transaction that then committed in the trace. The report lists
-them.
+Prisma error but a missing row, `P2025`, which the model has, or a forced
+crash carrying `57P01`) leaves the projected steps with the whole transaction
+it ran in (Postgres aborts it, and its `COMMIT` rolls back): as in the model,
+the run stopped before it, and its writes do not record unique lookup values
+for the row (nor do modeled rollbacks or unclosed transactions). Because its
+call site is still known, every query of such a transaction must still match a
+statement of the IR (and a step of each slice whose tracked fields it changes):
+an unmapped query that can change tracked state is still reported as *outside
+the IR*. Only an error that never reached the database (a validation error the
+code caught) leaves a transaction that then committed in the trace. The report
+lists them.
 
 **The report.** For each row and model: conforms, or the first step the
 model cannot take, with the run (`Process #instance`), the statement and the

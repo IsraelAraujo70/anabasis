@@ -2211,6 +2211,10 @@ fn commit(run: u64, tx: u64) -> String {
     json!({"anabasis": 1, "ev": "commit", "run": run, "tx": tx}).to_string()
 }
 
+fn rollback(run: u64, tx: u64, error: Option<Value>) -> String {
+    json!({"anabasis": 1, "ev": "rollback", "run": run, "tx": tx, "error": error}).to_string()
+}
+
 /// A nested write files a `havoc` of the other model at the write's own
 /// place; the write is still a step of its own entity's model.
 #[test]
@@ -2596,7 +2600,7 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
             vec![tx(
                 "read_committed",
                 11,
-                vec![write(by_id("id"), json!("any"), "OPEN", 12)],
+                vec![write(by_id("id"), json!("any"), "OPEN", 12), create(13)],
             )],
         )],
     );
@@ -2636,6 +2640,1489 @@ fn conform_leaves_out_a_transaction_an_error_aborted() {
         anabasis::conform::render(&report)
     );
     assert!(report.conforms(), "{}", anabasis::conform::render(&report));
+}
+
+/// A query of a transaction rolled back by an unmodeled failure (forced crash
+/// `57P01`, or a failed query with a Prisma code) still has a known call site:
+/// if it matches no statement of the IR (or no step of a slice's model) and
+/// changes something tracked, it is outside the IR while staying out of steps.
+#[test]
+fn conform_reports_unmapped_queries_of_rolled_back_transactions() {
+    let base = ir(
+        &[],
+        vec![process(
+            "Doc.open",
+            10,
+            vec![tx(
+                "read_committed",
+                11,
+                vec![write(by_id("id"), json!("any"), "OPEN", 12), create(13)],
+            )],
+        )],
+    );
+    let crash = Some(json!({
+        "name": "Crash",
+        "code": "57P01",
+        "message": "the run died here",
+    }));
+
+    // 1. Forced crash (`57P01`): an unmapped status write at line 40 inside the
+    // rolled-back tx must be reported as outside, while the mapped write at
+    // line 12 (which left VOID, forbidden by the model) stays out of steps.
+    let crashed = conform_lines(
+        &base,
+        &[
+            traced_tx(
+                1,
+                1,
+                11,
+                12,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "OPEN"}}),
+                doc("d1", "VOID"),
+            ),
+            traced_tx(
+                1,
+                1,
+                11,
+                40,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "DONE"}}),
+                doc("d1", "DONE"),
+            ),
+            rollback(1, 1, crash.clone()),
+        ],
+    );
+    assert!(
+        !crashed.conforms(),
+        "{}",
+        anabasis::conform::render(&crashed)
+    );
+    assert_eq!(
+        crashed.failed,
+        ["trace line 1", "trace line 2"],
+        "{}",
+        anabasis::conform::render(&crashed)
+    );
+    assert_eq!(
+        crashed.outside.len(),
+        1,
+        "{}",
+        anabasis::conform::render(&crashed)
+    );
+    assert_eq!(crashed.outside[0].line, 2);
+    assert_eq!(crashed.outside[0].at.as_deref(), Some("src/doc.ts:40:20"));
+    assert!(
+        crashed.outside[0]
+            .why
+            .contains("matches no statement of the IR"),
+        "{}",
+        crashed.outside[0].why
+    );
+    assert!(
+        crashed.rows.is_empty(),
+        "{}",
+        anabasis::conform::render(&crashed)
+    );
+    assert!(
+        crashed.unchecked.is_empty(),
+        "{}",
+        anabasis::conform::render(&crashed)
+    );
+
+    // 1b. With a committed row present, the rolled-back mapped write (VOID,
+    // which the model forbids) stays out of `d1`'s projected steps while the
+    // unmapped write at line 40 is still reported as outside.
+    let with_row = ir(
+        &[],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.open",
+                10,
+                vec![tx(
+                    "read_committed",
+                    11,
+                    vec![write(by_id("id"), json!("any"), "OPEN", 12), create(13)],
+                )],
+            ),
+        ],
+    );
+    let crashed_with_row = conform_lines(
+        &with_row,
+        &[
+            traced(1, 2, "Doc", "create", json!({"data": {}}), doc("d1", "NEW")),
+            traced_tx(
+                2,
+                1,
+                11,
+                12,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "OPEN"}}),
+                doc("d1", "VOID"),
+            ),
+            traced_tx(
+                2,
+                1,
+                11,
+                40,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "DONE"}}),
+                doc("d1", "DONE"),
+            ),
+            rollback(2, 1, crash.clone()),
+        ],
+    );
+    assert!(
+        !crashed_with_row.conforms(),
+        "{}",
+        anabasis::conform::render(&crashed_with_row)
+    );
+    assert_eq!(crashed_with_row.rows.len(), 1);
+    assert_eq!(crashed_with_row.rows[0].steps, 1);
+    assert!(crashed_with_row.rows[0].leaves.is_none());
+    assert_eq!(crashed_with_row.outside.len(), 1);
+    assert_eq!(
+        crashed_with_row.outside[0].at.as_deref(),
+        Some("src/doc.ts:40:20")
+    );
+
+    // 2. Prisma failure (`P2002`) aborting a tx whose `COMMIT` resolved:
+    // an earlier unmapped write at line 40 is still outside the IR.
+    let mut failed_mapped = serde_json::from_str::<Value>(&traced_tx(
+        1,
+        1,
+        11,
+        13,
+        "create",
+        json!({"data": {}}),
+        Value::Null,
+    ))
+    .expect("JSON");
+    failed_mapped["error"] =
+        json!({"name": "PrismaClientKnownRequestError", "code": "P2002", "message": "unique"});
+    let aborted = conform_lines(
+        &base,
+        &[
+            traced_tx(
+                1,
+                1,
+                11,
+                40,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "DONE"}}),
+                doc("d1", "DONE"),
+            ),
+            failed_mapped.to_string(),
+            commit(1, 1),
+        ],
+    );
+    assert!(
+        !aborted.conforms(),
+        "{}",
+        anabasis::conform::render(&aborted)
+    );
+    assert_eq!(
+        aborted.outside.len(),
+        1,
+        "{}",
+        anabasis::conform::render(&aborted)
+    );
+    assert_eq!(aborted.outside[0].at.as_deref(), Some("src/doc.ts:40:20"));
+    assert_eq!(aborted.failed, ["trace line 1", "trace line 2"]);
+
+    // 3. The failing query itself is unmapped (`create` at line 41): still outside.
+    let mut failed_unmapped = serde_json::from_str::<Value>(&traced_tx(
+        1,
+        1,
+        11,
+        41,
+        "create",
+        json!({"data": {}}),
+        Value::Null,
+    ))
+    .expect("JSON");
+    failed_unmapped["error"] =
+        json!({"name": "PrismaClientKnownRequestError", "code": "P2002", "message": "unique"});
+    let failing_unmapped = conform_lines(
+        &base,
+        &[
+            traced_tx(
+                1,
+                1,
+                11,
+                12,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "OPEN"}}),
+                doc("d1", "VOID"),
+            ),
+            failed_unmapped.to_string(),
+            rollback(
+                1,
+                1,
+                Some(
+                    json!({"name": "PrismaClientKnownRequestError", "code": "P2002", "message": "unique"}),
+                ),
+            ),
+        ],
+    );
+    assert!(
+        !failing_unmapped.conforms(),
+        "{}",
+        anabasis::conform::render(&failing_unmapped)
+    );
+    assert_eq!(failing_unmapped.outside.len(), 1);
+    assert_eq!(
+        failing_unmapped.outside[0].at.as_deref(),
+        Some("src/doc.ts:41:20")
+    );
+
+    // 4. An unmapped read or untracked-field write inside a crashed tx stays ignored.
+    let ignored_only = conform_lines(
+        &base,
+        &[
+            traced_tx(
+                1,
+                1,
+                11,
+                12,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "OPEN"}}),
+                doc("d1", "VOID"),
+            ),
+            traced_tx(
+                1,
+                1,
+                11,
+                42,
+                "findUnique",
+                json!({"where": {"id": "d1"}}),
+                doc("d1", "VOID"),
+            ),
+            traced_tx(
+                1,
+                1,
+                11,
+                43,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"note": "x"}}),
+                doc("d1", "VOID"),
+            ),
+            rollback(1, 1, crash.clone()),
+        ],
+    );
+    assert!(
+        ignored_only.conforms(),
+        "{}",
+        anabasis::conform::render(&ignored_only)
+    );
+    assert_eq!(ignored_only.failed.len(), 3);
+    assert_eq!(ignored_only.ignored.len(), 2);
+
+    // 5. A mapped write inside a crashed tx that changed `status` when the IR
+    // statement sets nothing tracked has no step in the model -> still outside.
+    let touch_ir = ir(
+        &[],
+        vec![process(
+            "Doc.touch",
+            10,
+            vec![tx(
+                "read_committed",
+                11,
+                vec![
+                    json!({"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": "any",
+                            "on_no_match": "noop", "at": at(12)}),
+                ],
+            )],
+        )],
+    );
+    let no_step = conform_lines(
+        &touch_ir,
+        &[
+            traced_tx(
+                1,
+                1,
+                11,
+                12,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "DONE"}}),
+                doc("d1", "DONE"),
+            ),
+            rollback(1, 1, crash),
+        ],
+    );
+    assert!(
+        !no_step.conforms(),
+        "{}",
+        anabasis::conform::render(&no_step)
+    );
+    assert!(
+        no_step
+            .outside
+            .iter()
+            .any(|o| o.why.contains("has no step for it")),
+        "{}",
+        anabasis::conform::render(&no_step)
+    );
+}
+
+/// `Tracked::new` must not record unique lookup field values from failed or
+/// rolled-back transactions: a rolled-back write to `code` never committed, so
+/// a later lookup by the rolled-back value must not match the row, while a
+/// lookup by the last committed value still matches it.
+#[test]
+fn conform_does_not_track_unique_fields_from_rolled_back_transactions() {
+    let base = ir(
+        &[],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.close",
+                10,
+                vec![write(json!({"code": "code"}), json!("any"), "VOID", 12)],
+            ),
+            process(
+                "Doc.rename",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![write(by_id("id"), json!("any"), "OPEN", 22), create(23)],
+                )],
+            ),
+        ],
+    );
+    let create_d1 = traced(
+        1,
+        2,
+        "Doc",
+        "create",
+        json!({"data": {}}),
+        json!({"id": "d1", "status": "NEW", "code": "c-1"}),
+    );
+    let crash = Some(json!({
+        "name": "Crash",
+        "code": "57P01",
+        "message": "the run died here",
+    }));
+    let rolled_back_rename = traced_tx(
+        2,
+        1,
+        21,
+        22,
+        "update",
+        json!({"where": {"id": "d1"}, "data": {"status": "OPEN", "code": "c-2"}}),
+        json!({"id": "d1", "status": "OPEN", "code": "c-2"}),
+    );
+
+    // 1. After a `57P01` crash rolls back `code = "c-2"`, a later `updateMany`
+    // by `code = "c-2"` must NOT match `d1` (would be a false pass if tracked).
+    let stale_lookup = conform_lines(
+        &base,
+        &[
+            create_d1.clone(),
+            rolled_back_rename.clone(),
+            rollback(2, 1, crash.clone()),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-2"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(
+        !stale_lookup.conforms(),
+        "{}",
+        anabasis::conform::render(&stale_lookup)
+    );
+    assert!(
+        stale_lookup
+            .outside
+            .iter()
+            .any(|o| o.why.contains("never identified")),
+        "{}",
+        anabasis::conform::render(&stale_lookup)
+    );
+
+    // 2. After the same crash, a lookup by the committed `code = "c-1"` still
+    // matches `d1` and conforms.
+    let committed_lookup = conform_lines(
+        &base,
+        &[
+            create_d1.clone(),
+            rolled_back_rename.clone(),
+            rollback(2, 1, crash.clone()),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-1"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(
+        committed_lookup.conforms(),
+        "{}",
+        anabasis::conform::render(&committed_lookup)
+    );
+    assert_eq!(committed_lookup.rows.len(), 1);
+    assert_eq!(committed_lookup.rows[0].steps, 2);
+
+    // 3. Same when a `P2002` error aborts a transaction whose `COMMIT` resolved:
+    // `code = "c-2"` never committed.
+    let mut p2002 = serde_json::from_str::<Value>(&traced_tx(
+        2,
+        1,
+        21,
+        23,
+        "create",
+        json!({"data": {}}),
+        Value::Null,
+    ))
+    .expect("JSON");
+    p2002["error"] =
+        json!({"name": "PrismaClientKnownRequestError", "code": "P2002", "message": "unique"});
+    let aborted_stale = conform_lines(
+        &base,
+        &[
+            create_d1.clone(),
+            rolled_back_rename.clone(),
+            p2002.to_string(),
+            commit(2, 1),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-2"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(
+        !aborted_stale.conforms(),
+        "{}",
+        anabasis::conform::render(&aborted_stale)
+    );
+    assert!(
+        aborted_stale
+            .outside
+            .iter()
+            .any(|o| o.why.contains("never identified")),
+        "{}",
+        anabasis::conform::render(&aborted_stale)
+    );
+
+    // 4. A phantom row created only in a rolled-back transaction must not make
+    // a later lookup of a committed row by `code` inconclusive (`untold`).
+    let phantom = conform_lines(
+        &base,
+        &[
+            traced_tx(
+                2,
+                1,
+                21,
+                23,
+                "create",
+                json!({"data": {}}),
+                json!({"id": "d-ghost", "status": "NEW", "code": "c-ghost"}),
+            ),
+            rollback(2, 1, crash),
+            create_d1.clone(),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-1"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(
+        phantom.conforms(),
+        "{}",
+        anabasis::conform::render(&phantom)
+    );
+    assert_eq!(phantom.rows.len(), 1);
+    assert_eq!(phantom.rows[0].row, "d1");
+
+    // 5. Modeled rollback (code threw `ConflictException` after writing `code`):
+    // `code = "c-2"` never committed, so a later autocommit lookup by `c-2`
+    // must not match `d1`, while `c-1` still matches.
+    let modeled_ir = ir(
+        &[],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.close",
+                10,
+                vec![write(json!({"code": "code"}), json!("any"), "VOID", 12)],
+            ),
+            process(
+                "Doc.rename_and_abort",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![
+                        write(by_id("id"), json!("any"), "OPEN", 22),
+                        json!({"op": "throw", "at": at(24)}),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let app_err = Some(json!({
+        "name": "ConflictException",
+        "code": null,
+        "message": "abort",
+    }));
+    let modeled_stale = conform_lines(
+        &modeled_ir,
+        &[
+            create_d1.clone(),
+            rolled_back_rename.clone(),
+            rollback(2, 1, app_err.clone()),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-2"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(
+        !modeled_stale.conforms(),
+        "{}",
+        anabasis::conform::render(&modeled_stale)
+    );
+    assert!(
+        modeled_stale
+            .outside
+            .iter()
+            .any(|o| o.why.contains("never identified")),
+        "{}",
+        anabasis::conform::render(&modeled_stale)
+    );
+    let modeled_ok = conform_lines(
+        &modeled_ir,
+        &[
+            create_d1.clone(),
+            rolled_back_rename.clone(),
+            rollback(2, 1, app_err),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-1"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(
+        modeled_ok.conforms(),
+        "{}",
+        anabasis::conform::render(&modeled_ok)
+    );
+
+    // 6. Independent nested transactions: inner `tx 2` fails with `P2002` and
+    // rolls back `code = "c-inner"`, while outer `tx 1` commits `code = "c-outer"`.
+    // Outer `c-outer` is tracked; inner `c-inner` is not.
+    let nested_ir = ir(
+        &[],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.close",
+                10,
+                vec![write(json!({"code": "code"}), json!("any"), "VOID", 12)],
+            ),
+            process(
+                "Doc.outer",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![
+                        write(by_id("id"), json!("any"), "OPEN", 22),
+                        json!({"op": "if", "cond": "opaque", "at": at(24), "then": [
+                            tx(
+                                "read_committed",
+                                25,
+                                vec![
+                                    write(by_id("id"), json!("any"), "DONE", 26),
+                                    create(27),
+                                ],
+                            )
+                        ]}),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let mut inner_p2002 = serde_json::from_str::<Value>(&traced_tx(
+        2,
+        2,
+        25,
+        27,
+        "create",
+        json!({"data": {}}),
+        Value::Null,
+    ))
+    .expect("JSON");
+    inner_p2002["error"] =
+        json!({"name": "PrismaClientKnownRequestError", "code": "P2002", "message": "unique"});
+    let nested_ok = conform_lines(
+        &nested_ir,
+        &[
+            create_d1.clone(),
+            traced_tx(
+                2,
+                1,
+                21,
+                22,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "OPEN", "code": "c-outer"}}),
+                json!({"id": "d1", "status": "OPEN", "code": "c-outer"}),
+            ),
+            traced_tx(
+                2,
+                2,
+                25,
+                26,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "DONE", "code": "c-inner"}}),
+                json!({"id": "d1", "status": "DONE", "code": "c-inner"}),
+            ),
+            inner_p2002.to_string(),
+            rollback(
+                2,
+                2,
+                Some(
+                    json!({"name": "PrismaClientKnownRequestError", "code": "P2002", "message": "unique"}),
+                ),
+            ),
+            commit(2, 1),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-outer"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(
+        nested_ok.conforms(),
+        "{}",
+        anabasis::conform::render(&nested_ok)
+    );
+    assert_eq!(nested_ok.failed, ["trace line 3", "trace line 4"]);
+    // And looking up the rolled-back inner value `c-inner` must NOT match `d1`.
+    let nested_stale = conform_lines(
+        &nested_ir,
+        &[
+            create_d1.clone(),
+            traced_tx(
+                2,
+                1,
+                21,
+                22,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "OPEN", "code": "c-outer"}}),
+                json!({"id": "d1", "status": "OPEN", "code": "c-outer"}),
+            ),
+            traced_tx(
+                2,
+                2,
+                25,
+                26,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "DONE", "code": "c-inner"}}),
+                json!({"id": "d1", "status": "DONE", "code": "c-inner"}),
+            ),
+            inner_p2002.to_string(),
+            rollback(
+                2,
+                2,
+                Some(
+                    json!({"name": "PrismaClientKnownRequestError", "code": "P2002", "message": "unique"}),
+                ),
+            ),
+            commit(2, 1),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-inner"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(
+        !nested_stale.conforms(),
+        "{}",
+        anabasis::conform::render(&nested_stale)
+    );
+    assert!(
+        nested_stale
+            .outside
+            .iter()
+            .any(|o| o.why.contains("never identified")),
+        "{}",
+        anabasis::conform::render(&nested_stale)
+    );
+
+    // 7. Unclosed transaction (no `commit` or `rollback` event in trace):
+    // uncommitted `code = "c-2"` must NOT leak to outside lookups.
+    let unclosed = conform_lines(
+        &base,
+        &[
+            create_d1.clone(),
+            rolled_back_rename.clone(),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-2"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(
+        !unclosed.conforms(),
+        "{}",
+        anabasis::conform::render(&unclosed)
+    );
+    assert!(
+        unclosed
+            .outside
+            .iter()
+            .any(|o| o.why.contains("never identified")),
+        "{}",
+        anabasis::conform::render(&unclosed)
+    );
+
+    // 8. READ COMMITTED across concurrent tx: `tx 1` runs an unattributed
+    // `updateMany` (on another row) and reads `d1` (`code = "c-1"`), then a
+    // concurrent autocommit updates `d1` to `code = "c-2"`. `tx 1`'s later
+    // lookup by `c-2` must see the newer committed `c-2`, not stale `c-1`.
+    let rc_ir = ir(
+        &[],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.relabel",
+                30,
+                vec![write(by_id("id"), json!("any"), "OPEN", 31)],
+            ),
+            process(
+                "Doc.sweep",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![
+                        write(json!("*"), json!("any"), "OPEN", 22),
+                        read("d", "id", 23),
+                        write(json!({"code": "code"}), json!("any"), "VOID", 24),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let rc_ok = conform_lines(
+        &rc_ir,
+        &[
+            create_d1.clone(),
+            traced_tx(
+                2,
+                1,
+                21,
+                22,
+                "updateMany",
+                json!({"where": {"status": "DONE"}, "data": {"status": "OPEN", "note": "x"}}),
+                json!({"count": 1}),
+            ),
+            traced_tx(
+                2,
+                1,
+                21,
+                23,
+                "findUniqueOrThrow",
+                json!({"where": {"id": "d1"}}),
+                json!({"id": "d1", "status": "NEW", "code": "c-1"}),
+            ),
+            traced(
+                3,
+                31,
+                "Doc",
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "OPEN", "code": "c-2"}}),
+                json!({"id": "d1", "status": "OPEN", "code": "c-2"}),
+            ),
+            traced_tx(
+                2,
+                1,
+                21,
+                24,
+                "updateMany",
+                json!({"where": {"code": "c-2"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+            commit(2, 1),
+        ],
+    );
+    assert!(rc_ok.conforms(), "{}", anabasis::conform::render(&rc_ok));
+
+    // 9. Nested write on another model inside a modeled-rollback tx followed
+    // by a read of `d1` inside the same tx: read-your-own-write `c-2` must not
+    // leak after rollback.
+    let nested_model_ir = ir(
+        &[],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.close",
+                10,
+                vec![write(json!({"code": "code"}), json!("any"), "VOID", 12)],
+            ),
+            process(
+                "Doc.via_folder",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![
+                        json!({"op": "havoc", "entity": "Doc", "at": at(22)}),
+                        read("d", "id", 23),
+                        json!({"op": "throw", "at": at(24)}),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let folder_nested = json!({
+        "anabasis": 1, "ev": "query", "run": 2, "tx": 1, "model": "Folder", "op": "update",
+        "args": {"where": {"id": "f1"}, "data": {"docs": {"update": {"where": {"id": "d1"}, "data": {"code": "c-2"}}}}},
+        "result": {"id": "f1"},
+        "site": [format!("{TRACE_ROOT}/src/doc.ts:22:20")],
+        "txSite": [format!("{TRACE_ROOT}/src/doc.ts:21:20")]
+    })
+    .to_string();
+    let nested_rollback = conform_lines(
+        &nested_model_ir,
+        &[
+            create_d1.clone(),
+            folder_nested,
+            traced_tx(
+                2,
+                1,
+                21,
+                23,
+                "findUniqueOrThrow",
+                json!({"where": {"id": "d1"}}),
+                json!({"id": "d1", "status": "NEW", "code": "c-2"}),
+            ),
+            rollback(
+                2,
+                1,
+                Some(json!({"name": "ConflictException", "code": null, "message": "abort"})),
+            ),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-2"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(
+        !nested_rollback.conforms(),
+        "{}",
+        anabasis::conform::render(&nested_rollback)
+    );
+    assert!(
+        nested_rollback
+            .outside
+            .iter()
+            .any(|o| o.why.contains("never identified")),
+        "{}",
+        anabasis::conform::render(&nested_rollback)
+    );
+
+    // 10. Dirty committing transaction that locks `d1` via `updateMany` by id
+    // and then reads `d1` (revealing `code = "c-1"`): after `Commit`, `c-1` is
+    // still tracked for later lookups.
+    let lock_read_ir = ir(
+        &[],
+        vec![
+            process(
+                "Doc.open_and_read",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![
+                        write(by_id("id"), json!("any"), "OPEN", 22),
+                        read("d", "id", 23),
+                    ],
+                )],
+            ),
+            process(
+                "Doc.close",
+                10,
+                vec![write(json!({"code": "code"}), json!("any"), "VOID", 12)],
+            ),
+        ],
+    );
+    let lock_read_ok = conform_lines(
+        &lock_read_ir,
+        &[
+            traced_tx(
+                1,
+                1,
+                21,
+                22,
+                "updateMany",
+                json!({"where": {"id": "d1"}, "data": {"status": "OPEN"}}),
+                json!({"count": 1}),
+            ),
+            traced_tx(
+                1,
+                1,
+                21,
+                23,
+                "findUniqueOrThrow",
+                json!({"where": {"id": "d1"}}),
+                json!({"id": "d1", "status": "OPEN", "code": "c-1"}),
+            ),
+            commit(1, 1),
+            traced(
+                2,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-1"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(
+        lock_read_ok.conforms(),
+        "{}",
+        anabasis::conform::render(&lock_read_ok)
+    );
+    assert_eq!(lock_read_ok.rows[0].steps, 3);
+
+    // 11. Modeled-rollback phantom `create`, concurrent uncommitted `create`,
+    // and first-touch `update` inside a tx must not cause false `untold` on
+    // lookups of other committed rows.
+    let tx_create_ir = ir(
+        &[],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.close",
+                10,
+                vec![write(json!({"code": "code"}), json!("any"), "VOID", 12)],
+            ),
+            process(
+                "Doc.tx_make",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![
+                        create(22),
+                        json!({"op": "if", "cond": "opaque", "at": at(23),
+                               "then": [{"op": "throw", "at": at(24)}]}),
+                    ],
+                )],
+            ),
+            process(
+                "Doc.tx_open",
+                30,
+                vec![tx(
+                    "read_committed",
+                    31,
+                    vec![write(by_id("id"), json!("any"), "OPEN", 32)],
+                )],
+            ),
+        ],
+    );
+    let modeled_phantom = conform_lines(
+        &tx_create_ir,
+        &[
+            traced_tx(
+                2,
+                1,
+                21,
+                22,
+                "create",
+                json!({"data": {}}),
+                json!({"id": "d-ghost", "status": "NEW", "code": "c-ghost"}),
+            ),
+            rollback(
+                2,
+                1,
+                Some(json!({"name": "ConflictException", "code": null, "message": "abort"})),
+            ),
+            create_d1.clone(),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-1"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(
+        modeled_phantom.conforms(),
+        "{}",
+        anabasis::conform::render(&modeled_phantom)
+    );
+
+    let concurrent_create = conform_lines(
+        &tx_create_ir,
+        &[
+            traced_tx(
+                1,
+                1,
+                21,
+                22,
+                "create",
+                json!({"data": {}}),
+                json!({"id": "d1", "status": "NEW", "code": "c-1"}),
+            ),
+            traced(
+                2,
+                2,
+                "Doc",
+                "create",
+                json!({"data": {}}),
+                json!({"id": "d2", "status": "NEW", "code": "c-2"}),
+            ),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-2"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+            commit(1, 1),
+            traced(
+                4,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-1"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(
+        concurrent_create.conforms(),
+        "{}",
+        anabasis::conform::render(&concurrent_create)
+    );
+
+    let first_touch_update = conform_lines(
+        &tx_create_ir,
+        &[
+            traced_tx(
+                1,
+                1,
+                31,
+                32,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "OPEN"}}),
+                json!({"id": "d1", "status": "OPEN", "code": "c-1"}),
+            ),
+            traced(
+                2,
+                2,
+                "Doc",
+                "create",
+                json!({"data": {}}),
+                json!({"id": "d2", "status": "NEW", "code": "c-2"}),
+            ),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-2"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+            commit(1, 1),
+        ],
+    );
+    assert!(
+        first_touch_update.conforms(),
+        "{}",
+        anabasis::conform::render(&first_touch_update)
+    );
+
+    // 12. Same-model `upsert` on `d2` with nested write mutating `d1.code`
+    // inside a modeled-rollback tx followed by `findUnique(d1)`: `c-2` must
+    // not leak globally after rollback.
+    let upsert_nested_ir = ir(
+        &[],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.close",
+                10,
+                vec![write(json!({"code": "code"}), json!("any"), "VOID", 12)],
+            ),
+            process(
+                "Doc.upsert_nested",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![
+                        json!({"op": "havoc", "entity": "Doc", "at": at(22)}),
+                        read("d", "id", 23),
+                        json!({"op": "throw", "at": at(24)}),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let upsert_nested = conform_lines(
+        &upsert_nested_ir,
+        &[
+            create_d1.clone(),
+            traced(
+                4,
+                2,
+                "Doc",
+                "create",
+                json!({"data": {}}),
+                json!({"id": "d2", "status": "NEW", "code": "c-other"}),
+            ),
+            traced_tx(
+                2,
+                1,
+                21,
+                22,
+                "upsert",
+                json!({
+                    "where": {"id": "d2"},
+                    "create": {"id": "d2", "status": "NEW"},
+                    "update": {"children": {"update": {"where": {"id": "d1"}, "data": {"code": "c-2"}}}}
+                }),
+                json!({"id": "d2", "status": "NEW"}),
+            ),
+            traced_tx(
+                2,
+                1,
+                21,
+                23,
+                "findUniqueOrThrow",
+                json!({"where": {"id": "d1"}}),
+                json!({"id": "d1", "status": "NEW", "code": "c-2"}),
+            ),
+            rollback(
+                2,
+                1,
+                Some(json!({"name": "ConflictException", "code": null, "message": "abort"})),
+            ),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-2"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(
+        !upsert_nested.conforms(),
+        "{}",
+        anabasis::conform::render(&upsert_nested)
+    );
+    assert!(
+        upsert_nested
+            .outside
+            .iter()
+            .any(|o| o.why.contains("never identified")),
+        "{}",
+        anabasis::conform::render(&upsert_nested)
+    );
+
+    // 13. `deleteMany` then `create` of the same `id` inside a modeled-rollback
+    // tx must not erase the committed `code = "c-1"` globally: a later
+    // `updateMany` by `c-1` is still attributed to `d1` (4 steps, never
+    // silently dropped or reported as `"never identified"`).
+    let del_create_ir = ir(
+        &[],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.close",
+                10,
+                vec![write(json!({"code": "code"}), json!("any"), "VOID", 12)],
+            ),
+            process(
+                "Doc.replace",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![
+                        json!({"op": "havoc", "entity": "Doc", "at": at(22)}),
+                        create(23),
+                        json!({"op": "throw", "at": at(24)}),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let del_create_miss = conform_lines(
+        &del_create_ir,
+        &[
+            create_d1.clone(),
+            traced_tx(
+                2,
+                1,
+                21,
+                22,
+                "deleteMany",
+                json!({"where": {"status": "NEW"}}),
+                json!({"count": 1}),
+            ),
+            traced_tx(
+                2,
+                1,
+                21,
+                23,
+                "create",
+                json!({"data": {"id": "d1", "code": "c-2"}}),
+                json!({"id": "d1", "status": "NEW", "code": "c-2"}),
+            ),
+            rollback(
+                2,
+                1,
+                Some(json!({"name": "ConflictException", "code": null, "message": "abort"})),
+            ),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-1", "status": "OPEN"}, "data": {"status": "VOID"}}),
+                json!({"count": 0}),
+            ),
+        ],
+    );
+    assert!(
+        del_create_miss.conforms(),
+        "{}",
+        anabasis::conform::render(&del_create_miss)
+    );
+    assert_eq!(
+        del_create_miss.rows[0].steps,
+        4,
+        "{}",
+        anabasis::conform::render(&del_create_miss)
+    );
+    let del_create_hit = conform_lines(
+        &del_create_ir,
+        &[
+            create_d1.clone(),
+            traced_tx(
+                2,
+                1,
+                21,
+                22,
+                "deleteMany",
+                json!({"where": {"status": "NEW"}}),
+                json!({"count": 1}),
+            ),
+            traced_tx(
+                2,
+                1,
+                21,
+                23,
+                "create",
+                json!({"data": {"id": "d1", "code": "c-2"}}),
+                json!({"id": "d1", "status": "NEW", "code": "c-2"}),
+            ),
+            rollback(
+                2,
+                1,
+                Some(json!({"name": "ConflictException", "code": null, "message": "abort"})),
+            ),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-1"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(
+        del_create_hit.outside.is_empty(),
+        "{}",
+        anabasis::conform::render(&del_create_hit)
+    );
+    assert_eq!(del_create_hit.rows[0].steps, 4);
+
+    // 14. Unattributed `updateMany` touching only `status` inside a committed
+    // tx followed by `findUniqueOrThrow(d1)` revealing `code = "c-1"`: `c-1`
+    // stays known after commit (no false `untold`).
+    let unattr_read_ir = ir(
+        &[],
+        vec![
+            process(
+                "Doc.sweep_and_read",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![
+                        write(json!("*"), json!("any"), "OPEN", 22),
+                        read("d", "id", 23),
+                    ],
+                )],
+            ),
+            process(
+                "Doc.close",
+                10,
+                vec![write(json!({"code": "code"}), json!("any"), "VOID", 12)],
+            ),
+        ],
+    );
+    let unattr_read = conform_lines(
+        &unattr_read_ir,
+        &[
+            traced_tx(
+                1,
+                1,
+                21,
+                22,
+                "updateMany",
+                json!({"where": {"status": "NEW"}, "data": {"status": "OPEN"}}),
+                json!({"count": 1}),
+            ),
+            traced_tx(
+                1,
+                1,
+                21,
+                23,
+                "findUniqueOrThrow",
+                json!({"where": {"id": "d1"}}),
+                json!({"id": "d1", "status": "OPEN", "code": "c-1"}),
+            ),
+            commit(1, 1),
+            traced(
+                2,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-1"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+        ],
+    );
+    assert!(
+        unattr_read.conforms(),
+        "{}",
+        anabasis::conform::render(&unattr_read)
+    );
+
+    // 15. A concurrent unattributed write committing in `tx 2` must not
+    // override `tx 1`'s own locked write to `d1.code = "c-2"`.
+    let locked_vs_unattr_ir = ir(
+        &[],
+        vec![
+            process("Doc.make", 1, vec![create(2)]),
+            process(
+                "Doc.bulk",
+                30,
+                vec![tx(
+                    "read_committed",
+                    31,
+                    vec![write(json!("*"), json!("any"), "OPEN", 32)],
+                )],
+            ),
+            process(
+                "Doc.rename_and_close",
+                20,
+                vec![tx(
+                    "read_committed",
+                    21,
+                    vec![
+                        write(by_id("id"), json!("any"), "OPEN", 22),
+                        write(json!({"code": "code"}), json!("any"), "VOID", 23),
+                    ],
+                )],
+            ),
+        ],
+    );
+    let locked_vs_unattr = conform_lines(
+        &locked_vs_unattr_ir,
+        &[
+            create_d1,
+            traced_tx(
+                2,
+                2,
+                31,
+                32,
+                "updateMany",
+                json!({"where": {"status": "DONE"}, "data": {"status": "OPEN", "code": "c-9"}}),
+                json!({"count": 1}),
+            ),
+            traced_tx(
+                3,
+                1,
+                21,
+                22,
+                "update",
+                json!({"where": {"id": "d1"}, "data": {"status": "OPEN", "code": "c-2"}}),
+                json!({"id": "d1", "status": "OPEN", "code": "c-2"}),
+            ),
+            commit(2, 2),
+            traced_tx(
+                3,
+                1,
+                21,
+                23,
+                "updateMany",
+                json!({"where": {"code": "c-2"}, "data": {"status": "VOID"}}),
+                json!({"count": 1}),
+            ),
+            commit(3, 1),
+        ],
+    );
+    assert!(
+        locked_vs_unattr.conforms(),
+        "{}",
+        anabasis::conform::render(&locked_vs_unattr)
+    );
 }
 
 // Several rows per entity, foreign keys and symmetry (#39, #23). Entities:

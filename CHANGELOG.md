@@ -7,6 +7,20 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Trace conformance on rolled-back transactions (#89)
+
+**Fixed**
+
+- `anabasis conform` no longer skips `failed` events when reporting unmapped or
+  no-step queries (`outside`), so a query inside a transaction rolled back by
+  an unmodeled failure (Prisma error or forced crash `57P01`) that matches no
+  IR statement or slice step is still reported as outside the IR while
+  remaining excluded from projected steps and commit pauses.
+- `Tracked::new` and `observe::rows` now skip `failed` events and isolate
+  uncommitted transaction writes (flushing on `Commit` and discarding on
+  `Rollback` or unclosed transactions), preventing rolled-back writes to unique
+  lookup fields from polluting row attribution across transactions.
+
 ### Soundness for delegates in object properties and transaction-escaping closures (#73)
 
 **Fixed**
