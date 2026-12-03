@@ -945,11 +945,12 @@ pub(crate) fn check_since_of(
     let mut notes = Vec::new();
     if !opts.scope.is_empty() {
         for e in &ir.entities {
-            if !e.set_later.is_empty() && opts.scope.leaves_out_a_writer_of(ir, &e.name) {
+            let dropped = opts.scope.dropped_set_later(ir, e);
+            if !dropped.is_empty() {
                 notes.push(format!(
                     "the scope leaves out entry points that write {}: lookups by {} may find a row before any write in scope set it",
                     e.name,
-                    e.set_later.join(", ")
+                    dropped.join(", ")
                 ));
             }
         }

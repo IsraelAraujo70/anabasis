@@ -7,6 +7,28 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Declared scope: keep `set_later` fields whose setters remain reachable in scope (#107)
+
+**Changed**
+
+- Under a declared `[scope]` where an excluded entry point writes an entity,
+  `anabasis check` now keeps each `set_later` field `f` when no excluded entry
+  point can set `f` (via `write` `sets` or `havoc`) and some admitted
+  unique-row `write` sets `f` along a proven-reachable zero-`set_later`-dependency
+  path within the in-scope status graph (`crates/anabasis/src/check/scope.rs`,
+  `docs/model.md`).
+- Fields whose setters are out of scope, circular (self or mutual), dependent
+  on a `set_later` lookup, dependent on an excluded status/field writer, or
+  guarded by unverified control flow (`delivery`, `callback`, `related`,
+  `match`, `cmp`/`outcome`, rolled-back/locked/`serializable` multi-step
+  transactions, multi-bind `if`, bulk `Row::All` writes, or throwing
+  unique-keyed child creates) are conservatively dropped, and the report note
+  names only the dropped fields.
+
+**Formats**
+
+- No IR (v17), check report (v10), mutate report (v1), SARIF, or baseline format version changed.
+
 ### Trace conformance on rolled-back transactions (#89)
 
 **Fixed**

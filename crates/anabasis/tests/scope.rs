@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anabasis::check::{
-    self, Checker, Options, Pattern, Promise, Report, Scope, TriggerKind, Verdict,
+    self, Checker, Finding, Options, Pattern, Promise, Report, Scope, TriggerKind, Verdict,
 };
 use anabasis::ir::Ir;
 use common::{BIN, TempDir};
@@ -727,4 +727,1325 @@ fn a_lookup_whose_setters_are_out_of_scope_still_runs() {
             report.notes
         );
     }
+}
+
+/// Builds a `Doc` IR with `set_later` fields and custom processes.
+fn set_later_doc(states: &[&str], default: &str, set_later: &[&str], processes: Value) -> Ir {
+    let states: Vec<Value> = states
+        .iter()
+        .enumerate()
+        .map(|(i, s)| json!({"name": s, "at": format!("prisma/schema.prisma:{}:3", i + 2)}))
+        .collect();
+    let value = json!({
+        "ir": 17,
+        "entities": [{
+            "name": "Doc",
+            "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:1:3"},
+            "default": default,
+            "terminal": ["DONE"],
+            "generated": ["id"],
+            "set_later": set_later,
+            "states": states,
+        }],
+        "processes": processes,
+        "transition_tables": [],
+        "uncovered": [],
+    });
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+}
+
+fn exclude_method(method: &str) -> Scope {
+    Scope {
+        include: vec![],
+        exclude: vec![Pattern::Method(method.into())],
+    }
+}
+
+/// Under a declared scope, an out-of-scope status writer that does not touch
+/// `ref` no longer strips `ref` from `set_later` when an in-scope write sets
+/// `ref` cleanly without needing any `set_later` field (#107).
+#[test]
+fn set_later_is_kept_when_an_in_scope_setter_needs_no_set_later_field() {
+    let base_processes = |submit_body: Value| {
+        json!([
+            {"id": "DocsController.create", "trigger": {"kind": "http", "route": "POST /docs"},
+             "at": at(1), "body": [
+                {"op": "create", "entity": "Doc", "status": {"default": true}, "at": at(2)}
+             ]},
+            {"id": "DocsController.submit", "trigger": {"kind": "http", "route": "POST /docs/:id/submit"},
+             "at": at(10), "body": submit_body},
+            {"id": "HookController.settle", "trigger": {"kind": "http", "route": "POST /hook"},
+             "at": at(20), "body": [
+                {"op": "write", "entity": "Doc", "row": {"ref": "event.ref"},
+                 "where": {"in": ["NEW", "OPEN"]}, "to": "DONE", "on_no_match": "noop", "at": at(21)}
+             ]},
+            {"id": "AdminController.overrideStatus", "trigger": {"kind": "http", "route": "PATCH /admin/docs/:id"},
+             "at": at(30), "body": [
+                {"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": "any",
+                 "to": "OPEN", "on_no_match": "noop", "at": at(31)}
+             ]},
+        ])
+    };
+    let claim = json!({"op": "write", "entity": "Doc", "row": {"id": "id"},
+                       "where": {"in": ["NEW"]}, "to": "OPEN", "on_no_match": "throw", "at": at(11)});
+    let set_ref = json!({"op": "write", "entity": "Doc", "row": {"id": "id"},
+                         "where": "any", "to": "OPEN", "sets": ["ref"],
+                         "on_no_match": "noop", "at": at(12)});
+
+    // Plain setter, inside a transaction, on a clean branch of an if, and
+    // inside a loop: each sets `ref` on a reachable zero-dependency path.
+    let shapes = [
+        ("direct", json!([claim, set_ref])),
+        (
+            "transaction",
+            json!([{
+                "op": "transaction", "isolation": "read_committed", "at": at(10),
+                "body": [claim, set_ref]
+            }]),
+        ),
+        (
+            "clean_else_branch",
+            json!([
+                claim,
+                {"op": "if", "cond": "opaque", "at": at(12),
+                 "then": [
+                    {"op": "read", "entity": "Doc", "row": {"ref": "body.ref"},
+                     "where": "any", "bind": "d", "on_no_match": "throw", "at": at(13)}
+                 ],
+                 "else": [set_ref]}
+            ]),
+        ),
+        (
+            "case_21_claim_and_if_not_matched_throw",
+            json!([
+                {"op": "write", "entity": "Doc", "row": {"id": "id"},
+                 "where": {"in": ["NEW"]}, "to": "OPEN", "on_no_match": "noop",
+                 "bind": "claimed", "at": at(11)},
+                {"op": "if", "cond": {"not": {"matched": "claimed"}}, "at": at(12),
+                 "then": [{"op": "throw", "at": at(13)}]},
+                set_ref
+            ]),
+        ),
+        (
+            "clean_leave_block",
+            json!([
+                claim,
+                {"op": "block", "label": 1, "at": at(12), "body": [
+                    {"op": "if", "cond": "opaque", "at": at(13),
+                     "then": [{"op": "leave", "label": 1, "at": at(14)}]},
+                    {"op": "read", "entity": "Doc", "row": {"ref": "body.ref"},
+                     "where": "any", "bind": "d", "on_no_match": "throw", "at": at(15)}
+                ]},
+                set_ref
+            ]),
+        ),
+    ];
+
+    let scope = exclude_method("AdminController.overrideStatus");
+    for (label, body) in shapes {
+        let ir = set_later_doc(
+            &["NEW", "OPEN", "DONE"],
+            "NEW",
+            &["ref"],
+            base_processes(body),
+        );
+        // Unscoped: admin overrides DONE -> OPEN.
+        assert_eq!(
+            run(&ir, Scope::default()).verdict(Promise::TerminalIsFinal),
+            Verdict::Violated,
+            "{label}: unscoped should fail on admin"
+        );
+        // Scoped: admin is out of scope, `ref` stays `set_later`, so `settle`
+        // cannot overtake `submit`'s late write and TerminalIsFinal holds.
+        let report = run(&ir, scope.clone());
+        assert_eq!(
+            report.verdict(Promise::TerminalIsFinal),
+            Verdict::Holds,
+            "{label}: {}",
+            check::report::render(&report)
+        );
+        assert!(
+            !report.notes.iter().any(|n| n.contains("lookups by ref")),
+            "{label}: unexpected note {:?}",
+            report.notes
+        );
+        let slices = check::slices_with(
+            &ir,
+            check::DEFAULT_INSTANCES,
+            check::DEFAULT_VALUES,
+            check::DEFAULT_ROWS,
+            check::DEFAULT_SYMMETRY,
+            &scope,
+        );
+        assert_eq!(slices[0].entity().set_later, vec!["ref"], "{label}");
+    }
+}
+
+/// Even when an in-scope write sets `ref` cleanly, if an out-of-scope process
+/// can also set `ref` (via `write` `sets` or `havoc`), `ref` must be dropped:
+/// the out-of-scope setter could populate `ref` in a state where the in-scope
+/// setter cannot run, and keeping `ref` would hide the bug.
+#[test]
+fn set_later_is_dropped_when_an_out_of_scope_entry_point_can_set_it() {
+    let make_ir = |excluded_body: Value| {
+        set_later_doc(
+            &["NEW", "OPEN", "DONE"],
+            "NEW",
+            &["ref"],
+            json!([
+                {"id": "DocsController.create", "trigger": {"kind": "http", "route": "POST /docs"},
+                 "at": at(1), "body": [
+                    {"op": "create", "entity": "Doc", "status": {"default": true}, "at": at(2)}
+                 ]},
+                {"id": "DocsController.close", "trigger": {"kind": "http", "route": "POST /docs/:id/close"},
+                 "at": at(3), "body": [
+                    {"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": {"in": ["NEW"]},
+                     "to": "DONE", "on_no_match": "noop", "at": at(4)}
+                 ]},
+                // Grounded in-scope setter, but transitions NEW -> OPEN so `close`
+                // cannot follow it.
+                {"id": "DocsController.sendV2", "trigger": {"kind": "http", "route": "POST /docs/:id/send-v2"},
+                 "at": at(5), "body": [
+                    {"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": {"in": ["NEW"]},
+                     "to": "OPEN", "sets": ["ref"], "on_no_match": "noop", "at": at(6)}
+                 ]},
+                {"id": "LegacyController.sendV1", "trigger": {"kind": "http", "route": "POST /legacy/send"},
+                 "at": at(7), "body": excluded_body},
+                {"id": "HookController.reopen", "trigger": {"kind": "http", "route": "POST /hook"},
+                 "at": at(9), "body": [
+                    {"op": "write", "entity": "Doc", "row": {"ref": "body.ref"},
+                     "where": {"in": ["DONE"]}, "to": "OPEN", "on_no_match": "noop", "at": at(10)}
+                 ]},
+            ]),
+        )
+    };
+    let scope = exclude_method("LegacyController.sendV1");
+
+    for (label, body) in [
+        (
+            "out_of_scope_write_sets_ref",
+            json!([{"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": {"in": ["NEW"]},
+                    "sets": ["ref"], "on_no_match": "noop", "at": at(8)}]),
+        ),
+        (
+            "out_of_scope_full_havoc",
+            json!([{"op": "havoc", "entity": "Doc", "at": at(8)}]),
+        ),
+        (
+            "out_of_scope_summary_touching_ref",
+            json!([{"op": "havoc", "entity": "Doc", "fields": ["ref"], "at": at(8)}]),
+        ),
+    ] {
+        let ir = make_ir(body);
+        let report = run(&ir, scope.clone());
+        assert_eq!(
+            report.verdict(Promise::TerminalIsFinal),
+            Verdict::Violated,
+            "{label}: {}",
+            check::report::render(&report)
+        );
+        assert!(
+            report.notes.iter().any(|n| n.contains("lookups by ref")),
+            "{label}: {:?}",
+            report.notes
+        );
+    }
+
+    // Contrast: an out-of-scope write summary touching only an unrelated field
+    // cannot set `ref`, so `ref` stays `set_later`.
+    let ir_unrelated = make_ir(json!([
+        {"op": "havoc", "entity": "Doc", "fields": ["notes"], "at": at(8)}
+    ]));
+    let slices = check::slices_with(
+        &ir_unrelated,
+        check::DEFAULT_INSTANCES,
+        check::DEFAULT_VALUES,
+        check::DEFAULT_ROWS,
+        check::DEFAULT_SYMMETRY,
+        &scope,
+    );
+    assert_eq!(slices[0].entity().set_later, vec!["ref"]);
+}
+
+/// Direct self-circular (`ref` needs `ref`) and mutually-circular (`a` needs
+/// `b`, `b` needs `a`) setters in scope cannot bootstrap `set_later`: the
+/// fields must be dropped even when the excluded writer does not set them.
+#[test]
+fn set_later_is_dropped_for_self_circular_and_mutually_circular_setters() {
+    let scope = exclude_method("AdminController.overrideStatus");
+    let admin = json!({
+        "id": "AdminController.overrideStatus",
+        "trigger": {"kind": "http", "route": "PATCH /admin/docs/:id"},
+        "at": at(30),
+        "body": [
+            {"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": "any",
+             "to": "OPEN", "on_no_match": "noop", "at": at(31)}
+        ]
+    });
+    let create = json!({
+        "id": "DocsController.create",
+        "trigger": {"kind": "http", "route": "POST /docs"},
+        "at": at(1),
+        "body": [{"op": "create", "entity": "Doc", "status": {"default": true}, "at": at(2)}]
+    });
+    let close = json!({
+        "id": "DocsController.close",
+        "trigger": {"kind": "http", "route": "POST /docs/:id/close"},
+        "at": at(3),
+        "body": [
+            {"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": {"in": ["OPEN"]},
+             "to": "DONE", "on_no_match": "noop", "at": at(4)}
+        ]
+    });
+
+    // Self-circular: `rotate` sets `ref` by looking up `ref`.
+    let self_ir = set_later_doc(
+        &["OPEN", "DONE"],
+        "OPEN",
+        &["ref"],
+        json!([
+            create,
+            close,
+            admin,
+            {"id": "HookController.rotate", "trigger": {"kind": "http", "route": "POST /hook"},
+             "at": at(10), "body": [
+                {"op": "write", "entity": "Doc", "row": {"ref": "body.ref"},
+                 "where": "any", "to": "OPEN", "sets": ["ref"], "on_no_match": "noop", "at": at(11)}
+             ]}
+        ]),
+    );
+    let self_report = run(&self_ir, scope.clone());
+    assert_eq!(
+        self_report.verdict(Promise::TerminalIsFinal),
+        Verdict::Violated,
+        "{}",
+        check::report::render(&self_report)
+    );
+    assert!(
+        self_report
+            .notes
+            .iter()
+            .any(|n| n.contains("lookups by ref")),
+        "{:?}",
+        self_report.notes
+    );
+
+    // Mutually-circular: `setA` needs `b`, `setB` needs `a`.
+    let mutual_ir = set_later_doc(
+        &["OPEN", "DONE"],
+        "OPEN",
+        &["a", "b"],
+        json!([
+            create,
+            close,
+            admin,
+            {"id": "HookController.setA", "trigger": {"kind": "http", "route": "POST /hook/a"},
+             "at": at(10), "body": [
+                {"op": "write", "entity": "Doc", "row": {"b": "body.b"},
+                 "where": "any", "sets": ["a"], "on_no_match": "noop", "at": at(11)}
+             ]},
+            {"id": "HookController.setB", "trigger": {"kind": "http", "route": "POST /hook/b"},
+             "at": at(12), "body": [
+                {"op": "write", "entity": "Doc", "row": {"a": "body.a"},
+                 "where": "any", "to": "OPEN", "sets": ["b"], "on_no_match": "noop", "at": at(13)}
+             ]}
+        ]),
+    );
+    let mutual_report = run(&mutual_ir, scope);
+    assert_eq!(
+        mutual_report.verdict(Promise::TerminalIsFinal),
+        Verdict::Violated,
+        "{}",
+        check::report::render(&mutual_report)
+    );
+    assert!(
+        mutual_report
+            .notes
+            .iter()
+            .any(|n| n.contains("lookups by a, b")),
+        "{:?}",
+        mutual_report.notes
+    );
+}
+
+/// When the only in-scope setter runs after a lookup/lock/branch needing a
+/// `set_later` field, resolves its row through a `set_later` read, depends on
+/// another `set_later` field (even one that has a grounded setter), or sits on
+/// an unreachable path, the field is dropped from `set_later`.
+#[test]
+fn set_later_is_dropped_when_in_scope_setter_depends_on_a_set_later_lookup() {
+    let scope = exclude_method("AdminController.overrideStatus");
+    let make_ir = |set_later: &[&str], extra_processes: Vec<Value>, setter_body: Value| {
+        let mut procs = vec![
+            json!({"id": "DocsController.create", "trigger": {"kind": "http", "route": "POST /docs"},
+            "at": at(1), "body": [
+               {"op": "create", "entity": "Doc", "status": {"default": true}, "at": at(2)}
+            ]}),
+            json!({"id": "DocsController.close", "trigger": {"kind": "http", "route": "POST /docs/:id/close"},
+            "at": at(3), "body": [
+               {"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": {"in": ["OPEN"]},
+                "to": "DONE", "on_no_match": "noop", "at": at(4)}
+            ]}),
+            json!({"id": "AdminController.overrideStatus", "trigger": {"kind": "http", "route": "PATCH /admin/docs/:id"},
+            "at": at(5), "body": [
+               {"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": "any",
+                "to": "OPEN", "on_no_match": "noop", "at": at(6)}
+            ]}),
+            json!({"id": "DocsController.setter", "trigger": {"kind": "http", "route": "POST /docs/:id/set"},
+                   "at": at(10), "body": setter_body}),
+            json!({"id": "HookController.reopen", "trigger": {"kind": "http", "route": "POST /hook"},
+            "at": at(20), "body": [
+               {"op": "write", "entity": "Doc", "row": {"ref": "body.ref"},
+                "where": {"in": ["DONE"]}, "to": "OPEN", "on_no_match": "noop", "at": at(21)}
+            ]}),
+        ];
+        procs.extend(extra_processes);
+        set_later_doc(&["OPEN", "DONE"], "OPEN", set_later, Value::Array(procs))
+    };
+
+    let write_by_id = json!({
+        "op": "write", "entity": "Doc", "row": {"id": "id"}, "where": "any",
+        "sets": ["ref"], "on_no_match": "noop", "at": at(15)
+    });
+
+    let cases: Vec<(&str, &[&str], Vec<Value>, Value)> = vec![
+        (
+            "after_throwing_read_by_ref",
+            &["ref"],
+            vec![],
+            json!([
+                {"op": "read", "entity": "Doc", "row": {"ref": "body.ref"}, "where": "any",
+                 "bind": "d", "on_no_match": "throw", "at": at(11)},
+                write_by_id
+            ]),
+        ),
+        (
+            "row_through_read_bind_by_ref",
+            &["ref"],
+            vec![],
+            json!([
+                {"op": "read", "entity": "Doc", "row": {"ref": "body.ref"}, "where": "any",
+                 "bind": "d", "on_no_match": "noop", "at": at(11)},
+                {"op": "write", "entity": "Doc", "row": {"id": "d.id"}, "where": "any",
+                 "sets": ["ref"], "on_no_match": "noop", "at": at(12)}
+            ]),
+        ),
+        (
+            "guarded_by_tainted_bind_from_branch",
+            &["ref"],
+            vec![],
+            json!([
+                {"op": "if", "cond": "opaque", "at": at(11), "then": [
+                    {"op": "read", "entity": "Doc", "row": {"ref": "body.ref"}, "where": "any",
+                     "bind": "d", "on_no_match": "noop", "at": at(12)}
+                ]},
+                {"op": "if", "cond": {"matched": "d"}, "at": at(13), "then": [write_by_id]}
+            ]),
+        ),
+        (
+            "after_row_lock_by_ref_in_tx",
+            &["ref"],
+            vec![],
+            json!([{
+                "op": "transaction", "isolation": "read_committed", "at": at(11), "body": [
+                    {"op": "lock", "kind": "row", "entity": "Doc", "row": {"ref": "body.ref"},
+                     "throws": true, "at": at(12)},
+                    write_by_id
+                ]
+            }]),
+        ),
+        (
+            "after_read_by_ref_in_loop",
+            &["ref"],
+            vec![],
+            json!([{
+                "op": "for_each", "bind": "item", "at": at(11), "body": [
+                    {"op": "read", "entity": "Doc", "row": {"ref": "item.ref"}, "where": "any",
+                     "bind": "d", "on_no_match": "throw", "at": at(12)},
+                    write_by_id
+                ]
+            }]),
+        ),
+        (
+            "only_leave_path_of_block_is_tainted",
+            &["ref"],
+            vec![],
+            json!([
+                {"op": "block", "label": 1, "at": at(11), "body": [
+                    {"op": "if", "cond": "opaque", "at": at(12), "then": [
+                        {"op": "read", "entity": "Doc", "row": {"ref": "body.ref"}, "where": "any",
+                         "bind": "d", "on_no_match": "throw", "at": at(13)},
+                        {"op": "leave", "label": 1, "at": at(14)}
+                    ]},
+                    {"op": "throw", "at": at(15)}
+                ]},
+                write_by_id
+            ]),
+        ),
+        (
+            "depends_on_another_ungrounded_set_later_field",
+            &["other", "ref"],
+            vec![],
+            json!([
+                {"op": "read", "entity": "Doc", "row": {"other": "body.other"}, "where": "any",
+                 "bind": "d", "on_no_match": "throw", "at": at(11)},
+                write_by_id
+            ]),
+        ),
+        (
+            "chained_through_another_grounded_set_later_field",
+            &["other", "ref"],
+            vec![json!({
+                "id": "DocsController.setOther",
+                "trigger": {"kind": "http", "route": "POST /docs/:id/other"},
+                "at": at(30),
+                "body": [
+                    {"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": "any",
+                     "sets": ["other"], "on_no_match": "noop", "at": at(31)}
+                ]
+            })],
+            json!([
+                {"op": "write", "entity": "Doc", "row": {"other": "body.other"}, "where": "any",
+                 "sets": ["ref"], "on_no_match": "noop", "at": at(11)}
+            ]),
+        ),
+        (
+            "dead_after_unconditional_throw",
+            &["ref"],
+            vec![],
+            json!([
+                {"op": "throw", "at": at(11)},
+                write_by_id
+            ]),
+        ),
+        (
+            "unsatisfiable_empty_where_filter",
+            &["ref"],
+            vec![],
+            json!([{
+                "op": "write", "entity": "Doc", "row": {"id": "id"}, "where": {"in": []},
+                "sets": ["ref"], "on_no_match": "noop", "at": at(11)
+            }]),
+        ),
+    ];
+
+    for (label, set_later, extra, body) in cases {
+        let ir = make_ir(set_later, extra, body);
+        let report = run(&ir, scope.clone());
+        assert_eq!(
+            report.verdict(Promise::TerminalIsFinal),
+            Verdict::Violated,
+            "{label}: {}",
+            check::report::render(&report)
+        );
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("lookups by") && n.contains("ref")),
+            "{label}: {:?}",
+            report.notes
+        );
+    }
+}
+
+/// On one entity with two `set_later` fields (`ref` and `extId`), a grounded
+/// in-scope setter keeps `ref` while an out-of-scope or circular setter drops
+/// `extId`, and the report note names only `extId`.
+#[test]
+fn mixed_set_later_fields_keep_grounded_and_drop_ungrounded() {
+    let scope = exclude_method("AdminController.overrideStatus");
+    for circular in [false, true] {
+        let mut procs = vec![
+            json!({"id": "DocsController.create", "trigger": {"kind": "http", "route": "POST /docs"},
+            "at": at(1), "body": [
+               {"op": "create", "entity": "Doc", "status": {"default": true}, "at": at(2)}
+            ]}),
+            json!({"id": "DocsController.submit", "trigger": {"kind": "http", "route": "POST /docs/:id/submit"},
+            "at": at(10), "body": [
+               {"op": "write", "entity": "Doc", "row": {"id": "id"},
+                "where": {"in": ["NEW"]}, "to": "OPEN", "on_no_match": "throw", "at": at(11)},
+               {"op": "write", "entity": "Doc", "row": {"id": "id"},
+                "where": "any", "to": "OPEN", "sets": ["ref"], "on_no_match": "noop", "at": at(12)}
+            ]}),
+            json!({"id": "HookController.settleByRef", "trigger": {"kind": "http", "route": "POST /hook/ref"},
+            "at": at(20), "body": [
+               {"op": "write", "entity": "Doc", "row": {"ref": "event.ref"},
+                "where": {"in": ["NEW", "OPEN"]}, "to": "DONE", "on_no_match": "noop", "at": at(21)}
+            ]}),
+            json!({"id": "AdminController.overrideStatus", "trigger": {"kind": "http", "route": "PATCH /admin/docs/:id"},
+            "at": at(30), "body": [
+               {"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": "any",
+                "to": "OPEN", "sets": if circular { json!([]) } else { json!(["extId"]) },
+                "on_no_match": "noop", "at": at(31)}
+            ]}),
+        ];
+        if circular {
+            procs.push(json!({
+                "id": "HookController.rotateExt",
+                "trigger": {"kind": "http", "route": "POST /hook/ext"},
+                "at": at(40),
+                "body": [
+                    {"op": "write", "entity": "Doc", "row": {"extId": "event.extId"},
+                     "where": {"in": ["DONE"]}, "to": "OPEN", "sets": ["extId"],
+                     "on_no_match": "noop", "at": at(41)}
+                ]
+            }));
+        } else {
+            procs.push(json!({
+                "id": "HookController.reopenByExt",
+                "trigger": {"kind": "http", "route": "POST /hook/ext"},
+                "at": at(40),
+                "body": [
+                    {"op": "write", "entity": "Doc", "row": {"extId": "event.extId"},
+                     "where": {"in": ["DONE"]}, "to": "OPEN", "on_no_match": "noop", "at": at(41)}
+                ]
+            }));
+        }
+
+        let ir = set_later_doc(
+            &["NEW", "OPEN", "DONE"],
+            "NEW",
+            &["ref", "extId"],
+            Value::Array(procs),
+        );
+        let slices = check::slices_with(
+            &ir,
+            check::DEFAULT_INSTANCES,
+            check::DEFAULT_VALUES,
+            check::DEFAULT_ROWS,
+            check::DEFAULT_SYMMETRY,
+            &scope,
+        );
+        assert_eq!(
+            slices[0].entity().set_later,
+            vec!["ref"],
+            "circular={circular}"
+        );
+
+        let report = run(&ir, scope.clone());
+        // `extId` was dropped, so `HookController` finds `DONE` by `extId` and
+        // violates TerminalIsFinal at line 41 — while `submit`'s late write at
+        // line 12 does NOT violate because `ref` stayed `set_later`.
+        assert_eq!(
+            report.verdict(Promise::TerminalIsFinal),
+            Verdict::Violated,
+            "circular={circular}"
+        );
+        let lines: Vec<u32> = report.entities[0]
+            .promises
+            .iter()
+            .filter(|p| p.promise == Promise::TerminalIsFinal)
+            .flat_map(|p| &p.findings)
+            .filter_map(|f| match f {
+                Finding::Write { at, .. } => Some(at.line),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, vec![41], "circular={circular}: {lines:?}");
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("lookups by extId") && !n.contains("ref")),
+            "circular={circular}: {:?}",
+            report.notes
+        );
+    }
+}
+
+/// Round 1 Finding 1: when the only in-scope setter requires a status that only
+/// an excluded process reaches, keeping `set_later` would starve lookups by
+/// `ref` in the scoped model. Dropping `ref` catches the violation.
+#[test]
+fn set_later_is_dropped_when_excluded_writer_is_needed_to_reach_setter_status() {
+    let ir = set_later_doc(
+        &["DRAFT", "SUBMITTED", "PAID", "DONE"],
+        "DRAFT",
+        &["ref"],
+        json!([
+            {"id": "DocsController.create", "trigger": {"kind": "http", "route": "POST /docs"},
+             "at": at(1), "body": [
+                {"op": "create", "entity": "Doc", "status": {"default": true}, "at": at(2)}
+             ]},
+            {"id": "AdminController.approve", "trigger": {"kind": "http", "route": "POST /admin/approve"},
+             "at": at(3), "body": [
+                {"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": {"in": ["DRAFT"]},
+                 "to": "SUBMITTED", "on_no_match": "noop", "at": at(4)}
+             ]},
+            {"id": "ProviderController.register", "trigger": {"kind": "http", "route": "POST /provider/register"},
+             "at": at(5), "body": [
+                {"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": {"in": ["SUBMITTED"]},
+                 "to": "SUBMITTED", "sets": ["ref"], "on_no_match": "noop", "at": at(6)}
+             ]},
+            {"id": "DocsController.cancel", "trigger": {"kind": "http", "route": "POST /docs/:id/cancel"},
+             "at": at(7), "body": [
+                {"op": "write", "entity": "Doc", "row": {"id": "id"},
+                 "where": {"in": ["DRAFT", "SUBMITTED"]}, "to": "DONE",
+                 "on_no_match": "noop", "at": at(8)}
+             ]},
+            {"id": "WebhookController.onPaid", "trigger": {"kind": "http", "route": "POST /webhooks/paid"},
+             "at": at(9), "body": [
+                {"op": "write", "entity": "Doc", "row": {"ref": "body.ref"},
+                 "where": "any", "to": "PAID", "on_no_match": "noop", "at": at(10)}
+             ]},
+        ]),
+    );
+    let scope = exclude_method("AdminController.approve");
+    let report = run(&ir, scope);
+    assert_eq!(
+        report.verdict(Promise::TerminalIsFinal),
+        Verdict::Violated,
+        "{}",
+        check::report::render(&report)
+    );
+    assert!(
+        report.notes.iter().any(|n| n.contains("lookups by ref")),
+        "{:?}",
+        report.notes
+    );
+}
+
+/// Round 1 Findings 2, 3, 4, 5, and 6: control-dependent `ReadMany` feeding
+/// `ForEach`, `Ask` feeding `Outcome`, outbox-`delivery` setters, `related`/
+/// `match`-guarded setters, and unsatisfiable or contradictory `Read`+`If`
+/// guards all conservatively drop `set_later`.
+#[test]
+fn set_later_is_dropped_for_unverified_control_flow_guards_and_delivery() {
+    let scope = exclude_method("AdminController.overrideStatus");
+    let base_ir = |setter: Value, extra_entities: Vec<Value>, providers: Value| {
+        let mut entities = vec![json!({
+            "name": "Doc",
+            "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:1:3"},
+            "default": "OPEN",
+            "terminal": ["DONE"],
+            "generated": ["id"],
+            "set_later": ["ref"],
+            "states": [
+                {"name": "OPEN", "at": "prisma/schema.prisma:2:3"},
+                {"name": "DONE", "at": "prisma/schema.prisma:3:3"},
+            ],
+        })];
+        entities.extend(extra_entities);
+        let value = json!({
+            "ir": 17,
+            "entities": entities,
+            "processes": [
+                {"id": "DocsController.create", "trigger": {"kind": "http", "route": "POST /docs"},
+                 "at": at(1), "body": [
+                    {"op": "create", "entity": "Doc", "status": {"default": true}, "at": at(2)}
+                 ]},
+                {"id": "DocsController.close", "trigger": {"kind": "http", "route": "POST /docs/:id/close"},
+                 "at": at(3), "body": [
+                    {"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": {"in": ["OPEN"]},
+                     "to": "DONE", "on_no_match": "noop", "at": at(4)}
+                 ]},
+                {"id": "AdminController.overrideStatus", "trigger": {"kind": "http", "route": "PATCH /admin/docs/:id"},
+                 "at": at(5), "body": [
+                    {"op": "write", "entity": "Doc", "row": {"id": "id"}, "where": "any",
+                     "to": "OPEN", "on_no_match": "noop", "at": at(6)}
+                 ]},
+                setter,
+                {"id": "HookController.reopen", "trigger": {"kind": "http", "route": "POST /hook"},
+                 "at": at(20), "body": [
+                    {"op": "write", "entity": "Doc", "row": {"ref": "body.ref"},
+                     "where": {"in": ["DONE"]}, "to": "OPEN", "on_no_match": "noop", "at": at(21)}
+                 ]},
+            ],
+            "transition_tables": [],
+            "providers": providers,
+            "uncovered": [],
+        });
+        serde_json::from_value::<Ir>(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+    };
+
+    let write_by_id = json!({
+        "op": "write", "entity": "Doc", "row": {"id": "id"}, "where": "any",
+        "sets": ["ref"], "on_no_match": "noop", "at": at(15)
+    });
+
+    let cases: Vec<(&str, Ir)> = vec![
+        // Finding 2: ReadMany inside a tainted branch feeding ForEach.
+        (
+            "tainted_branch_read_many_foreach",
+            base_ir(
+                json!({
+                    "id": "DocsController.batchSetRef",
+                    "trigger": {"kind": "http", "route": "POST /docs/batch"},
+                    "at": at(10),
+                    "body": [
+                        {"op": "if", "cond": "opaque", "at": at(11), "then": [
+                            {"op": "read", "entity": "Doc", "row": {"ref": "body.ref"},
+                             "where": "any", "bind": "r", "on_no_match": "throw", "at": at(12)},
+                            {"op": "read_many", "entity": "Doc", "where": "any",
+                             "bind": "docs", "at": at(13)}
+                        ]},
+                        {"op": "for_each", "source": "docs", "bind": "d", "at": at(14), "body": [
+                            {"op": "write", "entity": "Doc", "row": {"id": "d.id"}, "where": "any",
+                             "sets": ["ref"], "on_no_match": "noop", "at": at(15)}
+                        ]}
+                    ]
+                }),
+                vec![],
+                json!([]),
+            ),
+        ),
+        // Finding 3: Ask inside a tainted branch feeding Outcome condition.
+        (
+            "tainted_branch_ask_outcome",
+            base_ir(
+                json!({
+                    "id": "DocsController.askSetRef",
+                    "trigger": {"kind": "http", "route": "POST /docs/ask"},
+                    "at": at(10),
+                    "body": [
+                        {"op": "if", "cond": "opaque", "at": at(11), "then": [
+                            {"op": "read", "entity": "Doc", "row": {"ref": "body.ref"},
+                             "where": "any", "bind": "r", "on_no_match": "throw", "at": at(12)},
+                            {"op": "ask", "provider": "Pay", "row": {"id": "id"},
+                             "bind": "ans", "at": at(13)}
+                        ]},
+                        {"op": "if", "cond": {"outcome": "ans", "in": ["PAID"]}, "at": at(14),
+                         "then": [write_by_id]}
+                    ]
+                }),
+                vec![],
+                json!([{
+                    "name": "Pay", "entity": "Doc", "outcomes": ["PAID"],
+                    "honest": true, "at": "anabasis.promises.ts:1:1"
+                }]),
+            ),
+        ),
+        // Finding 4: outbox-delivery consumer as sole setter.
+        (
+            "outbox_delivery_consumer_setter",
+            base_ir(
+                json!({
+                    "id": "OutboxConsumer.setRef",
+                    "trigger": {"kind": "message", "transport": "kafka", "channel": "doc.send"},
+                    "at": at(10),
+                    "delivery": {"entity": "Outbox", "param": "msg",
+                                 "filter": {"kind": "SEND"}, "at": at(10)},
+                    "body": [
+                        {"op": "write", "entity": "Doc", "row": {"id": "msg.docId"},
+                         "where": "any", "sets": ["ref"], "on_no_match": "noop", "at": at(11)}
+                    ]
+                }),
+                vec![json!({
+                    "name": "Outbox",
+                    "status": null,
+                    "default": null,
+                    "terminal": [],
+                    "generated": ["id"],
+                    "states": [],
+                })],
+                json!([]),
+            ),
+        ),
+        // Finding 5: related filter on parent entity.
+        (
+            "related_filter_on_parent",
+            base_ir(
+                json!({
+                    "id": "DocsController.setWithRelated",
+                    "trigger": {"kind": "http", "route": "POST /docs/related"},
+                    "at": at(10),
+                    "body": [{
+                        "op": "write", "entity": "Doc", "row": {"id": "id"}, "where": "any",
+                        "sets": ["ref"], "on_no_match": "noop", "at": at(11),
+                        "related": [{"fk": "queueId", "entity": "Queue", "row": {"id": "qid"},
+                                     "where": {"in": []}}]
+                    }]
+                }),
+                vec![json!({
+                    "name": "Queue",
+                    "status": {"field": "status", "enum": "QueueStatus", "at": "prisma/schema.prisma:10:3"},
+                    "default": "ACTIVE",
+                    "terminal": [],
+                    "generated": ["id"],
+                    "states": [{"name": "ACTIVE", "at": "prisma/schema.prisma:11:3"}],
+                })],
+                json!([]),
+            ),
+        ),
+        // Finding 6a: non-throwing unsatisfiable Read followed by Matched.
+        (
+            "unsat_noop_read_then_matched",
+            base_ir(
+                json!({
+                    "id": "DocsController.unsatRead",
+                    "trigger": {"kind": "http", "route": "POST /docs/unsat"},
+                    "at": at(10),
+                    "body": [
+                        {"op": "read", "entity": "Doc", "row": {"id": "id"}, "where": {"in": []},
+                         "bind": "d", "on_no_match": "noop", "at": at(11)},
+                        {"op": "if", "cond": {"matched": "d"}, "at": at(12), "then": [write_by_id]}
+                    ]
+                }),
+                vec![],
+                json!([]),
+            ),
+        ),
+        // Finding 6b: Read(in: [OPEN]) followed by contradictory Status(in: [DONE]).
+        (
+            "contradictory_read_and_status_guard",
+            base_ir(
+                json!({
+                    "id": "DocsController.contraStatus",
+                    "trigger": {"kind": "http", "route": "POST /docs/contra"},
+                    "at": at(10),
+                    "body": [
+                        {"op": "read", "entity": "Doc", "row": {"id": "id"}, "where": {"in": ["OPEN"]},
+                         "bind": "d", "on_no_match": "noop", "at": at(11)},
+                        {"op": "if", "cond": {"status": "d", "in": ["DONE"]}, "at": at(12),
+                         "then": [write_by_id]}
+                    ]
+                }),
+                vec![],
+                json!([]),
+            ),
+        ),
+        // Finding 6c: contradictory conjunction on the same bind.
+        (
+            "contradictory_and_condition",
+            base_ir(
+                json!({
+                    "id": "DocsController.contraAnd",
+                    "trigger": {"kind": "http", "route": "POST /docs/contra-and"},
+                    "at": at(10),
+                    "body": [
+                        {"op": "read", "entity": "Doc", "row": {"id": "id"}, "where": "any",
+                         "bind": "d", "on_no_match": "noop", "at": at(11)},
+                        {"op": "if", "cond": {"and": [
+                            {"status": "d", "in": ["OPEN"]},
+                            {"status": "d", "not_in": ["OPEN"]}
+                        ]}, "at": at(12), "then": [write_by_id]}
+                    ]
+                }),
+                vec![],
+                json!([]),
+            ),
+        ),
+        // Finding 6d: Cmp guard (e.g., 1 == 2).
+        (
+            "unverified_cmp_guard",
+            base_ir(
+                json!({
+                    "id": "DocsController.cmpGuard",
+                    "trigger": {"kind": "http", "route": "POST /docs/cmp"},
+                    "at": at(10),
+                    "body": [
+                        {"op": "if", "cond": {"cmp": [1, "=", 2]}, "at": at(11),
+                         "then": [write_by_id]}
+                    ]
+                }),
+                vec![],
+                json!([]),
+            ),
+        ),
+    ];
+
+    for (label, ir) in cases {
+        let report = run(&ir, scope.clone());
+        assert_eq!(
+            report.verdict(Promise::TerminalIsFinal),
+            Verdict::Violated,
+            "{label}: {}",
+            check::report::render(&report)
+        );
+        assert!(
+            report.notes.iter().any(|n| n.contains("lookups by ref")),
+            "{label}: {:?}",
+            report.notes
+        );
+    }
+}
+
+/// Round 2 Findings 1, 2, and 3: rolled-back transactions must not leak
+/// uncommitted states, locked / serializable multi-step transactions and
+/// multi-bind `If` conditions are collapsed conservatively so `set_later` is
+/// dropped and the violation is still caught.
+#[test]
+fn set_later_is_dropped_for_aborted_tx_locked_tx_serializable_tx_and_multi_bind_if() {
+    let make_order_ir = |extra_processes: Vec<Value>| {
+        let mut procs = vec![
+            json!({"id": "OrdersController.create", "trigger": {"kind": "http", "route": "POST /orders"},
+            "at": at(1), "body": [
+               {"op": "create", "entity": "Order", "status": {"default": true}, "at": at(2)}
+            ]}),
+            json!({"id": "AdminController.markReady", "trigger": {"kind": "http", "route": "POST /admin/ready"},
+            "at": at(3), "body": [
+               {"op": "write", "entity": "Order", "row": {"id": "id"}, "where": {"in": ["OPEN"]},
+                "to": "READY", "on_no_match": "noop", "at": at(4)}
+            ]}),
+            json!({"id": "OrdersController.linkWhenReady", "trigger": {"kind": "http", "route": "POST /orders/link"},
+            "at": at(5), "body": [
+               {"op": "write", "entity": "Order", "row": {"id": "id"}, "where": {"in": ["READY"]},
+                "to": "OPEN", "sets": ["extId"], "on_no_match": "noop", "at": at(6)}
+            ]}),
+            json!({"id": "WebhookController.bug", "trigger": {"kind": "http", "route": "POST /hook"},
+            "at": at(20), "body": [
+               {"op": "write", "entity": "Order", "row": {"extId": "body.ext"},
+                "where": {"in": ["OPEN"]}, "to": "DONE", "on_no_match": "noop", "at": at(21)}
+            ]}),
+        ];
+        procs.extend(extra_processes);
+        let value = json!({
+            "ir": 17,
+            "entities": [{
+                "name": "Order",
+                "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:1:3"},
+                "default": "OPEN",
+                "terminal": ["DONE"],
+                "generated": ["id"],
+                "set_later": ["extId"],
+                "states": [
+                    {"name": "OPEN", "at": "prisma/schema.prisma:2:3"},
+                    {"name": "PAID", "at": "prisma/schema.prisma:3:3"},
+                    {"name": "READY", "at": "prisma/schema.prisma:4:3"},
+                    {"name": "DONE", "at": "prisma/schema.prisma:5:3"},
+                ],
+            }],
+            "processes": procs,
+            "transition_tables": [{
+                "name": "ORDER_PREDECESSORS",
+                "entity": "Order",
+                "at": at(99),
+                "predecessors": {
+                    "OPEN": ["PAID", "READY"],
+                    "PAID": ["OPEN"],
+                    "READY": ["OPEN"],
+                    "DONE": ["PAID"]
+                }
+            }],
+            "uncovered": [],
+        });
+        serde_json::from_value::<Ir>(value).unwrap_or_else(|e| panic!("not IR: {e}"))
+    };
+
+    let pay = json!({
+        "id": "OrdersController.pay",
+        "trigger": {"kind": "http", "route": "POST /orders/pay"},
+        "at": at(7),
+        "body": [
+            {"op": "write", "entity": "Order", "row": {"id": "id"}, "where": {"in": ["OPEN"]},
+             "to": "PAID", "on_no_match": "noop", "at": at(8)}
+        ]
+    });
+
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        // Round 2 Finding 1a: rolled-back tx must not leak READY.
+        (
+            "rolled_back_tx_leaks_state",
+            vec![json!({
+                "id": "OrdersController.abortedReady",
+                "trigger": {"kind": "http", "route": "POST /orders/abort"},
+                "at": at(10),
+                "body": [{
+                    "op": "transaction", "isolation": "read_committed", "at": at(11),
+                    "body": [
+                        {"op": "write", "entity": "Order", "row": {"id": "id"},
+                         "where": {"in": ["OPEN"]}, "to": "READY", "on_no_match": "noop",
+                         "at": at(12)},
+                        {"op": "throw", "at": at(13)}
+                    ]
+                }]
+            })],
+        ),
+        // Round 2 Finding 1b: aborted branch inside committing tx must not leak READY.
+        (
+            "aborted_branch_inside_tx_leaks_state",
+            vec![json!({
+                "id": "OrdersController.branchAbortReady",
+                "trigger": {"kind": "http", "route": "POST /orders/branch-abort"},
+                "at": at(10),
+                "body": [{
+                    "op": "transaction", "isolation": "read_committed", "at": at(11),
+                    "body": [{
+                        "op": "if", "cond": "opaque", "at": at(12),
+                        "then": [
+                            {"op": "write", "entity": "Order", "row": {"id": "id"},
+                             "where": {"in": ["OPEN"]}, "to": "READY", "on_no_match": "noop",
+                             "at": at(13)},
+                            {"op": "throw", "at": at(14)}
+                        ],
+                        "else": []
+                    }]
+                }]
+            })],
+        ),
+        // Round 2 Finding 2a: ReadCommitted tx holding row lock blocks external PAID.
+        (
+            "read_committed_row_lock_blocks_paid",
+            vec![
+                pay.clone(),
+                json!({
+                    "id": "OrdersController.txLockedSetter",
+                    "trigger": {"kind": "http", "route": "POST /orders/tx-locked"},
+                    "at": at(10),
+                    "body": [{
+                        "op": "transaction", "isolation": "read_committed", "at": at(11),
+                        "body": [
+                            {"op": "write", "entity": "Order", "row": {"id": "id"},
+                             "where": {"in": ["OPEN"]}, "to": "OPEN", "on_no_match": "throw",
+                             "at": at(12)},
+                            {"op": "write", "entity": "Order", "row": {"id": "id"},
+                             "where": {"in": ["PAID"]}, "sets": ["extId"], "on_no_match": "noop",
+                             "at": at(13)}
+                        ]
+                    }]
+                }),
+            ],
+        ),
+        // Round 2 Finding 2b: Serializable tx blocks external PAID between Read and Write.
+        (
+            "serializable_tx_blocks_paid",
+            vec![
+                pay.clone(),
+                json!({
+                    "id": "OrdersController.txSerializableSetter",
+                    "trigger": {"kind": "http", "route": "POST /orders/tx-serial"},
+                    "at": at(10),
+                    "body": [{
+                        "op": "transaction", "isolation": "serializable", "at": at(11),
+                        "body": [
+                            {"op": "read", "entity": "Order", "row": {"id": "id"},
+                             "where": {"in": ["OPEN"]}, "bind": "r", "on_no_match": "throw",
+                             "at": at(12)},
+                            {"op": "write", "entity": "Order", "row": {"id": "id"},
+                             "where": {"in": ["PAID"]}, "sets": ["extId"], "on_no_match": "noop",
+                             "at": at(13)}
+                        ]
+                    }]
+                }),
+            ],
+        ),
+        // Round 2 Finding 3: nested If over 2 binds must not lose cross-bind correlation.
+        (
+            "multi_bind_nested_if",
+            vec![
+                pay,
+                json!({
+                    "id": "OrdersController.deadSetter",
+                    "trigger": {"kind": "http", "route": "POST /orders/dead"},
+                    "at": at(10),
+                    "body": [
+                        {"op": "read", "entity": "Order", "row": {"id": "id"},
+                         "where": {"in": ["OPEN", "PAID"]}, "bind": "r1",
+                         "on_no_match": "throw", "at": at(11)},
+                        {"op": "read", "entity": "Order", "row": {"id": "id"},
+                         "where": {"in": ["OPEN", "PAID"]}, "bind": "r2",
+                         "on_no_match": "throw", "at": at(12)},
+                        {"op": "if",
+                         "cond": {"or": [
+                             {"and": [{"status": "r1", "in": ["OPEN"]}, {"status": "r2", "in": ["OPEN"]}]},
+                             {"and": [{"status": "r1", "in": ["PAID"]}, {"status": "r2", "in": ["PAID"]}]}
+                         ]},
+                         "at": at(13),
+                         "then": [{
+                             "op": "if",
+                             "cond": {"and": [
+                                 {"status": "r1", "in": ["OPEN"]},
+                                 {"status": "r2", "in": ["PAID"]}
+                             ]},
+                             "at": at(14),
+                             "then": [{
+                                 "op": "write", "entity": "Order", "row": {"id": "id"},
+                                 "where": "any", "sets": ["extId"], "on_no_match": "noop",
+                                 "at": at(15)
+                             }]
+                         }]}
+                    ]
+                }),
+            ],
+        ),
+    ];
+
+    let scope = exclude_method("AdminController.markReady");
+    for (label, extra) in cases {
+        let ir = make_order_ir(extra);
+        let report = run(&ir, scope.clone());
+        assert_eq!(
+            report.verdict(Promise::FollowsTransitionTable),
+            Verdict::Violated,
+            "{label}: {}",
+            check::report::render(&report)
+        );
+        assert!(
+            report.notes.iter().any(|n| n.contains("lookups by extId")),
+            "{label}: {:?}",
+            report.notes
+        );
+    }
+}
+
+/// Round 2 Finding 4: a `Row::All` (`"*"`) bulk write does not update `given`
+/// in multi-row (`rows > 1`) user promises, so it must not ground `set_later`.
+#[test]
+fn set_later_is_dropped_when_only_bulk_write_sets_it() {
+    let value = json!({
+        "ir": 17,
+        "entities": [{
+            "name": "Payment",
+            "status": {"field": "status", "enum": "PaymentStatus", "at": "prisma/schema.prisma:1:3"},
+            "default": "OPEN",
+            "terminal": [],
+            "generated": ["id"],
+            "set_later": ["extId"],
+            "states": [
+                {"name": "OPEN", "at": "prisma/schema.prisma:2:3"},
+                {"name": "PAID", "at": "prisma/schema.prisma:3:3"},
+            ],
+        }],
+        "processes": [
+            {"id": "PaymentsController.create", "trigger": {"kind": "http", "route": "POST /payments"},
+             "at": at(1), "body": [
+                {"op": "create", "entity": "Payment", "status": {"default": true}, "at": at(2)}
+             ]},
+            {"id": "AdminController.audit", "trigger": {"kind": "http", "route": "POST /admin/audit"},
+             "at": at(3), "body": [
+                {"op": "write", "entity": "Payment", "row": {"id": "id"}, "where": "any",
+                 "on_no_match": "noop", "at": at(4)}
+             ]},
+            {"id": "PaymentsController.bulkLink", "trigger": {"kind": "http", "route": "POST /payments/bulk"},
+             "at": at(5), "body": [
+                {"op": "write", "entity": "Payment", "row": "*", "where": {"in": ["OPEN"]},
+                 "sets": ["extId"], "on_no_match": "noop", "at": at(6)}
+             ]},
+            {"id": "WebhookController.pay", "trigger": {"kind": "http", "route": "POST /hook"},
+             "at": at(7), "body": [
+                {"op": "write", "entity": "Payment", "row": {"extId": "body.ext"},
+                 "where": {"in": ["OPEN"]}, "to": "PAID", "on_no_match": "noop", "at": at(8)}
+             ]},
+        ],
+        "transition_tables": [],
+        "promises": [{
+            "name": "at-most-one-paid",
+            "entity": "Payment",
+            "rows": ["a", "b"],
+            "at": "anabasis.promises.ts:1:1",
+            "holds": {
+                "or": [
+                    {"cmp": [{"field": "status", "row": "a"}, "!=", "PAID"]},
+                    {"cmp": [{"field": "status", "row": "b"}, "!=", "PAID"]}
+                ]
+            }
+        }],
+        "uncovered": [],
+    });
+    let ir: Ir = serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"));
+    let scope = exclude_method("AdminController.audit");
+    let report = run(&ir, scope);
+    assert_eq!(
+        report.promises[0].verdict,
+        Verdict::Violated,
+        "{}",
+        check::report::render(&report)
+    );
+    assert!(
+        report.notes.iter().any(|n| n.contains("lookups by extId")),
+        "{:?}",
+        report.notes
+    );
+}
+
+/// Round 2 Finding 5: a throwing `Create(Child)` with a unique key before the
+/// setter can be rewritten by `related::lower` into a throwing guard on the
+/// parent entity, so `set_later` is conservatively dropped.
+#[test]
+fn set_later_is_dropped_when_setter_follows_throwing_unique_child_create() {
+    let value = json!({
+        "ir": 17,
+        "entities": [
+            {
+                "name": "Payment",
+                "status": {"field": "status", "enum": "PaymentStatus", "at": "prisma/schema.prisma:1:3"},
+                "default": "OPEN",
+                "terminal": [],
+                "generated": ["id"],
+                "set_later": ["extId"],
+                "states": [
+                    {"name": "OPEN", "at": "prisma/schema.prisma:2:3"},
+                    {"name": "READY", "at": "prisma/schema.prisma:3:3"},
+                    {"name": "BAD", "at": "prisma/schema.prisma:4:3"},
+                ],
+            },
+            {
+                "name": "Receipt",
+                "status": null,
+                "default": null,
+                "terminal": [],
+                "generated": ["id"],
+                "states": [],
+                "relations": [{
+                    "field": "paymentId",
+                    "entity": "Payment",
+                    "references": "id",
+                    "at": "prisma/schema.prisma:10:3"
+                }],
+                "keys": [["paymentId"]],
+            }
+        ],
+        "processes": [
+            {"id": "PaymentsController.create", "trigger": {"kind": "http", "route": "POST /payments"},
+             "at": at(1), "body": [
+                {"op": "create", "entity": "Payment", "status": {"default": true}, "at": at(2)}
+             ]},
+            {"id": "AdminController.markReady", "trigger": {"kind": "http", "route": "POST /admin/ready"},
+             "at": at(3), "body": [
+                {"op": "write", "entity": "Payment", "row": {"id": "id"}, "where": {"in": ["OPEN"]},
+                 "to": "READY", "on_no_match": "noop", "at": at(4)}
+             ]},
+            {"id": "PaymentsController.linkWhenReady", "trigger": {"kind": "http", "route": "POST /payments/link"},
+             "at": at(5), "body": [
+                {"op": "write", "entity": "Payment", "row": {"id": "id"}, "where": {"in": ["READY"]},
+                 "to": "OPEN", "sets": ["extId"], "on_no_match": "noop", "at": at(6)}
+             ]},
+            {"id": "PaymentsController.deadRelatedSetter", "trigger": {"kind": "http", "route": "POST /payments/dead"},
+             "at": at(7), "body": [
+                {"op": "create", "entity": "Receipt", "status": {"default": true},
+                 "set": {"paymentId": "pId"}, "at": at(8)},
+                {"op": "create", "entity": "Receipt", "status": {"default": true},
+                 "set": {"paymentId": "pId"}, "at": at(9)},
+                {"op": "write", "entity": "Payment", "row": {"id": "pId"}, "where": "any",
+                 "sets": ["extId"], "on_no_match": "noop", "at": at(10)}
+             ]},
+            {"id": "WebhookController.bug", "trigger": {"kind": "http", "route": "POST /hook"},
+             "at": at(11), "body": [
+                {"op": "write", "entity": "Payment", "row": {"extId": "body.ext"},
+                 "where": {"in": ["OPEN"]}, "to": "BAD", "on_no_match": "noop", "at": at(12)}
+             ]},
+        ],
+        "transition_tables": [],
+        "promises": [{
+            "name": "single-receipt-not-bad",
+            "entity": "Payment",
+            "at": "anabasis.promises.ts:1:1",
+            "holds": {
+                "and": [
+                    {"cmp": [
+                        {"count": {"entity": "Receipt", "field": "paymentId"}},
+                        "<=",
+                        1
+                    ]},
+                    {"cmp": [{"field": "status"}, "!=", "BAD"]}
+                ]
+            }
+        }],
+        "uncovered": [],
+    });
+    let ir: Ir = serde_json::from_value(value).unwrap_or_else(|e| panic!("not IR: {e}"));
+    let scope = exclude_method("AdminController.markReady");
+    let report = run(&ir, scope);
+    assert_eq!(
+        report.promises[0].verdict,
+        Verdict::Violated,
+        "{}",
+        check::report::render(&report)
+    );
+    assert!(
+        report.notes.iter().any(|n| n.contains("lookups by extId")),
+        "{:?}",
+        report.notes
+    );
 }
