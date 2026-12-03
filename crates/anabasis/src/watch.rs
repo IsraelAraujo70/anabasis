@@ -278,7 +278,13 @@ impl Output {
         let mut shown = report.clone();
         shown.entities = now.into_iter().cloned().collect();
         shown.uncovered = Vec::new();
-        out.push_str(&check::report::render(&shown));
+        if !shown.entities.is_empty() || !shown.promises.is_empty() || before.is_empty() {
+            out.push_str(&check::report::render(&shown));
+        } else {
+            for note in &shown.notes {
+                let _ = writeln!(out, "note: {note}\n");
+            }
+        }
         for e in before {
             let violated: Vec<&str> = e
                 .promises
@@ -296,10 +302,8 @@ impl Output {
             let _ = writeln!(out, "{} (unchanged): {verdict}", e.entity);
         }
         if !uncovered.is_empty() {
-            shown.entities = Vec::new();
-            shown.uncovered = uncovered;
             out.push('\n');
-            out.push_str(&check::report::render(&shown));
+            check::report::render_uncovered(&mut out, &uncovered);
         }
         // One blank line between cycles.
         let end = out.trim_end().len();
@@ -323,7 +327,11 @@ fn plain(e: &Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::settle;
+    use std::path::PathBuf;
+
+    use super::{Format, Outcome, Output, settle};
+    use crate::check::report::{CallCounts, EntityReport, Growth, Report, VERSION};
+    use crate::ir::{Loc, Uncovered};
 
     /// `settle` on polls that return `seq` in order.
     fn settled(files: u32, seq: &[u32]) -> u32 {
@@ -331,6 +339,44 @@ mod tests {
         settle(&files, || {
             polls.next().expect("settled before the polls ran out")
         })
+    }
+
+    fn base_report() -> Report {
+        Report {
+            check: VERSION,
+            checker: "everystate".into(),
+            entities: Vec::new(),
+            promises: Vec::new(),
+            unchanged: Vec::new(),
+            not_selected: Vec::new(),
+            since: None,
+            notes: Vec::new(),
+            entry_points: Vec::new(),
+            uncovered: Vec::new(),
+            calls: CallCounts::default(),
+            baseline: None,
+            over_budget_exit: 3,
+        }
+    }
+
+    fn order_entity() -> EntityReport {
+        EntityReport {
+            entity: "Order".into(),
+            at: None,
+            processes: 1,
+            instances: 2,
+            states: 1,
+            runs: 1,
+            seconds: 0.0,
+            notes: Vec::new(),
+            promises: Vec::new(),
+            growth: Growth {
+                rows: 1,
+                symmetry: true,
+                by_process: Vec::new(),
+            },
+            scope: None,
+        }
     }
 
     #[test]
@@ -342,5 +388,66 @@ mod tests {
     fn a_change_undone_before_it_settles_is_no_change() {
         // A file appears and is gone by the next poll; then a real save.
         assert_eq!(settled(0, &[1, 0, 0, 0, 3, 3]), 3);
+    }
+
+    #[test]
+    fn watch_text_only_prints_nothing_checked_when_the_project_has_nothing_to_check() {
+        let mut output = Output {
+            format: Format::Text,
+            root: PathBuf::from("app"),
+            first: true,
+            uncovered: None,
+        };
+        let empty = Outcome::Checked {
+            report: Box::new(base_report()),
+            checked: Vec::new(),
+        };
+        let text = output.text(&[], &empty);
+        assert!(
+            text.contains(
+                "Nothing checked: no model with a `status` enum field, and no promise in anabasis.promises.ts"
+            ),
+            "{text}"
+        );
+
+        let mut with_entity = base_report();
+        with_entity.entities.push(order_entity());
+        with_entity.uncovered.push(Uncovered {
+            at: Loc {
+                file: "src/orders.ts".into(),
+                line: 10,
+                column: 1,
+            },
+            why: "raw query".into(),
+        });
+        let mut output = Output {
+            format: Format::Text,
+            root: PathBuf::from("app"),
+            first: true,
+            uncovered: None,
+        };
+        let first = Outcome::Checked {
+            report: Box::new(with_entity.clone()),
+            checked: vec!["Order".into()],
+        };
+        let first_text = output.text(&[], &first);
+        output.first = false;
+        assert!(first_text.contains("Not covered"), "{first_text}");
+        assert!(!first_text.contains("Nothing checked:"), "{first_text}");
+
+        let unchanged = Outcome::Checked {
+            report: Box::new(with_entity),
+            checked: Vec::new(),
+        };
+        let second_text = output.text(&["src/orders.ts".into()], &unchanged);
+        assert!(
+            second_text.contains("no entity's model changed"),
+            "{second_text}"
+        );
+        assert!(
+            second_text.contains("Order (unchanged): nothing violated"),
+            "{second_text}"
+        );
+        assert!(!second_text.contains("Nothing checked:"), "{second_text}");
     }
 }

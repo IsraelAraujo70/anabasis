@@ -111,8 +111,13 @@ its own model checker.
 - In flight: a slice of call resolution through dependency injection and
   function values (from [#66][#66], which sits in the Spec creator
   milestone).
-- Small items for new contributors: [#49][#49], [#50][#50], [#51][#51],
-  [#52][#52].
+- Empty-check message ([#50][#50]), done in the PR that closes it: when a
+  check report has no entity and no promise (and no slices skipped by
+  `--changed` or `--entity`), the text report prints one line explaining that
+  nothing was checked (no model with a `status` enum field, and no promise in
+  `anabasis.promises.ts`) and keeps exit 0; JSON and SARIF formats are
+  unchanged.
+- Small items for new contributors: [#49][#49], [#51][#51], [#52][#52].
 
 ## Cleanup before Stryker
 

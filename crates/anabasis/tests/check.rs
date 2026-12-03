@@ -9,9 +9,11 @@
 //! built in; TLC runs when `ANABASIS_TLC_JAR` is set, and must when
 //! `ANABASIS_REQUIRE_TLC` is.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anabasis::check::report::PlaceFinding;
@@ -422,4 +424,86 @@ fn the_cli_checks_a_project_and_exits_by_verdict() {
     assert!(keep.join("Anabasis_Order.tla").is_file());
     assert!(keep.join("Anabasis_Order.cfg").is_file());
     let _ = fs::remove_dir_all(&keep);
+}
+
+#[test]
+fn the_cli_says_when_there_is_nothing_to_check() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/no-status-enum");
+    let out = Command::new(common::BIN)
+        .arg("check")
+        .arg(&fixture)
+        .output()
+        .expect("the binary runs");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains(
+            "Nothing checked: no model with a `status` enum field, and no promise in anabasis.promises.ts"
+        ),
+        "expected empty-check message in:\n{text}"
+    );
+
+    let json_out = Command::new(common::BIN)
+        .args(["check", "--format", "json"])
+        .arg(&fixture)
+        .output()
+        .expect("the binary runs");
+    assert_eq!(
+        json_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("stdout is JSON");
+    assert_eq!(json["check"], anabasis::check::report::VERSION);
+    assert_eq!(json["entities"], serde_json::json!([]));
+    assert!(json.get("promises").is_none(), "{json}");
+}
+
+#[test]
+fn changed_empty_run_keeps_unchanged_message_without_nothing_checked() {
+    let dir = common::TempDir::new("check-changed-empty");
+    let project = dir.0.join("app");
+    common::copy_fixture("two-entities", &project);
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&dir.0)
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "--quiet", "--initial-branch=main"]);
+    git(&["add", "--all"]);
+    git(&["commit", "--quiet", "-m", "initial"]);
+
+    let out = Command::new(common::BIN)
+        .args(["check", "--changed", "HEAD"])
+        .arg(&project)
+        .output()
+        .expect("the binary runs");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("Unchanged since "), "{text}");
+    assert!(text.contains("not checked: Order, Invoice"), "{text}");
+    assert!(
+        !text.contains("Nothing checked:"),
+        "changed run with unchanged entities must not print Nothing checked:\n{text}"
+    );
 }
