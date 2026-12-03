@@ -1,0 +1,2 @@
+[entities.Order]
+terminal = ["SHIPPED", "CANCELLED"]

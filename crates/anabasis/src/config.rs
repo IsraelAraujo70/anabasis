@@ -20,6 +20,35 @@ pub struct Config {
     /// How the entry points are found.
     #[serde(default)]
     pub entry_points: EntryPointsConfig,
+    /// Options for `anabasis mutate`.
+    #[serde(default)]
+    pub mutate: MutateConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MutateConfig {
+    /// Minimum overall mutation score percentage (`0` to `100`) required to
+    /// pass. When omitted, every mutant must be killed (current default).
+    pub min_score: Option<f64>,
+    /// Whether to run the project's `tsc --noEmit` on each mutant (`off`,
+    /// `auto`, or `on`). Defaults to `off`.
+    pub typecheck: Option<TypecheckMode>,
+}
+
+/// Whether `anabasis mutate` typechecks each mutant with the project's `tsc`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TypecheckMode {
+    /// Do not run `tsc` (default).
+    #[default]
+    Off,
+    /// Run `tsc` when `tsconfig.json` and `tsc` are available and the
+    /// unmutated project typechecks; otherwise skip with a note.
+    Auto,
+    /// Require `tsc` and a clean unmutated `tsconfig.json`; fail with exit 2
+    /// if unavailable or if the unmutated project has type errors.
+    On,
 }
 
 #[derive(Debug, Default, Deserialize)]

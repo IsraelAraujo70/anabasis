@@ -1,0 +1,189 @@
+{
+  "ir": 17,
+  "entities": [
+    {
+      "name": "Order",
+      "status": {
+        "field": "status",
+        "enum": "OrderStatus",
+        "at": "prisma/schema.prisma:21:3"
+      },
+      "states": [
+        {
+          "name": "PENDING",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "PAID",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "SHIPPED",
+          "at": "prisma/schema.prisma:13:3"
+        },
+        {
+          "name": "CANCELLED",
+          "at": "prisma/schema.prisma:14:3"
+        }
+      ],
+      "default": "PENDING",
+      "terminal": [
+        "SHIPPED",
+        "CANCELLED"
+      ],
+      "generated": [
+        "id"
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "OrdersController.create",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /orders"
+      },
+      "at": "src/orders/orders.controller.ts:10:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Order",
+          "status": {
+            "default": true
+          },
+          "at": "src/orders/prisma-order.store.ts:11:12",
+          "via": [
+            "src/orders/orders.controller.ts:11:12",
+            "src/orders/orders.service.ts:13:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.pay",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /orders/:id/pay"
+      },
+      "at": "src/orders/orders.controller.ts:15:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "PENDING"
+            ]
+          },
+          "to": "PAID",
+          "on_no_match": "noop",
+          "at": "src/orders/prisma-order.store.ts:24:25",
+          "via": [
+            "src/orders/orders.controller.ts:16:12",
+            "src/orders/orders.service.ts:17:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.ship",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /orders/:id/ship"
+      },
+      "at": "src/orders/orders.controller.ts:20:3",
+      "body": [
+        {
+          "op": "read",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": "any",
+          "bind": "order",
+          "on_no_match": "throw",
+          "at": "src/orders/prisma-order.store.ts:20:12",
+          "via": [
+            "src/orders/orders.controller.ts:21:12",
+            "src/orders/orders.service.ts:21:12",
+            "src/orders/prisma-order.fulfillment.ts:16:25"
+          ]
+        },
+        {
+          "op": "if",
+          "cond": {
+            "status": "order",
+            "not_in": [
+              "PAID"
+            ]
+          },
+          "at": "src/orders/prisma-order.fulfillment.ts:17:5",
+          "via": [
+            "src/orders/orders.controller.ts:21:12",
+            "src/orders/orders.service.ts:21:12"
+          ],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/orders/prisma-order.fulfillment.ts:18:7",
+              "via": [
+                "src/orders/orders.controller.ts:21:12",
+                "src/orders/orders.service.ts:21:12"
+              ]
+            }
+          ]
+        },
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": "any",
+          "to": "SHIPPED",
+          "on_no_match": "throw",
+          "at": "src/orders/prisma-order.fulfillment.ts:20:11",
+          "via": [
+            "src/orders/orders.controller.ts:21:12",
+            "src/orders/orders.service.ts:21:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.cancel",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /orders/:id/cancel"
+      },
+      "at": "src/orders/orders.controller.ts:25:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "PENDING",
+              "PAID"
+            ]
+          },
+          "to": "CANCELLED",
+          "on_no_match": "noop",
+          "at": "src/orders/prisma-order.store.ts:34:25",
+          "via": [
+            "src/orders/orders.controller.ts:26:12",
+            "src/orders/orders.service.ts:25:12"
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

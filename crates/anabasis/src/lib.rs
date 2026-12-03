@@ -546,6 +546,9 @@ fn check_config(project: &project::Project<'_>) -> Result<(), Report> {
             }
         }
     }
+    if let Some(min_score) = project.config.mutate.min_score {
+        mutate::validate_min_score(min_score, "anabasis.toml: [mutate] min_score")?;
+    }
     Ok(())
 }
 

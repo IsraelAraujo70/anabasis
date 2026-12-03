@@ -58,6 +58,14 @@ pub fn render(report: &Report) -> String {
         format_ratio(s.score, s.killed, scored),
         format_ratio(s.covered_score, s.killed, covered)
     );
+    if let Some(t) = &report.threshold {
+        let verdict = match t.met {
+            Some(true) => "met",
+            Some(false) => "not met",
+            None => "n/a (no scored mutants)",
+        };
+        let _ = writeln!(out, "Threshold: {:.1}% ({verdict})", t.min_score * 100.0);
+    }
 
     // What the score is of comes with it, not after the list of mutants.
     for note in &report.notes {
@@ -79,7 +87,7 @@ pub fn render(report: &Report) -> String {
         ),
         (
             Status::Invalid,
-            "Invalid: no verdict (does not parse or extract)",
+            "Invalid: no verdict (does not parse, extract, or typecheck)",
         ),
         (
             Status::Unknown,
@@ -206,6 +214,7 @@ mod tests {
             mutate: VERSION,
             checker: "everystate".into(),
             score: score(&mutants),
+            threshold: None,
             original: Original {
                 findings: 0,
                 too_large: Vec::new(),
@@ -325,5 +334,31 @@ mod tests {
         );
         assert!(text.contains("    why: unexpected token\n"), "{text}");
         assert!(text.contains("    why: over budget: Wallet\n"), "{text}");
+    }
+
+    #[test]
+    fn render_shows_threshold_line_when_configured() {
+        let mut r = report_of(
+            vec![
+                outcome(Status::Killed, 10, "k"),
+                outcome(Status::Survived, 20, "s"),
+            ],
+            Vec::new(),
+        );
+        r.threshold = Some(crate::mutate::Threshold::evaluate(50.0, &r.score));
+        let text = render(&r);
+        assert!(text.contains("Threshold: 50.0% (met)\n"), "{text}");
+
+        r.threshold = Some(crate::mutate::Threshold::evaluate(80.0, &r.score));
+        let text = render(&r);
+        assert!(text.contains("Threshold: 80.0% (not met)\n"), "{text}");
+
+        let mut empty = report_of(Vec::new(), Vec::new());
+        empty.threshold = Some(crate::mutate::Threshold::evaluate(80.0, &empty.score));
+        let text = render(&empty);
+        assert!(
+            text.contains("Threshold: 80.0% (n/a (no scored mutants))\n"),
+            "{text}"
+        );
     }
 }

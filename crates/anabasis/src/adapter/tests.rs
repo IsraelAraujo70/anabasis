@@ -555,7 +555,9 @@ export class InfraModule {}
 export class AppModule {}
 "#;
     let body = sweeper_run("alias", app);
-    assert!(only_havoc(&body), "{body:#}");
+    // `useExisting: 'CACHE'` resolves in `InfraModule` (ArchivingRepo), never
+    // in `AppModule` where `Sweeper` consumes `'REPO'` (CancellingRepo).
+    assert_eq!(write_to(&body), Some("ARCHIVED"), "{body:#}");
 }
 
 #[test]

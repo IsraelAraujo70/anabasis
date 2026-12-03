@@ -468,7 +468,7 @@ fn bad_edits_are_invalid_without_panicking() {
 fn cli_mutate_formats_and_validates_flags() {
     let fixed = case_twin("20-order-cas-webhook", "fixed");
 
-    // JSON format: parses cleanly, has `"mutate": 0`, says there is no
+    // JSON format: parses cleanly, has `"mutate": 1`, says there is no
     // mutant and that other operators were left out, and exits 0: this twin
     // takes no lock.
     let out = Command::new(BIN)
@@ -483,7 +483,7 @@ fn cli_mutate_formats_and_validates_flags() {
         String::from_utf8_lossy(&out.stderr)
     );
     let json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
-    assert_eq!(json["mutate"], 0);
+    assert_eq!(json["mutate"], 1);
     assert_eq!(json["checker"], "everystate");
     assert!(json["score"]["score"].is_null());
     assert!(json["score"]["covered_score"].is_null());
@@ -873,4 +873,141 @@ fn mixed_over_budget_entity_skips_over_budget_slice_and_still_kills_via_under_bu
     }
     assert!(saw_killed, "expected at least one Killed mutant");
     assert!(saw_unknown, "expected at least one Unknown mutant");
+}
+
+#[test]
+fn entity_scoped_unread_ir_change_is_not_covered_while_excluded_entity_stays_unknown() {
+    let dir = TempDir::new("mutate-entity-unread-ir");
+    let app = dir.0.join("app");
+    copy_fixture("two-entities", &app);
+
+    // Add a third model `Stock` with NO status enum and a user promise on
+    // `units`, plus a controller method that only writes an untracked field
+    // (`label`) on `Stock` after reading `Stock`: mutating that method changes
+    // the IR (`loaded.ir != orig_ir`), changes NO slice of `Stock` (since
+    // `Stock: stock-non-negative` only tracks `units`), and cannot affect
+    // unselected `Invoice` or `Order`.
+    let schema = app.join("prisma/schema.prisma");
+    let mut s = fs::read_to_string(&schema).expect("schema");
+    s.push_str(
+        "\nmodel Stock {\n  id String @id\n  units Int @default(0)\n  label String @default(\"\")\n}\n",
+    );
+    fs::write(&schema, s).expect("write schema");
+    fs::write(
+        app.join("anabasis.promises.ts"),
+        "import type { Stock } from '@prisma/client';\n\
+         import { promise } from './anabasis.js';\n\
+         promise<Stock>('stock-non-negative', (s) => s.units >= 0);\n",
+    )
+    .expect("write promises");
+    fs::write(
+        app.join("src/stock.controller.ts"),
+        "import { Controller, Param, Post } from '@nestjs/common';\n\
+         import { PrismaService } from './prisma.service.js';\n\
+         @Controller('stock')\n\
+         export class StockController {\n\
+           constructor(private readonly prisma: PrismaService) {}\n\
+           @Post(':id/take')\n\
+           take(@Param('id') id: string) {\n\
+             return this.prisma.stock.updateMany({\n\
+               where: { id, units: { gte: 1 } },\n\
+               data: { units: { decrement: 1 } },\n\
+             });\n\
+           }\n\
+           @Post(':id/inspect')\n\
+           async inspect(@Param('id') id: string) {\n\
+             const row = await this.prisma.stock.findUnique({ where: { id } });\n\
+             if (!row) return;\n\
+             return this.prisma.stock.updateMany({\n\
+               where: { id, units: { gte: 1 } },\n\
+               data: { label: 'seen' },\n\
+             });\n\
+           }\n\
+         }\n",
+    )
+    .expect("write stock controller");
+
+    // 1. Mutating `units: { gte: 1 }` in `inspect` (which only writes `label`,
+    //    not `units`) changes the IR (`StockController.inspect`'s `Write.matches`
+    //    differs!), changes NO slice of `Stock`, and cannot affect unselected
+    //    `Order` or `Invoice` -> MUST be `NotCovered`, not `Unknown`!
+    let orig_ir = anabasis::extract(&app).expect("orig ir");
+    let unread_ir_mutant = replace_mutant(
+        &app,
+        "src/stock.controller.ts",
+        Operator::RelaxConditionalUpdate,
+        "removes `units: { gte: 1 }` from label-only updateMany",
+        "where: { id, units: { gte: 1 } },\ndata: { label: 'seen' },",
+        "where: { id                    },\ndata: { label: 'seen' },",
+    );
+    // Sanity check: confirm this mutant genuinely changes the IR!
+    let stock_src = fs::read_to_string(app.join("src/stock.controller.ts")).expect("src");
+    let mutated_dir = TempDir::new("mutate-entity-unread-ir-check");
+    copy_project(&app, &mutated_dir.0);
+    fs::write(
+        mutated_dir.0.join("src/stock.controller.ts"),
+        unread_ir_mutant.apply(&stock_src),
+    )
+    .expect("write mutated");
+    let mut_ir = anabasis::extract(&mutated_dir.0).expect("mut ir");
+    assert_ne!(
+        orig_ir, mut_ir,
+        "test premise: mutant must change the IR so same_ir does not short-circuit"
+    );
+
+    // 2. Mutating unselected `Invoice` CAN be read by `Invoice` -> `Unknown`.
+    let invoice_mutant = blank_mutant(
+        &app,
+        "src/invoices.controller.ts",
+        Operator::DropStatusGuard,
+        "removes `status: 'DRAFT'` from invoice.updateMany",
+        ", status: 'DRAFT'",
+    );
+    // 3. Mutating selected `Stock`'s `take` guard -> `Killed`.
+    let stock_mutant = replace_mutant(
+        &app,
+        "src/stock.controller.ts",
+        Operator::RelaxConditionalUpdate,
+        "removes `units: { gte: 1 }` from take",
+        "where: { id, units: { gte: 1 } },\ndata: { units: { decrement: 1 } },",
+        "where: { id                    },\ndata: { units: { decrement: 1 } },",
+    );
+
+    let opts = Options {
+        entities: vec!["Stock".into()],
+        ..Options::default()
+    };
+    let report = mutate::check_mutants(
+        &app,
+        &opts,
+        vec![unread_ir_mutant, invoice_mutant, stock_mutant],
+    )
+    .unwrap_or_else(|e| panic!("check_mutants: {e:?}"));
+
+    assert_eq!(
+        report.mutants[0].status,
+        Status::NotCovered,
+        "{:#?}",
+        report.mutants[0]
+    );
+    assert_eq!(
+        report.mutants[1].status,
+        Status::Unknown,
+        "{:#?}",
+        report.mutants[1]
+    );
+    assert!(
+        report.mutants[1]
+            .why
+            .as_deref()
+            .is_some_and(|w| w.contains("--entity")),
+        "{:#?}",
+        report.mutants[1]
+    );
+    assert_eq!(
+        report.mutants[2].status,
+        Status::Killed,
+        "{:#?}",
+        report.mutants[2]
+    );
 }

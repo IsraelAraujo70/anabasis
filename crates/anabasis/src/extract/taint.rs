@@ -35,7 +35,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
                 None => self.class_reaches_db(inst.class, inst.class, inst.container),
             },
-            Value::Func(f) => self.func_reaches_db(f),
+            Value::Func(f) => {
+                let f = f.clone();
+                f.bound.iter().any(|b| self.value_reaches_db(b)) || self.func_reaches_db(&f)
+            }
             // Generic mode: its static members, and the instances code may
             // build of it. (The framework adapter's metadata names classes
             // as values too: there they are the container's to build.)
@@ -100,6 +103,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         this: instance.clone(),
                         lexical_via: None,
                         name: None,
+                        env: None,
+                        this_bound: false,
                     });
                     self.mark_func(&f);
                 }
@@ -183,28 +188,44 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         // What `this.x` is depends on the instance's class (its module gives
         // its dependencies): the class is part of the key, and a function
-        // whose `this` is several instances is never cached.
-        let this = match &f.this {
-            Value::Instance(i) => i.class.key() * 2 + usize::from(i.container),
+        // whose `this` carries custom fields, a DB/Object/Reaching/OneOf
+        // receiver, or a captured lexical env is never cached.
+        let (this, this_cacheable) = match &f.this {
+            Value::Instance(i) if i.fields.is_none() => {
+                (i.class.key() * 2 + usize::from(i.container), true)
+            }
             // A static method: `this` is the class.
-            Value::Class(c) => usize::MAX - c.key(),
-            Value::OneOf(_) => return self.scan_func(f, false),
-            _ => 0,
+            Value::Class(c) => (usize::MAX - c.key(), true),
+            Value::Unknown | Value::Undefined | Value::Null => (0, true),
+            _ => (0, false),
         };
-        let key = (f.key(), this);
-        match self.fn_taint.get(&key) {
-            Some(Some(done)) if f.lexical_via.is_none() => return *done,
-            Some(None) => return false,
-            _ => {}
-        }
-        self.fn_taint.insert(key, None);
-        let found = self.scan_func(f, false);
-        if f.lexical_via.is_none() {
+        let cacheable = f.lexical_via.is_none() && f.env.is_none() && this_cacheable;
+        if cacheable {
+            let key = (f.key(), this);
+            match self.fn_taint.get(&key) {
+                Some(Some(done)) => return *done,
+                Some(None) => return false,
+                None => {}
+            }
+            self.fn_taint.insert(key, None);
+            let found = self.scan_func(f, false);
             self.fn_taint.insert(key, Some(found));
-        } else {
-            // A closure depends on where it was made: never cached.
-            self.fn_taint.remove(&key);
+            return found;
         }
+        // Non-cacheable closures/instances: track active `Rc<Func>` pointers
+        // independently of `fn_taint` so distinct `env`s or `fields` of the
+        // same AST node never collide, and return `true` past depth 32.
+        if self.taint_depth > 32 {
+            return true;
+        }
+        let ptr = Rc::as_ptr(f) as usize;
+        if !self.active_taint_funcs.insert(ptr) {
+            return false;
+        }
+        self.taint_depth += 1;
+        let found = self.scan_func(f, false);
+        self.taint_depth -= 1;
+        self.active_taint_funcs.remove(&ptr);
         found
     }
 
@@ -223,6 +244,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.frames.push(Frame {
             file: f.file,
             locals,
+            env: f.env.clone(),
             this: f.this.clone(),
             via: Rc::new(Vec::new()),
             exit: 0,
@@ -266,7 +288,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Counts the database calls of every function inside `v` as reached.
     pub(crate) fn mark_value_sites(&mut self, v: &Value<'a>) {
         match v {
-            Value::Func(f) => self.mark_func(f),
+            Value::Func(f) => {
+                let f = f.clone();
+                self.mark_func(&f);
+                for b in &f.bound {
+                    self.mark_value_sites(b);
+                }
+                if let Some(env) = &f.env {
+                    for v in env.values() {
+                        self.mark_value_sites(v);
+                    }
+                }
+            }
             Value::Object(o) => {
                 let o = o.clone();
                 o.props.iter().for_each(|(_, v)| self.mark_value_sites(v));
@@ -274,6 +307,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Array(items) | Value::Reaching(items) | Value::OneOf(items) => {
                 let items = items.clone();
                 items.iter().for_each(|v| self.mark_value_sites(v));
+            }
+            Value::Unresolved(dep) => {
+                let dep = dep.clone();
+                self.mark_implementations(&dep);
             }
             _ => {}
         }
@@ -374,6 +411,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         self.frames.push(Frame {
                             file: class.file,
                             locals: HashMap::new(),
+                            env: None,
                             this: instance.clone(),
                             via: Rc::new(Vec::new()),
                             exit: 0,
@@ -411,6 +449,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         this,
                         lexical_via: None,
                         name: None,
+                        env: None,
+                        this_bound: false,
                     });
                     if self.func_reaches_db(&f) {
                         return true;
@@ -513,6 +553,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 name: None,
                                 home: Some(cref),
                                 bound: Vec::new(),
+                                env: None,
+                                this_bound: false,
                             });
                             if self.counted_calls(f.key()).is_some() || self.scan_func(&f, false) {
                                 let text = self.p.span_text(file, dec.span);
@@ -561,6 +603,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         name: None,
                         home: Some(cref),
                         bound: Vec::new(),
+                        env: None,
+                        this_bound: false,
                     });
                     // Not through the cache: it holds the method with an
                     // instance of its own class only.
@@ -580,6 +624,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.frames.push(Frame {
                 file,
                 locals: HashMap::new(),
+                env: None,
                 this: Value::Unknown,
                 via: Rc::new(Vec::new()),
                 exit: 0,
@@ -709,6 +754,108 @@ impl<'a> Scan<'_, '_, 'a> {
     fn done(&self) -> bool {
         self.found && !self.mark
     }
+
+    /// Walks a direct `@Module({...})` object literal at module-load time:
+    /// `useValue` identifiers/literals/safe-`new` only register metadata,
+    /// whereas `useFactory` executes at NestJS bootstrap so its top-level body
+    /// (or referenced function) is always scanned, and any call, getter,
+    /// spread, computed key, or non-trivial `new` is scanned normally (#66
+    /// review round 2).
+    fn scan_module_meta_expr(&mut self, expr: &Expression<'a>, is_factory: bool) {
+        if self.done() {
+            return;
+        }
+        let expr = super::interp::strip_parens(expr);
+        if is_factory {
+            match expr {
+                Expression::ArrowFunctionExpression(a) => match &a.body {
+                    oxc_ast::ast::ArrowFunctionBody::FunctionBody(b) => {
+                        for st in &b.statements {
+                            self.visit_statement(st);
+                        }
+                    }
+                    other => {
+                        if let Some(e) = other.as_expression() {
+                            self.visit_expression(e);
+                        }
+                    }
+                },
+                Expression::FunctionExpression(f) => {
+                    if let Some(b) = &f.body {
+                        for st in &b.statements {
+                            self.visit_statement(st);
+                        }
+                    }
+                }
+                other => self.visit_expression(other),
+            }
+            return;
+        }
+        match expr {
+            Expression::Identifier(_)
+            | Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_) => {}
+            Expression::ObjectExpression(o) => {
+                for prop in &o.properties {
+                    match prop {
+                        oxc_ast::ast::ObjectPropertyKind::ObjectProperty(p) => {
+                            if p.key.static_name().is_none()
+                                && let Some(k) = p.key.as_expression()
+                            {
+                                self.visit_expression(k);
+                            }
+                            self.scan_module_meta_expr(
+                                &p.value,
+                                p.key.is_specific_static_name("useFactory"),
+                            );
+                        }
+                        oxc_ast::ast::ObjectPropertyKind::MethodProperty(m) => {
+                            if m.key.static_name().is_none()
+                                && let Some(k) = m.key.as_expression()
+                            {
+                                self.visit_expression(k);
+                            }
+                            let is_factory = m.key.is_specific_static_name("useFactory");
+                            if m.kind != oxc_ast::ast::ObjectMethodKind::Method {
+                                // A getter/setter inside `@Module({...})` runs
+                                // when NestJS reads the metadata at boot.
+                                let prev = self.skip_functions;
+                                self.skip_functions = false;
+                                self.visit_function(&m.value, oxc_semantic::ScopeFlags::empty());
+                                self.skip_functions = prev;
+                            } else if is_factory && let Some(b) = &m.value.body {
+                                for st in &b.statements {
+                                    self.visit_statement(st);
+                                }
+                            }
+                        }
+                        oxc_ast::ast::ObjectPropertyKind::SpreadProperty(s) => {
+                            self.visit_expression(&s.argument);
+                        }
+                    }
+                }
+            }
+            Expression::ArrayExpression(a) => {
+                for el in &a.elements {
+                    match el {
+                        oxc_ast::ast::ArrayExpressionElement::SpreadElement(s) => {
+                            self.visit_expression(&s.argument);
+                        }
+                        oxc_ast::ast::ArrayExpressionElement::Elision(_) => {}
+                        other => {
+                            if let Some(e) = other.as_expression() {
+                                self.scan_module_meta_expr(e, false);
+                            }
+                        }
+                    }
+                }
+            }
+            Expression::NewExpression(n) if self.ex.is_inert_new(self.ex.file(), n, 0) => {}
+            other => self.visit_expression(other),
+        }
+    }
 }
 
 impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
@@ -802,8 +949,65 @@ impl<'a> Visit<'a> for Scan<'_, '_, 'a> {
         walk::walk_property_definition(self, it);
     }
 
+    fn visit_decorator(&mut self, it: &oxc_ast::ast::Decorator<'a>) {
+        if self.done() {
+            return;
+        }
+        if self.skip_functions {
+            let decs = self.ex.decorators(self.ex.file(), std::slice::from_ref(it));
+            if self.ex.framework.module(&decs).is_some()
+                && let Expression::CallExpression(call) =
+                    super::interp::strip_parens(&it.expression)
+                && let [arg] = call.arguments.as_slice()
+                && let Some(arg_expr) = arg.as_expression()
+            {
+                let stripped = super::interp::strip_parens(arg_expr);
+                if matches!(stripped, Expression::ObjectExpression(_)) {
+                    self.scan_module_meta_expr(stripped, false);
+                    return;
+                }
+                // `@Module(META)` where `META` is a constant object with getters:
+                // scan its initializer with `skip_functions = false` so boot-time
+                // getter reads are never missed (#66 review round 2).
+                if let Expression::Identifier(id) = stripped
+                    && let Some((df, ds)) = self.ex.declaration(self.ex.file(), id)
+                    && let oxc_ast::AstKind::VariableDeclarator(d) =
+                        self.ex.p.files[df].semantic.symbol_declaration(ds).kind()
+                    && let Some(init) = &d.init
+                {
+                    let prev_file = self.ex.file();
+                    if df != prev_file {
+                        self.ex.frames.push(Frame {
+                            file: df,
+                            locals: HashMap::new(),
+                            env: None,
+                            this: Value::Unknown,
+                            via: Rc::new(Vec::new()),
+                            exit: 0,
+                            returns: Vec::new(),
+                            func: 0,
+                            breakables: Vec::new(),
+                            home: None,
+                        });
+                    }
+                    let prev = self.skip_functions;
+                    self.skip_functions = false;
+                    self.visit_expression(init);
+                    self.skip_functions = prev;
+                    if df != prev_file {
+                        self.ex.frames.pop();
+                    }
+                }
+            }
+        }
+        walk::walk_decorator(self, it);
+    }
+
     fn visit_new_expression(&mut self, it: &oxc_ast::ast::NewExpression<'a>) {
         if self.done() {
+            return;
+        }
+        if self.skip_functions && self.ex.is_inert_new(self.ex.file(), it, 0) {
             return;
         }
         if self.skip_functions
@@ -968,55 +1172,64 @@ pub(crate) fn leaves_early(stmts: &[Statement<'_>]) -> bool {
     exits.0
 }
 
+/// An inert expression that runs no code when evaluated (identifiers, literals,
+/// function/arrow expressions, and plain objects/arrays made of inert values).
+pub(crate) fn is_inert_expr(e: &Expression<'_>) -> bool {
+    match e {
+        Expression::Identifier(_)
+        | Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_) => true,
+        Expression::ParenthesizedExpression(p) => is_inert_expr(&p.expression),
+        Expression::TSAsExpression(t) => is_inert_expr(&t.expression),
+        Expression::TSSatisfiesExpression(t) => is_inert_expr(&t.expression),
+        Expression::TSNonNullExpression(t) => is_inert_expr(&t.expression),
+        Expression::TSTypeAssertion(t) => is_inert_expr(&t.expression),
+        Expression::ObjectExpression(o) => o.properties.iter().all(|p| match p {
+            oxc_ast::ast::ObjectPropertyKind::ObjectProperty(p) => {
+                p.key.static_name().is_some() && is_inert_expr(&p.value)
+            }
+            oxc_ast::ast::ObjectPropertyKind::MethodProperty(m) => {
+                m.kind == oxc_ast::ast::ObjectMethodKind::Method && m.key.static_name().is_some()
+            }
+            oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_) => false,
+        }),
+        Expression::ArrayExpression(a) => a.elements.iter().all(|el| match el {
+            oxc_ast::ast::ArrayExpressionElement::Elision(_) => true,
+            oxc_ast::ast::ArrayExpressionElement::SpreadElement(_) => false,
+            other => other.as_expression().is_some_and(is_inert_expr),
+        }),
+        Expression::ClassExpression(c) => {
+            c.decorators.is_empty()
+                && c.heritage
+                    .as_ref()
+                    .is_none_or(|h| is_inert_expr(&h.expression))
+                && c.body.body.iter().all(|el| match el {
+                    ClassElement::MethodDefinition(m) => {
+                        m.decorators.is_empty() && m.key.static_name().is_some()
+                    }
+                    ClassElement::PropertyDefinition(p) => {
+                        p.decorators.is_empty()
+                            && p.key.static_name().is_some()
+                            && (!p.r#static || p.value.as_ref().is_none_or(|v| is_inert_expr(v)))
+                    }
+                    ClassElement::TSIndexSignature(_) => true,
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
+}
+
 /// `const T = { A: a, B: b }`, `export const alias = fn`, `export const C =
 /// class { ... }`, or `export default fn`: inert bindings that run nothing
 /// when the module loads, whatever their values do when called.
 fn declares_table(stmt: &Statement<'_>) -> bool {
-    fn inert(e: &Expression<'_>) -> bool {
-        match e {
-            Expression::Identifier(_)
-            | Expression::StringLiteral(_)
-            | Expression::NumericLiteral(_)
-            | Expression::BooleanLiteral(_)
-            | Expression::NullLiteral(_)
-            | Expression::ArrowFunctionExpression(_)
-            | Expression::FunctionExpression(_) => true,
-            Expression::ParenthesizedExpression(p) => inert(&p.expression),
-            Expression::TSAsExpression(t) => inert(&t.expression),
-            Expression::TSSatisfiesExpression(t) => inert(&t.expression),
-            Expression::TSNonNullExpression(t) => inert(&t.expression),
-            Expression::TSTypeAssertion(t) => inert(&t.expression),
-            Expression::ObjectExpression(o) => o.properties.iter().all(|p| match p {
-                oxc_ast::ast::ObjectPropertyKind::ObjectProperty(p) => {
-                    p.key.static_name().is_some() && inert(&p.value)
-                }
-                oxc_ast::ast::ObjectPropertyKind::MethodProperty(m) => {
-                    m.kind == oxc_ast::ast::ObjectMethodKind::Method
-                        && m.key.static_name().is_some()
-                }
-                oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_) => false,
-            }),
-            Expression::ClassExpression(c) => {
-                c.decorators.is_empty()
-                    && c.heritage.as_ref().is_none_or(|h| inert(&h.expression))
-                    && c.body.body.iter().all(|el| match el {
-                        ClassElement::MethodDefinition(m) => {
-                            m.decorators.is_empty() && m.key.static_name().is_some()
-                        }
-                        ClassElement::PropertyDefinition(p) => {
-                            p.decorators.is_empty()
-                                && p.key.static_name().is_some()
-                                && (!p.r#static || p.value.as_ref().is_none_or(|v| inert(v)))
-                        }
-                        ClassElement::TSIndexSignature(_) => true,
-                        _ => false,
-                    })
-            }
-            _ => false,
-        }
-    }
     if let Statement::ExportDefaultDeclaration(e) = stmt {
-        return e.declaration.as_expression().is_some_and(|e| inert(e));
+        return e.declaration.as_expression().is_some_and(is_inert_expr);
     }
     let decl = match stmt {
         Statement::VariableDeclaration(d) => &**d,
@@ -1029,7 +1242,7 @@ fn declares_table(stmt: &Statement<'_>) -> bool {
     decl.kind == oxc_ast::ast::VariableDeclarationKind::Const
         && decl.declarations.iter().all(|d| {
             matches!(d.id, oxc_ast::ast::BindingPattern::BindingIdentifier(_))
-                && d.init.as_ref().is_some_and(|init| inert(init))
+                && d.init.as_ref().is_some_and(|init| is_inert_expr(init))
         })
 }
 

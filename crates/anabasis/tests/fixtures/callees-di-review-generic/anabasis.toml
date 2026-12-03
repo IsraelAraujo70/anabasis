@@ -1,0 +1,5 @@
+[entry_points]
+mode = "generic"
+
+[entities.Job]
+terminal = ["DONE"]

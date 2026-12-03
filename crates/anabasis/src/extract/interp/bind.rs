@@ -188,8 +188,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 matches!(a, Value::Object(_) | Value::Array(_))
                     && (self.escapes(file, symbol, nesting(a)) || self.object_may_change(a))
             }),
-            Value::Object(_) => {
-                self.escapes(file, symbol, nesting(&value)) || self.object_may_change(&value)
+            Value::Object(o) => {
+                let safe_methods = self.this_free_object_methods(o);
+                self.escapes_with_safe_methods(file, symbol, nesting(&value), &safe_methods)
+                    || self.object_may_change(&value)
             }
             Value::Array(_) => self.escapes(file, symbol, nesting(&value)),
             _ => false,
@@ -205,9 +207,27 @@ impl<'p, 'a> Extractor<'p, 'a> {
             _ => value,
         }
     }
+    /// Property names on a closed object literal whose values are `this`-free
+    /// functions (or `OneOf` of them) and never written anywhere in the
+    /// project: calling `opts.onRun(...)` cannot observe `opts` through `this`.
+    pub(crate) fn this_free_object_methods(&self, obj: &Obj<'a>) -> Vec<String> {
+        if obj.opaque {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (key, _) in &obj.props {
+            if self.writes.writes(key) || out.contains(key) {
+                continue;
+            }
+            if value_is_this_free_fn(&obj.get(key)) {
+                out.push(key.clone());
+            }
+        }
+        out
+    }
     /// Whether code may give this object a property it is read for: some
     /// property it holds, or the status, is written in memory somewhere.
-    fn object_may_change(&self, value: &Value<'a>) -> bool {
+    pub(crate) fn object_may_change(&self, value: &Value<'a>) -> bool {
         fn keys<'v>(v: &'v Value<'_>, out: &mut Vec<&'v str>) {
             match v {
                 Value::Object(o) => {
@@ -298,6 +318,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let Some(symbol) = f.id.as_ref().and_then(|id| id.symbol_id.get()) else {
             return;
         };
+        let env = self.capture_env(FuncKind::Function(f), Some(symbol));
         let func = Func {
             home: None,
             bound: Vec::new(),
@@ -306,10 +327,30 @@ impl<'p, 'a> Extractor<'p, 'a> {
             this: Value::Unknown,
             lexical_via: Some(self.frame().via.clone()),
             name: f.id.as_ref().map(|id| id.name.as_str().to_owned()),
+            env,
+            this_bound: false,
         };
         self.frame_mut()
             .locals
             .insert(symbol, Value::Func(Rc::new(func)));
+    }
+}
+
+/// Whether `v` is a function (or `OneOf` of functions / nullish) that never
+/// reads `this`, `arguments` or `eval` when called as an object method.
+fn value_is_this_free_fn(v: &Value<'_>) -> bool {
+    match v {
+        Value::Func(f) => match f.kind {
+            FuncKind::Arrow(_) => true,
+            FuncKind::Function(func) => {
+                let (uses_this, uses_args) = super::escape::reads_this_or_arguments(func);
+                !uses_this && !uses_args
+            }
+        },
+        Value::OneOf(alts) => alts
+            .iter()
+            .all(|a| matches!(a, Value::Undefined | Value::Null) || value_is_this_free_fn(a)),
+        _ => false,
     }
 }
 

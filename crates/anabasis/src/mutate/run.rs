@@ -4,14 +4,49 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use miette::Report as Error;
 
 use crate::baseline::{self, Entry};
 use crate::check::{self, Verdict};
-use crate::ir::{Ir, Uncovered};
+use crate::config::TypecheckMode;
+use crate::ir::{
+    Cond, Entity, Ir, Key, KeyPart, Lock, NumField, Op, Process, Provider, Rule, Term,
+    TransitionTable, Uncovered, UserPromise,
+};
 
-use super::{Edit, Mutant, Original, Outcome, Report, Status, VERSION, report};
+use super::typecheck::{self, CheckResult, Setup, Typechecker};
+use super::{Edit, Mutant, Options, Original, Outcome, Report, Status, Threshold, VERSION, report};
+
+/// What slices were compiled (`built`) and model-checked (`checked`) for one
+/// mutant (recorded for unit tests proving unselected / over-budget slices are
+/// skipped).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct MutantWork {
+    built: Vec<String>,
+    checked: Vec<String>,
+}
+
+/// Fingerprint of one selected slice, matching [`check::Slice`] equality while
+/// compiling only the slices in `wanted` (never compiling unselected entities
+/// or `unbuilt` slices).
+#[derive(Debug, PartialEq)]
+struct SelectedSlice {
+    ir_version: u32,
+    entities: Vec<Entity>,
+    processes: Vec<Process>,
+    transition_tables: Vec<TransitionTable>,
+    promises: Vec<UserPromise>,
+    providers: Vec<Provider>,
+    instances: u32,
+    values: Option<(i64, i64)>,
+    rows: u32,
+    symmetry: bool,
+    budget: (u64, u64, u64),
+    excluded: Option<Vec<check::report::Excluded>>,
+    over: Option<check::run::Over>,
+}
 
 /// What the unmutated original project had, against which every mutant is
 /// judged.
@@ -33,14 +68,13 @@ struct OverBudget {
     /// original (`runs == 0`): they count as changed by every mutant that
     /// changes the IR, without rebuilding them.
     unbuilt: BTreeSet<String>,
-    /// Whether any built-in entity slice is in `unbuilt`: if so, calling
-    /// `slices_budgeted` would re-attempt building that entity (since
-    /// `slices_budgeted` always walks every entity with `status.is_some()`),
-    /// so we avoid calling `slices_budgeted` on mutants altogether.
-    has_unbuilt_entity: bool,
-    /// Original slices built with `over: None` and stamped with `opts.budget`,
-    /// keyed by `Slice::key`. Empty when `has_unbuilt_entity` is true.
-    orig_slices: BTreeMap<String, check::Slice>,
+    /// Selected original slices built with `over: None` and stamped with
+    /// `opts.budget`, keyed by slice key. Built via [`slices_budgeted_of`] so
+    /// unselected entities and `unbuilt` slices are never compiled.
+    orig_slices: BTreeMap<String, SelectedSlice>,
+    /// Keys built while constructing this cache (for tests proving unselected
+    /// entities are skipped).
+    cache_built: Vec<String>,
 }
 
 /// What running `check_since_of` on a mutant produced.
@@ -55,16 +89,23 @@ struct Checked {
 
 /// What was observed when preparing, extracting, and checking one mutant.
 enum Observed {
-    /// Reading, validating edits, parsing, or extracting the mutant failed.
+    /// Reading, validating edits, parsing, extracting, or `tsc` typechecking
+    /// failed -> `Invalid`.
     LoadErr(String),
+    /// An external tool (`tsc`) failed to execute -> `Unknown`.
+    ToolErr(String),
     /// The mutant extracted; `check` is `None` when the checker was skipped
     /// (already `not_modeled`, or the IR did not change), or the result of
-    /// `check_since_of`.
+    /// checking selected slices.
     Extracted {
         uncovered: Vec<Uncovered>,
         havoc_calls: usize,
         /// The mutant's IR is the original's: no model at all can differ.
         same_ir: bool,
+        /// Under `--entity`, whether an unselected entity's model may read the
+        /// mutated IR (when `false` and `covered_by` is empty, no model in the
+        /// project changed -> `NotCovered`).
+        unselected_may_read: bool,
         check: Option<Result<Checked, String>>,
     },
 }
@@ -78,24 +119,37 @@ struct Decision {
     why: Option<String>,
 }
 
-/// The report of `mutants` on the project at `dir`, checking only the
-/// models of `entities` (all when empty).
-pub(super) fn run(dir: &Path, entities: &[String], mutants: Vec<Mutant>) -> Result<Report, Error> {
-    let (report, _) = run_recording_checked(dir, entities, mutants)?;
+/// The report of `mutants` on the project at `dir`, honoring `options`.
+pub(super) fn run(dir: &Path, options: &Options, mutants: Vec<Mutant>) -> Result<Report, Error> {
+    let (report, _, _) = run_recording_work(dir, options, mutants)?;
     Ok(report)
 }
 
-/// [`run`], also returning the slice keys the checker actually ran on each
-/// mutant (for tests proving over-budget original slices are skipped).
-fn run_recording_checked(
+/// [`run`], also returning the slice keys compiled for the over-budget cache
+/// and the `(built, checked)` slice keys per mutant (for unit tests).
+fn run_recording_work(
     dir: &Path,
-    entities: &[String],
+    options: &Options,
     mutants: Vec<Mutant>,
-) -> Result<(Report, Vec<Vec<String>>), Error> {
+) -> Result<(Report, Vec<String>, Vec<MutantWork>), Error> {
     let original = crate::load(dir)?;
-    crate::validate_entities(&original.ir, entities)?;
+    crate::validate_entities(&original.ir, &options.entities)?;
     let opts = crate::options(check::Checker::everystate(), &original.config, None)?;
+    let entities = &options.entities;
     let keep = |entity: &str| entities.is_empty() || entities.iter().any(|n| n == entity);
+
+    let min_score_pct = match options.min_score.or(original.config.mutate.min_score) {
+        Some(v) => Some(super::validate_min_score(v, "min_score")?),
+        None => None,
+    };
+    let typecheck_mode = options
+        .typecheck
+        .or(original.config.mutate.typecheck)
+        .unwrap_or(TypecheckMode::Off);
+    let (typechecker, typecheck_note) = match typecheck::setup(dir, typecheck_mode)? {
+        Setup::Enabled(tc) => (Some(tc), None),
+        Setup::Disabled { note } => (None, note),
+    };
 
     let mut orig_inc =
         check::check_since_of(&original.ir, &opts, &check::Baseline::default(), &keep)?;
@@ -119,12 +173,16 @@ fn run_recording_checked(
             &keep,
         )
     });
+    let cache_built = over_budget
+        .as_ref()
+        .map(|ob| ob.cache_built.clone())
+        .unwrap_or_default();
 
     // Mutants run one after the other: each check already uses the cores.
     let mut outcomes = Vec::with_capacity(mutants.len());
-    let mut checked_per_mutant = Vec::with_capacity(mutants.len());
+    let mut work_per_mutant = Vec::with_capacity(mutants.len());
     for mutant in mutants {
-        let (obs, checked_keys) = observe(
+        let (obs, work) = observe(
             dir,
             &mutant,
             &opts,
@@ -132,9 +190,10 @@ fn run_recording_checked(
             &original.ir,
             &orig_inc.baseline,
             over_budget.as_ref(),
+            typechecker.as_ref(),
             &keep,
         );
-        checked_per_mutant.push(checked_keys);
+        work_per_mutant.push(work);
         let decision = decide(&orig_state, obs);
         outcomes.push(Outcome {
             id: mutant.id(),
@@ -147,9 +206,12 @@ fn run_recording_checked(
     }
 
     let mut notes = Vec::new();
+    if let Some(note) = typecheck_note {
+        notes.push(note);
+    }
     if !entities.is_empty() {
         notes.push(format!(
-            "only the models of {} were checked (--entity): a mutant that survives here may be noticed by a model left out, one that changes the IR and none of these models has no verdict, and the score is of these models alone",
+            "only the models of {} were checked (--entity): a mutant that survives here may be noticed by a model left out, one that changes the IR and none of these models has no verdict when a model left out may read it, and the score is of these models alone",
             entities.join(", ")
         ));
     }
@@ -163,10 +225,13 @@ fn run_recording_checked(
         notes.push("no mutant to check: the score says nothing about the promises".into());
     }
 
+    let score = report::score(&outcomes);
+    let threshold = min_score_pct.map(|pct| Threshold::evaluate(pct, &score));
     let report = Report {
         mutate: VERSION,
         checker: opts.checker.name().into(),
-        score: report::score(&outcomes),
+        score,
+        threshold,
         original: Original {
             findings: orig_entries.len(),
             too_large: orig_too_large,
@@ -175,12 +240,14 @@ fn run_recording_checked(
         notes,
         no_verdict_exit: opts.budget.exit,
     };
-    Ok((report, checked_per_mutant))
+    Ok((report, cache_built, work_per_mutant))
 }
 
-/// Applies `mutant` in memory, extracts, and (unless already `not_modeled`)
-/// checks the slices that changed against `orig_baseline`, skipping any slice
-/// that already went over budget on the original project.
+/// Applies `mutant` in memory, parses/extracts, optionally typechecks with
+/// `tsc`, and (unless already `invalid`, `not_modeled`, `same_ir`, or proven
+/// unable to affect any selected entity under `--entity`) checks the selected
+/// slices that changed against `orig_baseline`, skipping any slice that
+/// already went over budget on the original project.
 #[allow(clippy::too_many_arguments)]
 fn observe(
     dir: &Path,
@@ -190,26 +257,41 @@ fn observe(
     orig_ir: &Ir,
     orig_baseline: &check::Baseline,
     over_budget: Option<&OverBudget>,
+    typechecker: Option<&Typechecker>,
     keep: &dyn Fn(&str) -> bool,
-) -> (Observed, Vec<String>) {
+) -> (Observed, MutantWork) {
     let path = dir.join(&mutant.at.file);
     let source = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) => {
             return (
                 Observed::LoadErr(format!("cannot read {}: {e}", path.display())),
-                Vec::new(),
+                MutantWork::default(),
             );
         }
     };
     if let Err(why) = validate_edits(&source, &mutant.edits) {
-        return (Observed::LoadErr(why), Vec::new());
+        return (Observed::LoadErr(why), MutantWork::default());
     }
     let mutated = mutant.apply(&source);
     let loaded = match crate::load_with(dir, Some((&mutant.at.file, &mutated))) {
         Ok(loaded) => loaded,
-        Err(e) => return (Observed::LoadErr(e.to_string()), Vec::new()),
+        Err(e) => return (Observed::LoadErr(e.to_string()), MutantWork::default()),
     };
+    // Per-mutant TypeScript type check runs before `not_modeled` / `same_ir` /
+    // model checking: a mutant that fails `tsc` is `Invalid`, never `Killed`,
+    // `Survived`, or `NotCovered`.
+    if let Some(tc) = typechecker {
+        match tc.check_mutant(&mutant.at.file, &source, &mutated) {
+            CheckResult::Pass => {}
+            CheckResult::TypeError(why) => {
+                return (Observed::LoadErr(why), MutantWork::default());
+            }
+            CheckResult::ToolError(why) => {
+                return (Observed::ToolErr(why), MutantWork::default());
+            }
+        }
+    }
     // Code the extractor does not follow becomes "anything may happen" and
     // breaks promises by itself, so stop before running the checker.
     if not_modeled_why(orig, &loaded.ir.uncovered, loaded.calls.havoc).is_some() {
@@ -218,9 +300,10 @@ fn observe(
                 uncovered: loaded.ir.uncovered,
                 havoc_calls: loaded.calls.havoc,
                 same_ir: false,
+                unselected_may_read: false,
                 check: None,
             },
-            Vec::new(),
+            MutantWork::default(),
         );
     }
     // The models are built from the IR alone: with the original's IR no
@@ -231,35 +314,71 @@ fn observe(
                 uncovered: loaded.ir.uncovered,
                 havoc_calls: loaded.calls.havoc,
                 same_ir: true,
+                unselected_may_read: false,
                 check: None,
             },
-            Vec::new(),
+            MutantWork::default(),
+        );
+    }
+    // Under `--entity`, when no selected slice was unbuilt on the original,
+    // cheaply prove whether the IR diff can affect any selected entity's model
+    // before compiling or checking any selected model.
+    let has_unbuilt_selected = over_budget.is_some_and(|ob| !ob.unbuilt.is_empty());
+    if orig.scoped
+        && !has_unbuilt_selected
+        && !ir_diff_may_affect_entities(orig_ir, &loaded.ir, &opts.scope, keep)
+    {
+        let unselected_may_read =
+            ir_diff_may_affect_entities(orig_ir, &loaded.ir, &opts.scope, &|e| !keep(e));
+        return (
+            Observed::Extracted {
+                uncovered: loaded.ir.uncovered,
+                havoc_calls: loaded.calls.havoc,
+                same_ir: false,
+                unselected_may_read,
+                check: Some(Ok(Checked {
+                    changed: Vec::new(),
+                    too_large: BTreeSet::new(),
+                    findings: Vec::new(),
+                })),
+            },
+            MutantWork::default(),
         );
     }
     match check_mutant(&loaded, opts, orig, orig_baseline, over_budget, keep) {
-        Ok((checked, checked_keys)) => (
-            Observed::Extracted {
-                same_ir: false,
-                uncovered: loaded.ir.uncovered,
-                havoc_calls: loaded.calls.havoc,
-                check: Some(Ok(checked)),
-            },
-            checked_keys,
-        ),
+        Ok((checked, work)) => {
+            let unselected_may_read = if orig.scoped && checked.changed.is_empty() {
+                ir_diff_may_affect_entities(orig_ir, &loaded.ir, &opts.scope, &|e| !keep(e))
+            } else {
+                false
+            };
+            (
+                Observed::Extracted {
+                    same_ir: false,
+                    uncovered: loaded.ir.uncovered,
+                    havoc_calls: loaded.calls.havoc,
+                    unselected_may_read,
+                    check: Some(Ok(checked)),
+                },
+                work,
+            )
+        }
         Err(e) => (
             Observed::Extracted {
                 same_ir: false,
                 uncovered: loaded.ir.uncovered,
                 havoc_calls: loaded.calls.havoc,
+                unselected_may_read: false,
                 check: Some(Err(e)),
             },
-            Vec::new(),
+            MutantWork::default(),
         ),
     }
 }
 
 /// Checks `loaded` against `orig_baseline`, never re-running the model checker
-/// on slices that already went over budget on the original project.
+/// on slices that already went over budget on the original project and never
+/// compiling unselected entities under `--entity`.
 fn check_mutant(
     loaded: &crate::Loaded,
     opts: &check::Options,
@@ -267,63 +386,58 @@ fn check_mutant(
     orig_baseline: &check::Baseline,
     over_budget: Option<&OverBudget>,
     keep: &dyn Fn(&str) -> bool,
-) -> Result<(Checked, Vec<String>), String> {
+) -> Result<(Checked, MutantWork), String> {
     let Some(ob) = over_budget else {
         let mut inc = check::check_since_of(&loaded.ir, opts, orig_baseline, keep)
             .map_err(|e| e.to_string())?;
         loaded.functions.annotate(&mut inc.report);
         let too_large = too_large_slices(&inc.report).into_iter().collect();
         let findings = baseline::entries(&inc.report, &[]);
+        let built: Vec<String> = check::slice_keys(&loaded.ir)
+            .into_iter()
+            .filter(|(e, _)| keep(e))
+            .map(|(_, k)| k)
+            .collect();
         return Ok((
             Checked {
                 changed: inc.changed,
                 too_large,
                 findings,
             },
-            inc.checked,
+            MutantWork {
+                built,
+                checked: inc.checked,
+            },
         ));
     };
 
-    // 1. Determine which original over-budget slices this mutant changed,
-    //    without running model-checker exploration on any of them.
+    let mut work = MutantWork::default();
+
+    // 1. Determine which original over-budget selected slices this mutant
+    //    changed, compiling ONLY those `built_over` slices (never unselected
+    //    entities or `unbuilt` slices) and running zero model-checker work.
     let mut changed_over: BTreeSet<String> = ob.unbuilt.iter().cloned().collect();
     let built_over: BTreeSet<String> = orig.too_large.difference(&ob.unbuilt).cloned().collect();
-    let mutant_over: BTreeMap<String, check::Slice> = if built_over.is_empty() {
-        BTreeMap::new()
-    } else if ob.has_unbuilt_entity {
-        // An unbuilt entity is already in `changed_over` for every mutant that
-        // changes the IR, so skip calling `slices_budgeted` (which would try to
-        // re-compile the unbuilt entity) and conservatively include `built_over`.
-        changed_over.extend(built_over.iter().cloned());
-        BTreeMap::new()
-    } else {
-        // Keep every entity's `status` intact so `summaries::resolve` produces
-        // identical slices to `check_since_of`; filter only promises.
-        let over_ir = prune_promises(&loaded.ir, &built_over);
-        let slices: BTreeMap<String, check::Slice> = check::slices_budgeted(
-            &over_ir,
-            opts.instances,
-            opts.values,
-            opts.rows,
-            opts.symmetry,
-            &opts.scope,
-            &opts.budget,
-        )
-        .into_iter()
-        .map(|s| (s.key(), s))
-        .collect();
+    if !built_over.is_empty() {
+        let (slices, built_keys) = slices_budgeted_of(&loaded.ir, opts, &opts.budget, &built_over);
+        work.built.extend(built_keys);
         for key in &built_over {
-            // `ob.orig_slices[key]` was built with `over: None` on the
-            // original, so a mutant slice that hits `Over::Time` (`over: Some`)
-            // also compares unequal and is conservatively marked changed.
-            if slices.get(key) != ob.orig_slices.get(key) {
+            // Any slice that hit a build budget (`over.is_some()`) is always
+            // treated as changed (matching `check_since_of`), as is any slice
+            // differing from `ob.orig_slices[key]` (which is guaranteed to have
+            // `over: None`).
+            let changed = match slices.get(key) {
+                Some(s) => s.over.is_some() || ob.orig_slices.get(key) != Some(s),
+                None => true,
+            };
+            if changed {
                 changed_over.insert(key.clone());
             }
         }
-        slices
-    };
+    }
 
-    // 2. Check only the slices that finished within budget on the original.
+    // 2. Check only the selected slices that finished within budget on the
+    //    original.
     let mut check_ir = loaded.ir.clone();
     check_ir.promises.retain(|p| {
         keep(&p.entity)
@@ -334,7 +448,7 @@ fn check_mutant(
     let mut fully_over_entities = BTreeSet::new();
     let mut mixed_over_entities = BTreeSet::new();
     for entity in &check_ir.entities {
-        if orig.too_large.contains(&entity.name) {
+        if keep(&entity.name) && orig.too_large.contains(&entity.name) {
             let has_kept_promise = check_ir.promises.iter().any(|p| p.entity == entity.name);
             if has_kept_promise {
                 mixed_over_entities.insert(entity.name.clone());
@@ -343,71 +457,162 @@ fn check_mutant(
             }
         }
     }
-    let keep_check = |entity: &str| keep(entity) && !fully_over_entities.contains(entity);
 
-    let mut inc = if mixed_over_entities.is_empty() || ob.has_unbuilt_entity {
-        // When `has_unbuilt_entity` is true, `ob.orig_slices` and `mutant_over`
-        // are empty (to avoid recompiling the unbuilt entity inside
-        // `slices_budgeted`); reuse `orig_baseline` so under-budget slices
-        // still keep incremental reuse and accurate `covered_by`.
-        check::check_since_of(&check_ir, opts, orig_baseline, &keep_check)
-            .map_err(|e| e.to_string())?
-    } else {
-        // Rare case: an entity's built-in slice was over budget while one of
-        // its user promises stayed within budget. Reuse `mutant_over`'s
-        // built-in slices (already compiled with intact `ir.entities`) and
-        // `ob.orig_slices` for unchanged under-budget slices in
-        // `Baseline::unchecked`, avoiding a second `slices_budgeted` call.
-        // Note: if the mixed built-in slice itself timed out during compilation
-        // (`unbuilt`), `check_since_of` still builds it once without exploring.
-        let mut skip: Vec<check::Slice> = ob
-            .orig_slices
-            .iter()
-            .filter(|(k, _)| !orig.too_large.contains(*k))
-            .map(|(_, s)| s.clone())
-            .collect();
-        for entity in &mixed_over_entities {
-            if let Some(slice) = mutant_over.get(entity) {
-                skip.push(slice.clone());
-            }
-        }
-        let baseline = check::Baseline::unchecked(skip);
-        check::check_since_of(&check_ir, opts, &baseline, &keep_check).map_err(|e| e.to_string())?
+    let mut all_changed: BTreeSet<String> = changed_over;
+    let mut all_too_large: BTreeSet<String> = BTreeSet::new();
+    let mut all_findings: Vec<Entry> = Vec::new();
+
+    // 2a. Non-mixed selected entities: reuse `orig_baseline` directly.
+    let keep_non_mixed = |entity: &str| {
+        keep(entity)
+            && !fully_over_entities.contains(entity)
+            && !mixed_over_entities.contains(entity)
     };
-
-    loaded.functions.annotate(&mut inc.report);
-    let mut too_large: BTreeSet<String> = too_large_slices(&inc.report).into_iter().collect();
-    for entity in &mixed_over_entities {
-        too_large.remove(entity);
-    }
-    let findings: Vec<Entry> = baseline::entries(&inc.report, &[])
+    let has_non_mixed = check::slice_keys(&check_ir)
         .into_iter()
-        .filter(|e| !orig.too_large.contains(&entry_slice_key(e)))
-        .collect();
+        .any(|(e, _)| keep_non_mixed(e));
+    if has_non_mixed {
+        let mut inc = check::check_since_of(&check_ir, opts, orig_baseline, &keep_non_mixed)
+            .map_err(|e| e.to_string())?;
+        loaded.functions.annotate(&mut inc.report);
+        work.built.extend(
+            check::slice_keys(&check_ir)
+                .into_iter()
+                .filter(|(e, _)| keep_non_mixed(e))
+                .map(|(_, k)| k),
+        );
+        work.checked.extend(inc.checked);
+        all_changed.extend(inc.changed);
+        all_too_large.extend(too_large_slices(&inc.report));
+        all_findings.extend(
+            baseline::entries(&inc.report, &[])
+                .into_iter()
+                .filter(|e| !orig.too_large.contains(&entry_slice_key(e))),
+        );
+    }
+
+    // 2b. Rare mixed case: a selected entity's built-in slice was over budget
+    //     while one of its user promises stayed within budget. Compare its
+    //     under-budget promises with `slices_budgeted_of`, and check only the
+    //     ones that changed while skipping the built-in slice via a built-in-
+    //     only `Baseline::unchecked` (compiling zero unselected entities).
+    if !mixed_over_entities.is_empty() {
+        let mixed_promise_keys: BTreeSet<String> = check_ir
+            .promises
+            .iter()
+            .filter(|p| mixed_over_entities.contains(&p.entity))
+            .map(|p| format!("{}: {}", p.entity, p.name))
+            .collect();
+        let (mutant_mixed_promises, built_keys) =
+            slices_budgeted_of(&check_ir, opts, &opts.budget, &mixed_promise_keys);
+        work.built.extend(built_keys);
+        let changed_mixed_promises: BTreeSet<String> = mixed_promise_keys
+            .iter()
+            .filter(|k| match mutant_mixed_promises.get(*k) {
+                Some(s) => s.over.is_some() || ob.orig_slices.get(*k) != Some(s),
+                None => true,
+            })
+            .cloned()
+            .collect();
+        if !changed_mixed_promises.is_empty() {
+            let mut mixed_ir = check_ir.clone();
+            mixed_ir
+                .promises
+                .retain(|p| changed_mixed_promises.contains(&format!("{}: {}", p.entity, p.name)));
+            let active_mixed: BTreeSet<String> =
+                mixed_ir.promises.iter().map(|p| p.entity.clone()).collect();
+            let skip_builtin = builtin_slices_for_mixed(&mixed_ir, &active_mixed, opts);
+            let baseline = check::Baseline::unchecked(skip_builtin);
+            let keep_mixed = |entity: &str| active_mixed.contains(entity);
+            let mut inc = check::check_since_of(&mixed_ir, opts, &baseline, &keep_mixed)
+                .map_err(|e| e.to_string())?;
+            loaded.functions.annotate(&mut inc.report);
+            work.checked.extend(
+                inc.checked
+                    .into_iter()
+                    .filter(|k| !mixed_over_entities.contains(k)),
+            );
+            all_changed.extend(
+                inc.changed
+                    .into_iter()
+                    .filter(|k| !mixed_over_entities.contains(k)),
+            );
+            for key in too_large_slices(&inc.report) {
+                if !mixed_over_entities.contains(&key) {
+                    all_too_large.insert(key);
+                }
+            }
+            all_findings.extend(
+                baseline::entries(&inc.report, &[])
+                    .into_iter()
+                    .filter(|e| !orig.too_large.contains(&entry_slice_key(e))),
+            );
+        }
+    }
 
     // 3. Reconstruct `changed` in canonical slice order.
-    let mut changed_set: BTreeSet<String> = inc
-        .changed
-        .into_iter()
-        .filter(|k| !mixed_over_entities.contains(k))
-        .collect();
-    changed_set.extend(changed_over);
-    let mut changed = Vec::with_capacity(changed_set.len());
+    let mut changed = Vec::with_capacity(all_changed.len());
     for (entity, key) in check::slice_keys(&loaded.ir) {
-        if keep(entity) && changed_set.remove(&key) {
+        if keep(entity) && all_changed.remove(&key) {
             changed.push(key);
         }
     }
-    changed.extend(changed_set);
+    changed.extend(all_changed);
 
     Ok((
         Checked {
             changed,
-            too_large,
-            findings,
+            too_large: all_too_large,
+            findings: all_findings,
         },
-        inc.checked,
+        work,
     ))
+}
+
+/// Builds `check::Slice` ONLY for the built-in slices of `mixed_entities`
+/// (never compiling any unselected or other entity), preserving every other
+/// entity's status field name inside `Entity::fields` so `summaries::resolve`
+/// behaves identically to `check_since_of`.
+fn builtin_slices_for_mixed(
+    ir: &Ir,
+    mixed_entities: &BTreeSet<String>,
+    opts: &check::Options,
+) -> Vec<check::Slice> {
+    let mut builtin_ir = ir.clone();
+    builtin_ir.promises.clear();
+    for entity in &mut builtin_ir.entities {
+        if !mixed_entities.contains(&entity.name)
+            && let Some(sf) = entity.status.take()
+            && !entity.fields.iter().any(|f| f.name == sf.field)
+        {
+            entity.fields.push(NumField {
+                name: sf.field,
+                enum_name: Some(sf.enum_name),
+                values: entity.states.iter().map(|s| s.name.clone()).collect(),
+                at: sf.at,
+                scale: None,
+            });
+        }
+    }
+    let build_seconds = opts.budget.seconds.saturating_mul(4).max(30);
+    let build_budget = check::Budget {
+        seconds: build_seconds,
+        total: build_seconds.saturating_mul((mixed_entities.len() as u64).max(1)),
+        states: opts.budget.states,
+        exit: opts.budget.exit,
+    };
+    check::slices_budgeted(
+        &builtin_ir,
+        opts.instances,
+        opts.values,
+        opts.rows,
+        opts.symmetry,
+        &opts.scope,
+        &build_budget,
+    )
+    .into_iter()
+    .map(|s| s.budgeted(&opts.budget))
+    .collect()
 }
 
 fn build_over_budget_cache(
@@ -430,67 +635,697 @@ fn build_over_budget_cache(
         }
     }
 
-    let has_unbuilt_entity = orig_ir
-        .entities
-        .iter()
-        .any(|e| e.status.is_some() && unbuilt.contains(&e.name));
+    // Only cache selected slices that are actually needed:
+    // 1. over-budget slices that built within budget on the original (`runs > 0`),
+    // 2. under-budget promises belonging to a mixed over-budget entity (whose
+    //    built-in slice is in `orig_too_large`).
     let wanted: BTreeSet<String> = check::slice_keys(orig_ir)
         .into_iter()
-        .filter(|(e, k)| keep(e) && !unbuilt.contains(k))
+        .filter(|(e, k)| {
+            keep(e)
+                && !unbuilt.contains(k)
+                && (orig_too_large.contains(k) || orig_too_large.contains(*e))
+        })
         .map(|(_, k)| k)
         .collect();
-    let orig_slices = if wanted.is_empty() || has_unbuilt_entity {
-        BTreeMap::new()
+    let (orig_slices, cache_built) = if wanted.is_empty() {
+        (BTreeMap::new(), Vec::new())
     } else {
-        // Every slice in `wanted` already built within budget on the original
-        // (`runs > 0`). Build with a generous compilation deadline and re-stamp
-        // `opts.budget` so `orig_slices[k]` is guaranteed to have `over: None`
-        // (ensuring any mutant slice that hits `Over::Time` compares unequal),
-        // while keeping `ir.entities` untouched for exact `Slice` equality.
-        let pruned = prune_promises(orig_ir, &wanted);
-        let slice_count = pruned
-            .entities
-            .iter()
-            .filter(|e| e.status.is_some())
-            .count()
-            + pruned.promises.len();
+        // Every slice in `wanted` is selected AND built within budget on the
+        // original (`runs > 0`). Build with a generous compilation deadline
+        // and re-stamp `opts.budget` so `orig_slices[k]` has `over: None`
+        // (ensuring any mutant slice hitting `Over::Time` compares unequal),
+        // compiling ONLY `wanted` slices (never unselected or `unbuilt` ones).
         let build_seconds = opts.budget.seconds.saturating_mul(4).max(30);
         let build_budget = check::Budget {
             seconds: build_seconds,
-            total: build_seconds.saturating_mul((slice_count as u64).max(1)),
+            total: build_seconds.saturating_mul((wanted.len() as u64).max(1)),
             states: opts.budget.states,
             exit: opts.budget.exit,
         };
-        check::slices_budgeted(
-            &pruned,
-            opts.instances,
-            opts.values,
-            opts.rows,
-            opts.symmetry,
-            &opts.scope,
-            &build_budget,
-        )
-        .into_iter()
-        .filter(|s| wanted.contains(&s.key()))
-        .map(|s| (s.key(), s.budgeted(&opts.budget)))
-        .collect()
+        let (mut slices, built) = slices_budgeted_of(orig_ir, opts, &build_budget, &wanted);
+        let mut timed_out = Vec::new();
+        for (key, slice) in &mut slices {
+            if slice.over.is_some() {
+                timed_out.push(key.clone());
+            } else {
+                slice.budget = (opts.budget.seconds, opts.budget.total, opts.budget.states);
+            }
+        }
+        for key in timed_out {
+            slices.remove(&key);
+            // Only move genuinely over-budget slices into `unbuilt`; an
+            // under-budget mixed-entity promise removed from `orig_slices`
+            // safely falls back to re-checking via `check_since_of` without
+            // falsely marking it changed on every IR-changing mutant.
+            if orig_too_large.contains(&key) {
+                unbuilt.insert(key);
+            }
+        }
+        (slices, built)
     };
 
     OverBudget {
         unbuilt,
-        has_unbuilt_entity,
         orig_slices,
+        cache_built,
     }
 }
 
-/// Drops promises whose slice key is not in `wanted`, leaving all `ir.entities`
-/// untouched so `summaries::resolve` matches `check_since_of` identically.
-fn prune_promises(ir: &Ir, wanted: &BTreeSet<String>) -> Ir {
-    let mut pruned = ir.clone();
-    pruned
+/// Builds [`SelectedSlice`] fingerprints ONLY for slice keys in `wanted`
+/// (skipping all unselected entities and `unbuilt` slices completely), using
+/// the full intact `ir.entities` so `summaries::resolve` and related-row
+/// rewriting match `check::check_since_of` identically.
+fn slices_budgeted_of(
+    ir: &Ir,
+    opts: &check::Options,
+    budget: &check::Budget,
+    wanted: &BTreeSet<String>,
+) -> (BTreeMap<String, SelectedSlice>, Vec<String>) {
+    if wanted.is_empty() {
+        return (BTreeMap::new(), Vec::new());
+    }
+    let end = Instant::now() + Duration::from_secs(budget.total);
+    let bound = || {
+        Some(check::run::Budget {
+            states: budget.states,
+            deadline: end.min(Instant::now() + Duration::from_secs(budget.seconds)),
+        })
+    };
+    let budget_tuple = (budget.seconds, budget.total, budget.states);
+
+    let scoped_data = (!opts.scope.is_empty()).then(|| opts.scope.apply_shared(ir));
+    let (ir_entities, processes): (&[Entity], check::model::Processes<'_>) = match &scoped_data {
+        Some((entities, shared)) => (entities.as_slice(), check::model::Processes::Shared(shared)),
+        None => (
+            ir.entities.as_slice(),
+            check::model::Processes::Plain(&ir.processes),
+        ),
+    };
+
+    let mut out = BTreeMap::new();
+    let mut built = Vec::new();
+
+    for entity in ir_entities
+        .iter()
+        .filter(|e| e.status.is_some() && wanted.contains(&e.name))
+    {
+        built.push(entity.name.clone());
+        let ir_ref = check::model::IrRef {
+            ir: ir.ir,
+            entities: ir_entities,
+            processes,
+            transition_tables: &ir.transition_tables,
+            promises: &ir.promises,
+            providers: &ir.providers,
+        };
+        let model = check::model::compile_collapsed(
+            ir_ref,
+            entity,
+            opts.instances,
+            opts.values,
+            check::model::Target::Status,
+            1,
+            false,
+            bound(),
+        );
+        let kept = model.as_ref().map(model_kept).unwrap_or_default();
+        let kept_procs: Vec<Process> = processes
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| kept.contains(i) || op_names_entity(&p.body, &entity.name))
+            .map(|(_, p)| p.clone())
+            .collect();
+        let slice_entities = vec![entity.clone()];
+        let excluded = (!opts.scope.is_empty())
+            .then(|| excluded_for_slice(ir, &slice_entities, None, &opts.scope));
+        out.insert(
+            entity.name.clone(),
+            SelectedSlice {
+                ir_version: ir.ir,
+                entities: slice_entities,
+                processes: kept_procs,
+                transition_tables: ir
+                    .transition_tables
+                    .iter()
+                    .filter(|t| t.entity == entity.name)
+                    .cloned()
+                    .collect(),
+                promises: Vec::new(),
+                providers: ir
+                    .providers
+                    .iter()
+                    .filter(|p| p.entity == entity.name)
+                    .cloned()
+                    .collect(),
+                instances: opts.instances,
+                values: None,
+                rows: 1,
+                symmetry: opts.symmetry,
+                budget: budget_tuple,
+                excluded,
+                over: model.err(),
+            },
+        );
+    }
+
+    for promise in &ir.promises {
+        let key = format!("{}: {}", promise.entity, promise.name);
+        if !wanted.contains(&key) {
+            continue;
+        }
+        let Some(entity) = ir_entities.iter().find(|e| e.name == promise.entity) else {
+            continue;
+        };
+        built.push(key.clone());
+        let ir_ref = check::model::IrRef {
+            ir: ir.ir,
+            entities: ir_entities,
+            processes,
+            transition_tables: &ir.transition_tables,
+            promises: &ir.promises,
+            providers: &ir.providers,
+        };
+        let model = check::model::compile_collapsed(
+            ir_ref,
+            entity,
+            opts.instances,
+            opts.values,
+            check::model::Target::Promise(promise),
+            opts.rows,
+            false,
+            bound(),
+        );
+        let kept = match &model {
+            Ok(m) => model_kept(m),
+            Err(_) => processes
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| op_names_entity(&p.body, &entity.name))
+                .map(|(i, _)| i)
+                .collect(),
+        };
+        let (multi, msgs) = match &model {
+            Ok(m) => (m.multi(), m.msgs > 0),
+            Err(_) => (true, true),
+        };
+        let mut terms = Vec::new();
+        if let Rule::Holds(holds) = &promise.rule {
+            holds.counts(&mut terms);
+        }
+        let mut slice_entities = vec![entity.clone()];
+        for r in promise.related() {
+            if let Some(e) = ir_entities.iter().find(|e| e.name == r.entity)
+                && !slice_entities.iter().any(|x| x.name == e.name)
+            {
+                slice_entities.push(e.clone());
+            }
+        }
+        let mut writers = BTreeSet::new();
+        if multi {
+            let mut todo: Vec<&str> = entity.relations.iter().map(|r| r.entity.as_str()).collect();
+            while let Some(name) = todo.pop() {
+                if slice_entities.iter().any(|e| e.name == name) {
+                    continue;
+                }
+                if let Some(e) = ir_entities.iter().find(|e| e.name == name) {
+                    todo.extend(e.relations.iter().map(|r| r.entity.as_str()));
+                    slice_entities.push(e.clone());
+                }
+            }
+            for (i, p) in processes.iter().enumerate() {
+                if slice_entities[1..]
+                    .iter()
+                    .any(|e| op_changes_entity(&p.body, &e.name))
+                {
+                    writers.insert(i);
+                }
+            }
+        }
+        if terms.iter().any(|t| matches!(t, Term::Count { .. })) {
+            let mut names: Vec<String> = terms
+                .iter()
+                .filter_map(|t| match t {
+                    Term::Count { count } => Some(count.entity.clone()),
+                    _ => None,
+                })
+                .collect();
+            if msgs {
+                names.extend(
+                    processes
+                        .iter()
+                        .filter_map(|p| p.delivery.as_ref())
+                        .map(|d| d.entity.clone()),
+                );
+            }
+            for name in names {
+                if !slice_entities.iter().any(|e| e.name == name)
+                    && let Some(e) = ir_entities.iter().find(|e| e.name == name)
+                {
+                    slice_entities.push(e.clone());
+                }
+            }
+        }
+        let kept_procs: Vec<Process> = processes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| kept.contains(i) || writers.contains(i))
+            .map(|(_, p)| p.clone())
+            .collect();
+        let excluded = (!opts.scope.is_empty())
+            .then(|| excluded_for_slice(ir, &slice_entities, Some(promise), &opts.scope));
+        let rows = match &model {
+            Ok(m) => m.rows,
+            Err(_) if promise.rows.len() == 2 => opts.rows.max(2),
+            Err(_) => 1,
+        };
+        out.insert(
+            key,
+            SelectedSlice {
+                ir_version: ir.ir,
+                entities: slice_entities,
+                processes: kept_procs,
+                transition_tables: Vec::new(),
+                promises: vec![promise.clone()],
+                providers: ir
+                    .providers
+                    .iter()
+                    .filter(|p| p.entity == entity.name)
+                    .cloned()
+                    .collect(),
+                instances: opts.instances,
+                values: Some(opts.values),
+                rows,
+                symmetry: opts.symmetry,
+                budget: budget_tuple,
+                excluded,
+                over: model.err(),
+            },
+        );
+    }
+
+    (out, built)
+}
+
+fn model_kept(model: &check::model::Model) -> BTreeSet<usize> {
+    let collapsed = model.collapsed.iter().map(|(pid, _)| *pid);
+    let dropped = model
+        .havoc
+        .iter()
+        .flat_map(|h| &h.dropped)
+        .map(|(pid, _)| *pid);
+    model
+        .procs
+        .iter()
+        .map(|p| p.pid)
+        .chain(collapsed)
+        .chain(dropped)
+        .map(|pid| pid - 1)
+        .collect()
+}
+
+fn excluded_for_slice(
+    ir: &Ir,
+    slice_entities: &[Entity],
+    promise: Option<&UserPromise>,
+    scope: &check::Scope,
+) -> Vec<check::report::Excluded> {
+    let mut entities: Vec<&str> = slice_entities.iter().map(|e| e.name.as_str()).collect();
+    let mut counts_calls = false;
+    if let Some(UserPromise {
+        rule: Rule::Holds(holds),
+        ..
+    }) = promise
+    {
+        let mut terms = Vec::new();
+        holds.counts(&mut terms);
+        counts_calls = terms.iter().any(|t| matches!(t, Term::Calls { .. }));
+        if terms.iter().any(|t| matches!(t, Term::Count { .. })) {
+            entities.extend(
+                ir.processes
+                    .iter()
+                    .filter_map(|p| p.delivery.as_ref())
+                    .map(|d| d.entity.as_str()),
+            );
+        }
+    }
+    let keeps = |ops: &[Op]| {
+        entities.iter().any(|e| op_names_entity(ops, e))
+            || any_op(ops, &|op| match op {
+                Op::Lock {
+                    lock:
+                        Lock::Key {
+                            key: Key::Known { parts, .. },
+                        },
+                    ..
+                } => parts.iter().all(|part| match part {
+                    KeyPart::Row { row, .. } => entities.contains(&row.as_str()),
+                    KeyPart::Text(_) => true,
+                }),
+                Op::Call { .. } => counts_calls,
+                Op::Write { related, .. } => related
+                    .iter()
+                    .any(|r| entities.contains(&r.entity.as_str())),
+                _ => false,
+            })
+    };
+    ir.processes
+        .iter()
+        .filter(|p| {
+            !scope.admits(p)
+                && (keeps(&p.body)
+                    || p.delivery
+                        .as_ref()
+                        .is_some_and(|d| entities.contains(&d.entity.as_str())))
+        })
+        .map(|p| check::report::Excluded {
+            process: p.id.clone(),
+            trigger: p.trigger.clone(),
+            at: p.at.clone(),
+            writes: entities.iter().any(|e| op_writes_entity(&p.body, e)),
+        })
+        .collect()
+}
+
+/// Sound IR-level over-approximation: returns `false` ONLY when it is
+/// guaranteed that no slice (built-in or user promise) of any entity matched
+/// by `target_pred` can differ between `orig_ir` and `mutant_ir` (nor fail
+/// scope validation). Never builds any model.
+fn ir_diff_may_affect_entities(
+    orig_ir: &Ir,
+    mutant_ir: &Ir,
+    scope: &check::Scope,
+    target_pred: &dyn Fn(&str) -> bool,
+) -> bool {
+    let mut target_entities = BTreeSet::new();
+    let mut counts_calls = false;
+    let mut counts_rows = false;
+    let mut lease_fields = BTreeSet::new();
+
+    for ir in [orig_ir, mutant_ir] {
+        for e in &ir.entities {
+            if target_pred(&e.name)
+                && (e.status.is_some() || ir.promises.iter().any(|p| p.entity == e.name))
+            {
+                target_entities.insert(e.name.clone());
+            }
+        }
+        for p in &ir.promises {
+            if !target_pred(&p.entity) {
+                continue;
+            }
+            target_entities.insert(p.entity.clone());
+            for r in p.related() {
+                target_entities.insert(r.entity.clone());
+            }
+            match &p.rule {
+                Rule::Holds(holds) => {
+                    let mut terms = Vec::new();
+                    holds.counts(&mut terms);
+                    if terms.iter().any(|t| matches!(t, Term::Calls { .. })) {
+                        counts_calls = true;
+                    }
+                    for t in terms {
+                        if let Term::Count { count } = t {
+                            counts_rows = true;
+                            target_entities.insert(count.entity.clone());
+                        }
+                    }
+                }
+                Rule::Lease(l) => {
+                    lease_fields.insert(l.field.clone());
+                }
+            }
+        }
+    }
+    if counts_rows {
+        for ir in [orig_ir, mutant_ir] {
+            for p in &ir.processes {
+                if let Some(d) = &p.delivery {
+                    target_entities.insert(d.entity.clone());
+                }
+            }
+        }
+    }
+    // Transitively close over entity relations (for multi-row promises and
+    // related-row lookups/locks).
+    loop {
+        let mut grew = false;
+        let snapshot: Vec<String> = target_entities.iter().cloned().collect();
+        for ir in [orig_ir, mutant_ir] {
+            for name in &snapshot {
+                if let Some(e) = ir.entities.iter().find(|e| e.name == *name) {
+                    for rel in &e.relations {
+                        grew |= target_entities.insert(rel.entity.clone());
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    if target_entities.is_empty() && !counts_calls && lease_fields.is_empty() {
+        return false;
+    }
+    if orig_ir.ir != mutant_ir.ir {
+        return true;
+    }
+    let has_decimal = |ir: &Ir| {
+        ir.entities
+            .iter()
+            .any(|e| e.fields.iter().any(|f| f.scale.is_some()))
+    };
+    if has_decimal(orig_ir) != has_decimal(mutant_ir) {
+        return true;
+    }
+    for name in &target_entities {
+        let a = orig_ir.entities.iter().find(|e| e.name == *name);
+        let b = mutant_ir.entities.iter().find(|e| e.name == *name);
+        if a != b {
+            return true;
+        }
+    }
+    let orig_tables: Vec<&TransitionTable> = orig_ir
+        .transition_tables
+        .iter()
+        .filter(|t| target_entities.contains(&t.entity))
+        .collect();
+    let mut_tables: Vec<&TransitionTable> = mutant_ir
+        .transition_tables
+        .iter()
+        .filter(|t| target_entities.contains(&t.entity))
+        .collect();
+    if orig_tables != mut_tables {
+        return true;
+    }
+    let orig_promises: Vec<&UserPromise> = orig_ir
         .promises
-        .retain(|p| wanted.contains(&format!("{}: {}", p.entity, p.name)));
-    pruned
+        .iter()
+        .filter(|p| target_pred(&p.entity))
+        .collect();
+    let mut_promises: Vec<&UserPromise> = mutant_ir
+        .promises
+        .iter()
+        .filter(|p| target_pred(&p.entity))
+        .collect();
+    if orig_promises != mut_promises {
+        return true;
+    }
+    let orig_providers: Vec<&Provider> = orig_ir
+        .providers
+        .iter()
+        .filter(|p| target_entities.contains(&p.entity))
+        .collect();
+    let mut_providers: Vec<&Provider> = mutant_ir
+        .providers
+        .iter()
+        .filter(|p| target_entities.contains(&p.entity))
+        .collect();
+    if orig_providers != mut_providers {
+        return true;
+    }
+
+    let mut provider_entities: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for ir in [orig_ir, mutant_ir] {
+        for prov in &ir.providers {
+            provider_entities
+                .entry(prov.name.as_str())
+                .or_default()
+                .insert(prov.entity.as_str());
+        }
+    }
+
+    let process_may_affect = |p: &Process| -> bool {
+        if p.delivery
+            .as_ref()
+            .is_some_and(|d| target_entities.contains(&d.entity))
+        {
+            return true;
+        }
+        if let Some(cb) = &p.callback {
+            let hits = provider_entities
+                .get(cb.provider.as_str())
+                .is_none_or(|es| es.iter().any(|e| target_entities.contains(*e)));
+            if hits {
+                return true;
+            }
+        }
+        any_op(&p.body, &|op| {
+            match op {
+            Op::Create { entity, .. }
+            | Op::Read { entity, .. }
+            | Op::ReadMany { entity, .. }
+            | Op::Aggregate { entity, .. }
+            | Op::Havoc { entity, .. }
+            | Op::Claim { entity, .. }
+            | Op::Lock {
+                lock: Lock::Row { entity, .. },
+                ..
+            } => target_entities.contains(entity),
+            Op::Write {
+                entity,
+                related,
+                matches,
+                set,
+                ..
+            } => {
+                target_entities.contains(entity)
+                    || related.iter().any(|r| target_entities.contains(&r.entity))
+                    || (!lease_fields.is_empty()
+                        && (matches.iter().any(|m| lease_fields.contains(&m.field))
+                            || set.keys().any(|f| lease_fields.contains(f))))
+            }
+            Op::Lock {
+                lock: Lock::Key { key },
+                ..
+            } => match key {
+                Key::Unknown => true,
+                Key::Known { parts, .. } => {
+                    parts.iter().all(|part| match part {
+                        KeyPart::Text(_) => true,
+                        KeyPart::Row { row, .. } => target_entities.contains(row),
+                    }) || parts.iter().any(|part| {
+                        matches!(part, KeyPart::Row { row, .. } if target_entities.contains(row))
+                    })
+                }
+            },
+            Op::Ask { provider, .. } => provider_entities
+                .get(provider.as_str())
+                .is_none_or(|es| es.iter().any(|e| target_entities.contains(*e))),
+            Op::Call { .. } => counts_calls,
+            Op::If { cond, .. } => {
+                !lease_fields.is_empty() && cond_mentions_lease(cond, &lease_fields)
+            }
+            Op::Transaction { .. }
+            | Op::ForEach { .. }
+            | Op::Block { .. }
+            | Op::Throw { .. }
+            | Op::Leave { .. } => false,
+        }
+        })
+    };
+
+    let orig_rel: Vec<&Process> = orig_ir
+        .processes
+        .iter()
+        .filter(|p| process_may_affect(p))
+        .collect();
+    let mut_rel: Vec<&Process> = mutant_ir
+        .processes
+        .iter()
+        .filter(|p| process_may_affect(p))
+        .collect();
+    if orig_rel != mut_rel {
+        return true;
+    }
+    if !scope.is_empty() && scope.validate(mutant_ir).is_err() {
+        return true;
+    }
+    false
+}
+
+fn cond_mentions_lease(cond: &Cond, lease_fields: &BTreeSet<String>) -> bool {
+    match cond {
+        Cond::Elapsed { stamp, .. } => lease_fields
+            .iter()
+            .any(|f| stamp.ends_with(&format!(".{f}"))),
+        Cond::Not(c) => cond_mentions_lease(c, lease_fields),
+        Cond::And(cs) | Cond::Or(cs) => cs.iter().any(|c| cond_mentions_lease(c, lease_fields)),
+        _ => false,
+    }
+}
+
+fn any_op(ops: &[Op], f: &dyn Fn(&Op) -> bool) -> bool {
+    ops.iter().any(|op| {
+        f(op)
+            || match op {
+                Op::Transaction { body, .. }
+                | Op::ForEach { body, .. }
+                | Op::Block { body, .. } => any_op(body, f),
+                Op::If {
+                    then, otherwise, ..
+                } => any_op(then, f) || any_op(otherwise, f),
+                Op::Create { .. }
+                | Op::Read { .. }
+                | Op::ReadMany { .. }
+                | Op::Write { .. }
+                | Op::Aggregate { .. }
+                | Op::Havoc { .. }
+                | Op::Lock { .. }
+                | Op::Claim { .. }
+                | Op::Throw { .. }
+                | Op::Leave { .. }
+                | Op::Ask { .. }
+                | Op::Call { .. } => false,
+            }
+    })
+}
+
+fn op_names_entity(ops: &[Op], entity: &str) -> bool {
+    any_op(ops, &|op| match op {
+        Op::Create { entity: e, .. }
+        | Op::Read { entity: e, .. }
+        | Op::ReadMany { entity: e, .. }
+        | Op::Write { entity: e, .. }
+        | Op::Aggregate { entity: e, .. }
+        | Op::Havoc { entity: e, .. }
+        | Op::Claim { entity: e, .. }
+        | Op::Lock {
+            lock: Lock::Row { entity: e, .. },
+            ..
+        } => e == entity,
+        Op::Lock {
+            lock: Lock::Key { key },
+            ..
+        } => match key {
+            Key::Unknown => false,
+            Key::Known { parts, .. } => parts
+                .iter()
+                .any(|p| matches!(p, KeyPart::Row { row, .. } if row == entity)),
+        },
+        _ => false,
+    })
+}
+
+fn op_changes_entity(ops: &[Op], entity: &str) -> bool {
+    any_op(ops, &|op| {
+        matches!(
+            op,
+            Op::Write { entity: e, .. } | Op::Havoc { entity: e, .. } if e == entity
+        )
+    })
+}
+
+fn op_writes_entity(ops: &[Op], entity: &str) -> bool {
+    op_changes_entity(ops, entity)
+        || any_op(ops, &|op| {
+            matches!(
+                op,
+                Op::Create { entity: e, .. } | Op::Claim { entity: e, .. } if e == entity
+            ) || matches!(op, Op::Call { .. })
+        })
 }
 
 /// Pure status decision for one mutant from what was observed
@@ -516,14 +1351,16 @@ fn decide(orig: &OriginalState, obs: Observed) -> Decision {
         killed_by: Vec::new(),
         why: Some(why),
     };
-    let (uncovered, havoc_calls, same_ir, check) = match obs {
+    let (uncovered, havoc_calls, same_ir, unselected_may_read, check) = match obs {
         Observed::LoadErr(err) => return no_verdict(Status::Invalid, first_line(&err)),
+        Observed::ToolErr(err) => return no_verdict(Status::Unknown, first_line(&err)),
         Observed::Extracted {
             uncovered,
             havoc_calls,
             same_ir,
+            unselected_may_read,
             check,
-        } => (uncovered, havoc_calls, same_ir, check),
+        } => (uncovered, havoc_calls, same_ir, unselected_may_read, check),
     };
     if let Some(why) = not_modeled_why(orig, &uncovered, havoc_calls) {
         return no_verdict(Status::NotModeled, why);
@@ -604,8 +1441,10 @@ fn decide(orig: &OriginalState, obs: Observed) -> Decision {
 
     if covered_by.is_empty() {
         // The IR changed. With `--entity` the models left out were never
-        // built, so nothing says that none of them reads the code.
-        if orig.scoped {
+        // built; if one of them may read the mutated code, we cannot say
+        // `not_covered`. When none of them can read it either, no model in the
+        // project changed (`not_covered`).
+        if orig.scoped && unselected_may_read {
             return no_verdict(
                 Status::Unknown,
                 "it changes no model of the selected entities: a model `--entity` left out may read this code".into(),
@@ -831,6 +1670,7 @@ mod tests {
                     uncovered: vec![u_shifted.clone(), u_new.clone()],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: None,
                 },
                 status: Status::NotModeled,
@@ -845,6 +1685,7 @@ mod tests {
                     uncovered: vec![u_new.clone()],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec!["Order".into()],
                         too_large: BTreeSet::new(),
@@ -866,6 +1707,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 2,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: None,
                 },
                 status: Status::NotModeled,
@@ -883,6 +1725,7 @@ mod tests {
                     uncovered: vec![u_shifted.clone()],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec!["Order".into()],
                         too_large: BTreeSet::new(),
@@ -904,6 +1747,7 @@ mod tests {
                     uncovered: vec![u_orig.clone(), u_shifted.clone()],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: None,
                 },
                 status: Status::NotModeled,
@@ -918,6 +1762,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Err("checker failed\ndetail line".into())),
                 },
                 status: Status::Unknown,
@@ -932,6 +1777,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec!["Order".into()],
                         too_large: BTreeSet::new(),
@@ -950,6 +1796,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec!["Order".into(), "Wallet: closed-wallet-is-empty".into()],
                         too_large: BTreeSet::from(["Wallet: closed-wallet-is-empty".into()]),
@@ -971,6 +1818,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec!["Order".into()],
                         too_large: BTreeSet::new(),
@@ -992,6 +1840,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec!["Order".into()],
                         too_large: BTreeSet::new(),
@@ -1016,6 +1865,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec!["Wallet".into(), "Wallet: closed-wallet-is-empty".into()],
                         too_large: BTreeSet::new(),
@@ -1034,6 +1884,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec!["Order".into()],
                         too_large: BTreeSet::from(["Order".into()]),
@@ -1052,6 +1903,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec![],
                         too_large: BTreeSet::new(),
@@ -1070,6 +1922,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec!["Wallet".into(), "Wallet: balance-never-negative".into()],
                         too_large: BTreeSet::new(),
@@ -1091,6 +1944,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec!["Job".into()],
                         too_large: BTreeSet::from(["Queue: paused-queue-runs-nothing".into()]),
@@ -1112,6 +1966,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec![],
                         too_large: BTreeSet::from(["Queue: paused-queue-runs-nothing".into()]),
@@ -1133,6 +1988,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec!["Job".into(), "Queue: paused-queue-runs-nothing".into()],
                         too_large: BTreeSet::new(),
@@ -1154,6 +2010,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec!["Order".into()],
                         too_large: BTreeSet::new(),
@@ -1172,6 +2029,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec!["Order".into()],
                         too_large: BTreeSet::new(),
@@ -1193,6 +2051,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec!["Order".into(), "Wallet: closed-wallet-is-empty".into()],
                         too_large: BTreeSet::new(),
@@ -1211,7 +2070,7 @@ mod tests {
                 why_contains: None,
             },
             Case {
-                name: "--entity: the IR changed and no selected model did -> unknown",
+                name: "--entity: the IR changed, no selected model did, excluded entity may read -> unknown",
                 orig: OriginalState {
                     scoped: true,
                     ..orig_empty()
@@ -1220,6 +2079,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: true,
                     check: Some(Ok(Checked {
                         changed: vec![],
                         too_large: BTreeSet::new(),
@@ -1232,6 +2092,37 @@ mod tests {
                 why_contains: Some("--entity"),
             },
             Case {
+                name: "--entity: the IR changed, no selected model did, no excluded entity can read -> not_covered",
+                orig: OriginalState {
+                    scoped: true,
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    unselected_may_read: false,
+                    check: Some(Ok(Checked {
+                        changed: vec![],
+                        too_large: BTreeSet::new(),
+                        findings: vec![],
+                    })),
+                },
+                status: Status::NotCovered,
+                covered_by: vec![],
+                killed_by: vec![],
+                why_contains: None,
+            },
+            Case {
+                name: "external tool error (tsc spawn failure) -> unknown with first line",
+                orig: orig_empty(),
+                obs: Observed::ToolErr("failed to run tsc\npermission denied".into()),
+                status: Status::Unknown,
+                covered_by: vec![],
+                killed_by: vec![],
+                why_contains: Some("failed to run tsc"),
+            },
+            Case {
                 name: "--entity: the IR did not change -> not_covered",
                 orig: OriginalState {
                     scoped: true,
@@ -1241,6 +2132,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: true,
+                    unselected_may_read: false,
                     check: None,
                 },
                 status: Status::NotCovered,
@@ -1258,6 +2150,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: true,
+                    unselected_may_read: false,
                     check: Some(Ok(Checked {
                         changed: vec!["Queue".into(), "Job".into()],
                         too_large: BTreeSet::from(["Queue".into(), "Job".into()]),
@@ -1276,6 +2169,7 @@ mod tests {
                     uncovered: vec![],
                     havoc_calls: 0,
                     same_ir: false,
+                    unselected_may_read: false,
                     check: None,
                 },
                 status: Status::Unknown,
@@ -1427,7 +2321,11 @@ mod tests {
         fs::create_dir_all(to).expect("create dir");
         for entry in fs::read_dir(from).expect("read dir") {
             let entry = entry.expect("entry");
-            let dst = to.join(entry.file_name());
+            let name = entry.file_name();
+            if name == "node_modules" || name == "generated" {
+                continue;
+            }
+            let dst = to.join(&name);
             if entry.file_type().expect("type").is_dir() {
                 copy_dir_recursive(&entry.path(), &dst);
             } else {
@@ -1452,20 +2350,21 @@ mod tests {
 
         let mutants = crate::mutate::generate(&tmp).expect("generate mutants");
         assert!(!mutants.is_empty());
-        let (report, checked_per_mutant) =
-            run_recording_checked(&tmp, &[], mutants).expect("run_recording_checked");
+        let (report, _, work_per_mutant) =
+            run_recording_work(&tmp, &Options::default(), mutants).expect("run_recording_work");
         let _ = fs::remove_dir_all(&tmp);
 
         let over = "Queue: paused-queue-runs-nothing";
         assert_eq!(report.original.too_large, vec![over]);
-        assert_eq!(report.mutants.len(), checked_per_mutant.len());
+        assert_eq!(report.mutants.len(), work_per_mutant.len());
 
         let mut saw_unknown = false;
-        for (outcome, checked) in report.mutants.iter().zip(checked_per_mutant.iter()) {
+        for (outcome, work) in report.mutants.iter().zip(work_per_mutant.iter()) {
             assert!(
-                !checked.iter().any(|k| k == over),
-                "over-budget original slice `{over}` was re-checked on {}: {checked:?}",
-                outcome.id
+                !work.checked.iter().any(|k| k == over),
+                "over-budget original slice `{over}` was re-checked on {}: {:?}",
+                outcome.id,
+                work.checked
             );
             if outcome.status == Status::Unknown {
                 saw_unknown = true;
@@ -1499,16 +2398,17 @@ mod tests {
 
         let mutants = crate::mutate::generate(&tmp).expect("generate mutants");
         assert!(!mutants.is_empty());
-        let (report, checked_per_mutant) =
-            run_recording_checked(&tmp, &[], mutants).expect("run_recording_checked");
+        let (report, _, work_per_mutant) =
+            run_recording_work(&tmp, &Options::default(), mutants).expect("run_recording_work");
         let _ = fs::remove_dir_all(&tmp);
 
         assert_eq!(report.original.too_large, vec!["Order"]);
-        for (outcome, checked) in report.mutants.iter().zip(checked_per_mutant.iter()) {
+        for (outcome, work) in report.mutants.iter().zip(work_per_mutant.iter()) {
             assert!(
-                checked.is_empty(),
-                "over-budget built-in slice `Order` was re-checked on {}: {checked:?}",
-                outcome.id
+                work.checked.is_empty(),
+                "over-budget built-in slice `Order` was re-checked on {}: {:?}",
+                outcome.id,
+                work.checked
             );
             if outcome.status != Status::NotCovered {
                 assert_eq!(outcome.status, Status::Unknown, "{outcome:#?}");
@@ -1595,21 +2495,22 @@ mod tests {
 
         let mutants = crate::mutate::generate(&tmp).expect("generate mutants");
         assert!(!mutants.is_empty());
-        let (report, checked_per_mutant) =
-            run_recording_checked(&tmp, &[], mutants).expect("run_recording_checked");
+        let (report, _, work_per_mutant) =
+            run_recording_work(&tmp, &Options::default(), mutants).expect("run_recording_work");
         let _ = fs::remove_dir_all(&tmp);
 
         // Built-in `Order` is over budget while user promise `Order: amount-non-negative` fits.
         assert_eq!(report.original.too_large, vec!["Order"]);
-        assert_eq!(report.mutants.len(), checked_per_mutant.len());
+        assert_eq!(report.mutants.len(), work_per_mutant.len());
 
         let mut saw_killed = false;
         let mut saw_unknown = false;
-        for (outcome, checked) in report.mutants.iter().zip(checked_per_mutant.iter()) {
+        for (outcome, work) in report.mutants.iter().zip(work_per_mutant.iter()) {
             assert!(
-                !checked.iter().any(|k| k == "Order"),
-                "over-budget built-in slice `Order` was re-checked on {}: {checked:?}",
-                outcome.id
+                !work.checked.iter().any(|k| k == "Order"),
+                "over-budget built-in slice `Order` was re-checked on {}: {:?}",
+                outcome.id,
+                work.checked
             );
             for entry in &outcome.killed_by {
                 assert_ne!(
@@ -1648,5 +2549,223 @@ mod tests {
             saw_unknown,
             "expected status-guard mutants to be Unknown on over-budget `Order`"
         );
+    }
+
+    #[test]
+    fn entity_filter_never_builds_or_checks_unselected_entities_and_skips_unrelated_mutants() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/two-entities");
+        let tmp = std::env::temp_dir().join(format!(
+            "anabasis-entity-cheap-filter-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        copy_dir_recursive(&root, &tmp);
+
+        let mutants = crate::mutate::generate(&tmp).expect("generate mutants");
+        assert!(
+            mutants.iter().any(|m| m.at.file.contains("orders"))
+                && mutants.iter().any(|m| m.at.file.contains("invoices")),
+            "expected mutants in both orders and invoices: {mutants:#?}"
+        );
+
+        let opts = Options {
+            entities: vec!["Order".into()],
+            ..Options::default()
+        };
+        let (report, cache_built, work_per_mutant) =
+            run_recording_work(&tmp, &opts, mutants).expect("run_recording_work");
+        assert!(cache_built.is_empty());
+
+        let mut saw_order_killed = false;
+        let mut saw_invoice_skipped = false;
+        for (outcome, work) in report.mutants.iter().zip(work_per_mutant.iter()) {
+            assert!(
+                !work.built.iter().any(|k| k == "Invoice")
+                    && !work.checked.iter().any(|k| k == "Invoice"),
+                "unselected `Invoice` was built or checked on {}: {work:?}",
+                outcome.id
+            );
+            if outcome.mutant.at.file.contains("invoices") {
+                saw_invoice_skipped = true;
+                assert!(
+                    work.built.is_empty() && work.checked.is_empty(),
+                    "mutant on unselected `Invoice` must skip building/checking `Order`: {work:?}"
+                );
+                assert_eq!(outcome.status, Status::Unknown, "{outcome:#?}");
+                assert!(
+                    outcome
+                        .why
+                        .as_deref()
+                        .is_some_and(|w| w.contains("--entity")),
+                    "{outcome:#?}"
+                );
+            } else {
+                saw_order_killed = true;
+                assert_eq!(outcome.status, Status::Killed, "{outcome:#?}");
+                assert!(
+                    work.checked.iter().any(|k| k == "Order"),
+                    "mutant on selected `Order` must check `Order`: {work:?}"
+                );
+            }
+        }
+        assert!(saw_order_killed);
+        assert!(saw_invoice_skipped);
+
+        // Also prove `slices_budgeted_of` skips unselected `Invoice` when
+        // selected `Order` goes over budget on the original.
+        let toml_path = tmp.join("anabasis.toml");
+        let mut toml = fs::read_to_string(&toml_path).expect("anabasis.toml");
+        toml.push_str("\n[check.budget]\nstates = 2\n");
+        fs::write(&toml_path, toml).expect("write tight budget");
+
+        let mutants = crate::mutate::generate(&tmp).expect("generate mutants");
+        let (over_report, cache_built, work_per_mutant) =
+            run_recording_work(&tmp, &opts, mutants).expect("run_recording_work over budget");
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert_eq!(over_report.original.too_large, vec!["Order"]);
+        assert!(
+            !cache_built.iter().any(|k| k == "Invoice"),
+            "over-budget cache built unselected `Invoice`: {cache_built:?}"
+        );
+        for (outcome, work) in over_report.mutants.iter().zip(work_per_mutant.iter()) {
+            assert!(
+                !work.built.iter().any(|k| k == "Invoice")
+                    && !work.checked.iter().any(|k| k == "Invoice"),
+                "over-budget run built/checked unselected `Invoice` on {}: {work:?}",
+                outcome.id
+            );
+            if outcome.mutant.at.file.contains("invoices") {
+                assert!(
+                    work.built.is_empty() && work.checked.is_empty(),
+                    "unselected `Invoice` mutant must skip compiling over-budget `Order`: {work:?}"
+                );
+                assert_eq!(outcome.status, Status::Unknown, "{outcome:#?}");
+                assert!(
+                    outcome
+                        .why
+                        .as_deref()
+                        .is_some_and(|w| w.contains("--entity")),
+                    "{outcome:#?}"
+                );
+            } else {
+                assert_eq!(outcome.status, Status::Unknown, "{outcome:#?}");
+                assert!(
+                    outcome.why.as_deref().is_some_and(|w| w.contains("Order")),
+                    "{outcome:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ir_diff_may_affect_entities_catches_relations_locks_and_ignores_disjoint_entities() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/two-entities");
+        let orig = crate::extract(&root).expect("extract two-entities");
+        let scope = check::Scope::default();
+        let keep_order = |e: &str| e == "Order";
+        let keep_invoice = |e: &str| e == "Invoice";
+
+        // Identical IR affects neither.
+        assert!(!ir_diff_may_affect_entities(
+            &orig,
+            &orig,
+            &scope,
+            &keep_order
+        ));
+        assert!(!ir_diff_may_affect_entities(
+            &orig,
+            &orig,
+            &scope,
+            &keep_invoice
+        ));
+
+        // Mutating an Invoice process affects Invoice, NOT Order.
+        let mut mut_inv = orig.clone();
+        let inv_proc = mut_inv
+            .processes
+            .iter_mut()
+            .find(|p| p.id.contains("Invoice"))
+            .expect("invoice process");
+        inv_proc.body.clear();
+        assert!(!ir_diff_may_affect_entities(
+            &orig,
+            &mut_inv,
+            &scope,
+            &keep_order
+        ));
+        assert!(ir_diff_may_affect_entities(
+            &orig,
+            &mut_inv,
+            &scope,
+            &keep_invoice
+        ));
+
+        // Adding a constant-key advisory lock to an Invoice process CAN block
+        // Order (constant keys are global), so Order MUST report `true`!
+        let mut mut_const_lock = orig.clone();
+        let inv_proc = mut_const_lock
+            .processes
+            .iter_mut()
+            .find(|p| p.id.contains("Invoice"))
+            .expect("invoice process");
+        inv_proc.body.push(Op::Lock {
+            lock: Lock::Key {
+                key: Key::Known {
+                    func: None,
+                    parts: vec![KeyPart::Text("global-lock".into())],
+                },
+            },
+            throws: false,
+            at: loc("src/invoices.controller.ts", 1, 1),
+            via: Vec::new(),
+        });
+        assert!(ir_diff_may_affect_entities(
+            &orig,
+            &mut_const_lock,
+            &scope,
+            &keep_order
+        ));
+
+        // Adding a row-keyed advisory lock scoped strictly to Invoice does NOT
+        // affect Order, while it DOES affect Invoice.
+        let mut mut_inv_lock = orig.clone();
+        let inv_proc = mut_inv_lock
+            .processes
+            .iter_mut()
+            .find(|p| p.id.contains("Invoice"))
+            .expect("invoice process");
+        inv_proc.body.push(Op::Lock {
+            lock: Lock::Key {
+                key: Key::Known {
+                    func: None,
+                    parts: vec![
+                        KeyPart::Text("inv:".into()),
+                        KeyPart::Row {
+                            row: "Invoice".into(),
+                            field: "id".into(),
+                            value: "id".into(),
+                        },
+                    ],
+                },
+            },
+            throws: false,
+            at: loc("src/invoices.controller.ts", 1, 1),
+            via: Vec::new(),
+        });
+        assert!(!ir_diff_may_affect_entities(
+            &orig,
+            &mut_inv_lock,
+            &scope,
+            &keep_order
+        ));
+        assert!(ir_diff_may_affect_entities(
+            &orig,
+            &mut_inv_lock,
+            &scope,
+            &keep_invoice
+        ));
     }
 }

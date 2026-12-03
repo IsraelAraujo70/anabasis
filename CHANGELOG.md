@@ -25,6 +25,55 @@ a change to a format's version is always listed here, under **Formats**.
   and `-workers` runs with 0 regressions on the corpus and `tlaplus/Examples`
   (132/149 agree, 17 refused, 0 differ).
 
+### Mutate report v1, score threshold, cheap `--entity` filtering, and per-mutant `tsc` (part of #165)
+
+**Added**
+
+- Score threshold for `anabasis mutate` exit status via `--min-score <PERCENT>`
+  and `[mutate] min_score` in `anabasis.toml` (CLI overrides config; percentage
+  in `[0, 100]`, rejected at boundary with exit `2`). Adds an optional
+  `threshold` object (`min_score` in `[0.0, 1.0]`, `met: true | false | null`)
+  in JSON and a `Threshold:` line in text output; keeps default behavior
+  unchanged when omitted.
+- Opt-in per-mutant TypeScript type checking via `--typecheck[=off|auto|on]`
+  and `[mutate] typecheck` in `anabasis.toml` (default `off`). Discovers
+  `node_modules/.bin/tsc` walking up ancestors (or `tsc` on `PATH`), verifies
+  the unmutated project first, runs `tsc --noEmit` inside a temporary overlay
+  outside the user's source tree (never modifying user files on disk), and
+  classifies type-broken mutants as `invalid`.
+
+**Changed**
+
+- Under `--entity`, `anabasis mutate` no longer builds or budgets unselected
+  entities in its over-budget slice cache, skips compiling selected models when
+  an IR-level dependency check proves a mutant cannot affect any selected
+  entity, and classifies mutants whose IR diff cannot be read by any excluded
+  entity either as `not_covered` (while preserving `unknown` whenever an
+  excluded entity may read the mutated code).
+
+**Formats**
+
+- `mutate`: `0` -> `1`. Promoted `anabasis mutate --format json` to a versioned
+  format in [`docs/formats.md`](docs/formats.md#mutate-report) with pinned key
+  paths (`tests/fixtures/mutate-v1.keys`) and optional top-level `threshold`
+  (`min_score`, `met`).
+
+### NestJS DI providers and callback arguments (#66)
+
+**Added**
+
+- NestJS dependency-injection module-graph resolution for `@Module({ providers, imports, exports })` (including re-exported modules, single-token re-exports, and `@Global()`), `useClass`, `useExisting` (scoped to the declaring module), safe `useValue` instances, and pure `useFactory` expressions (constructing safe instances, returning closures, or branching over injected providers), with custom `@Inject(TOKEN)` tokens (string, symbol, const, and abstract classes) capped at `MAX_CALLEES = 8`.
+- Resolution of callbacks and closures passed as arguments (preserving captured lexical environments, `fn.bind` receivers across `.call`/`.apply`, closed options objects with safe methods, and known tuple spreads) within the 8-target budget.
+- Two clean-origin corpus cases (`43-order-di-tokens` and `45-job-callback`) with buggy/fixed twins verified on everystate, TLC, and Postgres 18 (`expectConformance`).
+
+**Changed**
+
+- Dynamic or incomplete DI graphs, DI `useValue` object-literal singletons, overloaded or non-trivial constructors, late-bound or escaping callbacks, spread-tail `.call`/`.apply`, and choices exceeding 8 targets stay `havoc` + `uncovered` so no call is silently dropped.
+
+**Formats**
+
+- No IR (v17), check report (v10), SARIF, or baseline format version changed.
+
 ### Next concurrency mutation operators and over-budget slice skip (part of #165)
 
 **Added**

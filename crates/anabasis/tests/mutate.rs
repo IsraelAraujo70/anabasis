@@ -1067,7 +1067,7 @@ fn cli_mutate_on_20_order_cas_webhook_text_json_exit_and_filters() {
         "expected `noticed by:` under Killed:\n{killed_section}"
     );
 
-    // JSON output: parses, `"mutate": 0`, same counts and exit status.
+    // JSON output: parses, `"mutate": 1`, same counts and exit status.
     let out = Command::new(BIN)
         .args(["mutate", "--format", "json"])
         .arg(&fixed)
@@ -1075,7 +1075,7 @@ fn cli_mutate_on_20_order_cas_webhook_text_json_exit_and_filters() {
         .expect("binary runs");
     assert_eq!(out.status.code(), expected_exit);
     let json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
-    assert_eq!(json["mutate"], 0);
+    assert_eq!(json["mutate"], 1);
     assert_eq!(json["score"]["mutants"], api.score.mutants);
     assert_eq!(json["score"]["killed"], api.score.killed);
     assert_eq!(json["score"]["survived"], api.score.survived);

@@ -146,10 +146,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
             };
         };
         for frame in self.frames.iter().rev() {
-            if frame.file == file
-                && let Some(v) = frame.locals.get(&symbol)
-            {
-                return v.clone();
+            if frame.file == file {
+                if let Some(v) = frame.locals.get(&symbol) {
+                    return v.clone();
+                }
+                if let Some(env) = &frame.env
+                    && let Some(v) = env.get(&symbol)
+                {
+                    return v.clone();
+                }
             }
         }
         let scoping = self.p.files[file].semantic.scoping();
@@ -208,6 +213,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         this: Value::Unknown,
                         lexical_via: None,
                         name: f.id.as_ref().map(|id| id.name.as_str().to_owned()),
+                        env: None,
+                        this_bound: false,
                     })),
                     None => Value::Unknown,
                 }
@@ -224,7 +231,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         match v {
                             Value::Func(f) if f.name.is_none() => Value::Func(Rc::new(Func {
                                 home: None,
-                                bound: Vec::new(),
+                                bound: f.bound.clone(),
                                 file: f.file,
                                 kind: f.kind,
                                 this: f.this.clone(),
@@ -233,6 +240,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                     .id
                                     .get_binding_identifier()
                                     .map(|id| id.name.as_str().to_owned()),
+                                env: f.env.clone(),
+                                this_bound: f.this_bound,
                             })),
                             other => other,
                         }
@@ -330,6 +339,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.frames.push(Frame {
             file,
             locals: HashMap::new(),
+            env: None,
             this,
             via: Rc::new(Vec::new()),
             exit: 0,
