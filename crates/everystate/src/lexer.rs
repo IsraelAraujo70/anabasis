@@ -252,12 +252,42 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
             while i < n && src[i] == '-' {
                 i += 1;
             }
+            if intern {
+                // anabasis: SANY merges `----` + `MODULE` into one token (and does not intern
+                // `MODULE` separately), while standalone `----` is interned as itself (#156).
+                let mut j = i;
+                while j < n && (src[j] == ' ' || src[j] == '\t') {
+                    j += 1;
+                }
+                if starts_with(&src, j, "MODULE") && !is_id_char(at(j + 6)) {
+                    let raw: String = src[start..j + 6].iter().collect();
+                    str_id(&raw);
+                } else {
+                    let raw: String = src[start..i].iter().collect();
+                    str_id(&raw);
+                    // anabasis: SANY initializes `SyntaxTreeConstants` right after the root
+                    // module's closing header dashes (`---- MODULE <Name> ----`), so `<Name>`
+                    // precedes `N_Module` while body tokens follow it (#156).
+                    if toks.len() == 3
+                        && toks[0].t == T::Sep
+                        && toks[1].t == T::Kw
+                        && &*toks[1].v == "MODULE"
+                        && toks[2].t == T::Id
+                    {
+                        crate::tlc_order::intern_parser_internals(tlc_180_order());
+                    }
+                }
+            }
             push!(T::Sep, "----", start, i, 0);
             continue;
         }
         if c == '=' && starts_with(&src, i, "====") {
             while i < n && src[i] == '=' {
                 i += 1;
+            }
+            if intern {
+                let raw: String = src[start..i].iter().collect();
+                str_id(&raw);
             }
             push!(T::End, "====", start, i, 0);
             // anabasis: ignore everything after the first top-level module's closing `====`,
@@ -297,6 +327,12 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
                 }
             }
             i += 1;
+            if intern {
+                // anabasis: SANY interns the quoted string token image during lexing and only
+                // interns the unquoted string value later during semantic processing (#156).
+                let raw: String = src[start..i.min(n)].iter().collect();
+                str_id(&raw);
+            }
             push!(T::Str, s.as_str(), start, i, 0);
             continue;
         }
@@ -312,9 +348,15 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
                         i += 1;
                     }
                     word = src[start..i].iter().collect();
+                    if intern {
+                        str_id(&word);
+                    }
                     let f: f64 = word.parse().unwrap_or(0.0);
                     push!(T::Num, word.as_str(), start, i, f as i64);
                 } else {
+                    if intern {
+                        str_id(&word);
+                    }
                     let v: i64 = word.parse().unwrap_or(i64::MAX);
                     push!(T::Num, word.as_str(), start, i, v);
                 }
@@ -322,20 +364,27 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
             }
             if word.starts_with("WF_") || word.starts_with("SF_") {
                 i = start + 3;
+                if intern {
+                    str_id(&word[0..3]);
+                }
                 push!(T::Kw, &word[0..3], start, i, 0);
                 continue;
             }
             if word == "_" {
+                if intern {
+                    str_id("_");
+                }
                 push!(T::Op, "_", start, i, 0);
                 continue;
             }
-            if intern {
-                str_id(&word);
-            }
             let t = if kw.contains(word.as_str()) { T::Kw } else { T::Id };
-            // anabasis: count module headers (`---- MODULE`) to match their closing `====`.
-            if t == T::Kw && word == "MODULE" && toks.last().is_some_and(|p| p.t == T::Sep) {
+            let is_mod_hdr = t == T::Kw && word == "MODULE" && toks.last().is_some_and(|p| p.t == T::Sep);
+            // anabasis: count module headers (`---- MODULE`) to match their closing `====`,
+            // and do not intern `MODULE` separately because SANY lexes `---- MODULE` as one token (#156).
+            if is_mod_hdr {
                 mod_depth += 1;
+            } else if intern {
+                str_id(&word);
             }
             push!(t, word.as_str(), start, i, 0);
             continue;
@@ -344,6 +393,9 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
             let nx = at(i + 1);
             if nx == '/' {
                 i += 2;
+                if intern {
+                    str_id("\\/");
+                }
                 push!(T::Op, "\\/", start, i, 0);
                 continue;
             }
@@ -360,6 +412,10 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
                 if j > i + 2 && !is_id_char(at(j)) {
                     let digits: String = src[i + 2..j].iter().collect();
                     let v = i64::from_str_radix(&digits, radix).unwrap_or(i64::MAX);
+                    if intern {
+                        let raw: String = src[start..j].iter().collect();
+                        str_id(&raw);
+                    }
                     i = j;
                     push!(T::Num, v.to_string().as_str(), start, i, v);
                     continue;
@@ -371,10 +427,16 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
                     i += 1;
                 }
                 let w: String = src[start..i].iter().collect();
+                if intern {
+                    str_id(&w);
+                }
                 push!(T::Op, canon(&w), start, i, 0);
                 continue;
             }
             i += 1;
+            if intern {
+                str_id("\\");
+            }
             push!(T::Op, "\\", start, i, 0);
             continue;
         }
@@ -400,6 +462,13 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
                     j += 1;
                 }
                 let s: String = src[i..j].iter().collect();
+                if intern {
+                    str_id(&s);
+                    let stem = s.trim_end_matches('.');
+                    if stem != s {
+                        str_id(stem);
+                    }
+                }
                 i = j;
                 push!(T::Step, s.as_str(), start, i, 0);
                 continue;
@@ -409,6 +478,14 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
         for s in SYMBOLS {
             if s.starts_with(c) && starts_with(&src, i, s) {
                 i += s.chars().count();
+                if intern {
+                    str_id(s);
+                    // anabasis: SANY interns `$$_void` while parsing the first definition's RHS
+                    // (after `==` and before subsequent definitions like `Next`, #156).
+                    if *s == "==" {
+                        str_id("$$_void");
+                    }
+                }
                 push!(T::Op, canon(s), start, i, 0);
                 matched = true;
                 break;

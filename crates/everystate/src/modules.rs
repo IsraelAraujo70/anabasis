@@ -168,6 +168,9 @@ pub struct Loader {
     loading: HashSet<Name>,
     pub globals: OrdMap,
     extra_sources: HashMap<String, String>,
+    // anabasis: pre-parsed AST cache and deferred-string set for SANY two-phase interning (#156)
+    parsed: HashMap<Name, &'static ModuleNode>,
+    deferred_strings: HashSet<Name>,
     /// name resolution: the identifiers bound and the labels met since the enclosing definition or label
     lab: (Vec<Name>, Vec<Name>),
 }
@@ -378,9 +381,332 @@ fn contains_ptr<T>(v: &[&'static T], x: &'static T) -> bool {
     v.iter().any(|y| std::ptr::eq(*y, x))
 }
 
+// anabasis: collect module references (EXTENDS, INSTANCE, LET INSTANCE) in textual order
+// for SANY's Phase 1 BFS parse/token-interning pass (#156).
+fn collect_expr_insts(n: &Node, insts: &mut Vec<Name>) {
+    match &n.e {
+        E::Num(_) | E::Str(..) | E::Bool(_) | E::At | E::StepRef => {}
+        E::AssumeProve(assumes, prove) => {
+            for a in assumes {
+                match a {
+                    AssumeItem::New(_, Some(e)) | AssumeItem::Expr(e) => collect_expr_insts(e, insts),
+                    AssumeItem::New(_, None) => {}
+                }
+            }
+            collect_expr_insts(prove, insts);
+        }
+        E::App { args, .. } | E::Op(_, args) => {
+            for a in args {
+                collect_expr_insts(a, insts);
+            }
+        }
+        E::Case { arms, other } => {
+            for (c, e) in arms {
+                collect_expr_insts(c, insts);
+                collect_expr_insts(e, insts);
+            }
+            if let Some(o) = other {
+                collect_expr_insts(o, insts);
+            }
+        }
+        E::Let { defs, body } => {
+            for d in *defs {
+                match d {
+                    LetDef::Def(def) => collect_expr_insts(&def.body, insts),
+                    LetDef::Inst(u) => {
+                        insts.push(u.module);
+                        for (_, se) in &u.substs {
+                            collect_expr_insts(se, insts);
+                        }
+                    }
+                }
+            }
+            collect_expr_insts(body, insts);
+        }
+        E::Quant { bounds, body, .. } | E::FnDef { bounds, body, .. } => {
+            for b in bounds {
+                if let Some(s) = &b.set {
+                    collect_expr_insts(s, insts);
+                }
+            }
+            collect_expr_insts(body, insts);
+        }
+        E::Choose { bound, body } => {
+            if let Some(s) = &bound.set {
+                collect_expr_insts(s, insts);
+            }
+            collect_expr_insts(body, insts);
+        }
+        E::SetFilter { bound, pred } => {
+            if let Some(s) = &bound.set {
+                collect_expr_insts(s, insts);
+            }
+            collect_expr_insts(pred, insts);
+        }
+        E::SetMap { e, bounds } => {
+            collect_expr_insts(e, insts);
+            for b in bounds {
+                if let Some(s) = &b.set {
+                    collect_expr_insts(s, insts);
+                }
+            }
+        }
+        E::Rec(fs, _) | E::RecSet(fs) => {
+            for (_, e) in fs {
+                collect_expr_insts(e, insts);
+            }
+        }
+        E::Except { base, updates } => {
+            collect_expr_insts(base, insts);
+            for (path, val) in updates {
+                for p in path {
+                    collect_expr_insts(p, insts);
+                }
+                collect_expr_insts(val, insts);
+            }
+        }
+        E::FnApp { f, args } => {
+            collect_expr_insts(f, insts);
+            for a in args {
+                collect_expr_insts(a, insts);
+            }
+        }
+        E::Dot { e, .. } | E::Lambda { body: e, .. } | E::TQuant { body: e, .. } => {
+            collect_expr_insts(e, insts);
+        }
+    }
+}
+
+fn collect_module_refs(ast: &ModuleNode, exts: &mut Vec<Name>, insts: &mut Vec<Name>, inner: &mut HashSet<Name>) {
+    exts.extend(ast.extends.iter().copied());
+    for u in &ast.units {
+        match u {
+            Unit::Variables(_) | Unit::Constants(_) | Unit::Recursive(_) => {}
+            Unit::Def(d) => collect_expr_insts(&d.body, insts),
+            Unit::Assume { e, .. } | Unit::Theorem { e, .. } => collect_expr_insts(e, insts),
+            Unit::Instance(u) => {
+                insts.push(u.module);
+                for (_, se) in &u.substs {
+                    collect_expr_insts(se, insts);
+                }
+            }
+            Unit::Module(m) => {
+                inner.insert(m.name);
+                collect_module_refs(m, exts, insts, inner);
+            }
+        }
+    }
+}
+
 impl Loader {
     pub fn new(resolve_source: SourceResolver, builtins: HashMap<Name, Rc<ModuleInfo>>) -> Loader {
-        Loader { modules: HashMap::new(), builtins, resolve_source, load_order: vec![], loading: HashSet::new(), globals: OrdMap::default(), extra_sources: HashMap::new(), lab: Default::default() }
+        Loader { modules: HashMap::new(), builtins, resolve_source, load_order: vec![], loading: HashSet::new(), globals: OrdMap::default(), extra_sources: HashMap::new(), parsed: HashMap::new(), deferred_strings: HashSet::new(), lab: Default::default() }
+    }
+
+    // anabasis: load the root specification using SANY's two-phase interning order (#156):
+    // 1. Pre-module SANY built-ins.
+    // 2. SANY's EXTENDS-first DFS parse pass (`findNextUnresolvedExtention ||
+    //    findNextUnresolvedInstantiation`), including standard modules and TLC 1.8.0's `_TLCTrace`
+    //    when `tlc_180_order()` is enabled, caching parsed ASTs.
+    // 3. Semantic processing, followed by SANY's post-order topological unquoted string-literal
+    //    interning (EXTENDS before INSTANCE, textual order for Unit::Instance / LET INSTANCE,
+    //    `_TLCTrace` / `TLCExt` after root's EXTENDS and before root's INSTANCEs) and TLC's
+    //    post-SANY startup strings.
+    pub fn load_root(&mut self, root: Name) -> R<Rc<ModuleInfo>> {
+        struct ParsedDeps {
+            extends: Vec<Name>,
+            instances: Vec<Name>,
+            inner_mods: HashSet<Name>,
+        }
+
+        fn find_next_ext(
+            m: Name,
+            graph: &HashMap<Name, ParsedDeps>,
+            vis: &mut HashSet<Name>,
+        ) -> Option<(Name, Name)> {
+            if !vis.insert(m) {
+                return None;
+            }
+            let deps = graph.get(&m)?;
+            for &e in &deps.extends {
+                if !graph.contains_key(&e) {
+                    return Some((e, m));
+                }
+            }
+            for &e in &deps.extends {
+                if let Some(found) = find_next_ext(e, graph, vis) {
+                    return Some(found);
+                }
+            }
+            for &inst in &deps.instances {
+                if !deps.inner_mods.contains(&inst) && graph.contains_key(&inst) {
+                    if let Some(found) = find_next_ext(inst, graph, vis) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+
+        fn find_next_inst(
+            m: Name,
+            graph: &HashMap<Name, ParsedDeps>,
+            vis: &mut HashSet<Name>,
+        ) -> Option<(Name, Name)> {
+            if !vis.insert(m) {
+                return None;
+            }
+            let deps = graph.get(&m)?;
+            for &inst in &deps.instances {
+                if !deps.inner_mods.contains(&inst) && !graph.contains_key(&inst) {
+                    return Some((inst, m));
+                }
+            }
+            for &e in &deps.extends {
+                if let Some(found) = find_next_inst(e, graph, vis) {
+                    return Some(found);
+                }
+            }
+            for &inst in &deps.instances {
+                if !deps.inner_mods.contains(&inst) && graph.contains_key(&inst) {
+                    if let Some(found) = find_next_inst(inst, graph, vis) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+
+        fn intern_strings_dfs(
+            m: Name,
+            graph: &HashMap<Name, ParsedDeps>,
+            parsed_strings: &HashMap<Name, Vec<Rc<str>>>,
+            done: &mut HashSet<Name>,
+            tlc_180: bool,
+        ) {
+            if !done.insert(m) {
+                return;
+            }
+            if let Some(deps) = graph.get(&m) {
+                for &e in &deps.extends {
+                    intern_strings_dfs(e, graph, parsed_strings, done, tlc_180);
+                }
+                for &inst in &deps.instances {
+                    if !deps.inner_mods.contains(&inst) {
+                        intern_strings_dfs(inst, graph, parsed_strings, done, tlc_180);
+                    }
+                }
+            }
+            if tlc_180 {
+                let ms = name_str(m);
+                if &*ms == "TLCExt" {
+                    crate::tlc_order::intern_tlcext_180_strings();
+                } else if &*ms == "_TLCTrace" {
+                    crate::tlc_order::intern_tlctrace_180_strings();
+                }
+            }
+            if let Some(strs) = parsed_strings.get(&m) {
+                for s in strs {
+                    str_id(s);
+                }
+            }
+        }
+
+        let tlc_180 = tlc_180_order();
+        crate::tlc_order::intern_pre_sany(tlc_180);
+
+        let mut graph: HashMap<Name, ParsedDeps> = HashMap::new();
+        let mut parsed_strings: HashMap<Name, Vec<Rc<str>>> = HashMap::new();
+        let mut loaded_builtins: Vec<&'static str> = Vec::new();
+
+        fn parse_one(
+            loader: &mut Loader,
+            graph: &mut HashMap<Name, ParsedDeps>,
+            parsed_strings: &mut HashMap<Name, Vec<Rc<str>>>,
+            loaded_builtins: &mut Vec<&'static str>,
+            mname: Name,
+            from: Option<Name>,
+            is_root: bool,
+            tlc_180: bool,
+        ) -> R<()> {
+            let mstr = name_str(mname);
+            if let Some(bi) = crate::tlc_order::builtin_module(&mstr, tlc_180) {
+                for tok in bi.tokens {
+                    str_id(tok);
+                }
+                loaded_builtins.push(bi.name);
+                graph.insert(
+                    mname,
+                    ParsedDeps {
+                        extends: bi.extends.iter().map(|s| name(s)).collect(),
+                        instances: bi.instances.iter().map(|s| name(s)).collect(),
+                        inner_mods: HashSet::new(),
+                    },
+                );
+                return Ok(());
+            }
+            if loader.builtins.contains_key(&mname) {
+                graph.insert(mname, ParsedDeps { extends: vec![], instances: vec![], inner_mods: HashSet::new() });
+                return Ok(());
+            }
+            let mut src = (loader.resolve_source)(&mstr);
+            match &src {
+                None => src = loader.extra_sources.get(&*mstr).cloned(),
+                Some(s) => {
+                    let s = s.clone();
+                    loader.scan_extra_modules(&s);
+                }
+            }
+            let src = match src {
+                Some(s) => s,
+                None => {
+                    let msg = format!(
+                        "Cannot find source file for module {}{}.",
+                        mname,
+                        from.map(|f| format!(" imported in module {}", f)).unwrap_or_default()
+                    );
+                    return Err(Box::new(Fail::Tla(TlaError {
+                        msg,
+                        loc: None,
+                        module: from.map(|f| name_str(f).to_string()),
+                        kind: "semantic",
+                    })));
+                }
+            };
+            let ast: &'static ModuleNode = leak(parse_module(&src, &mstr)?);
+            loader.parsed.insert(mname, ast);
+            if ast.name != mname {
+                graph.insert(mname, ParsedDeps { extends: vec![], instances: vec![], inner_mods: HashSet::new() });
+                return Ok(());
+            }
+            parsed_strings.insert(mname, ast.strings.clone());
+            loader.deferred_strings.insert(ast.name);
+            let mut exts = Vec::new();
+            let mut insts = Vec::new();
+            let mut inner_mods = HashSet::new();
+            collect_module_refs(ast, &mut exts, &mut insts, &mut inner_mods);
+            if is_root && tlc_180 {
+                exts.push(name("_TLCTrace"));
+            }
+            graph.insert(mname, ParsedDeps { extends: exts, instances: insts, inner_mods });
+            Ok(())
+        }
+
+        parse_one(self, &mut graph, &mut parsed_strings, &mut loaded_builtins, root, None, true, tlc_180)?;
+        // anabasis: SANY interns `--unknown--` as `ParseUnit.parseFile` finishes the root module,
+        // before parsing any `EXTENDS`/`INSTANCE` dependency (including standard modules, #156).
+        str_id("--unknown--");
+        while let Some((next, from)) = find_next_ext(root, &graph, &mut HashSet::new())
+            .or_else(|| find_next_inst(root, &graph, &mut HashSet::new()))
+        {
+            parse_one(self, &mut graph, &mut parsed_strings, &mut loaded_builtins, next, Some(from), false, tlc_180)?;
+        }
+
+        let res = self.load(root, None)?;
+        crate::tlc_order::intern_pre_semantic(tlc_180);
+        intern_strings_dfs(root, &graph, &parsed_strings, &mut HashSet::new(), tlc_180);
+        crate::tlc_order::intern_post_sany(&loaded_builtins, tlc_180);
+        Ok(res)
     }
 
     fn scan_extra_modules(&mut self, src: &str) {
@@ -450,24 +776,29 @@ impl Loader {
         if self.loading.contains(&name) {
             return sem_err(format!("Circular dependency among modules involving {}", name), None, name);
         }
-        let mut src = (self.resolve_source)(&name_str(name));
-        // A file may hold several top-level modules; the later ones are found by name when no file exists.
-        match &src {
-            None => src = self.extra_sources.get(&*name_str(name)).cloned(),
-            Some(s) => {
-                let s = s.clone();
-                self.scan_extra_modules(&s)
+        let ast: &'static ModuleNode = if let Some(cached) = self.parsed.remove(&name) {
+            self.loading.insert(name);
+            cached
+        } else {
+            let mut src = (self.resolve_source)(&name_str(name));
+            // A file may hold several top-level modules; the later ones are found by name when no file exists.
+            match &src {
+                None => src = self.extra_sources.get(&*name_str(name)).cloned(),
+                Some(s) => {
+                    let s = s.clone();
+                    self.scan_extra_modules(&s)
+                }
             }
-        }
-        let src = match src {
-            Some(s) => s,
-            None => {
-                let msg = format!("Cannot find source file for module {}{}.", name, from.map(|f| format!(" imported in module {}", f)).unwrap_or_default());
-                return Err(Box::new(Fail::Tla(TlaError { msg, loc: None, module: from.map(|f| name_str(f).to_string()), kind: "semantic" })));
-            }
+            let src = match src {
+                Some(s) => s,
+                None => {
+                    let msg = format!("Cannot find source file for module {}{}.", name, from.map(|f| format!(" imported in module {}", f)).unwrap_or_default());
+                    return Err(Box::new(Fail::Tla(TlaError { msg, loc: None, module: from.map(|f| name_str(f).to_string()), kind: "semantic" })));
+                }
+            };
+            self.loading.insert(name);
+            leak(parse_module(&src, &name_str(name))?)
         };
-        self.loading.insert(name);
-        let ast: &'static ModuleNode = leak(parse_module(&src, &name_str(name))?);
         if ast.name != name {
             return sem_err(format!("File name '{}' does not match the name '{}' of the top level module it contains.", name, ast.name), None, name);
         }
@@ -826,8 +1157,12 @@ impl Loader {
                 self.resolve(s.e, &mut scope, &info)?;
             }
         }
-        for s in &ast.strings {
-            str_id(s);
+        // anabasis: modules pre-parsed by `load_root` have their unquoted string literals interned
+        // in SANY's post-order topological dependency order after `self.load` finishes (#156).
+        if !self.deferred_strings.contains(&ast.name) {
+            for s in &ast.strings {
+                str_id(s);
+            }
         }
         Ok(info)
     }

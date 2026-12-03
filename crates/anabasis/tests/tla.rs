@@ -2057,3 +2057,621 @@ fn local_files_named_like_tlc_java_modules_are_refused() {
         );
     }
 }
+
+/// Issue #156: strings that are words of standard modules (and SANY built-ins /
+/// lexed tokens / BFS-parsed dependencies) are ordered as in TLC 1.7.4 and
+/// TLC 1.8.0, including through `CHOOSE`, `AntiFunction`, and `FoldFunctionOnSet`.
+#[test]
+fn string_ordering_matches_tlc_for_standard_and_library_modules() {
+    // 1. Exact #156 reproducer + standard-module, INSTANCE, built-in, cfg, and BFS variants
+    //    where TLC 1.7.4 and TLC 1.8.0 agree.
+    let both_cases: &[(&str, &str, &str, i32, u64, usize)] = &[
+        (
+            "reproducer_naturals_tlc",
+            "---- MODULE Order ----\n\
+             EXTENDS Naturals, TLC\n\
+             VARIABLES v, c\n\
+             S == {\"zz\", \"Nat\"}\n\
+             Init == v = (CHOOSE x \\in S : TRUE) /\\ c = 0\n\
+             Next == c < (IF v = \"Nat\" THEN 2 ELSE 1) /\\ c' = c + 1 /\\ v' = v\n\
+             ====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            3,
+            3,
+        ),
+        (
+            "sequences_head",
+            "---- MODULE Order ----\n\
+             EXTENDS Sequences, Naturals\n\
+             VARIABLES v, c\n\
+             S == {\"zz\", \"Head\"}\n\
+             Init == v = (CHOOSE x \\in S : TRUE) /\\ c = 0\n\
+             Next == c < (IF v = \"Head\" THEN 2 ELSE 1) /\\ c' = c + 1 /\\ v' = v\n\
+             ====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            3,
+            3,
+        ),
+        (
+            "sequences_before_naturals_order",
+            "---- MODULE Order ----\n\
+             EXTENDS Sequences, Naturals\n\
+             VARIABLES v, c\n\
+             Init == v = (CHOOSE x \\in {\"a\", \"Head\"} : TRUE) /\\ c = 0\n\
+             Next == c < (IF v = \"Head\" THEN 2 ELSE 1) /\\ c' = c + 1 /\\ v' = v\n\
+             ====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            3,
+            3,
+        ),
+        (
+            "naturals_before_sequences_order",
+            "---- MODULE Order ----\n\
+             EXTENDS Naturals, Sequences\n\
+             VARIABLES v, c\n\
+             Init == v = (CHOOSE x \\in {\"a\", \"Head\"} : TRUE) /\\ c = 0\n\
+             Next == c < (IF v = \"a\" THEN 2 ELSE 1) /\\ c' = c + 1 /\\ v' = v\n\
+             ====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            3,
+            3,
+        ),
+        (
+            "integers_int_and_nat",
+            "---- MODULE Order ----\n\
+             EXTENDS Integers\n\
+             VARIABLES v1, v2, c\n\
+             Init ==\n\
+               /\\ v1 = (CHOOSE x \\in {\"zz\", \"Int\"} : TRUE)\n\
+               /\\ v2 = (CHOOSE x \\in {\"Nat\", \"Int\"} : TRUE)\n\
+               /\\ c = 0\n\
+             Next == c < (IF v1 = \"Int\" /\\ v2 = \"Int\" THEN 2 ELSE 1) /\\ c' = c + 1 /\\ UNCHANGED <<v1, v2>>\n\
+             ====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            3,
+            3,
+        ),
+        (
+            "finitesets_cardinality",
+            "---- MODULE Order ----\n\
+             EXTENDS FiniteSets\n\
+             VARIABLES v, c\n\
+             Init == v = (CHOOSE x \\in {\"zz\", \"Cardinality\"} : TRUE) /\\ c = 0\n\
+             Next == c = 0 /\\ v = \"Cardinality\" /\\ c' = 1 /\\ v' = v\n\
+             ====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            2,
+            2,
+        ),
+        (
+            "bags_bagin_and_print",
+            "---- MODULE Order ----\n\
+             EXTENDS Bags\n\
+             VARIABLES v1, v2, c\n\
+             Init ==\n\
+               /\\ v1 = (CHOOSE x \\in {\"zz\", \"BagIn\"} : TRUE)\n\
+               /\\ v2 = (CHOOSE x \\in {\"zz\", \"Print\"} : TRUE)\n\
+               /\\ c = 0\n\
+             Next == c = 0 /\\ v1 = \"BagIn\" /\\ v2 = \"Print\" /\\ c' = 1 /\\ UNCHANGED <<v1, v2>>\n\
+             ====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            2,
+            2,
+        ),
+        (
+            "local_instance_naturals",
+            "---- MODULE Order ----\n\
+             LOCAL INSTANCE Naturals\n\
+             VARIABLES v, c\n\
+             Init == v = (CHOOSE x \\in {\"zz\", \"Nat\"} : TRUE) /\\ c = 0\n\
+             Next == c < (IF v = \"Nat\" THEN 2 ELSE 1) /\\ c' = c + 1 /\\ v' = v\n\
+             ====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            3,
+            3,
+        ),
+        (
+            "let_instance_naturals",
+            "---- MODULE Order ----\n\
+             VARIABLES v, c\n\
+             Init ==\n\
+               /\\ v = (LET N == INSTANCE Naturals IN CHOOSE x \\in {\"zz\", \"Nat\"} : TRUE)\n\
+               /\\ c = 0\n\
+             Next == c = 0 /\\ v = \"Nat\" /\\ c' = 1 /\\ v' = v\n\
+             ====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            2,
+            2,
+        ),
+        (
+            "sany_builtins_and_lexed_tokens",
+            "---- MODULE Order ----\n\
+             EXTENDS Naturals\n\
+             VARIABLES v1, v2, v3, v4, c\n\
+             Init ==\n\
+               /\\ v1 = (CHOOSE x \\in {\"zz\", \"FALSE\"} : TRUE)\n\
+               /\\ v2 = (CHOOSE x \\in {\"zz\", \"STRING\"} : TRUE)\n\
+               /\\ v3 = (CHOOSE x \\in {\"zz\", \"0\"} : TRUE)\n\
+               /\\ v4 = (CHOOSE x \\in {\"zz\", \"+\"} : TRUE)\n\
+               /\\ c = 0\n\
+             Next == c < (IF v1 = \"FALSE\" /\\ v2 = \"STRING\" /\\ v3 = \"0\" /\\ v4 = \"+\" THEN 2 ELSE 1)\n\
+                     /\\ c' = c + 1 /\\ UNCHANGED <<v1, v2, v3, v4>>\n\
+             ====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            3,
+            3,
+        ),
+        (
+            "module_keyword_not_interned_separately",
+            "---- MODULE Order ----\n\
+             VARIABLES v, c\n\
+             Init == v = (CHOOSE x \\in {\"zz\", \"MODULE\"} : TRUE) /\\ c = 0\n\
+             Next == c = 0 /\\ v = \"zz\" /\\ c' = 1 /\\ v' = v\n\
+             ====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            2,
+            2,
+        ),
+        (
+            "cfg_string_interned_before_standard_module",
+            "---- MODULE Order ----\n\
+             EXTENDS Naturals\n\
+             CONSTANT S\n\
+             VARIABLES v, c\n\
+             Init == v = (CHOOSE x \\in S : TRUE) /\\ c = 0\n\
+             Next == c < (IF v = \"zz\" THEN 2 ELSE 1) /\\ c' = c + 1 /\\ v' = v\n\
+             ====\n",
+            "CONSTANT S = {\"zz\", \"Nat\"}\nINIT Init\nNEXT Next\n",
+            11,
+            3,
+            3,
+        ),
+    ];
+
+    for (name, spec, cfg, exit, distinct, trace) in both_cases {
+        let dir = TempDir::new(&format!("tla-str-order-{name}"));
+        fs::write(dir.0.join("Order.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("Order.cfg"), cfg).expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "Order", &[], *exit, Some(*distinct), *trace);
+    }
+
+    // Parallel workers must preserve the exact same string order on the #156 reproducer.
+    {
+        let dir = TempDir::new("tla-str-order-workers");
+        fs::write(dir.0.join("Order.tla"), both_cases[0].1).expect("writes spec");
+        fs::write(dir.0.join("Order.cfg"), both_cases[0].2).expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "Order", &["-workers", "4"], 11, Some(3), 3);
+    }
+
+    // 2. Multi-module BFS parse order: all EXTENDS/INSTANCE modules are parsed
+    //    before any module's unquoted string literals are interned.
+    {
+        let dir = TempDir::new("tla-str-order-bfs");
+        fs::write(
+            dir.0.join("ModC.tla"),
+            "---- MODULE ModC ----\nfromC == 1\n====\n",
+        )
+        .expect("writes ModC");
+        fs::write(
+            dir.0.join("ModA.tla"),
+            "---- MODULE ModA ----\nEXTENDS ModC\nfromA == \"fromB\"\n====\n",
+        )
+        .expect("writes ModA");
+        fs::write(
+            dir.0.join("ModB.tla"),
+            "---- MODULE ModB ----\nfromB == 1\n====\n",
+        )
+        .expect("writes ModB");
+        fs::write(
+            dir.0.join("Order.tla"),
+            "---- MODULE Order ----\n\
+             EXTENDS ModA, ModB\n\
+             VARIABLES v1, v2, c\n\
+             Init ==\n\
+               /\\ v1 = (CHOOSE x \\in {\"fromC\", \"fromB\"} : TRUE)\n\
+               /\\ v2 = (CHOOSE x \\in {\"zz\", \"fromB\"} : TRUE)\n\
+               /\\ c = 0\n\
+             Next == c = 0 /\\ v1 = \"fromB\" /\\ v2 = \"fromB\" /\\ c' = 1 /\\ UNCHANGED <<v1, v2>>\n\
+             ====\n",
+        )
+        .expect("writes Order");
+        fs::write(dir.0.join("Order.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "Order", &[], 11, Some(2), 2);
+    }
+
+    // 3. CommunityModules library variants (`AntiFunction`, `FoldFunctionOnSet`,
+    //    and TLC 1.8.0's implicit `_TLCTrace` words on a library spec), compared
+    //    against TLC 1.8.0 + library (TLC 1.7.4 alone cannot load Functions).
+    let lib_cases: &[(&str, &str, &str, i32, u64, usize)] = &[
+        (
+            "antifunction_nat",
+            "---- MODULE Order ----\n\
+             EXTENDS Naturals, TLC, Functions\n\
+             VARIABLES v, c\n\
+             f == (\"zz\" :> 1 @@ \"Nat\" :> 1)\n\
+             Init == v = AntiFunction(f)[1] /\\ c = 0\n\
+             Next == c < (IF v = \"Nat\" THEN 2 ELSE 1) /\\ c' = c + 1 /\\ v' = v\n\
+             ====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            3,
+            3,
+        ),
+        (
+            "fold_function_on_set_nat",
+            "---- MODULE Order ----\n\
+             EXTENDS Naturals, Sequences, TLC, Functions\n\
+             VARIABLES v, c\n\
+             f == (\"zz\" :> \"zz\" @@ \"Nat\" :> \"Nat\")\n\
+             Init == v = FoldFunctionOnSet(LAMBDA a, b : <<a>> \\o b, <<>>, f, {\"zz\", \"Nat\"}) /\\ c = 0\n\
+             Next == c < (IF v = <<\"zz\", \"Nat\">> THEN 2 ELSE 1) /\\ c' = c + 1 /\\ v' = v\n\
+             ====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            3,
+            3,
+        ),
+        (
+            "antifunction_tlc180_implicit_head_and_state",
+            "---- MODULE Order ----\n\
+             EXTENDS Functions\n\
+             VARIABLES v1, v2, c\n\
+             f1 == [x \\in {\"zz\", \"Head\"} |-> 1]\n\
+             f2 == [x \\in {\"zz\", \"state\"} |-> 1]\n\
+             Init == v1 = AntiFunction(f1)[1] /\\ v2 = AntiFunction(f2)[1] /\\ c = 0\n\
+             Next == c < (IF v1 = \"Head\" /\\ v2 = \"state\" THEN 2 ELSE 1) /\\ c' = c + 1 /\\ UNCHANGED <<v1, v2>>\n\
+             ====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            3,
+            3,
+        ),
+    ];
+
+    for (name, spec, cfg, exit, distinct, trace) in lib_cases {
+        let dir = TempDir::new(&format!("tla-str-order-lib-{name}"));
+        fs::write(dir.0.join("Order.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("Order.cfg"), cfg).expect("writes cfg");
+        let want = Outcome {
+            exit: *exit,
+            distinct: Some(*distinct),
+            trace: *trace,
+        };
+        let (mine, stdout) = anabasis_in(&dir.0, "Order", &[]);
+        assert_eq!(mine, want, "anabasis tla {name}:\n{stdout}");
+        if let Some(lib) = library_tlc_checker() {
+            let (theirs, lib_out) = library_tlc_in(&lib, &dir.0, "Order", &[]);
+            assert_eq!(theirs, want, "library TLC on {name}:\n{lib_out}");
+        }
+    }
+
+    // 4. Version-ambiguous plain spec (no library module, no ALIAS): TLC 1.7.4
+    //    does not parse `_TLCTrace` so `"zz"` precedes `"state"`, whereas TLC 1.8.0
+    //    parses `_TLCTrace` so `"state"` precedes `"zz"`. Per docs/tla-parity.md,
+    //    plain specs follow TLC 1.7.4's answer.
+    {
+        let dir = TempDir::new("tla-str-order-version-ambiguous");
+        fs::write(
+            dir.0.join("Order.tla"),
+            "---- MODULE Order ----\n\
+             VARIABLES v, c\n\
+             Init == v = (CHOOSE x \\in {\"zz\", \"state\"} : TRUE) /\\ c = 0\n\
+             Next == c = 0 /\\ v = \"zz\" /\\ c' = 1 /\\ v' = v\n\
+             ====\n",
+        )
+        .expect("writes spec");
+        fs::write(dir.0.join("Order.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        let want_174 = Outcome {
+            exit: 11,
+            distinct: Some(2),
+            trace: 2,
+        };
+        let (mine, stdout) = anabasis_in(&dir.0, "Order", &[]);
+        assert_eq!(mine, want_174, "anabasis tla version-ambiguous:\n{stdout}");
+        if let Some(tlc) = tlc_checker() {
+            assert_eq!(tlc_in(&tlc, &dir.0, "Order", &[]), want_174);
+        }
+        if let Some(lib) = library_tlc_checker() {
+            let (theirs_180, lib_out) = library_tlc_in(&lib, &dir.0, "Order", &[]);
+            assert_eq!(
+                theirs_180,
+                Outcome {
+                    exit: 11,
+                    distinct: Some(1),
+                    trace: 1,
+                },
+                "TLC 1.8.0 parses _TLCTrace so \"state\" precedes \"zz\":\n{lib_out}"
+            );
+        }
+    }
+
+    // 5. Soundness review R1 regressions: SANY EXTENDS-first DFS parse order,
+    //    textual-order LET INSTANCE vs Unit::Instance, TLC 1.8.0 `_TLCTrace`
+    //    string literals before INSTANCE, header/whitespace handling, and SANY
+    //    parser internals.
+    let r1_both_cases: &[(&str, &str, &str, i32, u64, usize)] = &[
+        (
+            "local_instance_integers_then_sequences",
+            "----- MODULE Order -----\n\
+             LOCAL INSTANCE Integers\n\
+             LOCAL INSTANCE Sequences\n\
+             VARIABLES v, c\n\
+             Init == v = (CHOOSE q_ \\in {\"a\", \"Head\"} : TRUE) /\\ c = 0\n\
+             Next == c = 0 /\\ v = \"a\" /\\ c' = 1 /\\ v' = v\n\
+             =====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            2,
+            2,
+        ),
+        (
+            "five_dash_header_does_not_intern_four_dash_module",
+            "----- MODULE Order -----\n\
+             VARIABLES v, c\n\
+             Init == v = (CHOOSE q_ \\in {\"zz\", \"---- MODULE\"} : TRUE) /\\ c = 0\n\
+             Next == c = 0 /\\ v = \"zz\" /\\ c' = 1 /\\ v' = v\n\
+             =====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            2,
+            2,
+        ),
+        (
+            "multi_space_module_header_exact_whitespace",
+            "-----  MODULE Order -----\n\
+             VARIABLES v, c\n\
+             Init == v = (CHOOSE q_ \\in {\"zz\", \"-----  MODULE\"} : TRUE) /\\ c = 0\n\
+             Next == c = 0 /\\ v = \"-----  MODULE\" /\\ c' = 1 /\\ v' = v\n\
+             =====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            2,
+            2,
+        ),
+        (
+            "sany_ast_internals_before_spec_strings",
+            "----- MODULE Order -----\n\
+             VARIABLES v1, v2, c\n\
+             Init ==\n\
+               /\\ v1 = (CHOOSE q_ \\in {\"zz\", \"N_Module\"} : TRUE)\n\
+               /\\ v2 = (CHOOSE q_ \\in {\"zz\", \"--unknown--\"} : TRUE)\n\
+               /\\ c = 0\n\
+             Next == c = 0 /\\ v1 = \"N_Module\" /\\ v2 = \"--unknown--\" /\\ c' = 1 /\\ UNCHANGED <<v1, v2>>\n\
+             =====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            2,
+            2,
+        ),
+        (
+            "r2_root_name_precedes_sany_ast_internals",
+            "---- MODULE Order ----\n\
+             EXTENDS Naturals\n\
+             VARIABLES v, c\n\
+             Init == v = (CHOOSE q \\in {\"Order\", \"N_Module\"} : TRUE) /\\ c = 0\n\
+             Next == c < (IF v = \"Order\" THEN 2 ELSE 1) /\\ c' = c + 1 /\\ v' = v\n\
+             ====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            3,
+            3,
+        ),
+        (
+            "r2_void_and_unknown_precede_next_and_extends",
+            "---- MODULE Order ----\n\
+             EXTENDS Naturals\n\
+             VARIABLES v1, v2, c\n\
+             Init ==\n\
+               /\\ v1 = (CHOOSE q \\in {\"Nat\", \"--unknown--\"} : TRUE)\n\
+               /\\ v2 = (CHOOSE q \\in {\"Next\", \"$$_void\"} : TRUE)\n\
+               /\\ c = 0\n\
+             Next == c < (IF v1 = \"--unknown--\" /\\ v2 = \"$$_void\" THEN 2 ELSE 1) /\\ c' = c + 1 /\\ UNCHANGED <<v1, v2>>\n\
+             ====\n",
+            "INIT Init\nNEXT Next\n",
+            11,
+            3,
+            3,
+        ),
+    ];
+
+    for (name, spec, cfg, exit, distinct, trace) in r1_both_cases {
+        let dir = TempDir::new(&format!("tla-str-order-r1-{name}"));
+        fs::write(dir.0.join("Order.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("Order.cfg"), cfg).expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "Order", &[], *exit, Some(*distinct), *trace);
+    }
+
+    // R1: `EXTENDS Sequences, Bags` resolves `Bags`'s `EXTENDS TLC` before
+    // `Sequences`'s `LOCAL INSTANCE Naturals` in TLC 1.7.4 (`"Print"` < `"a"`).
+    {
+        let dir = TempDir::new("tla-str-order-r1-seq-bags");
+        fs::write(
+            dir.0.join("Order.tla"),
+            "----- MODULE Order -----\n\
+             EXTENDS Sequences, Bags\n\
+             VARIABLES v, c\n\
+             Init == v = (CHOOSE q_ \\in {\"a\", \"Print\"} : TRUE) /\\ c = 0\n\
+             Next == c = 0 /\\ v = \"Print\" /\\ c' = 1 /\\ v' = v\n\
+             =====\n",
+        )
+        .expect("writes spec");
+        fs::write(dir.0.join("Order.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        let want_174 = Outcome {
+            exit: 11,
+            distinct: Some(2),
+            trace: 2,
+        };
+        let (mine, stdout) = anabasis_in(&dir.0, "Order", &[]);
+        assert_eq!(mine, want_174, "anabasis tla seq-bags:\n{stdout}");
+        if let Some(tlc) = tlc_checker() {
+            assert_eq!(tlc_in(&tlc, &dir.0, "Order", &[]), want_174);
+        }
+    }
+
+    // R1: `EXTENDS A` (`A EXTENDS C`) + `INSTANCE E`: C is parsed before E.
+    {
+        let dir = TempDir::new("tla-str-order-r1-ext-before-inst");
+        fs::write(
+            dir.0.join("ModC.tla"),
+            "---- MODULE ModC ----\ncTok == 1\n====\n",
+        )
+        .expect("writes ModC");
+        fs::write(
+            dir.0.join("ModA.tla"),
+            "---- MODULE ModA ----\nEXTENDS ModC\naTok == 1\n====\n",
+        )
+        .expect("writes ModA");
+        fs::write(
+            dir.0.join("ModE.tla"),
+            "---- MODULE ModE ----\neTok == 1\n====\n",
+        )
+        .expect("writes ModE");
+        fs::write(
+            dir.0.join("Order.tla"),
+            "---- MODULE Order ----\n\
+             EXTENDS ModA\n\
+             INSTANCE ModE\n\
+             VARIABLES v, c\n\
+             Init == v = (CHOOSE q_ \\in {\"eTok\", \"cTok\"} : TRUE) /\\ c = 0\n\
+             Next == c = 0 /\\ v = \"cTok\" /\\ c' = 1 /\\ v' = v\n\
+             ====\n",
+        )
+        .expect("writes Order");
+        fs::write(dir.0.join("Order.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "Order", &[], 11, Some(2), 2);
+    }
+
+    // R1: depth-3 EXTENDS DFS (`A -> A1 -> A2` before `B -> B1`).
+    {
+        let dir = TempDir::new("tla-str-order-r1-depth3-dfs");
+        fs::write(
+            dir.0.join("ModA2.tla"),
+            "---- MODULE ModA2 ----\na2Tok == 1\n====\n",
+        )
+        .expect("writes ModA2");
+        fs::write(
+            dir.0.join("ModA1.tla"),
+            "---- MODULE ModA1 ----\nEXTENDS ModA2\n====\n",
+        )
+        .expect("writes ModA1");
+        fs::write(
+            dir.0.join("ModA.tla"),
+            "---- MODULE ModA ----\nEXTENDS ModA1\n====\n",
+        )
+        .expect("writes ModA");
+        fs::write(
+            dir.0.join("ModB1.tla"),
+            "---- MODULE ModB1 ----\nb1Tok == 1\n====\n",
+        )
+        .expect("writes ModB1");
+        fs::write(
+            dir.0.join("ModB.tla"),
+            "---- MODULE ModB ----\nEXTENDS ModB1\n====\n",
+        )
+        .expect("writes ModB");
+        fs::write(
+            dir.0.join("Order.tla"),
+            "---- MODULE Order ----\n\
+             EXTENDS ModA, ModB\n\
+             VARIABLES v, c\n\
+             Init == v = (CHOOSE q_ \\in {\"b1Tok\", \"a2Tok\"} : TRUE) /\\ c = 0\n\
+             Next == c = 0 /\\ v = \"a2Tok\" /\\ c' = 1 /\\ v' = v\n\
+             ====\n",
+        )
+        .expect("writes Order");
+        fs::write(dir.0.join("Order.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "Order", &[], 11, Some(2), 2);
+    }
+
+    // R1: textual order of `LET INSTANCE ModA` before `Unit::Instance ModB`
+    // in Phase 2 string-literal interning.
+    {
+        let dir = TempDir::new("tla-str-order-r1-let-before-inst");
+        fs::write(
+            dir.0.join("ModA.tla"),
+            "---- MODULE ModA ----\nA == \"strA\"\n====\n",
+        )
+        .expect("writes ModA");
+        fs::write(
+            dir.0.join("ModB.tla"),
+            "---- MODULE ModB ----\nB == \"strB\"\n====\n",
+        )
+        .expect("writes ModB");
+        fs::write(
+            dir.0.join("Order.tla"),
+            "---- MODULE Order ----\n\
+             Op1 == LET M == INSTANCE ModA IN M!A\n\
+             INSTANCE ModB\n\
+             VARIABLES v, c\n\
+             Init == v = (CHOOSE q_ \\in {Op1, B} : TRUE) /\\ c = 0\n\
+             Next == c = 0 /\\ v = \"strA\" /\\ c' = 1 /\\ v' = v\n\
+             ====\n",
+        )
+        .expect("writes Order");
+        fs::write(dir.0.join("Order.cfg"), "INIT Init\nNEXT Next\n").expect("writes cfg");
+        ends_in_both_tlcs(&dir.0, "Order", &[], 11, Some(2), 2);
+    }
+
+    // R1 (TLC 1.8.0+lib): `EXTENDS BagsExt` parses `Naturals` (via `Integers`'s
+    // `EXTENDS Naturals`) before `Folds`, and `ALIAS` + `INSTANCE InstMod`
+    // interns `_TLCTrace`/`TLCExt` string literals before `InstMod`'s strings.
+    let r1_lib_cases = [
+        (
+            "bagsext_naturals_before_folds",
+            None,
+            "----- MODULE Order -----\n\
+             EXTENDS BagsExt\n\
+             VARIABLES v, c\n\
+             Init == v = (CHOOSE q_ \\in {\"FoldSet\", \"b\"} : TRUE) /\\ c = 0\n\
+             Next == c = 0 /\\ v = \"b\" /\\ c' = 1 /\\ v' = v\n\
+             =====\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        (
+            "alias_tlcext_strings_before_instance",
+            Some((
+                "InstMod.tla",
+                "---- MODULE InstMod ----\nIStr == \"instStr\"\n====\n",
+            )),
+            "----- MODULE Order -----\n\
+             INSTANCE InstMod\n\
+             VARIABLES v, c\n\
+             Alias == [v |-> v]\n\
+             Init == v = (CHOOSE q_ \\in {IStr, \"Assertion failed\"} : TRUE) /\\ c = 0\n\
+             Next == c = 0 /\\ v = \"Assertion failed\" /\\ c' = 1 /\\ v' = v\n\
+             =====\n",
+            "INIT Init\nNEXT Next\nALIAS Alias\n",
+        ),
+    ];
+
+    for (name, extra, spec, cfg) in &r1_lib_cases {
+        let dir = TempDir::new(&format!("tla-str-order-r1-lib-{name}"));
+        if let Some((fname, fbody)) = extra {
+            fs::write(dir.0.join(fname), fbody).expect("writes extra");
+        }
+        fs::write(dir.0.join("Order.tla"), spec).expect("writes spec");
+        fs::write(dir.0.join("Order.cfg"), cfg).expect("writes cfg");
+        let want = Outcome {
+            exit: 11,
+            distinct: Some(2),
+            trace: 2,
+        };
+        let (mine, stdout) = anabasis_in(&dir.0, "Order", &[]);
+        assert_eq!(mine, want, "anabasis tla r1-lib {name}:\n{stdout}");
+        if let Some(lib) = library_tlc_checker() {
+            let (theirs, lib_out) = library_tlc_in(&lib, &dir.0, "Order", &[]);
+            assert_eq!(theirs, want, "library TLC on r1-lib {name}:\n{lib_out}");
+        }
+    }
+}

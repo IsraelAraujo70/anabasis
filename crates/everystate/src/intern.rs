@@ -36,6 +36,9 @@ impl Interner {
 struct GlobalStrs {
     map: HashMap<Arc<str>, u32>,
     items: Vec<Arc<str>>,
+    // anabasis: whether this check uses TLC 1.8.0's string interning order (including
+    // `_TLCTrace` / `TLCExt`), inherited by parallel workers through `StringTable`.
+    tlc_180_order: bool,
 }
 // anabasis: upstream keeps one table per process. anabasis checks many models in one process, on
 // threads side by side, and string ids decide the order of values, so a table shared between checks
@@ -55,6 +58,17 @@ pub fn string_table() -> StringTable {
 /// Makes this thread intern into `table` (a worker of a parallel search, before it starts).
 pub fn use_string_table(table: StringTable) {
     GLOBAL_STRS.with(|t| *t.borrow_mut() = table);
+}
+// anabasis: selects TLC 1.8.0 string interning order on this check's string table (#156).
+pub fn set_tlc_180_order(on: bool) {
+    let table = string_table();
+    let mut g = table.0.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(GlobalStrs::default).tlc_180_order = on;
+}
+pub fn tlc_180_order() -> bool {
+    let table = string_table();
+    let g = table.0.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().map_or(false, |g| g.tlc_180_order)
 }
 
 /// Ids from here on are private to one worker thread: a string that worker made and the table does not have.

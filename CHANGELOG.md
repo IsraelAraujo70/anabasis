@@ -7,6 +7,24 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### `anabasis tla` string-ordering parity with TLC (#156)
+
+**Fixed**
+
+- The built-in checker (`crates/everystate`) now reproduces SANY's two-phase
+  `EXTENDS`-first DFS token interning order before unquoting string literals
+  in post-order topological dependency order: SANY pre-module built-ins and
+  parser internals, lexed numeric/operator/quoted tokens (preserving exact
+  `---- MODULE` whitespace without interning `MODULE` separately), native
+  standard modules (`Naturals`, `Integers`, `Sequences`, `FiniteSets`, `TLC`,
+  `Bags`), and TLC's post-SANY startup strings.
+- Plain specs (and `anabasis check` models) follow TLC 1.7.4's interning
+  order; specs that load embedded library modules or use `ALIAS` enable
+  TLC 1.8.0's `_TLCTrace` / `TLCExt` interning order, matching TLC 1.7.4
+  and TLC 1.8.0+lib across `CHOOSE`, `AntiFunction`, `FoldFunctionOnSet`,
+  and `-workers` runs with 0 regressions on the corpus and `tlaplus/Examples`
+  (132/149 agree, 17 refused, 0 differ).
+
 ### Sound CFG and checker reductions for `try/catch`-heavy entities (#113)
 
 **Changed**
