@@ -24,9 +24,10 @@ pub mod promises;
 pub mod tla;
 pub mod watch;
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use miette::{Report, miette};
+use miette::{LabeledSpan, NamedSource, Report, miette};
 use oxc_allocator::Allocator;
 
 /// Extracts the IR of the project at `dir`: the directory holding
@@ -372,11 +373,59 @@ fn load_with(dir: &Path, replaced: Option<(&str, &str)>) -> Result<Loaded, Repor
 /// Writes `anabasis.d.ts` (the declarations the promises file is checked
 /// against) and `anabasis.trace.ts` (the instrumentation `conform` reads the
 /// traces of) into the project at `dir`, and a starter `anabasis.promises.ts`
-/// when there is none. Returns the files written.
+/// and `anabasis.toml` when there is none. Refuses a directory without
+/// `prisma/schema.prisma`, writing nothing. Returns the files written.
 pub fn init(dir: &Path) -> Result<Vec<PathBuf>, Report> {
     let root = dir
         .canonicalize()
         .map_err(|e| miette!("cannot open project {}: {e}", dir.display()))?;
+    if !root.is_dir() {
+        return Err(miette!(
+            "{} is not a directory: the project root is the directory holding prisma/schema.prisma",
+            root.display()
+        ));
+    }
+    let schema_path = root.join("prisma/schema.prisma");
+    let schema_text = std::fs::read_to_string(&schema_path).map_err(|e| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ) {
+            miette!(
+                "no prisma/schema.prisma in {}: the project root is the directory holding prisma/schema.prisma",
+                root.display()
+            )
+        } else {
+            miette!("cannot read {}: {e}", schema_path.display())
+        }
+    })?;
+    let config_path = root.join("anabasis.toml");
+    let starter_config = match std::fs::symlink_metadata(&config_path) {
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let schema = adapter::prisma::schema::parse(&schema_text).map_err(|e| {
+                let offset: usize = schema_text
+                    .split_inclusive('\n')
+                    .take(e.line.saturating_sub(1) as usize)
+                    .map(str::len)
+                    .sum();
+                miette!(
+                    labels = vec![LabeledSpan::at_offset(offset, "here")],
+                    "{}",
+                    e.message
+                )
+                .with_source_code(NamedSource::new(
+                    "prisma/schema.prisma",
+                    schema_text.clone(),
+                ))
+            })?;
+            Some(starter_config(&schema))
+        }
+        Err(e) => {
+            return Err(miette!("cannot inspect {}: {e}", config_path.display()));
+        }
+    };
+
     let mut written = Vec::new();
     let decl = root.join(promises::DECLARATIONS_FILE);
     std::fs::write(&decl, promises::DECLARATIONS)
@@ -392,21 +441,96 @@ pub fn init(dir: &Path) -> Result<Vec<PathBuf>, Report> {
             .map_err(|e| miette!("cannot write {}: {e}", file.display()))?;
         written.push(file);
     }
+    if let Some(text) = starter_config {
+        std::fs::write(&config_path, text)
+            .map_err(|e| miette!("cannot write {}: {e}", config_path.display()))?;
+        written.push(config_path);
+    }
     Ok(written)
+}
+
+/// Every model in `schema` that has a `status` field typed by an `enum`, in
+/// schema order, with its enum definition.
+fn status_models(
+    schema: &adapter::Schema,
+) -> Vec<(
+    &adapter::prisma::schema::ModelDef,
+    &adapter::prisma::schema::EnumDef,
+)> {
+    schema
+        .models
+        .iter()
+        .filter_map(|m| {
+            let status = m.field("status")?;
+            let states = schema.enum_def(&status.ty)?;
+            Some((m, states))
+        })
+        .collect()
+}
+
+/// Starter `anabasis.toml` listing each model with a `status` enum and its
+/// statuses, all commented out so nothing is guessed as terminal.
+fn starter_config(schema: &adapter::Schema) -> String {
+    let models = status_models(schema);
+    let mut out =
+        String::from("# Which statuses are final: once there, a row never leaves them.\n");
+    if models.is_empty() {
+        out.push_str("# No model in prisma/schema.prisma has a `status` enum yet.\n");
+        return out;
+    }
+    out.push_str("# Uncomment and keep the terminal ones.\n");
+    for (i, (model, states)) in models.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let key = toml_key(&model.name);
+        let values: Vec<String> = states
+            .values
+            .iter()
+            .map(|(v, _)| serde_json::to_string(v).expect("string serializes"))
+            .collect();
+        let _ = writeln!(out, "# [entities.{key}]");
+        let _ = writeln!(out, "# terminal = [{}]", values.join(", "));
+    }
+    out
+}
+
+fn toml_key(name: &str) -> String {
+    if !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        name.to_owned()
+    } else {
+        serde_json::to_string(name).expect("string serializes")
+    }
 }
 
 /// `anabasis.toml` may only name entities and statuses that exist.
 fn check_config(project: &project::Project<'_>) -> Result<(), Report> {
+    let models = status_models(&project.schema);
     for (name, entity) in &project.config.entities {
-        let states = project
-            .schema
-            .model(name)
-            .and_then(|m| m.field("status"))
-            .and_then(|f| project.schema.enum_def(&f.ty));
+        let states = models
+            .iter()
+            .find(|(m, _)| m.name == *name)
+            .map(|(_, states)| *states);
         let Some(states) = states else {
-            return Err(miette!(
-                "anabasis.toml: `{name}` is not a model with a `status` enum in prisma/schema.prisma"
-            ));
+            let names: Vec<&str> = models.iter().map(|(m, _)| m.name.as_str()).collect();
+            if names.is_empty() {
+                return Err(miette!(
+                    "anabasis.toml: `{name}` is not a model with a `status` enum in prisma/schema.prisma (no model in prisma/schema.prisma has a `status` enum)"
+                ));
+            }
+            let list = names.join(", ");
+            return match closest_model(name, &names) {
+                Some(suggestion) => Err(miette!(
+                    "anabasis.toml: `{name}` is not a model with a `status` enum in prisma/schema.prisma; did you mean {suggestion}? (models with a `status` enum: {list})"
+                )),
+                None => Err(miette!(
+                    "anabasis.toml: `{name}` is not a model with a `status` enum in prisma/schema.prisma (models with a `status` enum: {list})"
+                )),
+            };
         };
         for terminal in &entity.terminal {
             if !states.values.iter().any(|(v, _)| v == terminal) {
@@ -423,4 +547,120 @@ fn check_config(project: &project::Project<'_>) -> Result<(), Report> {
         }
     }
     Ok(())
+}
+
+/// The unique candidate close to `name` (by case-insensitive optimal string
+/// alignment distance), or `None` when none is close or two tie.
+fn closest_model<'a>(name: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    if name.is_empty() {
+        return None;
+    }
+    let query_lower: Vec<char> = name.to_lowercase().chars().collect();
+    let query_exact: Vec<char> = name.chars().collect();
+    let mut best: Option<((usize, usize), &'a str)> = None;
+    let mut tied = false;
+    for &candidate in candidates {
+        let cand_lower: Vec<char> = candidate.to_lowercase().chars().collect();
+        let max_len = query_lower.len().max(cand_lower.len());
+        let max_dist = (max_len / 3).min(3);
+        let ci = edit_distance(&query_lower, &cand_lower);
+        if ci > max_dist {
+            continue;
+        }
+        let cand_exact: Vec<char> = candidate.chars().collect();
+        let key = (ci, edit_distance(&query_exact, &cand_exact));
+        match best {
+            Some((best_key, _)) if key < best_key => {
+                best = Some((key, candidate));
+                tied = false;
+            }
+            Some((best_key, prev)) if key == best_key && prev != candidate => {
+                tied = true;
+            }
+            None => {
+                best = Some((key, candidate));
+                tied = false;
+            }
+            _ => {}
+        }
+    }
+    if tied { None } else { best.map(|(_, m)| m) }
+}
+
+/// Optimal string alignment distance (insertions, deletions, substitutions,
+/// and adjacent transpositions), counting Unicode scalar values.
+fn edit_distance(a: &[char], b: &[char]) -> usize {
+    let (m, n) = (a.len(), b.len());
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut prev2 = vec![0usize; n + 1];
+    let mut prev1: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(prev2[j - 2] + 1);
+            }
+            curr[j] = best;
+        }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
+    }
+    prev1[n]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{closest_model, edit_distance};
+
+    fn dist(a: &str, b: &str) -> usize {
+        let a: Vec<char> = a.chars().collect();
+        let b: Vec<char> = b.chars().collect();
+        edit_distance(&a, &b)
+    }
+
+    #[test]
+    fn edit_distance_handles_edits_transpositions_and_empty() {
+        assert_eq!(dist("", ""), 0);
+        assert_eq!(dist("", "abc"), 3);
+        assert_eq!(dist("abc", ""), 3);
+        assert_eq!(dist("invoice", "invoice"), 0);
+        assert_eq!(dist("invoce", "invoice"), 1);
+        assert_eq!(dist("inovice", "invoice"), 1);
+        assert_eq!(dist("invoiice", "invoice"), 1);
+        assert_eq!(dist("invoyce", "invoice"), 1);
+        assert_eq!(dist("café", "cafe"), 1);
+    }
+
+    #[test]
+    fn closest_model_matches_typos_and_case_without_bogus_suggestions() {
+        let models = ["Order", "Invoice", "Subscription"];
+        assert_eq!(closest_model("Invoce", &models), Some("Invoice"));
+        assert_eq!(closest_model("Inovice", &models), Some("Invoice"));
+        assert_eq!(closest_model("invoice", &models), Some("Invoice"));
+        assert_eq!(closest_model("INVOICE", &models), Some("Invoice"));
+        assert_eq!(closest_model("Odrer", &models), Some("Order"));
+        assert_eq!(closest_model("Subscrption", &models), Some("Subscription"));
+        assert_eq!(closest_model("Refund", &models), None);
+        assert_eq!(closest_model("Stock", &models), None);
+        assert_eq!(closest_model("", &models), None);
+
+        // Short names only match case-insensitively, never another short name.
+        assert_eq!(closest_model("a", &["A"]), Some("A"));
+        assert_eq!(closest_model("A", &["B"]), None);
+
+        // Ties between distinct candidates produce no guess; duplicates do not tie.
+        assert_eq!(closest_model("OrderC", &["OrderA", "OrderB"]), None);
+        assert_eq!(
+            closest_model("Invoce", &["Invoice", "Invoice"]),
+            Some("Invoice")
+        );
+    }
 }

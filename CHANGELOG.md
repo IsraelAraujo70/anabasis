@@ -7,6 +7,25 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Fail-fast `init`, starter `anabasis.toml`, and entity suggestions (#49, #51, #52)
+
+**Added**
+
+- `anabasis init` writes a starter `anabasis.toml` when absent, with a
+  commented section per model that has a `status` enum listing its statuses
+  (nothing guessed as terminal), prints it with the other `wrote` lines, and
+  leaves an existing `anabasis.toml` untouched (#52). The README quickstart's
+  step 3 uncomments the terminal statuses in that file.
+
+**Changed**
+
+- `anabasis init` refuses a directory without `prisma/schema.prisma` (or a
+  non-directory path) before writing anything, exiting 1 with a message naming
+  the project root (#49).
+- An unknown entity in `anabasis.toml` lists the models in
+  `prisma/schema.prisma` that have a `status` enum (or says none does) and
+  suggests `did you mean <Model>?` when one is close (#51).
+
 ### `anabasis check` says when there is nothing to check (#50)
 
 **Changed**

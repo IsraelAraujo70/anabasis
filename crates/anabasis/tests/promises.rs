@@ -516,6 +516,228 @@ fn init_writes_the_declarations_and_keeps_the_promises() {
     );
 }
 
+/// `anabasis init` refuses a directory without `prisma/schema.prisma`, exits 1
+/// with a message naming the project root, and writes nothing (#49).
+#[test]
+fn init_refuses_a_directory_without_a_prisma_schema() {
+    let empty = TempDir::new("init-no-schema");
+    let out = std::process::Command::new(common::BIN)
+        .arg("init")
+        .arg(&empty.0)
+        .output()
+        .expect("the binary runs");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(" │ ", " ");
+    assert!(
+        stderr.contains("prisma/schema.prisma")
+            && stderr.contains("the project root is the directory holding prisma/schema.prisma"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_dir(&empty.0).expect("read dir").count(),
+        0,
+        "init must write nothing when prisma/schema.prisma is missing"
+    );
+
+    // Passing a regular file (such as `prisma/schema.prisma` itself) gives the
+    // project-root message, exits 1, and writes nothing.
+    let file_case = TempDir::new("init-file-arg");
+    copy_fixture("two-entities", &file_case.0);
+    let schema_file = file_case.0.join("prisma/schema.prisma");
+    let out = std::process::Command::new(common::BIN)
+        .arg("init")
+        .arg(&schema_file)
+        .output()
+        .expect("the binary runs");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(" │ ", " ");
+    assert!(
+        stderr.contains("is not a directory")
+            && stderr.contains("the project root is the directory holding prisma/schema.prisma"),
+        "{stderr}"
+    );
+    assert!(!file_case.0.join("anabasis.d.ts").exists());
+
+    // An unreadable/invalid schema when no anabasis.toml exists also fails
+    // before writing any file.
+    let broken = TempDir::new("init-broken-schema");
+    fs::create_dir_all(broken.0.join("prisma")).expect("prisma dir");
+    fs::write(broken.0.join("prisma/schema.prisma"), "model Broken {\n").expect("schema");
+    let err = anabasis::init(&broken.0).expect_err("broken schema must fail");
+    assert!(format!("{err:?}").contains("never closed"), "{err:?}");
+    assert!(!broken.0.join("anabasis.d.ts").exists());
+    assert!(!broken.0.join("anabasis.trace.ts").exists());
+    assert!(!broken.0.join("anabasis.promises.ts").exists());
+    assert!(!broken.0.join("anabasis.toml").exists());
+}
+
+/// `anabasis init` writes a starter `anabasis.toml` with every model's status
+/// enum commented out when absent, prints it with the `wrote` lines, leaves an
+/// existing one untouched, and `anabasis check` runs on it unchanged (#52).
+#[test]
+fn init_writes_a_starter_config_and_keeps_an_existing_one() {
+    let dir = TempDir::new("init-starter-toml");
+    copy_fixture("two-entities", &dir.0);
+    fs::remove_file(dir.0.join("anabasis.toml")).expect("remove existing config");
+
+    let out = std::process::Command::new(common::BIN)
+        .arg("init")
+        .arg(&dir.0)
+        .output()
+        .expect("the binary runs");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let config_path = dir
+        .0
+        .canonicalize()
+        .expect("canonical")
+        .join("anabasis.toml");
+    assert!(
+        stdout.contains(&format!("wrote {}", config_path.display())),
+        "{stdout}"
+    );
+
+    let starter = fs::read_to_string(&config_path).expect("starter anabasis.toml");
+    assert_eq!(
+        starter,
+        "# Which statuses are final: once there, a row never leaves them.\n\
+         # Uncomment and keep the terminal ones.\n\
+         # [entities.Order]\n\
+         # terminal = [\"OPEN\", \"PAID\", \"CANCELLED\"]\n\
+         \n\
+         # [entities.Invoice]\n\
+         # terminal = [\"DRAFT\", \"SENT\", \"VOID\"]\n"
+    );
+
+    // Uncommenting the generated sections produces valid TOML that passes config
+    // validation and loads those terminal statuses.
+    let uncommented: String = starter
+        .lines()
+        .map(|l| {
+            if l.starts_with("# [entities.") || l.starts_with("# terminal =") {
+                &l[2..]
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let uncomment_dir = TempDir::new("init-uncommented-toml");
+    copy_fixture("two-entities", &uncomment_dir.0);
+    fs::write(uncomment_dir.0.join("anabasis.toml"), &uncommented).expect("write uncommented");
+    let ir = anabasis::extract(&uncomment_dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let order = ir
+        .entities
+        .iter()
+        .find(|e| e.name == "Order")
+        .expect("Order");
+    assert_eq!(order.terminal, ["OPEN", "PAID", "CANCELLED"]);
+    let invoice = ir
+        .entities
+        .iter()
+        .find(|e| e.name == "Invoice")
+        .expect("Invoice");
+    assert_eq!(invoice.terminal, ["DRAFT", "SENT", "VOID"]);
+
+    // On a mixed schema (`Order` with `status` enum, `Stock` without), only
+    // models with a `status` enum appear in the starter config.
+    let mixed = TempDir::new("init-mixed-schema");
+    copy_fixture("stock", &mixed.0);
+    fs::remove_file(mixed.0.join("anabasis.toml")).expect("remove stock config");
+    anabasis::init(&mixed.0).unwrap_or_else(|e| panic!("{e:?}"));
+    let mixed_toml = fs::read_to_string(mixed.0.join("anabasis.toml")).expect("mixed config");
+    assert!(mixed_toml.contains("# [entities.Order]"), "{mixed_toml}");
+    assert!(!mixed_toml.contains("Stock"), "{mixed_toml}");
+
+    // `anabasis check` runs unchanged on the generated file; nothing is
+    // guessed as terminal, so `terminal-is-final` is n/a on every entity
+    // (exit 1 because undeclared final states trip `no-dead-state`, not 2).
+    let check = std::process::Command::new(common::BIN)
+        .args(["check", "--format", "json"])
+        .arg(&dir.0)
+        .output()
+        .expect("check runs");
+    assert_eq!(
+        check.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&check.stdout).expect("JSON report");
+    assert_eq!(
+        common::verdict(&report, "Order", "terminal-is-final"),
+        "n/a"
+    );
+    assert_eq!(
+        common::verdict(&report, "Invoice", "terminal-is-final"),
+        "n/a"
+    );
+
+    // An existing `anabasis.toml` is left untouched and not listed as written.
+    let custom = "[entities.Order]\nterminal = [\"PAID\"]\n";
+    fs::write(&config_path, custom).expect("custom config");
+    let written = anabasis::init(&dir.0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        !written.iter().any(|p| p.ends_with("anabasis.toml")),
+        "{written:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("config after re-init"),
+        custom
+    );
+
+    // A schema with no `status` enum still gets a valid commented file.
+    let no_status = TempDir::new("init-no-status-enum");
+    fs::create_dir_all(no_status.0.join("prisma")).expect("prisma dir");
+    fs::write(
+        no_status.0.join("prisma/schema.prisma"),
+        "datasource db {\n  provider = \"postgresql\"\n}\n\nmodel Stock {\n  id String @id\n  units Int\n}\n",
+    )
+    .expect("schema");
+    let written = anabasis::init(&no_status.0).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        written.iter().any(|p| p.ends_with("anabasis.toml")),
+        "{written:?}"
+    );
+    let text = fs::read_to_string(no_status.0.join("anabasis.toml")).expect("config");
+    assert!(text.contains("No model in prisma/schema.prisma"), "{text}");
+    anabasis::extract(&no_status.0).unwrap_or_else(|e| panic!("{e:?}"));
+
+    // A dangling `anabasis.toml` symlink is treated as existing: `init` leaves
+    // it untouched and never writes through it.
+    #[cfg(unix)]
+    {
+        let sym = TempDir::new("init-dangling-symlink");
+        copy_fixture("two-entities", &sym.0);
+        let link = sym.0.join("anabasis.toml");
+        fs::remove_file(&link).expect("remove config");
+        let missing_target = sym.0.join("nowhere/shared.toml");
+        std::os::unix::fs::symlink(&missing_target, &link).expect("symlink");
+        let written = anabasis::init(&sym.0).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            !written.iter().any(|p| p.ends_with("anabasis.toml")),
+            "{written:?}"
+        );
+        assert!(!missing_target.exists());
+        assert_eq!(fs::read_link(&link).expect("link"), missing_target);
+    }
+}
+
 /// A type re-exported under another name is followed to the model it names.
 #[test]
 fn a_re_exported_model_type_is_the_model_it_names() {
