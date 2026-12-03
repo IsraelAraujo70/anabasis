@@ -141,10 +141,12 @@ feature to one that allows at least every behaviour it has
   transaction until it commits; everyone else reads the last committed status
   (READ COMMITTED). The module keeps `status` (what the row-lock holder sees)
   and `committed`.
-- **Row locks.** A write inside a transaction, and `SELECT ... FOR UPDATE`,
-  take the row's lock until the transaction ends. A write or `FOR UPDATE` by
-  someone else waits for it. A `FOR UPDATE` on a row that does not exist yet
-  locks nothing.
+- **Row locks.** A write inside a transaction, and a row lock (`SELECT ...
+  FOR UPDATE`, or an `update` that changes nothing tracked) inside one, take
+  the row's lock until the transaction ends. A write or row lock by someone
+  else waits for it. Outside a transaction, a row lock waits for the lock
+  (when the model has transactions) and holds nothing after its statement. A
+  row lock on a row that does not exist yet locks nothing.
 - **A write that may not match.** A write whose filter matches the committed
   status waits for the lock; one that does not match does not wait, and does
   nothing.
@@ -156,8 +158,9 @@ feature to one that allows at least every behaviour it has
   never stale: it lands on the status the read saw, which the tests on that
   read allowed (corpus case 20).
 - **Key locks** (Postgres' advisory locks) exclude only holders of the same
-  key (`ir.md`), and are
-  released when the transaction ends. Taking a key you hold succeeds.
+  key (`ir.md`), and are held only inside a transaction, until it ends;
+  outside one, a key lock waits (when the model has transactions) and holds
+  nothing after its statement. Taking a key you hold succeeds.
 - **Transactions.** A `throw` inside one rolls it back: its writes are undone
   and its locks released. `serializable` is one atomic step from its first
   statement to its end: meanwhile no other instance moves (on one row, a
@@ -696,8 +699,10 @@ Every other model keeps one row.
   (`vlk`), held until the transaction ends. When the id comes from a
   required relation, the row exists (the foreign key says so) and the lock
   is always taken; otherwise (an optional relation may be null, an input
-  may name no row) it may find no row and lock nothing. With one row, such
-  a lock is still left out.
+  may name no row) it may find no row and lock nothing. Outside a
+  transaction it holds nothing, and the model does not make it wait or
+  throw there either, which only adds interleavings. With one row, such a
+  lock is still left out.
 - **What changes a relation.** A write that sets the foreign key, or the
   relation field (`seat: { connect: { id } }`, whose id it sets;
   `disconnect` or anything else there sets an unknown id), the `update`
@@ -933,10 +938,14 @@ holds the related row's lock sees it unchanged until it writes.
 A write that changes nothing tracked still takes the lock of the row it
 names when nothing else in its `where` can keep it from matching and its
 `data` surely sets a column (Prisma sends no `UPDATE` for `{}` or for
-values that are all `undefined`): the extractor writes it as a row lock (case 34's claim stamps the queue first,
-so that a pause waits for it). Without that lock the claim and the pause
-are a write skew (each reads the other's row before the other commits),
-and the model finds it (`tests/related.rs`).
+values that are all `undefined`): the extractor writes it as a row lock
+(case 34's claim stamps the queue first, so that a pause waits for it).
+The lock lasts only inside a transaction; outside one, Postgres releases
+it when the statement ends, so the claim of case 34 without its
+transaction is the write skew again (#162). Without a held lock the claim
+and the pause are a write skew (each reads the other's row before the
+other commits), and the model finds it (`tests/related.rs`,
+`tests/v08_soundness_fixes.rs`).
 
 ## Providers and declared assumptions
 

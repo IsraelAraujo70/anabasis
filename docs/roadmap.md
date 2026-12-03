@@ -95,6 +95,11 @@ its own model checker.
   model. Exported shapes it does not read (a method shorthand, a function
   handed to a wrapper, a class expression) are listed as not covered;
   winning them back is [#150][#150].
+- Soundness fixes from `anabasis mutate` ([#147][#147]): a `lock` outside a
+  transaction waits (when the model has transactions) and holds nothing after
+  its statement, fixing a false pass on an `update` taken as a row lock outside
+  a transaction ([#162][#162]) and a checker error (`Unknown operator: Free`)
+  when the model has no transactions ([#163][#163]).
 - In flight: a slice of call resolution through dependency injection and
   function values (from [#66][#66], which sits in the Spec creator
   milestone).
@@ -344,3 +349,5 @@ request.
 [#146]: https://github.com/IsraelAraujo70/anabasis/issues/146
 [#147]: https://github.com/IsraelAraujo70/anabasis/issues/147
 [#150]: https://github.com/IsraelAraujo70/anabasis/issues/150
+[#162]: https://github.com/IsraelAraujo70/anabasis/issues/162
+[#163]: https://github.com/IsraelAraujo70/anabasis/issues/163
