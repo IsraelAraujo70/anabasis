@@ -12,7 +12,7 @@ use super::units::Unit;
 use super::{Counter, Heard, LeaseModel, Micro, NOTHING, OTHER_OUTCOME, PCond, ParentModel, Stmt};
 use crate::check::run::{Budget, Over};
 use crate::ir::{
-    Callback, Delivery, Entity, Ir, Isolation, Key, KeyPart, Loc, Lock, Op, Provider, Related, Row,
+    Callback, Delivery, Entity, Isolation, Key, KeyPart, Loc, Lock, Op, Provider, Related, Row,
     Term, Val,
 };
 
@@ -163,7 +163,7 @@ pub(super) struct ProcCompiler<'m> {
     pub(super) mode: Mode<'m>,
     /// Building went over the budget inside a loop: `finish` stops there.
     pub(super) over: Option<Over>,
-    pub(super) ir: &'m Ir,
+    pub(super) entities: &'m [Entity],
     pub(super) shared: &'m mut Shared,
     pub(super) mutable: &'m BTreeSet<(String, String)>,
     /// Several rows: the slot field of each row class, and the loop it is
@@ -299,7 +299,7 @@ pub(super) type RawStep = (Option<usize>, usize, Vec<Micro>, Option<usize>);
 
 impl<'m> ProcCompiler<'m> {
     pub(super) fn new(
-        ir: &'m Ir,
+        entities: &'m [Entity],
         entity: &'m Entity,
         states: &'m [String],
         keys: &'m mut Vec<(KeyId, String)>,
@@ -310,7 +310,7 @@ impl<'m> ProcCompiler<'m> {
         ProcCompiler {
             over: None,
             mode,
-            ir,
+            entities,
             shared,
             mutable,
             slots: BTreeMap::new(),

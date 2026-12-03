@@ -9,11 +9,11 @@ use super::summaries::{
 };
 use super::units::{Unit, in_units, off_grid, proc_ints, promise_ints, widen};
 use super::{
-    Action, Counter, FieldKind, HavocStep, Heard, LeaseModel, Micro, Model, ModelProvider, PRESENT,
-    ParentModel, Place, Proc, PromiseModel, Stmt, StmtKind, Target,
+    Action, Counter, FieldKind, HavocStep, Heard, IrRef, LeaseModel, Micro, Model, ModelProvider,
+    PRESENT, ParentModel, Place, Proc, PromiseModel, Stmt, StmtKind, Target,
 };
 use crate::check::run::{Budget, Over};
-use crate::ir::{Entity, Ir, Loc, Op, PromiseKind, Provider, Rule, Term, UserPromise};
+use crate::ir::{Entity, Loc, Op, PromiseKind, Provider, Rule, Term, UserPromise};
 
 /// Runs the havoc-only processes of the same shape as one, as the model's
 /// processes are built: the first stays, and each of its statements stands
@@ -114,7 +114,7 @@ fn havoc_only(proc: &Proc) -> Option<String> {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compile_with(
-    ir: &Ir,
+    ir: IrRef<'_>,
     entity: &Entity,
     instances: u32,
     values: (i64, i64),
@@ -127,7 +127,7 @@ pub(super) fn compile_with(
 ) -> Result<Model, Over> {
     // Write summaries: dropped where they set nothing the model reads.
     let resolved = resolve_summaries(ir, entity, target);
-    let ir: &Ir = &resolved;
+    let ir = resolved.as_ref().map_or(ir, IrRef::from);
     // A promise over related rows: its model is the one of the IR rewritten
     // so that the related rows are numbers on the promise's row.
     let lowered;
@@ -135,7 +135,7 @@ pub(super) fn compile_with(
         Target::Promise(p) if p.rewrites_related() => {
             lowered = super::related::lower(ir, entity, p);
             (
-                &lowered.ir,
+                IrRef::from(&lowered.ir),
                 &lowered.entity,
                 Target::Promise(&lowered.promise),
                 &lowered.related,
@@ -218,7 +218,7 @@ pub(super) fn compile_with(
             let mut nums: Vec<String> = entity.fields.iter().map(|f| f.name.clone()).collect();
             nums.push(l.field.clone());
             let mut thresholds = vec![l.ms];
-            for p in &ir.processes {
+            for p in ir.processes.iter() {
                 waits(&p.body, &l.field, &mut thresholds);
             }
             thresholds.sort_unstable();
@@ -357,7 +357,7 @@ pub(super) fn compile_with(
         if let Target::Promise(p) = target {
             p.fields(&mut named);
         }
-        for process in &ir.processes {
+        for process in ir.processes.iter() {
             exact_read_fields(&process.body, &entity.name, &mut named);
         }
         entity
@@ -370,7 +370,7 @@ pub(super) fn compile_with(
         Vec::new()
     };
     let mut mutable = BTreeSet::new();
-    for process in &ir.processes {
+    for process in ir.processes.iter() {
         mutated(&process.body, &mut mutable);
     }
     let mut keys = Vec::new();
@@ -462,7 +462,15 @@ pub(super) fn compile_with(
     // collapses nothing.
     let mut collapsing = (collapse && lease.is_none()).then(Collapse::default);
     for (i, process) in ir.processes.iter().enumerate() {
-        let mut c = ProcCompiler::new(ir, entity, &states, &mut keys, &mut shared, &mutable, mode);
+        let mut c = ProcCompiler::new(
+            ir.entities,
+            entity,
+            &states,
+            &mut keys,
+            &mut shared,
+            &mutable,
+            mode,
+        );
         c.delivery = process
             .delivery
             .as_ref()

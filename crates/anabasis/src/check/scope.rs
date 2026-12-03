@@ -10,10 +10,11 @@
 //! "Declared scope").
 
 use std::fmt;
+use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::ir::{Ir, Op, Process, Trigger};
+use crate::ir::{Entity, Ir, Op, Process, Trigger};
 
 /// `include` and `exclude`, each a list of patterns. An entry point is in
 /// scope when some `include` pattern matches it (or `include` is empty)
@@ -159,35 +160,29 @@ impl Scope {
         Ok(())
     }
 
-    /// `ir` with only the processes in scope. An entity some process out of
-    /// scope writes has no `set_later` field: a lookup by one may find a
-    /// row at any time, as if the writes left out had set it, which only
-    /// adds behaviours. Otherwise a lookup whose setters are out of scope
-    /// (or need the field themselves) would never find a row, and its
-    /// promises would hold on no run.
+    /// `ir`'s entities and admitted processes wrapped in [`Arc`], so every
+    /// slice built under this scope shares the admitted processes instead of
+    /// cloning them whole. An entity some process out of scope writes has no
+    /// `set_later` field: a lookup by one may find a row at any time, as if
+    /// the writes left out had set it, which only adds behaviours. Otherwise a
+    /// lookup whose setters are out of scope (or need the field themselves)
+    /// would never find a row, and its promises would hold on no run.
     /// Only the processes in scope are copied: on a large project the
     /// others are most of the IR.
-    pub(crate) fn apply(&self, ir: &Ir) -> Ir {
+    pub(crate) fn apply_shared(&self, ir: &Ir) -> (Vec<Entity>, Vec<Arc<Process>>) {
         let mut entities = ir.entities.clone();
         for e in &mut entities {
             if self.leaves_out_a_writer_of(ir, &e.name) {
                 e.set_later.clear();
             }
         }
-        Ir {
-            ir: ir.ir,
-            entities,
-            processes: ir
-                .processes
-                .iter()
-                .filter(|p| self.admits(p))
-                .cloned()
-                .collect(),
-            transition_tables: ir.transition_tables.clone(),
-            promises: ir.promises.clone(),
-            providers: ir.providers.clone(),
-            uncovered: ir.uncovered.clone(),
-        }
+        let processes = ir
+            .processes
+            .iter()
+            .filter(|p| self.admits(p))
+            .map(|p| Arc::new(p.clone()))
+            .collect();
+        (entities, processes)
     }
 
     /// Whether a process out of scope creates, writes or may change rows of

@@ -222,7 +222,7 @@ impl<'m> ProcCompiler<'m> {
             BindKind::Read {
                 row: Row::Unique { field, value },
             } => {
-                let Some(other) = self.ir.entities.iter().find(|e| e.name == info.entity) else {
+                let Some(other) = self.entities.iter().find(|e| e.name == info.entity) else {
                     return NExpr::AnyId;
                 };
                 if rest == *field {
@@ -1054,7 +1054,7 @@ impl<'m> ProcCompiler<'m> {
                     via,
                     ..
                 } if self.mode.multi && !self.mine(entity) => {
-                    let Some(target) = self.ir.entities.iter().find(|e| e.name == *entity) else {
+                    let Some(target) = self.entities.iter().find(|e| e.name == *entity) else {
                         continue;
                     };
                     if field != "id" && !target.generated.contains(field) {
@@ -1070,7 +1070,7 @@ impl<'m> ProcCompiler<'m> {
                     let sure = match &value {
                         NExpr::Ref { func, .. } => {
                             let (owner, field) = &self.shared.ref_fns[*func];
-                            self.ir.entities.iter().any(|e| {
+                            self.entities.iter().any(|e| {
                                 e.name == *owner
                                     && e.relations.iter().any(|r| r.field == *field && !r.optional)
                             })

@@ -11,7 +11,10 @@ use crate::ir::{Cond, Entity, Key, KeyPart, Loc, Lock, Op, Row, Where};
 
 /// The writes (and code the extractor cannot follow) of `entity` that
 /// enforce nothing about the status they start from.
-pub fn unguarded(processes: &[crate::ir::Process], entity: &Entity) -> Vec<Loc> {
+pub fn unguarded<'a>(
+    processes: impl IntoIterator<Item = &'a crate::ir::Process>,
+    entity: &Entity,
+) -> Vec<Loc> {
     let mut out = BTreeSet::new();
     for process in processes {
         let mut w = Walk {

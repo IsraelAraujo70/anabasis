@@ -17,6 +17,7 @@ mod value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use std::{env, fs};
 
@@ -26,7 +27,9 @@ pub use report::{EntityReport, Finding, Promise, Report, UserReport, Verdict};
 pub use run::Checker;
 pub use scope::{Pattern, Scope, TriggerKind};
 
-use crate::ir::{Entity, Ir, Key, KeyPart, Lock, Op, Rule, Term, UserPromise};
+use crate::ir::{
+    Entity, Ir, Key, KeyPart, Lock, Op, Process, Provider, Rule, Term, TransitionTable, UserPromise,
+};
 use model::Target;
 
 /// Concurrent runs of each process when `anabasis.toml` does not say.
@@ -133,9 +136,19 @@ pub fn check(ir: &Ir, opts: &Options) -> Result<Report, Error> {
 /// bound on concurrent runs and the range of values. The check runs on the
 /// slice alone, so two equal slices get the same report from the same
 /// checker: a slice that did not change needs no new check.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Kept processes are shared across slices built from the same IR via [`Arc`]
+/// so large IRs are not cloned whole into every slice (#110); [`Slice::ir`]
+/// and [`Slice::processes`] materialize an [`Ir`] only on demand for callers
+/// outside `check`.
+#[derive(Debug)]
 pub struct Slice {
-    ir: Ir,
+    ir_version: u32,
+    entities: Vec<Entity>,
+    processes: Vec<Arc<Process>>,
+    transition_tables: Vec<TransitionTable>,
+    promises: Vec<UserPromise>,
+    providers: Vec<Provider>,
     instances: u32,
     /// For a user promise only.
     values: Option<(i64, i64)>,
@@ -152,6 +165,52 @@ pub struct Slice {
     /// budget: the slice keeps every process with a statement on the
     /// entity, and its check is too large without building it again.
     over: Option<run::Over>,
+    /// Lazily materialized [`Ir`] for [`Slice::ir`] and [`Slice::processes`].
+    materialized: OnceLock<Ir>,
+}
+
+impl Clone for Slice {
+    fn clone(&self) -> Self {
+        Slice {
+            ir_version: self.ir_version,
+            entities: self.entities.clone(),
+            processes: self.processes.clone(),
+            transition_tables: self.transition_tables.clone(),
+            promises: self.promises.clone(),
+            providers: self.providers.clone(),
+            instances: self.instances,
+            values: self.values,
+            rows: self.rows,
+            symmetry: self.symmetry,
+            budget: self.budget,
+            excluded: self.excluded.clone(),
+            over: self.over,
+            materialized: OnceLock::new(),
+        }
+    }
+}
+
+impl PartialEq for Slice {
+    fn eq(&self, other: &Self) -> bool {
+        self.ir_version == other.ir_version
+            && self.instances == other.instances
+            && self.values == other.values
+            && self.rows == other.rows
+            && self.symmetry == other.symmetry
+            && self.budget == other.budget
+            && self.over == other.over
+            && self.entities == other.entities
+            && self.transition_tables == other.transition_tables
+            && self.promises == other.promises
+            && self.providers == other.providers
+            && self.excluded == other.excluded
+            && self.processes.len() == other.processes.len()
+            && self
+                .processes
+                .iter()
+                .zip(&other.processes)
+                .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
+    }
 }
 
 impl Slice {
@@ -159,17 +218,18 @@ impl Slice {
     pub fn budgeted(self, budget: &Budget) -> Slice {
         Slice {
             budget: (budget.seconds, budget.total, budget.states),
+            materialized: OnceLock::new(),
             ..self
         }
     }
 
     pub fn entity(&self) -> &Entity {
-        &self.ir.entities[0]
+        &self.entities[0]
     }
 
     /// The user promise the slice is for; `None` for the built-in ones.
     pub fn promise(&self) -> Option<&UserPromise> {
-        self.ir.promises.first()
+        self.promises.first()
     }
 
     /// What tells slices apart: the entity, or `Entity: promise`.
@@ -182,7 +242,26 @@ impl Slice {
 
     /// The IR the slice holds.
     pub fn ir(&self) -> &Ir {
-        &self.ir
+        self.materialized.get_or_init(|| Ir {
+            ir: self.ir_version,
+            entities: self.entities.clone(),
+            processes: self.processes.iter().map(|p| (**p).clone()).collect(),
+            transition_tables: self.transition_tables.clone(),
+            promises: self.promises.clone(),
+            providers: self.providers.clone(),
+            uncovered: Vec::new(),
+        })
+    }
+
+    fn ir_ref(&self) -> model::IrRef<'_> {
+        model::IrRef {
+            ir: self.ir_version,
+            entities: &self.entities,
+            processes: model::Processes::Shared(&self.processes),
+            transition_tables: &self.transition_tables,
+            promises: &self.promises,
+            providers: &self.providers,
+        }
     }
 
     pub fn instances(&self) -> u32 {
@@ -196,7 +275,7 @@ impl Slice {
 
     /// The processes the model keeps.
     pub fn processes(&self) -> &[crate::ir::Process] {
-        &self.ir.processes
+        &self.ir().processes
     }
 
     /// Rows of the entity in the model: more than one for a promise over
@@ -308,16 +387,79 @@ fn slices_of(
     budget: Option<(&Budget, Instant)>,
 ) -> Vec<Slice> {
     if scope.is_empty() {
-        return unscoped_slices(ir, instances, values, rows, symmetry, keep, budget);
+        let mut pool = ProcessPool::from_slice(&ir.processes);
+        return unscoped_slices(
+            ir.ir,
+            &ir.entities,
+            &mut pool,
+            &ir.transition_tables,
+            &ir.promises,
+            &ir.providers,
+            instances,
+            values,
+            rows,
+            symmetry,
+            keep,
+            budget,
+        );
     }
-    let scoped = scope.apply(ir);
-    unscoped_slices(&scoped, instances, values, rows, symmetry, keep, budget)
-        .into_iter()
-        .map(|mut slice| {
-            slice.excluded = Some(excluded(ir, &slice, scope));
-            slice
-        })
-        .collect()
+    let (entities, shared) = scope.apply_shared(ir);
+    let mut pool = ProcessPool::Shared(shared);
+    unscoped_slices(
+        ir.ir,
+        &entities,
+        &mut pool,
+        &ir.transition_tables,
+        &ir.promises,
+        &ir.providers,
+        instances,
+        values,
+        rows,
+        symmetry,
+        keep,
+        budget,
+    )
+    .into_iter()
+    .map(|mut slice| {
+        slice.excluded = Some(excluded(ir, &slice, scope));
+        slice
+    })
+    .collect()
+}
+
+/// Cache of shared `Arc<Process>` handles built on demand while slicing an IR:
+/// a process kept by several slices is cloned at most once.
+enum ProcessPool<'a> {
+    Lazy {
+        source: &'a [Process],
+        shared: Vec<Option<Arc<Process>>>,
+    },
+    Shared(Vec<Arc<Process>>),
+}
+
+impl<'a> ProcessPool<'a> {
+    fn from_slice(source: &'a [Process]) -> Self {
+        ProcessPool::Lazy {
+            source,
+            shared: vec![None; source.len()],
+        }
+    }
+
+    fn as_processes(&self) -> model::Processes<'_> {
+        match self {
+            ProcessPool::Lazy { source, .. } => model::Processes::Plain(source),
+            ProcessPool::Shared(shared) => model::Processes::Shared(shared),
+        }
+    }
+
+    fn share(&mut self, i: usize) -> Arc<Process> {
+        match self {
+            ProcessPool::Lazy { source, shared } => shared[i]
+                .get_or_insert_with(|| Arc::new(source[i].clone()))
+                .clone(),
+            ProcessPool::Shared(shared) => shared[i].clone(),
+        }
+    }
 }
 
 /// The processes out of `scope` that `slice` could keep were they in it:
@@ -329,7 +471,7 @@ fn slices_of(
 /// statements, with no model built: it may list a process the model would
 /// not keep, never leave out one it would.
 fn excluded(ir: &Ir, slice: &Slice, scope: &Scope) -> Vec<report::Excluded> {
-    let mut entities: Vec<&str> = slice.ir.entities.iter().map(|e| e.name.as_str()).collect();
+    let mut entities: Vec<&str> = slice.entities.iter().map(|e| e.name.as_str()).collect();
     let mut counts_calls = false;
     // A promise that reads a related row (`via`) already holds every entity
     // its relations reach ([`unscoped_slices`]).
@@ -421,9 +563,15 @@ fn any_op(ops: &[Op], f: &dyn Fn(&Op) -> bool) -> bool {
     })
 }
 
-/// The slices of every process of `ir`.
+/// The slices of every process in `pool`, sharing kept processes via [`Arc`].
+#[allow(clippy::too_many_arguments)]
 fn unscoped_slices(
-    ir: &Ir,
+    ir_version: u32,
+    ir_entities: &[Entity],
+    pool: &mut ProcessPool<'_>,
+    transition_tables: &[TransitionTable],
+    ir_promises: &[UserPromise],
+    ir_providers: &[Provider],
     instances: u32,
     values: (i64, i64),
     rows: u32,
@@ -438,68 +586,81 @@ fn unscoped_slices(
             deadline: end.min(Instant::now() + Duration::from_secs(b.seconds)),
         })
     };
-    let mut out: Vec<Slice> = ir
-        .entities
+    let mut out: Vec<Slice> = Vec::new();
+    for entity in ir_entities
         .iter()
         .filter(|e| e.status.is_some() && keep(&e.name))
-        .map(|entity| {
-            // The model keeps a process for what it does to the row, and
-            // also for a lock that may block those who do (a constant
-            // advisory key); `transition-is-guarded` reads every process with
-            // a statement on the entity. A process neither keeps can change
-            // nothing in this entity's report.
-            let model = model::compile_collapsed(
-                ir,
-                entity,
-                instances,
-                values,
-                Target::Status,
-                1,
-                false,
-                bound(),
-            );
-            let kept = model.as_ref().map(kept).unwrap_or_default();
-            let processes = ir
-                .processes
+    {
+        // The model keeps a process for what it does to the row, and
+        // also for a lock that may block those who do (a constant
+        // advisory key); `transition-is-guarded` reads every process with
+        // a statement on the entity. A process neither keeps can change
+        // nothing in this entity's report.
+        let ir_ref = model::IrRef {
+            ir: ir_version,
+            entities: ir_entities,
+            processes: pool.as_processes(),
+            transition_tables,
+            promises: ir_promises,
+            providers: ir_providers,
+        };
+        let model = model::compile_collapsed(
+            ir_ref,
+            entity,
+            instances,
+            values,
+            Target::Status,
+            1,
+            false,
+            bound(),
+        );
+        let kept = model.as_ref().map(kept).unwrap_or_default();
+        let indices: Vec<usize> = pool
+            .as_processes()
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| kept.contains(i) || names(&p.body, &entity.name))
+            .map(|(i, _)| i)
+            .collect();
+        let processes = indices.into_iter().map(|i| pool.share(i)).collect();
+        out.push(Slice {
+            ir_version,
+            entities: vec![entity.clone()],
+            processes,
+            transition_tables: transition_tables
                 .iter()
-                .enumerate()
-                .filter(|(i, p)| kept.contains(i) || names(&p.body, &entity.name))
-                .map(|(_, p)| p.clone())
-                .collect();
-            Slice {
-                ir: Ir {
-                    ir: ir.ir,
-                    entities: vec![entity.clone()],
-                    processes,
-                    transition_tables: ir
-                        .transition_tables
-                        .iter()
-                        .filter(|t| t.entity == entity.name)
-                        .cloned()
-                        .collect(),
-                    promises: Vec::new(),
-                    providers: providers_of(ir, &entity.name),
-                    uncovered: Vec::new(),
-                },
-                instances,
-                values: None,
-                rows: 1,
-                symmetry,
-                budget: (0, 0, 0),
-                excluded: None,
-                over: model.err(),
-            }
-        })
-        .collect();
-    for promise in ir.promises.iter().filter(|p| keep(&p.entity)) {
-        let Some(entity) = ir.entities.iter().find(|e| e.name == promise.entity) else {
+                .filter(|t| t.entity == entity.name)
+                .cloned()
+                .collect(),
+            promises: Vec::new(),
+            providers: providers_of(ir_providers, &entity.name),
+            instances,
+            values: None,
+            rows: 1,
+            symmetry,
+            budget: (0, 0, 0),
+            excluded: None,
+            over: model.err(),
+            materialized: OnceLock::new(),
+        });
+    }
+    for promise in ir_promises.iter().filter(|p| keep(&p.entity)) {
+        let Some(entity) = ir_entities.iter().find(|e| e.name == promise.entity) else {
             continue;
         };
         // The backward slice: the model keeps a process for what it does to
         // the fields the promise names (or for a lock that may block those
         // who do), and nothing else reads the IR.
+        let ir_ref = model::IrRef {
+            ir: ir_version,
+            entities: ir_entities,
+            processes: pool.as_processes(),
+            transition_tables,
+            promises: ir_promises,
+            providers: ir_providers,
+        };
         let model = model::compile_collapsed(
-            ir,
+            ir_ref,
             entity,
             instances,
             values,
@@ -512,8 +673,12 @@ fn unscoped_slices(
         // the entity, and reads every entity it could.
         let kept = match &model {
             Ok(model) => kept(model),
-            Err(_) => (0..ir.processes.len())
-                .filter(|i| names(&ir.processes[*i].body, &entity.name))
+            Err(_) => pool
+                .as_processes()
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| names(&p.body, &entity.name))
+                .map(|(i, _)| i)
                 .collect(),
         };
         let (multi, msgs) = match &model {
@@ -531,7 +696,7 @@ fn unscoped_slices(
         // A promise over related rows reads their entities (their status,
         // enum fields and foreign keys) to rewrite the IR.
         for r in promise.related() {
-            if let Some(e) = ir.entities.iter().find(|e| e.name == r.entity)
+            if let Some(e) = ir_entities.iter().find(|e| e.name == r.entity)
                 && !entities.iter().any(|x| x.name == e.name)
             {
                 entities.push(e.clone());
@@ -544,12 +709,12 @@ fn unscoped_slices(
                 if entities.iter().any(|e| e.name == name) {
                     continue;
                 }
-                if let Some(e) = ir.entities.iter().find(|e| e.name == name) {
+                if let Some(e) = ir_entities.iter().find(|e| e.name == name) {
                     todo.extend(e.relations.iter().map(|r| r.entity.as_str()));
                     entities.push(e.clone());
                 }
             }
-            for (i, p) in ir.processes.iter().enumerate() {
+            for (i, p) in pool.as_processes().iter().enumerate() {
                 if entities[1..].iter().any(|e| changes(&p.body, &e.name)) {
                     writers.insert(i);
                 }
@@ -567,7 +732,7 @@ fn unscoped_slices(
                 .collect();
             if msgs {
                 names.extend(
-                    ir.processes
+                    pool.as_processes()
                         .iter()
                         .filter_map(|p| p.delivery.as_ref())
                         .map(|d| d.entity.clone()),
@@ -575,28 +740,23 @@ fn unscoped_slices(
             }
             for name in names {
                 if !entities.iter().any(|e| e.name == name)
-                    && let Some(e) = ir.entities.iter().find(|e| e.name == name)
+                    && let Some(e) = ir_entities.iter().find(|e| e.name == name)
                 {
                     entities.push(e.clone());
                 }
             }
         }
+        let indices: Vec<usize> = (0..pool.as_processes().len())
+            .filter(|i| kept.contains(i) || writers.contains(i))
+            .collect();
+        let processes = indices.into_iter().map(|i| pool.share(i)).collect();
         out.push(Slice {
-            ir: Ir {
-                ir: ir.ir,
-                entities,
-                processes: ir
-                    .processes
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| kept.contains(i) || writers.contains(i))
-                    .map(|(_, p)| p.clone())
-                    .collect(),
-                transition_tables: Vec::new(),
-                promises: vec![promise.clone()],
-                providers: providers_of(ir, &entity.name),
-                uncovered: Vec::new(),
-            },
+            ir_version,
+            entities,
+            processes,
+            transition_tables: Vec::new(),
+            promises: vec![promise.clone()],
+            providers: providers_of(ir_providers, &entity.name),
             instances,
             values: Some(values),
             rows: match &model {
@@ -608,6 +768,7 @@ fn unscoped_slices(
             budget: (0, 0, 0),
             excluded: None,
             over: model.err(),
+            materialized: OnceLock::new(),
         });
     }
     out
@@ -665,8 +826,8 @@ fn writes(ops: &[Op], entity: &str) -> bool {
 
 /// The providers declared for `entity`: what a callback or an answer about
 /// its rows may say depends on them.
-fn providers_of(ir: &Ir, entity: &str) -> Vec<crate::ir::Provider> {
-    ir.providers
+fn providers_of(providers: &[Provider], entity: &str) -> Vec<Provider> {
+    providers
         .iter()
         .filter(|p| p.entity == entity)
         .cloned()
@@ -844,7 +1005,7 @@ pub(crate) fn check_since_of(
                 let mut r = r.clone();
                 // Not part of the slice: what the slice left out of the
                 // project as it is now.
-                r.slice.left_out = ir.processes.len() - slice.processes().len();
+                r.slice.left_out = ir.processes.len() - slice.processes.len();
                 r.scope = scope;
                 promises.push(r);
             }
@@ -1010,7 +1171,7 @@ fn check_slice(
     }
     if let (Some(promise), Some(values)) = (slice.promise(), slice.values) {
         let built = model::compile_collapsed(
-            &slice.ir,
+            slice.ir_ref(),
             entity,
             slice.instances,
             values,
@@ -1043,7 +1204,7 @@ fn check_slice(
         if left_range && !model.sliced.is_empty() && exploration.over.is_none() {
             wider = Some(model.sliced.clone());
             model = match model::compile_collapsed(
-                &slice.ir,
+                slice.ir_ref(),
                 entity,
                 slice.instances,
                 values,
@@ -1098,7 +1259,7 @@ fn check_slice(
         return Ok(SliceReport::Promise(report));
     }
     let mut model = match model::compile_collapsed(
-        &slice.ir,
+        slice.ir_ref(),
         entity,
         slice.instances,
         DEFAULT_VALUES,
@@ -1113,7 +1274,7 @@ fn check_slice(
     model.symmetry = slice.symmetry;
     let exploration = run::explore(&model, dir, checker, budget, true)
         .map_err(|e| miette!("checking {}: {e}", entity.name))?;
-    let unguarded = guarded::unguarded(&slice.ir.processes, entity);
+    let unguarded = guarded::unguarded(slice.processes.iter().map(Arc::as_ref), entity);
     let mut report =
         report::entity_report(entity, &model, &exploration, &unguarded, start.elapsed());
     if let Some(over) = exploration.over {
@@ -1126,8 +1287,13 @@ fn check_slice(
 /// built: too large, with the shape of a model of no process.
 fn unbuilt(slice: &Slice, over: run::Over, start: Instant) -> SliceReport {
     let empty = Ir {
+        ir: slice.ir_version,
+        entities: slice.entities.clone(),
         processes: Vec::new(),
-        ..slice.ir.clone()
+        transition_tables: slice.transition_tables.clone(),
+        promises: slice.promises.clone(),
+        providers: slice.providers.clone(),
+        uncovered: Vec::new(),
     };
     let entity = slice.entity();
     let none = run::Exploration::default();
@@ -1139,7 +1305,7 @@ fn unbuilt(slice: &Slice, over: run::Over, start: Instant) -> SliceReport {
                 report::promise_report(promise, &model, &none, Vec::new(), start.elapsed());
             // The empty model's notes are about no process: not this one's.
             report.notes.clear();
-            report.slice.processes = slice.processes().len();
+            report.slice.processes = slice.processes.len();
             report::over_budget_promise(&mut report, over, 0);
             SliceReport::Promise(report)
         }
@@ -1154,7 +1320,7 @@ fn unbuilt(slice: &Slice, over: run::Over, start: Instant) -> SliceReport {
             );
             let mut report = report::entity_report(entity, &model, &none, &[], start.elapsed());
             report.notes.clear();
-            report.processes = slice.processes().len();
+            report.processes = slice.processes.len();
             report::over_budget_entity(&mut report, over, 0);
             SliceReport::Entity(report)
         }
@@ -1287,5 +1453,159 @@ impl Drop for WorkDir {
         if self.remove {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::{
+        Baseline, Budget, Checker, DEFAULT_INSTANCES, DEFAULT_ROWS, DEFAULT_SYMMETRY,
+        DEFAULT_VALUES, Options, Pattern, Scope, check_since, slices, slices_with,
+    };
+    use crate::ir::Ir;
+
+    fn shared_ir() -> Ir {
+        serde_json::from_value(json!({
+            "ir": 17,
+            "entities": [
+                {
+                    "name": "Doc",
+                    "status": {"field": "status", "enum": "DocStatus", "at": "prisma/schema.prisma:1:3"},
+                    "default": "OPEN",
+                    "terminal": ["DONE"],
+                    "generated": ["id"],
+                    "states": [
+                        {"name": "OPEN", "at": "prisma/schema.prisma:2:3"},
+                        {"name": "DONE", "at": "prisma/schema.prisma:3:3"},
+                    ],
+                    "fields": [{"name": "amount", "at": "prisma/schema.prisma:4:3"}],
+                },
+                {
+                    "name": "Tag",
+                    "status": {"field": "status", "enum": "TagStatus", "at": "prisma/schema.prisma:10:3"},
+                    "default": "OPEN",
+                    "terminal": ["DONE"],
+                    "generated": ["id"],
+                    "states": [
+                        {"name": "OPEN", "at": "prisma/schema.prisma:11:3"},
+                        {"name": "DONE", "at": "prisma/schema.prisma:12:3"},
+                    ],
+                },
+            ],
+            "processes": [
+                {
+                    "id": "Doc.create",
+                    "trigger": {"kind": "http", "route": "POST /docs"},
+                    "at": "src/doc.ts:1:1",
+                    "body": [
+                        {"op": "create", "entity": "Doc", "status": {"default": true}, "set": {"amount": 0}, "at": "src/doc.ts:2:1"},
+                    ],
+                },
+                {
+                    "id": "Legacy.batch",
+                    "trigger": {"kind": "http", "route": "POST /legacy"},
+                    "at": "src/legacy.ts:1:1",
+                    "body": [
+                        {"op": "havoc", "entity": "Doc", "at": "src/legacy.ts:2:1"},
+                        {"op": "havoc", "entity": "Tag", "at": "src/legacy.ts:2:1"},
+                    ],
+                },
+            ],
+            "transition_tables": [],
+            "promises": [{
+                "name": "amount-floor",
+                "entity": "Doc",
+                "at": "anabasis.promises.ts:1:1",
+                "holds": {"cmp": [{"field": "amount"}, ">=", 0]},
+            }],
+            "uncovered": [],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn slices_share_kept_processes_without_materializing_ir() {
+        let ir = shared_ir();
+        let all = slices(&ir, DEFAULT_INSTANCES, DEFAULT_VALUES);
+        assert_eq!(all.len(), 3);
+        fn legacy(s: &super::Slice) -> &Arc<crate::ir::Process> {
+            s.processes
+                .iter()
+                .find(|p| p.id == "Legacy.batch")
+                .expect("Legacy.batch in slice")
+        }
+        assert!(Arc::ptr_eq(legacy(&all[0]), legacy(&all[1])));
+        assert!(Arc::ptr_eq(legacy(&all[0]), legacy(&all[2])));
+        assert!(all.iter().all(|s| s.materialized.get().is_none()));
+
+        // Scoped slices also share admitted processes via Arc.
+        let scope = Scope {
+            include: vec![Pattern::Class("Legacy".into())],
+            exclude: Vec::new(),
+        };
+        let scoped = slices_with(
+            &ir,
+            DEFAULT_INSTANCES,
+            DEFAULT_VALUES,
+            DEFAULT_ROWS,
+            DEFAULT_SYMMETRY,
+            &scope,
+        );
+        assert_eq!(scoped.len(), 3);
+        assert!(Arc::ptr_eq(legacy(&scoped[0]), legacy(&scoped[1])));
+        assert!(Arc::ptr_eq(legacy(&scoped[0]), legacy(&scoped[2])));
+        assert!(scoped.iter().all(|s| s.materialized.get().is_none()));
+
+        // Running `check_since` never materializes a full `Ir` copy on any slice.
+        let opts = Options {
+            checker: Checker::everystate(),
+            instances: DEFAULT_INSTANCES,
+            values: DEFAULT_VALUES,
+            rows: DEFAULT_ROWS,
+            symmetry: DEFAULT_SYMMETRY,
+            budget: Budget::HOUR,
+            scope: Scope::default(),
+            out: None,
+        };
+        let inc = check_since(&ir, &opts, &Baseline::default()).unwrap();
+        assert!(
+            inc.baseline
+                .entries
+                .values()
+                .all(|(s, _)| s.materialized.get().is_none())
+        );
+
+        // Re-checking against the baseline (reusable + PartialEq across distinct Arcs)
+        // and checking under a non-empty Scope (excluded) never materialize `Ir`.
+        let inc2 = check_since(&ir, &opts, &inc.baseline).unwrap();
+        assert!(inc2.checked.is_empty());
+        assert!(
+            inc2.baseline
+                .entries
+                .values()
+                .all(|(s, _)| s.materialized.get().is_none())
+        );
+        let scoped_opts = Options {
+            scope: scope.clone(),
+            ..opts
+        };
+        let scoped_inc = check_since(&ir, &scoped_opts, &Baseline::default()).unwrap();
+        assert!(
+            scoped_inc
+                .baseline
+                .entries
+                .values()
+                .all(|(s, _)| s.materialized.get().is_none())
+        );
+
+        // Materializing `ir()` / `processes()` preserves slice equality and clone semantics.
+        let before_clone = all[0].clone();
+        assert_eq!(all[0].processes().len(), all[0].processes.len());
+        assert_eq!(all[0], before_clone);
+        assert_eq!(all[0].ir().processes.len(), all[0].processes.len());
     }
 }
