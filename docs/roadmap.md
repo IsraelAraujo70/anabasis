@@ -84,6 +84,23 @@ same answers as TLC and a faster CI.
   `INSTANCE`/`LET INSTANCE`, `AntiFunction`, and `FoldFunctionOnSet` variants
   match TLC 1.7.4 and TLC 1.8.0+lib; 132/149 `tlaplus/Examples` agree
   (17 refused, 0 differ) and all 130 corpus models agree.
+- [#158][#158]: run `POSTCONDITION` / `POSTCONDITIONS`, `TLCGet("level")`,
+  `TLCGet("config")`, and TLC registers in actions/constraints with TLC's
+  exact answer. Done in the PR that closes it: `POSTCONDITION` matches TLC
+  1.8.0 across passing, failing, non-boolean, constant, undefined,
+  parameterized, and safety/deadlock/liveness/initial-state violation paths;
+  `TLCGet("config")` matches TLC 1.8.0 on `.mode`, `.deadlock`, and `.worker`
+  (including explicit `-workers N`, refusing `.worker` under `-workers auto`
+  and non-deterministic fields `.seed`/`.fingerprint`/`.install`/bare record);
+  `TLCGet("level")` runs on TLC 1.8.0 specs (including `ALIAS`, `ENABLED`,
+  and liveness) and on version-invariant plain-spec positions while refusing
+  version-divergent plain-spec positions and multi-worker search; call-graph
+  reachability lifts `DieHard/MCDieHardest.cfg` (133/149 `tlaplus/Examples`
+  agree, 16 refused, 0 differ), runs read-only `ASSUME` registers in actions
+  and mutable registers in invariants/constraints/postconditions with one
+  worker, and refuses mutable registers in `Init`/`Next`/`VIEW`/`PROPERTY`/
+  `ALIAS`, under `-workers > 1` / `auto`, or inside `SYMMETRY`/`CONSTANT`
+  substitutions ([tla-parity.md](tla-parity.md)).
 - [#141][#141]: `watch` leaked each parsed model; a long-running process
   must not. In review: a checker run frees what it allocates when it ends
   (an arena per run in `crates/everystate`, opened where `check`, `watch`

@@ -40,6 +40,9 @@ pub struct CheckResult {
     pub call_stack: Option<String>,
     /// TLC message code for `message`, when it is not a generic error
     pub code: Option<u32>,
+    // anabasis: invalid POSTCONDITION (constant/undefined/parameterized) reported after a
+    // liveness or initial-state violation, matching TLC 1.8.0's exit status (1 / 151) (#158).
+    pub post_err: Option<(i32, String)>,
     pub generated: u64,
     pub distinct: u64,
     pub queue: u64,
@@ -1120,6 +1123,7 @@ impl<'a> Checker<'a> {
             also: None,
             call_stack: None,
             code: None,
+            post_err: None,
             generated: self.generated,
             distinct: self.states.len() as u64,
             queue: (self.states.len() - self.head.min(self.states.len())) as u64,

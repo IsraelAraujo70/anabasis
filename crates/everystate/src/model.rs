@@ -25,9 +25,15 @@ pub struct Action {
     pub e: N,
     pub ctx: C,
 }
+// anabasis: defer invalid POSTCONDITION (undefined, parameterized, or constant-folded) until
+// postcondition evaluation so behavior matches TLC 1.8.0 (#158).
+pub enum PostCondKind {
+    Valid(Pred),
+    Invalid(String),
+}
 pub struct PostCond {
     pub possible: bool,
-    pub pred: Pred,
+    pub kind: PostCondKind,
     pub loc: Loc,
     pub module: String,
 }
@@ -514,7 +520,11 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
                 if def_level(dd) >= 2 {
                     return config_err(format!("The invariant {} is not a state predicate (it has primed variables or temporal operators).", n));
                 }
-                let is_const = def_level(dd) == 0 && dd.over.get().map_or(true, |o| o.builtin.get().is_some());
+                // anabasis: TLC 1.8.0 skips constant-folding defs that syntactically reference
+                // dynamic TLC ops (e.g. lazy `IF FALSE THEN TLCGet(...) ELSE FALSE`), whereas
+                // TLC 1.7.4 only skips them if evaluation actually touches impure state (#158).
+                let skip_dynamic = crate::intern::tlc_180_order() && def_has_tlc_dynamic_op(dd);
+                let is_const = def_level(dd) == 0 && !skip_dynamic && dd.over.get().map_or(true, |o| o.builtin.get().is_some());
                 let is_lit = dd.over.get().is_none() && {
                     let mut orig = dd;
                     while let Some(inst) = &orig.inst {
@@ -534,9 +544,14 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
         let pred_e = mk_app(n, d);
         if is_const && !is_worker() {
             let (s0, p0) = (ev.st_touch.get(), ev.pr_touch.get());
+            let saved_regs = ev.registers.borrow().clone();
             ev.set_state(&StateData::blank(0), None);
             ev.init_mode.set(false);
-            match ev.eval(pred_e, &None) {
+            let probe = ev.eval(pred_e, &None);
+            // anabasis: discard any TLCSet side effects from probing a constant-level invariant
+            // during setup so they cannot leak into ASSUME evaluation (#158).
+            *ev.registers.borrow_mut() = saved_regs;
+            match probe {
                 Ok(Value::Bool(true)) if ev.st_touch.get() == s0 && ev.pr_touch.get() == p0 => {
                     continue;
                 }
@@ -573,10 +588,69 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
         }),
         None => None,
     };
+    // anabasis: TLC 1.8.0 validates POSTCONDITION after model checking (not during setup):
+    // undefined, parameterized, and constant-folded postconditions raise a RuntimeException at
+    // postcondition time (exit 255 on a passing run, 1 after a liveness violation, 151 after an
+    // initial-state invariant violation, ignored after non-initial safety/deadlock) (#158).
     for n in &cfg.postconditions {
-        let d = get_def(n, "post condition")?;
-        let (loc, module) = body_loc(d);
-        postconditions.push(PostCond { possible: false, pred: Pred { name: n.clone(), e: mk_app(n, d), ctx: None }, loc, module });
+        let mut pc_kind = None;
+        let mut pc_loc = ([0; 4], root_name.to_string());
+        match root.syms.get(name(n)) {
+            None => {
+                pc_kind = Some(PostCondKind::Invalid(format!("The post condition {} specified in the configuration file\nis not defined in the specification.", n)));
+            }
+            Some(sym) => {
+                let d_opt: Option<&'static Def> = match sym {
+                    Sym::Def(d) => Some(d),
+                    Sym::Decl(dc) => {
+                        if dc.is_var {
+                            pc_kind = Some(PostCondKind::Invalid(format!("The post condition {} specified in the configuration file\nis not defined in the specification.", n)));
+                            None
+                        } else if dc.arity > 0 {
+                            pc_kind = Some(PostCondKind::Invalid(format!("TLC requires post condition not to take any argument, but one was given: {}", n)));
+                            None
+                        } else if let Some(sd) = dc.subst.get() {
+                            Some(sd)
+                        } else {
+                            pc_kind = Some(PostCondKind::Invalid(format!("The post condition {} cannot be a constant.", n)));
+                            None
+                        }
+                    }
+                };
+                if let Some(d) = d_opt {
+                    let d = d.over.get().unwrap_or(d);
+                    if !d.params.is_empty() {
+                        pc_kind = Some(PostCondKind::Invalid(format!("TLC requires post condition not to take any argument, but one was given: {}", n)));
+                    } else {
+                        pc_loc = body_loc(Sym::Def(d));
+                        let pred_e = mk_app(n, Sym::Def(d));
+                        let is_const_folded = if def_level(d) == 0 && !def_has_tlc_dynamic_op(d) && !is_worker() {
+                            let (s0, p0) = (ev.st_touch.get(), ev.pr_touch.get());
+                            let saved_regs = ev.registers.borrow().clone();
+                            ev.set_state(&StateData::blank(0), None);
+                            ev.init_mode.set(false);
+                            ev.prime_depth.set(0);
+                            ev.call_depth.set(0);
+                            let probe = ev.eval(pred_e, &None);
+                            *ev.registers.borrow_mut() = saved_regs;
+                            match probe {
+                                Ok(_) if ev.st_touch.get() == s0 && ev.pr_touch.get() == p0 => true,
+                                Err(e) if matches!(&*e, Fail::Tla(t) if t.msg == crate::host::CANCELLED) => return Err(e),
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
+                        if is_const_folded {
+                            pc_kind = Some(PostCondKind::Invalid(format!("The post condition {} cannot be a constant.", n)));
+                        } else {
+                            pc_kind = Some(PostCondKind::Valid(Pred { name: n.clone(), e: pred_e, ctx: None }));
+                        }
+                    }
+                }
+            }
+        }
+        postconditions.push(PostCond { possible: false, kind: pc_kind.unwrap(), loc: pc_loc.0, module: pc_loc.1 });
     }
     // _POSSIBLE P: count how often P holds (state predicates: per generated state; actions: per transition) and
     // require a non-zero count once model checking has finished.
@@ -611,7 +685,7 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
             }
             let ce: N = leak(Node::new(sd.loc, E::App { name: name("_CheckName"), args: vec![strn(n)], sel: None, r: Cell::new(Res::Def(check)), implicit: false }));
             let (loc, module) = body_loc(Sym::Def(sd));
-            postconditions.push(PostCond { possible: true, pred: Pred { name: n.clone(), e: ce, ctx: None }, loc, module });
+            postconditions.push(PostCond { possible: true, kind: PostCondKind::Valid(Pred { name: n.clone(), e: ce, ctx: None }), loc, module });
         }
     }
 
@@ -893,4 +967,85 @@ pub fn tlc_variable_order(root: &ModuleInfo) -> Vec<&'static Decl> {
         }
     }
     v
+}
+
+// anabasis: whether `d` syntactically/transitively references a dynamic TLC operator that
+// TLC 1.8.0's SpecProcessor keeps out of constant folding (so POSTCONDITION does not reject it
+// as "cannot be a constant") (#158).
+fn def_has_tlc_dynamic_op(d: &'static Def) -> bool {
+    fn visit_def(d: &'static Def, seen: &mut HashSet<usize>) -> bool {
+        let d = d.over.get().unwrap_or(d);
+        if !seen.insert(d as *const Def as usize) {
+            return false;
+        }
+        if d.builtin.get().is_some() {
+            let nm = name_str(d.name);
+            if matches!(
+                &*nm,
+                "TLCGet" | "TLCSet" | "TLCGetOrDefault" | "TLCGetAndSet" | "TLCDefer" | "JavaTime" | "RandomElement" | "TLCCache" | "_CheckName" | "_Track"
+            ) {
+                return true;
+            }
+        }
+        if let Some(inst) = &d.inst {
+            if visit_def(inst.orig, seen) || inst.substs.iter().any(|s| visit_node(s.e, seen)) {
+                return true;
+            }
+        }
+        d.body.get().is_some_and(|b| visit_node(b, seen))
+    }
+    fn visit_bounds(bounds: &[Bound], seen: &mut HashSet<usize>) -> bool {
+        bounds.iter().any(|b| b.set.as_ref().is_some_and(|s| visit_node(s, seen)))
+    }
+    fn visit_node(n: &Node, seen: &mut HashSet<usize>) -> bool {
+        match &n.e {
+            E::Num(_) | E::Str(_, _) | E::Bool(_) | E::At | E::StepRef | E::AssumeProve(..) => false,
+            E::App { args, r, .. } => {
+                let target = match r.get() {
+                    Res::Def(d) => visit_def(d, seen),
+                    Res::Decl(dc) => dc.subst.get().is_some_and(|sd| visit_def(sd, seen)),
+                    Res::Local | Res::None => false,
+                };
+                target || args.iter().any(|a| visit_node(a, seen))
+            }
+            E::Op(_, args) => args.iter().any(|a| visit_node(a, seen)),
+            E::Case { arms, other } => {
+                arms.iter().any(|(c, e)| visit_node(c, seen) || visit_node(e, seen))
+                    || other.as_ref().is_some_and(|o| visit_node(o, seen))
+            }
+            E::Let { defs, body } => {
+                defs.iter().any(|d| match d {
+                    LetDef::Def(def) => visit_node(&def.body, seen),
+                    LetDef::Inst(inst) => {
+                        let defs_hit = inst.inst_defs.get().is_some_and(|ds| ds.iter().any(|d| visit_def(d, seen)));
+                        let substs_hit = match inst.inst_substs.get() {
+                            Some(ss) => ss.iter().any(|s| visit_node(s.e, seen)),
+                            None => inst.substs.iter().any(|(_, e)| visit_node(e, seen)),
+                        };
+                        defs_hit || substs_hit
+                    }
+                }) || visit_node(body, seen)
+            }
+            E::Quant { bounds, body, .. } | E::FnDef { bounds, body, .. } => {
+                visit_bounds(bounds, seen) || visit_node(body, seen)
+            }
+            E::Choose { bound, body } => {
+                bound.set.as_ref().is_some_and(|s| visit_node(s, seen)) || visit_node(body, seen)
+            }
+            E::SetFilter { bound, pred } => {
+                bound.set.as_ref().is_some_and(|s| visit_node(s, seen)) || visit_node(pred, seen)
+            }
+            E::SetMap { e, bounds } => visit_node(e, seen) || visit_bounds(bounds, seen),
+            E::Rec(fields, _) | E::RecSet(fields) => fields.iter().any(|(_, e)| visit_node(e, seen)),
+            E::Except { base, updates } => {
+                visit_node(base, seen)
+                    || updates.iter().any(|(path, val)| {
+                        path.iter().any(|p| visit_node(p, seen)) || visit_node(val, seen)
+                    })
+            }
+            E::FnApp { f, args } => visit_node(f, seen) || args.iter().any(|a| visit_node(a, seen)),
+            E::Dot { e, .. } | E::Lambda { body: e, .. } | E::TQuant { body: e, .. } => visit_node(e, seen),
+        }
+    }
+    visit_def(d, &mut HashSet::new())
 }

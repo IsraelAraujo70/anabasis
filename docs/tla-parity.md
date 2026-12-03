@@ -1,6 +1,6 @@
 # `anabasis tla` against TLC
 
-`anabasis tla` (#145, #153, #156, #160) runs a hand-written spec on the checker built
+`anabasis tla` (#145, #153, #156, #158, #160) runs a hand-written spec on the checker built
 into anabasis. This page is the evidence that it answers as TLC does: on
 every model below it gives TLC's exit status, the same number of distinct
 states, the same violated invariant and the same counterexample length, and
@@ -17,8 +17,10 @@ what it cannot promise that for it refuses by name before checking (status
   instantiates, parsed in SANY's `EXTENDS`-first DFS order before string
   literals are unquoted).
 - **TLC 1.8.0 with the library** for what TLC 1.7.4 does not run: the
-  library modules and `ALIAS` (including TLC 1.8.0's string ordering with its
-  implicit `_TLCTrace` / `TLCExt` and transitive standard modules). TLC 1.8.0 (`tla2tools.jar` of the `v1.8.0`
+  library modules, `ALIAS`, `POSTCONDITION` / `POSTCONDITIONS`, and
+  `TLCGet("config")` (including TLC 1.8.0's string ordering with its
+  implicit `_TLCTrace` / `TLCExt` and transitive standard modules, and
+  TLC 1.8.0's `TLCGet("level")` semantics). TLC 1.8.0 (`tla2tools.jar` of the `v1.8.0`
   pre-release of 2026-12-01, sha256
   `71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7`) with,
   on its classpath, the TLA+ CommunityModules release `202612012002`
@@ -66,24 +68,27 @@ python3 .github/scripts/tla-parity.py --anabasis target/release/anabasis \
 
 | | Models |
 |---|---:|
-| Same exit status, distinct states, violated invariant and counterexample length as TLC | 132 |
-| Refused by name (status 255) | 17 |
+| Same exit status, distinct states, violated invariant and counterexample length as TLC | 133 |
+| Refused by name (status 255) | 16 |
 | Different from TLC | 0 |
 
-Of the 132:
+Of the 133:
 
 - 101 are specs TLC 1.7.4 runs: the same as TLC 1.7.4, and the same as TLC
   1.8.0.
-- 31 use a library module or `ALIAS`, which TLC 1.7.4 alone does not run (it
-  exits 150 on 30 and 151 on one): the same as TLC 1.8.0 with the library.
-  On 29 of them TLC 1.7.4 gives the same too once it has the library
-  modules as TLA+ source, without the Java code TLC 1.8.0 replaces their
-  operators with (measured with the refusals off); the other 2 it cannot
-  run (`ewd426/TokenRing.cfg` has an `ALIAS`, and `YoYo/YoYoAllGraphs.cfg`
-  needs that Java code: "TLC encountered a non-enumerable quantifier
-  bound", exit 75).
+- 32 use a library module, `ALIAS`, or `TLCGet("config")`, which TLC 1.7.4
+  alone does not run (it exits 150 on 30, 151 on one, and 10 on
+  `DieHard/MCDieHardest.cfg` where `TLCGet("config")` is undefined): the same
+  as TLC 1.8.0 with the library. On 29 of them TLC 1.7.4 gives the same too
+  once it has the library modules as TLA+ source, without the Java code TLC
+  1.8.0 replaces their operators with (measured with the refusals off); the
+  other 3 it cannot run (`ewd426/TokenRing.cfg` has an `ALIAS`,
+  `YoYo/YoYoAllGraphs.cfg` needs that Java code: "TLC encountered a
+  non-enumerable quantifier bound", exit 75, and `DieHard/MCDieHardest.cfg`
+  reads `TLCGet("config")`).
 
-Before #153 the count was 101 the same and 48 refused.
+Before #153 the count was 101 the same and 48 refused; before #158 it was 132
+the same and 17 refused.
 
 The text can differ where the numbers do not: TLC 1.7.4 names a violated
 action property by its place in the source ("Action property line 28, col
@@ -145,14 +150,49 @@ has, even a copy of the embedded one: the checker and TLC with the jar
 replace the operators of a module by its name, whatever file it came from,
 and TLC without the jar runs the file as written.
 
+## What runs after #158 (reference TLC version per item)
+
+- **`POSTCONDITION` / `POSTCONDITIONS`** (reference: **TLC 1.8.0**; absent in
+  TLC 1.7.4): runs with deferred validation (all configured postconditions
+  validated before evaluating any), constant-folding detection skipping
+  dynamic TLC operators (including through `LET INSTANCE`), variable-named
+  postconditions treated as undefined, and exact exit statuses: 0 (holds),
+  10 (`2404` false / `2405` non-boolean or evaluation error), 255 (invalid
+  postcondition on a passing run), 1 (invalid postcondition after a
+  non-finite liveness violation), 151 (invalid postcondition after an
+  initial-state invariant or property violation), and unchanged 12 / 11
+  after non-initial safety, deadlock, or finite-liveness violations.
+- **`TLCGet("config")`** (reference: **TLC 1.8.0**; absent in TLC 1.7.4):
+  runs on the deterministic BFS fields `.mode`, `.deadlock`, and `.worker`
+  (preserving `-workers N` and matching `-deadlock` over `CHECK_DEADLOCK TRUE`).
+  `.worker` under `-workers auto`, non-deterministic/machine-specific fields
+  (`.seed`, `.fingerprint`, `.install`, bare record), and `SYMMETRY` uses
+  stay refused by name.
+- **`TLCGet("level")`** (reference: **TLC 1.7.4 & TLC 1.8.0** on plain specs;
+  **TLC 1.8.0** on specs using library modules, `ALIAS`, `POSTCONDITION`, or
+  `TLCGet("config")`): runs everywhere on TLC 1.8.0 specs (except `SYMMETRY`,
+  `CONSTANT` substitutions, and multi-worker search) — including primed
+  `TLCGet("level")'` in `Next`, `ALIAS`, `ENABLED` (level `1`), and liveness
+  action atoms (`s0.level + 1`), with trivial `LE::Bool(true)` tableaux
+  matching TLC's lasso length. On plain specs it runs only where TLC 1.7.4
+  and TLC 1.8.0 agree (`ASSUME`, `Init`, unprimed `Next`/`SPEC`/
+  `ACTION_CONSTRAINT` without `PROPERTY`, one worker).
+- **TLC registers (`TLCSet` / `TLCGet(i)`) and `TLCGet("distinct")`**
+  (reference: **TLC 1.7.4 & TLC 1.8.0**): call-graph reachability ignores
+  unreachable definitions (lifting `DieHard/MCDieHardest.cfg`), runs
+  read-only `ASSUME` registers in all roles except `SYMMETRY`/`CONSTANT`
+  substitutions (including with `-workers N`), runs mutable registers in
+  `ASSUME`/`INVARIANT`/`CONSTRAINT`/`ACTION_CONSTRAINT`/`POSTCONDITION` with
+  one worker, and runs `TLCGet("distinct")` in `INVARIANT` (one worker) and
+  `POSTCONDITION` (any worker count).
+
 ## What stays refused, and what was measured
 
 | Refused | Measured against TLC |
 |---|---|
-| `POSTCONDITION` | TLC 1.8.0 reads it and the checker answers differently: a postcondition without variables is "The post condition Post cannot be a constant." (exit 255) on TLC, 0 or 10 on the checker; with a liveness violation TLC exits 1, the checker 13; one the spec does not define is 255 on TLC, 151 on the checker. |
-| `TLCGet("level")` | TLC 1.7.4 and TLC 1.8.0 disagree: an invariant `TLCGet("level") < 4` is violated after 9 distinct states with 5 in the counterexample on 1.7.4, 7 and 4 on 1.8.0; a constraint `TLCGet("level") < 5` leaves 5 distinct states on 1.7.4, 4 on 1.8.0. The checker gives 1.8.0's. |
-| `TLCGet("config")` | With `-workers 4` TLC reports `worker = 4`; the checker then searches with one worker and reports 1, so an `ASSUME TLCGet("config").worker = 1` is false on TLC (exit 10) and true on the checker. TLC 1.7.4 does not have the key. |
-| a TLC register or `TLCGet("distinct")` in an action | TLC evaluates actions again to rebuild a counterexample and fails ("Failed to recover the initial state from its fingerprint", exit 1) where the checker gave a trace. Before #153 a `TLCGet` in an indented definition was read as part of the definition above it and could pass. |
+| `TLCGet("level")` in version-divergent plain-spec positions, `SYMMETRY`, `CONSTANT` substitutions, or search roles under `-workers N` (`N > 1` / `auto`) | On plain specs, TLC 1.7.4 and TLC 1.8.0 disagree on `INVARIANT` (`d - 1` vs `d`), `CONSTRAINT` (`d - 1` vs `d`), `VIEW`, `PROPERTY` (1.7.4 throws `TLCGet(level) was undefined.`, exit 255 on `[]<>`), and primed `TLCGet("level")'` (including through operator parameters, `LAMBDA`, and `INSTANCE`); under `-workers N`, TLC workers explore levels concurrently without level barriers. |
+| `TLCGet("config")` outside `.mode`/`.deadlock`/`.worker`, `.worker` under `-workers auto`, or in `SYMMETRY` | `.seed` and `.fingerprint` change between runs, `.install` is the jar path, Java and Rust can report different core counts under container CPU quotas for `-workers auto` (measured 8 vs 7 on Cloud Run), and `SYMMETRY` fails during setup before `config` is active. |
+| mutable TLC registers in `Init`/`Next`/`VIEW`/`PROPERTY`/`ALIAS` or under `-workers N` (`N > 1` / `auto`), registers in `SYMMETRY`/`CONSTANT` substitutions, and `TLCGet("distinct")` outside `INVARIANT`/`POSTCONDITION` (or in `INVARIANT` under `-workers N`) | TLC evaluates `Init`, `Next`, and `VIEW` again to rebuild a counterexample and fails ("Failed to recover the initial state from its fingerprint", exit 1) when a register was mutated during search; under `-workers N`, TLC keeps registers per worker (5 vs 16 distinct states on a register counter in `ACTION_CONSTRAINT`) and updates `distinct` concurrently across workers. |
 | `VIEW` with a `PROPERTY` | TLC rebuilds the counterexample of a temporal property from the view: on a 3-state spec under `VIEW x`, `[]<>(y = 2)` is violated with a lasso of 3 states on TLC 1.7.4 and 1.8.0, 4 on the checker (`FiniteMonotonic/MCDistributedReplicatedLog.cfg`: 6 or 4 on TLC from one run to another, 23 on the checker). New refusal. |
 | a theorem named in the configuration | `THEOREM Small == x < 3` with `INVARIANT Small`: TLC exits 151 (not a definition), the checker took it as one and gave a verdict. New refusal. |
 | a file next to the spec named like an embedded module with native code (`Functions.tla`, `Folds.tla`, ...) | With copies of the embedded `Functions.tla` and `Folds.tla` next to the spec, `FoldFunctionOnSet(LAMBDA a, b : <<a>> \o b, <<>>, <<1, 2>>, {1, 2})` is `<<1, 2>>` on TLC 1.7.4, which runs the text, and `<<2, 1>>` on TLC 1.8.0 with the jar and on the checker, which run their own code: an invariant on it is violated (12) on one and holds on the other. Found by the cross-review. `ewd998/EWD998PCal.cfg`, which has a `Folds.tla` next to it, gave TLC 1.8.0's answer before this refusal (321,370 distinct states). |
@@ -165,9 +205,7 @@ and TLC without the jar runs the file as written.
 | `RandomElement`, `Randomization` | TLC's counts change from run to run (`SpanningTree/SpanTreeRandom.cfg`: 32,419, 57,254, 141,460 distinct states on three runs). |
 
 Follow-ups: the operators and modules not compared
-([#157](https://github.com/IsraelAraujo70/anabasis/issues/157)),
-`POSTCONDITION` and the `TLCGet` keys
-([#158](https://github.com/IsraelAraujo70/anabasis/issues/158)), the lasso
+([#157](https://github.com/IsraelAraujo70/anabasis/issues/157)), the lasso
 under a view ([#159](https://github.com/IsraelAraujo70/anabasis/issues/159)).
 
 ## Known differences
@@ -177,18 +215,14 @@ the models of this page or of the corpus; all were there before #153 and
 are in the checker, not in what `tla` refuses. (String ordering of
 standard-module words, [#156](https://github.com/IsraelAraujo70/anabasis/issues/156),
 is fixed: plain specs follow TLC 1.7.4's SANY interning order and specs that
-use embedded library modules or `ALIAS` follow TLC 1.8.0's; on the rare
-plain spec whose result depends on a string that TLC 1.8.0 interns only
-through its implicit `_TLCTrace` / `TLCExt` / un-extended standard modules,
-TLC 1.7.4 and TLC 1.8.0 themselves disagree and `anabasis tla` follows
-TLC 1.7.4.)
+use embedded library modules, `ALIAS`, `POSTCONDITION`, or `TLCGet("config")`
+follow TLC 1.8.0's; on the rare plain spec whose result depends on a string
+that TLC 1.8.0 interns only through its implicit `_TLCTrace` / `TLCExt` /
+un-extended standard modules, TLC 1.7.4 and TLC 1.8.0 themselves disagree and
+`anabasis tla` follows TLC 1.7.4. Multi-worker TLC registers,
+[#158](https://github.com/IsraelAraujo70/anabasis/issues/158), are now
+refused by name instead of giving a silent one-worker verdict.)
 
-- **A TLC register with several workers**
-  ([#158](https://github.com/IsraelAraujo70/anabasis/issues/158)). TLC
-  keeps its registers per worker; `anabasis tla -workers N` gives TLC's
-  one-worker answer. A counter kept in a register by an
-  `ACTION_CONSTRAINT` leaves 5 distinct states on TLC with one worker and
-  on the checker with any number, 16 on TLC with `-workers 4`.
 - **Remaining SANY edge cases**
   ([#172](https://github.com/IsraelAraujo70/anabasis/issues/172)): shadowing
   inside theorem proof bodies (proofs are skipped during parsing) and
@@ -202,12 +236,11 @@ TLC 1.7.4.)
   built-in Java modules (`TransitiveClosure`, `AnySet`, `_TLCTrace`,
   `_JsonTrace`) — are fixed and verified against TLC 1.7.4 and 1.8.0.
 
-What the 17 refusals name (a model can name several):
+What the 16 refusals name (a model can name several):
 
 | Refused for | Models |
 |---|---:|
-| TLCGet("level") | 5 |
-| TLCGet | 4 |
+| TLCGet | 3 |
 | the ALIAS AnimAlias | 3 |
 | the file Folds.tla next to the spec | 3 |
 | the module SVG | 3 |
@@ -215,9 +248,8 @@ What the 17 refusals name (a model can name several):
 | the configuration keyword VIEW with a PROPERTY | 2 |
 | the module IOUtils | 2 |
 | the module Json | 2 |
+| TLCSet | 1 |
 | a module after the end of the first | 1 |
-| a TLC register | 1 |
-| the configuration keyword POSTCONDITION | 1 |
 | the module Common | 1 |
 | the module RandomAccessFile | 1 |
 | the module Randomization | 1 |
@@ -225,7 +257,6 @@ What the 17 refusals name (a model can name several):
 | the module VectorClocks | 1 |
 | the operator LongestCommonPrefix of the module SequencesExt | 1 |
 | the operator SetToSeq of the module SequencesExt | 1 |
-| TLCSet | 1 |
 
 ## Speed
 
@@ -267,6 +298,7 @@ median of 7 interleaved runs per side, range in brackets.
 | `CoffeeCan/CoffeeCan100Beans.cfg` | holds (0) | 5,150 | - |
 | `DieHard/DieHard.cfg` | safety (12) | 14 | 7 |
 | `DieHard/MCDieHarder.cfg` | safety (12) | 14 | 7 |
+| `DieHard/MCDieHardest.cfg` | safety (12) | 11,566 | 12 |
 | `DiningPhilosophers/DiningPhilosophers.cfg` | holds (0) | 58 | - |
 | `DiningPhilosophers/DiningPhilosophersPCal.cfg` | holds (0) | 67 | - |
 | `Disruptor/MCDisruptor_MPMC.cfg` | holds (0) | 112,929 | - |
@@ -394,20 +426,19 @@ median of 7 interleaved runs per side, range in brackets.
 
 | Model | Refused for | TLC 1.8.0 with the library, exit |
 |---|---|---:|
-| `DieHard/MCDieHardest.cfg` | a TLC register; TLCGet; TLCGet("level") | 12 |
-| `DiningPhilosophers/DiningPhilosophers_anim.cfg` | the ALIAS AnimAlias; the module SVG, from the TLA+ CommunityModules; TLCGet("level") | 0 |
+| `DiningPhilosophers/DiningPhilosophers_anim.cfg` | the ALIAS AnimAlias; the module SVG, from the TLA+ CommunityModules | 0 |
 | `FiniteMonotonic/MCCRDT.cfg` | TLCGet | 10 |
 | `FiniteMonotonic/MCDistributedReplicatedLog.cfg` | the configuration keyword VIEW with a PROPERTY; the operator LongestCommonPrefix of the module SequencesExt | 13 |
 | `FiniteMonotonic/MCReplicatedLog.cfg` | TLCGet | 10 |
 | `MisraReachability/MCReachabilityTestAllGraphs.cfg` | the operator RandomElement | 0 |
 | `MisraReachability/MCReachabilityTestRandomGraphs.cfg` | the operator RandomElement | 0 |
-| `SlidingPuzzles/SlidingPuzzles_anim.cfg` | the ALIAS AnimAlias; the module SVG, from the TLA+ CommunityModules; the operator SetToSeq of the module SequencesExt; TLCGet("level") | 12 |
+| `SlidingPuzzles/SlidingPuzzles_anim.cfg` | the ALIAS AnimAlias; the module SVG, from the TLA+ CommunityModules; the operator SetToSeq of the module SequencesExt | 12 |
 | `SpanningTree/SpanTreeRandom.cfg` | the operator RandomElement | 0 |
 | `SpanningTree/SpanTreeTest4Nodes.cfg` | the module Randomization | 0 |
 | `TLC/TestGraphs.cfg` | the module IOUtils, from the TLA+ CommunityModules | 0 |
 | `braf/BufferedRandomAccessFile.cfg` | a module after the end of the first; the module Common; the module RandomAccessFile | 0 |
 | `ewd840/EWD840_json.cfg` | the module Json, from the TLA+ CommunityModules; the module TLCExt; TLCSet | 0 |
 | `ewd998/EWD998ChanID.cfg` | the configuration keyword VIEW with a PROPERTY; the file Folds.tla next to the spec | 0 |
-| `ewd998/EWD998ChanTrace.cfg` | the configuration keyword POSTCONDITION; the file Folds.tla next to the spec; the module IOUtils, from the TLA+ CommunityModules; the module Json, from the TLA+ CommunityModules; the module VectorClocks, from the TLA+ CommunityModules; TLCGet; TLCGet("level") | 10 |
+| `ewd998/EWD998ChanTrace.cfg` | the file Folds.tla next to the spec; the module IOUtils, from the TLA+ CommunityModules; the module Json, from the TLA+ CommunityModules; the module VectorClocks, from the TLA+ CommunityModules; TLCGet | 10 |
 | `ewd998/EWD998PCal.cfg` | the file Folds.tla next to the spec | 0 |
-| `tower_of_hanoi/Hanoi_anim.cfg` | the ALIAS AnimAlias; the module SVG, from the TLA+ CommunityModules; TLCGet("level") | 12 |
+| `tower_of_hanoi/Hanoi_anim.cfg` | the ALIAS AnimAlias; the module SVG, from the TLA+ CommunityModules | 12 |
