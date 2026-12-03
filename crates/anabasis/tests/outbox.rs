@@ -42,7 +42,7 @@ fn verdict(report: &Report, name: &str) -> (Verdict, Vec<u32>) {
         .iter()
         .find(|p| p.promise == name)
         .unwrap_or_else(|| panic!("no report for {name}"));
-    (p.verdict, p.findings.iter().map(|f| f.at.line).collect())
+    (p.verdict, p.per_place().map(|f| f.at.line).collect())
 }
 
 fn find<'o>(ops: &'o [Op], pred: &dyn Fn(&Op) -> bool) -> Option<&'o Op> {

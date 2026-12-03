@@ -45,7 +45,7 @@ fn report(ir: &Ir) -> Report {
             .promises
             .iter()
             .map(|p| {
-                let lines: Vec<u32> = p.findings.iter().map(|f| f.at.line).collect();
+                let lines: Vec<u32> = p.per_place().map(|f| f.at.line).collect();
                 (p.verdict, lines, p.states)
             })
             .collect();
@@ -76,7 +76,7 @@ fn report(ir: &Ir) -> Report {
 fn verdict(ir: &Ir) -> (Verdict, Vec<u32>) {
     let r = report(ir);
     let p = r.promises.first().expect("one user promise");
-    (p.verdict, p.findings.iter().map(|f| f.at.line).collect())
+    (p.verdict, p.per_place().map(|f| f.at.line).collect())
 }
 
 fn process(id: &str, line: u32, body: Vec<Value>) -> Value {

@@ -4,7 +4,8 @@
 
 use std::collections::BTreeSet;
 
-use anabasis::check::{self, Checker, Finding, Options, Promise, Report, Verdict};
+use anabasis::check::report::PlaceFinding;
+use anabasis::check::{self, Checker, Options, Promise, Report, Verdict};
 use anabasis::ir::Ir;
 use serde_json::{Value, json};
 
@@ -121,17 +122,17 @@ fn offending(report: &Report, promise: Promise) -> Vec<(u32, String)> {
     let mut out = Vec::new();
     for e in &report.entities {
         for p in e.promises.iter().filter(|p| p.promise == promise) {
-            for f in &p.findings {
+            for f in p.per_place() {
                 match f {
-                    Finding::Write {
+                    PlaceFinding::Write {
                         at, transitions, ..
                     } => {
                         for t in transitions {
                             out.push((at.line, format!("{} -> {}", t.from, t.to)));
                         }
                     }
-                    Finding::Unguarded { at, .. } => out.push((at.line, String::new())),
-                    Finding::State { state, .. } => out.push((0, state.clone())),
+                    PlaceFinding::Unguarded { at, .. } => out.push((at.line, String::new())),
+                    PlaceFinding::State { state, .. } => out.push((0, state.to_owned())),
                 }
             }
         }
@@ -491,13 +492,14 @@ fn havoc_only_processes_that_throw_run_as_one() {
     let report = check(&havoc_only_ir_with(3, body));
     let mut seen = BTreeSet::new();
     for p in &report.entities[0].promises {
-        for f in &p.findings {
-            if let Finding::Write {
+        for f in p.per_place() {
+            if let PlaceFinding::Write {
                 at, transitions, ..
             } = f
             {
                 for t in transitions {
-                    let last = t.trace.last().expect("a step");
+                    let trace = t.trace();
+                    let last = trace.last().expect("a step");
                     assert_eq!(
                         last.process,
                         format!("Legacy.run{}", (at.line - 100) / 10),
@@ -564,13 +566,14 @@ fn havoc_only_processes_do_not_grow_the_model() {
     assert_eq!(lines, BTreeSet::from([101, 111, 121, 131, 141]));
     assert_eq!(report.verdict(Promise::TerminalIsFinal), Verdict::Violated);
     for p in &report.entities[0].promises {
-        for f in &p.findings {
-            if let Finding::Write {
+        for f in p.per_place() {
+            if let PlaceFinding::Write {
                 at, transitions, ..
             } = f
             {
                 for t in transitions {
-                    let last = t.trace.last().expect("a step");
+                    let trace = t.trace();
+                    let last = trace.last().expect("a step");
                     assert_eq!(
                         (last.at.line, last.process.as_str()),
                         (
@@ -683,14 +686,15 @@ fn havoc_steps_do_not_grow_the_model() {
         check::report::render(&report)
     );
     for p in &report.entities[0].promises {
-        for f in &p.findings {
-            if let Finding::Write {
+        for f in p.per_place() {
+            if let PlaceFinding::Write {
                 at, transitions, ..
             } = f
                 && havocs.contains(&at.line)
             {
                 for t in transitions {
-                    let last = t.trace.last().expect("a step");
+                    let trace = t.trace();
+                    let last = trace.last().expect("a step");
                     assert_eq!(
                         (last.at.line, last.process.as_str()),
                         (at.line, "Doc.settle"),
@@ -1081,9 +1085,9 @@ fn an_id_made_at_creation_is_needed_only_when_it_is_used() {
         .promises
         .iter()
         .find(|p| p.promise == Promise::TerminalIsFinal)
-        .and_then(|p| p.findings.first())
+        .and_then(|p| p.per_place().next())
         .and_then(|f| match f {
-            Finding::Write { transitions, .. } => transitions[0].trace.last().cloned(),
+            PlaceFinding::Write { transitions, .. } => transitions[0].trace().last().cloned(),
             _ => None,
         })
         .expect("a counterexample");
@@ -1287,7 +1291,7 @@ fn user_check(ir: &Ir) -> (Report, Vec<(String, Verdict, Vec<u32>)>) {
         r.promises
             .iter()
             .map(|p| {
-                let lines = p.findings.iter().map(|f| f.at.line).collect();
+                let lines = p.per_place().map(|f| f.at.line).collect();
                 (p.promise.clone(), p.verdict, lines)
             })
             .collect::<Vec<_>>()
@@ -2760,7 +2764,7 @@ fn rows_check(ir: &Ir, rows: u32, symmetry: bool) -> (Report, Vec<(String, Verdi
         r.promises
             .iter()
             .map(|p| {
-                let lines = p.findings.iter().map(|f| f.at.line).collect();
+                let lines = p.per_place().map(|f| f.at.line).collect();
                 (p.promise.clone(), p.verdict, lines)
             })
             .collect::<Vec<_>>()
@@ -2799,8 +2803,11 @@ fn two_rows_can_break_a_promise_over_pairs() {
     // Two rows, both created by a hold: one active hold alone keeps it.
     let p = &report.promises[0];
     assert_eq!(p.growth.rows, 2);
-    let creates = p.findings[0]
-        .trace
+    let creates = p
+        .per_place()
+        .next()
+        .expect("a finding")
+        .trace()
         .iter()
         .filter(|s| s.at.line == 17)
         .count();
