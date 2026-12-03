@@ -3872,7 +3872,9 @@ fn conform_does_not_track_unique_fields_from_rolled_back_transactions() {
     );
 
     // 13. `deleteMany` then `create` of the same `id` inside a modeled-rollback
-    // tx must not erase the committed `code = "c-1"` globally.
+    // tx must not erase the committed `code = "c-1"` globally: a later
+    // `updateMany` by `c-1` is still attributed to `d1` (4 steps, never
+    // silently dropped or reported as `"never identified"`).
     let del_create_ir = ir(
         &[],
         vec![
@@ -3897,7 +3899,55 @@ fn conform_does_not_track_unique_fields_from_rolled_back_transactions() {
             ),
         ],
     );
-    let del_create = conform_lines(
+    let del_create_miss = conform_lines(
+        &del_create_ir,
+        &[
+            create_d1.clone(),
+            traced_tx(
+                2,
+                1,
+                21,
+                22,
+                "deleteMany",
+                json!({"where": {"status": "NEW"}}),
+                json!({"count": 1}),
+            ),
+            traced_tx(
+                2,
+                1,
+                21,
+                23,
+                "create",
+                json!({"data": {"id": "d1", "code": "c-2"}}),
+                json!({"id": "d1", "status": "NEW", "code": "c-2"}),
+            ),
+            rollback(
+                2,
+                1,
+                Some(json!({"name": "ConflictException", "code": null, "message": "abort"})),
+            ),
+            traced(
+                3,
+                12,
+                "Doc",
+                "updateMany",
+                json!({"where": {"code": "c-1", "status": "OPEN"}, "data": {"status": "VOID"}}),
+                json!({"count": 0}),
+            ),
+        ],
+    );
+    assert!(
+        del_create_miss.conforms(),
+        "{}",
+        anabasis::conform::render(&del_create_miss)
+    );
+    assert_eq!(
+        del_create_miss.rows[0].steps,
+        4,
+        "{}",
+        anabasis::conform::render(&del_create_miss)
+    );
+    let del_create_hit = conform_lines(
         &del_create_ir,
         &[
             create_d1.clone(),
@@ -3935,10 +3985,11 @@ fn conform_does_not_track_unique_fields_from_rolled_back_transactions() {
         ],
     );
     assert!(
-        del_create.conforms(),
+        del_create_hit.outside.is_empty(),
         "{}",
-        anabasis::conform::render(&del_create)
+        anabasis::conform::render(&del_create_hit)
     );
+    assert_eq!(del_create_hit.rows[0].steps, 4);
 
     // 14. Unattributed `updateMany` touching only `status` inside a committed
     // tx followed by `findUniqueOrThrow(d1)` revealing `code = "c-1"`: `c-1`
