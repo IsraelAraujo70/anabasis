@@ -91,6 +91,11 @@ its own model checker.
   model. Exported shapes it does not read (a method shorthand, a function
   handed to a wrapper, a class expression) are listed as not covered;
   winning them back is [#150][#150].
+- Soundness fixes from `anabasis mutate` ([#147][#147]): a `lock` outside a
+  transaction waits (when the model has transactions) and holds nothing after
+  its statement, fixing a false pass on an `update` taken as a row lock outside
+  a transaction ([#162][#162]) and a checker error (`Unknown operator: Free`)
+  when the model has no transactions ([#163][#163]).
 - In flight: a slice of call resolution through dependency injection and
   function values (from [#66][#66], which sits in the Spec creator
   milestone).
@@ -133,8 +138,10 @@ in the spec.
   opened by a wrapper, a write moved after the commit, a lock key changed);
   a verdict for a mutant whose lock is merely outside a transaction
   ([#164][#164]).
-- Found by its survivors: `check` passes a write skew when the row that
-  serializes it is touched outside a transaction ([#162][#162]).
+- Found by its first run on the corpus, and fixed since: `check` passed a
+  write skew when the row that serializes it was touched outside a
+  transaction ([#162][#162]), and failed on a mutant of a buggy twin
+  ([#163][#163]).
 
 ## 4. Spec creator (long term)
 
@@ -358,5 +365,6 @@ request.
 [#147]: https://github.com/IsraelAraujo70/anabasis/issues/147
 [#150]: https://github.com/IsraelAraujo70/anabasis/issues/150
 [#162]: https://github.com/IsraelAraujo70/anabasis/issues/162
+[#163]: https://github.com/IsraelAraujo70/anabasis/issues/163
 [#164]: https://github.com/IsraelAraujo70/anabasis/issues/164
 [#165]: https://github.com/IsraelAraujo70/anabasis/issues/165

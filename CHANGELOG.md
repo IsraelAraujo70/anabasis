@@ -34,6 +34,21 @@ a change to a format's version is always listed here, under **Formats**.
 - The mutate report opens with `"mutate": 0`: a prototype's format, which
   may change without a version. No other format changed.
 
+### A lock outside a transaction holds nothing (#162, #163)
+
+**Fixed**
+
+- A `lock` statement (`row` or `key`) outside a transaction no longer holds its
+  lock for the rest of the run: it waits for the lock when the model has
+  transactions and holds nothing once its step ends. Before, an `update` that
+  changes nothing tracked (taken as a row lock) outside a transaction still
+  serialized with concurrent transactions in the model, passing a write skew
+  such as case `34-job-claim-parent-filter` without `claim`'s transaction
+  (#162).
+- A `lock` statement in a model with no transactions no longer emits
+  undeclared lock variables or `Free` (`Unknown operator: Free`, #163), such
+  as case `07-subscription-pause` with `pause`'s status filter removed.
+
 ### `anabasis tla` runs the TLAPS library, CommunityModules and `ALIAS` (#153)
 
 **Added**

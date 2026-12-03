@@ -306,6 +306,42 @@ fn unknown_when_original_is_over_budget() {
     assert_eq!(report.exit_code(), 7);
 }
 
+/// One model of three is over its budget on the original. A mutant that
+/// changes another model keeps its verdict: the large model is checked
+/// again for every mutant, and that says nothing of what the mutant changed.
+#[test]
+fn a_model_over_its_budget_does_not_take_the_verdict_of_a_mutant_of_another_model() {
+    let dir = TempDir::new("mutate-other-model-over-budget");
+    let app = dir.0.join("app");
+    copy_project(&case_twin("33-job-queue-paused", "fixed"), &app);
+    let toml_path = app.join("anabasis.toml");
+    let mut toml = fs::read_to_string(&toml_path).expect("anabasis.toml");
+    toml.push_str("\n[check.budget]\nstates = 5\n");
+    fs::write(&toml_path, toml).expect("write the budget");
+
+    // The status a job is created with, written out: the IR of `enqueue`
+    // changes, what it does does not, and only Job's model reads it.
+    let mutant = replace_mutant(
+        &app,
+        "src/jobs/jobs.service.ts",
+        Operator::DropStatusGuard,
+        "writes the default status of a new job",
+        "data: { queueId, payload }",
+        "data: { queueId, payload, status: JobStatus.PENDING }",
+    );
+    let report = mutate::check_mutants(&app, &Options::default(), vec![mutant])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        report.original.too_large,
+        vec!["Queue: paused-queue-runs-nothing"]
+    );
+    let o = &report.mutants[0];
+    assert_eq!(o.covered_by, vec!["Job"], "{o:#?}");
+    assert_eq!(o.status, Status::Survived, "{o:#?}");
+    assert_eq!(report.score.score, Some(0.0));
+    assert_eq!(report.exit_code(), 1);
+}
+
 #[test]
 fn a_finding_the_original_already_has_kills_nothing() {
     let buggy = case_twin("09-wallet-close-deposit", "buggy");

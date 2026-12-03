@@ -231,9 +231,11 @@ additions: every v11 IR is a v12 IR with the version changed.
    `update` whose `data` changes nothing tracked and whose `where` is only
    the unique field that names the row, and whose `data` surely sets a
    column (`queue.update({ where: { id }, data: { lastClaimAt: new Date() }
-   })`: an inline literal, `new X()` or template, which cannot be `undefined`), is a row lock: it
-   serializes with the other writers of that row, and `update` throws on a
-   missing row (an `updateMany` does not). Prisma sends no `UPDATE`, and
+   })`: an inline literal, `new X()` or template, which cannot be `undefined`), is a row lock: inside a transaction it
+   serializes with the other writers of that row until the transaction ends,
+   and outside one it waits for the lock (when the model has transactions),
+   holds nothing once its statement ends, and still throws on a missing row
+   (an `updateMany` does not). Prisma sends no `UPDATE`, and
    locks nothing, when `data` sets no column, so a `data` that may be empty
    or all `undefined` stays out.
 
@@ -685,7 +687,7 @@ tables below give the details.
 | `read` | `entity`, `row`, `where`, optional `match`, optional `exact`, `bind`, `on_no_match` | reads one row | Prisma `findUnique`, `findFirst` |
 | `read_many` | `entity`, `where`, `bind` | reads the rows a loop walks | Prisma `findMany` |
 | `write` | `entity`, `row`, `where`, optional `match`, optional `to`, optional `set`, optional `sets`, `on_no_match`, optional `bind` | updates the rows it matches | Prisma `update`, `updateMany`, `upsert`; a raw `UPDATE` (Postgres) |
-| `lock` | `kind`: `row` (with `entity`, `row`) or `key` (with `key`) | an exclusive lock held until the transaction ends | Postgres `FOR UPDATE`, `pg_advisory_xact_lock` |
+| `lock` | `kind`: `row` (with `entity`, `row`, optional `throws`) or `key` (with `key`) | an exclusive lock held until the transaction ends; outside a transaction it waits and holds nothing after its statement | Postgres `FOR UPDATE`, `pg_advisory_xact_lock`; an `update` changing nothing tracked |
 | `transaction` | `isolation`, optional `wrapper`, `body` | its statements' locks and rollback, at a level | Prisma `$transaction(fn)`, configured wrappers |
 | `if` | `cond`, `then`, optional `else` | a branch | TypeScript `if`, `?:`, `&&`/`\|\|`, `switch` arms |
 | `for_each` | optional `source`, `bind`, `body` | a loop | TypeScript `for ... of` |
@@ -906,7 +908,7 @@ cannot map, and another adapter lists its own.
 | a `$transaction` started inside another one (it runs on its own connection) | `havoc` of every entity |
 | database work whose promise is not awaited where it starts (`const p = prisma.order.update(...)`, no `await`), but for the `void` of a method below | `havoc` of every entity |
 | `void this.service.method(args)` outside every transaction, the method a class method called on an injected instance with plain data as arguments (no function, instance or class) | its write summary, at the call: per entity its reachable statements change, a `havoc` with the tracked `fields` its writes set, or a plain `havoc` when they may create or delete rows or run code the extractor does not follow; computed once per method, with every argument any value, and anything when the method calls code it loses track of whose callee comes from its own values (a parameter, a local, `this`, a computed key); listed as not covered when it names a field (when the work runs is not modeled). A `void` inside a transaction, of a closure, or with a callback that reaches the database stays the row above |
-| a lock the extractor cannot read, or taken outside any transaction | nothing (`uncovered` only) |
+| a raw SQL lock (`FOR UPDATE`, advisory lock) the extractor cannot read, or taken outside any transaction | nothing (`uncovered` only); an `update` taken as a row `lock` outside a transaction stays in the IR and holds nothing after its statement |
 | a Prisma client extension | modeled as plain queries (`uncovered` only) |
 | a method or function field with a decorator v1 does not read (`@OnEvent`, `@Interval`, `@Process`, ...), a lifecycle hook, or module-level code (including callbacks it hands to `setInterval` and the like), that reaches the database | nothing (`uncovered` only, at the method) |
 | a write no recognized entry point reaches | nothing (`uncovered` only) |

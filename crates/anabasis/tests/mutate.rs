@@ -465,11 +465,12 @@ fn entity_selection_gives_no_verdict_to_mutants_of_the_models_left_out() {
     );
 }
 
-/// A survivor that is a real bug: without its transaction the claim's stamp
-/// of the queue holds nothing, and `check` still passes (#162). When that
-/// false pass is fixed this mutant is killed, and this test says so.
+/// The first run on the corpus had this mutant as a survivor, and it was a
+/// real bug nothing noticed: without its transaction the claim's stamp of
+/// the queue holds nothing, and `check` still passed (#162). With that
+/// false pass fixed, the promise notices.
 #[test]
-fn unwrapped_claim_of_34_survives_until_the_false_pass_of_162_is_fixed() {
+fn unwrapped_claim_of_34_is_killed_since_a_lock_outside_a_transaction_holds_nothing() {
     let fixed = case_twin("34-job-claim-parent-filter", "fixed");
     let report = mutate::mutate_project(&fixed, &Options::default())
         .unwrap_or_else(|e| panic!("mutate_project: {e:?}"));
@@ -478,11 +479,12 @@ fn unwrapped_claim_of_34_survives_until_the_false_pass_of_162_is_fixed() {
         .iter()
         .find(|o| o.id == "unwrap-transaction@src/jobs/jobs.service.ts:52:12")
         .unwrap_or_else(|| panic!("the unwrap of `claim` is a mutant: {:#?}", report.mutants));
-    assert_eq!(outcome.status, Status::Survived, "{outcome:#?}");
+    assert_eq!(outcome.status, Status::Killed, "{outcome:#?}");
     assert!(
         outcome
-            .covered_by
-            .contains(&"Job: no-job-runs-in-a-paused-queue".to_owned()),
+            .killed_by
+            .iter()
+            .any(|e| e.promise == "promise/no-job-runs-in-a-paused-queue"),
         "{outcome:#?}"
     );
 }
