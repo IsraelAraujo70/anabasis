@@ -27,7 +27,7 @@ pub use report::render;
 /// and may change without a version.
 pub const VERSION: u32 = 0;
 
-/// What a mutant removes (`docs/stryker.md`, "Mutation operators").
+/// What a mutant changes (`docs/stryker.md`, "Mutation operators").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Operator {
@@ -38,17 +38,38 @@ pub enum Operator {
     RelaxConditionalUpdate,
     /// A `FOR UPDATE` or advisory lock statement.
     DropRowLock,
-    /// The transaction around a callback, which then runs on the plain
-    /// client.
+    /// The transaction around a callback (direct `$transaction` or a
+    /// configured/ambient wrapper), which then runs on the plain client.
     UnwrapTransaction,
+    /// A status test in an `if` that throws or returns early.
+    DropStatusCheck,
+    /// A conditional-update or claim `count` check (`count === 0` or
+    /// `count === 1` / `count > 0`).
+    DropCountCheck,
+    /// A `status: { in: [...] }` filter widened with another status.
+    WidenStatusList,
+    /// An advisory lock key changed so callers no longer share the key.
+    ChangeLockKey,
+    /// An idempotency marker (`createMany({ ..., skipDuplicates: true })`
+    /// together with its count check) removed.
+    DropIdempotencyMarker,
+    /// A write inside an ambient transaction moved into its following
+    /// `afterCommit` hook.
+    MoveWriteAfterCommit,
 }
 
 impl Operator {
-    pub const ALL: [Operator; 4] = [
+    pub const ALL: [Operator; 10] = [
         Operator::DropStatusGuard,
         Operator::RelaxConditionalUpdate,
         Operator::DropRowLock,
         Operator::UnwrapTransaction,
+        Operator::DropStatusCheck,
+        Operator::DropCountCheck,
+        Operator::WidenStatusList,
+        Operator::ChangeLockKey,
+        Operator::DropIdempotencyMarker,
+        Operator::MoveWriteAfterCommit,
     ];
 
     /// The name in the report and of `--operator`.
@@ -58,6 +79,12 @@ impl Operator {
             Operator::RelaxConditionalUpdate => "relax-conditional-update",
             Operator::DropRowLock => "drop-row-lock",
             Operator::UnwrapTransaction => "unwrap-transaction",
+            Operator::DropStatusCheck => "drop-status-check",
+            Operator::DropCountCheck => "drop-count-check",
+            Operator::WidenStatusList => "widen-status-list",
+            Operator::ChangeLockKey => "change-lock-key",
+            Operator::DropIdempotencyMarker => "drop-idempotency-marker",
+            Operator::MoveWriteAfterCommit => "move-write-after-commit",
         }
     }
 

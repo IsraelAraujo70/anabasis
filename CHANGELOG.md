@@ -7,6 +7,29 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Next concurrency mutation operators and over-budget slice skip (part of #165)
+
+**Added**
+
+- Six concurrency mutation operators in `anabasis mutate`:
+  `drop-status-check` (removes early-exit status `if` guards),
+  `drop-count-check` (removes or unguards `count` checks after
+  `updateMany`/`createMany`), `widen-status-list` (adds a missing enum
+  status to `status: { in: [...] }`), `change-lock-key` (diverges an
+  advisory lock key), `drop-idempotency-marker` (removes a
+  `skipDuplicates` deduplication marker and its paired check), and
+  `move-write-after-commit` (moves an awaited write inside an ambient
+  transaction wrapper into its `afterCommit` callback).
+- `unwrap-transaction` now also unwraps transaction calls opened through
+  configured and ambient `[transactions] wrappers`.
+
+**Changed**
+
+- `anabasis mutate` no longer re-checks models that already went over their
+  budget on the unmutated original project; affected mutants still report
+  `unknown` with the same reason while in-budget models of the same mutant
+  still run.
+
 ### `anabasis tla` pre-check and parsing parity with TLC (#160)
 
 **Fixed**

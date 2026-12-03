@@ -26,6 +26,23 @@ struct OriginalState {
     scoped: bool,
 }
 
+/// Cached slice state for models that already went over budget on the
+/// original project, so mutants never re-run the checker on them.
+struct OverBudget {
+    /// Slices in `orig.too_large` whose model could not even be built on the
+    /// original (`runs == 0`): they count as changed by every mutant that
+    /// changes the IR, without rebuilding them.
+    unbuilt: BTreeSet<String>,
+    /// Whether any built-in entity slice is in `unbuilt`: if so, calling
+    /// `slices_budgeted` would re-attempt building that entity (since
+    /// `slices_budgeted` always walks every entity with `status.is_some()`),
+    /// so we avoid calling `slices_budgeted` on mutants altogether.
+    has_unbuilt_entity: bool,
+    /// Original slices built with `over: None` and stamped with `opts.budget`,
+    /// keyed by `Slice::key`. Empty when `has_unbuilt_entity` is true.
+    orig_slices: BTreeMap<String, check::Slice>,
+}
+
 /// What running `check_since_of` on a mutant produced.
 struct Checked {
     /// Slices that differ from the original's (`Incremental::changed`).
@@ -64,6 +81,17 @@ struct Decision {
 /// The report of `mutants` on the project at `dir`, checking only the
 /// models of `entities` (all when empty).
 pub(super) fn run(dir: &Path, entities: &[String], mutants: Vec<Mutant>) -> Result<Report, Error> {
+    let (report, _) = run_recording_checked(dir, entities, mutants)?;
+    Ok(report)
+}
+
+/// [`run`], also returning the slice keys the checker actually ran on each
+/// mutant (for tests proving over-budget original slices are skipped).
+fn run_recording_checked(
+    dir: &Path,
+    entities: &[String],
+    mutants: Vec<Mutant>,
+) -> Result<(Report, Vec<Vec<String>>), Error> {
     let original = crate::load(dir)?;
     crate::validate_entities(&original.ir, entities)?;
     let opts = crate::options(check::Checker::everystate(), &original.config, None)?;
@@ -82,19 +110,31 @@ pub(super) fn run(dir: &Path, entities: &[String], mutants: Vec<Mutant>) -> Resu
         havoc_calls: original.calls.havoc,
         scoped: !entities.is_empty(),
     };
+    let over_budget = (!orig_state.too_large.is_empty()).then(|| {
+        build_over_budget_cache(
+            &original.ir,
+            &opts,
+            &orig_inc.report,
+            &orig_state.too_large,
+            &keep,
+        )
+    });
 
     // Mutants run one after the other: each check already uses the cores.
     let mut outcomes = Vec::with_capacity(mutants.len());
+    let mut checked_per_mutant = Vec::with_capacity(mutants.len());
     for mutant in mutants {
-        let obs = observe(
+        let (obs, checked_keys) = observe(
             dir,
             &mutant,
             &opts,
             &orig_state,
             &original.ir,
             &orig_inc.baseline,
+            over_budget.as_ref(),
             &keep,
         );
+        checked_per_mutant.push(checked_keys);
         let decision = decide(&orig_state, obs);
         outcomes.push(Outcome {
             id: mutant.id(),
@@ -123,7 +163,7 @@ pub(super) fn run(dir: &Path, entities: &[String], mutants: Vec<Mutant>) -> Resu
         notes.push("no mutant to check: the score says nothing about the promises".into());
     }
 
-    Ok(Report {
+    let report = Report {
         mutate: VERSION,
         checker: opts.checker.name().into(),
         score: report::score(&outcomes),
@@ -134,11 +174,14 @@ pub(super) fn run(dir: &Path, entities: &[String], mutants: Vec<Mutant>) -> Resu
         mutants: outcomes,
         notes,
         no_verdict_exit: opts.budget.exit,
-    })
+    };
+    Ok((report, checked_per_mutant))
 }
 
 /// Applies `mutant` in memory, extracts, and (unless already `not_modeled`)
-/// checks the slices that changed against `orig_baseline`.
+/// checks the slices that changed against `orig_baseline`, skipping any slice
+/// that already went over budget on the original project.
+#[allow(clippy::too_many_arguments)]
 fn observe(
     dir: &Path,
     mutant: &Mutant,
@@ -146,60 +189,308 @@ fn observe(
     orig: &OriginalState,
     orig_ir: &Ir,
     orig_baseline: &check::Baseline,
+    over_budget: Option<&OverBudget>,
     keep: &dyn Fn(&str) -> bool,
-) -> Observed {
+) -> (Observed, Vec<String>) {
     let path = dir.join(&mutant.at.file);
     let source = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) => return Observed::LoadErr(format!("cannot read {}: {e}", path.display())),
+        Err(e) => {
+            return (
+                Observed::LoadErr(format!("cannot read {}: {e}", path.display())),
+                Vec::new(),
+            );
+        }
     };
     if let Err(why) = validate_edits(&source, &mutant.edits) {
-        return Observed::LoadErr(why);
+        return (Observed::LoadErr(why), Vec::new());
     }
     let mutated = mutant.apply(&source);
     let loaded = match crate::load_with(dir, Some((&mutant.at.file, &mutated))) {
         Ok(loaded) => loaded,
-        Err(e) => return Observed::LoadErr(e.to_string()),
+        Err(e) => return (Observed::LoadErr(e.to_string()), Vec::new()),
     };
     // Code the extractor does not follow becomes "anything may happen" and
     // breaks promises by itself, so stop before running the checker.
     if not_modeled_why(orig, &loaded.ir.uncovered, loaded.calls.havoc).is_some() {
-        return Observed::Extracted {
-            uncovered: loaded.ir.uncovered,
-            havoc_calls: loaded.calls.havoc,
-            same_ir: false,
-            check: None,
-        };
+        return (
+            Observed::Extracted {
+                uncovered: loaded.ir.uncovered,
+                havoc_calls: loaded.calls.havoc,
+                same_ir: false,
+                check: None,
+            },
+            Vec::new(),
+        );
     }
     // The models are built from the IR alone: with the original's IR no
     // model can differ, whatever could or could not be built or checked.
     if loaded.ir == *orig_ir {
-        return Observed::Extracted {
-            uncovered: loaded.ir.uncovered,
-            havoc_calls: loaded.calls.havoc,
-            same_ir: true,
-            check: None,
-        };
+        return (
+            Observed::Extracted {
+                uncovered: loaded.ir.uncovered,
+                havoc_calls: loaded.calls.havoc,
+                same_ir: true,
+                check: None,
+            },
+            Vec::new(),
+        );
     }
-    let check = match check::check_since_of(&loaded.ir, opts, orig_baseline, keep) {
-        Ok(mut inc) => {
-            loaded.functions.annotate(&mut inc.report);
-            let too_large = too_large_slices(&inc.report).into_iter().collect();
-            let findings = baseline::entries(&inc.report, &[]);
-            Ok(Checked {
+    match check_mutant(&loaded, opts, orig, orig_baseline, over_budget, keep) {
+        Ok((checked, checked_keys)) => (
+            Observed::Extracted {
+                same_ir: false,
+                uncovered: loaded.ir.uncovered,
+                havoc_calls: loaded.calls.havoc,
+                check: Some(Ok(checked)),
+            },
+            checked_keys,
+        ),
+        Err(e) => (
+            Observed::Extracted {
+                same_ir: false,
+                uncovered: loaded.ir.uncovered,
+                havoc_calls: loaded.calls.havoc,
+                check: Some(Err(e)),
+            },
+            Vec::new(),
+        ),
+    }
+}
+
+/// Checks `loaded` against `orig_baseline`, never re-running the model checker
+/// on slices that already went over budget on the original project.
+fn check_mutant(
+    loaded: &crate::Loaded,
+    opts: &check::Options,
+    orig: &OriginalState,
+    orig_baseline: &check::Baseline,
+    over_budget: Option<&OverBudget>,
+    keep: &dyn Fn(&str) -> bool,
+) -> Result<(Checked, Vec<String>), String> {
+    let Some(ob) = over_budget else {
+        let mut inc = check::check_since_of(&loaded.ir, opts, orig_baseline, keep)
+            .map_err(|e| e.to_string())?;
+        loaded.functions.annotate(&mut inc.report);
+        let too_large = too_large_slices(&inc.report).into_iter().collect();
+        let findings = baseline::entries(&inc.report, &[]);
+        return Ok((
+            Checked {
                 changed: inc.changed,
                 too_large,
                 findings,
-            })
-        }
-        Err(e) => Err(e.to_string()),
+            },
+            inc.checked,
+        ));
     };
-    Observed::Extracted {
-        same_ir: false,
-        uncovered: loaded.ir.uncovered,
-        havoc_calls: loaded.calls.havoc,
-        check: Some(check),
+
+    // 1. Determine which original over-budget slices this mutant changed,
+    //    without running model-checker exploration on any of them.
+    let mut changed_over: BTreeSet<String> = ob.unbuilt.iter().cloned().collect();
+    let built_over: BTreeSet<String> = orig.too_large.difference(&ob.unbuilt).cloned().collect();
+    let mutant_over: BTreeMap<String, check::Slice> = if built_over.is_empty() {
+        BTreeMap::new()
+    } else if ob.has_unbuilt_entity {
+        // An unbuilt entity is already in `changed_over` for every mutant that
+        // changes the IR, so skip calling `slices_budgeted` (which would try to
+        // re-compile the unbuilt entity) and conservatively include `built_over`.
+        changed_over.extend(built_over.iter().cloned());
+        BTreeMap::new()
+    } else {
+        // Keep every entity's `status` intact so `summaries::resolve` produces
+        // identical slices to `check_since_of`; filter only promises.
+        let over_ir = prune_promises(&loaded.ir, &built_over);
+        let slices: BTreeMap<String, check::Slice> = check::slices_budgeted(
+            &over_ir,
+            opts.instances,
+            opts.values,
+            opts.rows,
+            opts.symmetry,
+            &opts.scope,
+            &opts.budget,
+        )
+        .into_iter()
+        .map(|s| (s.key(), s))
+        .collect();
+        for key in &built_over {
+            // `ob.orig_slices[key]` was built with `over: None` on the
+            // original, so a mutant slice that hits `Over::Time` (`over: Some`)
+            // also compares unequal and is conservatively marked changed.
+            if slices.get(key) != ob.orig_slices.get(key) {
+                changed_over.insert(key.clone());
+            }
+        }
+        slices
+    };
+
+    // 2. Check only the slices that finished within budget on the original.
+    let mut check_ir = loaded.ir.clone();
+    check_ir.promises.retain(|p| {
+        keep(&p.entity)
+            && !orig
+                .too_large
+                .contains(&format!("{}: {}", p.entity, p.name))
+    });
+    let mut fully_over_entities = BTreeSet::new();
+    let mut mixed_over_entities = BTreeSet::new();
+    for entity in &check_ir.entities {
+        if orig.too_large.contains(&entity.name) {
+            let has_kept_promise = check_ir.promises.iter().any(|p| p.entity == entity.name);
+            if has_kept_promise {
+                mixed_over_entities.insert(entity.name.clone());
+            } else {
+                fully_over_entities.insert(entity.name.clone());
+            }
+        }
     }
+    let keep_check = |entity: &str| keep(entity) && !fully_over_entities.contains(entity);
+
+    let mut inc = if mixed_over_entities.is_empty() || ob.has_unbuilt_entity {
+        // When `has_unbuilt_entity` is true, `ob.orig_slices` and `mutant_over`
+        // are empty (to avoid recompiling the unbuilt entity inside
+        // `slices_budgeted`); reuse `orig_baseline` so under-budget slices
+        // still keep incremental reuse and accurate `covered_by`.
+        check::check_since_of(&check_ir, opts, orig_baseline, &keep_check)
+            .map_err(|e| e.to_string())?
+    } else {
+        // Rare case: an entity's built-in slice was over budget while one of
+        // its user promises stayed within budget. Reuse `mutant_over`'s
+        // built-in slices (already compiled with intact `ir.entities`) and
+        // `ob.orig_slices` for unchanged under-budget slices in
+        // `Baseline::unchecked`, avoiding a second `slices_budgeted` call.
+        // Note: if the mixed built-in slice itself timed out during compilation
+        // (`unbuilt`), `check_since_of` still builds it once without exploring.
+        let mut skip: Vec<check::Slice> = ob
+            .orig_slices
+            .iter()
+            .filter(|(k, _)| !orig.too_large.contains(*k))
+            .map(|(_, s)| s.clone())
+            .collect();
+        for entity in &mixed_over_entities {
+            if let Some(slice) = mutant_over.get(entity) {
+                skip.push(slice.clone());
+            }
+        }
+        let baseline = check::Baseline::unchecked(skip);
+        check::check_since_of(&check_ir, opts, &baseline, &keep_check).map_err(|e| e.to_string())?
+    };
+
+    loaded.functions.annotate(&mut inc.report);
+    let mut too_large: BTreeSet<String> = too_large_slices(&inc.report).into_iter().collect();
+    for entity in &mixed_over_entities {
+        too_large.remove(entity);
+    }
+    let findings: Vec<Entry> = baseline::entries(&inc.report, &[])
+        .into_iter()
+        .filter(|e| !orig.too_large.contains(&entry_slice_key(e)))
+        .collect();
+
+    // 3. Reconstruct `changed` in canonical slice order.
+    let mut changed_set: BTreeSet<String> = inc
+        .changed
+        .into_iter()
+        .filter(|k| !mixed_over_entities.contains(k))
+        .collect();
+    changed_set.extend(changed_over);
+    let mut changed = Vec::with_capacity(changed_set.len());
+    for (entity, key) in check::slice_keys(&loaded.ir) {
+        if keep(entity) && changed_set.remove(&key) {
+            changed.push(key);
+        }
+    }
+    changed.extend(changed_set);
+
+    Ok((
+        Checked {
+            changed,
+            too_large,
+            findings,
+        },
+        inc.checked,
+    ))
+}
+
+fn build_over_budget_cache(
+    orig_ir: &Ir,
+    opts: &check::Options,
+    orig_report: &check::Report,
+    orig_too_large: &BTreeSet<String>,
+    keep: &dyn Fn(&str) -> bool,
+) -> OverBudget {
+    let mut unbuilt = BTreeSet::new();
+    for e in &orig_report.entities {
+        if orig_too_large.contains(&e.entity) && e.runs == 0 {
+            unbuilt.insert(e.entity.clone());
+        }
+    }
+    for p in &orig_report.promises {
+        let key = format!("{}: {}", p.entity, p.promise);
+        if orig_too_large.contains(&key) && p.runs == 0 {
+            unbuilt.insert(key);
+        }
+    }
+
+    let has_unbuilt_entity = orig_ir
+        .entities
+        .iter()
+        .any(|e| e.status.is_some() && unbuilt.contains(&e.name));
+    let wanted: BTreeSet<String> = check::slice_keys(orig_ir)
+        .into_iter()
+        .filter(|(e, k)| keep(e) && !unbuilt.contains(k))
+        .map(|(_, k)| k)
+        .collect();
+    let orig_slices = if wanted.is_empty() || has_unbuilt_entity {
+        BTreeMap::new()
+    } else {
+        // Every slice in `wanted` already built within budget on the original
+        // (`runs > 0`). Build with a generous compilation deadline and re-stamp
+        // `opts.budget` so `orig_slices[k]` is guaranteed to have `over: None`
+        // (ensuring any mutant slice that hits `Over::Time` compares unequal),
+        // while keeping `ir.entities` untouched for exact `Slice` equality.
+        let pruned = prune_promises(orig_ir, &wanted);
+        let slice_count = pruned
+            .entities
+            .iter()
+            .filter(|e| e.status.is_some())
+            .count()
+            + pruned.promises.len();
+        let build_seconds = opts.budget.seconds.saturating_mul(4).max(30);
+        let build_budget = check::Budget {
+            seconds: build_seconds,
+            total: build_seconds.saturating_mul((slice_count as u64).max(1)),
+            states: opts.budget.states,
+            exit: opts.budget.exit,
+        };
+        check::slices_budgeted(
+            &pruned,
+            opts.instances,
+            opts.values,
+            opts.rows,
+            opts.symmetry,
+            &opts.scope,
+            &build_budget,
+        )
+        .into_iter()
+        .filter(|s| wanted.contains(&s.key()))
+        .map(|s| (s.key(), s.budgeted(&opts.budget)))
+        .collect()
+    };
+
+    OverBudget {
+        unbuilt,
+        has_unbuilt_entity,
+        orig_slices,
+    }
+}
+
+/// Drops promises whose slice key is not in `wanted`, leaving all `ir.entities`
+/// untouched so `summaries::resolve` matches `check_since_of` identically.
+fn prune_promises(ir: &Ir, wanted: &BTreeSet<String>) -> Ir {
+    let mut pruned = ir.clone();
+    pruned
+        .promises
+        .retain(|p| wanted.contains(&format!("{}: {}", p.entity, p.name)));
+    pruned
 }
 
 /// Pure status decision for one mutant from what was observed
@@ -1129,6 +1420,233 @@ mod tests {
                 ]
             )
             .is_err()
+        );
+    }
+
+    fn copy_dir_recursive(from: &Path, to: &Path) {
+        fs::create_dir_all(to).expect("create dir");
+        for entry in fs::read_dir(from).expect("read dir") {
+            let entry = entry.expect("entry");
+            let dst = to.join(entry.file_name());
+            if entry.file_type().expect("type").is_dir() {
+                copy_dir_recursive(&entry.path(), &dst);
+            } else {
+                fs::copy(entry.path(), dst).expect("copy file");
+            }
+        }
+    }
+
+    #[test]
+    fn over_budget_original_slices_are_not_rechecked_on_mutants() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/cases/33-job-queue-paused/fixed");
+        let tmp =
+            std::env::temp_dir().join(format!("anabasis-over-budget-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        copy_dir_recursive(&root, &tmp);
+
+        let toml_path = tmp.join("anabasis.toml");
+        let mut toml = fs::read_to_string(&toml_path).expect("anabasis.toml");
+        toml.push_str("\n[check.budget]\nstates = 5\n");
+        fs::write(&toml_path, toml).expect("write budget");
+
+        let mutants = crate::mutate::generate(&tmp).expect("generate mutants");
+        assert!(!mutants.is_empty());
+        let (report, checked_per_mutant) =
+            run_recording_checked(&tmp, &[], mutants).expect("run_recording_checked");
+        let _ = fs::remove_dir_all(&tmp);
+
+        let over = "Queue: paused-queue-runs-nothing";
+        assert_eq!(report.original.too_large, vec![over]);
+        assert_eq!(report.mutants.len(), checked_per_mutant.len());
+
+        let mut saw_unknown = false;
+        for (outcome, checked) in report.mutants.iter().zip(checked_per_mutant.iter()) {
+            assert!(
+                !checked.iter().any(|k| k == over),
+                "over-budget original slice `{over}` was re-checked on {}: {checked:?}",
+                outcome.id
+            );
+            if outcome.status == Status::Unknown {
+                saw_unknown = true;
+                assert!(
+                    outcome.why.as_deref().is_some_and(|w| w.contains(over)),
+                    "unknown outcome must name `{over}`: {outcome:#?}"
+                );
+            }
+        }
+        assert!(
+            saw_unknown,
+            "expected at least one Unknown mutant touching `{over}`"
+        );
+    }
+
+    #[test]
+    fn over_budget_builtin_entity_slice_is_not_rechecked_on_mutants() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/cases/20-order-cas-webhook/fixed");
+        let tmp = std::env::temp_dir().join(format!(
+            "anabasis-over-budget-builtin-skip-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        copy_dir_recursive(&root, &tmp);
+
+        let toml_path = tmp.join("anabasis.toml");
+        let mut toml = fs::read_to_string(&toml_path).expect("anabasis.toml");
+        toml.push_str("\n[check.budget]\nstates = 3\n");
+        fs::write(&toml_path, toml).expect("write budget");
+
+        let mutants = crate::mutate::generate(&tmp).expect("generate mutants");
+        assert!(!mutants.is_empty());
+        let (report, checked_per_mutant) =
+            run_recording_checked(&tmp, &[], mutants).expect("run_recording_checked");
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert_eq!(report.original.too_large, vec!["Order"]);
+        for (outcome, checked) in report.mutants.iter().zip(checked_per_mutant.iter()) {
+            assert!(
+                checked.is_empty(),
+                "over-budget built-in slice `Order` was re-checked on {}: {checked:?}",
+                outcome.id
+            );
+            if outcome.status != Status::NotCovered {
+                assert_eq!(outcome.status, Status::Unknown, "{outcome:#?}");
+                assert!(
+                    outcome.why.as_deref().is_some_and(|w| w.contains("Order")),
+                    "{outcome:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn over_budget_mixed_entity_skips_builtin_and_kills_via_under_budget_promise() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anabasis-over-budget-mixed-skip-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("prisma")).expect("prisma dir");
+        fs::create_dir_all(tmp.join("src/orders")).expect("src dir");
+        fs::write(
+            tmp.join("prisma/schema.prisma"),
+            "datasource db {\n\
+               provider = \"postgresql\"\n\
+             }\n\
+             enum OrderStatus {\n\
+               PENDING\n\
+               PAID\n\
+               SHIPPED\n\
+               CANCELLED\n\
+             }\n\
+             model Order {\n\
+               id     String      @id\n\
+               status OrderStatus @default(PENDING)\n\
+               amount Int         @default(0)\n\
+             }\n",
+        )
+        .expect("schema");
+        fs::write(
+            tmp.join("anabasis.toml"),
+            "[entities.Order]\nterminal = [\"SHIPPED\", \"CANCELLED\"]\n\n\
+             [check.budget]\nstates = 8\n",
+        )
+        .expect("toml");
+        fs::write(
+            tmp.join("anabasis.promises.ts"),
+            "import type { Order } from '@prisma/client';\n\
+             import { promise } from './anabasis.js';\n\
+             promise<Order>('amount-non-negative', (o) => o.amount >= 0);\n",
+        )
+        .expect("promises");
+        fs::write(
+            tmp.join("src/orders/orders.controller.ts"),
+            "import { Controller, Post, Param } from '@nestjs/common';\n\
+             import { PrismaClient } from '@prisma/client';\n\
+             @Controller('orders')\n\
+             export class OrdersController {\n\
+               constructor(private readonly prisma: PrismaClient) {}\n\
+               @Post(':id/pay')\n\
+               async pay(@Param('id') id: string) {\n\
+                 const o = await this.prisma.order.findUnique({ where: { id } });\n\
+                 if (!o || o.status !== 'PENDING') return;\n\
+                 await this.prisma.order.updateMany({ where: { id, status: 'PENDING' }, data: { status: 'PAID' } });\n\
+               }\n\
+               @Post(':id/ship')\n\
+               async ship(@Param('id') id: string) {\n\
+                 const o = await this.prisma.order.findUnique({ where: { id } });\n\
+                 if (!o || o.status !== 'PAID') return;\n\
+                 await this.prisma.order.updateMany({ where: { id, status: 'PAID' }, data: { status: 'SHIPPED' } });\n\
+               }\n\
+               @Post(':id/cancel')\n\
+               async cancel(@Param('id') id: string) {\n\
+                 const o = await this.prisma.order.findUnique({ where: { id } });\n\
+                 if (!o || o.status !== 'PENDING') return;\n\
+                 await this.prisma.order.updateMany({ where: { id, status: 'PENDING' }, data: { status: 'CANCELLED' } });\n\
+               }\n\
+               @Post(':id/debit')\n\
+               async debit(@Param('id') id: string) {\n\
+                 await this.prisma.order.updateMany({ where: { id, amount: { gte: 1 } }, data: { amount: { decrement: 1 } } });\n\
+               }\n\
+             }\n",
+        )
+        .expect("controller");
+
+        let mutants = crate::mutate::generate(&tmp).expect("generate mutants");
+        assert!(!mutants.is_empty());
+        let (report, checked_per_mutant) =
+            run_recording_checked(&tmp, &[], mutants).expect("run_recording_checked");
+        let _ = fs::remove_dir_all(&tmp);
+
+        // Built-in `Order` is over budget while user promise `Order: amount-non-negative` fits.
+        assert_eq!(report.original.too_large, vec!["Order"]);
+        assert_eq!(report.mutants.len(), checked_per_mutant.len());
+
+        let mut saw_killed = false;
+        let mut saw_unknown = false;
+        for (outcome, checked) in report.mutants.iter().zip(checked_per_mutant.iter()) {
+            assert!(
+                !checked.iter().any(|k| k == "Order"),
+                "over-budget built-in slice `Order` was re-checked on {}: {checked:?}",
+                outcome.id
+            );
+            for entry in &outcome.killed_by {
+                assert_ne!(
+                    entry_slice_key(entry),
+                    "Order",
+                    "mutant {} must not be killed by over-budget built-in slice: {entry:#?}",
+                    outcome.id
+                );
+            }
+            match outcome.status {
+                Status::Killed => {
+                    saw_killed = true;
+                    assert!(
+                        outcome
+                            .killed_by
+                            .iter()
+                            .any(|e| e.promise == "promise/amount-non-negative"),
+                        "{outcome:#?}"
+                    );
+                }
+                Status::Unknown => {
+                    saw_unknown = true;
+                    assert!(
+                        outcome.why.as_deref().is_some_and(|w| w.contains("Order")),
+                        "{outcome:#?}"
+                    );
+                }
+                other => panic!("unexpected status {other:?} on {outcome:#?}"),
+            }
+        }
+        assert!(
+            saw_killed,
+            "expected debit mutant to be killed by under-budget user promise"
+        );
+        assert!(
+            saw_unknown,
+            "expected status-guard mutants to be Unknown on over-budget `Order`"
         );
     }
 }

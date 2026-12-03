@@ -175,12 +175,22 @@ in the spec.
   gives the score and every mutant no promise noticed. Proven on the
   corpus twins, where each buggy twin is a mutant made by hand
   ([the numbers](stryker.md#on-the-corpus-twins)).
+- Next concurrency operators and over-budget slice skip (part of
+  [#165][#165]): six more operators (`drop-status-check`,
+  `drop-count-check`, `widen-status-list`, `change-lock-key`,
+  `drop-idempotency-marker`, `move-write-after-commit`), `unwrap-transaction`
+  extended to configured and ambient `[transactions] wrappers`, and
+  skipping checker work on slices that already went over budget on the
+  original project. Across all 52 corpus fixed twins: 286 mutants (207
+  killed, 35 survived, 10 not covered, 34 not modeled, 0 invalid, 0
+  unknown; 82.1% score, 85.5% covered); across all 52 buggy twins: 238
+  mutants (140 killed, 0 pre-existing false kills).
 - Left open ([#165][#165]): scoring a hand-written `.tla` spec, which
   needs the extracted model checked against it ([#25][#25]); a type check
-  per mutant; the next operators (a status test in an `if`, a transaction
-  opened by a wrapper, a write moved after the commit, a lock key changed);
-  a verdict for a mutant whose lock is merely outside a transaction
-  ([#164][#164]).
+  per mutant (`tsc`); lowering a transaction's isolation level (deferred
+  until the extractor distinguishes stronger levels present in the corpus);
+  versioned report format (`mutate: 1`); a verdict for a mutant whose lock
+  is merely outside a transaction ([#164][#164]).
 - Found by its first run on the corpus, and fixed since: `check` passed a
   write skew when the row that serializes it was touched outside a
   transaction ([#162][#162]), and failed on a mutant of a buggy twin

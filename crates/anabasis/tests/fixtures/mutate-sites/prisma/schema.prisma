@@ -33,3 +33,7 @@ model OrderLine {
   quantity Int
   status   OrderStatus @default(PENDING)
 }
+
+model ProcessedEvent {
+  eventId String @id
+}
