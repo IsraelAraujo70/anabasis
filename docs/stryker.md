@@ -3,15 +3,17 @@
 Line 3 of the [roadmap](roadmap.md): tell a team whether its specs would
 notice a real concurrency bug in its code, the way
 [Stryker](https://stryker-mutator.io) tells a team whether its unit tests
-would. This is the design, and what the first prototype
-(`anabasis mutate`, [#147][#147]) does. The prototype's report is not a
-versioned format yet.
+would. This is the design and behaviour of `anabasis mutate`
+([#147][#147], [#165][#165]). Its JSON report is versioned
+(`"mutate": 1`, [`formats.md`](formats.md#mutate-report)).
 
 ```sh
-anabasis mutate path/to/project                  # every mutant, the score, the survivors
-anabasis mutate path/to/project --format json    # the same, as JSON
-anabasis mutate path/to/project --operator drop-row-lock   # only this operator (repeat for more)
-anabasis mutate path/to/project --entity Order   # only the models of this entity (repeat for more)
+anabasis mutate path/to/project                              # every mutant, the score, the survivors
+anabasis mutate path/to/project --format json                # the same, as JSON ("mutate": 1)
+anabasis mutate path/to/project --min-score 80               # CI gate: pass at >= 80% overall score
+anabasis mutate path/to/project --typecheck                  # run project's tsc --noEmit per mutant (overlay)
+anabasis mutate path/to/project --operator drop-row-lock     # only this operator (repeat for more)
+anabasis mutate path/to/project --entity Order               # only the models of this entity (repeat for more)
 ```
 
 ## What it answers
@@ -151,8 +153,8 @@ apart from a change that makes no difference.
 | `survived` | at least one model changed, every changed model was checked, and no finding is new | undetected: a gap in the promises (or a change that makes no difference, which only a person can tell) |
 | `not_covered` | no model changed | undetected: a gap in the mapping, no promise reads this code |
 | `not_modeled` | the mutant has a not-covered entry of the extractor, or a call not followed, that the original does not have; or its only new findings sit at code the extractor does not follow | no verdict |
-| `invalid` | the mutated file does not parse, or the project no longer extracts | no verdict |
-| `unknown` | a model the mutant changed went over its budget, on the mutant or already on the original; the checker gave an error; or, with `--entity`, the mutant changes the IR but none of the selected models | no verdict |
+| `invalid` | the mutated file does not parse, the project no longer extracts, or per-mutant `tsc --noEmit` reports a type error | no verdict |
+| `unknown` | a model the mutant changed went over its budget, on the mutant or already on the original; the checker or `tsc` failed to run; or, with `--entity`, the mutant changes the IR, none of the selected models changed, and an excluded entity's model may read the mutated code | no verdict |
 
 The order matters, and each rule is there against a wrong `killed`:
 
@@ -178,10 +180,16 @@ The order matters, and each rule is there against a wrong `killed`:
   model that could not even be built within the budget. Nothing says what
   it would keep, so it counts as changed by every mutant that changes the
   IR (and is likewise skipped without rebuilding).
-- `--entity` builds only the selected models, so it cannot say that no
-  model reads a mutant: one that changes the IR and none of the selected
-  models has no verdict (`unknown`). A survivor there survived the selected models,
-  and the report says so next to the score.
+- `--entity` builds and checks only the selected models (including when a
+  selected model went over budget on the original). Before compiling any
+  selected model for a mutant, an IR-level dependency check tests whether the
+  IR diff can affect any selected entity's slice: mutants that only affect
+  unselected entities skip compiling and checking selected models altogether.
+  When no selected model changes, the same IR check tests whether any
+  unselected entity's model may read the mutated code: if one may, the mutant
+  has no verdict (`unknown`, never a false `not_covered`); if none can, the
+  mutant is `not_covered`. A survivor under `--entity` survived the selected
+  models, and the report says so next to the score.
 - A kill, like a finding of `check`, is a kill in the model: it may rest
   on behaviours only the model has.
 
@@ -194,9 +202,20 @@ Mutants with no verdict are in neither, and are listed by name: nothing is
 left out of the report. With no mutant to score, the score is `n/a`, not
 100%.
 
-Not checked by the prototype: that a mutant still passes the project's
-type checker (the operators are built so that it does) and that a
-survivor is not equivalent to the original. Each survivor needs a look.
+**Per-mutant TypeScript type check (`--typecheck` / `[mutate] typecheck`).**
+By default (`off`), `anabasis mutate` skips `tsc` because the built-in
+operators are built to keep types by construction. Pass `--typecheck` (or
+`--typecheck=on`, or `[mutate] typecheck = "on"` in `anabasis.toml`) to
+require the project's own `tsc --noEmit` (discovered from `node_modules/.bin/tsc`
+walking up ancestors, else `PATH`), or `--typecheck=auto` to use it when
+`tsconfig.json` and `tsc` are present and clean on the unmutated project (and
+skip with a note otherwise). `tsc` runs inside an isolated temporary overlay
+directory outside the project tree — the user's source files on disk are
+never touched. A mutant that fails `tsc` is classified as `invalid` (never
+`killed`, `survived`, or `not_covered`).
+
+Not checked: whether a survivor is equivalent to the original. Each survivor
+needs a look.
 
 ## The report
 
@@ -242,11 +261,11 @@ conditional write, which no transaction makes safer; and the pre-check on
 line 45 is backed up by the conditional `updateMany` on line 54
 ([the others](#on-the-corpus-twins)).
 
-`--format json`:
+`--format json` ([`formats.md`](formats.md#mutate-report)):
 
 ```json
 {
-  "mutate": 0,
+  "mutate": 1,
   "checker": "everystate",
   "score": {
     "mutants": 7, "killed": 4, "survived": 3, "not_covered": 0,
@@ -271,13 +290,24 @@ line 45 is backed up by the conditional `updateMany` on line 54
 }
 ```
 
-`"mutate": 0` says the format is the prototype's and may change without a
-version. `score` and `covered_score` are `null` when there is nothing to
-divide by. A mutant with no verdict has a `why`.
+`"mutate": 1` is the versioned report format (`docs/formats.md`). `score` and
+`covered_score` are `null` when there is nothing to divide by. When
+`--min-score <PERCENT>` (or `[mutate] min_score` in `anabasis.toml`) is set,
+the JSON carries `"threshold": { "min_score": <0..1>, "met": true | false | null }`
+and the text report prints a `Threshold:` line right after `Score:`. A mutant
+with no verdict has a `why`.
 
-Exit status: 0 only when every mutant was killed (or there was no site,
-which the report says); 1 when one survived or is not covered; otherwise
-3 (`[check.budget] exit`) when one has no verdict; 2 on an error.
+Exit status:
+
+- Without a threshold: `0` only when every mutant was killed (or there was no
+  site, which the report says); `1` when one survived or is not covered;
+  otherwise `3` (`[check.budget] exit`) when one has no verdict; `2` on an
+  error.
+- With `--min-score` / `[mutate] min_score` (a percentage in `[0, 100]`): `1`
+  when there are scored mutants and overall `score` (`not_covered` included)
+  is below the threshold; otherwise `3` (`[check.budget] exit`) when any
+  mutant has no verdict (`not_modeled`, `invalid`, `unknown`); otherwise `0`;
+  `2` on an error (including out-of-range or non-finite thresholds).
 
 ## On the corpus twins
 
@@ -420,13 +450,10 @@ since.
   that leave something out exactly from the ones that mean "anything may
   happen" would give 25 of the corpus's 33 `unwrap-transaction`
   not-modeled mutants a verdict ([#164][#164]).
-- **A type check per mutant**, by the project's own `tsc`, for the
-  operators that cannot keep types by construction.
 - **Remaining #165 items:** lowering a transaction's isolation level (once
-  the extractor models a stronger level used by a corpus twin), versioned
-  report format (`mutate: 1`) and score threshold, moving write call names
-  into [the data-access table](data-access-table.md), and skipping unread
-  mutants cheaply under `--entity` ([#165][#165]).
+  the extractor models a stronger level used by a corpus twin) and moving
+  write call names into [the data-access table](data-access-table.md)
+  ([#165][#165]).
 - **Cost.** A mutant reads the whole project again; only the models it
   changed (and that stayed within budget on the original) are checked. A
   file-level cache of the parse is the first thing to add when a real

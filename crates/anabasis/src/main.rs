@@ -101,10 +101,12 @@ enum Command {
     },
     /// Plant one small concurrency bug at a time in the code, check the
     /// project's promises on each mutant with the built-in checker, and report
-    /// the mutants no promise noticed. Exits 0 when every mutant was killed (or
-    /// no mutation site was found), 1 when one survived or is not covered, 2 on
-    /// an error, and otherwise 3 (`[check.budget] exit`) when one has no
-    /// verdict.
+    /// the mutants no promise noticed. Without a threshold (`--min-score` or
+    /// `[mutate] min_score`), exits 0 when every mutant was killed (or no
+    /// mutation site was found), 1 when one survived or is not covered, 2 on an
+    /// error, and otherwise 3 (`[check.budget] exit`) when one has no verdict.
+    /// With a threshold, exits 1 when the overall score is below it, otherwise
+    /// 3 when any mutant has no verdict, otherwise 0.
     Mutate {
         /// Project root: the directory with `prisma/schema.prisma` and `anabasis.toml`.
         project: PathBuf,
@@ -117,6 +119,24 @@ enum Command {
         /// Check only the models of this entity. Repeat it for several.
         #[arg(long, value_name = "NAME")]
         entity: Vec<String>,
+        /// Minimum overall mutation score percentage (0 to 100) to pass.
+        /// Overrides `[mutate] min_score` in `anabasis.toml`.
+        #[arg(long, value_name = "PERCENT", allow_hyphen_values = true)]
+        min_score: Option<f64>,
+        /// Typecheck each mutant with the project's `tsc --noEmit` without
+        /// modifying files on disk: `--typecheck` (or `--typecheck=on`) requires
+        /// `tsc` and `tsconfig.json`, `--typecheck=auto` runs when available and
+        /// skips with a note otherwise, `--typecheck=off` disables it. Overrides
+        /// `[mutate] typecheck` in `anabasis.toml`.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "MODE",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "on"
+        )]
+        typecheck: Option<TypecheckArg>,
     },
 }
 
@@ -133,6 +153,23 @@ impl CheckerArg {
 enum CheckerArg {
     Everystate,
     Tlc,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum TypecheckArg {
+    Off,
+    Auto,
+    On,
+}
+
+impl From<TypecheckArg> for anabasis::mutate::TypecheckMode {
+    fn from(arg: TypecheckArg) -> Self {
+        match arg {
+            TypecheckArg::Off => anabasis::mutate::TypecheckMode::Off,
+            TypecheckArg::Auto => anabasis::mutate::TypecheckMode::Auto,
+            TypecheckArg::On => anabasis::mutate::TypecheckMode::On,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -302,6 +339,8 @@ fn main() -> ExitCode {
             format,
             operator,
             entity,
+            min_score,
+            typecheck,
         } => {
             let mut operators = Vec::with_capacity(operator.len());
             for name in &operator {
@@ -320,9 +359,21 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            let min_score = match min_score {
+                Some(v) => match anabasis::mutate::validate_min_score(v, "--min-score") {
+                    Ok(v) => Some(v),
+                    Err(report) => {
+                        eprintln!("{report:?}");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => None,
+            };
             let options = anabasis::mutate::Options {
                 operators,
                 entities: entity,
+                min_score,
+                typecheck: typecheck.map(Into::into),
             };
             match anabasis::mutate::mutate_project(&project, &options) {
                 Ok(report) => {
