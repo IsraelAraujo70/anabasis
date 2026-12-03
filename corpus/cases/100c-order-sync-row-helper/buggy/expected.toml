@@ -10,6 +10,7 @@ uncovered = []
 
 [promises.terminal-is-final]
 verdict = "violated"
+why = "`shipBatch` validates the fetched rows synchronously and then updates each order by `id` alone; a concurrent cancel commits CANCELLED before the write lands, overwriting CANCELLED -> SHIPPED."
 [[promises.terminal-is-final.at]]
 file = "src/orders/orders.service.ts"
 line = 56
@@ -18,6 +19,7 @@ transitions = ["CANCELLED -> SHIPPED"]
 
 [promises.transition-is-guarded]
 verdict = "violated"
+why = "The batch update's `where` names only `order.id` with no status guard or lock."
 [[promises.transition-is-guarded.at]]
 file = "src/orders/orders.service.ts"
 line = 56
@@ -25,6 +27,7 @@ snippet = "const res = await this.prisma.order.updateMany({"
 
 [promises.no-stale-transition]
 verdict = "violated"
+why = "The PAID check on each fetched row can go stale before `updateMany` lands."
 [[promises.no-stale-transition.at]]
 file = "src/orders/orders.service.ts"
 line = 56

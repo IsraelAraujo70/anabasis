@@ -11,6 +11,7 @@ uncovered = []
 
 [promises.terminal-is-final]
 verdict = "violated"
+why = "`fulfill` reads PAID and writes SHIPPED through a conditional spread by `id` alone; a concurrent cancel lands CANCELLED before the write, overwriting CANCELLED -> SHIPPED."
 [[promises.terminal-is-final.at]]
 file = "src/orders/orders.service.ts"
 line = 34
@@ -19,6 +20,7 @@ transitions = ["CANCELLED -> SHIPPED"]
 
 [promises.transition-is-guarded]
 verdict = "violated"
+why = "The conditional-spread write's `where` names only `id` with no status guard or lock."
 [[promises.transition-is-guarded.at]]
 file = "src/orders/orders.service.ts"
 line = 34
@@ -26,6 +28,7 @@ snippet = "const updated = await this.prisma.order.updateMany({"
 
 [promises.no-stale-transition]
 verdict = "violated"
+why = "The PAID check on the read can go stale before the conditional-spread write lands."
 [[promises.no-stale-transition.at]]
 file = "src/orders/orders.service.ts"
 line = 34
@@ -37,6 +40,7 @@ verdict = "holds"
 
 [promises.follows-transition-table]
 verdict = "violated"
+why = "The stale conditional-spread write makes CANCELLED -> SHIPPED, which `ORDER_PREDECESSORS` forbids."
 [[promises.follows-transition-table.at]]
 file = "src/orders/orders.service.ts"
 line = 34

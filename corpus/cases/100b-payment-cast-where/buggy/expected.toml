@@ -10,6 +10,7 @@ uncovered = []
 
 [promises.terminal-is-final]
 verdict = "violated"
+why = "`capture` reads AUTHORIZED and writes CAPTURED without a status guard; a concurrent void commits VOIDED before the write lands, overwriting VOIDED -> CAPTURED."
 [[promises.terminal-is-final.at]]
 file = "src/payments/payments.service.ts"
 line = 63
@@ -18,6 +19,7 @@ transitions = ["VOIDED -> CAPTURED"]
 
 [promises.transition-is-guarded]
 verdict = "violated"
+why = "The capture write's `where` omits the payment status filter and takes no row lock."
 [[promises.transition-is-guarded.at]]
 file = "src/payments/payments.service.ts"
 line = 63
@@ -25,6 +27,7 @@ snippet = "const captured = await tx.payment.updateMany({"
 
 [promises.no-stale-transition]
 verdict = "violated"
+why = "The AUTHORIZED check on the read can go stale before the capture write lands."
 [[promises.no-stale-transition.at]]
 file = "src/payments/payments.service.ts"
 line = 63
@@ -40,6 +43,7 @@ why = "No transition table is declared."
 
 [user.no-capture-on-frozen-account]
 verdict = "violated"
+why = "The capture write's `where` omits the parent account ACTIVE filter, so a concurrent freeze commits FROZEN before the payment is captured."
 [[user.no-capture-on-frozen-account.at]]
 file = "src/payments/payments.service.ts"
 line = 63
