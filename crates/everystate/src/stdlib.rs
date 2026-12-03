@@ -1582,9 +1582,11 @@ fn overrides() -> Vec<Ov> {
         }
         Ok(acc)
     }));
-    v.push(("SequencesExt", "FoldSeq", 0b1, false, |ev, a| fold_function(ev, &a[0], &a[1], &a[2])));
+    // anabasis: force finite LazyFcn arguments (e.g. recursive sequences) in sequence overrides, as TLC does (#157).
+    v.push(("SequencesExt", "FoldSeq", 0b1, false, |ev, a| fold_function(ev, &a[0], &a[1], &unlazy(ev, &a[2])?)));
     v.push(("SequencesExt", "FoldLeft", 0b1, false, |ev, a| {
-        let s = match &a[2] {
+        let v2 = unlazy(ev, &a[2])?;
+        let s = match &v2 {
             Value::Tuple(t) => t,
             x => return arg_err(2, "FoldLeft", "sequence", x),
         };
@@ -1595,7 +1597,8 @@ fn overrides() -> Vec<Ov> {
         Ok(acc)
     }));
     v.push(("SequencesExt", "FoldRight", 0b1, false, |ev, a| {
-        let s = match &a[1] {
+        let v1 = unlazy(ev, &a[1])?;
+        let s = match &v1 {
             Value::Tuple(t) => t,
             x => return arg_err(1, "FoldRight", "sequence", x),
         };
@@ -1606,7 +1609,8 @@ fn overrides() -> Vec<Ov> {
         Ok(acc)
     }));
     v.push(("SequencesExt", "FoldLeftDomain", 0b1, false, |ev, a| {
-        let s = match &a[2] {
+        let v2 = unlazy(ev, &a[2])?;
+        let s = match &v2 {
             Value::Tuple(t) => t,
             x => return arg_err(2, "FoldLeftDomain", "sequence", x),
         };
@@ -1617,7 +1621,8 @@ fn overrides() -> Vec<Ov> {
         Ok(acc)
     }));
     v.push(("SequencesExt", "FoldRightDomain", 0b1, false, |ev, a| {
-        let s = match &a[1] {
+        let v1 = unlazy(ev, &a[1])?;
+        let s = match &v1 {
             Value::Tuple(t) => t,
             x => return arg_err(1, "FoldRightDomain", "sequence", x),
         };
@@ -1628,46 +1633,67 @@ fn overrides() -> Vec<Ov> {
         Ok(acc)
     }));
     v.push(("SequencesExt", "ToSet", 0, false, |ev, a| mk_set(fcn_values(&unlazy(ev, &a[0])?)?.to_vec())));
-    v.push(("SequencesExt", "Reverse", 0, false, |_, a| Ok(tuple_of(seq(&a[0], "Reverse", 0)?.iter().rev().cloned().collect()))));
-    v.push(("SequencesExt", "Cons", 0, false, |_, a| {
-        let s = seq(&a[1], "Cons", 1)?;
+    v.push(("SequencesExt", "Reverse", 0, false, |ev, a| {
+        let v0 = unlazy(ev, &a[0])?;
+        // anabasis: in TLC, Reverse("") evaluates [i \in 1..0 |-> ...] = <<>> (#157).
+        if matches!(&v0, Value::Str(s) if string(*s).is_empty()) {
+            return Ok(empty_tuple());
+        }
+        Ok(tuple_of(seq(&v0, "Reverse", 0)?.iter().rev().cloned().collect()))
+    }));
+    v.push(("SequencesExt", "Cons", 0, false, |ev, a| {
+        let v1 = unlazy(ev, &a[1])?;
+        let s = seq(&v1, "Cons", 1)?;
         let mut out = Vec::with_capacity(s.len() + 1);
         out.push(a[0].clone());
         out.extend_from_slice(s);
         Ok(Value::Tuple(TupleV::rc(out)))
     }));
-    v.push(("SequencesExt", "Front", 0, false, |_, a| {
-        if let Value::Str(s) = &a[0] {
+    v.push(("SequencesExt", "Front", 0, false, |ev, a| {
+        let v0 = unlazy(ev, &a[0])?;
+        if let Value::Str(s) = &v0 {
             let st = string(*s);
             let mut c: Vec<char> = st.chars().collect();
             c.pop();
             return Ok(mk_str(&c.into_iter().collect::<String>()));
         }
-        let s = seq(&a[0], "Front", 0)?;
+        let s = seq(&v0, "Front", 0)?;
         Ok(tuple_of(if s.is_empty() { vec![] } else { s[..s.len() - 1].to_vec() }))
     }));
     v.push(("SequencesExt", "Last", 0, false, |ev, a| {
-        let s = seq(&a[0], "Last", 0)?;
+        let v0 = unlazy(ev, &a[0])?;
+        let s = seq(&v0, "Last", 0)?;
         match s.last() {
             Some(x) => Ok(x.clone()),
-            None => ev.apply_fcn(&a[0], &Value::Int(0), None),
+            None => ev.apply_fcn(&v0, &Value::Int(0), None),
         }
     }));
-    v.push(("SequencesExt", "IsSuffix", 0, false, |_, a| {
-        let (s, t) = (seq(&a[0], "IsSuffix", 0)?, seq(&a[1], "IsSuffix", 1)?);
+    v.push(("SequencesExt", "IsSuffix", 0, false, |ev, a| {
+        let (v0, v1) = (unlazy(ev, &a[0])?, unlazy(ev, &a[1])?);
+        // anabasis: in TLC, IsSuffix(s, t) == IsPrefix(Reverse(s), Reverse(t)), so "" behaves as <<>> (#157).
+        fn as_slice(v: &Value, pos: usize) -> R<&[Value]> {
+            if matches!(v, Value::Str(s) if string(*s).is_empty()) {
+                Ok(&[])
+            } else {
+                Ok(&seq(v, "IsSuffix", pos)?[..])
+            }
+        }
+        let (s, t) = (as_slice(&v0, 0)?, as_slice(&v1, 1)?);
         if s.len() > t.len() {
             return Ok(Value::Bool(false));
         }
         let o = t.len() - s.len();
-        for i in 0..s.len() {
+        // anabasis: TLC evaluates IsPrefix(Reverse(s), Reverse(t)), comparing backward (#157).
+        for i in (0..s.len()).rev() {
             if !val_eq(&s[i], &t[o + i])? {
                 return Ok(Value::Bool(false));
             }
         }
         Ok(Value::Bool(true))
     }));
-    v.push(("SequencesExt", "Contains", 0, false, |_, a| {
-        let s = match &a[0] {
+    v.push(("SequencesExt", "Contains", 0, false, |ev, a| {
+        let v0 = unlazy(ev, &a[0])?;
+        let s = match &v0 {
             Value::Tuple(t) => t,
             x => return one_arg_err("Contains", "sequence", x),
         };
@@ -1678,11 +1704,12 @@ fn overrides() -> Vec<Ov> {
         }
         Ok(Value::Bool(false))
     }));
-    v.push(("SequencesExt", "IsPrefix", 0, false, |_, a| {
-        if let (Value::Str(x), Value::Str(y)) = (&a[0], &a[1]) {
+    v.push(("SequencesExt", "IsPrefix", 0, false, |ev, a| {
+        let (v0, v1) = (unlazy(ev, &a[0])?, unlazy(ev, &a[1])?);
+        if let (Value::Str(x), Value::Str(y)) = (&v0, &v1) {
             return Ok(Value::Bool(string(*y).starts_with(&*string(*x))));
         }
-        let (s, t) = (seq(&a[0], "IsPrefix", 0)?, seq(&a[1], "IsPrefix", 1)?);
+        let (s, t) = (seq(&v0, "IsPrefix", 0)?, seq(&v1, "IsPrefix", 1)?);
         if s.len() > t.len() {
             return Ok(Value::Bool(false));
         }
@@ -1721,8 +1748,9 @@ fn overrides() -> Vec<Ov> {
         rec(s, &mut used, &mut cur, &mut out);
         mk_set(out)
     }));
-    v.push(("SequencesExt", "RemoveFirst", 0, false, |_, a| {
-        let s = match &a[0] {
+    v.push(("SequencesExt", "RemoveFirst", 0, false, |ev, a| {
+        let v0 = unlazy(ev, &a[0])?;
+        let s = match &v0 {
             Value::Tuple(t) => t,
             x => return arg_err(0, "RemoveFirst", "sequence", x),
         };
@@ -1733,7 +1761,7 @@ fn overrides() -> Vec<Ov> {
                 return Ok(tuple_of(out));
             }
         }
-        Ok(a[0].clone())
+        Ok(v0)
     }));
     v.push(("IOUtils", "IOEnv", 0, false, |ev, _| {
         let vars: Vec<(String, String)> = ev.host.borrow().env();
@@ -1747,14 +1775,45 @@ fn overrides() -> Vec<Ov> {
         Ok(make_record(&names, vars.iter().map(|(_, v)| mk_str(v)).collect()))
     }));
     v.push(("IOUtils", "atoi", 0, false, |_, a| {
+        // anabasis: match java.lang.Integer.parseInt(String), which uses Character.digit(char, 10)
+        // over BMP Unicode Nd decimal digit blocks (#157).
+        const BMP_ND_ZEROS: [u32; 37] = [
+            0x0030, 0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0be6,
+            0x0c66, 0x0ce6, 0x0d66, 0x0de6, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x1090, 0x17e0,
+            0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620,
+            0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10,
+        ];
+        fn java_char_digit10(c: char) -> Option<i64> {
+            let cp = c as u32;
+            let idx = BMP_ND_ZEROS.partition_point(|&z| z <= cp);
+            let z = *BMP_ND_ZEROS.get(idx.checked_sub(1)?)?;
+            (cp < z + 10).then_some((cp - z) as i64)
+        }
         if let Value::Str(s) = &a[0] {
             let st = string(*s);
-            let digits = st.strip_prefix(['+', '-']).unwrap_or(&st);
-            if !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()) {
-                if let Ok(n) = st.trim_start_matches('+').parse::<i64>() {
-                    if (-2147483648..=2147483647).contains(&n) {
-                        return Ok(Value::Int(n));
+            let (neg, digits) = if let Some(rest) = st.strip_prefix('-') {
+                (true, rest)
+            } else if let Some(rest) = st.strip_prefix('+') {
+                (false, rest)
+            } else {
+                (false, &*st)
+            };
+            if !digits.is_empty() {
+                let mut acc: i64 = 0;
+                let mut ok = true;
+                for c in digits.chars() {
+                    let Some(d) = java_char_digit10(c) else {
+                        ok = false;
+                        break;
+                    };
+                    acc = acc * 10 - d;
+                    if acc < i32::MIN as i64 || (!neg && acc < -(i32::MAX as i64)) {
+                        ok = false;
+                        break;
                     }
+                }
+                if ok {
+                    return Ok(Value::Int(if neg { acc } else { -acc }));
                 }
             }
         }

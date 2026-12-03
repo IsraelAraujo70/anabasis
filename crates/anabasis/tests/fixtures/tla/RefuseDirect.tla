@@ -1,7 +1,7 @@
 ---- MODULE RefuseDirect ----
-\* Uses SetToSeq directly, which is overridden natively and not compared with TLC.
+\* Uses ReplaceAllSubSeqs directly, which stays refused (diverges from TLC on sequences).
 EXTENDS Naturals, SequencesExt
 VARIABLE s
-Init == s = SetToSeq({1, 2})
+Init == s = ReplaceAllSubSeqs(<<9>>, <<2, 3>>, <<1, 2, 3, 4>>)
 Next == UNCHANGED s
 ====

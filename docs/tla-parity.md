@@ -1,6 +1,6 @@
 # `anabasis tla` against TLC
 
-`anabasis tla` (#145, #153, #156, #158, #160) runs a hand-written spec on the checker built
+`anabasis tla` (#145, #153, #156, #157, #158, #160) runs a hand-written spec on the checker built
 into anabasis. This page is the evidence that it answers as TLC does: on
 every model below it gives TLC's exit status, the same number of distinct
 states, the same violated invariant and the same counterexample length, and
@@ -112,36 +112,52 @@ it and has no file of that name next to it:
 
 - from the TLAPS library: `TLAPS`, `NaturalsInduction`,
   `WellFoundedInduction`, `FiniteSetTheorems`, `SequenceTheorems`;
-- from CommunityModules: `Functions`, `Folds`, `FiniteSetsExt`,
+- from CommunityModules (15 modules): `Functions`, `Folds`, `FiniteSetsExt`,
   `SequencesExt`, `UndirectedGraphs`, `Bitwise`, `BagsExt`, `Relation`,
-  `FunctionTheorems`.
+  `FunctionTheorems`, `Graphs`, `Combinatorics`, `DyadicRationals`,
+  `VectorClocks`, `SVG`, `IOUtils`.
 
 Most of their operators are plain TLA+, which the checker evaluates as it
-evaluates a spec's own definitions. The checker replaces 48 of them with
-native code, and TLC replaces 36 of those with Java, so for these the text
-of the module is not what runs. A spec may reach such an operator only when
-it is one of the 10 compared with TLC: on these models, and value by value
-in the suite (`community_operators_agree_value_by_value_with_tlc`, 65
-values against TLC 1.8.0 with the library on every run). On 31 edge cases
-run once for #153 (an empty set, a wrong type, an index out of range) both
-sides failed or both gave the same value.
+evaluates a spec's own definitions. Across these 15 embedded modules, the
+checker has 67 native overrides (plus 2 operators in `Combinatorics` and `SVG`
+that TLC overrides with Java code the checker does not implement): 48 native
+overrides are compared with TLC — on the models below, value by value in the
+suite (`community_operators_agree_value_by_value_with_tlc`,
+`lifted_community_operators_agree_value_by_value_with_tlc`,
+`newly_embedded_community_modules_agree_value_by_value_with_tlc`), on failing
+inputs (`lifted_community_operators_and_modules_agree_on_failing_inputs_with_tlc`),
+and on state-space models
+(`lifted_community_operators_and_modules_drive_state_space_as_on_tlc`) against
+TLC 1.8.0 with the library on every run. The other 10 divergent native
+overrides, 2 Java-only overrides (`JAVA_ONLY_LIBRARY_OPS`), and 9
+external-effect `IOUtils` operators (`EXTERNAL_EFFECT_LIBRARY_OPS`) are refused
+by name.
 
-| Module | Compared, runs | Not compared, refused by name |
+| Module | Compared, runs | Refused by name (divergent / Java-only / external effect) |
 |---|---|---|
-| `Functions` | `Range`, `AntiFunction`, `FoldFunctionOnSet` | `IsInjective`, `FoldFunction` |
-| `FiniteSetsExt` | `Max`, `Min` | `FoldSet`, `Quantify`, `SumSet`, `ProductSet`, `kSubset` |
-| `SequencesExt` | `IsPrefix` | `SetToSeq`, `SetToSeqs`, `Contains`, `LongestCommonPrefix`, `FoldSeq`, `FoldLeft`, `FoldRight`, `FoldLeftDomain`, `FoldRightDomain`, `ToSet`, `Reverse`, `Cons`, `Front`, `Last`, `IsSuffix`, `RemoveFirst`, `RemoveFirstMatch`, `SelectInSeq`, `SelectInSubSeq`, `SelectLastInSeq`, `SelectLastInSubSeq`, `Suffixes`, `AllSubSeqs`, `ReplaceFirstSubSeq`, `ReplaceAllSubSeqs` |
-| `UndirectedGraphs` | `ConnectedComponents` | `SimplePath`, `AreConnectedIn` |
-| `Bitwise` | `And`, `Or`, `Xor` (so `&`, `\|`, `^^`) | `Not`, `shiftR` |
+| `Functions` | `Range`, `AntiFunction`, `FoldFunction`, `FoldFunctionOnSet` | `IsInjective` |
+| `FiniteSetsExt` | `FoldSet`, `Quantify`, `SumSet`, `ProductSet`, `Max`, `Min` | `kSubset` |
+| `SequencesExt` | `SetToSeq`, `SetToSeqs`, `Contains`, `FoldSeq`, `FoldLeft`, `FoldRight`, `FoldLeftDomain`, `FoldRightDomain`, `ToSet`, `Reverse`, `Cons`, `Front`, `Last`, `IsPrefix`, `IsSuffix`, `RemoveFirst`, `RemoveFirstMatch`, `SelectInSeq`, `SelectInSubSeq`, `SelectLastInSeq`, `SelectLastInSubSeq`, `Suffixes`, `AllSubSeqs` | `LongestCommonPrefix`, `ReplaceFirstSubSeq`, `ReplaceAllSubSeqs` |
+| `UndirectedGraphs` | `SimplePath`, `AreConnectedIn`, `ConnectedComponents` | |
+| `Bitwise` | `And`, `Or`, `Xor` (so `&`, `\|`, `^^`), `Not`, `shiftR` | |
 | `Folds` | | `MapThenFoldSet` |
-| `BagsExt` | | `FoldBag` |
+| `BagsExt` | | `FoldBag` (so `SumBag`, `ProductBag`) |
+| `Graphs` | `SimplePath`, `AreConnectedIn`, `IsStronglyConnected` | |
+| `Combinatorics` | `choose` | `factorial` (TLC Java override) |
+| `DyadicRationals` | `Reduce` (`LOCAL`) | |
+| `VectorClocks` | (plain `IsCausalOrder` runs) | `CausalOrder` |
+| `SVG` | `NodeOfRingNetwork` (plus plain builders `SVGElem`, `Line`, `Circle`, `Rect`, `Text`, `Image`, `Group`, `Svg`, `SVGDoc`) | `SVGElemToString`, `PointOnLine`, `NodesOfDirectedMultiGraph` (TLC Java override); `SVGSerialize` via `SVGElemToString` and `IOUtils!Serialize` |
+| `IOUtils` | `atoi` (plus plain `zeroPadN`) | `IOEnv`, `IOExec`, `IOEnvExec`, `IOExecTemplate`, `IOEnvExecTemplate`, `IOSerialize`, `IODeserialize`, `Serialize`, `Deserialize` (external effects) |
 
 A plain operator that calls one of these counts as reaching it:
-`IsStronglyConnected` runs (it calls `ConnectedComponents`), `Injection` is
-refused (it calls `IsInjective`). So does naming one through an instance
-(`F!IsInjective`) or in the configuration (`Op <- IsInjective`). A proof,
-and a theorem nothing else names, are not a use: TLC does not evaluate
-them. The list is `LIBRARY` in `crates/anabasis/src/tla.rs`.
+`IsStronglyConnected` runs (and `UndirectedGraphs!IsStronglyConnected` calls
+`ConnectedComponents`), `Injection` is refused (it calls `IsInjective`),
+`SumBag` is refused (it calls `FoldBag`), and `SVGSerialize` is refused (it
+calls `SVGElemToString` and `IOUtils!Serialize`). So does naming one through
+an instance (`F!IsInjective`) or in the configuration (`Op <- FoldBag`). A
+proof, and a theorem nothing else names, are not a use: TLC does not evaluate
+them. The tables are `LIBRARY`, `JAVA_ONLY_LIBRARY_OPS`, and
+`EXTERNAL_EFFECT_LIBRARY_OPS` in `crates/anabasis/src/tla.rs`.
 
 A file next to the spec named like an embedded module is what TLC and the
 checker both load. It is the spec's own module when the module has no
@@ -199,14 +215,15 @@ and TLC without the jar runs the file as written.
 | a module written inside another, and a spec named like a module with code of its own | The checker looks for a module in the spec's directory, then among the ones it embeds, then inside the files it read: a `Functions` written inside the spec lost to the embedded one (12 on the checker, 0 on TLC 1.7.4 and 1.8.0), and so did a `Relation`; a commented-out copy of an inner module was loaded in place of the real one; a spec extending a module written inside itself ran where TLC exits 150. And the checker replaces `Range` of a spec named `Functions.tla` (12, TLC 1.7.4: 0). Found by the cross-review; none of the models here has a module inside another. New refusals. |
 | a file named like a standard module next to the spec | TLC loads `Sequences.tla` from the spec's directory in place of its own, also for its own trace module; the checker uses the one it implements. New refusal. |
 | `ALIAS` that is not a record written in the spec | Compared: an alias written `[field \|-> ...]`, on a violation, a deadlock and a liveness lasso (primed variables included), one whose evaluation fails, and one the spec does not define (TLC 1.8.0 prints `_ALIASEvalError` and goes on, so does the checker): same numbers and same state text. Fields TLC treats specially (`_format`) were not compared, so an alias that could carry one is refused. |
-| the other CommunityModules modules (`SVG`, `IOUtils`, `Json`, `VectorClocks`, `CSV`, `Graphs`, ...) | Not embedded: they write files, read the environment, or have native code not compared. With the refusals off the three animation models (`SVG`, `ALIAS`) and `TLC/TestGraphs.cfg` (`IOUtils`) gave TLC 1.8.0's numbers ([#157](https://github.com/IsraelAraujo70/anabasis/issues/157)). |
+| divergent native overrides in embedded CommunityModules (`BagsExt!FoldBag`, `Functions!IsInjective`, `FiniteSetsExt!kSubset`, `SequencesExt!{LongestCommonPrefix, ReplaceFirstSubSeq, ReplaceAllSubSeqs}`, `Folds!MapThenFoldSet`, `VectorClocks!CausalOrder`, `SVG!{SVGElemToString, PointOnLine}`) | Measured against TLC 1.8.0 + CommunityModules jar (#157): `FoldBag` iterates unnormalized `@@` domains (`(2 :> 1) @@ (1 :> 2)` folds `2` before `1` in TLC); `IsInjective` fails in TLC on incomparable range values (`<< <<1>>, [a \|-> 1] >>`); `kSubset` is lazy in TLC (`CHOOSE x \in kSubset(10, 1..25) : TRUE` succeeds in TLC, fails in the checker); `LongestCommonPrefix({"abcdef", "abc"})` throws `StringIndexOutOfBoundsException` in TLC; `ReplaceFirstSubSeq(42, "z", "ab")` returns `"ab"` in TLC's TLA+ fallback; `ReplaceAllSubSeqs` falls back to exponential `BoundedSeq` in TLC on sequences (exit 10 on length 4); `MapThenFoldSet` has no Java override in TLC so TLA+ call-by-name priming/short-circuiting differs from the checker's eager override; `CausalOrder` depends on Java `HashMap` bucket order for concurrent nodes; `SVGElemToString` iterates unnormalized `@@` child order; `PointOnLine` rejects `@@` / `[k \in {"x", "y"} \|-> 0]` via Java reflection `RecordValue` type checks. |
+| Java-only overrides in embedded CommunityModules (`Combinatorics!factorial`, `SVG!NodesOfDirectedMultiGraph`) | TLC overrides them with Java (`Combinatorics.fact`, `SVG.nodesOfDirectedMultiGraph`) that the checker does not implement (`factorial = factorial` is `TRUE` on TLC, exit 10 on the plain TLA+ definition). |
+| external-effect operators in `IOUtils` (`IOEnv`, `IOExec`, `IOEnvExec`, `IOExecTemplate`, `IOEnvExecTemplate`, `IOSerialize`, `IODeserialize`, `Serialize`, `Deserialize`, and transitively `SVG!SVGSerialize`) | Read or write outside the run (host files, environment variables, or subprocesses); TLC parity cannot be promised for external side effects (#157, decision on [#33](https://github.com/IsraelAraujo70/anabasis/issues/33)). |
+| unembedded CommunityModules with native overrides (`CSV`, `Json`, `Statistics`) | `CSV` is all file I/O (`CSVRead`, `CSVRecords`, `CSVWrite`, `CSVWriteRecord`); `Json` combines file I/O with divergent serializers (`ToJson`/`ToJsonArray` iterate unnormalized `@@` order and `ToJsonObject(<<1, 2>>)` yields `"{\"0\":1,\"1\":2}"` in TLC vs `"[1,2]"` in the checker); `Statistics!ChiSquare` diverges from Apache Commons Math 3.6.1's 15-term Lanczos `Gamma.regularizedGammaP` (`ChiSquare(<<10, 10>>, <<15, 5>>, "0.0253473186774675")` is `TRUE` in TLC vs `FALSE` in the checker). |
 | `CBOR`, `GraphViz`, with or without a file of that name next to the spec | TLC with the CommunityModules jar replaces their operators with Java, by the module's name; the checker has no code for them. With a spec's own `CBOR.tla` defining `ToCBOR(v) == <<99>>`, the checker ran that definition (exit 0) and TLC its Java (exit 12). Found by the cross-review. |
 | `AnySet`, `TransitiveClosure`, `_TLCTrace`, `_JsonTrace`, with or without a file of that name next to the spec | TLC has built-in Java overrides for these modules (`tlc2.module.*`) that the checker does not implement (#160). A root spec named `TransitiveClosure.tla` that does not mention `Warshall` still runs as on TLC (`TransitiveClosure/TransitiveClosure.cfg` below); an unused `TLCExt.tla` or `_TLCTrace.tla` next to a spec is refused because TLC 1.8.0 loads them unconditionally. |
 | `RandomElement`, `Randomization` | TLC's counts change from run to run (`SpanningTree/SpanTreeRandom.cfg`: 32,419, 57,254, 141,460 distinct states on three runs). |
 
-Follow-ups: the operators and modules not compared
-([#157](https://github.com/IsraelAraujo70/anabasis/issues/157)), the lasso
-under a view ([#159](https://github.com/IsraelAraujo70/anabasis/issues/159)).
+Follow-up: the lasso under a view ([#159](https://github.com/IsraelAraujo70/anabasis/issues/159)).
 
 ## Known differences
 
@@ -243,20 +260,20 @@ What the 16 refusals name (a model can name several):
 | TLCGet | 3 |
 | the ALIAS AnimAlias | 3 |
 | the file Folds.tla next to the spec | 3 |
-| the module SVG | 3 |
 | the operator RandomElement | 3 |
+| the operator SVGElemToString of the module SVG | 3 |
+| the operator Serialize of the module IOUtils | 3 |
 | the configuration keyword VIEW with a PROPERTY | 2 |
-| the module IOUtils | 2 |
 | the module Json | 2 |
+| the operator IOEnv of the module IOUtils | 2 |
 | TLCSet | 1 |
 | a module after the end of the first | 1 |
 | the module Common | 1 |
 | the module RandomAccessFile | 1 |
 | the module Randomization | 1 |
 | the module TLCExt | 1 |
-| the module VectorClocks | 1 |
+| the operator CausalOrder of the module VectorClocks | 1 |
 | the operator LongestCommonPrefix of the module SequencesExt | 1 |
-| the operator SetToSeq of the module SequencesExt | 1 |
 
 ## Speed
 
@@ -426,19 +443,19 @@ median of 7 interleaved runs per side, range in brackets.
 
 | Model | Refused for | TLC 1.8.0 with the library, exit |
 |---|---|---:|
-| `DiningPhilosophers/DiningPhilosophers_anim.cfg` | the ALIAS AnimAlias; the module SVG, from the TLA+ CommunityModules | 0 |
+| `DiningPhilosophers/DiningPhilosophers_anim.cfg` | the ALIAS AnimAlias; the operator SVGElemToString of the module SVG (through SVGSerialize); the operator Serialize of the module IOUtils (through SVGSerialize) | 0 |
 | `FiniteMonotonic/MCCRDT.cfg` | TLCGet | 10 |
 | `FiniteMonotonic/MCDistributedReplicatedLog.cfg` | the configuration keyword VIEW with a PROPERTY; the operator LongestCommonPrefix of the module SequencesExt | 13 |
 | `FiniteMonotonic/MCReplicatedLog.cfg` | TLCGet | 10 |
 | `MisraReachability/MCReachabilityTestAllGraphs.cfg` | the operator RandomElement | 0 |
 | `MisraReachability/MCReachabilityTestRandomGraphs.cfg` | the operator RandomElement | 0 |
-| `SlidingPuzzles/SlidingPuzzles_anim.cfg` | the ALIAS AnimAlias; the module SVG, from the TLA+ CommunityModules; the operator SetToSeq of the module SequencesExt | 12 |
+| `SlidingPuzzles/SlidingPuzzles_anim.cfg` | the ALIAS AnimAlias; the operator SVGElemToString of the module SVG (through SVGSerialize); the operator Serialize of the module IOUtils (through SVGSerialize) | 12 |
 | `SpanningTree/SpanTreeRandom.cfg` | the operator RandomElement | 0 |
 | `SpanningTree/SpanTreeTest4Nodes.cfg` | the module Randomization | 0 |
-| `TLC/TestGraphs.cfg` | the module IOUtils, from the TLA+ CommunityModules | 0 |
+| `TLC/TestGraphs.cfg` | the operator IOEnv of the module IOUtils | 0 |
 | `braf/BufferedRandomAccessFile.cfg` | a module after the end of the first; the module Common; the module RandomAccessFile | 0 |
 | `ewd840/EWD840_json.cfg` | the module Json, from the TLA+ CommunityModules; the module TLCExt; TLCSet | 0 |
 | `ewd998/EWD998ChanID.cfg` | the configuration keyword VIEW with a PROPERTY; the file Folds.tla next to the spec | 0 |
-| `ewd998/EWD998ChanTrace.cfg` | the file Folds.tla next to the spec; the module IOUtils, from the TLA+ CommunityModules; the module Json, from the TLA+ CommunityModules; the module VectorClocks, from the TLA+ CommunityModules; TLCGet | 10 |
+| `ewd998/EWD998ChanTrace.cfg` | the file Folds.tla next to the spec; the module Json, from the TLA+ CommunityModules; the operator CausalOrder of the module VectorClocks; the operator IOEnv of the module IOUtils; TLCGet | 10 |
 | `ewd998/EWD998PCal.cfg` | the file Folds.tla next to the spec | 0 |
-| `tower_of_hanoi/Hanoi_anim.cfg` | the ALIAS AnimAlias; the module SVG, from the TLA+ CommunityModules | 12 |
+| `tower_of_hanoi/Hanoi_anim.cfg` | the ALIAS AnimAlias; the operator SVGElemToString of the module SVG (through SVGSerialize); the operator Serialize of the module IOUtils (through SVGSerialize) | 12 |

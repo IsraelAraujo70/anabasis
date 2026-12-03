@@ -20,4 +20,10 @@ pub static BUNDLED: &[(&str, &str)] = &[
     ("BagsExt", include_str!("../lib/BagsExt.tla")),
     ("Relation", include_str!("../lib/Relation.tla")),
     ("FunctionTheorems", include_str!("../lib/FunctionTheorems.tla")),
+    ("Graphs", include_str!("../lib/Graphs.tla")),
+    ("Combinatorics", include_str!("../lib/Combinatorics.tla")),
+    ("DyadicRationals", include_str!("../lib/DyadicRationals.tla")),
+    ("VectorClocks", include_str!("../lib/VectorClocks.tla")),
+    ("SVG", include_str!("../lib/SVG.tla")),
+    ("IOUtils", include_str!("../lib/IOUtils.tla")),
 ];

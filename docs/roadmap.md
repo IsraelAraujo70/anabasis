@@ -101,6 +101,28 @@ same answers as TLC and a faster CI.
   worker, and refuses mutable registers in `Init`/`Next`/`VIEW`/`PROPERTY`/
   `ALIAS`, under `-workers > 1` / `auto`, or inside `SYMMETRY`/`CONSTANT`
   substitutions ([tla-parity.md](tla-parity.md)).
+- [#157][#157]: run more of the TLA+ CommunityModules with exact TLC 1.8.0 +
+  CommunityModules jar parity. Done in the PR that closes it: compared all 38
+  previously uncompared native operators across the 9 embedded modules
+  (lifting 31 into `LIBRARY` and keeping 7 divergent ones refused by name:
+  `BagsExt!FoldBag`, `Functions!IsInjective`, `FiniteSetsExt!kSubset`,
+  `SequencesExt!{LongestCommonPrefix, ReplaceFirstSubSeq, ReplaceAllSubSeqs}`,
+  `Folds!MapThenFoldSet`), embedded 6 of the 9 previously unembedded modules
+  byte-for-byte from `CommunityModules-deps-202612012002.jar` (`Graphs`,
+  `Combinatorics`, `DyadicRationals`, `VectorClocks`, `SVG`, `IOUtils`; 48
+  compared native operators total), added `JAVA_ONLY_LIBRARY_OPS`
+  (`Combinatorics!factorial`, `SVG!NodesOfDirectedMultiGraph`) and
+  `EXTERNAL_EFFECT_LIBRARY_OPS` (all 9 `IOUtils` file/env/process operators),
+  and kept `CSV`, `Json`, and `Statistics` unembedded in `NATIVE_COMMUNITY`
+  (decision recorded on [#33][#33] and in `docs/plan.md`). Fixed localized
+  `everystate` divergences (`LazyFcn` forcing, `Graphs`/`UndirectedGraphs`
+  `bsearch`-indexed nodes and short-circuiting, `SequencesExt!Reverse`/
+  `IsSuffix`, `DyadicRationals!Reduce` `gcd == 2^31`, `Combinatorics!choose`
+  early overflow exit, `IOUtils!atoi` BMP `Nd` digits) and user-operator
+  shadowing of `is_std_non_priming_op` in `tla.rs`; 133/149 `tlaplus/Examples`
+  agree (16 refused with narrower per-operator diagnostics, 0 differ) on TLC
+  1.8.0+lib and 101/101 agree on TLC 1.7.4-runnable models
+  ([tla-parity.md](tla-parity.md)).
 - [#141][#141]: `watch` leaked each parsed model; a long-running process
   must not. In review: a checker run frees what it allocates when it ends
   (an arena per run in `crates/everystate`, opened where `check`, `watch`

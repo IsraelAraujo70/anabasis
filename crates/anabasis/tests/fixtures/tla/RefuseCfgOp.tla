@@ -1,8 +1,8 @@
 ---- MODULE RefuseCfgOp ----
-\* Substitutes uncompared native IsInjective for a constant in the configuration.
-EXTENDS Naturals, Functions
-CONSTANT Check(_)
-VARIABLE b
-Init == b = Check(<<1, 2>>)
-Next == UNCHANGED b
+\* Substitutes refused native FoldBag for a constant in the configuration.
+EXTENDS Naturals, Bags, BagsExt
+CONSTANT Fold(_, _, _)
+VARIABLE n
+Init == n = Fold(+, 0, SetToBag({1, 2}))
+Next == UNCHANGED n
 ====

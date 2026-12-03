@@ -7,6 +7,54 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### `anabasis tla`: TLA+ CommunityModules parity (#157)
+
+**Added**
+
+- Lifted 31 of the 38 previously uncompared native operators across the 9
+  embedded CommunityModules into `LIBRARY` (`Functions!FoldFunction`,
+  `FiniteSetsExt!{FoldSet, Quantify, SumSet, ProductSet}`, 22 `SequencesExt`
+  operators, `UndirectedGraphs!{SimplePath, AreConnectedIn}`, and
+  `Bitwise!{Not, shiftR}`), verified value-by-value, on failing inputs, and
+  in state-space models against pinned TLC 1.8.0 + CommunityModules jar
+  (`202612012002`).
+- Embedded 6 additional CommunityModules byte-for-byte into
+  `crates/everystate/lib/` (`Graphs`, `Combinatorics`, `DyadicRationals`,
+  `VectorClocks`, `SVG`, `IOUtils`) and lifted their verified pure subsets
+  (`Graphs!{SimplePath, AreConnectedIn, IsStronglyConnected}` + plain ops,
+  `Combinatorics!choose`, `DyadicRationals` + `LOCAL Reduce`,
+  `VectorClocks!IsCausalOrder`, `SVG` builders + `NodeOfRingNetwork`, and
+  `IOUtils!{atoi, zeroPadN}` — 48 compared native operators across 15
+  embedded CommunityModules total).
+- Added explicit per-operator refusal tables `JAVA_ONLY_LIBRARY_OPS`
+  (`Combinatorics!factorial`, `SVG!NodesOfDirectedMultiGraph`) and
+  `EXTERNAL_EFFECT_LIBRARY_OPS` (all 9 `IOUtils` file/env/process operators,
+  refused directly and transitively through `SVG!SVGSerialize`), while keeping
+  divergent operators (`BagsExt!FoldBag`, `Functions!IsInjective`,
+  `FiniteSetsExt!kSubset`, `SequencesExt!{LongestCommonPrefix,
+  ReplaceFirstSubSeq, ReplaceAllSubSeqs}`, `Folds!MapThenFoldSet`,
+  `VectorClocks!CausalOrder`, `SVG!{SVGElemToString, PointOnLine}`) and
+  unembedded modules (`CSV`, `Json`, `Statistics`) refused by name.
+
+**Fixed**
+
+- Localized `everystate` parity fixes in `crates/everystate/src/{stdlib.rs,
+  community.rs}`: forcing finite `Value::LazyFcn` arguments in lifted
+  sequence/graph/rational overrides; indexing `Graphs`/`UndirectedGraphs`
+  nodes by `bsearch` position (instead of non-canonical `fmt(v)`) with
+  short-circuiting matching TLC; empty-string handling in `SequencesExt!Reverse`
+  and `IsSuffix` plus backward element comparison in `IsSuffix`; `gcd == 2^31`
+  overflow error in `DyadicRationals!Reduce`; early overflow exit inside
+  `Combinatorics!choose`; and BMP Unicode `Nd` decimal digit parsing in
+  `IOUtils!atoi` matching Java `Integer.parseInt`.
+- Fixed `crates/anabasis/src/tla.rs` call-graph collection so user-defined
+  priming operators sharing a library/standard name (e.g. `Reduce(a) == a'`)
+  still propagate `may_prime` to `TLCGet("level")`.
+
+**Formats**
+
+- No IR (v17), check report (v10), mutate report (v1), SARIF, or baseline format version changed.
+
 ### Precision on common write shapes: conditional spreads, casts in `where`, and sync row helpers (#100)
 
 **Added**
