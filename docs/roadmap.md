@@ -129,9 +129,10 @@ its own model checker.
   its statement, fixing a false pass on an `update` taken as a row lock outside
   a transaction ([#162][#162]) and a checker error (`Unknown operator: Free`)
   when the model has no transactions ([#163][#163]).
-- In flight: a slice of call resolution through dependency injection and
-  function values (from [#66][#66], which sits in the Spec creator
-  milestone).
+- Call resolution through dependency injection, function values, and callback
+  arguments ([#66][#66], sitting in the Spec creator milestone): function values
+  merged in PR [#152][#152] and NestJS DI providers + callbacks done in the PR
+  that closes [#66][#66].
 - Empty-check message ([#50][#50]), done in the PR that closes it: when a
   check report has no entity and no promise (and no slices skipped by
   `--changed` or `--entity`), the text report prints one line explaining that
@@ -230,21 +231,33 @@ the follow-ups of shipped work.
   peak RSS drops from 246 to 155 MB at `K = 430` and from 464 to 280 MB at
   `K = 860`. Corpus parity holds on `everystate` and TLC.
 
-Calls resolved through dependency injection and function values
-([#66][#66]):
+Calls resolved through dependency injection, function values, and callbacks
+([#66][#66]), done in the PR that closes it:
 
-- *Function values (in review).* A callee the code picks at run time among
-  values it names (a ternary, `??` and `||` fallbacks, a factory that
-  returns one of several implementations, a constant map of strategy
-  objects looked up by a key) runs every target as an alternative ("A or
-  B"); a choice that may be anything else (request data, a map filled at
-  run time, a package's function, more than 8 targets) stays `havoc` and
-  `uncovered`. Corpus cases 44-payment-strategy-map and
-  126-payout-rail-choice; the check report counts call sites by targets
-  (`calls`, check report v8).
-- *Next:* NestJS custom tokens and the module graph (corpus case
-  43-order-di-tokens) and callbacks passed as arguments (case
-  45-job-callback).
+- *Function values (merged, PR [#152][#152]).* A callee the code picks at run
+  time among values it names (a ternary, `??` and `||` fallbacks, a factory
+  that returns one of several implementations, a constant map of strategy
+  objects looked up by a key) runs every target as an alternative ("A or B");
+  a choice that may be anything else (request data, a map filled at run time,
+  a package's function, more than 8 targets) stays `havoc` and `uncovered`.
+  Corpus cases `44-payment-strategy-map` and `126-payout-rail-choice`; the
+  check report counts call sites by targets (`calls`, check report v8).
+- *NestJS DI providers and callbacks (done in the PR that closes [#66][#66]).*
+  Module-graph resolution covers `@Module({ providers, imports, exports })`
+  (including re-exported modules, single-token re-exports, and `@Global()`),
+  `useClass`, `useExisting` (scoped to the declaring module), safe `useValue`
+  instances, and pure `useFactory` expressions (constructing safe instances,
+  returning closures, or branching over injected providers), with custom
+  tokens (`@Inject(TOKEN)` for strings, symbols, constants, and abstract
+  classes) under the explicit `MAX_CALLEES = 8` budget. Callbacks passed as
+  arguments preserve captured lexical environments (`Func::env`), `fn.bind`
+  receivers across `.call`/`.apply`, closed options objects with safe methods,
+  and known tuple spreads. Corpus cases `43-order-di-tokens` and
+  `45-job-callback` match on everystate, TLC, and Postgres 18 with zero false
+  alarms. Dynamic/incomplete module graphs, `useValue` object-literal
+  singletons, overloaded/non-trivial constructors, late-bound or escaping
+  callbacks, mutated containers, spread-tail `.call`/`.apply`, and choices
+  over 8 targets stay `havoc` + `uncovered`.
 
 The [Later][m5] milestone holds what needs its own plan first: refinement
 against a small spec of intent ([#25][#25]), MySQL semantics ([#31][#31]),
@@ -443,6 +456,7 @@ request.
 [#146]: https://github.com/IsraelAraujo70/anabasis/issues/146
 [#147]: https://github.com/IsraelAraujo70/anabasis/issues/147
 [#150]: https://github.com/IsraelAraujo70/anabasis/issues/150
+[#152]: https://github.com/IsraelAraujo70/anabasis/pull/152
 [#162]: https://github.com/IsraelAraujo70/anabasis/issues/162
 [#163]: https://github.com/IsraelAraujo70/anabasis/issues/163
 [#164]: https://github.com/IsraelAraujo70/anabasis/issues/164

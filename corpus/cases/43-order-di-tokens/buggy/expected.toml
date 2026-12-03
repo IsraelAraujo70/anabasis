@@ -1,0 +1,46 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+#
+# `OrdersService` receives `OrderStore` through a `Symbol` token backed by
+# `useExisting` + `useFactory` in a re-exported module, and `OrderFulfillment`
+# as an abstract class bound via `useClass`. `PrismaOrderFulfillment.ship`
+# reads through the injected store, checks PAID, then updates by id alone.
+# Before #66 both injected calls were havoc on both twins.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+A cancel commits between the ship's read through `ORDER_STORE` and the fulfillment's write: a cancelled order is shipped."""
+[[promises.terminal-is-final.at]]
+file = "src/orders/prisma-order.fulfillment.ts"
+line = 20
+snippet = "await this.prisma.order.update({"
+transitions = ["CANCELLED -> SHIPPED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "The write's `where` names only the id, and no lock guards the read it depends on."
+[[promises.transition-is-guarded.at]]
+file = "src/orders/prisma-order.fulfillment.ts"
+line = 20
+snippet = "await this.prisma.order.update({"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = "The status the caller tested can change before the write lands."
+[[promises.no-stale-transition.at]]
+file = "src/orders/prisma-order.fulfillment.ts"
+line = 20
+snippet = "await this.prisma.order.update({"
+transitions = ["CANCELLED -> SHIPPED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

@@ -7,18 +7,43 @@
 //! `Unresolved` (anything may happen where a call through it reaches the
 //! database).
 
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use oxc_ast::AstKind;
-use oxc_ast::ast::{Decorator, Expression, TSType, TSTypeAnnotation, TSTypeName};
+use oxc_ast::ast::{
+    Argument, ArrowFunctionBody, ClassElement, Decorator, Expression, MethodDefinitionKind,
+    Statement, TSType, TSTypeAnnotation, TSTypeName, VariableDeclarationKind,
+};
+use oxc_semantic::SymbolId;
 
 use super::Extractor;
-use super::interp::strip_parens;
-use super::value::{ClassRef, Handle, Instance, Value};
-use crate::adapter::{
-    Injection, Module, ModuleGraph, Provide, ProvideDecl, ProviderDecl, Providers, Token,
-};
+use super::escape::reads_this_or_arguments;
+use super::interp::{MAX_CALLEES, constructor, strip_parens};
+use super::value::{ClassRef, Func, FuncKind, Handle, Instance, Value};
+use crate::adapter::{Injection, Module, ModuleGraph, Provide, ProvideDecl, ProviderDecl, Token};
 use crate::project::FileId;
+
+/// Maximum alias / factory-inject resolution depth before falling back to havoc.
+const MAX_DI_DEPTH: u32 = 16;
+
+/// Outcome of resolving a DI token in the module graph.
+enum Provided<'a> {
+    /// Resolved to 1..=MAX_CALLEES sound values.
+    Resolved(Value<'a>),
+    /// The graph cannot answer (incomplete, built, homeless, or token absent):
+    /// fall back to declared type unless a custom `@Inject(TOKEN)` overrides it.
+    Fallback,
+    /// The graph bound the token, but it exceeded the budget, cycled, or
+    /// yielded an opaque/external value: non-primitive types become havoc.
+    Opaque(Vec<Value<'a>>),
+}
+
+enum LookupResult<'a> {
+    Set(Vec<(usize, Provide<'a>)>),
+    Empty,
+    Unknown,
+}
 
 impl<'p, 'a> Extractor<'p, 'a> {
     /// The value the container injects into a parameter or field of the
@@ -74,22 +99,64 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // A decorator the adapter cannot see (the project's own, or one
         // imported through a project file) may name another token.
         let unread = decs.len() < decorators.len();
-        let token = match self.framework.injection_token(&decs) {
+        let injection = self.framework.injection_token(&decs);
+        let explicit_named = matches!(injection, Some(Injection::Named(_)));
+        let token = match injection {
             Some(Injection::Named(e)) => self.token_of(file, e),
             Some(Injection::ByType) => ty.and_then(|ty| self.type_token(file, ty)),
             Some(Injection::Unknown) => None,
             None if field || unread => None,
             None => ty.and_then(|ty| self.type_token(file, ty)),
         };
-        if let Some(token) = token
-            && let Some(v) = self.provided(&token, &class_token(into))
-        {
-            return v;
+        let same_as_type = token.is_some() && ty.and_then(|t| self.type_token(file, t)) == token;
+        if let Some(token) = token {
+            match self.provided(&token, &class_token(into)) {
+                Provided::Resolved(v) => return v,
+                Provided::Opaque(alts) => return self.opaque_injection(file, ty, alts),
+                Provided::Fallback => {
+                    if explicit_named && !same_as_type {
+                        return self.opaque_injection(file, ty, Vec::new());
+                    }
+                }
+            }
+        } else if explicit_named {
+            return self.opaque_injection(file, ty, Vec::new());
         }
         match ty {
             Some(ty) => self.value_of_type(file, ty),
             None => Value::Unknown,
         }
+    }
+
+    /// Sound fallback when an explicit custom token or an opaque/over-budget
+    /// binding cannot be resolved precisely: primitives stay `Unknown`, and
+    /// everything else (interfaces, abstract classes, concrete classes, and
+    /// function types) becomes `Reaching` so calls become havoc + `uncovered`
+    /// instead of a false pass (even if a no-op class implements an interface).
+    fn opaque_injection(
+        &mut self,
+        file: FileId,
+        ty: Option<&'a TSTypeAnnotation<'a>>,
+        mut alts: Vec<Value<'a>>,
+    ) -> Value<'a> {
+        let type_val = ty.map(|t| self.value_of_type(file, t));
+        if alts.iter().any(|a| self.value_reaches_db(a)) {
+            if let Some(tv) = type_val
+                && self.value_reaches_db(&tv)
+            {
+                alts.push(tv);
+            }
+            return Value::Reaching(Rc::new(alts));
+        }
+        if ty.is_some_and(|t| is_primitive_ts_type(&t.type_annotation)) {
+            return Value::Unknown;
+        }
+        if let Some(tv) = type_val
+            && self.value_reaches_db(&tv)
+        {
+            alts.push(tv);
+        }
+        Value::Reaching(Rc::new(alts))
     }
 
     /// Whether a class from `into` up to `declaring` (not included) has a
@@ -108,48 +175,954 @@ impl<'p, 'a> Extractor<'p, 'a> {
         false
     }
 
-    /// What the container injects for `token` into `into`, when the adapter
-    /// says and every provider is one the extractor can build.
-    fn provided(&mut self, token: &Token, into: &Token) -> Option<Value<'a>> {
+    /// What the container injects for `token` into `into`, following `useClass`,
+    /// `useExisting` (scoped to its declaring module), pure `useValue`, and
+    /// pure `useFactory` with explicit budget [`MAX_CALLEES`].
+    fn provided(&mut self, token: &Token, into: &Token) -> Provided<'a> {
         let graph = self.module_graph();
-        let Providers::Set(provides) = self.framework.providers(&graph, token, Some(into)) else {
-            return None;
+        let LookupResult::Set(provides) = resolve_for_into(&graph, token, into) else {
+            return Provided::Fallback;
         };
+        let mut seen = BTreeSet::new();
         let mut values: Vec<Value<'a>> = Vec::new();
-        for provide in provides {
-            let v = match provide {
-                Provide::Class { file, symbol } => {
-                    let class = self.class_of(file, symbol)?;
-                    if class.class.r#abstract {
-                        return None;
-                    }
-                    if self.extends_client(class) {
-                        Value::Db(Handle::Client)
-                    } else {
-                        Value::Instance(Rc::new(Instance {
-                            class,
-                            fields: None,
-                            container: true,
-                        }))
+        for (module_idx, provide) in provides {
+            match self.materialize_provide(&graph, module_idx, &provide, &mut seen, 0) {
+                Ok(more) => {
+                    for v in more {
+                        if !values.iter().any(|x| x.same(&v)) {
+                            values.push(v);
+                        }
                     }
                 }
-                // An alias resolves in the module that declares it, which
-                // the lookup into `into` does not know; values and
-                // factories are code the container runs at boot.
-                Provide::Existing(_)
-                | Provide::Value { .. }
-                | Provide::Factory { .. }
-                | Provide::Unknown => return None,
-            };
-            if !values.iter().any(|x| x.same(&v)) {
-                values.push(v);
+                Err(partial) => {
+                    values.extend(partial);
+                    return Provided::Opaque(values);
+                }
             }
         }
-        match values.len() {
-            0 => None,
-            1 => values.pop(),
-            _ => Some(Value::OneOf(Rc::new(values))),
+        if values.is_empty() || values.len() > MAX_CALLEES {
+            return Provided::Opaque(values);
         }
+        if values.len() == 1 {
+            return Provided::Resolved(values.pop().unwrap_or(Value::Unknown));
+        }
+        // Multiple alternatives: keep `OneOf` only when every candidate is a
+        // sound runtime target matching `callee_set` (excluding `Db`, which
+        // `callee_set` rejects so `@Optional()` never loses it).
+        let valid_alt = |v: &Value<'a>| {
+            matches!(
+                v,
+                Value::Instance(_)
+                    | Value::Class(_)
+                    | Value::Func(_)
+                    | Value::Undefined
+                    | Value::Null
+            )
+        };
+        if values.iter().all(valid_alt) {
+            Provided::Resolved(Value::OneOf(Rc::new(values)))
+        } else {
+            Provided::Opaque(values)
+        }
+    }
+
+    fn materialize_provide(
+        &mut self,
+        graph: &ModuleGraph<'a>,
+        module_idx: usize,
+        provide: &Provide<'a>,
+        seen: &mut BTreeSet<(usize, Token)>,
+        depth: u32,
+    ) -> Result<Vec<Value<'a>>, Vec<Value<'a>>> {
+        if depth > MAX_DI_DEPTH {
+            return Err(Vec::new());
+        }
+        match provide {
+            Provide::Class { file, symbol } => {
+                let Some(class) = self.class_of(*file, *symbol) else {
+                    return Err(Vec::new());
+                };
+                if class.class.r#abstract {
+                    return Err(Vec::new());
+                }
+                if self.extends_client(class) {
+                    Ok(vec![Value::Db(Handle::Client)])
+                } else {
+                    Ok(vec![Value::Instance(Rc::new(Instance {
+                        class,
+                        fields: None,
+                        container: true,
+                    }))])
+                }
+            }
+            Provide::Existing(target) => {
+                let key = (module_idx, target.clone());
+                if !seen.insert(key.clone()) {
+                    return Err(Vec::new());
+                }
+                let res =
+                    self.materialize_token_in_module(graph, module_idx, target, seen, depth + 1);
+                seen.remove(&key);
+                res
+            }
+            Provide::Value { file, value } => {
+                let mut vals = Vec::new();
+                self.eval_factory_expr(*file, value, &HashMap::new(), &mut vals, 0)?;
+                let mut distinct: Vec<Value<'a>> = Vec::new();
+                for v in vals {
+                    if !self.is_sound_di_value(&v, 0) {
+                        return Err(vec![v]);
+                    }
+                    if !distinct.iter().any(|x| x.same(&v)) {
+                        distinct.push(v);
+                    }
+                }
+                if distinct.is_empty() || distinct.len() > MAX_CALLEES {
+                    Err(distinct)
+                } else {
+                    Ok(distinct)
+                }
+            }
+            Provide::Factory {
+                file,
+                factory,
+                inject,
+            } => self.materialize_factory(graph, module_idx, *file, factory, inject, seen, depth),
+            Provide::Unknown => Err(Vec::new()),
+        }
+    }
+
+    fn materialize_token_in_module(
+        &mut self,
+        graph: &ModuleGraph<'a>,
+        module_idx: usize,
+        token: &Token,
+        seen: &mut BTreeSet<(usize, Token)>,
+        depth: u32,
+    ) -> Result<Vec<Value<'a>>, Vec<Value<'a>>> {
+        if depth > MAX_DI_DEPTH {
+            return Err(Vec::new());
+        }
+        let LookupResult::Set(provides) = lookup_in_module(graph, module_idx, token) else {
+            return Err(Vec::new());
+        };
+        let mut out = Vec::new();
+        for (decl_idx, provide) in provides {
+            match self.materialize_provide(graph, decl_idx, &provide, seen, depth + 1) {
+                Ok(more) => {
+                    for v in more {
+                        if !out.iter().any(|x: &Value<'a>| x.same(&v)) {
+                            out.push(v);
+                        }
+                    }
+                    if out.len() > MAX_CALLEES {
+                        return Err(out);
+                    }
+                }
+                Err(partial) => {
+                    out.extend(partial);
+                    return Err(out);
+                }
+            }
+        }
+        if out.is_empty() {
+            Err(Vec::new())
+        } else {
+            Ok(out)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_factory(
+        &mut self,
+        graph: &ModuleGraph<'a>,
+        module_idx: usize,
+        file: FileId,
+        factory: &'a Expression<'a>,
+        inject: &[Token],
+        seen: &mut BTreeSet<(usize, Token)>,
+        depth: u32,
+    ) -> Result<Vec<Value<'a>>, Vec<Value<'a>>> {
+        // Resolve every injected dependency in the declaring module first.
+        let mut injected_args = Vec::with_capacity(inject.len());
+        for tok in inject {
+            let key = (module_idx, tok.clone());
+            if !seen.insert(key.clone()) {
+                return Err(Vec::new());
+            }
+            let vals = self.materialize_token_in_module(graph, module_idx, tok, seen, depth + 1);
+            seen.remove(&key);
+            let mut vals = vals?;
+            if vals.len() == 1 {
+                injected_args.push(vals.pop().unwrap_or(Value::Unknown));
+            } else {
+                let valid = vals.iter().all(|v| {
+                    matches!(
+                        v,
+                        Value::Db(_)
+                            | Value::Instance(_)
+                            | Value::Class(_)
+                            | Value::Func(_)
+                            | Value::Undefined
+                            | Value::Null
+                    )
+                });
+                if !valid || vals.len() > MAX_CALLEES {
+                    return Err(vals);
+                }
+                injected_args.push(Value::OneOf(Rc::new(vals)));
+            }
+        }
+        let (params, arrow_expr, body_stmts) = match strip_parens(factory) {
+            Expression::ArrowFunctionExpression(a) => match &a.body {
+                ArrowFunctionBody::FunctionBody(b) => {
+                    (&a.params, None, Some(b.statements.as_slice()))
+                }
+                other => (&a.params, other.as_expression(), None),
+            },
+            Expression::FunctionExpression(f) => {
+                let Some(b) = &f.body else {
+                    return Err(Vec::new());
+                };
+                (&f.params, None, Some(b.statements.as_slice()))
+            }
+            _ => return Err(Vec::new()),
+        };
+        if params.rest.is_some() {
+            return Err(Vec::new());
+        }
+        let mut locals: HashMap<SymbolId, Value<'a>> = HashMap::new();
+        for (i, param) in params.items.iter().enumerate() {
+            if param.initializer.is_some() {
+                return Err(Vec::new());
+            }
+            let Some(id) = param.pattern.get_binding_identifier() else {
+                return Err(Vec::new());
+            };
+            let Some(sym) = id.symbol_id.get() else {
+                return Err(Vec::new());
+            };
+            if self.is_mutated(file, sym) {
+                return Err(Vec::new());
+            }
+            let v = injected_args.get(i).cloned().unwrap_or(Value::Undefined);
+            locals.insert(sym, v);
+        }
+        let mut results = Vec::new();
+        if let Some(expr) = arrow_expr {
+            self.eval_factory_expr(file, expr, &locals, &mut results, 0)?;
+        } else if let Some(stmts) = body_stmts {
+            let mut local_env = locals;
+            let falls_through =
+                self.eval_factory_stmts(file, stmts, &mut local_env, &mut results, 0)?;
+            if falls_through {
+                results.push(Value::Undefined);
+            }
+        }
+        let mut distinct: Vec<Value<'a>> = Vec::new();
+        for v in results {
+            match v {
+                Value::OneOf(alts) => {
+                    for a in alts.iter() {
+                        if !distinct.iter().any(|x| x.same(a)) {
+                            distinct.push(a.clone());
+                        }
+                    }
+                }
+                v => {
+                    if !distinct.iter().any(|x| x.same(&v)) {
+                        distinct.push(v);
+                    }
+                }
+            }
+        }
+        if distinct.is_empty() || distinct.len() > MAX_CALLEES {
+            return Err(distinct);
+        }
+        for v in &distinct {
+            if !self.is_sound_di_value(v, 0) {
+                return Err(distinct);
+            }
+        }
+        Ok(distinct)
+    }
+
+    /// Evaluates a pure `useFactory` statement list; returns `Ok(true)` if
+    /// execution can fall off the end without returning or throwing.
+    fn eval_factory_stmts(
+        &mut self,
+        file: FileId,
+        stmts: &'a [Statement<'a>],
+        locals: &mut HashMap<SymbolId, Value<'a>>,
+        out: &mut Vec<Value<'a>>,
+        depth: u32,
+    ) -> Result<bool, Vec<Value<'a>>> {
+        if depth > 16 {
+            return Err(Vec::new());
+        }
+        for stmt in stmts {
+            match stmt {
+                Statement::ReturnStatement(r) => {
+                    match &r.argument {
+                        Some(e) => self.eval_factory_expr(file, e, locals, out, depth + 1)?,
+                        None => out.push(Value::Undefined),
+                    }
+                    return Ok(false);
+                }
+                Statement::ThrowStatement(t) => {
+                    if !is_pure_factory_test(&t.argument) {
+                        return Err(Vec::new());
+                    }
+                    return Ok(false);
+                }
+                Statement::EmptyStatement(_) => {}
+                Statement::BlockStatement(b) => {
+                    let mut inner = locals.clone();
+                    if !self.eval_factory_stmts(file, &b.body, &mut inner, out, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+                Statement::VariableDeclaration(v) if v.kind == VariableDeclarationKind::Const => {
+                    for d in &v.declarations {
+                        let Some(id) = d.id.get_binding_identifier() else {
+                            return Err(Vec::new());
+                        };
+                        let Some(sym) = id.symbol_id.get() else {
+                            return Err(Vec::new());
+                        };
+                        if self.is_mutated(file, sym) {
+                            return Err(Vec::new());
+                        }
+                        let Some(init) = &d.init else {
+                            return Err(Vec::new());
+                        };
+                        let mut vals = Vec::new();
+                        self.eval_factory_expr(file, init, locals, &mut vals, depth + 1)?;
+                        let v = pack_factory_values(vals)?;
+                        locals.insert(sym, v);
+                    }
+                }
+                Statement::IfStatement(s) => {
+                    if !is_pure_factory_test(&s.test) {
+                        return Err(Vec::new());
+                    }
+                    let mut then_locals = locals.clone();
+                    let then_falls = self.eval_factory_stmts(
+                        file,
+                        std::slice::from_ref(&s.consequent),
+                        &mut then_locals,
+                        out,
+                        depth + 1,
+                    )?;
+                    let else_falls = match &s.alternate {
+                        Some(alt) => {
+                            let mut else_locals = locals.clone();
+                            self.eval_factory_stmts(
+                                file,
+                                std::slice::from_ref(alt),
+                                &mut else_locals,
+                                out,
+                                depth + 1,
+                            )?
+                        }
+                        None => true,
+                    };
+                    if !then_falls && !else_falls {
+                        return Ok(false);
+                    }
+                }
+                Statement::SwitchStatement(s) => {
+                    if !is_pure_factory_test(&s.discriminant)
+                        || s.cases
+                            .iter()
+                            .any(|c| c.test.as_ref().is_some_and(|t| !is_pure_factory_test(t)))
+                    {
+                        return Err(Vec::new());
+                    }
+                    let mut has_default = false;
+                    let mut any_falls = false;
+                    for (i, case) in s.cases.iter().enumerate() {
+                        if case.test.is_none() {
+                            has_default = true;
+                        }
+                        let mut case_locals = locals.clone();
+                        let mut case_falls = true;
+                        for next in &s.cases[i..] {
+                            let stmts = &next.consequent;
+                            if stmts
+                                .iter()
+                                .any(|st| matches!(st, Statement::BreakStatement(_)))
+                            {
+                                let before_break: Vec<&Statement<'a>> = stmts
+                                    .iter()
+                                    .take_while(|st| !matches!(st, Statement::BreakStatement(_)))
+                                    .collect();
+                                for st in before_break {
+                                    if !self.eval_factory_stmts(
+                                        file,
+                                        std::slice::from_ref(st),
+                                        &mut case_locals,
+                                        out,
+                                        depth + 1,
+                                    )? {
+                                        case_falls = false;
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                            if !self.eval_factory_stmts(
+                                file,
+                                stmts,
+                                &mut case_locals,
+                                out,
+                                depth + 1,
+                            )? {
+                                case_falls = false;
+                                break;
+                            }
+                        }
+                        any_falls |= case_falls;
+                    }
+                    if has_default && !any_falls {
+                        return Ok(false);
+                    }
+                }
+                _ => return Err(Vec::new()),
+            }
+        }
+        Ok(true)
+    }
+
+    fn eval_factory_expr(
+        &mut self,
+        file: FileId,
+        e: &'a Expression<'a>,
+        locals: &HashMap<SymbolId, Value<'a>>,
+        out: &mut Vec<Value<'a>>,
+        depth: u32,
+    ) -> Result<(), Vec<Value<'a>>> {
+        if depth > 16 || out.len() > MAX_CALLEES {
+            return Err(Vec::new());
+        }
+        match strip_parens(e) {
+            Expression::StringLiteral(s) => {
+                let Some(text) = s.value.as_str() else {
+                    return Err(Vec::new());
+                };
+                out.push(Value::Str(text.to_owned()));
+            }
+            Expression::NumericLiteral(n) => out.push(Value::Num(n.value)),
+            Expression::BooleanLiteral(b) => out.push(Value::Bool(b.value)),
+            Expression::NullLiteral(_) => out.push(Value::Null),
+            Expression::Identifier(id) => {
+                let Some(sym) = self.symbol_of(file, id) else {
+                    if id.name == "undefined" {
+                        out.push(Value::Undefined);
+                        return Ok(());
+                    }
+                    return Err(Vec::new());
+                };
+                if let Some(v) = locals.get(&sym) {
+                    push_flattened(v, out);
+                    return Ok(());
+                }
+                let scoping = self.p.files[file].semantic.scoping();
+                if scoping.symbol_scope_id(sym) != scoping.root_scope_id() {
+                    return Err(Vec::new());
+                }
+                let Some((df, ds)) = self.declaration(file, id) else {
+                    return Err(Vec::new());
+                };
+                if self.is_mutated(df, ds) {
+                    return Err(Vec::new());
+                }
+                match self.p.files[df].semantic.symbol_declaration(ds).kind() {
+                    AstKind::VariableDeclarator(d) => {
+                        let named =
+                            d.id.get_binding_identifier()
+                                .is_some_and(|bid| bid.symbol_id.get() == Some(ds));
+                        let Some(init) = (named).then_some(d.init.as_ref()).flatten() else {
+                            return Err(Vec::new());
+                        };
+                        let mut vals = Vec::new();
+                        self.eval_factory_expr(df, init, &HashMap::new(), &mut vals, depth + 1)?;
+                        out.extend(vals);
+                    }
+                    AstKind::Function(f) if f.body.is_some() => {
+                        let (uses_this, uses_args) = reads_this_or_arguments(f);
+                        if uses_this || uses_args {
+                            return Err(Vec::new());
+                        }
+                        out.push(Value::Func(Rc::new(Func {
+                            file: df,
+                            kind: FuncKind::Function(f),
+                            this: Value::Unknown,
+                            lexical_via: None,
+                            name: f.id.as_ref().map(|fid| fid.name.as_str().to_owned()),
+                            home: None,
+                            bound: Vec::new(),
+                            env: None,
+                            this_bound: false,
+                        })));
+                    }
+                    _ => return Err(Vec::new()),
+                }
+            }
+            Expression::ConditionalExpression(c) => {
+                if !is_pure_factory_test(&c.test) {
+                    return Err(Vec::new());
+                }
+                self.eval_factory_expr(file, &c.consequent, locals, out, depth + 1)?;
+                self.eval_factory_expr(file, &c.alternate, locals, out, depth + 1)?;
+            }
+            Expression::LogicalExpression(l)
+                if l.operator == oxc_ast::ast::LogicalOperator::Coalesce =>
+            {
+                let mut left_vals = Vec::new();
+                self.eval_factory_expr(file, &l.left, locals, &mut left_vals, depth + 1)?;
+                let mut right_vals = Vec::new();
+                self.eval_factory_expr(file, &l.right, locals, &mut right_vals, depth + 1)?;
+                for lv in left_vals {
+                    match lv {
+                        Value::Null | Value::Undefined => out.extend(right_vals.iter().cloned()),
+                        Value::Instance(ref i) if i.fields.is_none() && !i.container => {
+                            return Err(Vec::new());
+                        }
+                        Value::Bool(_)
+                        | Value::Num(_)
+                        | Value::Str(_)
+                        | Value::Db(_)
+                        | Value::Instance(_)
+                        | Value::Class(_)
+                        | Value::Func(_)
+                        | Value::Object(_) => out.push(lv),
+                        _ => return Err(Vec::new()),
+                    }
+                }
+            }
+            Expression::LogicalExpression(l) if l.operator == oxc_ast::ast::LogicalOperator::Or => {
+                let mut left_vals = Vec::new();
+                self.eval_factory_expr(file, &l.left, locals, &mut left_vals, depth + 1)?;
+                let mut right_vals = Vec::new();
+                self.eval_factory_expr(file, &l.right, locals, &mut right_vals, depth + 1)?;
+                for lv in left_vals {
+                    match lv {
+                        Value::Null | Value::Undefined | Value::Bool(false) => {
+                            out.extend(right_vals.iter().cloned());
+                        }
+                        Value::Num(n) if n == 0.0 || n.is_nan() => {
+                            out.extend(right_vals.iter().cloned());
+                        }
+                        Value::Str(ref s) if s.is_empty() => {
+                            out.extend(right_vals.iter().cloned());
+                        }
+                        Value::Instance(ref i) if i.fields.is_none() && !i.container => {
+                            return Err(Vec::new());
+                        }
+                        Value::Bool(true)
+                        | Value::Num(_)
+                        | Value::Str(_)
+                        | Value::Db(_)
+                        | Value::Instance(_)
+                        | Value::Class(_)
+                        | Value::Func(_)
+                        | Value::Object(_) => out.push(lv),
+                        _ => return Err(Vec::new()),
+                    }
+                }
+            }
+            Expression::NewExpression(n) => {
+                if n.arguments
+                    .iter()
+                    .any(|a| matches!(a, Argument::SpreadElement(_)))
+                {
+                    return Err(Vec::new());
+                }
+                let Expression::Identifier(id) = strip_parens(&n.callee) else {
+                    return Err(Vec::new());
+                };
+                if self
+                    .imported_name(file, id)
+                    .is_some_and(|name| self.p.data.is_client_class(&name))
+                {
+                    out.push(Value::Db(Handle::Client));
+                    return Ok(());
+                }
+                let Some((cf, cs)) = self.declaration(file, id) else {
+                    return Err(Vec::new());
+                };
+                let Some(class) = self.class_of(cf, cs) else {
+                    return Err(Vec::new());
+                };
+                if class.class.r#abstract {
+                    return Err(Vec::new());
+                }
+                if self.extends_client(class) {
+                    out.push(Value::Db(Handle::Client));
+                    return Ok(());
+                }
+                let mut arg_vals = Vec::with_capacity(n.arguments.len());
+                for arg in &n.arguments {
+                    let Some(ae) = arg.as_expression() else {
+                        return Err(Vec::new());
+                    };
+                    let mut vals = Vec::new();
+                    self.eval_factory_expr(file, ae, locals, &mut vals, depth + 1)?;
+                    arg_vals.push(pack_factory_values(vals)?);
+                }
+                let inst = self.build_safe_new_instance(class, &arg_vals)?;
+                out.push(Value::Instance(Rc::new(inst)));
+            }
+            Expression::ArrowFunctionExpression(a) => {
+                if arrow_reads_this_or_eval(a)
+                    || !self.all_free_locals_bound(file, FuncKind::Arrow(a), locals)
+                {
+                    return Err(Vec::new());
+                }
+                let env = (!locals.is_empty()).then(|| Rc::new(locals.clone()));
+                out.push(Value::Func(Rc::new(Func {
+                    file,
+                    kind: FuncKind::Arrow(a),
+                    this: Value::Unknown,
+                    lexical_via: None,
+                    name: None,
+                    home: None,
+                    bound: Vec::new(),
+                    env,
+                    this_bound: false,
+                })));
+            }
+            Expression::FunctionExpression(f) if f.body.is_some() => {
+                let (uses_this, uses_args) = reads_this_or_arguments(f);
+                if uses_this
+                    || uses_args
+                    || !self.all_free_locals_bound(file, FuncKind::Function(f), locals)
+                {
+                    return Err(Vec::new());
+                }
+                let env = (!locals.is_empty()).then(|| Rc::new(locals.clone()));
+                out.push(Value::Func(Rc::new(Func {
+                    file,
+                    kind: FuncKind::Function(f),
+                    this: Value::Unknown,
+                    lexical_via: None,
+                    name: f.id.as_ref().map(|id| id.name.as_str().to_owned()),
+                    home: None,
+                    bound: Vec::new(),
+                    env,
+                    this_bound: false,
+                })));
+            }
+            _ => return Err(Vec::new()),
+        }
+        Ok(())
+    }
+
+    /// Checks whether a value materialized from `useValue` or `useFactory`
+    /// (always produced by `eval_factory_expr` / `materialize_provide`, never
+    /// raw `eval_pure`) is sound to inject into a NestJS class. DI object
+    /// literal singletons are collapsed to `Provided::Opaque` (havoc +
+    /// `uncovered`, #66 review round 2).
+    fn is_sound_di_value(&mut self, v: &Value<'a>, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match v {
+            Value::Db(Handle::Client)
+            | Value::Str(_)
+            | Value::Num(_)
+            | Value::Bool(_)
+            | Value::Null
+            | Value::Undefined => true,
+            Value::Instance(inst) => match &inst.fields {
+                // Built by container via `useClass` / `inject`: already validated.
+                None if inst.container => true,
+                // Built by `new` inside `eval_factory_expr` (validated by `build_safe_new_instance`).
+                Some(_) => true,
+                _ => false,
+            },
+            Value::Func(f) => match f.kind {
+                FuncKind::Arrow(a) => !arrow_reads_this_or_eval(a),
+                FuncKind::Function(func) => {
+                    let (uses_this, uses_args) = reads_this_or_arguments(func);
+                    !uses_this && !uses_args
+                }
+            },
+            Value::OneOf(alts) => {
+                alts.len() <= MAX_CALLEES
+                    && alts.iter().all(|a| self.is_sound_di_value(a, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether every outer non-root local variable referenced inside `kind` is
+    /// already present in `locals` (rejects late-bound `const`/`let` closures
+    /// in `useFactory`, #66 review round 2).
+    fn all_free_locals_bound(
+        &self,
+        file: FileId,
+        kind: FuncKind<'a>,
+        locals: &HashMap<SymbolId, Value<'a>>,
+    ) -> bool {
+        let mut refs = Ids(Vec::new());
+        let fn_span = match kind {
+            FuncKind::Arrow(a) => {
+                oxc_ast_visit::Visit::visit_arrow_function_expression(&mut refs, a);
+                a.span
+            }
+            FuncKind::Function(f) => {
+                oxc_ast_visit::Visit::visit_function(
+                    &mut refs,
+                    f,
+                    oxc_semantic::ScopeFlags::empty(),
+                );
+                f.span
+            }
+        };
+        let scoping = self.p.files[file].semantic.scoping();
+        let nodes = self.p.files[file].semantic.nodes();
+        for r in refs.0 {
+            let reference = scoping.get_reference(r);
+            if !reference.is_value() {
+                continue;
+            }
+            let Some(sym) = reference.symbol_id() else {
+                continue;
+            };
+            if scoping.symbol_scope_id(sym) == scoping.root_scope_id() || locals.contains_key(&sym)
+            {
+                continue;
+            }
+            let decl_span = oxc_span::GetSpan::span(&nodes.kind(scoping.symbol_declaration(sym)));
+            let inside = decl_span.start >= fn_span.start && decl_span.end <= fn_span.end;
+            if !inside {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Constructs a `new class(args...)` instance only when `class` (and its
+    /// ancestors) have no non-trivial constructor body, no extra property
+    /// initializers, and every argument maps cleanly to a parameter property.
+    fn build_safe_new_instance(
+        &mut self,
+        class: ClassRef<'a>,
+        args: &[Value<'a>],
+    ) -> Result<Instance<'a>, Vec<Value<'a>>> {
+        if class.class.r#abstract || !self.class_has_trivial_ancestors_and_fields(class) {
+            return Err(Vec::new());
+        }
+        let ctor_count = class
+            .class
+            .body
+            .body
+            .iter()
+            .filter(|el| {
+                matches!(
+                    el,
+                    ClassElement::MethodDefinition(m) if m.kind == MethodDefinitionKind::Constructor
+                )
+            })
+            .count();
+        if ctor_count > 1 {
+            return Err(Vec::new());
+        }
+        let mut fields = HashMap::new();
+        if let Some(ctor) = constructor(class) {
+            if ctor.params.rest.is_some() || ctor.params.items.len() != args.len() {
+                return Err(Vec::new());
+            }
+            let Some(body) = &ctor.body else {
+                return Err(Vec::new());
+            };
+            let ok_body = match body.statements.as_slice() {
+                [] => true,
+                [Statement::ExpressionStatement(s)] => matches!(
+                    strip_parens(&s.expression),
+                    Expression::CallExpression(c)
+                        if matches!(strip_parens(&c.callee), Expression::Super(_))
+                            && c.arguments.is_empty()
+                ),
+                _ => false,
+            };
+            if !ok_body {
+                return Err(Vec::new());
+            }
+            for (i, param) in ctor.params.items.iter().enumerate() {
+                if !(param.accessibility.is_some() || param.readonly) || param.initializer.is_some()
+                {
+                    return Err(Vec::new());
+                }
+                let Some(id) = param.pattern.get_binding_identifier() else {
+                    return Err(Vec::new());
+                };
+                let key = id.name.as_str();
+                if self.field_written(key, class) {
+                    return Err(Vec::new());
+                }
+                let v = args[i].clone();
+                let arg_ok = self.is_sound_di_value(&v, 0)
+                    || (matches!(v, Value::Unknown)
+                        && param
+                            .type_annotation
+                            .as_deref()
+                            .is_some_and(|t| is_primitive_ts_type(&t.type_annotation)));
+                if !arg_ok {
+                    return Err(vec![v]);
+                }
+                fields.insert(key.to_owned(), v);
+            }
+        } else if !args.is_empty() {
+            return Err(Vec::new());
+        }
+        Ok(Instance {
+            class,
+            fields: Some(fields),
+            container: false,
+        })
+    }
+
+    /// Whether `class` has no instance property definitions, setters, or
+    /// non-metadata decorators of its own and every ancestor in its `extends`
+    /// chain is a project class with no constructor, instance properties,
+    /// setters, or non-metadata decorators.
+    fn class_has_trivial_ancestors_and_fields(&mut self, class: ClassRef<'a>) -> bool {
+        let has_unsafe_members = |c: ClassRef<'a>| {
+            c.class.body.body.iter().any(|el| {
+                matches!(
+                    el,
+                    ClassElement::PropertyDefinition(p) if !p.r#static
+                ) || matches!(
+                    el,
+                    ClassElement::AccessorProperty(p) if !p.r#static
+                ) || matches!(
+                    el,
+                    ClassElement::MethodDefinition(m)
+                        if !m.r#static && m.kind == MethodDefinitionKind::Set
+                )
+            })
+        };
+        let has_unknown_decorator = |ex: &Self, c: ClassRef<'a>| {
+            c.class.decorators.iter().any(|dec| {
+                let read = ex.decorators(c.file, std::slice::from_ref(dec));
+                !matches!(
+                    read.as_slice(),
+                    [d] if d.package == "@nestjs/common" && d.name == "Injectable"
+                )
+            })
+        };
+        if has_unsafe_members(class) || has_unknown_decorator(self, class) {
+            return false;
+        }
+        let mut cur = class;
+        for _ in 0..32 {
+            let Some(heritage) = &cur.class.heritage else {
+                return true;
+            };
+            let Expression::Identifier(_) = strip_parens(&heritage.expression) else {
+                return false;
+            };
+            let Some(parent) = self.super_class(cur) else {
+                return false;
+            };
+            if constructor(parent).is_some()
+                || has_unsafe_members(parent)
+                || has_unknown_decorator(self, parent)
+            {
+                return false;
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    /// Whether `new Class(args...)` executes no database or side-effecting code
+    /// at module load: `Class` is a concrete project class with a trivial
+    /// parameter-property constructor (empty body or bare `super()`), no field
+    /// initializers or non-trivial ancestors, and every argument is inert (or
+    /// recursively another inert `new`).
+    pub(crate) fn is_inert_new(
+        &mut self,
+        file: FileId,
+        n: &oxc_ast::ast::NewExpression<'a>,
+        depth: u32,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let Expression::Identifier(id) = strip_parens(&n.callee) else {
+            return false;
+        };
+        let Some((cf, cs)) = self.declaration(file, id) else {
+            return false;
+        };
+        let Some(class) = self.class_of(cf, cs) else {
+            return false;
+        };
+        if class.class.r#abstract || !self.class_has_trivial_ancestors_and_fields(class) {
+            return false;
+        }
+        if n.arguments
+            .iter()
+            .any(|a| matches!(a, Argument::SpreadElement(_)))
+        {
+            return false;
+        }
+        let ctor_count = class
+            .class
+            .body
+            .body
+            .iter()
+            .filter(|el| {
+                matches!(
+                    el,
+                    ClassElement::MethodDefinition(m) if m.kind == MethodDefinitionKind::Constructor
+                )
+            })
+            .count();
+        if ctor_count > 1 {
+            return false;
+        }
+        if let Some(ctor) = constructor(class) {
+            if ctor.params.rest.is_some() || ctor.params.items.len() != n.arguments.len() {
+                return false;
+            }
+            let Some(body) = &ctor.body else {
+                return false;
+            };
+            let ok_body = match body.statements.as_slice() {
+                [] => true,
+                [Statement::ExpressionStatement(s)] => matches!(
+                    strip_parens(&s.expression),
+                    Expression::CallExpression(c)
+                        if matches!(strip_parens(&c.callee), Expression::Super(_))
+                            && c.arguments.is_empty()
+                ),
+                _ => false,
+            };
+            if !ok_body {
+                return false;
+            }
+            if ctor
+                .params
+                .items
+                .iter()
+                .any(|p| p.pattern.get_binding_identifier().is_none() || p.initializer.is_some())
+            {
+                return false;
+            }
+        } else if !n.arguments.is_empty() {
+            return false;
+        }
+        n.arguments.iter().all(|a| {
+            a.as_expression().is_some_and(|e| {
+                super::taint::is_inert_expr(e)
+                    || matches!(strip_parens(e), Expression::NewExpression(inner) if self.is_inert_new(file, inner, depth + 1))
+            })
+        })
     }
 
     /// The project's modules, read once.
@@ -205,7 +1178,8 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             if let ProvideDecl::Value(code)
                             | ProvideDecl::Factory { factory: code, .. } = &how
                             {
-                                match self.classes_named(file, code) {
+                                let is_value = matches!(how, ProvideDecl::Value(_));
+                                match self.classes_named(file, code, is_value) {
                                     Some(classes) => graph.built.extend(classes),
                                     None => graph.incomplete.push((
                                         file,
@@ -334,8 +1308,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
 
     /// The project classes code names, when everything else of the project
     /// it names is a constant: `None` when it may call a function of the
-    /// project, which can build anything.
-    fn classes_named(&mut self, file: FileId, code: &'a Expression<'a>) -> Option<Vec<Token>> {
+    /// project at boot, which can build anything.
+    fn classes_named(
+        &mut self,
+        file: FileId,
+        code: &'a Expression<'a>,
+        is_value: bool,
+    ) -> Option<Vec<Token>> {
         struct Refs(Vec<oxc_semantic::ReferenceId>);
         impl<'b> oxc_ast_visit::Visit<'b> for Refs {
             fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'b>) {
@@ -344,17 +1323,48 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 }
             }
         }
-        // A call may build anything (`Factory.make(db)`, `f.make()`, a
-        // constant's method): only `new` of a class and plain values are read.
-        struct Calls(bool);
+        // A call executed at boot may build anything (`Factory.make(db)`,
+        // `f.make()`, a constant's method). Functions returned as values (not
+        // called at boot) do not run at module registration; `allow_list`
+        // still marks every class referenced inside them as `built`.
+        struct Calls {
+            found: bool,
+            /// How many enclosing function layers are allowed to be walked
+            /// (0 for `useValue`, 1 for `useFactory`'s own function body).
+            walk_fn_depth: u32,
+        }
         impl<'b> oxc_ast_visit::Visit<'b> for Calls {
             fn visit_call_expression(&mut self, _: &oxc_ast::ast::CallExpression<'b>) {
-                self.0 = true;
+                self.found = true;
+            }
+            fn visit_function(
+                &mut self,
+                it: &oxc_ast::ast::Function<'b>,
+                flags: oxc_semantic::ScopeFlags,
+            ) {
+                if self.walk_fn_depth > 0 {
+                    self.walk_fn_depth -= 1;
+                    oxc_ast_visit::walk::walk_function(self, it, flags);
+                    self.walk_fn_depth += 1;
+                }
+            }
+            fn visit_arrow_function_expression(
+                &mut self,
+                it: &oxc_ast::ast::ArrowFunctionExpression<'b>,
+            ) {
+                if self.walk_fn_depth > 0 {
+                    self.walk_fn_depth -= 1;
+                    oxc_ast_visit::walk::walk_arrow_function_expression(self, it);
+                    self.walk_fn_depth += 1;
+                }
             }
         }
-        let mut calls = Calls(false);
+        let mut calls = Calls {
+            found: false,
+            walk_fn_depth: u32::from(!is_value),
+        };
         oxc_ast_visit::Visit::visit_expression(&mut calls, code);
-        if calls.0 {
+        if calls.found {
             return None;
         }
         let mut refs = Refs(Vec::new());
@@ -362,7 +1372,11 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let mut out = Vec::new();
         for r in refs.0 {
             let scoping = self.p.files[file].semantic.scoping();
-            let Some(symbol) = scoping.get_reference(r).symbol_id() else {
+            let reference = scoping.get_reference(r);
+            if !reference.is_value() {
+                continue;
+            }
+            let Some(symbol) = reference.symbol_id() else {
                 continue;
             };
             // Parameters and locals of the factory itself.
@@ -386,12 +1400,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                     out.push(Token::Class { file: f, symbol: s });
                 }
-                AstKind::Function(_) => return None,
+                AstKind::Function(_) => {
+                    if !is_value {
+                        return None;
+                    }
+                }
                 // A constant may hold instances built ahead (`new Marker(new
                 // Repo())`): the code may hand any of them out.
                 _ => {
                     let v = self.module_value(f, s);
-                    if !instances_in(&v, &mut out, 0) {
+                    if !instances_in(&v, &mut out, is_value, 0) {
                         return None;
                     }
                 }
@@ -1050,9 +2068,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
 }
 
 /// Collects the classes of the instances inside `v` into `out`; `false`
-/// when `v` may hold something the extractor cannot see (a function, an
-/// unknown value), which may build anything.
-fn instances_in(v: &Value<'_>, out: &mut Vec<Token>, depth: u32) -> bool {
+/// when `v` may hold something the extractor cannot see (a function called at
+/// boot, an unknown value), which may build anything.
+fn instances_in(v: &Value<'_>, out: &mut Vec<Token>, allow_func: bool, depth: u32) -> bool {
     if depth > 16 {
         return false;
     }
@@ -1060,23 +2078,394 @@ fn instances_in(v: &Value<'_>, out: &mut Vec<Token>, depth: u32) -> bool {
         Value::Instance(i) => {
             out.push(class_token(i.class));
             match &i.fields {
-                Some(fields) => fields.values().all(|f| instances_in(f, out, depth + 1)),
+                Some(fields) => fields
+                    .values()
+                    .all(|f| instances_in(f, out, allow_func, depth + 1)),
                 None => true,
             }
         }
         Value::Object(o) => {
-            !o.opaque && o.props.iter().all(|(_, v)| instances_in(v, out, depth + 1))
+            !o.opaque
+                && o.props
+                    .iter()
+                    .all(|(_, v)| instances_in(v, out, allow_func, depth + 1))
         }
-        Value::Array(items) | Value::OneOf(items) => {
-            items.iter().all(|v| instances_in(v, out, depth + 1))
-        }
+        Value::Array(items) | Value::OneOf(items) => items
+            .iter()
+            .all(|v| instances_in(v, out, allow_func, depth + 1)),
         // A class held in a constant (`const Impl = PgRepo`) may be built too.
         Value::Class(c) => {
             out.push(class_token(*c));
             true
         }
-        Value::Func(_) | Value::Unknown | Value::Reaching(_) | Value::Unresolved(_) => false,
+        Value::Func(_) => allow_func,
+        Value::Unknown | Value::Reaching(_) | Value::Unresolved(_) => false,
         _ => true,
+    }
+}
+
+/// Whether `module` builds instances of `class` in its scope.
+fn holds(module: &Module<'_>, class: &Token) -> bool {
+    module.declares.contains(class)
+        || module.providers.iter().any(|(_, how)| {
+            matches!(how, Provide::Class { file, symbol }
+                if Token::Class { file: *file, symbol: *symbol } == *class)
+        })
+}
+
+/// Whether `module` imports a package's module directly or through re-exports.
+fn imports_package(
+    graph: &ModuleGraph<'_>,
+    module: &Module<'_>,
+    seen: &mut BTreeSet<Token>,
+) -> bool {
+    if !seen.insert(module.class.clone()) {
+        return false;
+    }
+    module.imports.iter().any(|i| match i {
+        Token::Package { .. } => true,
+        other => graph.modules.iter().filter(|m| &m.class == other).any(|m| {
+            m.exports.iter().any(|e| matches!(e, Token::Package { .. }))
+                || m.exports.iter().any(|e| {
+                    graph.modules.iter().filter(|x| &x.class == e).any(|x| {
+                        imports_package(graph, x, seen)
+                            || x.exports.iter().any(|y| matches!(y, Token::Package { .. }))
+                    })
+                })
+        }),
+    })
+}
+
+/// What `module` (at index `module_idx`) binds `token` to in its own providers.
+fn own_in<'a>(module_idx: usize, module: &Module<'a>, token: &Token) -> Vec<(usize, Provide<'a>)> {
+    module
+        .providers
+        .iter()
+        .filter(|(t, _)| t == token)
+        .map(|(_, how)| (module_idx, how.clone()))
+        .collect()
+}
+
+/// What `module_token` exports for `token`, carrying the declaring module index
+/// of each provider (following both re-exported modules and single-token
+/// re-exports `imports: [BaseModule], exports: ['REPO']`).
+fn exported_from<'a>(
+    graph: &ModuleGraph<'a>,
+    module_token: &Token,
+    token: &Token,
+    seen: &mut BTreeSet<Token>,
+) -> LookupResult<'a> {
+    if !seen.insert(module_token.clone()) {
+        return LookupResult::Empty;
+    }
+    let mut out = Vec::new();
+    for (idx, m) in graph.modules.iter().enumerate() {
+        if &m.class != module_token {
+            continue;
+        }
+        if m.exports.contains(token) {
+            let own = own_in(idx, m, token);
+            if !own.is_empty() {
+                out.extend(own);
+            } else {
+                // Single-token re-export from an imported module.
+                let mut pkg_seen = BTreeSet::new();
+                if !matches!(token, Token::Class { .. }) && imports_package(graph, m, &mut pkg_seen)
+                {
+                    return LookupResult::Unknown;
+                }
+                for imp in &m.imports {
+                    match exported_from(graph, imp, token, seen) {
+                        LookupResult::Set(more) => out.extend(more),
+                        LookupResult::Empty => {}
+                        LookupResult::Unknown => return LookupResult::Unknown,
+                    }
+                }
+            }
+        }
+        for export in &m.exports {
+            if graph.modules.iter().any(|x| &x.class == export) {
+                match exported_from(graph, export, token, seen) {
+                    LookupResult::Set(more) => out.extend(more),
+                    LookupResult::Empty => {}
+                    LookupResult::Unknown => return LookupResult::Unknown,
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        LookupResult::Empty
+    } else {
+        LookupResult::Set(out)
+    }
+}
+
+/// Looks up `token` within the scope of module `module_idx` (its own providers,
+/// else what its imports and `@Global()` modules export), returning each
+/// provider together with its declaring module index.
+fn lookup_in_module<'a>(
+    graph: &ModuleGraph<'a>,
+    module_idx: usize,
+    token: &Token,
+) -> LookupResult<'a> {
+    let home = &graph.modules[module_idx];
+    let mine = own_in(module_idx, home, token);
+    if !mine.is_empty() {
+        return LookupResult::Set(mine);
+    }
+    let mut seen = BTreeSet::new();
+    if !matches!(token, Token::Class { .. }) && imports_package(graph, home, &mut seen) {
+        return LookupResult::Unknown;
+    }
+    let mut found = Vec::new();
+    for import in &home.imports {
+        let mut seen = BTreeSet::new();
+        match exported_from(graph, import, token, &mut seen) {
+            LookupResult::Set(more) => found.extend(more),
+            LookupResult::Empty => {}
+            LookupResult::Unknown => return LookupResult::Unknown,
+        }
+    }
+    for global in graph.modules.iter().filter(|m| m.global) {
+        let mut seen = BTreeSet::new();
+        match exported_from(graph, &global.class, token, &mut seen) {
+            LookupResult::Set(more) => found.extend(more),
+            LookupResult::Empty => {}
+            LookupResult::Unknown => return LookupResult::Unknown,
+        }
+    }
+    if found.is_empty() {
+        LookupResult::Empty
+    } else {
+        LookupResult::Set(found)
+    }
+}
+
+/// Looks up `token` for instances of class `into` across every module that
+/// holds `into`.
+fn resolve_for_into<'a>(graph: &ModuleGraph<'a>, token: &Token, into: &Token) -> LookupResult<'a> {
+    if !graph.incomplete.is_empty() || graph.built.contains(into) {
+        return LookupResult::Unknown;
+    }
+    let homes: Vec<usize> = graph
+        .modules
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| holds(m, into))
+        .map(|(i, _)| i)
+        .collect();
+    if homes.is_empty() {
+        return LookupResult::Unknown;
+    }
+    let mut found = Vec::new();
+    for home_idx in homes {
+        match lookup_in_module(graph, home_idx, token) {
+            LookupResult::Set(more) => found.extend(more),
+            LookupResult::Empty => {}
+            LookupResult::Unknown => return LookupResult::Unknown,
+        }
+    }
+    if found.is_empty() {
+        LookupResult::Empty
+    } else {
+        LookupResult::Set(found)
+    }
+}
+
+fn push_flattened<'a>(v: &Value<'a>, out: &mut Vec<Value<'a>>) {
+    match v {
+        Value::OneOf(alts) => out.extend(alts.iter().cloned()),
+        other => out.push(other.clone()),
+    }
+}
+
+fn pack_factory_values<'a>(vals: Vec<Value<'a>>) -> Result<Value<'a>, Vec<Value<'a>>> {
+    let mut distinct: Vec<Value<'a>> = Vec::new();
+    for v in vals {
+        if !distinct.iter().any(|x| x.same(&v)) {
+            distinct.push(v);
+        }
+    }
+    if distinct.is_empty() || distinct.len() > MAX_CALLEES {
+        return Err(distinct);
+    }
+    if distinct.len() == 1 {
+        Ok(distinct.pop().unwrap_or(Value::Unknown))
+    } else {
+        Ok(Value::OneOf(Rc::new(distinct)))
+    }
+}
+
+/// Whether an arrow function reads `this`, `arguments` or `eval`.
+fn arrow_reads_this_or_eval(a: &oxc_ast::ast::ArrowFunctionExpression<'_>) -> bool {
+    struct Reads(bool);
+    impl<'b> oxc_ast_visit::Visit<'b> for Reads {
+        fn visit_this_expression(&mut self, _: &oxc_ast::ast::ThisExpression) {
+            self.0 = true;
+        }
+        fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'b>) {
+            if id.name == "arguments" || id.name == "eval" {
+                self.0 = true;
+            }
+        }
+    }
+    let mut r = Reads(false);
+    oxc_ast_visit::walk::walk_arrow_function_expression(&mut r, a);
+    r.0
+}
+
+/// Whether a TypeScript type can only hold plain primitive data (never a
+/// database client, service, object or callback).
+pub(crate) fn is_primitive_ts_type(ty: &TSType<'_>) -> bool {
+    match ty {
+        TSType::TSStringKeyword(_)
+        | TSType::TSNumberKeyword(_)
+        | TSType::TSBooleanKeyword(_)
+        | TSType::TSBigIntKeyword(_)
+        | TSType::TSSymbolKeyword(_)
+        | TSType::TSVoidKeyword(_)
+        | TSType::TSUndefinedKeyword(_)
+        | TSType::TSNullKeyword(_)
+        | TSType::TSNeverKeyword(_)
+        | TSType::TSLiteralType(_) => true,
+        TSType::TSParenthesizedType(p) => is_primitive_ts_type(&p.type_annotation),
+        TSType::TSUnionType(u) => !u.types.is_empty() && u.types.iter().all(is_primitive_ts_type),
+        _ => false,
+    }
+}
+
+/// Whether a condition/discriminant expression inside `useFactory` executes no
+/// side effects (no calls, `new`, assignments, updates, `await`/`yield`, or
+/// dynamic `import`).
+fn is_pure_factory_test(e: &Expression<'_>) -> bool {
+    struct SideEffect(bool);
+    impl<'b> oxc_ast_visit::Visit<'b> for SideEffect {
+        fn visit_call_expression(&mut self, _: &oxc_ast::ast::CallExpression<'b>) {
+            self.0 = true;
+        }
+        fn visit_new_expression(&mut self, _: &oxc_ast::ast::NewExpression<'b>) {
+            self.0 = true;
+        }
+        fn visit_tagged_template_expression(
+            &mut self,
+            _: &oxc_ast::ast::TaggedTemplateExpression<'b>,
+        ) {
+            self.0 = true;
+        }
+        fn visit_assignment_expression(&mut self, _: &oxc_ast::ast::AssignmentExpression<'b>) {
+            self.0 = true;
+        }
+        fn visit_update_expression(&mut self, _: &oxc_ast::ast::UpdateExpression<'b>) {
+            self.0 = true;
+        }
+        fn visit_await_expression(&mut self, _: &oxc_ast::ast::AwaitExpression<'b>) {
+            self.0 = true;
+        }
+        fn visit_yield_expression(&mut self, _: &oxc_ast::ast::YieldExpression<'b>) {
+            self.0 = true;
+        }
+        fn visit_import_expression(&mut self, _: &oxc_ast::ast::ImportExpression<'b>) {
+            self.0 = true;
+        }
+        fn visit_unary_expression(&mut self, it: &oxc_ast::ast::UnaryExpression<'b>) {
+            if it.operator == oxc_ast::ast::UnaryOperator::Delete {
+                self.0 = true;
+            }
+            oxc_ast_visit::walk::walk_unary_expression(self, it);
+        }
+    }
+    let mut s = SideEffect(false);
+    oxc_ast_visit::Visit::visit_expression(&mut s, e);
+    !s.0
+}
+
+impl<'p, 'a> Extractor<'p, 'a> {
+    /// Whether `ty` is (or contains, through arrays/tuples/object-type members/
+    /// type arguments/type parameters/project type aliases/interfaces) a
+    /// function type, `Function`, call/construct/method signature, or
+    /// non-primitive type parameter (#66 review round 2).
+    pub(crate) fn is_function_type(&self, file: FileId, ty: &TSType<'a>, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match ty {
+            TSType::TSFunctionType(_) | TSType::TSConstructorType(_) => true,
+            TSType::TSParenthesizedType(p) => {
+                self.is_function_type(file, &p.type_annotation, depth + 1)
+            }
+            TSType::TSArrayType(a) => self.is_function_type(file, &a.element_type, depth + 1),
+            TSType::TSTupleType(t) => t.element_types.iter().any(|el| {
+                el.as_ts_type()
+                    .is_some_and(|inner| self.is_function_type(file, inner, depth + 1))
+            }),
+            TSType::TSTypeOperatorType(o) => {
+                self.is_function_type(file, &o.type_annotation, depth + 1)
+            }
+            TSType::TSUnionType(u) => u
+                .types
+                .iter()
+                .any(|t| self.is_function_type(file, t, depth + 1)),
+            TSType::TSIntersectionType(i) => i
+                .types
+                .iter()
+                .any(|t| self.is_function_type(file, t, depth + 1)),
+            TSType::TSTypeLiteral(l) => l.members.iter().any(|m| match m {
+                oxc_ast::ast::TSSignature::TSCallSignatureDeclaration(_)
+                | oxc_ast::ast::TSSignature::TSConstructSignatureDeclaration(_)
+                | oxc_ast::ast::TSSignature::TSMethodSignature(_) => true,
+                oxc_ast::ast::TSSignature::TSPropertySignature(p) => p
+                    .type_annotation
+                    .as_deref()
+                    .is_some_and(|t| self.is_function_type(file, &t.type_annotation, depth + 1)),
+                _ => false,
+            }),
+            TSType::TSTypeReference(r) => {
+                if let Some(args) = &r.type_arguments
+                    && args
+                        .params
+                        .iter()
+                        .any(|t| self.is_function_type(file, t, depth + 1))
+                {
+                    return true;
+                }
+                let TSTypeName::IdentifierReference(id) = &r.type_name else {
+                    return false;
+                };
+                if id.name == "Function" {
+                    return true;
+                }
+                if let Some(sym) = self.symbol_of(file, id)
+                    && let AstKind::TSTypeParameter(tp) =
+                        self.p.files[file].semantic.symbol_declaration(sym).kind()
+                {
+                    return tp
+                        .constraint
+                        .as_ref()
+                        .is_none_or(|c| !is_primitive_ts_type(c));
+                }
+                let Some((df, ds)) = self.declaration_through_barrels(file, id) else {
+                    return false;
+                };
+                match self.p.files[df].semantic.symbol_declaration(ds).kind() {
+                    AstKind::TSTypeAliasDeclaration(a) => {
+                        self.is_function_type(df, &a.type_annotation, depth + 1)
+                    }
+                    AstKind::TSInterfaceDeclaration(i) => i.body.body.iter().any(|m| match m {
+                        oxc_ast::ast::TSSignature::TSCallSignatureDeclaration(_)
+                        | oxc_ast::ast::TSSignature::TSConstructSignatureDeclaration(_)
+                        | oxc_ast::ast::TSSignature::TSMethodSignature(_) => true,
+                        oxc_ast::ast::TSSignature::TSPropertySignature(p) => {
+                            p.type_annotation.as_deref().is_some_and(|t| {
+                                self.is_function_type(df, &t.type_annotation, depth + 1)
+                            })
+                        }
+                        _ => false,
+                    }),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 }
 

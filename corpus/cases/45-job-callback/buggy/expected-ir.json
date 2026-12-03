@@ -1,0 +1,357 @@
+{
+  "ir": 17,
+  "entities": [
+    {
+      "name": "Job",
+      "status": {
+        "field": "status",
+        "enum": "JobStatus",
+        "at": "prisma/schema.prisma:26:3"
+      },
+      "states": [
+        {
+          "name": "QUEUED",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "RUNNING",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "DONE",
+          "at": "prisma/schema.prisma:13:3"
+        },
+        {
+          "name": "FAILED",
+          "at": "prisma/schema.prisma:14:3"
+        },
+        {
+          "name": "CANCELLED",
+          "at": "prisma/schema.prisma:15:3"
+        }
+      ],
+      "default": "QUEUED",
+      "terminal": [
+        "DONE",
+        "FAILED",
+        "CANCELLED"
+      ],
+      "generated": [
+        "id"
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "JobsController.create",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /jobs"
+      },
+      "at": "src/jobs/jobs.controller.ts:10:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Job",
+          "status": {
+            "default": true
+          },
+          "at": "src/jobs/jobs.service.ts:15:12",
+          "via": [
+            "src/jobs/jobs.controller.ts:11:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "JobsController.start",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /jobs/:id/start"
+      },
+      "at": "src/jobs/jobs.controller.ts:15:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Job",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "QUEUED"
+            ]
+          },
+          "to": "RUNNING",
+          "on_no_match": "noop",
+          "at": "src/jobs/jobs.service.ts:19:25",
+          "via": [
+            "src/jobs/jobs.controller.ts:16:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "JobsController.complete",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /jobs/:id/complete"
+      },
+      "at": "src/jobs/jobs.controller.ts:20:3",
+      "body": [
+        {
+          "op": "read",
+          "entity": "Job",
+          "row": {
+            "id": "id"
+          },
+          "where": "any",
+          "bind": "job",
+          "on_no_match": "throw",
+          "at": "src/jobs/job-worker.service.ts:12:23",
+          "via": [
+            "src/jobs/jobs.controller.ts:21:12",
+            "src/jobs/jobs.service.ts:31:12"
+          ]
+        },
+        {
+          "op": "if",
+          "cond": {
+            "status": "job",
+            "not_in": [
+              "RUNNING"
+            ]
+          },
+          "at": "src/jobs/job-worker.service.ts:13:5",
+          "via": [
+            "src/jobs/jobs.controller.ts:21:12",
+            "src/jobs/jobs.service.ts:31:12"
+          ],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/jobs/job-worker.service.ts:14:7",
+              "via": [
+                "src/jobs/jobs.controller.ts:21:12",
+                "src/jobs/jobs.service.ts:31:12"
+              ]
+            }
+          ]
+        },
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/jobs/job-worker.service.ts:16:11",
+          "via": [
+            "src/jobs/jobs.controller.ts:21:12",
+            "src/jobs/jobs.service.ts:31:12"
+          ],
+          "body": [
+            {
+              "op": "if",
+              "cond": "opaque",
+              "at": "src/jobs/job-worker.service.ts:17:13",
+              "via": [
+                "src/jobs/jobs.controller.ts:21:12",
+                "src/jobs/jobs.service.ts:31:12"
+              ],
+              "then": [
+                {
+                  "op": "write",
+                  "entity": "Job",
+                  "row": {
+                    "id": "id"
+                  },
+                  "where": "any",
+                  "to": "DONE",
+                  "on_no_match": "throw",
+                  "at": "src/jobs/job-handlers.ts:19:11",
+                  "via": [
+                    "src/jobs/jobs.controller.ts:21:12",
+                    "src/jobs/jobs.service.ts:30:33"
+                  ]
+                }
+              ],
+              "else": [
+                {
+                  "op": "write",
+                  "entity": "Job",
+                  "row": {
+                    "id": "id"
+                  },
+                  "where": {
+                    "in": [
+                      "RUNNING"
+                    ]
+                  },
+                  "to": "DONE",
+                  "on_no_match": "noop",
+                  "bind": "moved",
+                  "at": "src/jobs/job-handlers.ts:7:25",
+                  "via": [
+                    "src/jobs/jobs.controller.ts:21:12",
+                    "src/jobs/jobs.service.ts:30:65"
+                  ]
+                },
+                {
+                  "op": "if",
+                  "cond": {
+                    "not": {
+                      "matched": "moved"
+                    }
+                  },
+                  "at": "src/jobs/job-handlers.ts:11:5",
+                  "via": [
+                    "src/jobs/jobs.controller.ts:21:12",
+                    "src/jobs/jobs.service.ts:30:65"
+                  ],
+                  "then": [
+                    {
+                      "op": "throw",
+                      "at": "src/jobs/job-handlers.ts:12:7",
+                      "via": [
+                        "src/jobs/jobs.controller.ts:21:12",
+                        "src/jobs/jobs.service.ts:30:65"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "JobsController.fail",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /jobs/:id/fail"
+      },
+      "at": "src/jobs/jobs.controller.ts:25:3",
+      "body": [
+        {
+          "op": "read",
+          "entity": "Job",
+          "row": {
+            "id": "id"
+          },
+          "where": "any",
+          "bind": "job",
+          "on_no_match": "throw",
+          "at": "src/jobs/job-worker.service.ts:12:23",
+          "via": [
+            "src/jobs/jobs.controller.ts:26:12",
+            "src/jobs/jobs.service.ts:35:12"
+          ]
+        },
+        {
+          "op": "if",
+          "cond": {
+            "status": "job",
+            "not_in": [
+              "RUNNING"
+            ]
+          },
+          "at": "src/jobs/job-worker.service.ts:13:5",
+          "via": [
+            "src/jobs/jobs.controller.ts:26:12",
+            "src/jobs/jobs.service.ts:35:12"
+          ],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/jobs/job-worker.service.ts:14:7",
+              "via": [
+                "src/jobs/jobs.controller.ts:26:12",
+                "src/jobs/jobs.service.ts:35:12"
+              ]
+            }
+          ]
+        },
+        {
+          "op": "transaction",
+          "isolation": "read_committed",
+          "at": "src/jobs/job-worker.service.ts:16:11",
+          "via": [
+            "src/jobs/jobs.controller.ts:26:12",
+            "src/jobs/jobs.service.ts:35:12"
+          ],
+          "body": [
+            {
+              "op": "write",
+              "entity": "Job",
+              "row": {
+                "id": "id"
+              },
+              "where": {
+                "in": [
+                  "RUNNING"
+                ]
+              },
+              "to": "FAILED",
+              "on_no_match": "noop",
+              "bind": "moved",
+              "at": "src/jobs/jobs.service.ts:36:27",
+              "via": [
+                "src/jobs/jobs.controller.ts:26:12"
+              ]
+            },
+            {
+              "op": "if",
+              "cond": {
+                "not": {
+                  "matched": "moved"
+                }
+              },
+              "at": "src/jobs/jobs.service.ts:40:7",
+              "via": [
+                "src/jobs/jobs.controller.ts:26:12"
+              ],
+              "then": [
+                {
+                  "op": "throw",
+                  "at": "src/jobs/jobs.service.ts:41:9",
+                  "via": [
+                    "src/jobs/jobs.controller.ts:26:12"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "JobsController.cancel",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /jobs/:id/cancel"
+      },
+      "at": "src/jobs/jobs.controller.ts:30:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Job",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "QUEUED",
+              "RUNNING"
+            ]
+          },
+          "to": "CANCELLED",
+          "on_no_match": "noop",
+          "at": "src/jobs/jobs.service.ts:47:25",
+          "via": [
+            "src/jobs/jobs.controller.ts:31:12"
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "uncovered": []
+}

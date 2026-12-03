@@ -40,6 +40,22 @@ a change to a format's version is always listed here, under **Formats**.
   paths (`tests/fixtures/mutate-v1.keys`) and optional top-level `threshold`
   (`min_score`, `met`).
 
+### NestJS DI providers and callback arguments (#66)
+
+**Added**
+
+- NestJS dependency-injection module-graph resolution for `@Module({ providers, imports, exports })` (including re-exported modules, single-token re-exports, and `@Global()`), `useClass`, `useExisting` (scoped to the declaring module), safe `useValue` instances, and pure `useFactory` expressions (constructing safe instances, returning closures, or branching over injected providers), with custom `@Inject(TOKEN)` tokens (string, symbol, const, and abstract classes) capped at `MAX_CALLEES = 8`.
+- Resolution of callbacks and closures passed as arguments (preserving captured lexical environments, `fn.bind` receivers across `.call`/`.apply`, closed options objects with safe methods, and known tuple spreads) within the 8-target budget.
+- Two clean-origin corpus cases (`43-order-di-tokens` and `45-job-callback`) with buggy/fixed twins verified on everystate, TLC, and Postgres 18 (`expectConformance`).
+
+**Changed**
+
+- Dynamic or incomplete DI graphs, DI `useValue` object-literal singletons, overloaded or non-trivial constructors, late-bound or escaping callbacks, spread-tail `.call`/`.apply`, and choices exceeding 8 targets stay `havoc` + `uncovered` so no call is silently dropped.
+
+**Formats**
+
+- No IR (v17), check report (v10), SARIF, or baseline format version changed.
+
 ### Next concurrency mutation operators and over-budget slice skip (part of #165)
 
 **Added**
