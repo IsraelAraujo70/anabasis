@@ -1772,10 +1772,13 @@ pub fn translate(model: &Model, trace: &[TraceState], last_to: &str, last_at: &s
             }
         };
         // What a provider said on the way, when the run keeps it.
-        let local = after
-            .vars
-            .get(&format!("p{pid}"))
-            .and_then(|runs| runs.items().get(k.wrapping_sub(1)).cloned());
+        let local = after.vars.get(&format!("p{pid}")).and_then(|runs| {
+            if model.single_active_run {
+                Some(runs.clone())
+            } else {
+                runs.items().get(k.wrapping_sub(1)).cloned()
+            }
+        });
         let mut ran = false;
         for m in &action.micro {
             if matches!(m, Micro::Run { .. }) {

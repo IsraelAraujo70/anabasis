@@ -10,7 +10,7 @@ module contains and why each rule keeps the contract:
 
 The code is in `crates/anabasis/src/check`: `model/` (IR to model: the
 model's types in `mod.rs`, then `compile.rs`, `proc.rs`, `specialize.rs`,
-`graph.rs` and `finish.rs` in the order a process goes through them),
+`graph.rs`, `finish.rs` and `reduce.rs` in the order a process goes through them),
 `tla.rs` (model to TLA+), `run.rs` (the checker loop), `guarded.rs`
 (`transition-is-guarded`), `report.rs`. `cargo test` checks the rules below
 one by one (`tests/model.rs`), the corpus against `expected.toml`
@@ -367,6 +367,128 @@ instead of one per run at a havoc. `tests/model.rs` builds a process that
 reads the row, goes through M havocs under tests the model cannot read and
 writes it: with a step per havoc it had 207 states with M = 2 and 1,071
 with M = 6; now the same number for both.
+
+## Local CFG reductions, stateless processes, and single active run under havoc
+
+Entry points that wrap database work in `try/catch` (#113) multiply states in
+four ways: dead post-outcome branches on `if (!row) return` reads, unobserved
+existence-only reads and duplicated catch PCs, `known` staying live into catch
+blocks whose write filter is already covered, and the Cartesian product
+(with a `2^M` symmetry group) across `M` entry points on the same entity.
+`model::reduce` and `tla.rs` apply six sound reductions during `check`
+(leaving `conform` untouched except for the exact dead-branch pruning):
+
+1. **Empty `known` narrowings and statically unsatisfiable post-outcome
+   branches** (`graph.rs::narrows`, `reduce::prune_impossible_steps`).
+   When a branch's `narrows` produces an empty status set for `field` and
+   `kleene(cond, {field: s}) == Some(!value)` for every `s \in States` (all
+   other fields unknown), `can_be(cond, value)` is `FALSE` whenever `l.field
+   \in States`, so `IF l.field \in {"other", "none"} THEN l.known ELSE
+   l.known \cap {}` is identically `l.known` and the narrowing is omitted.
+   Likewise, when a step's `Micro::Run` assigns a known domain to `field`
+   (`filter` on non-rewritten `Read`/`ReadMany` `Hit`, `to`/`filter` on
+   non-bulk/non-rewritten `Write` `Hit`, `NO_ROW` on non-bulk/non-rewritten
+   `Miss`, `PRESENT` on `Claim` `Hit`) and a subsequent `Micro::Branch` in the
+   same step evaluates via `kleene` to `Some(!value)` for every value in that
+   domain, the action's TLA+ guard is identically `FALSE` and the step is
+   dropped.
+   *Soundness:* both remove zero reachable transitions (exact equivalence).
+2. **Exact `known` resets** (`reduce::tighten_known_resets`).
+   On built-in status models, a backward pass computes `needed_known[u]`, the
+   union of `filter` statuses of every `Write` reachable from PC `u` before
+   `known` is overwritten by a `Write` hit or `Havoc`. A forward pass computes
+   a lower bound on `l.known` at entry to each PC and at the end of each
+   action `a: from -> Some(v)`. When `needed_known[v] \subseteq known_after`,
+   every status `v1 \in filter` that any future write can match before `known`
+   is overwritten already belongs to `known_after`, so for any subsequent
+   narrowing `N`, `v1 \in (known_after \cap N) \iff v1 \in (States \cap N)`.
+   Resetting `known` to `States` on `a` (and dropping the `known` field from
+   the process when no remaining `Write` hit can ever see `known # States`)
+   preserves every `no-stale-transition` event identically. When a try write
+   sets a status that does not cover the catch write's filter (for example
+   `DONE` before a catch filtering on `ACTIVE`, or an unguarded catch as in
+   corpus case 99), `needed_known[v]` is not a subset of `known_after`, so
+   `known` stays live and the stale transition is reported.
+3. **Unobserved non-narrowing read bypass** (`reduce::bypass_unobserved_reads`).
+   An outside-transaction, non-atomic, non-throwing, non-exact, full-status
+   `StmtKind::Read` on the tracked row (`nums` and `matches` empty, `field`
+   dead at `to`, no `known` narrowing, no `Choose`/`Hear`/`IterStart`/`TxEnd`/
+   `Pause`, and branches whose leaves are only `Opaque`/`Status`/`Matched`
+   testing at most `field` without rejecting any value in the read's
+   post-outcome domain) changes no shared variable,
+   raises no event, takes no lock, and writes no live field. Bypassing it
+   (promoting its target's actions to `idle` when `from = None`, or folding
+   its continuations into incoming edges when `from = Some(u)`) preserves
+   every behaviour of `M`: any trace of `M` that executes the read is
+   simulated in `M'` by skipping that silent step. To avoid false alarms:
+   - bypassing a `Miss` edge into a non-idle target requires either
+     `!read.needs_born` or every statement reachable from the target also
+     carrying `needs_born` (since `needs_born` guards `Miss` as well as `Hit`),
+   - bypassing a `Hit` edge requires either a bypassable `Miss` to the same
+     target or every statement reachable from the target being on the tracked
+     row, requiring existence (`Write`/`Read`/`LockRow` without `Outcome::Other`
+     or absent-only `Outcome::Miss` into a non-idle continuation), and
+     dominating the read's `needs_born` and `needs_set` guards; then whenever
+     `M'` hits a reachable statement, `M` could run the read immediately before
+     it.
+4. **Bisimilar PC merging, idle-subsumed PC collapse, and single-step
+   transaction folding** (`reduce::merge_bisimilar_pcs`,
+   `reduce::collapse_idle_subsumed`, `reduce::all_txs_single_step`).
+   - Partition refinement merges non-idle PCs within a process that have
+     identical outgoing `(stmt, micro, target_class, resets)` sets (strong
+     bisimulation: identical events, locations, and traces).
+   - When the model has no lease (`!has_lease`), a non-idle PC `n` that no
+     incoming action enters with an open transaction and whose outgoing
+     actions all exist verbatim from `idle` is *idle-subsumed*: any incoming
+     edge resetting every local field to its idle default redirects to `idle`.
+     Every behaviour of `M` is preserved because a run at `n` holds no lock,
+     transaction, lease, or non-default local field and `idle` offers every
+     action `n` offered. Pure `idle -> idle` `Outcome::Miss` stutters (which
+     modify no shared variable and raise no event) are dropped.
+   - When every transaction in the model finishes in one step (`!leaves_tx_open`,
+     no `Commit`/`Pause`/pending child/message/claim/delta, and no
+     `Write`/`Create`/`Havoc` hit rolling back in the same step), `rowLock =
+     NONE` and `committed = status` hold at every state boundary, so
+     transaction state variables are omitted while `stmt.in_tx` and
+     `Micro::TxEnd` remain for trace formatting.
+5. **Stateless processes** (`Proc::is_stateless`, `tla.rs`).
+   When a model has no lease and every action of a process starts and ends
+   `idle` without leaving a transaction open (or it has no actions left after
+   reduction), its process variable is
+   invariantly `[i \in Runs_i |-> Idle_i]` and no shared lock/ownership ever
+   names `<<pid, k>>`. Its guard, shared updates, and events are independent
+   of `k`. Omitting `p{pid}` from `VARIABLES`/`Fingerprint`, omitting
+   `Runs{pid}` from `Sym`, and emitting parameterless actions (`me == <<pid,
+   1>>`) in the process's original `Next` position is an exact 1-to-1
+   isomorphism of the reachable state graph.
+6. **Single active run under subsumed havoc** (`Model::single_active_run`,
+   `compile.rs`, `tla.rs`).
+   When a built-in status model (`promise.is_none()`) has a subsumed `Havoc`
+   step (`havoc.is_some()`, which already requires one row, no lease, no
+   parent row, no counters/outbox/marks, and empty `set_later`) and no
+   providers (`providers.is_empty()`), every shared-state change that another
+   process or another concurrent run could make while `rowLock = NONE /\
+   atomic = NONE` is already subsumed by `Havoc`, and `Havoc` reaches every
+   `(status, born)` pair and every `ReachEv`/`Exit` event on its own. For any
+   trace of the full model `M` raising an event in step `e_n` of run `(P_i,
+   k)`, keeping only that single run's steps `a_1..a_r = e_n` and replacing
+   every interleaving of other runs between steps where `(P_i, k)` holds
+   neither `rowLock` nor `atomic` by `Havoc` steps produces a valid trace of
+   `M'` raising the exact same event at the exact same place with the exact
+   same `(from, to)`. Conversely, every trace of `M'` is a trace of `M` where
+   all other runs stay idle. Encoding this in one TLA+ module with a single
+   `active` variable (`0` when all stateful processes are idle, `pid` while
+   `p{pid}` is active; `Havoc` leaves `active` unchanged and runs freely
+   whenever `rowLock = NONE /\ atomic = NONE`) reduces the state space from
+   `O(\prod L_i)` to `O(\sum L_i)` and eliminates `SYMMETRY Sym` with exact
+   event parity on both `everystate` and TLC. User promises with tracked
+   numeric values do not enable `single_active_run` because refinement can
+   follow computed values in `Followed` outside the `Values` range that
+   `Havoc` chooses from.
+
+`tests/catch_reduction.rs` tests every reduction and its soundness guards on
+hand-written IR and on `.github/scripts/catch-project.py` (8 methods on one
+entity, both shapes) across `everystate` and TLC.
 
 ## Write summaries
 

@@ -16,6 +16,7 @@ mod finish;
 mod graph;
 mod names;
 mod proc;
+mod reduce;
 mod specialize;
 mod summaries;
 mod units;
@@ -272,6 +273,11 @@ pub struct Model {
     pub collapsed: Vec<(usize, String)>,
     /// The havocs of the row as one step of the model, when they can be.
     pub havoc: Option<HavocStep>,
+    /// Under a subsumed `Havoc` step on a built-in status model with no
+    /// providers, every shared-state change another process or concurrent run
+    /// could make outside a held lock is already subsumed by `Havoc`, so at
+    /// most one run across all processes needs to be non-idle at a time.
+    pub single_active_run: bool,
 }
 
 /// Code the extractor cannot follow, as one step of the model instead of a
@@ -396,7 +402,20 @@ pub struct Counter {
 }
 /// The local field saying the run took the lease.
 pub const TOOK: &str = "took";
-#[derive(Debug, Clone)]
+impl Proc {
+    /// Whether every action of this process starts and ends `idle` without
+    /// leaving a transaction open (or it has no actions at all), so a run never
+    /// holds local state across steps (when the model has no lease).
+    pub fn is_stateless(&self, has_lease: bool) -> bool {
+        self.actions.is_empty()
+            || (!has_lease
+                && self.actions.iter().all(|a| {
+                    a.from.is_none() && a.to.is_none() && !reduce::leaves_tx_open(&self.stmts, a)
+                }))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stmt {
     pub kind: StmtKind,
     pub at: Loc,
@@ -425,7 +444,7 @@ pub struct Stmt {
 
 /// A statement of a havoc-only process that another one stands for in the
 /// model: where it is, and in which process.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
     pub process: String,
     pub at: Loc,
@@ -560,7 +579,7 @@ impl NUpdate {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StmtKind {
     Create {
         status: Vals,
@@ -702,7 +721,7 @@ pub enum Outcome {
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Micro {
     Branch {
         cond: PCond,
