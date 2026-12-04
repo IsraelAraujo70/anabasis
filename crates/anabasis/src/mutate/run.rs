@@ -6,20 +6,22 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use miette::Report as Error;
+use miette::{Report as Error, miette};
 use oxc_allocator::Allocator;
 
 use crate::adapter::table::TableAccess;
-use crate::baseline::{self, Entry};
+use crate::baseline;
 use crate::check::{self, Verdict};
-use crate::config::TypecheckMode;
+use crate::config::{RefinementConfig, TypecheckMode};
 use crate::ir::{
     Cond, Entity, Ir, Key, KeyPart, Lock, NumField, Op, Process, Provider, Rule, Term,
     TransitionTable, Uncovered, UserPromise,
 };
 
 use super::typecheck::{self, CheckResult, Setup, Typechecker};
-use super::{Edit, Mutant, Options, Original, Outcome, Report, Status, Threshold, VERSION, report};
+use super::{
+    Edit, Kill, Mutant, Options, Original, Outcome, Report, Status, Threshold, VERSION, report,
+};
 
 /// What slices were compiled (`built`) and model-checked (`checked`) for one
 /// mutant (recorded for unit tests proving unselected / over-budget slices are
@@ -55,18 +57,27 @@ struct SelectedSlice {
 struct OriginalState {
     /// How many findings it has of each name ([`finding_name`]): a second
     /// finding with a name it has once is new, as for the baseline.
-    findings: BTreeMap<Entry, usize>,
+    findings: BTreeMap<Kill, usize>,
     too_large: BTreeSet<String>,
+    /// Selected refinements that were already `Verdict::Violated` on the
+    /// original project (`"<Entity>: refinement/<name>"`). Because refinement
+    /// checking stops at the first counterexample, an already-violated
+    /// refinement can neither soundly kill nor declare a mutant `survived`
+    /// (mutants changing it without another kill become `unknown`).
+    violated_refinements: BTreeSet<String>,
     uncovered: BTreeMap<(String, String), usize>,
     havoc_calls: usize,
     /// Only the models of some entities are checked (`--entity`).
     scoped: bool,
 }
 
-/// Cached slice state for models that already went over budget on the
-/// original project, so mutants never re-run the checker on them.
+/// Cached slice state for built-in and user-promise models that already went
+/// over budget on the original project, so mutants never re-run the checker on
+/// them.
 struct OverBudget {
-    /// Slices in `orig.too_large` whose model could not even be built on the
+    /// Built-in and user-promise slices in `orig.too_large`.
+    too_large: BTreeSet<String>,
+    /// Slices in `too_large` whose model could not even be built on the
     /// original (`runs == 0`): they count as changed by every mutant that
     /// changes the IR, without rebuilding them.
     unbuilt: BTreeSet<String>,
@@ -79,14 +90,31 @@ struct OverBudget {
     cache_built: Vec<String>,
 }
 
-/// What running `check_since_of` on a mutant produced.
+/// Cached slice state for selected `[[refinements]]` entries on the original
+/// project, used to diff refinement slices and skip over-budget refinements
+/// without re-running the checker.
+struct OriginalRefinements {
+    /// Selected refinement configs in `anabasis.toml` order.
+    selected: Vec<RefinementConfig>,
+    /// Keys of selected refinements whose concrete model could not be built on
+    /// the original (`slice.is_over()` or `report.runs == 0`): treated as
+    /// changed by every IR-changing mutant without rebuilding or re-checking.
+    unbuilt: BTreeSet<String>,
+    /// Built original refinement slices (`!slice.is_over()`, stamped with
+    /// `opts.budget`), keyed by `RefinementSlice::key()`.
+    slices: BTreeMap<String, check::refine::RefinementSlice>,
+}
+
+/// What running `check_since_of` (and refinement checks) on a mutant produced.
 struct Checked {
-    /// Slices that differ from the original's (`Incremental::changed`).
+    /// Slices that differ from the original's (`Incremental::changed` plus
+    /// changed refinement slices).
     changed: Vec<String>,
     /// Slices that went over their budget in the mutant's report.
     too_large: BTreeSet<String>,
-    /// Finding names in the mutant's report (`baseline::entries`).
-    findings: Vec<Entry>,
+    /// Finding names in the mutant's report (built-in, user promises, and
+    /// refinements).
+    findings: Vec<Kill>,
 }
 
 /// What was observed when preparing, extracting, and checking one mutant.
@@ -117,7 +145,7 @@ enum Observed {
 struct Decision {
     status: Status,
     covered_by: Vec<String>,
-    killed_by: Vec<Entry>,
+    killed_by: Vec<Kill>,
     why: Option<String>,
 }
 
@@ -154,10 +182,24 @@ fn run_recording_work_with_data(
     data: &'static TableAccess,
 ) -> Result<(Report, Vec<String>, Vec<MutantWork>), Error> {
     let original = load_with_data(dir, None, data)?;
-    crate::validate_entities(&original.ir, &options.entities)?;
+    let project_root = dir
+        .canonicalize()
+        .map_err(|e| miette!("cannot open project {}: {e}", dir.display()))?;
+    crate::validate_entities_with_refinements(
+        &original.ir,
+        &original.config.refinements,
+        &options.entities,
+    )?;
     let opts = crate::options(check::Checker::everystate(), &original.config, None)?;
     let entities = &options.entities;
     let keep = |entity: &str| entities.is_empty() || entities.iter().any(|n| n == entity);
+    let selected_refinements: Vec<RefinementConfig> = original
+        .config
+        .refinements
+        .iter()
+        .filter(|r| r.target_entity().is_ok_and(&keep))
+        .cloned()
+        .collect();
 
     let min_score_pct = match options.min_score.or(original.config.mutate.min_score) {
         Some(v) => Some(super::validate_min_score(v, "min_score")?),
@@ -172,28 +214,81 @@ fn run_recording_work_with_data(
         Setup::Disabled { note } => (None, note),
     };
 
+    let orig_started = Instant::now();
     let mut orig_inc =
         check::check_since_of(&original.ir, &opts, &check::Baseline::default(), &keep)?;
+
+    let mut orig_ref_slices_map = BTreeMap::new();
+    let mut orig_ref_unbuilt = BTreeSet::new();
+    if !selected_refinements.is_empty() {
+        let ref_end = orig_started + Duration::from_secs(opts.budget.total);
+        let orig_ref_slices = check::refine::slices_of(
+            &original.ir,
+            &project_root,
+            &selected_refinements,
+            &opts,
+            &|_| true,
+            Some((&opts.budget, ref_end)),
+        )?;
+        let slice_refs: Vec<&check::refine::RefinementSlice> = orig_ref_slices.iter().collect();
+        let ref_reports = check::refine::check_slices_isolated(
+            &slice_refs,
+            &opts.checker,
+            &opts.budget,
+            ref_end,
+        )?;
+        for (slice, rep) in orig_ref_slices.into_iter().zip(&ref_reports) {
+            let key = slice.key();
+            if slice.is_over() || (rep.verdict == Verdict::TooLarge && rep.runs == 0) {
+                orig_ref_unbuilt.insert(key);
+            } else {
+                orig_ref_slices_map.insert(key, slice);
+            }
+        }
+        orig_inc.report.refinements = ref_reports;
+    }
     original.functions.annotate(&mut orig_inc.report);
 
-    let orig_entries = baseline::entries(&orig_inc.report, &[]);
+    let mut orig_kills: Vec<Kill> = baseline::entries(&orig_inc.report, &[])
+        .into_iter()
+        .map(Kill::from)
+        .collect();
+    let orig_opaque = uncovered_positions(&original.ir.uncovered);
+    for r in &orig_inc.report.refinements {
+        orig_kills.extend(refinement_kills(r, &orig_opaque));
+    }
+
     let orig_too_large = too_large_slices(&orig_inc.report);
+    let orig_violated_refinements: Vec<String> = orig_inc
+        .report
+        .refinements
+        .iter()
+        .filter(|r| r.verdict == Verdict::Violated)
+        .map(|r| format!("{}: refinement/{}", r.entity, r.name))
+        .collect();
+    let builtin_too_large: BTreeSet<String> = builtin_too_large_slices(&orig_inc.report);
     let orig_state = OriginalState {
-        findings: counted(orig_entries.iter().map(finding_name)),
+        findings: counted(orig_kills.iter().map(finding_name)),
         too_large: orig_too_large.iter().cloned().collect(),
+        violated_refinements: orig_violated_refinements.iter().cloned().collect(),
         uncovered: uncovered_multiset(&original.ir.uncovered),
         havoc_calls: original.calls.havoc,
         scoped: !entities.is_empty(),
     };
-    let over_budget = (!orig_state.too_large.is_empty()).then(|| {
+    let over_budget = (!builtin_too_large.is_empty()).then(|| {
         build_over_budget_cache(
             &original.ir,
             &opts,
             &orig_inc.report,
-            &orig_state.too_large,
+            &builtin_too_large,
             &keep,
         )
     });
+    let orig_refs = OriginalRefinements {
+        selected: selected_refinements,
+        unbuilt: orig_ref_unbuilt,
+        slices: orig_ref_slices_map,
+    };
     let cache_built = over_budget
         .as_ref()
         .map(|ob| ob.cache_built.clone())
@@ -205,12 +300,15 @@ fn run_recording_work_with_data(
     for mutant in mutants {
         let (obs, work) = observe(
             dir,
+            &project_root,
             &mutant,
             &opts,
             &orig_state,
             &original.ir,
             &orig_inc.baseline,
             over_budget.as_ref(),
+            &original.config.refinements,
+            &orig_refs,
             typechecker.as_ref(),
             data,
             &keep,
@@ -243,6 +341,12 @@ fn run_recording_work_with_data(
             orig_too_large.join(", ")
         ));
     }
+    if !orig_violated_refinements.is_empty() {
+        notes.push(format!(
+            "on the original project, {} already failed refinement: because refinement checking stops at the first counterexample, a mutant that changes one of these refinements and is not killed elsewhere has no verdict (unknown); fix the pre-existing refinement violation first, or pass `--entity` to leave it out",
+            orig_violated_refinements.join(", ")
+        ));
+    }
     if outcomes.is_empty() {
         notes.push("no mutant to check: the score says nothing about the promises".into());
     }
@@ -255,7 +359,7 @@ fn run_recording_work_with_data(
         score,
         threshold,
         original: Original {
-            findings: orig_entries.len(),
+            findings: orig_kills.len(),
             too_large: orig_too_large,
         },
         mutants: outcomes,
@@ -275,9 +379,18 @@ fn load_with_data(
     let allocator = Allocator::default();
     let mut project = crate::project::Project::load_with(&allocator, dir, replaced)?;
     project.data = data;
-    crate::check_config(&project)?;
-    let promises = crate::promises::read(&project)?;
-    let (ir, calls) = crate::extract::extract(&project, &promises)?;
+    // Mutants only replace a TypeScript source file in memory, never
+    // `anabasis.toml`, `prisma/schema.prisma`, or `.tla` specs, so validating
+    // config and `.tla` specs once on the original load suffices and avoids
+    // re-parsing unselected `.tla` files per mutant.
+    if replaced.is_none() {
+        crate::check_config(&project)?;
+    }
+    let mut promises = crate::promises::read(&project)?;
+    let real_promises = promises.promises.len();
+    crate::add_refinement_field_hints(&project, &mut promises)?;
+    let (mut ir, calls) = crate::extract::extract(&project, &promises)?;
+    ir.promises.truncate(real_promises);
     let functions = baseline::Functions::of(&project);
     Ok(crate::Loaded {
         ir,
@@ -291,17 +404,20 @@ fn load_with_data(
 /// Applies `mutant` in memory, parses/extracts, optionally typechecks with
 /// `tsc`, and (unless already `invalid`, `not_modeled`, `same_ir`, or proven
 /// unable to affect any selected entity under `--entity`) checks the selected
-/// slices that changed against `orig_baseline`, skipping any slice that
-/// already went over budget on the original project.
+/// slices that changed against `orig_baseline` and `orig_refs`, skipping any
+/// slice that already went over budget on the original project.
 #[allow(clippy::too_many_arguments)]
 fn observe(
     dir: &Path,
+    project_root: &Path,
     mutant: &Mutant,
     opts: &check::Options,
     orig: &OriginalState,
     orig_ir: &Ir,
     orig_baseline: &check::Baseline,
     over_budget: Option<&OverBudget>,
+    all_refinements: &[RefinementConfig],
+    orig_refs: &OriginalRefinements,
     typechecker: Option<&Typechecker>,
     data: &'static TableAccess,
     keep: &dyn Fn(&str) -> bool,
@@ -369,13 +485,16 @@ fn observe(
     // Under `--entity`, when no selected slice was unbuilt on the original,
     // cheaply prove whether the IR diff can affect any selected entity's model
     // before compiling or checking any selected model.
-    let has_unbuilt_selected = over_budget.is_some_and(|ob| !ob.unbuilt.is_empty());
+    let has_unbuilt_selected =
+        over_budget.is_some_and(|ob| !ob.unbuilt.is_empty()) || !orig_refs.unbuilt.is_empty();
     if orig.scoped
         && !has_unbuilt_selected
-        && !ir_diff_may_affect_entities(orig_ir, &loaded.ir, &opts.scope, keep)
+        && !ir_diff_may_affect_entities(orig_ir, &loaded.ir, &opts.scope, all_refinements, keep)
     {
         let unselected_may_read =
-            ir_diff_may_affect_entities(orig_ir, &loaded.ir, &opts.scope, &|e| !keep(e));
+            ir_diff_may_affect_entities(orig_ir, &loaded.ir, &opts.scope, all_refinements, &|e| {
+                !keep(e)
+            });
         return (
             Observed::Extracted {
                 uncovered: loaded.ir.uncovered,
@@ -391,10 +510,25 @@ fn observe(
             MutantWork::default(),
         );
     }
-    match check_mutant(&loaded, opts, orig, orig_baseline, over_budget, keep) {
+    match check_mutant(
+        &loaded,
+        project_root,
+        opts,
+        orig,
+        orig_baseline,
+        over_budget,
+        orig_refs,
+        keep,
+    ) {
         Ok((checked, work)) => {
             let unselected_may_read = if orig.scoped && checked.changed.is_empty() {
-                ir_diff_may_affect_entities(orig_ir, &loaded.ir, &opts.scope, &|e| !keep(e))
+                ir_diff_may_affect_entities(
+                    orig_ir,
+                    &loaded.ir,
+                    &opts.scope,
+                    all_refinements,
+                    &|e| !keep(e),
+                )
             } else {
                 false
             };
@@ -422,13 +556,41 @@ fn observe(
     }
 }
 
-/// Checks `loaded` against `orig_baseline`, never re-running the model checker
-/// on slices that already went over budget on the original project and never
-/// compiling unselected entities under `--entity`.
+/// Checks `loaded` against `orig_baseline` and `orig_refs`, never re-running
+/// the model checker on slices that already went over budget on the original
+/// project and never compiling unselected entities under `--entity`.
+#[allow(clippy::too_many_arguments)]
 fn check_mutant(
     loaded: &crate::Loaded,
+    project_root: &Path,
     opts: &check::Options,
     orig: &OriginalState,
+    orig_baseline: &check::Baseline,
+    over_budget: Option<&OverBudget>,
+    orig_refs: &OriginalRefinements,
+    keep: &dyn Fn(&str) -> bool,
+) -> Result<(Checked, MutantWork), String> {
+    let mutant_started = Instant::now();
+    let (mut checked, mut work) =
+        check_builtin_and_promises(loaded, opts, orig_baseline, over_budget, keep)?;
+    if !orig_refs.selected.is_empty() {
+        let ref_end = mutant_started + Duration::from_secs(opts.budget.total);
+        let (ref_checked, ref_work) =
+            check_refinements(loaded, project_root, opts, orig, orig_refs, ref_end)?;
+        checked.changed.extend(ref_checked.changed);
+        checked.too_large.extend(ref_checked.too_large);
+        checked.findings.extend(ref_checked.findings);
+        work.built.extend(ref_work.built);
+        work.checked.extend(ref_work.checked);
+    }
+    Ok((checked, work))
+}
+
+/// Checks selected built-in and user-promise slices on `loaded`, skipping any
+/// slice that already went over budget on the original project.
+fn check_builtin_and_promises(
+    loaded: &crate::Loaded,
+    opts: &check::Options,
     orig_baseline: &check::Baseline,
     over_budget: Option<&OverBudget>,
     keep: &dyn Fn(&str) -> bool,
@@ -437,8 +599,11 @@ fn check_mutant(
         let mut inc = check::check_since_of(&loaded.ir, opts, orig_baseline, keep)
             .map_err(|e| e.to_string())?;
         loaded.functions.annotate(&mut inc.report);
-        let too_large = too_large_slices(&inc.report).into_iter().collect();
-        let findings = baseline::entries(&inc.report, &[]);
+        let too_large = builtin_too_large_slices(&inc.report);
+        let findings = baseline::entries(&inc.report, &[])
+            .into_iter()
+            .map(Kill::from)
+            .collect();
         let built: Vec<String> = check::slice_keys(&loaded.ir)
             .into_iter()
             .filter(|(e, _)| keep(e))
@@ -463,7 +628,7 @@ fn check_mutant(
     //    changed, compiling ONLY those `built_over` slices (never unselected
     //    entities or `unbuilt` slices) and running zero model-checker work.
     let mut changed_over: BTreeSet<String> = ob.unbuilt.iter().cloned().collect();
-    let built_over: BTreeSet<String> = orig.too_large.difference(&ob.unbuilt).cloned().collect();
+    let built_over: BTreeSet<String> = ob.too_large.difference(&ob.unbuilt).cloned().collect();
     if !built_over.is_empty() {
         let (slices, built_keys) = slices_budgeted_of(&loaded.ir, opts, &opts.budget, &built_over);
         work.built.extend(built_keys);
@@ -486,15 +651,12 @@ fn check_mutant(
     //    original.
     let mut check_ir = loaded.ir.clone();
     check_ir.promises.retain(|p| {
-        keep(&p.entity)
-            && !orig
-                .too_large
-                .contains(&format!("{}: {}", p.entity, p.name))
+        keep(&p.entity) && !ob.too_large.contains(&format!("{}: {}", p.entity, p.name))
     });
     let mut fully_over_entities = BTreeSet::new();
     let mut mixed_over_entities = BTreeSet::new();
     for entity in &check_ir.entities {
-        if keep(&entity.name) && orig.too_large.contains(&entity.name) {
+        if keep(&entity.name) && ob.too_large.contains(&entity.name) {
             let has_kept_promise = check_ir.promises.iter().any(|p| p.entity == entity.name);
             if has_kept_promise {
                 mixed_over_entities.insert(entity.name.clone());
@@ -506,7 +668,7 @@ fn check_mutant(
 
     let mut all_changed: BTreeSet<String> = changed_over;
     let mut all_too_large: BTreeSet<String> = BTreeSet::new();
-    let mut all_findings: Vec<Entry> = Vec::new();
+    let mut all_findings: Vec<Kill> = Vec::new();
 
     // 2a. Non-mixed selected entities: reuse `orig_baseline` directly.
     let keep_non_mixed = |entity: &str| {
@@ -529,11 +691,12 @@ fn check_mutant(
         );
         work.checked.extend(inc.checked);
         all_changed.extend(inc.changed);
-        all_too_large.extend(too_large_slices(&inc.report));
+        all_too_large.extend(builtin_too_large_slices(&inc.report));
         all_findings.extend(
             baseline::entries(&inc.report, &[])
                 .into_iter()
-                .filter(|e| !orig.too_large.contains(&entry_slice_key(e))),
+                .map(Kill::from)
+                .filter(|e| !ob.too_large.contains(&kill_slice_key(e))),
         );
     }
 
@@ -583,7 +746,7 @@ fn check_mutant(
                     .into_iter()
                     .filter(|k| !mixed_over_entities.contains(k)),
             );
-            for key in too_large_slices(&inc.report) {
+            for key in builtin_too_large_slices(&inc.report) {
                 if !mixed_over_entities.contains(&key) {
                     all_too_large.insert(key);
                 }
@@ -591,7 +754,8 @@ fn check_mutant(
             all_findings.extend(
                 baseline::entries(&inc.report, &[])
                     .into_iter()
-                    .filter(|e| !orig.too_large.contains(&entry_slice_key(e))),
+                    .map(Kill::from)
+                    .filter(|e| !ob.too_large.contains(&kill_slice_key(e))),
             );
         }
     }
@@ -610,6 +774,117 @@ fn check_mutant(
             changed,
             too_large: all_too_large,
             findings: all_findings,
+        },
+        work,
+    ))
+}
+
+/// Checks selected `[[refinements]]` slices that changed between the original
+/// and `loaded`, skipping any refinement that already went over budget or was
+/// already violated on the original project and never rebuilding unbuilt
+/// original refinements.
+fn check_refinements(
+    loaded: &crate::Loaded,
+    project_root: &Path,
+    opts: &check::Options,
+    orig: &OriginalState,
+    orig_refs: &OriginalRefinements,
+    ref_end: Instant,
+) -> Result<(Checked, MutantWork), String> {
+    opts.scope.validate(&loaded.ir).map_err(|e| e.to_string())?;
+    let mut work = MutantWork::default();
+    let mut changed_set: BTreeSet<String> = orig_refs.unbuilt.iter().cloned().collect();
+    let mut too_large: BTreeSet<String> = BTreeSet::new();
+    let mut findings: Vec<Kill> = Vec::new();
+
+    let buildable: Vec<RefinementConfig> = orig_refs
+        .selected
+        .iter()
+        .filter(|cfg| {
+            cfg.target_entity().is_ok_and(|entity| {
+                !orig_refs
+                    .unbuilt
+                    .contains(&format!("{entity}: refinement/{}", cfg.name))
+            })
+        })
+        .cloned()
+        .collect();
+
+    if !buildable.is_empty() {
+        let mutant_slices = check::refine::slices_of(
+            &loaded.ir,
+            project_root,
+            &buildable,
+            opts,
+            &|_| true,
+            Some((&opts.budget, ref_end)),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut to_check: Vec<check::refine::RefinementSlice> = Vec::new();
+        for slice in mutant_slices {
+            let key = slice.key();
+            work.built.push(key.clone());
+            let changed = slice.is_over() || orig_refs.slices.get(&key) != Some(&slice);
+            if !changed {
+                continue;
+            }
+            changed_set.insert(key.clone());
+            if orig.too_large.contains(&key) || orig.violated_refinements.contains(&key) {
+                // Already over budget or already violated on the original:
+                // skip checker work (single-counterexample refinement checks
+                // cannot soundly diff against an already-violated baseline).
+                continue;
+            }
+            if slice.is_over() {
+                // Hit build budget on the mutant: no verdict (`unknown`).
+                too_large.insert(key);
+                continue;
+            }
+            work.checked.push(key);
+            to_check.push(slice);
+        }
+
+        if !to_check.is_empty() {
+            let slice_refs: Vec<&check::refine::RefinementSlice> = to_check.iter().collect();
+            let mut reports = check::refine::check_slices_isolated(
+                &slice_refs,
+                &opts.checker,
+                &opts.budget,
+                ref_end,
+            )
+            .map_err(|e| e.to_string())?;
+            let opaque_positions = uncovered_positions(&loaded.ir.uncovered);
+            for rep in &mut reports {
+                for f in &mut rep.findings {
+                    f.function = Some(loaded.functions.name(&f.at));
+                }
+                let key = format!("{}: refinement/{}", rep.entity, rep.name);
+                if rep.verdict == Verdict::TooLarge {
+                    too_large.insert(key);
+                } else if rep.verdict == Verdict::Violated {
+                    findings.extend(refinement_kills(rep, &opaque_positions));
+                }
+            }
+        }
+    }
+
+    let mut changed = Vec::with_capacity(changed_set.len());
+    for cfg in &orig_refs.selected {
+        if let Ok(entity) = cfg.target_entity() {
+            let key = format!("{entity}: refinement/{}", cfg.name);
+            if changed_set.remove(&key) {
+                changed.push(key);
+            }
+        }
+    }
+    changed.extend(changed_set);
+
+    Ok((
+        Checked {
+            changed,
+            too_large,
+            findings,
         },
         work,
     ))
@@ -732,6 +1007,7 @@ fn build_over_budget_cache(
     };
 
     OverBudget {
+        too_large: orig_too_large.clone(),
         unbuilt,
         orig_slices,
         cache_built,
@@ -1054,19 +1330,28 @@ fn excluded_for_slice(
 }
 
 /// Sound IR-level over-approximation: returns `false` ONLY when it is
-/// guaranteed that no slice (built-in or user promise) of any entity matched
-/// by `target_pred` can differ between `orig_ir` and `mutant_ir` (nor fail
-/// scope validation). Never builds any model.
+/// guaranteed that no slice (built-in, user promise, or refinement) of any
+/// entity matched by `target_pred` can differ between `orig_ir` and
+/// `mutant_ir` (nor fail scope validation). Never builds any model.
 fn ir_diff_may_affect_entities(
     orig_ir: &Ir,
     mutant_ir: &Ir,
     scope: &check::Scope,
+    refinements: &[RefinementConfig],
     target_pred: &dyn Fn(&str) -> bool,
 ) -> bool {
     let mut target_entities = BTreeSet::new();
     let mut counts_calls = false;
     let mut counts_rows = false;
     let mut lease_fields = BTreeSet::new();
+
+    for r in refinements {
+        if let Ok(entity) = r.target_entity()
+            && target_pred(entity)
+        {
+            target_entities.insert(entity.to_owned());
+        }
+    }
 
     for ir in [orig_ir, mutant_ir] {
         for e in &ir.entities {
@@ -1427,19 +1712,23 @@ fn decide(orig: &OriginalState, obs: Observed) -> Decision {
     let covered_by = checked.changed;
 
     // A finding is new when the original has fewer of its name. One in a
-    // model the original could not finish is not known to be new.
+    // model the original could not finish — or in a refinement that already
+    // failed on the original (single-counterexample short-circuit) — is not
+    // known to be new.
     let mut left = orig.findings.clone();
     let mut new = Vec::new();
     for entry in checked.findings {
+        let slice_key = kill_slice_key(&entry);
         match left.get_mut(&finding_name(&entry)) {
             Some(n) if *n > 0 => *n -= 1,
-            _ if orig.too_large.contains(&entry_slice_key(&entry)) => {}
+            _ if orig.too_large.contains(&slice_key)
+                || orig.violated_refinements.contains(&slice_key) => {}
             _ => new.push(entry),
         }
     }
     // A finding at code the extractor does not follow is the model's
     // "anything may happen" there, not a promise noticing the mutation.
-    let (opaque, killed_by): (Vec<Entry>, Vec<Entry>) = new.into_iter().partition(|e| e.opaque);
+    let (opaque, killed_by): (Vec<Kill>, Vec<Kill>) = new.into_iter().partition(|e| e.opaque);
     if !killed_by.is_empty() {
         return Decision {
             status: Status::Killed,
@@ -1477,6 +1766,24 @@ fn decide(orig: &OriginalState, obs: Observed) -> Decision {
         .collect();
     if !over.is_empty() {
         let why = format!("over budget: {}", over.join(", "));
+        return Decision {
+            status: Status::Unknown,
+            covered_by,
+            killed_by: Vec::new(),
+            why: Some(why),
+        };
+    }
+
+    let pre_violated: Vec<&str> = covered_by
+        .iter()
+        .filter(|k| orig.violated_refinements.contains(*k))
+        .map(String::as_str)
+        .collect();
+    if !pre_violated.is_empty() {
+        let why = format!(
+            "already violated on the original: {}",
+            pre_violated.join(", ")
+        );
         return Decision {
             status: Status::Unknown,
             covered_by,
@@ -1591,8 +1898,58 @@ fn not_modeled_why(
     }
 }
 
-/// The `Slice::key` of every slice that went over its budget in `report`.
-fn too_large_slices(report: &check::Report) -> Vec<String> {
+/// Exact `(file, line, column)` positions of all extractor `uncovered` entries,
+/// used to mark refinement findings at unfollowed code as `opaque`.
+fn uncovered_positions(uncovered: &[Uncovered]) -> BTreeSet<(String, u32, u32)> {
+    uncovered
+        .iter()
+        .map(|u| (u.at.file.clone(), u.at.line, u.at.column))
+        .collect()
+}
+
+/// Converts a violated [`check::RefinementReport`]'s findings into line-free,
+/// deterministic [`Kill`] entries (matching `baseline::entries` discipline
+/// without weakening `anabasis.baseline.toml`'s refusal of `refinement/...`).
+fn refinement_kills(
+    report: &check::RefinementReport,
+    opaque_positions: &BTreeSet<(String, u32, u32)>,
+) -> Vec<Kill> {
+    if report.verdict != Verdict::Violated {
+        return Vec::new();
+    }
+    let promise = format!("refinement/{}", report.name);
+    report
+        .findings
+        .iter()
+        .map(|f| {
+            let opaque = opaque_positions.contains(&(f.at.file.clone(), f.at.line, f.at.column))
+                || f.trace.iter().any(|s| {
+                    opaque_positions.contains(&(s.at.file.clone(), s.at.line, s.at.column))
+                        || s.what.contains("runs code anabasis cannot follow")
+                });
+            Kill {
+                promise: promise.clone(),
+                entity: report.entity.clone(),
+                file: Some(f.at.file.clone()),
+                function: Some(
+                    f.function
+                        .clone()
+                        .unwrap_or_else(|| baseline::TOP_LEVEL.to_owned()),
+                ),
+                transition: None,
+                state: None,
+                dead: None,
+                kind: Some(f.kind),
+                property: Some(f.property.clone()),
+                opaque,
+            }
+        })
+        .collect()
+}
+
+/// The slice key of every built-in or user-promise slice that went over its
+/// budget in `report`.
+fn builtin_too_large_slices(report: &check::Report) -> BTreeSet<String> {
     let entities = report
         .entities
         .iter()
@@ -1606,23 +1963,48 @@ fn too_large_slices(report: &check::Report) -> Vec<String> {
     entities.chain(promises).collect()
 }
 
-/// What a finding is compared by: its baseline name without `opaque`, which
-/// says whether a not-covered entry sits at the finding's line and column,
-/// not what the finding is. A mutant that moves either would otherwise turn
-/// a finding the original has into a new one.
-fn finding_name(entry: &Entry) -> Entry {
-    Entry {
+/// The `Slice::key` / `RefinementSlice::key` of every slice that went over its
+/// budget in `report`.
+fn too_large_slices(report: &check::Report) -> Vec<String> {
+    let entities = report
+        .entities
+        .iter()
+        .filter(|e| e.promises.iter().any(|p| p.verdict == Verdict::TooLarge))
+        .map(|e| e.entity.clone());
+    let promises = report
+        .promises
+        .iter()
+        .filter(|p| p.verdict == Verdict::TooLarge)
+        .map(|p| format!("{}: {}", p.entity, p.promise));
+    let refinements = report
+        .refinements
+        .iter()
+        .filter(|r| r.verdict == Verdict::TooLarge)
+        .map(|r| format!("{}: refinement/{}", r.entity, r.name));
+    entities.chain(promises).chain(refinements).collect()
+}
+
+/// What a finding is compared by: its name without `opaque`, which says
+/// whether a not-covered entry sits at the finding's line and column, not what
+/// the finding is. A mutant that moves either would otherwise turn a finding
+/// the original has into a new one.
+fn finding_name(entry: &Kill) -> Kill {
+    Kill {
         opaque: false,
         ..entry.clone()
     }
 }
 
-/// Maps a baseline finding entry to the `Slice::key` that owns it: `Entity`
-/// for a built-in promise, `Entity: name` for `promise/name`.
-fn entry_slice_key(entry: &Entry) -> String {
-    match entry.promise.strip_prefix("promise/") {
-        Some(name) => format!("{}: {name}", entry.entity),
-        None => entry.entity.clone(),
+/// Maps a finding entry to the slice key that owns it: `Entity` for a built-in
+/// promise, `Entity: name` for `promise/name`, and `Entity: refinement/name`
+/// for `refinement/name`.
+fn kill_slice_key(entry: &Kill) -> String {
+    if let Some(name) = entry.promise.strip_prefix("promise/") {
+        format!("{}: {name}", entry.entity)
+    } else if entry.promise.starts_with("refinement/") {
+        format!("{}: {}", entry.entity, entry.promise)
+    } else {
+        entry.entity.clone()
     }
 }
 
@@ -1643,8 +2025,8 @@ mod tests {
         }
     }
 
-    fn entry(promise: &str, entity: &str, func: &str) -> Entry {
-        Entry {
+    fn entry(promise: &str, entity: &str, func: &str) -> Kill {
+        Kill {
             promise: promise.into(),
             entity: entity.into(),
             file: Some("src/a.ts".into()),
@@ -1652,8 +2034,30 @@ mod tests {
             transition: None,
             state: None,
             dead: None,
+            kind: None,
+            property: None,
             opaque: false,
-            reason: None,
+        }
+    }
+
+    fn refine_entry(
+        name: &str,
+        entity: &str,
+        func: &str,
+        kind: check::RefinementViolationKind,
+        property: &str,
+    ) -> Kill {
+        Kill {
+            promise: format!("refinement/{name}"),
+            entity: entity.into(),
+            file: Some("src/ledger.ts".into()),
+            function: Some(func.into()),
+            transition: None,
+            state: None,
+            dead: None,
+            kind: Some(kind),
+            property: Some(property.into()),
+            opaque: false,
         }
     }
 
@@ -1661,6 +2065,7 @@ mod tests {
         OriginalState {
             findings: BTreeMap::new(),
             too_large: BTreeSet::new(),
+            violated_refinements: BTreeSet::new(),
             uncovered: BTreeMap::new(),
             havoc_calls: 0,
             scoped: false,
@@ -1682,6 +2087,20 @@ mod tests {
             "Wallet",
             "WalletsService.close",
         );
+        let f_ref_inv = refine_entry(
+            "ledger-balance",
+            "LedgerAccount",
+            "closeAccount",
+            check::RefinementViolationKind::Invariant,
+            "LedgerStrong!ClosedIsEmpty",
+        );
+        let f_ref_step = refine_entry(
+            "ledger-balance",
+            "LedgerAccount",
+            "closeAccount",
+            check::RefinementViolationKind::Step,
+            "[][LedgerStrong!Next]_vars",
+        );
         let u_orig = uncovered("src/a.ts", 10, 5, "raw SQL");
         let u_shifted = uncovered("src/a.ts", 10, 12, "raw SQL");
         let u_new = uncovered("src/a.ts", 20, 3, "dynamic call");
@@ -1692,7 +2111,7 @@ mod tests {
             obs: Observed,
             status: Status,
             covered_by: Vec<&'static str>,
-            killed_by: Vec<Entry>,
+            killed_by: Vec<Kill>,
             why_contains: Option<&'static str>,
         }
 
@@ -1890,7 +2309,7 @@ mod tests {
                     check: Some(Ok(Checked {
                         changed: vec!["Order".into()],
                         too_large: BTreeSet::new(),
-                        findings: vec![Entry {
+                        findings: vec![Kill {
                             opaque: true,
                             ..f_order.clone()
                         }],
@@ -2079,7 +2498,7 @@ mod tests {
                     check: Some(Ok(Checked {
                         changed: vec!["Order".into()],
                         too_large: BTreeSet::new(),
-                        findings: vec![Entry {
+                        findings: vec![Kill {
                             opaque: true,
                             ..f_order.clone()
                         }],
@@ -2102,7 +2521,7 @@ mod tests {
                         changed: vec!["Order".into(), "Wallet: closed-wallet-is-empty".into()],
                         too_large: BTreeSet::new(),
                         findings: vec![
-                            Entry {
+                            Kill {
                                 opaque: true,
                                 ..f_order.clone()
                             },
@@ -2222,6 +2641,267 @@ mod tests {
                 covered_by: vec![],
                 killed_by: vec![],
                 why_contains: Some("checker did not run"),
+            },
+            Case {
+                name: "new refinement finding kills mutant",
+                orig: orig_empty(),
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    unselected_may_read: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["LedgerAccount: refinement/ledger-balance".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![f_ref_inv.clone()],
+                    })),
+                },
+                status: Status::Killed,
+                covered_by: vec!["LedgerAccount: refinement/ledger-balance"],
+                killed_by: vec![f_ref_inv.clone()],
+                why_contains: None,
+            },
+            Case {
+                name: "pre-existing refinement violation does not falsely kill",
+                orig: OriginalState {
+                    findings: BTreeMap::from([(f_ref_inv.clone(), 1)]),
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    unselected_may_read: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["LedgerAccount: refinement/ledger-balance".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![f_ref_inv.clone()],
+                    })),
+                },
+                status: Status::Survived,
+                covered_by: vec!["LedgerAccount: refinement/ledger-balance"],
+                killed_by: vec![],
+                why_contains: None,
+            },
+            Case {
+                name: "new refinement property in same function kills despite pre-existing violation",
+                orig: OriginalState {
+                    findings: BTreeMap::from([(f_ref_inv.clone(), 1)]),
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    unselected_may_read: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["LedgerAccount: refinement/ledger-balance".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![f_ref_step.clone()],
+                    })),
+                },
+                status: Status::Killed,
+                covered_by: vec!["LedgerAccount: refinement/ledger-balance"],
+                killed_by: vec![f_ref_step.clone()],
+                why_contains: None,
+            },
+            Case {
+                name: "second refinement finding with same identity (multiplicity 1->2) kills",
+                orig: OriginalState {
+                    findings: BTreeMap::from([(f_ref_inv.clone(), 1)]),
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    unselected_may_read: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["LedgerAccount: refinement/ledger-balance".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![f_ref_inv.clone(), f_ref_inv.clone()],
+                    })),
+                },
+                status: Status::Killed,
+                covered_by: vec!["LedgerAccount: refinement/ledger-balance"],
+                killed_by: vec![f_ref_inv.clone()],
+                why_contains: None,
+            },
+            Case {
+                name: "opaque refinement finding only -> not_modeled, never killed",
+                orig: orig_empty(),
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    unselected_may_read: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["LedgerAccount: refinement/ledger-balance".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![Kill {
+                            opaque: true,
+                            ..f_ref_inv.clone()
+                        }],
+                    })),
+                },
+                status: Status::NotModeled,
+                covered_by: vec!["LedgerAccount: refinement/ledger-balance"],
+                killed_by: vec![],
+                why_contains: Some("refinement/ledger-balance"),
+            },
+            Case {
+                name: "new uncovered entry with refinement finding -> not_modeled before killed",
+                orig: orig_empty(),
+                obs: Observed::Extracted {
+                    uncovered: vec![u_new.clone()],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    unselected_may_read: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["LedgerAccount: refinement/ledger-balance".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![f_ref_inv.clone()],
+                    })),
+                },
+                status: Status::NotModeled,
+                covered_by: vec![],
+                killed_by: vec![],
+                why_contains: Some("src/a.ts:20:3: dynamic call"),
+            },
+            Case {
+                name: "finding on refinement too large on original does not kill -> unknown",
+                orig: OriginalState {
+                    too_large: BTreeSet::from(["LedgerAccount: refinement/ledger-balance".into()]),
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    unselected_may_read: false,
+                    check: Some(Ok(Checked {
+                        changed: vec![
+                            "LedgerAccount".into(),
+                            "LedgerAccount: refinement/ledger-balance".into(),
+                        ],
+                        too_large: BTreeSet::new(),
+                        findings: vec![f_ref_inv.clone()],
+                    })),
+                },
+                status: Status::Unknown,
+                covered_by: vec!["LedgerAccount", "LedgerAccount: refinement/ledger-balance"],
+                killed_by: vec![],
+                why_contains: Some("LedgerAccount: refinement/ledger-balance"),
+            },
+            Case {
+                name: "finding on refinement already violated on original does not kill -> unknown",
+                orig: OriginalState {
+                    findings: BTreeMap::from([(f_ref_inv.clone(), 1)]),
+                    violated_refinements: BTreeSet::from([
+                        "LedgerAccount: refinement/ledger-balance".into(),
+                    ]),
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    unselected_may_read: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["LedgerAccount: refinement/ledger-balance".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![f_ref_step.clone()],
+                    })),
+                },
+                status: Status::Unknown,
+                covered_by: vec!["LedgerAccount: refinement/ledger-balance"],
+                killed_by: vec![],
+                why_contains: Some("already violated on the original"),
+            },
+            Case {
+                name: "clean promise kills even when refinement on same entity was already violated on original",
+                orig: OriginalState {
+                    findings: BTreeMap::from([(f_ref_inv.clone(), 1)]),
+                    violated_refinements: BTreeSet::from([
+                        "LedgerAccount: refinement/ledger-balance".into(),
+                    ]),
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    unselected_may_read: false,
+                    check: Some(Ok(Checked {
+                        changed: vec![
+                            "LedgerAccount".into(),
+                            "LedgerAccount: refinement/ledger-balance".into(),
+                        ],
+                        too_large: BTreeSet::new(),
+                        findings: vec![
+                            f_ref_step.clone(),
+                            entry("transition-is-guarded", "LedgerAccount", "closeAccount"),
+                        ],
+                    })),
+                },
+                status: Status::Killed,
+                covered_by: vec!["LedgerAccount", "LedgerAccount: refinement/ledger-balance"],
+                killed_by: vec![entry(
+                    "transition-is-guarded",
+                    "LedgerAccount",
+                    "closeAccount",
+                )],
+                why_contains: None,
+            },
+            Case {
+                name: "already-violated refinement on original does not taint unrelated mutant -> survived",
+                orig: OriginalState {
+                    findings: BTreeMap::from([(f_ref_inv.clone(), 1)]),
+                    violated_refinements: BTreeSet::from([
+                        "LedgerAccount: refinement/ledger-balance".into(),
+                    ]),
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    unselected_may_read: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["Order".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![],
+                    })),
+                },
+                status: Status::Survived,
+                covered_by: vec!["Order"],
+                killed_by: vec![],
+                why_contains: None,
+            },
+            Case {
+                name: "under-budget refinement kills even when built-in entity slice was over budget on original",
+                orig: OriginalState {
+                    too_large: BTreeSet::from(["LedgerAccount".into()]),
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    unselected_may_read: false,
+                    check: Some(Ok(Checked {
+                        changed: vec![
+                            "LedgerAccount".into(),
+                            "LedgerAccount: refinement/ledger-balance".into(),
+                        ],
+                        too_large: BTreeSet::new(),
+                        findings: vec![f_ref_inv.clone()],
+                    })),
+                },
+                status: Status::Killed,
+                covered_by: vec!["LedgerAccount", "LedgerAccount: refinement/ledger-balance"],
+                killed_by: vec![f_ref_inv.clone()],
+                why_contains: None,
             },
         ];
 
@@ -2560,7 +3240,7 @@ mod tests {
             );
             for entry in &outcome.killed_by {
                 assert_ne!(
-                    entry_slice_key(entry),
+                    kill_slice_key(entry),
                     "Order",
                     "mutant {} must not be killed by over-budget built-in slice: {entry:#?}",
                     outcome.id
@@ -2719,12 +3399,14 @@ mod tests {
             &orig,
             &orig,
             &scope,
+            &[],
             &keep_order
         ));
         assert!(!ir_diff_may_affect_entities(
             &orig,
             &orig,
             &scope,
+            &[],
             &keep_invoice
         ));
 
@@ -2740,12 +3422,14 @@ mod tests {
             &orig,
             &mut_inv,
             &scope,
+            &[],
             &keep_order
         ));
         assert!(ir_diff_may_affect_entities(
             &orig,
             &mut_inv,
             &scope,
+            &[],
             &keep_invoice
         ));
 
@@ -2772,6 +3456,7 @@ mod tests {
             &orig,
             &mut_const_lock,
             &scope,
+            &[],
             &keep_order
         ));
 
@@ -2805,13 +3490,361 @@ mod tests {
             &orig,
             &mut_inv_lock,
             &scope,
+            &[],
             &keep_order
         ));
         assert!(ir_diff_may_affect_entities(
             &orig,
             &mut_inv_lock,
             &scope,
+            &[],
             &keep_invoice
         ));
+    }
+
+    #[test]
+    fn over_budget_refinement_slice_is_not_rechecked_on_mutants() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/refine-ledger/fixed");
+        let tmp = std::env::temp_dir().join(format!(
+            "anabasis-over-budget-refine-skip-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        copy_dir_recursive(&root, &tmp);
+
+        // With `values = [-2, 4]` and `states = 4`, built-in `LedgerAccount`
+        // stays under budget (status-only model has 3 distinct states), while
+        // `LedgerAccount: refinement/ledger-balance` (tracking `status` +
+        // `balance`) goes over budget on the original!
+        let toml_path = tmp.join("anabasis.toml");
+        let mut toml = fs::read_to_string(&toml_path).expect("anabasis.toml");
+        toml.push_str("\n[check]\nvalues = [-2, 4]\n\n[check.budget]\nstates = 4\n");
+        fs::write(&toml_path, toml).expect("write tight budget");
+
+        let mutants = crate::mutate::generate(&tmp).expect("generate mutants");
+        assert!(!mutants.is_empty());
+        let (report, _, work_per_mutant) =
+            run_recording_work(&tmp, &Options::default(), mutants).expect("run_recording_work");
+        let _ = fs::remove_dir_all(&tmp);
+
+        let ref_key = "LedgerAccount: refinement/ledger-balance";
+        assert!(
+            report.original.too_large.iter().any(|k| k == ref_key),
+            "expected `{ref_key}` in original.too_large, got {:?}",
+            report.original.too_large
+        );
+        assert_eq!(report.mutants.len(), work_per_mutant.len());
+
+        let mut saw_unknown = false;
+        for (outcome, work) in report.mutants.iter().zip(work_per_mutant.iter()) {
+            assert!(
+                !work.checked.iter().any(|k| k == ref_key),
+                "over-budget original refinement `{ref_key}` was re-checked on {}: {:?}",
+                outcome.id,
+                work.checked
+            );
+            for kill in &outcome.killed_by {
+                assert_ne!(
+                    kill_slice_key(kill),
+                    ref_key,
+                    "over-budget refinement `{ref_key}` must never kill mutant {}: {kill:#?}",
+                    outcome.id
+                );
+            }
+            if outcome.status == Status::Unknown {
+                saw_unknown = true;
+                assert!(
+                    outcome.why.as_deref().is_some_and(|w| w.contains(ref_key)),
+                    "unknown outcome must name `{ref_key}`: {outcome:#?}"
+                );
+            }
+        }
+        assert!(
+            saw_unknown,
+            "expected at least one Unknown mutant touching `{ref_key}` (e.g. balance guard): {:#?}",
+            report.mutants
+        );
+    }
+
+    #[test]
+    fn entity_filter_never_builds_or_checks_unselected_refinements() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anabasis-entity-refine-filter-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("prisma")).expect("prisma");
+        fs::create_dir_all(tmp.join("src")).expect("src");
+        fs::create_dir_all(tmp.join("specs")).expect("specs");
+
+        // Two entities: `Order` (with status enum + refinement) and `Vault`
+        // (NO status enum, NO user promises — ONLY a refinement!), plus an
+        // unmodeled `AuditLog` (no status enum, no promise, no refinement).
+        fs::write(
+            tmp.join("prisma/schema.prisma"),
+            "datasource db {\n  provider = \"postgresql\"\n}\n\
+             enum OrderStatus {\n  OPEN\n  CLOSED\n}\n\
+             model Order {\n  id String @id\n  status OrderStatus @default(OPEN)\n}\n\
+             model Vault {\n  id String @id\n  balance Int @default(0)\n}\n\
+             model AuditLog {\n  id String @id\n  note String\n}\n",
+        )
+        .expect("schema");
+        fs::write(
+            tmp.join("anabasis.toml"),
+            "[entry_points]\nmode = \"generic\"\n\
+             [entities.Order]\nterminal = [\"CLOSED\"]\n\n\
+             [[refinements]]\n\
+             name = \"order-spec\"\n\
+             spec = \"specs/OrderSpec.tla\"\n\
+             entity = \"Order\"\n\
+             [refinements.mapping]\n\
+             state = \"committed\"\n\n\
+             [[refinements]]\n\
+             name = \"vault-spec\"\n\
+             spec = \"specs/VaultSpec.tla\"\n\
+             entity = \"Vault\"\n\
+             fields = [\"balance\"]\n\
+             invariants = [\"NonNegative\"]\n\
+             [refinements.mapping]\n\
+             balance = \"IF committed = \\\"absent\\\" THEN 0 ELSE cvals.balance\"\n",
+        )
+        .expect("toml");
+        fs::write(
+            tmp.join("specs/OrderSpec.tla"),
+            "---- MODULE OrderSpec ----\n\
+             VARIABLE state\n\
+             vars == <<state>>\n\
+             Init == state = \"absent\"\n\
+             Create == state = \"absent\" /\\ state' = \"OPEN\"\n\
+             Close == state = \"OPEN\" /\\ state' = \"CLOSED\"\n\
+             Next == Create \\/ Close\n\
+             ====\n",
+        )
+        .expect("order spec");
+        fs::write(
+            tmp.join("specs/VaultSpec.tla"),
+            "---- MODULE VaultSpec ----\n\
+             EXTENDS Integers\n\
+             VARIABLE balance\n\
+             vars == <<balance>>\n\
+             NonNegative == balance >= 0\n\
+             Init == balance = 0\n\
+             Create == balance = 0 /\\ balance' = 0\n\
+             Withdraw == balance >= 1 /\\ balance' = balance - 1\n\
+             Next == Create \\/ Withdraw\n\
+             ====\n",
+        )
+        .expect("vault spec");
+        fs::write(
+            tmp.join("src/orders.ts"),
+            "import { OrderStatus, PrismaClient } from '@prisma/client';\n\
+             export async function createOrder(prisma: PrismaClient) {\n\
+               return prisma.order.create({ data: { status: OrderStatus.OPEN } });\n\
+             }\n\
+             export async function closeOrder(prisma: PrismaClient, id: string) {\n\
+               return prisma.order.updateMany({\n\
+                 where: { id, status: OrderStatus.OPEN },\n\
+                 data: { status: OrderStatus.CLOSED },\n\
+               });\n\
+             }\n",
+        )
+        .expect("orders");
+        fs::write(
+            tmp.join("src/vaults.ts"),
+            "import { PrismaClient } from '@prisma/client';\n\
+             export async function createVault(prisma: PrismaClient) {\n\
+               return prisma.vault.create({ data: { balance: 0 } });\n\
+             }\n\
+             export async function withdrawVault(prisma: PrismaClient, id: string) {\n\
+               return prisma.vault.updateMany({\n\
+                 where: { id, balance: { gte: 1 } },\n\
+                 data: { balance: { decrement: 1 } },\n\
+               });\n\
+             }\n",
+        )
+        .expect("vaults");
+        fs::write(
+            tmp.join("src/audit.ts"),
+            "import { PrismaClient } from '@prisma/client';\n\
+             export async function renameLog(prisma: PrismaClient, id: string) {\n\
+               return prisma.auditLog.updateMany({\n\
+                 where: { id, note: 'draft' },\n\
+                 data: { note: 'final' },\n\
+               });\n\
+             }\n",
+        )
+        .expect("audit");
+
+        let mutants = crate::mutate::generate(&tmp).expect("generate mutants");
+        assert!(
+            mutants.iter().any(|m| m.at.file.contains("orders"))
+                && mutants.iter().any(|m| m.at.file.contains("vaults"))
+                && mutants.iter().any(|m| m.at.file.contains("audit")),
+            "expected mutants across orders, vaults, audit: {mutants:#?}"
+        );
+
+        // 1. Select `--entity Order`: Vault refinement must NEVER be built/checked;
+        //    Vault mutant gets `Unknown` (excluded refinement reads it);
+        //    AuditLog mutant gets `NotCovered` (no model reads it).
+        let opts_order = Options {
+            entities: vec!["Order".into()],
+            ..Options::default()
+        };
+        let (rep_order, _, work_order) =
+            run_recording_work(&tmp, &opts_order, mutants.clone()).expect("run Order");
+        for (o, w) in rep_order.mutants.iter().zip(work_order.iter()) {
+            assert!(
+                !w.built.iter().any(|k| k.contains("Vault"))
+                    && !w.checked.iter().any(|k| k.contains("Vault")),
+                "unselected Vault refinement was built/checked on {}: {w:?}",
+                o.id
+            );
+            if o.mutant.at.file.contains("orders") {
+                assert_eq!(o.status, Status::Killed, "{o:#?}");
+                assert!(
+                    w.checked
+                        .iter()
+                        .any(|k| k == "Order: refinement/order-spec"),
+                    "{w:?}"
+                );
+            } else if o.mutant.at.file.contains("vaults") {
+                assert!(w.built.is_empty() && w.checked.is_empty(), "{w:?}");
+                assert_eq!(
+                    o.status,
+                    Status::Unknown,
+                    "unselected Vault refinement must yield Unknown, not NotCovered: {o:#?}"
+                );
+                assert!(
+                    o.why.as_deref().is_some_and(|w| w.contains("--entity")),
+                    "{o:#?}"
+                );
+            } else {
+                assert!(w.built.is_empty() && w.checked.is_empty(), "{w:?}");
+                assert_eq!(
+                    o.status,
+                    Status::NotCovered,
+                    "unmodeled AuditLog mutant must yield NotCovered: {o:#?}"
+                );
+            }
+        }
+
+        // 2. Select `--entity Vault` (a refinement-only entity with NO status enum
+        //    and NO user promises!): Order slices must NEVER be built/checked;
+        //    Vault mutant MUST be KILLED by `refinement/vault-spec` alone!
+        let opts_vault = Options {
+            entities: vec!["Vault".into()],
+            ..Options::default()
+        };
+        let (rep_vault, _, work_vault) =
+            run_recording_work(&tmp, &opts_vault, mutants).expect("run Vault");
+        let _ = fs::remove_dir_all(&tmp);
+
+        for (o, w) in rep_vault.mutants.iter().zip(work_vault.iter()) {
+            assert!(
+                !w.built.iter().any(|k| k.contains("Order"))
+                    && !w.checked.iter().any(|k| k.contains("Order")),
+                "unselected Order slice was built/checked on {}: {w:?}",
+                o.id
+            );
+            if o.mutant.at.file.contains("vaults") {
+                assert_eq!(o.status, Status::Killed, "{o:#?}");
+                assert_eq!(o.covered_by, vec!["Vault: refinement/vault-spec"]);
+                assert_eq!(o.killed_by.len(), 1);
+                assert_eq!(o.killed_by[0].promise, "refinement/vault-spec");
+                assert_eq!(
+                    o.killed_by[0].kind,
+                    Some(check::RefinementViolationKind::Invariant)
+                );
+                assert_eq!(
+                    o.killed_by[0].property.as_deref(),
+                    Some("VaultSpec!NonNegative")
+                );
+                assert!(
+                    w.checked
+                        .iter()
+                        .any(|k| k == "Vault: refinement/vault-spec"),
+                    "{w:?}"
+                );
+            } else if o.mutant.at.file.contains("orders") {
+                assert!(w.built.is_empty() && w.checked.is_empty(), "{w:?}");
+                assert_eq!(o.status, Status::Unknown, "{o:#?}");
+            } else {
+                assert!(w.built.is_empty() && w.checked.is_empty(), "{w:?}");
+                assert_eq!(o.status, Status::NotCovered, "{o:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn refinement_slice_equality_ignores_unrelated_entity_metadata_changes() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/refine-escrow/fixed");
+        let loaded = load_with_data(&root, None, &crate::adapter::prisma::PRISMA)
+            .expect("load refine-escrow/fixed");
+        let opts =
+            crate::options(check::Checker::everystate(), &loaded.config, None).expect("options");
+        let project_root = root.canonicalize().expect("canon");
+
+        // Add an unrelated entity `AuditLog` to the IR, then mutate its
+        // `generated` and `set_later` metadata. `Escrow: refinement/escrow-lifecycle`
+        // must compare EQUAL because its processes never touch `AuditLog` and
+        // `has_decimal` is unchanged.
+        let mut ir_a = loaded.ir.clone();
+        ir_a.entities.push(Entity {
+            name: "AuditLog".into(),
+            status: None,
+            states: Vec::new(),
+            default: None,
+            terminal: Vec::new(),
+            generated: Vec::new(),
+            set_later: Vec::new(),
+            fields: Vec::new(),
+            times: Vec::new(),
+            relations: Vec::new(),
+            keys: Vec::new(),
+        });
+        let mut ir_b = ir_a.clone();
+        let audit = ir_b
+            .entities
+            .iter_mut()
+            .find(|e| e.name == "AuditLog")
+            .expect("AuditLog");
+        audit.generated.push("id".into());
+        audit.set_later.push("note".into());
+
+        let slices_a =
+            check::refine::slices(&ir_a, &project_root, &loaded.config.refinements, &opts)
+                .expect("slices_a");
+        let slices_b =
+            check::refine::slices(&ir_b, &project_root, &loaded.config.refinements, &opts)
+                .expect("slices_b");
+        assert_eq!(
+            slices_a, slices_b,
+            "unrelated entity metadata changes must not make Escrow refinement slice unequal"
+        );
+
+        // Adding a `Decimal` field on `AuditLog` DOES flip `decimal_project`,
+        // so the refinement slice MUST compare unequal.
+        let mut ir_dec = ir_a.clone();
+        let audit_dec = ir_dec
+            .entities
+            .iter_mut()
+            .find(|e| e.name == "AuditLog")
+            .expect("AuditLog");
+        audit_dec.fields.push(NumField {
+            name: "amount".into(),
+            enum_name: None,
+            values: Vec::new(),
+            at: loc("prisma/schema.prisma", 1, 1),
+            scale: Some(2),
+        });
+        let slices_dec =
+            check::refine::slices(&ir_dec, &project_root, &loaded.config.refinements, &opts)
+                .expect("slices_dec");
+        assert_ne!(
+            slices_a, slices_dec,
+            "cross-entity Decimal metadata change must make refinement slice unequal"
+        );
     }
 }

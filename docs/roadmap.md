@@ -277,10 +277,21 @@ in the spec.
   spellings (also covering Prisma's `updateManyAndReturn`, `$queryRawUnsafe`,
   and `$executeRawUnsafe` while keeping SQL/Postgres lock syntax separate
   and preserving exact corpus twin parity).
-- Left open ([#165][#165]): scoring a hand-written `.tla` spec (now unblocked by
-  [#25][#25]'s `check::refine::{slices, RefinementSlice, check_slice}` API);
-  lowering a transaction's isolation level (deferred until the extractor
-  distinguishes stronger levels present in the corpus); and a verdict for a
+- Hand-written `.tla` refinement scoring in `anabasis mutate` (closes
+  [#165][#165]): `anabasis mutate` now scores declared `[[refinements]]`
+  ([#25][#25], [`refinement.md`](refinement.md)) alongside built-in and user
+  promises via `check::refine::{slices_of, RefinementSlice, check_slice}`,
+  re-checking only changed refinement slices, skipping over-budget or
+  already-violated original refinements without re-running the checker (so
+  single-counterexample short-circuiting can never produce BFS-reordering false
+  kills or masked false survivors), respecting `--entity` scoping (including
+  refinement-only entities with no status enum), enforcing `not_modeled` /
+  `invalid` / full-trace opaque guards before `killed`, and bumping `mutate`
+  JSON to version `2` (`killed_by` carries `promise: "refinement/<name>"`,
+  `kind`, and `property`; pinned in `tests/fixtures/mutate-v2.keys`).
+- Left open in v0.10: lowering a transaction's isolation level (deferred to
+  [#196][#196] until a corpus twin exercises `Serializable` or the extractor
+  distinguishes `RepeatableRead` snapshot anomalies); and a verdict for a
   mutant whose lock is merely outside a transaction ([#164][#164]).
 - Found by its first run on the corpus, and fixed since: `check` passed a
   write skew when the row that serializes it was touched outside a
@@ -424,8 +435,9 @@ Calls resolved through dependency injection, function values, and callbacks
   extracted entity model to a hand-written `.tla` spec via `INSTANCE ... WITH`,
   checks `Init => Abs!Init`, `[][Abs!Next]_absVars`, and named
   invariants/properties with `everystate` == TLC parity, reports structured
-  results in `check` v11 / SARIF, and exposes `check::refine::slices` so
-  `anabasis mutate` (#165) can score hand-written `.tla` specs next.
+  results in `check` v11 / SARIF, and exposes `check::refine::slices` used by
+  `anabasis mutate` (#165) to score hand-written `.tla` specs directly against
+  TypeScript mutations.
 
 The [Later][m5] milestone holds what needs its own plan first: MySQL semantics
 ([#31][#31]), and liveness promises that credit repairs ([#86][#86],
@@ -635,3 +647,4 @@ request.
 [#172]: https://github.com/IsraelAraujo70/anabasis/issues/172
 [#185]: https://github.com/IsraelAraujo70/anabasis/issues/185
 [#192]: https://github.com/IsraelAraujo70/anabasis/issues/192
+[#196]: https://github.com/IsraelAraujo70/anabasis/issues/196

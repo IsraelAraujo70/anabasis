@@ -36,7 +36,7 @@ use super::value;
 use super::{Budget, MAX_REFINEMENTS, Options, Scope};
 use crate::adapter::Schema;
 use crate::config::RefinementConfig;
-use crate::ir::{Entity, Ir, Loc, Process, Provider};
+use crate::ir::{Entity, Ir, Key, KeyPart, Loc, Lock, Op, Process, Provider};
 
 /// Standard TLA+ modules built into both TLC and `everystate` (except `Reals`
 /// and `TLCExt`, which are refused).
@@ -251,7 +251,8 @@ impl PartialEq for RefinementSlice {
             && self.uses_locks == other.uses_locks
             && self.uses_uncommitted == other.uses_uncommitted
             && self.ir_version == other.ir_version
-            && self.entities == other.entities
+            && self.has_decimal() == other.has_decimal()
+            && self.relevant_entities() == other.relevant_entities()
             && self.providers == other.providers
             && self.instances == other.instances
             && self.values == other.values
@@ -328,6 +329,47 @@ impl RefinementSlice {
         self.over.is_some()
     }
 
+    fn has_decimal(&self) -> bool {
+        self.entities
+            .iter()
+            .any(|e| e.fields.iter().any(|f| f.scale.is_some()))
+    }
+
+    /// Subset of `self.entities` that compiling this refinement slice can
+    /// actually read: the primary entity, any entity named by `self.processes`,
+    /// and their transitive `relations`. Comparing only these entities in
+    /// `PartialEq` ensures unrelated entity metadata changes never falsely
+    /// mark this refinement changed or taint unrelated mutants when over
+    /// budget.
+    fn relevant_entities(&self) -> Vec<&Entity> {
+        let mut names = BTreeSet::new();
+        names.insert(self.entity_name.clone());
+        for p in &self.processes {
+            if let Some(d) = &p.delivery {
+                names.insert(d.entity.clone());
+            }
+            collect_op_entities(&p.body, &mut names);
+        }
+        loop {
+            let mut grew = false;
+            let snapshot: Vec<String> = names.iter().cloned().collect();
+            for name in &snapshot {
+                if let Some(e) = self.entities.iter().find(|e| e.name == *name) {
+                    for rel in &e.relations {
+                        grew |= names.insert(rel.entity.clone());
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        self.entities
+            .iter()
+            .filter(|e| names.contains(&e.name))
+            .collect()
+    }
+
     fn primary_entity(&self) -> &Entity {
         self.entities
             .iter()
@@ -343,6 +385,55 @@ impl RefinementSlice {
             transition_tables: &[],
             promises: &[],
             providers: &self.providers,
+        }
+    }
+}
+
+fn collect_op_entities(ops: &[Op], out: &mut BTreeSet<String>) {
+    for op in ops {
+        match op {
+            Op::Create { entity, .. }
+            | Op::Read { entity, .. }
+            | Op::ReadMany { entity, .. }
+            | Op::Aggregate { entity, .. }
+            | Op::Havoc { entity, .. }
+            | Op::Claim { entity, .. }
+            | Op::Lock {
+                lock: Lock::Row { entity, .. },
+                ..
+            } => {
+                out.insert(entity.clone());
+            }
+            Op::Write {
+                entity, related, ..
+            } => {
+                out.insert(entity.clone());
+                for r in related {
+                    out.insert(r.entity.clone());
+                }
+            }
+            Op::Lock {
+                lock: Lock::Key { key },
+                ..
+            } => {
+                if let Key::Known { parts, .. } = key {
+                    for part in parts {
+                        if let KeyPart::Row { row, .. } = part {
+                            out.insert(row.clone());
+                        }
+                    }
+                }
+            }
+            Op::Transaction { body, .. } | Op::ForEach { body, .. } | Op::Block { body, .. } => {
+                collect_op_entities(body, out);
+            }
+            Op::If {
+                then, otherwise, ..
+            } => {
+                collect_op_entities(then, out);
+                collect_op_entities(otherwise, out);
+            }
+            Op::Throw { .. } | Op::Leave { .. } | Op::Ask { .. } | Op::Call { .. } => {}
         }
     }
 }
@@ -2092,6 +2183,29 @@ pub fn check_all(
             excluded: excluded.clone(),
         });
         reports.push(r);
+    }
+    Ok(reports)
+}
+
+/// Checks `slices` in one isolated temporary directory managed by
+/// [`super::WorkDir`], respecting `budget` and the overall deadline `end`.
+pub(crate) fn check_slices_isolated(
+    slices: &[&RefinementSlice],
+    checker: &Checker,
+    budget: &Budget,
+    end: Instant,
+) -> Result<Vec<RefinementReport>, Error> {
+    if slices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = super::WorkDir::new(None)?;
+    let mut reports = Vec::with_capacity(slices.len());
+    for slice in slices {
+        let run_budget = run::Budget {
+            states: budget.states,
+            deadline: end.min(Instant::now() + Duration::from_secs(budget.seconds)),
+        };
+        reports.push(check_slice(slice, checker, &dir.path, run_budget)?);
     }
     Ok(reports)
 }

@@ -141,7 +141,8 @@ fn format_ratio(ratio: Option<f64>, killed: usize, total: usize) -> String {
 }
 
 /// Unique `promise (Entity)` labels for a killed mutant, without the
-/// `promise/` prefix on user promises, in finding order.
+/// `promise/` prefix on user promises (keeping `refinement/` on hand-written
+/// refinement specs), in finding order.
 fn noticed_by(outcome: &Outcome) -> Vec<String> {
     let mut labels = Vec::new();
     for entry in &outcome.killed_by {
@@ -160,9 +161,9 @@ fn noticed_by(outcome: &Outcome) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::baseline::Entry;
+    use crate::check::RefinementViolationKind;
     use crate::ir::Loc;
-    use crate::mutate::{Mutant, Operator, Original, VERSION};
+    use crate::mutate::{Kill, Mutant, Operator, Original, VERSION};
 
     fn outcome(status: Status, line: u32, what: &str) -> Outcome {
         let mutant = Mutant {
@@ -185,7 +186,7 @@ mod tests {
                 _ => Vec::new(),
             },
             killed_by: match status {
-                Status::Killed => vec![Entry {
+                Status::Killed => vec![Kill {
                     promise: "promise/closed-wallet-is-empty".into(),
                     entity: "Wallet".into(),
                     file: Some("src/wallets/wallets.service.ts".into()),
@@ -193,8 +194,9 @@ mod tests {
                     transition: None,
                     state: None,
                     dead: None,
+                    kind: None,
+                    property: None,
                     opaque: false,
-                    reason: None,
                 }],
                 _ => Vec::new(),
             },
@@ -358,6 +360,32 @@ mod tests {
         let text = render(&empty);
         assert!(
             text.contains("Threshold: 80.0% (n/a (no scored mutants))\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn render_keeps_refinement_prefix_in_noticed_by() {
+        let mut o = outcome(Status::Killed, 42, "drops balance guard");
+        o.covered_by = vec![
+            "LedgerAccount".into(),
+            "LedgerAccount: refinement/ledger-balance".into(),
+        ];
+        o.killed_by = vec![Kill {
+            promise: "refinement/ledger-balance".into(),
+            entity: "LedgerAccount".into(),
+            file: Some("src/ledger.ts".into()),
+            function: Some("closeAccount".into()),
+            transition: None,
+            state: None,
+            dead: None,
+            kind: Some(RefinementViolationKind::Invariant),
+            property: Some("LedgerStrong!ClosedIsEmpty".into()),
+            opaque: false,
+        }];
+        let text = render(&report_of(vec![o], Vec::new()));
+        assert!(
+            text.contains("    noticed by: refinement/ledger-balance (LedgerAccount)\n"),
             "{text}"
         );
     }

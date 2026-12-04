@@ -7,6 +7,49 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Hand-written `.tla` refinement scoring in `anabasis mutate` (#165)
+
+**Added**
+
+- Wired `[[refinements]]` (#25, `check::refine::{slices_of, RefinementSlice, check_slice}`)
+  into `anabasis mutate` so teams can score TypeScript code mutations directly
+  against hand-written `.tla` specifications of intent alongside built-in and
+  user promises (`docs/stryker.md`, `docs/refinement.md`).
+- Only re-checks refinement slices whose concrete slice changed between the
+  original and mutant; skips over-budget or already-violated original
+  refinements without re-running the checker (reporting `unknown` when changed
+  and not killed elsewhere so single-counterexample short-circuiting cannot
+  produce BFS-reordering false kills or masked false survivors).
+- Extended `--entity` validation and IR dependency filtering
+  (`ir_diff_may_affect_entities`) to refinement-targeted entities (including
+  entities without a `status` enum or `anabasis.promises.ts`), never compiling
+  or checking unselected refinements while preserving the `not_covered` vs
+  `unknown` distinction.
+- Enforced full-trace opaque detection (`not_modeled` before `killed`) for
+  refinement findings (catching direct havocs, in-transaction opaque writes
+  committed on later steps, liveness lassos, and provider-prefixed havocs) and
+  narrowed `RefinementSlice::eq` to primary/referenced entities plus
+  cross-entity decimal metadata so unrelated entity metadata changes never
+  falsely mark a refinement changed or taint unrelated mutants when over budget.
+- Added end-to-end refinement mutation tests in
+  `crates/anabasis/tests/mutate_refine.rs` and work-tracking unit tests in
+  `crates/anabasis/src/mutate/run.rs` (strong vs weak `.tla` discrimination,
+  refinement-only entities, pre-existing refinement violations, havoc/opaque
+  mutants, over-budget skip, `--entity` scoping, and fail-closed config/baseline
+  checks). Tracked deferred `lower-isolation-level` operator in #196.
+
+**Formats**
+
+- Bumped `mutate` report JSON format from `1` to `2` (`docs/formats.md`,
+  pinned in `crates/anabasis/tests/fixtures/mutate-v2.keys`): `covered_by` and
+  `original.too_large` now include refinement slice keys
+  (`<Entity>: refinement/<name>`), and `mutants[].killed_by[]` now supports
+  refinement kills carrying `promise: "refinement/<name>"`, `entity`, `file`,
+  `function`, `kind` (`"init"`, `"step"`, `"invariant"`, or `"property"`), and
+  `property` (never serializing `opaque` or `reason`). IR (v17), check report
+  (v11), conform (v1), watch (v4), SARIF, and baseline (v1, still failing
+  closed on `promise = "refinement/..."`) are unchanged.
+
 ### Bounded `extract/` IR size, nesting depth, and memory on nested `try/catch` and multi-entity havocs (#192)
 
 **Performance**

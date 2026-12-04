@@ -15,7 +15,7 @@ format; its value is the format's version.
 | check report | `anabasis check --format json` | `check` | 11 |
 | conform report | `anabasis conform --format json` | `conform` | 1 |
 | watch line | `anabasis watch --format json`, one per check | `watch` | 4 |
-| mutate report | `anabasis mutate --format json` | `mutate` | 1 |
+| mutate report | `anabasis mutate --format json` | `mutate` | 2 |
 
 The IR's fields and its history (v0 to v17) are in [`ir.md`](ir.md). A
 watch line holds a check report, which carries its own `check` field.
@@ -255,12 +255,12 @@ the lines it changes; elsewhere the alerts are listed under the analysis.
 ## Mutate report
 
 `anabasis mutate --format json` prints one JSON document opening with
-`"mutate": 1` ([`stryker.md`](stryker.md)). Its shape is pinned in
-`tests/fixtures/mutate-v1.keys` and checked by `tests/mutate_format.rs`.
+`"mutate": 2` ([`stryker.md`](stryker.md)). Its shape is pinned in
+`tests/fixtures/mutate-v2.keys` and checked by `tests/mutate_format.rs`.
 
 ```json
 {
-  "mutate": 1,
+  "mutate": 2,
   "checker": "everystate",
   "score": {
     "mutants": 7,
@@ -305,18 +305,19 @@ the lines it changes; elsewhere the alerts are listed under the analysis.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `mutate` | integer (`1`) | Format version; always the first field of the document. |
+| `mutate` | integer (`2`) | Format version; always the first field of the document. |
 | `checker` | string | Model checker that ran (`"everystate"`). |
 | `score` | object | Status counts (`mutants`, `killed`, `survived`, `not_covered`, `not_modeled`, `invalid`, `unknown`), `score` (`killed / (killed + survived + not_covered)` in `[0.0, 1.0]` or `null` when denominator is `0`), and `covered_score` (`killed / (killed + survived)` in `[0.0, 1.0]` or `null` when denominator is `0`). |
 | `threshold` | object (optional) | Present only when `--min-score` or `[mutate] min_score` is set. `min_score` is the threshold as a ratio in `[0.0, 1.0]` (same scale as `score.score`); `met` is `true` when `score.score >= min_score`, `false` when below, or `null` when `score.score` is `null`. |
-| `original` | object | Baseline summary of the unmutated project: `findings` (count of pre-existing baseline findings) and `too_large` (slice keys that went over budget on the original). |
-| `mutants` | array | One entry per mutant in file and source order: `id` (`<operator>@<file>:<line>:<column>`), `operator`, `at` (`"<file>:<line>:<column>"`, 1-based line and Unicode code-point column), `what` (free text), `status`, `covered_by` (changed slice keys), `killed_by` (new baseline finding entries; same shape as [`anabasis.baseline.toml`](#the-baseline-of-known-findings) — `promise` and `entity`, plus `file`/`function`/`transition` or `state`/`dead`, never `opaque` or `reason`), and optional `why` (present for no-verdict statuses). |
+| `original` | object | Baseline summary of the unmutated project: `findings` (count of pre-existing built-in, user-promise, and refinement findings) and `too_large` (slice keys that went over budget on the original, including `<Entity>: refinement/<name>`). |
+| `mutants` | array | One entry per mutant in file and source order: `id` (`<operator>@<file>:<line>:<column>`), `operator`, `at` (`"<file>:<line>:<column>"`, 1-based line and Unicode code-point column), `what` (free text), `status`, `covered_by` (changed slice keys: `<Entity>`, `<Entity>: <promise>`, or `<Entity>: refinement/<name>`), `killed_by` (new finding entries — built-in promises and `promise/<name>` carry `promise`, `entity`, plus `file`/`function`/`transition` or `state`/`dead`, never `opaque` or `reason`; hand-written refinements carry `promise: "refinement/<name>"`, `entity`, `file`, `function`, `kind`, and `property`), and optional `why` (present for no-verdict statuses). |
 | `notes` | array of strings | Run-level notes (`--entity`, `--operator`, over-budget models, `--typecheck=auto` skips, empty mutant set). |
 
 Closed sets whose values bump `mutate` when changed:
 
 - `status`: `"killed"`, `"survived"`, `"not_covered"`, `"not_modeled"`, `"invalid"`, `"unknown"`.
 - `operator`: `"drop-status-guard"`, `"relax-conditional-update"`, `"drop-row-lock"`, `"unwrap-transaction"`, `"drop-status-check"`, `"drop-count-check"`, `"widen-status-list"`, `"change-lock-key"`, `"drop-idempotency-marker"`, `"move-write-after-commit"`.
+- `mutants[].killed_by[].kind`: `"init"`, `"step"`, `"invariant"`, `"property"`.
 
 Exit codes of `anabasis mutate`:
 

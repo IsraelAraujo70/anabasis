@@ -195,10 +195,22 @@ set), each `INVARIANT AnabasisRefInv_i`, each `PROPERTY AnabasisRefProp_i`,
   `anabasis check --changed <REF>` skips a refinement only when both its IR
   slice (including cross-entity decimal metadata) and the `.tla` spec (plus
   local transitive modules) are unchanged.
-- **Rust API for `anabasis mutate`**: `check::refine::slices(...)` builds
+- **Mutation scoring (`anabasis mutate`, `"mutate": 2`)**: `anabasis mutate`
+  ([`stryker.md`](stryker.md), [#165][#165]) automatically scores declared
+  `[[refinements]]` alongside built-in and user promises via
+  `check::refine::{slices_of, RefinementSlice, check_slice}`. Only refinements
+  whose concrete slice changed are re-checked (`covered_by` names
+  `<Entity>: refinement/<name>`, `killed_by` carries `promise: "refinement/<name>"`,
+  `kind`, and `property`); over-budget or already-violated refinements on the
+  original project are skipped without re-running the checker (yielding
+  `unknown` when changed and not killed elsewhere); `--entity` compiles only
+  selected refinements; and `not_modeled` / `invalid` / opaque-trace guards
+  always precede `killed`.
+- **Rust API**: `check::refine::slices(...)` / `slices_of(...)` build
   comparable `RefinementSlice` values exposing `key()`, `entities()`,
-  `covers_entity(name)`, and `PartialEq` over the concrete slice + spec files,
-  and `check::refine::check_slice(...)` / `check::refine::check_all(...)` check
+  `covers_entity(name)`, and `PartialEq` over the primary/referenced concrete
+  entities, decimal metadata, kept processes, and spec files;
+  `check::refine::check_slice(...)` / `check::refine::check_all(...)` check
   only the refinements whose slice changed.
 
 [#25]: https://github.com/IsraelAraujo70/anabasis/issues/25

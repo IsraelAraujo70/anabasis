@@ -9,7 +9,9 @@
 .mutants[].killed_by[].entity
 .mutants[].killed_by[].file
 .mutants[].killed_by[].function
+.mutants[].killed_by[].kind
 .mutants[].killed_by[].promise
+.mutants[].killed_by[].property
 .mutants[].killed_by[].state
 .mutants[].killed_by[].transition
 .mutants[].operator
