@@ -1,0 +1,238 @@
+{
+  "ir": 18,
+  "entities": [
+    {
+      "name": "Order",
+      "status": {
+        "field": "status",
+        "enum": "OrderStatus",
+        "at": "prisma/schema.prisma:48:3"
+      },
+      "states": [
+        { "name": "PENDING", "at": "prisma/schema.prisma:11:3" },
+        { "name": "PAID", "at": "prisma/schema.prisma:12:3" },
+        { "name": "SHIPPED", "at": "prisma/schema.prisma:13:3" },
+        { "name": "CANCELLED", "at": "prisma/schema.prisma:14:3" }
+      ],
+      "default": "PENDING",
+      "terminal": ["SHIPPED", "CANCELLED"],
+      "generated": ["id"],
+      "set_later": ["externalRef", "invoiceCode"]
+    },
+    {
+      "name": "Shipment",
+      "status": {
+        "field": "status",
+        "enum": "ShipmentStatus",
+        "at": "prisma/schema.prisma:58:3"
+      },
+      "states": [
+        { "name": "PENDING", "at": "prisma/schema.prisma:18:3" },
+        { "name": "DISPATCHED", "at": "prisma/schema.prisma:19:3" },
+        { "name": "DELIVERED", "at": "prisma/schema.prisma:20:3" },
+        { "name": "CANCELLED", "at": "prisma/schema.prisma:21:3" }
+      ],
+      "default": "PENDING",
+      "terminal": ["DELIVERED", "CANCELLED"],
+      "generated": ["id"]
+    }
+  ],
+  "processes": [
+    {
+      "id": "OrdersController.create",
+      "trigger": { "kind": "http", "route": "POST /orders" },
+      "at": "src/orders/orders.controller.ts:9:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Order",
+          "status": { "default": true },
+          "at": "src/orders/orders.service.ts:29:12",
+          "via": ["src/orders/orders.controller.ts:10:12"]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.patchDetails",
+      "trigger": { "kind": "http", "route": "PATCH /orders/:id" },
+      "at": "src/orders/orders.controller.ts:14:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": { "id": "id" },
+          "where": "any",
+          "sets": ["externalRef", "invoiceCode"],
+          "on_no_match": "throw",
+          "at": "src/orders/orders.service.ts:39:12",
+          "via": ["src/orders/orders.controller.ts:15:12"]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.confirm",
+      "trigger": { "kind": "http", "route": "POST /orders/:id/confirm" },
+      "at": "src/orders/orders.controller.ts:19:3",
+      "body": [
+        {
+          "op": "read",
+          "entity": "Order",
+          "row": { "id": "id" },
+          "where": "any",
+          "bind": "order",
+          "on_no_match": "throw",
+          "at": "src/orders/orders.service.ts:59:25",
+          "via": ["src/orders/orders.controller.ts:20:12"]
+        },
+        {
+          "op": "if",
+          "cond": { "status": "order", "not_in": ["PENDING"] },
+          "at": "src/orders/orders.service.ts:60:5",
+          "via": ["src/orders/orders.controller.ts:20:12"],
+          "then": [
+            {
+              "op": "throw",
+              "at": "src/orders/orders.service.ts:61:7",
+              "via": ["src/orders/orders.controller.ts:20:12"]
+            }
+          ]
+        },
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": { "id": "id" },
+          "where": "any",
+          "to": "PAID",
+          "sets": ["externalRef", "invoiceCode"],
+          "on_no_match": "noop",
+          "at": "src/orders/orders.service.ts:63:27",
+          "via": ["src/orders/orders.controller.ts:20:12"]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.ship",
+      "trigger": { "kind": "http", "route": "POST /orders/:id/ship" },
+      "at": "src/orders/orders.controller.ts:24:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": { "id": "id" },
+          "where": { "in": ["PAID"] },
+          "to": "SHIPPED",
+          "on_no_match": "noop",
+          "at": "src/orders/orders.service.ts:83:27",
+          "via": ["src/orders/orders.controller.ts:25:12"]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.cancel",
+      "trigger": { "kind": "http", "route": "POST /orders/:id/cancel" },
+      "at": "src/orders/orders.controller.ts:29:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": { "id": "id" },
+          "where": { "in": ["PENDING", "PAID"] },
+          "to": "CANCELLED",
+          "on_no_match": "noop",
+          "at": "src/orders/orders.service.ts:94:29",
+          "via": ["src/orders/orders.controller.ts:30:12"]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.createShipment",
+      "trigger": { "kind": "http", "route": "POST /orders/:id/shipments" },
+      "at": "src/orders/orders.controller.ts:34:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Shipment",
+          "status": { "default": true },
+          "at": "src/orders/orders.service.ts:105:12",
+          "via": ["src/orders/orders.controller.ts:35:12"]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.dispatchShipment",
+      "trigger": { "kind": "http", "route": "POST /orders/shipments/:id/dispatch" },
+      "at": "src/orders/orders.controller.ts:39:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Shipment",
+          "row": { "id": "id" },
+          "where": { "in": ["PENDING"] },
+          "to": "DISPATCHED",
+          "on_no_match": "noop",
+          "at": "src/orders/orders.service.ts:109:30",
+          "via": ["src/orders/orders.controller.ts:40:12"]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.deliverShipment",
+      "trigger": { "kind": "http", "route": "POST /orders/shipments/:id/deliver" },
+      "at": "src/orders/orders.controller.ts:44:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Shipment",
+          "row": { "id": "id" },
+          "where": { "in": ["DISPATCHED"] },
+          "to": "DELIVERED",
+          "on_no_match": "noop",
+          "at": "src/orders/orders.service.ts:120:29",
+          "via": ["src/orders/orders.controller.ts:45:12"]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.cancelShipment",
+      "trigger": { "kind": "http", "route": "POST /orders/shipments/:id/cancel" },
+      "at": "src/orders/orders.controller.ts:49:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Shipment",
+          "row": { "id": "id" },
+          "where": { "in": ["PENDING"] },
+          "to": "CANCELLED",
+          "on_no_match": "noop",
+          "at": "src/orders/orders.service.ts:131:29",
+          "via": ["src/orders/orders.controller.ts:50:12"]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [
+    {
+      "name": "ORDER_PREDECESSORS",
+      "entity": "Order",
+      "at": "src/orders/order-transitions.ts:4:14",
+      "predecessors": {
+        "PENDING": [],
+        "PAID": ["PENDING"],
+        "SHIPPED": ["PAID"],
+        "CANCELLED": ["PENDING", "PAID"]
+      }
+    },
+    {
+      "name": "SHIPMENT_PREDECESSORS",
+      "entity": "Shipment",
+      "at": "src/orders/order-transitions.ts:12:14",
+      "predecessors": {
+        "PENDING": [],
+        "DISPATCHED": ["PENDING"],
+        "DELIVERED": ["DISPATCHED"],
+        "CANCELLED": ["PENDING"]
+      }
+    }
+  ],
+  "uncovered": []
+}

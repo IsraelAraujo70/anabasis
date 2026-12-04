@@ -308,6 +308,30 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         });
                         self.call_value(call, Value::Func(rebound))
                     }
+                    Value::OneOf(alts) if matches!(object, Value::Object(_)) => {
+                        let rebound: Vec<Value<'a>> = alts
+                            .iter()
+                            .map(|alt| match alt {
+                                Value::Func(f)
+                                    if matches!(f.kind, FuncKind::Function(_)) && !f.this_bound =>
+                                {
+                                    Value::Func(Rc::new(Func {
+                                        file: f.file,
+                                        kind: f.kind,
+                                        this: object.clone(),
+                                        lexical_via: f.lexical_via.clone(),
+                                        name: f.name.clone(),
+                                        home: f.home,
+                                        bound: f.bound.clone(),
+                                        env: f.env.clone(),
+                                        this_bound: f.this_bound,
+                                    }))
+                                }
+                                other => other.clone(),
+                            })
+                            .collect();
+                        self.call_value(call, Value::OneOf(Rc::new(rebound)))
+                    }
                     f @ (Value::Func(_)
                     | Value::Reaching(_)
                     | Value::OneOf(_)
@@ -1115,8 +1139,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 return self.merge(tv, ev);
             }
             // Branch budget exhausted: collapse remaining conditional objects
-            // soundly to `Unknown` (triggers `to: "unknown"` / `havoc`).
-            args = args.into_iter().map(collapse_cond_to_unknown).collect();
+            // (preserving closed key sets when every leaf is a non-opaque `Obj`,
+            // falling back to `Unknown` otherwise, #200).
+            args = args
+                .into_iter()
+                .map(|a| self.collapse_cond_in_value(a))
+                .collect();
         }
         args = args.into_iter().map(unwrap_cond_leaves).collect();
         self.lift_where_and_filters(model, &mut args);
@@ -1407,43 +1435,72 @@ fn unwrap_cond_leaves<'a>(v: Value<'a>) -> Value<'a> {
     walk(&v, &mut HashMap::new())
 }
 
-fn collapse_cond_to_unknown<'a>(v: Value<'a>) -> Value<'a> {
-    if !value_contains(&v, &|x| matches!(x, Value::CondObj(_))) {
-        return v;
-    }
-    // Borrow `v` for the entire rewrite so every `Rc` address in `memo` stays
-    // alive until `memo` is dropped (no pointer-reuse ABA).
-    fn walk<'a>(v: &Value<'a>, memo: &mut HashMap<(u8, usize), Value<'a>>) -> Value<'a> {
-        match v {
-            Value::CondObj(_) => Value::Unknown,
-            Value::Object(o) => {
-                let key = (1, Rc::as_ptr(o) as usize);
-                if let Some(cached) = memo.get(&key) {
-                    return cached.clone();
-                }
-                let mut next = (**o).clone();
-                next.props = o
-                    .props
-                    .iter()
-                    .map(|(k, pv)| (k.clone(), walk(pv, memo)))
-                    .collect();
-                let out = Value::Object(Rc::new(next));
-                memo.insert(key, out.clone());
-                out
-            }
-            Value::Array(items) => {
-                let key = (2, Rc::as_ptr(items) as usize);
-                if let Some(cached) = memo.get(&key) {
-                    return cached.clone();
-                }
-                let out = Value::Array(Rc::new(items.iter().map(|x| walk(x, memo)).collect()));
-                memo.insert(key, out.clone());
-                out
-            }
-            other => other.clone(),
+impl<'p, 'a> Extractor<'p, 'a> {
+    /// Collapses any remaining `Value::CondObj` inside `v` when the model-call
+    /// expansion budget is exhausted: preserves a closed (`!opaque`) `Obj`
+    /// when every leaf is a non-opaque `Obj` (#200), else collapses to
+    /// `Value::Unknown`.
+    fn collapse_cond_in_value(&mut self, v: Value<'a>) -> Value<'a> {
+        if !value_contains(&v, &|x| matches!(x, Value::CondObj(_))) {
+            return v;
         }
+        // Borrow `v` for the entire rewrite so every `Rc` address in `memo` stays
+        // alive until `memo` is dropped (no pointer-reuse ABA).
+        fn walk<'p, 'a>(
+            ex: &mut Extractor<'p, 'a>,
+            v: &Value<'a>,
+            memo: &mut HashMap<(u8, usize), Value<'a>>,
+        ) -> Value<'a> {
+            match v {
+                Value::CondObj(c) => {
+                    let key = (0, Rc::as_ptr(c) as usize);
+                    if let Some(cached) = memo.get(&key) {
+                        return cached.clone();
+                    }
+                    let out = match ex.collapse_cond_tree_to_obj(c) {
+                        Some(mut collapsed) => {
+                            collapsed.props = collapsed
+                                .props
+                                .into_iter()
+                                .map(|(k, pv)| (k, walk(ex, &pv, memo)))
+                                .collect();
+                            Value::Object(Rc::new(collapsed))
+                        }
+                        None => Value::Unknown,
+                    };
+                    memo.insert(key, out.clone());
+                    out
+                }
+                Value::Object(o) => {
+                    let key = (1, Rc::as_ptr(o) as usize);
+                    if let Some(cached) = memo.get(&key) {
+                        return cached.clone();
+                    }
+                    let mut next = (**o).clone();
+                    next.props = o
+                        .props
+                        .iter()
+                        .map(|(k, pv)| (k.clone(), walk(ex, pv, memo)))
+                        .collect();
+                    let out = Value::Object(Rc::new(next));
+                    memo.insert(key, out.clone());
+                    out
+                }
+                Value::Array(items) => {
+                    let key = (2, Rc::as_ptr(items) as usize);
+                    if let Some(cached) = memo.get(&key) {
+                        return cached.clone();
+                    }
+                    let out =
+                        Value::Array(Rc::new(items.iter().map(|x| walk(ex, x, memo)).collect()));
+                    memo.insert(key, out.clone());
+                    out
+                }
+                other => other.clone(),
+            }
+        }
+        walk(self, &v, &mut HashMap::new())
     }
-    walk(&v, &mut HashMap::new())
 }
 
 /// What a key missing from a table may still find: the members of

@@ -1,0 +1,25 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+#
+# Both `OrdersService.patchDetails` and `OrdersService.confirm` build `data`
+# with >5 conditional spreads (overflowing `MAX_COND_LEAVES`) plus a
+# helper-computed mutable JSON field (`this.serializeMeta`). Preserving the
+# closed key set avoids spurious `Shipment` havoc and keeps `Order`'s guarded
+# `PAID` transition intact, so every promise holds on both entities.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "holds"

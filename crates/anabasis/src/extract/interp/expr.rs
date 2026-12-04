@@ -371,6 +371,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // tree of non-opaque `Obj` leaves; any opaque/unknown spread collapses
         // it back into `obj` with `opaque = true` (#100).
         let mut cond_obj: Option<CondObj<'a>> = None;
+        let mut cond_overflowed = false;
         let mut opaque_db: Vec<Value<'a>> = Vec::new();
         let mut opaque_vals: Vec<Value<'a>> = Vec::new();
         let mut has_accessor = false;
@@ -442,20 +443,26 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                     }
                 }
-                ObjectPropertyKind::SpreadProperty(s) => match self.eval(&s.argument) {
-                    Value::Object(inner) => {
+                ObjectPropertyKind::SpreadProperty(s) => match self.eval_spread_expr(&s.argument) {
+                    SpreadEval::Value(Value::Object(inner)) => {
                         if inner.opaque {
                             self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
                             // A key stays surely absent when every unknown
-                            // part spread so far lacks it.
+                            // part spread so far lacks it and no earlier
+                            // property on `obj` already defines it.
                             let absent = if obj.opaque {
                                 obj.absent
                                     .iter()
-                                    .filter(|k| inner.absent.contains(k))
+                                    .filter(|k| inner.absent.contains(k) && !obj.has(k))
                                     .cloned()
                                     .collect()
                             } else {
-                                inner.absent.clone()
+                                inner
+                                    .absent
+                                    .iter()
+                                    .filter(|k| !obj.has(k))
+                                    .cloned()
+                                    .collect()
                             };
                             self.overridable(&mut obj);
                             obj.absent = absent;
@@ -474,10 +481,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             });
                         } else {
                             self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
+                            if obj.opaque {
+                                for (k, _) in &inner.props {
+                                    obj.absent.retain(|a| a != k);
+                                }
+                            }
                             obj.props.extend(inner.props.iter().cloned());
                         }
                     }
-                    Value::CondObj(ext) => {
+                    SpreadEval::Value(Value::CondObj(ext)) => {
                         if let Some(keys) = self.non_sensitive_spread_keys(&ext) {
                             // Spread touches only non-model-relevant keys (e.g.
                             // `...(note ? { note } : {})`): record each key as
@@ -499,10 +511,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 for k in keys {
                                     let prev = obj.get(&k);
                                     let merged = self.merge(prev, Value::Unknown);
+                                    if obj.opaque {
+                                        obj.absent.retain(|a| a != &k);
+                                    }
                                     obj.props.push((k, merged));
                                 }
                             }
                         } else if !obj.opaque
+                            && !cond_overflowed
                             && (cond_obj.is_some()
                                 || obj.props.iter().all(|(_, v)| self.is_clean_cond_value(v)))
                         {
@@ -512,8 +528,27 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             if let Some(next) = base.spread_onto(&ext, MAX_COND_LEAVES) {
                                 cond_obj = Some(next);
                             } else {
+                                cond_overflowed = true;
                                 cond_obj = Some(base);
                                 self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
+                                if let Some(closed) = self.cond_obj_to_closed_spread(&ext) {
+                                    self.apply_closed_spread(&mut obj, closed);
+                                } else {
+                                    let ext_val = Value::CondObj(ext);
+                                    if self.value_reaches_db(&ext_val) {
+                                        opaque_db.push(ext_val);
+                                    } else {
+                                        opaque_vals.push(ext_val);
+                                    }
+                                    self.overridable(&mut obj);
+                                    obj.absent.clear();
+                                }
+                            }
+                        } else {
+                            self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
+                            if let Some(closed) = self.cond_obj_to_closed_spread(&ext) {
+                                self.apply_closed_spread(&mut obj, closed);
+                            } else {
                                 let ext_val = Value::CondObj(ext);
                                 if self.value_reaches_db(&ext_val) {
                                     opaque_db.push(ext_val);
@@ -523,20 +558,30 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 self.overridable(&mut obj);
                                 obj.absent.clear();
                             }
-                        } else {
-                            self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
-                            let ext_val = Value::CondObj(ext);
-                            if self.value_reaches_db(&ext_val) {
-                                opaque_db.push(ext_val);
-                            } else {
-                                opaque_vals.push(ext_val);
-                            }
-                            self.overridable(&mut obj);
-                            obj.absent.clear();
                         }
                     }
-                    Value::Undefined | Value::Null | Value::Bool(false) => {}
-                    other => {
+                    SpreadEval::Closed(closed) => {
+                        if cond_obj.is_some()
+                            && let Some(keys) = self.closed_spread_non_sensitive_keys(&closed)
+                        {
+                            let tree = cond_obj.as_mut().expect("checked");
+                            *tree = tree.map_leaves(&mut |leaf| match leaf {
+                                CondLeaf::Obj(o) => {
+                                    let mut next = (**o).clone();
+                                    for k in &keys {
+                                        next.props.push((k.clone(), Value::Unknown));
+                                    }
+                                    CondLeaf::Obj(Rc::new(next))
+                                }
+                                other => other.clone(),
+                            });
+                        } else {
+                            self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
+                            self.apply_closed_spread(&mut obj, closed);
+                        }
+                    }
+                    SpreadEval::Value(Value::Undefined | Value::Null | Value::Bool(false)) => {}
+                    SpreadEval::Value(other) => {
                         self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
                         if self.value_reaches_db(&other) {
                             opaque_db.push(other);
@@ -622,19 +667,30 @@ impl<'p, 'a> Extractor<'p, 'a> {
             let prop_vals: Vec<Value<'a>> = obj.props.iter().map(|(_, v)| v.clone()).collect();
             let has_sql = opaque_vals.iter().any(|v| self.value_has_sql(v))
                 || prop_vals.iter().any(|v| self.value_has_sql(v));
-            if has_sql && prop_vals.iter().any(|v| self.value_reaches_db(v)) {
+            let merged_mut = self.merge_mutables_slice(&opaque_vals, &prop_vals);
+            if (has_sql || merged_mut.is_some())
+                && prop_vals.iter().any(|v| self.value_reaches_db(v))
+            {
                 let mut reaching: Vec<Value<'a>> = prop_vals
                     .into_iter()
                     .filter(|v| self.value_reaches_db(v))
                     .collect();
-                reaching.push(Value::Sql(Rc::new(Sql {
-                    text: String::new(),
-                    params: Vec::new(),
-                    dynamic: true,
-                })));
+                if let Some(m) = merged_mut {
+                    if has_sql && let Value::Mutable(id) = m {
+                        self.process_db.sql_containers.insert(id);
+                    }
+                    reaching.push(m);
+                }
+                if has_sql {
+                    reaching.push(Value::Sql(Rc::new(Sql {
+                        text: String::new(),
+                        params: Vec::new(),
+                        dynamic: true,
+                    })));
+                }
                 return Value::Reaching(Rc::new(reaching));
             }
-            if let Some(m) = self.merge_mutables_slice(&opaque_vals, &prop_vals) {
+            if let Some(m) = merged_mut {
                 if has_sql && let Value::Mutable(id) = m {
                     self.process_db.sql_containers.insert(id);
                 }
@@ -650,12 +706,27 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         Value::Object(Rc::new(obj))
     }
-    /// Collapses a pending `CondObj` tree into a single `Obj` (used when an
-    /// opaque spread, computed key, or accessor makes the whole object opaque).
+    /// Collapses a pending `CondObj` tree into `obj`, preserving the exact
+    /// finite union of keys across leaves when every leaf is a non-opaque `Obj`
+    /// (#200). Falls back to opaque with empty `absent` if any leaf is opaque
+    /// or non-object.
     fn collapse_cond_into_obj(&mut self, cond_obj: &mut Option<CondObj<'a>>, obj: &mut Obj<'a>) {
         let Some(tree) = cond_obj.take() else {
             return;
         };
+        if let Some(collapsed) = self.collapse_cond_tree_to_obj(&tree) {
+            if obj.props.is_empty() && !obj.opaque && obj.absent.is_empty() {
+                *obj = collapsed;
+            } else {
+                if obj.opaque {
+                    for (k, _) in &collapsed.props {
+                        obj.absent.retain(|a| a != k);
+                    }
+                }
+                obj.props.extend(collapsed.props);
+            }
+            return;
+        }
         let mut all_props: Vec<(String, Value<'a>)> = Vec::new();
         tree.visit_leaves(&mut |leaf| {
             if let CondLeaf::Obj(o) = leaf {
@@ -665,6 +736,360 @@ impl<'p, 'a> Extractor<'p, 'a> {
         obj.props.extend(all_props);
         self.overridable(obj);
         obj.absent.clear();
+    }
+    /// Collapses a `CondObj` whose every leaf is a non-opaque `Obj` into a
+    /// single closed (`!opaque`) `Obj`, merging each key across all leaves
+    /// (treating keys absent in a leaf as `Value::Undefined`) (#200).
+    pub(super) fn collapse_cond_tree_to_obj(&mut self, tree: &CondObj<'a>) -> Option<Obj<'a>> {
+        let mut leaves: Vec<Rc<Obj<'a>>> = Vec::new();
+        let mut all_closed_objs = true;
+        tree.visit_leaves(&mut |leaf| match leaf {
+            CondLeaf::Obj(o) if !o.opaque => leaves.push(o.clone()),
+            _ => all_closed_objs = false,
+        });
+        if !all_closed_objs {
+            return None;
+        }
+        if leaves.is_empty() {
+            return Some(Obj::default());
+        }
+        let mut keys: Vec<String> = Vec::new();
+        for o in &leaves {
+            for (k, _) in &o.props {
+                if !keys.contains(k) {
+                    keys.push(k.clone());
+                }
+            }
+        }
+        let mut props = Vec::with_capacity(keys.len());
+        for k in keys {
+            let mut merged: Option<Value<'a>> = None;
+            for o in &leaves {
+                let leaf_val = o
+                    .props
+                    .iter()
+                    .rev()
+                    .find(|(pk, _)| pk == &k)
+                    .map_or(Value::Undefined, |(_, v)| v.clone());
+                merged = Some(match merged {
+                    Some(acc) => self.merge(acc, leaf_val),
+                    None => leaf_val,
+                });
+            }
+            props.push((k, merged.unwrap_or(Value::Undefined)));
+        }
+        Some(Obj {
+            props,
+            opaque: false,
+            absent: Vec::new(),
+        })
+    }
+    /// Evaluates a spread argument `{ ...e }`, preserving closed-key-set
+    /// precision for conditional (`c ? t : e`) and logical-AND (`c && rhs`)
+    /// spreads even when branch values have side effects, `Mutable`, `Sql`,
+    /// or DB reachability that prevented building a clean `CondObj` (#200).
+    ///
+    /// Note on JS semantics:
+    /// - For `lhs && rhs`, every JS falsy value (`false`, `null`, `undefined`,
+    ///   `+0`, `-0`, `NaN`, `0n`, `""`) spreads 0 properties in `{ ...val }`,
+    ///   and any truthy `lhs` discards `lhs` and spreads `rhs`.
+    /// - For `lhs || rhs` and `lhs ?? rhs`, a truthy/non-nullish `lhs` IS
+    ///   returned directly, so those are NOT handled here and continue through
+    ///   `self.eval` (failing closed when `lhs` can be an opaque object).
+    fn eval_spread_expr(&mut self, e: &'a Expression<'a>) -> SpreadEval<'a> {
+        match strip_parens(e) {
+            Expression::ConditionalExpression(c) => {
+                let test = self.eval(&c.test);
+                if let Value::Bool(b) = test {
+                    let taken = if b { &c.consequent } else { &c.alternate };
+                    return self.eval_spread_expr(taken);
+                }
+                let cond = self.to_cond(&test);
+                let mut tv = SpreadEval::Value(Value::Unknown);
+                let then = self.capture(|x| tv = x.eval_spread_expr(&c.consequent));
+                let mut ev = SpreadEval::Value(Value::Unknown);
+                let otherwise = self.capture(|x| ev = x.eval_spread_expr(&c.alternate));
+                let has_ops = !then.is_empty() || !otherwise.is_empty();
+                if has_ops {
+                    let site = self.site(c.span);
+                    self.emit(IOp::If {
+                        cond: cond.clone(),
+                        site,
+                        then,
+                        otherwise,
+                    });
+                }
+                if !has_ops && let (SpreadEval::Value(t_val), SpreadEval::Value(e_val)) = (&tv, &ev)
+                {
+                    if t_val.same(e_val) {
+                        return SpreadEval::Value(t_val.clone());
+                    }
+                    if let Some(cond_obj) = self.make_cond_obj(cond, c.span, t_val, e_val) {
+                        return SpreadEval::Value(cond_obj);
+                    }
+                }
+                if let (Some(a), Some(b)) = (self.as_closed_spread(&tv), self.as_closed_spread(&ev))
+                {
+                    return SpreadEval::Closed(self.merge_closed_spreads(a, b));
+                }
+                let t_val = self.spread_eval_to_value(tv);
+                let e_val = self.spread_eval_to_value(ev);
+                SpreadEval::Value(self.merge(t_val, e_val))
+            }
+            Expression::LogicalExpression(l) if l.operator == LogicalOperator::And => {
+                let left = self.eval(&l.left);
+                if matches!(left, Value::Bool(false) | Value::Null | Value::Undefined) {
+                    return SpreadEval::Value(left);
+                }
+                if matches!(left, Value::Bool(true)) {
+                    return self.eval_spread_expr(&l.right);
+                }
+                let mut right = SpreadEval::Value(Value::Unknown);
+                let ops = self.capture(|x| right = x.eval_spread_expr(&l.right));
+                let lc = self.to_cond(&left);
+                let site = self.site(l.span);
+                let no_ops = ops.is_empty();
+                self.emit_branch(lc.clone(), site, ops);
+                if no_ops
+                    && let SpreadEval::Value(r_val) = &right
+                    && !self.value_reaches_db(&left)
+                    && self.merge_mutables(&left, r_val).is_none()
+                    && let Some(cond_obj) =
+                        self.make_cond_obj(lc, l.span, r_val, &Value::Bool(false))
+                {
+                    return SpreadEval::Value(cond_obj);
+                }
+                if let Some(mut closed) = self.as_closed_spread(&right) {
+                    for (_, _, always_present) in &mut closed.entries {
+                        *always_present = false;
+                    }
+                    return SpreadEval::Closed(closed);
+                }
+                let r_val = self.spread_eval_to_value(right);
+                let has_sql = self.value_has_sql(&left) || self.value_has_sql(&r_val);
+                if self.value_reaches_db(&left) || self.value_reaches_db(&r_val) {
+                    let mut alts = if left.same(&r_val) {
+                        if matches!(left, Value::Reaching(_)) && !has_sql {
+                            return SpreadEval::Value(left);
+                        }
+                        vec![left]
+                    } else {
+                        vec![left, r_val]
+                    };
+                    if has_sql {
+                        alts.push(Value::Sql(Rc::new(Sql {
+                            text: String::new(),
+                            params: Vec::new(),
+                            dynamic: true,
+                        })));
+                    }
+                    return SpreadEval::Value(Value::Reaching(Rc::new(alts)));
+                }
+                if let Some(m) = self.merge_mutables(&left, &r_val) {
+                    if has_sql && let Value::Mutable(id) = m {
+                        self.process_db.sql_containers.insert(id);
+                    }
+                    return SpreadEval::Value(m);
+                }
+                if has_sql {
+                    return SpreadEval::Value(Value::Sql(Rc::new(Sql {
+                        text: String::new(),
+                        params: Vec::new(),
+                        dynamic: true,
+                    })));
+                }
+                SpreadEval::Value(Value::Unknown)
+            }
+            _ => SpreadEval::Value(self.eval(e)),
+        }
+    }
+    /// Converts a `CondObj` whose every `Obj` leaf is non-opaque into a
+    /// `ClosedSpread`. Fails closed (`None`) if any leaf is opaque.
+    fn cond_obj_to_closed_spread(&mut self, tree: &CondObj<'a>) -> Option<ClosedSpread<'a>> {
+        let mut leaves: Vec<CondLeaf<'a>> = Vec::new();
+        let mut has_opaque = false;
+        tree.visit_leaves(&mut |leaf| {
+            if let CondLeaf::Obj(o) = leaf
+                && o.opaque
+            {
+                has_opaque = true;
+            }
+            leaves.push(leaf.clone());
+        });
+        if has_opaque {
+            return None;
+        }
+        let mut keys: Vec<String> = Vec::new();
+        for leaf in &leaves {
+            if let CondLeaf::Obj(o) = leaf {
+                for (k, v) in &o.props {
+                    if !self.is_closed_spread_value(v) {
+                        return None;
+                    }
+                    if !keys.contains(k) {
+                        keys.push(k.clone());
+                    }
+                }
+            }
+        }
+        let mut entries = Vec::with_capacity(keys.len());
+        for k in keys {
+            let mut always_present = true;
+            let mut merged: Option<Value<'a>> = None;
+            for leaf in &leaves {
+                match leaf {
+                    CondLeaf::Obj(o) => {
+                        if let Some((_, v)) = o.props.iter().rev().find(|(pk, _)| pk == &k) {
+                            merged = Some(match merged {
+                                Some(acc) => self.merge(acc, v.clone()),
+                                None => v.clone(),
+                            });
+                        } else {
+                            always_present = false;
+                        }
+                    }
+                    CondLeaf::Null | CondLeaf::Undefined | CondLeaf::Falsy => {
+                        always_present = false;
+                    }
+                }
+            }
+            entries.push((k, merged.unwrap_or(Value::Undefined), always_present));
+        }
+        Some(ClosedSpread { entries })
+    }
+    /// Whether a property value may stay inside a collapsed `ClosedSpread`:
+    /// no DB reachability, no SQL fragment, and no code/strategy values
+    /// (`Func`, `Instance`, `Class`, `OneOf`). Untainted `Value::Mutable`
+    /// values (e.g. helper-computed JSON objects) are allowed while DB, SQL,
+    /// and callable branches fail closed to opaque/havoc (#200 R2).
+    fn is_closed_spread_value(&mut self, v: &Value<'a>) -> bool {
+        !self.value_reaches_db(v)
+            && !self.value_has_sql(v)
+            && !value_contains(v, &|x| {
+                matches!(
+                    x,
+                    Value::Func(_) | Value::Instance(_) | Value::Class(_) | Value::OneOf(_)
+                )
+            })
+    }
+    /// Converts a branch's `SpreadEval` into a `ClosedSpread` iff every
+    /// possible runtime value of the branch is either a non-opaque data `Obj`
+    /// (passing `is_closed_spread_value`) or a spread-empty primitive
+    /// (`false`, `null`, `undefined`).
+    fn as_closed_spread(&mut self, ev: &SpreadEval<'a>) -> Option<ClosedSpread<'a>> {
+        match ev {
+            SpreadEval::Closed(c) => Some(c.clone()),
+            SpreadEval::Value(Value::Object(o)) if !o.opaque => {
+                if !o.props.iter().all(|(_, v)| self.is_closed_spread_value(v)) {
+                    return None;
+                }
+                let mut keys: Vec<String> = Vec::new();
+                for (k, _) in &o.props {
+                    if !keys.contains(k) {
+                        keys.push(k.clone());
+                    }
+                }
+                let entries = keys
+                    .into_iter()
+                    .map(|k| {
+                        let v = o
+                            .props
+                            .iter()
+                            .rev()
+                            .find(|(pk, _)| pk == &k)
+                            .map_or(Value::Undefined, |(_, v)| v.clone());
+                        (k, v, true)
+                    })
+                    .collect();
+                Some(ClosedSpread { entries })
+            }
+            SpreadEval::Value(Value::CondObj(c)) => self.cond_obj_to_closed_spread(c),
+            SpreadEval::Value(Value::Null | Value::Undefined | Value::Bool(false)) => {
+                Some(ClosedSpread {
+                    entries: Vec::new(),
+                })
+            }
+            _ => None,
+        }
+    }
+    /// Merges two branches of a conditional spread into a single `ClosedSpread`.
+    fn merge_closed_spreads(
+        &mut self,
+        a: ClosedSpread<'a>,
+        b: ClosedSpread<'a>,
+    ) -> ClosedSpread<'a> {
+        let mut keys: Vec<String> = Vec::new();
+        for (k, _, _) in a.entries.iter().chain(b.entries.iter()) {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+        let mut entries = Vec::with_capacity(keys.len());
+        for k in keys {
+            let ea = a.entries.iter().find(|(ak, _, _)| ak == &k);
+            let eb = b.entries.iter().find(|(bk, _, _)| bk == &k);
+            match (ea, eb) {
+                (Some((_, va, true)), Some((_, vb, true))) => {
+                    let merged = self.merge(va.clone(), vb.clone());
+                    entries.push((k, merged, true));
+                }
+                (Some((_, va, _)), Some((_, vb, _))) => {
+                    let merged = self.merge(va.clone(), vb.clone());
+                    entries.push((k, merged, false));
+                }
+                (Some((_, va, _)), None) => entries.push((k, va.clone(), false)),
+                (None, Some((_, vb, _))) => entries.push((k, vb.clone(), false)),
+                (None, None) => unreachable!("key came from a or b"),
+            }
+        }
+        ClosedSpread { entries }
+    }
+    /// Applies a `ClosedSpread` onto `obj`, merging optional keys with any
+    /// prior value on `obj` and keeping keys outside the spread untouched.
+    fn apply_closed_spread(&mut self, obj: &mut Obj<'a>, closed: ClosedSpread<'a>) {
+        for (k, val, always_present) in closed.entries {
+            let next_val = if always_present {
+                val
+            } else {
+                let prev = obj.get(&k);
+                self.merge(prev, val)
+            };
+            if obj.opaque {
+                obj.absent.retain(|a| a != &k);
+            }
+            obj.props.push((k, next_val));
+        }
+    }
+    /// Extracts the keys of a `ClosedSpread` when every key is non-sensitive
+    /// and every branch value is clean (no DB/Mutable/Sql/CondObj), so an
+    /// active `CondObj` on the enclosing object does not need to collapse.
+    fn closed_spread_non_sensitive_keys(
+        &mut self,
+        closed: &ClosedSpread<'a>,
+    ) -> Option<Vec<String>> {
+        let mut keys = Vec::with_capacity(closed.entries.len());
+        for (k, v, _) in &closed.entries {
+            if self.is_sensitive_key(k)
+                || value_contains(v, &|x| matches!(x, Value::CondObj(_)))
+                || !self.is_clean_cond_value(v)
+            {
+                return None;
+            }
+            keys.push(k.clone());
+        }
+        Some(keys)
+    }
+    /// Converts a `SpreadEval` back into a `Value` for fail-closed merging
+    /// when a sibling branch is opaque.
+    fn spread_eval_to_value(&self, ev: SpreadEval<'a>) -> Value<'a> {
+        match ev {
+            SpreadEval::Value(v) => v,
+            SpreadEval::Closed(c) => Value::Object(Rc::new(Obj {
+                props: c.entries.into_iter().map(|(k, v, _)| (k, v)).collect(),
+                opaque: false,
+                absent: Vec::new(),
+            })),
+        }
     }
     /// Whether `key` can affect any status, tracked field, relation, unique
     /// key, or data-access operator. Keys outside this set can be collapsed to
@@ -1539,6 +1964,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Value::Reaching(Rc::new(alts))
         }
     }
+}
+
+enum SpreadEval<'a> {
+    Value(Value<'a>),
+    Closed(ClosedSpread<'a>),
+}
+
+#[derive(Clone)]
+struct ClosedSpread<'a> {
+    entries: Vec<(String, Value<'a>, bool)>,
 }
 
 /// `left || right` or `left ?? right` as the set of values it may give:

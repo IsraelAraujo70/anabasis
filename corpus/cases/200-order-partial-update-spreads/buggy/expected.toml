@@ -1,0 +1,48 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+#
+# `OrdersService.confirm` reads the order, checks PENDING, and writes `PAID`
+# alongside >5 conditional spreads and a helper-computed mutable JSON field
+# without guarding `status` in `where`. A concurrent cancel moves the order to
+# CANCELLED before the write lands, overwriting CANCELLED -> PAID. Closed-key
+# preservation still avoids spurious `Shipment` havoc.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = "`confirm` reads PENDING and writes PAID by `id` alone; a concurrent cancel or ship lands CANCELLED or SHIPPED before the write, overwriting a terminal status to PAID."
+[[promises.terminal-is-final.at]]
+file = "src/orders/orders.service.ts"
+line = 63
+snippet = "const updated = await this.prisma.order.updateMany({"
+transitions = ["CANCELLED -> PAID", "SHIPPED -> PAID"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "The confirm write's `where` names only `id` with no status guard or lock."
+[[promises.transition-is-guarded.at]]
+file = "src/orders/orders.service.ts"
+line = 63
+snippet = "const updated = await this.prisma.order.updateMany({"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = "The PENDING check on the read can go stale before the confirm write lands."
+[[promises.no-stale-transition.at]]
+file = "src/orders/orders.service.ts"
+line = 63
+snippet = "const updated = await this.prisma.order.updateMany({"
+transitions = ["CANCELLED -> PAID", "SHIPPED -> PAID"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "violated"
+why = "The stale confirm write makes CANCELLED -> PAID and SHIPPED -> PAID, which `ORDER_PREDECESSORS` forbids."
+[[promises.follows-transition-table.at]]
+file = "src/orders/orders.service.ts"
+line = 63
+snippet = "const updated = await this.prisma.order.updateMany({"
+transitions = ["CANCELLED -> PAID", "SHIPPED -> PAID"]
