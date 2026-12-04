@@ -1176,19 +1176,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let start = self.block.len();
         let mut text = String::new();
         let mut params = Vec::new();
+        let mut invalid_escape = false;
         for (i, quasi) in t.quasi.quasis.iter().enumerate() {
-            text.push_str(quasi.value.raw.as_str());
+            match quasi.value.cooked.as_ref().and_then(|c| c.as_str()) {
+                Some(cooked) => text.push_str(cooked),
+                None => invalid_escape = true,
+            }
             if let Some(e) = t.quasi.expressions.get(i) {
                 params.push(self.eval(e));
                 text.push_str(&format!("${}", params.len()));
             }
         }
-        let dynamic = t
-            .quasi
-            .expressions
-            .iter()
-            .zip(&params)
-            .any(|(e, v)| self.value_has_sql(v) || self.p.data.is_fragment(e));
+        let dynamic = invalid_escape
+            || t.quasi
+                .expressions
+                .iter()
+                .zip(&params)
+                .any(|(e, v)| self.value_has_sql(v) || self.p.data.is_fragment(e));
         let data = self.p.data;
         let value = match data.tagged(self, &t.tag, t.span, text, params, dynamic) {
             Some(v) => v,

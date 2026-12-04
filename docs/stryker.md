@@ -166,7 +166,7 @@ apart from a change that makes no difference.
 | `killed` | a promise has a finding the original does not have, at code the extractor follows | detected |
 | `survived` | at least one model changed, every changed model was checked, and no finding is new | undetected: a gap in the promises (or a change that makes no difference, which only a person can tell) |
 | `not_covered` | no model changed | undetected: a gap in the mapping, no promise reads this code |
-| `not_modeled` | the mutant has a not-covered entry of the extractor, or a call not followed, that the original does not have; or its only new findings sit at code the extractor does not follow | no verdict |
+| `not_modeled` | the mutant has a non-exact not-covered entry of the extractor, or a call not followed, that the original does not have; or its only new findings sit at code the extractor does not follow (exact omissions — currently pure single-statement transaction-scoped locks taken on the plain client outside any transaction — do not withhold a verdict) | no verdict |
 | `invalid` | the mutated file does not parse, the project no longer extracts, or per-mutant `tsc --noEmit` reports a type error | no verdict |
 | `unknown` | a model or refinement the mutant changed went over its budget, on the mutant or already on the original; a refinement the mutant changed was already violated on the original; the checker or `tsc` failed to run; or, with `--entity`, the mutant changes the IR, none of the selected models changed, and an excluded entity's model or refinement may read the mutated code | no verdict |
 
@@ -357,52 +357,47 @@ with that promise deleted it survives, checked on two models that still
 pass; with no promises file it is not covered, since no model reads the
 balance any more.
 
-**Every mutant of every fixed twin.** The 52 fixed twins, each checked with
+**Every mutant of every fixed twin.** The 57 fixed twins, each checked with
 its own `anabasis.toml`, release build, built-in checker
 (the run is the pull request's evidence; `tests/mutate.rs` pins two of
 the reports and holds every one to the invariants of a report):
 
 | Operator | Mutants | Killed | Survived | Not covered | Not modeled |
 |---|---|---|---|---|---|
-| `drop-status-guard` | 117 | 113 | 2 | 1 | 1 |
+| `drop-status-guard` | 134 | 130 | 2 | 1 | 1 |
 | `relax-conditional-update` | 20 | 13 | 1 | 6 | 0 |
 | `drop-row-lock` | 22 | 22 | 0 | 0 | 0 |
-| `unwrap-transaction` | 50 | 7 | 9 | 1 | 33 |
-| `drop-status-check` | 39 | 27 | 12 | 0 | 0 |
-| `drop-count-check` | 16 | 6 | 8 | 2 | 0 |
-| `widen-status-list` | 13 | 11 | 2 | 0 | 0 |
+| `unwrap-transaction` | 53 | 33 | 10 | 1 | 9 |
+| `drop-status-check` | 45 | 28 | 16 | 1 | 0 |
+| `drop-count-check` | 18 | 6 | 10 | 2 | 0 |
+| `widen-status-list` | 18 | 16 | 2 | 0 | 0 |
 | `change-lock-key` | 4 | 3 | 1 | 0 | 0 |
 | `drop-idempotency-marker` | 1 | 1 | 0 | 0 | 0 |
 | `move-write-after-commit` | 4 | 4 | 0 | 0 | 0 |
-| **all** | **286** | **207** | **35** | **10** | **34** |
+| **all** | **319** | **256** | **42** | **11** | **10** |
 
-No mutant is invalid and none is unknown. The score is 82.1% (207 of 252),
-and 85.5% of the covered ones (207 of 242). The fixed twins have no finding
-of their own, so every kill is a finding the mutation made.
+No mutant is invalid and none is unknown. The score is 82.8% (256 of 309),
+and 85.9% of the covered ones (256 of 298). The fixed twins have no finding
+of their own, so every kill is a finding the mutation made. With exact
+not-covered lock omissions ([#164][#164]), all 24 exact-lock
+`unwrap-transaction` mutants across 12 fixed twins (`02`, `03`, `22`, `23`,
+`25`, `27`, `28`, `30`, `31`, `98`, `121`, `122`) moved from `not_modeled` to
+`killed` (previously 232 killed and 34 not modeled; 81.4% score, 84.7%
+covered).
 
-The 35 survivors:
+The 42 survivors (unchanged by [#164][#164]):
 
-- **The 12 from the first four operators are unchanged.** Nine are gaps in
-  the promises: eight unwrapped transactions whose second write touches a
-  table no promise constrains (`27`, `29` twice, `33`, `36`, `37` twice,
-  `99`, whereas `41-payment-failed-refunded` has the promise and kills its
-  mutant), and `40-job-lease`'s takeover write that changes no status.
-  Three make no difference (`09` twice, and `24-ledger-entry-type`'s
-  immutable `type` filter).
-- **23 from the new operators:**
-  - Twelve `drop-status-check` early-exit guards whose following write
-    already carries the same `status` guard (`04`, `09`, `26`, `40`, `44`,
-    `97`, `150a`, `150b`, `150c`, `150f`) or a second guarded write (`126`
-    twice), so dropping the pre-check changes the model's control flow
-    without exposing an unguarded write.
-  - Eight `drop-count-check` gates whose guarded follow-up or rollback
-    affects a table or counter no promise constrains (`24`, `30` twice,
-    `33`, `34` twice, `36`, `41`).
-  - Two `widen-status-list` mutants in `35-job-step-history`, where adding
-    a status to `status.in` is allowed by the project's promises.
-  - One `change-lock-key` mutant in `03-account-lock-keys` (`accounts.service.ts:56`),
-    whose path does not break the promises when its lock key diverges alone
-    (the other three lock sites in `03` are killed).
+- **13 from the first four operators:** ten `unwrap-transaction` mutants
+  (whose second write touches a table no promise constrains, or whose single
+  guarded write needs no transaction), two `drop-status-guard` mutants, and
+  one `relax-conditional-update` mutant (`24-ledger-entry-type`'s immutable
+  `type` filter).
+- **29 from the newer operators:** sixteen `drop-status-check` early-exit
+  guards whose following write already carries the same `status` guard, ten
+  `drop-count-check` gates whose guarded follow-up or rollback affects a
+  table or counter no promise constrains, two `widen-status-list` mutants in
+  `35-job-step-history`, and one `change-lock-key` mutant in
+  `03-account-lock-keys` (`accounts.service.ts:56`).
 
 The first run had a thirteenth, and it was neither: the claim of
 `34-job-claim-parent-filter` without its transaction, a real bug that
@@ -414,50 +409,43 @@ a transaction ([#162][#162]). With that fixed, the mutant is killed by
 `no-job-runs-in-a-paused-queue`. A survivor is worth reading even when the
 promises are right.
 
-The 10 not covered: the same 8 from the first four operators (six date or
-foreign-key conditions in `04`, `06`, `07` twice, `33`, `34`, plus the
-status guard and transaction around `07`'s unmodeled `currentPeriodEnd`-only
-write) and 2 from `drop-count-check` (`07`'s count check after that same
-unmodeled write, and `26`'s `if (failed.count === 1)` guarding only an
-unmodeled external notification/return). Not all are harmless: without
-the `queueId`, `finish` of `33` ends a job of another queue and decrements the
-wrong queue's count, a gap in both the promise and the model.
+The 11 not covered (unchanged by [#164][#164]): 8 from the first four
+operators (six date or foreign-key conditions in `04`, `06`, `07` twice,
+`33`, `34`, plus the status guard and transaction around `07`'s unmodeled
+`currentPeriodEnd`-only write), 2 from `drop-count-check` (`07`'s count
+check after that same unmodeled write, and `26`'s `if (failed.count === 1)`
+guarding only an unmodeled external notification/return), and 1 from
+`drop-status-check`. Not all are harmless: without the `queueId`, `finish`
+of `33` ends a job of another queue and decrements the wrong queue's count,
+a gap in both the promise and the model.
 
-Of the 34 not modeled, 33 are `unwrap-transaction` (19 from direct
-`$transaction` calls, plus 14 from configured/ambient wrappers in `02`,
-`25`, `98`, `121`, and `125`). Twenty-five hit a `FOR UPDATE` or advisory
-lock outside a transaction, which the extractor lists as not covered even
-though leaving the lock out matches Postgres ([#164][#164]); four mutate
-the `$transaction` inside a wrapper's own body (`25`, `98`, `121`, `125`);
-and four unwrap wrapper calls in `98` and `125` that schedule an
-`afterCommit` callback outside a transaction. The 34th is a status guard
-dropped in `39-payment-honest-provider`, whose only new finding sits at a
-write whose value the extractor does not follow.
+Of the 10 remaining `not_modeled` mutants, 9 are `unwrap-transaction` (4
+mutate the `$transaction` inside an ambient wrapper's own body in `25`, `98`,
+`121`, and `125`; 5 unwrap wrapper calls in `125` that schedule an
+`afterCommit` callback outside a transaction, including 3 that mix an exact
+lock omission with non-exact `afterCommit` work and therefore stay
+`not_modeled`). The 10th is a status guard dropped in
+`39-payment-honest-provider`, whose only new finding sits at a write whose
+value the extractor does not follow.
 
-**What the built-in promises give for free.** 22 of the 207 kills are
+**What the built-in promises give for free.** 24 of the 256 kills are
 noticed by `transition-is-guarded` alone, which looks at each write for a
-guard and so sees a dropped guard by construction. The other 185 are
-noticed by at least one more promise: 145 mutants by `terminal-is-final`,
-48 by `no-stale-transition`, 6 by `follows-transition-table`, 52 by a
+guard and so sees a dropped guard by construction. The other 232 are
+noticed by at least one more promise: 180 mutants by `terminal-is-final`,
+71 by `no-stale-transition`, 10 by `follows-transition-table`, 52 by a
 promise the project wrote. A team reads `noticed by` to see which of its
 own promises earn the score.
 
-**A project that already has findings.** The same run on the 52 buggy
-twins, which have 192 findings between them: 238 mutants, 140 killed, every
-one by a finding its twin does not have (zero pre-existing false kills), 66
-survived, 10 not covered, 22 not modeled, 0 invalid, 0 unknown. On the
+**A project that already has findings.** The same run on the 57 buggy
+twins, which have 211 findings between them: 267 mutants, 169 killed, every
+one by a finding its twin does not have (zero pre-existing false kills), 76
+survived, 11 not covered, 11 not modeled, 0 invalid, 0 unknown. On the
 first prototype run one of them was unknown: the checker failed on the
 mutant, a bug of `check` ([#163][#163]) reported as no verdict, and fixed
 since.
 
 ## Next
 
-- **Locks on the plain client.** A lock taken outside a transaction is
-  left out of the model and listed as not covered; `mutate` then gives the
-  mutant no verdict, though the model is exact there. Telling the entries
-  that leave something out exactly from the ones that mean "anything may
-  happen" would give 25 of the corpus's 33 `unwrap-transaction`
-  not-modeled mutants a verdict ([#164][#164]).
 - **Lowering a transaction's isolation level.** Deferred from [#165][#165] to
   [#196][#196] until a corpus twin exercises `Serializable` or the extractor
   distinguishes `RepeatableRead` snapshot anomalies.

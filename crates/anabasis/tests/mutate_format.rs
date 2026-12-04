@@ -98,18 +98,26 @@ fn mutate_report_v2_carries_documented_version_and_pinned_shape() {
     assert_eq!(doc_threshold["threshold"]["met"], true);
     docs.push(doc_threshold);
 
-    // 3. NotModeled (22-order-uuidv7/fixed has `not_modeled` with `why`).
-    let uuid = case_twin("22-order-uuidv7", "fixed");
+    // 3. NotModeled (25-order-ambient-tx/fixed has a non-exact `not_modeled`
+    //    mutant with `why` when unwrapping the ambient wrapper's own `$transaction`).
+    let ambient = case_twin("25-order-ambient-tx", "fixed");
     let text = run_cli(
         &[
             "mutate".as_ref(),
             "--format".as_ref(),
             "json".as_ref(),
-            uuid.as_os_str(),
+            "--operator".as_ref(),
+            "unwrap-transaction".as_ref(),
+            ambient.as_os_str(),
         ],
         3,
     );
-    docs.push(opens_with_mutate_version(&text));
+    let doc_not_modeled = opens_with_mutate_version(&text);
+    assert_eq!(
+        doc_not_modeled["score"]["not_modeled"], 1,
+        "{doc_not_modeled}"
+    );
+    docs.push(doc_not_modeled);
 
     // 4. NotCovered + Unknown under `--entity` + `original.too_large` (33-job-queue-paused/fixed).
     let dir = TempDir::new("mutate-format-shape");

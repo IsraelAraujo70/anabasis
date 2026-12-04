@@ -289,10 +289,20 @@ in the spec.
   `invalid` / full-trace opaque guards before `killed`, and bumping `mutate`
   JSON to version `2` (`killed_by` carries `promise: "refinement/<name>"`,
   `kind`, and `property`; pinned in `tests/fixtures/mutate-v2.keys`).
+- Exact not-covered lock omissions outside transactions (closes [#164][#164]):
+  added `exact: bool` (omitted when `false`) to `ir::Uncovered` (`ir` v18,
+  `check` v12) and gated exact classification in `extract/sql.rs` behind a
+  strict positive Postgres allowlist (`Database::is_exact_lock_outside_tx`,
+  verified over two clean-context soundness reviews); `anabasis mutate` skips
+  exact omissions when deciding `not_modeled` while still holding non-exact and
+  havoc entries `not_modeled` before `killed`, giving verdicts to all 24
+  exact-lock `unwrap-transaction` mutants across the 57 corpus fixed twins
+  (`not_modeled`: 34 → 10, `killed`: 232 → 256, score `81.4%` → `82.8%`,
+  covered `84.7%` → `85.9%`; 0 invalid, 0 unknown; 0 pre-existing false kills
+  on the 57 buggy twins).
 - Left open in v0.10: lowering a transaction's isolation level (deferred to
   [#196][#196] until a corpus twin exercises `Serializable` or the extractor
-  distinguishes `RepeatableRead` snapshot anomalies); and a verdict for a
-  mutant whose lock is merely outside a transaction ([#164][#164]).
+  distinguishes `RepeatableRead` snapshot anomalies).
 - Found by its first run on the corpus, and fixed since: `check` passed a
   write skew when the row that serializes it was touched outside a
   transaction ([#162][#162]), and failed on a mutant of a buggy twin

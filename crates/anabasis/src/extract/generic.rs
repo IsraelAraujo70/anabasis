@@ -1253,10 +1253,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let value = interp::strip_parens(raw_value);
         let Some(name) = interp::key_name(&prop.key) else {
             if has_code(value) || self.expr_names_code(declaring.file, value, 0) {
-                self.uncovered.insert(Uncovered {
-                    at: self.p.loc(declaring.file, prop.span.start),
-                    why: UNREAD.to_owned(),
-                });
+                self.uncovered.insert(Uncovered::new(
+                    self.p.loc(declaring.file, prop.span.start),
+                    UNREAD.to_owned(),
+                ));
             }
             return;
         };
@@ -1455,10 +1455,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         if mark_unread {
-            self.uncovered.insert(Uncovered {
-                at,
-                why: UNREAD.to_owned(),
-            });
+            self.uncovered.insert(Uncovered::new(at, UNREAD.to_owned()));
         }
     }
 

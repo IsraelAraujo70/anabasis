@@ -413,14 +413,14 @@ mod tests {
 
         let mut with_entity = base_report();
         with_entity.entities.push(order_entity());
-        with_entity.uncovered.push(Uncovered {
-            at: Loc {
+        with_entity.uncovered.push(Uncovered::new(
+            Loc {
                 file: "src/orders.ts".into(),
                 line: 10,
                 column: 1,
             },
-            why: "raw query".into(),
-        });
+            "raw query",
+        ));
         let mut output = Output {
             format: Format::Text,
             root: PathBuf::from("app"),

@@ -247,8 +247,12 @@ fn function_of(function: Option<&String>) -> String {
 
 /// Every finding of `report`, named, with its mark, in report order.
 fn findings(report: &mut Report) -> Vec<(Entry, Pos, &mut Option<Mark>)> {
-    let opaque: std::collections::BTreeSet<Pos> =
-        report.uncovered.iter().map(|u| pos(&u.at)).collect();
+    let opaque: std::collections::BTreeSet<Pos> = report
+        .uncovered
+        .iter()
+        .filter(|u| !u.exact)
+        .map(|u| pos(&u.at))
+        .collect();
     let mut out: Vec<(Entry, Pos, &mut Option<Mark>)> = Vec::new();
     for p in &mut report.promises {
         let promise = format!("promise/{}", p.promise);

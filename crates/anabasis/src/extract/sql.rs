@@ -9,7 +9,7 @@ use oxc_span::Span;
 use super::ops::{IKey, IKeyPart, IOp, IRow, IUpdate, IVal};
 use super::value::{Handle, TPart, Value, name_of};
 use super::{BindKind, Extractor};
-use crate::adapter::{KeyExpr, KeyItem, RawStatement};
+use crate::adapter::{ExactRowLock, KeyExpr, KeyItem, RawStatement};
 use crate::ir::{OnNoMatch, To, Where};
 
 impl<'p, 'a> Extractor<'p, 'a> {
@@ -53,18 +53,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match class {
             RawStatement::Harmless => {}
             RawStatement::KeyLock(key) => {
-                if self.txs.is_empty() {
-                    self.uncover(
-                        span,
-                        "a lock taken outside any transaction is released when its statement ends: left out",
-                    );
-                    return;
-                }
                 if !self.handle_ok(h) {
                     self.uncover(
                         span,
                         "an advisory lock taken outside the transaction around it: not modeled",
                     );
+                    return;
+                }
+                if self.txs.is_empty() {
+                    if key.is_some() && self.p.database.is_exact_lock_outside_tx(text, None) {
+                        self.uncover_exact(
+                            span,
+                            "a lock taken outside any transaction is released when its statement ends: left out",
+                        );
+                    } else {
+                        self.uncover(
+                            span,
+                            "an advisory lock statement outside any transaction that the extractor cannot prove side-effect-free: not modeled",
+                        );
+                    }
                     return;
                 }
                 let key = match key {
@@ -94,18 +101,43 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     );
                     return;
                 };
-                if self.txs.is_empty() {
-                    self.uncover(
-                        span,
-                        "a lock taken outside any transaction is released when its statement ends: left out",
-                    );
-                    return;
-                }
                 if !self.handle_ok(h) {
                     self.uncover(
                         span,
                         "a row lock taken outside the transaction around it: not modeled",
                     );
+                    return;
+                }
+                if self.txs.is_empty() {
+                    const SCALAR_TYPES: &[&str] = &[
+                        "String", "Boolean", "Int", "BigInt", "Float", "Decimal", "DateTime",
+                        "Json", "Bytes",
+                    ];
+                    let cols: Vec<&str> = model
+                        .fields
+                        .iter()
+                        .filter(|f| {
+                            f.relation.is_none()
+                                && (SCALAR_TYPES.contains(&f.ty.as_str())
+                                    || self.p.schema.enum_def(&f.ty).is_some())
+                        })
+                        .map(|f| f.column.as_str())
+                        .collect();
+                    let target = ExactRowLock {
+                        table: model.table.as_str(),
+                        columns: &cols,
+                    };
+                    if self.p.database.is_exact_lock_outside_tx(text, Some(target)) {
+                        self.uncover_exact(
+                            span,
+                            "a lock taken outside any transaction is released when its statement ends: left out",
+                        );
+                    } else {
+                        self.uncover(
+                            span,
+                            "a row lock statement outside any transaction that the extractor cannot prove side-effect-free: not modeled",
+                        );
+                    }
                     return;
                 }
                 let value = params.get(param.wrapping_sub(1)).and_then(name_of);

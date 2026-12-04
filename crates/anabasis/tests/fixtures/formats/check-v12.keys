@@ -171,4 +171,5 @@
 .refinements[].verdict
 .uncovered
 .uncovered[].at
+.uncovered[].exact
 .uncovered[].why

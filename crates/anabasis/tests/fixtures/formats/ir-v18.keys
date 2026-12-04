@@ -549,4 +549,5 @@
 .transition_tables[].predecessors.SHIPPED
 .uncovered
 .uncovered[].at
+.uncovered[].exact
 .uncovered[].why

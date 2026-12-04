@@ -1,4 +1,4 @@
-# IR, version 16
+# IR, version 18
 
 The version is the `ir` field; when it goes up is in
 [`formats.md`](formats.md#when-a-version-goes-up), and each bump is in
@@ -85,6 +85,23 @@ part each adapter supplies.
    recognized.
 
 The decision log of the whole project is in [`plan.md`](plan.md#decisions).
+
+## What changed from v17, and why
+
+Exact omissions in `uncovered` are distinguished structurally (#164). This is
+an addition: every v17 IR is a v18 IR with the version changed.
+
+1. **`exact` on `uncovered`** (boolean, absent when `false`): `true` only when
+   leaving the construct out of the IR matches database runtime semantics
+   exactly — specifically, a pure single-statement transaction-scoped lock
+   (`SELECT ... FROM <table> WHERE <unique> = $n FOR [NO KEY] UPDATE` or
+   `SELECT pg_advisory_xact_lock(<key>)`) taken on the plain client outside any
+   transaction, where Postgres releases the lock when its statement ends. Every
+   other `uncovered` entry (havoc, unmodeled writes/values, session/shared/try
+   advisory locks, locks on a separate connection or escaped handle, impure SQL,
+   unread code) keeps `exact` absent (`false`). `anabasis mutate` uses this
+   structural flag (never the free-text `why`) so exact omissions do not force
+   `not_modeled` while any non-exact entry still does.
 
 ## What changed from v16, and why
 
@@ -677,7 +694,10 @@ lists the statuses in enum order, and a status the table has no entry for
 (a `Partial` one, read with `?? []`) has none. A table the extractor cannot
 read is listed in `uncovered`.
 
-**Uncovered**: `{ "at": "file:line:col", "why": "..." }`.
+**Uncovered**: `{ "at": "file:line:col", "why": "...", "exact"?: true }`.
+`exact` is omitted when `false` (the conservative default) and set to `true`
+only when omitting the construct from the IR matches database runtime semantics
+(see "What changed from v17").
 
 `at` is always `file:line:column`, relative to the project root, 1-based, with
 the column counted in characters. For a statement it is where the call starts
@@ -1156,7 +1176,7 @@ is filed under its call site, at `read_committed` (read from the wrapper).
 <!-- expected-ir: corpus/cases/02-order-ship-cancel/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 17,
+  "ir": 18,
   "entities": [
     { "name": "Order", "status": {"field": "status", "enum": "OrderStatus", "at": "prisma/schema.prisma:22:3"},
       "default": "PENDING", "terminal": ["DELIVERED", "CANCELLED"], "generated": ["id"],
@@ -1263,7 +1283,7 @@ The arms that only write `failedLogins` are not in the IR. The early returns of
 <!-- expected-ir: corpus/cases/03-account-lock-keys/buggy/expected-ir.json -->
 ```json
 {
-  "ir": 17,
+  "ir": 18,
   "entities": [
     { "name": "Account", "status": {"field": "status", "enum": "AccountStatus", "at": "prisma/schema.prisma:19:3"},
       "default": "ACTIVE", "terminal": [], "generated": ["id"],

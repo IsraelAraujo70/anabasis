@@ -1858,14 +1858,23 @@ fn validate_edits(source: &str, edits: &[Edit]) -> Result<(), String> {
     Ok(())
 }
 
-/// Multiset of `(file, why)` for not-covered entries, ignoring line and column
-/// because a mutation may shift columns.
+/// Multiset of `(file, why)` for non-exact not-covered entries, ignoring line
+/// and column because a mutation may shift columns. Exact omissions are left
+/// out so an exact entry on the original can never cancel a new non-exact
+/// entry on a mutant.
 fn uncovered_multiset(uncovered: &[Uncovered]) -> BTreeMap<(String, String), usize> {
-    counted(uncovered.iter().map(|u| (u.at.file.clone(), u.why.clone())))
+    counted(
+        uncovered
+            .iter()
+            .filter(|u| !u.exact)
+            .map(|u| (u.at.file.clone(), u.why.clone())),
+    )
 }
 
-/// Why the mutant is `not_modeled`, if it introduced a not-covered entry or
-/// more calls not followed than the original.
+/// Why the mutant is `not_modeled`, if it introduced a non-exact not-covered
+/// entry or more calls not followed than the original. Entries marked
+/// `exact: true` match database runtime semantics when left out of the IR and
+/// do not withhold a verdict.
 fn not_modeled_why(
     orig: &OriginalState,
     uncovered: &[Uncovered],
@@ -1874,6 +1883,9 @@ fn not_modeled_why(
     let mut remaining = orig.uncovered.clone();
     let mut extra = Vec::new();
     for u in uncovered {
+        if u.exact {
+            continue;
+        }
         let key = (u.at.file.clone(), u.why.clone());
         if let Some(count) = remaining.get_mut(&key)
             && *count > 0
@@ -1898,11 +1910,13 @@ fn not_modeled_why(
     }
 }
 
-/// Exact `(file, line, column)` positions of all extractor `uncovered` entries,
-/// used to mark refinement findings at unfollowed code as `opaque`.
+/// Exact `(file, line, column)` positions of all non-exact extractor
+/// `uncovered` entries, used to mark refinement findings at unfollowed code as
+/// `opaque`.
 fn uncovered_positions(uncovered: &[Uncovered]) -> BTreeSet<(String, u32, u32)> {
     uncovered
         .iter()
+        .filter(|u| !u.exact)
         .map(|u| (u.at.file.clone(), u.at.line, u.at.column))
         .collect()
 }
@@ -2073,10 +2087,11 @@ mod tests {
     }
 
     fn uncovered(file: &str, line: u32, column: u32, why: &str) -> Uncovered {
-        Uncovered {
-            at: loc(file, line, column),
-            why: why.into(),
-        }
+        Uncovered::new(loc(file, line, column), why)
+    }
+
+    fn exact_uncovered(file: &str, line: u32, column: u32, why: &str) -> Uncovered {
+        Uncovered::exact(loc(file, line, column), why)
     }
 
     #[test]
@@ -2104,6 +2119,8 @@ mod tests {
         let u_orig = uncovered("src/a.ts", 10, 5, "raw SQL");
         let u_shifted = uncovered("src/a.ts", 10, 12, "raw SQL");
         let u_new = uncovered("src/a.ts", 20, 3, "dynamic call");
+        let u_exact = exact_uncovered("src/a.ts", 30, 5, "lock outside tx");
+        let u_non_exact_same_text = uncovered("src/a.ts", 30, 5, "lock outside tx");
 
         struct Case {
             name: &'static str,
@@ -2219,6 +2236,88 @@ mod tests {
                 covered_by: vec![],
                 killed_by: vec![],
                 why_contains: Some("src/a.ts:10:12: raw SQL"),
+            },
+            Case {
+                name: "new exact uncovered entry does not withhold killed verdict",
+                orig: orig_empty(),
+                obs: Observed::Extracted {
+                    uncovered: vec![u_exact.clone()],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    unselected_may_read: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["Order".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![f_order.clone()],
+                    })),
+                },
+                status: Status::Killed,
+                covered_by: vec!["Order"],
+                killed_by: vec![f_order.clone()],
+                why_contains: None,
+            },
+            Case {
+                name: "new exact + new non-exact uncovered entry -> not_modeled before killed",
+                orig: orig_empty(),
+                obs: Observed::Extracted {
+                    uncovered: vec![u_exact.clone(), u_new.clone()],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    unselected_may_read: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["Order".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![f_order.clone()],
+                    })),
+                },
+                status: Status::NotModeled,
+                covered_by: vec![],
+                killed_by: vec![],
+                why_contains: Some("src/a.ts:20:3: dynamic call"),
+            },
+            Case {
+                name: "original exact entry never cancels a new non-exact entry with same file and why",
+                orig: OriginalState {
+                    uncovered: uncovered_multiset(std::slice::from_ref(&u_exact)),
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![u_non_exact_same_text.clone()],
+                    havoc_calls: 0,
+                    same_ir: false,
+                    unselected_may_read: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["Order".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![f_order.clone()],
+                    })),
+                },
+                status: Status::NotModeled,
+                covered_by: vec![],
+                killed_by: vec![],
+                why_contains: Some("src/a.ts:30:5: lock outside tx"),
+            },
+            Case {
+                name: "new exact uncovered entry with more havoc calls -> still not_modeled",
+                orig: OriginalState {
+                    havoc_calls: 1,
+                    ..orig_empty()
+                },
+                obs: Observed::Extracted {
+                    uncovered: vec![u_exact.clone()],
+                    havoc_calls: 2,
+                    same_ir: false,
+                    unselected_may_read: false,
+                    check: Some(Ok(Checked {
+                        changed: vec!["Order".into()],
+                        too_large: BTreeSet::new(),
+                        findings: vec![f_order.clone()],
+                    })),
+                },
+                status: Status::NotModeled,
+                covered_by: vec![],
+                killed_by: vec![],
+                why_contains: Some("havoc"),
             },
             Case {
                 name: "checker error -> unknown with first line",

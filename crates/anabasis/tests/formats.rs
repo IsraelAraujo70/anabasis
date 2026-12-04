@@ -224,8 +224,26 @@ fn the_ir_carries_its_version() {
     );
     assert!(summaries.contains("\"fields\""), "{summaries}");
     let summaries = opens_with_version(&summaries, "ir");
+    // Exact uncovered entry: a pure lock outside a transaction (`exact: true`, #164).
+    let exact_dir = TempDir::new("formats-exact-uncovered-ir");
+    let exact_app = exact_dir.0.join("app");
+    common::copy_project(&corpus("22-order-uuidv7", "fixed"), &exact_app);
+    let exact_svc = exact_app.join("src/orders/orders.service.ts");
+    let orig_svc = fs::read_to_string(&exact_svc).expect("orders.service.ts");
+    let svc_src = orig_svc
+        .replacen(
+            "this.prisma.$transaction(async (tx) => {",
+            "(async (tx) => {",
+            1,
+        )
+        .replacen("    });", "    })(this.prisma);", 1);
+    assert_ne!(svc_src, orig_svc);
+    fs::write(&exact_svc, svc_src).expect("write unwrapped lock");
+    let exact_ir_text = run(&["extract".as_ref(), exact_app.as_os_str()], 0);
+    assert!(exact_ir_text.contains("\"exact\": true"), "{exact_ir_text}");
+    let exact_ir = opens_with_version(&exact_ir_text, "ir");
     let mut docs = vec![
-        ir, wallet, keys, decimals, lease, provider, jobs, blocks, summaries,
+        ir, wallet, keys, decimals, lease, provider, jobs, blocks, summaries, exact_ir,
     ];
     docs.extend(precise);
     docs.extend(counted);
@@ -488,6 +506,31 @@ reason = "no longer found either"
         "{report}"
     );
     docs.push(report);
+    // Exact uncovered entry (`uncovered[].exact`, #164).
+    let exact_check_app = dir.0.join("exact-uncovered-check");
+    common::copy_project(&corpus("22-order-uuidv7", "fixed"), &exact_check_app);
+    let exact_svc = exact_check_app.join("src/orders/orders.service.ts");
+    let orig_svc = fs::read_to_string(&exact_svc).expect("orders.service.ts");
+    let svc_src = orig_svc
+        .replacen(
+            "this.prisma.$transaction(async (tx) => {",
+            "(async (tx) => {",
+            1,
+        )
+        .replacen("    });", "    })(this.prisma);", 1);
+    assert_ne!(svc_src, orig_svc);
+    fs::write(&exact_svc, svc_src).expect("write unwrapped lock");
+    let text = run(
+        &[
+            "check".as_ref(),
+            exact_check_app.as_os_str(),
+            "--format".as_ref(),
+            "json".as_ref(),
+        ],
+        1,
+    );
+    assert!(text.contains("\"exact\": true"), "{text}");
+    docs.push(opens_with_version(&text, "check"));
     same_shape("check", &docs);
 }
 
