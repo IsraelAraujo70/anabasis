@@ -9,7 +9,7 @@ use oxc_span::Span;
 use super::ops::{IKey, IKeyPart, IOp, IRow, IUpdate, IVal};
 use super::value::{Handle, TPart, Value, name_of};
 use super::{BindKind, Extractor};
-use crate::adapter::{KeyExpr, KeyItem, RawStatement};
+use crate::adapter::{ExactRowLock, KeyExpr, KeyItem, RawStatement};
 use crate::ir::{OnNoMatch, To, Where};
 
 impl<'p, 'a> Extractor<'p, 'a> {
@@ -109,8 +109,25 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     return;
                 }
                 if self.txs.is_empty() {
-                    let cols: Vec<&str> = model.fields.iter().map(|f| f.column.as_str()).collect();
-                    if self.p.database.is_exact_lock_outside_tx(text, Some(&cols)) {
+                    const SCALAR_TYPES: &[&str] = &[
+                        "String", "Boolean", "Int", "BigInt", "Float", "Decimal", "DateTime",
+                        "Json", "Bytes",
+                    ];
+                    let cols: Vec<&str> = model
+                        .fields
+                        .iter()
+                        .filter(|f| {
+                            f.relation.is_none()
+                                && (SCALAR_TYPES.contains(&f.ty.as_str())
+                                    || self.p.schema.enum_def(&f.ty).is_some())
+                        })
+                        .map(|f| f.column.as_str())
+                        .collect();
+                    let target = ExactRowLock {
+                        table: model.table.as_str(),
+                        columns: &cols,
+                    };
+                    if self.p.database.is_exact_lock_outside_tx(text, Some(target)) {
                         self.uncover_exact(
                             span,
                             "a lock taken outside any transaction is released when its statement ends: left out",

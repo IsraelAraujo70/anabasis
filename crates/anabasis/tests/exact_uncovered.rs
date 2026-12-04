@@ -28,10 +28,17 @@ enum OrderStatus {
   CANCELLED
 }
 
+model Account {
+  id     String  @id @default(uuid())
+  orders Order[]
+}
+
 model Order {
-  id       String      @id @default(uuid())
-  customer String
-  status   OrderStatus @default(PENDING)
+  id        String      @id @default(uuid())
+  customer  String
+  status    OrderStatus @default(PENDING)
+  accountId String?
+  account   Account?    @relation(fields: [accountId], references: [id])
 }
 "#,
     )
@@ -187,6 +194,31 @@ export class OrdersController {
   @Post('non-exact-cr-line-comment')
   async nonExactCrLineComment(id: string) {
     await this.prisma.$queryRawUnsafe("SELECT id FROM \"Order\" WHERE id = $1 FOR UPDATE -- \r ; SELECT pg_advisory_lock(1)", id);
+  }
+
+  @Post('non-exact-cooked-template-escape')
+  async nonExactCookedTemplateEscape(id: string) {
+    await this.prisma.$queryRaw`SELECT /* \x2a/ pg_advisory_lock(1), /\x2a */ id FROM "Order" WHERE id = ${id} FOR UPDATE`;
+  }
+
+  @Post('non-exact-relation-field-fn')
+  async nonExactRelationFieldFn(id: string) {
+    await this.prisma.$queryRaw`SELECT o.account FROM "Order" o WHERE o.id = ${id} FOR UPDATE`;
+  }
+
+  @Post('non-exact-nbsp-whitespace')
+  async nonExactNbspWhitespace(id: string) {
+    await this.prisma.$queryRawUnsafe('SELECT o.id\u00A0AS\u00A0x FROM "Order" o WHERE o.id = $1 FOR UPDATE', id);
+  }
+
+  @Post('non-exact-other-schema')
+  async nonExactOtherSchema(id: string) {
+    await this.prisma.$queryRaw`SELECT id FROM other_schema."Order" WHERE id = ${id} FOR UPDATE`;
+  }
+
+  @Post('non-exact-case-folded-table')
+  async nonExactCaseFoldedTable(id: string) {
+    await this.prisma.$queryRaw`SELECT id FROM "order" WHERE id = ${id} FOR UPDATE`;
   }
 
   @Post('non-exact-session-advisory')
@@ -351,6 +383,20 @@ export class OrdersController {
             "SELECT o.evil_fn FROM \"Order\" o",
         ),
         ("bare CR ending line comment", "FOR UPDATE -- \\r"),
+        ("tagged template cooked escape desync", r#"SELECT /* \x2a/"#),
+        (
+            "Prisma virtual relation field composite fn",
+            "SELECT o.account FROM \"Order\" o",
+        ),
+        (
+            "non-ASCII NBSP whitespace desync",
+            r#"SELECT o.id\u00A0AS\u00A0x"#,
+        ),
+        ("non-public schema table", "FROM other_schema.\"Order\""),
+        (
+            "case-mismatched table name",
+            "FROM \"order\" WHERE id = ${id}",
+        ),
         (
             "session advisory lock",
             "SELECT pg_advisory_lock(hashtext(${id}))`;",

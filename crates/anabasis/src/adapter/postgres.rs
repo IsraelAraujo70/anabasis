@@ -15,7 +15,7 @@
 //! | no level asked for | `read_committed`, the server default |
 //! | `READ UNCOMMITTED` | `read_committed`: Postgres runs it so |
 
-use super::{Database, KeyExpr, KeyItem, RawStatement};
+use super::{Database, ExactRowLock, KeyExpr, KeyItem, RawStatement};
 use crate::ir::Isolation;
 
 /// Postgres, as Prisma's `postgresql` provider reaches it.
@@ -50,8 +50,8 @@ impl Database for Postgres {
         may_change(sql)
     }
 
-    fn is_exact_lock_outside_tx(&self, sql: &str, row_columns: Option<&[&str]>) -> bool {
-        is_exact_lock_outside_tx(sql, row_columns)
+    fn is_exact_lock_outside_tx(&self, sql: &str, row: Option<ExactRowLock<'_>>) -> bool {
+        is_exact_lock_outside_tx(sql, row)
     }
 
     fn error_aborts_transaction(&self) -> bool {
@@ -564,7 +564,7 @@ fn tokenize(text: &str) -> Vec<Token> {
 /// escape/Unicode string literals, unclosed quotes or block comments, interior
 /// semicolons) or any expression outside the allowlist (function calls,
 /// subqueries, `INTO`, joins, casts outside known scalar types, extra clauses).
-fn is_exact_lock_outside_tx(text: &str, row_columns: Option<&[&str]>) -> bool {
+fn is_exact_lock_outside_tx(text: &str, row: Option<ExactRowLock<'_>>) -> bool {
     let Some(mut tokens) = strict_tokenize(text) else {
         return false;
     };
@@ -574,9 +574,9 @@ fn is_exact_lock_outside_tx(text: &str, row_columns: Option<&[&str]>) -> bool {
     if tokens.is_empty() || tokens.contains(&Token::Punct(';')) {
         return false;
     }
-    match row_columns {
+    match row {
         None => is_strict_advisory_xact_lock(&tokens),
-        Some(cols) => is_strict_row_lock(&tokens, cols),
+        Some(target) => is_strict_row_lock(&tokens, target),
     }
 }
 
@@ -587,7 +587,9 @@ fn strict_tokenize(text: &str) -> Option<Vec<Token>> {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        if c.is_whitespace() {
+        // Match Postgres `scan.l` exact ASCII whitespace `[ \t\n\r\f\v]`;
+        // non-ASCII whitespace (e.g. U+00A0 NBSP) is identifier text in PG.
+        if matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C' | '\x0B') {
             i += 1;
         } else if c == '-' && chars.get(i + 1) == Some(&'-') {
             while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
@@ -676,23 +678,25 @@ fn strict_tokenize(text: &str) -> Option<Vec<Token>> {
         } else if c == ':' && chars.get(i + 1) == Some(&':') {
             tokens.push(Token::Cast);
             i += 2;
-        } else if c.is_alphanumeric() || c == '_' {
+        } else if c.is_ascii_alphanumeric() || c == '_' {
             let start = i;
-            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
                 i += 1;
             }
-            // Reject identifiers containing `$` or immediately followed by a
-            // quote prefix (`E'...'`, `B'...'`, etc.).
+            // Reject identifiers containing `$`, non-ASCII bytes (PG treats
+            // `\200-\377` as identifier chars), or a quote prefix (`E'...'`, etc.).
             if chars
                 .get(i)
-                .is_some_and(|ch| *ch == '$' || *ch == '\'' || *ch == '"')
+                .is_some_and(|ch| *ch == '$' || *ch == '\'' || *ch == '"' || !ch.is_ascii())
             {
                 return None;
             }
             tokens.push(Token::Word(chars[start..i].iter().collect()));
-        } else {
+        } else if c.is_ascii() {
             tokens.push(Token::Punct(c));
             i += 1;
+        } else {
+            return None;
         }
     }
     Some(tokens)
@@ -768,7 +772,7 @@ fn is_strict_concat(tokens: &[Token]) -> bool {
     }
 }
 
-fn is_strict_row_lock(tokens: &[Token], row_columns: &[&str]) -> bool {
+fn is_strict_row_lock(tokens: &[Token], row: ExactRowLock<'_>) -> bool {
     let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.eq_ignore_ascii_case(w));
     if !tokens.first().is_some_and(|t| word(t, "select")) {
         return false;
@@ -791,29 +795,39 @@ fn is_strict_row_lock(tokens: &[Token], row_columns: &[&str]) -> bool {
     if !(1 < from && from < where_at && where_at < for_at) {
         return false;
     }
-    let qualifier = match &tokens[from + 1..where_at] {
-        [t] if is_ident_name(t) => t,
-        [t, alias] if is_ident_name(t) && is_simple_alias(alias) => alias,
-        [t, a, alias] if word(a, "as") && is_ident_name(t) && is_simple_alias(alias) => alias,
-        [s, Token::Punct('.'), t] if is_ident_name(s) && is_ident_name(t) => t,
+    let (schema, table, qualifier) = match &tokens[from + 1..where_at] {
+        [t] if is_ident_name(t) => (None, t, t),
+        [t, alias] if is_ident_name(t) && is_simple_alias(alias) => (None, t, alias),
+        [t, a, alias] if word(a, "as") && is_ident_name(t) && is_simple_alias(alias) => {
+            (None, t, alias)
+        }
+        [s, Token::Punct('.'), t] if is_ident_name(s) && is_ident_name(t) => (Some(s), t, t),
         [s, Token::Punct('.'), t, alias]
             if is_ident_name(s) && is_ident_name(t) && is_simple_alias(alias) =>
         {
-            alias
+            (Some(s), t, alias)
         }
         [s, Token::Punct('.'), t, a, alias]
             if word(a, "as") && is_ident_name(s) && is_ident_name(t) && is_simple_alias(alias) =>
         {
-            alias
+            (Some(s), t, alias)
         }
         _ => return false,
     };
-    if !is_strict_projection_list(&tokens[1..from], qualifier, row_columns) {
+    if let Some(s) = schema
+        && pg_ident_name(s).as_deref() != Some("public")
+    {
+        return false;
+    }
+    if pg_ident_name(table).as_deref() != Some(row.table) {
+        return false;
+    }
+    if !is_strict_projection_list(&tokens[1..from], qualifier, row.columns) {
         return false;
     }
     match &tokens[where_at + 1..for_at] {
         [col, Token::Punct('='), Token::Param(_)] | [Token::Param(_), Token::Punct('='), col] => {
-            is_known_column(col, row_columns)
+            is_known_column(col, row.columns)
         }
         [
             alias,
@@ -828,7 +842,7 @@ fn is_strict_row_lock(tokens: &[Token], row_columns: &[&str]) -> bool {
             alias,
             Token::Punct('.'),
             col,
-        ] => same_pg_ident(alias, qualifier) && is_known_column(col, row_columns),
+        ] => same_pg_ident(alias, qualifier) && is_known_column(col, row.columns),
         _ => false,
     }
 }
@@ -1056,18 +1070,22 @@ mod tests {
     #[test]
     fn exact_lock_outside_tx_allowlist_rejects_comment_quote_schema_and_into_bypasses() {
         let cols: &[&str] = &["id", "status", "customer"];
+        let order = Some(ExactRowLock {
+            table: "Order",
+            columns: cols,
+        });
         // Sound plain locks outside a transaction:
         assert!(is_exact_lock_outside_tx(
             r#"SELECT id FROM "Order" WHERE id = $1 FOR UPDATE"#,
-            Some(cols),
+            order,
         ));
         assert!(is_exact_lock_outside_tx(
             r#"SELECT id FROM "Order" WHERE id = $1 FOR NO KEY UPDATE"#,
-            Some(cols),
+            order,
         ));
         assert!(is_exact_lock_outside_tx(
             r#"SELECT /* lock */ 1, o.id FROM public."Order" o WHERE o.id = $1 FOR UPDATE;"#,
-            Some(cols),
+            order,
         ));
         assert!(is_exact_lock_outside_tx(
             "SELECT pg_advisory_xact_lock(hashtext('account:' || $1::text))",
@@ -1078,12 +1096,12 @@ mod tests {
             None,
         ));
 
-        // Round 1 adversarial soundness bypasses + Postgres lexical/field-fn edge cases (MUST ALL be false):
+        // Round 1 & Round 2 adversarial soundness bypasses (MUST ALL be false):
         for (unsafe_sql, kind) in [
             // 1a: unmatched quote inside comment hiding volatile function
             (
                 r#"SELECT /* ' */ evil_fn(id) /* ' */ FROM "Order" WHERE id = $1 FOR UPDATE"#,
-                Some(cols),
+                order,
             ),
             (
                 "SELECT pg_advisory_xact_lock(/* ' */ evil_fn($1) /* ' */)",
@@ -1092,65 +1110,77 @@ mod tests {
             // 1b: comment between function name and `(`
             (
                 r#"SELECT evil_fn/* */(id) FROM "Order" WHERE id = $1 FOR UPDATE"#,
-                Some(cols),
+                order,
             ),
             ("SELECT pg_advisory_xact_lock(evil_fn/* */($1))", None),
             // 1c: quoted session-level advisory lock with comment before `(`
             (
                 r#"SELECT "pg_advisory_lock"/* */(1) FROM "Order" WHERE id = $1 FOR UPDATE"#,
-                Some(cols),
+                order,
             ),
             // 2: dollar-quoted and E'...' escape string desyncs
             (
                 r#"SELECT $$'$$, pg_advisory_lock(1), $$'$$ FROM "Order" WHERE id = $1 FOR UPDATE"#,
-                Some(cols),
+                order,
             ),
             (
                 r#"SELECT E'\'a', pg_advisory_lock(1), E'a\'' FROM "Order" WHERE id = $1 FOR UPDATE"#,
-                Some(cols),
+                order,
             ),
             // 3: nested block comment desync
             (
                 r#"SELECT /* /* */ id FROM "Order" WHERE id = $1 FOR UPDATE -- */ "pg_advisory_lock"/* */(1) FROM "Order" WHERE id = $1 FOR UPDATE"#,
-                Some(cols),
+                order,
             ),
             // 4: schema-qualified function sharing a built-in name
             (
                 r#"SELECT my_schema.lower(id) FROM "Order" WHERE id = $1 FOR UPDATE"#,
-                Some(cols),
+                order,
             ),
             // 5: SELECT ... INTO DDL/DML write
             (
                 r#"SELECT id INTO order_snapshot FROM "Order" WHERE id = $1 FOR UPDATE"#,
-                Some(cols),
+                order,
             ),
             // 6: Postgres composite-type field-style function call `o.evil_fn` (no parens!)
             (
                 r#"SELECT o.evil_fn FROM "Order" o WHERE o.id = $1 FOR UPDATE"#,
-                Some(cols),
+                order,
             ),
             // 7: bare CR ending `--` comment in Postgres scan.l
             (
                 "SELECT id FROM \"Order\" WHERE id = $1 FOR UPDATE -- \r ; SELECT pg_advisory_lock(1)",
-                Some(cols),
+                order,
             ),
             // 8: backslash inside single-quoted string (legacy standard_conforming_strings = off)
             (
                 r#"SELECT pg_advisory_xact_lock(hashtext('a\' || $1))"#,
                 None,
             ),
+            // 9 (Round 2): non-ASCII whitespace U+00A0 NBSP is ident text in Postgres scan.l
+            (
+                "SELECT o.id\u{00A0}AS\u{00A0}x FROM \"Order\" o WHERE o.id = $1 FOR UPDATE",
+                order,
+            ),
+            // 10 (Round 2): non-public schema or unquoted case-folded table mismatch
+            (
+                r#"SELECT id FROM other_schema."Order" WHERE id = $1 FOR UPDATE"#,
+                order,
+            ),
+            (r#"SELECT id FROM "order" WHERE id = $1 FOR UPDATE"#, order),
+            (r#"SELECT id FROM order WHERE id = $1 FOR UPDATE"#, order),
             // Additional fail-closed checks: unclosed comment, schema-qualified join, U& literal
             (
                 r#"SELECT /* unclosed id FROM "Order" WHERE id = $1 FOR UPDATE"#,
-                Some(cols),
+                order,
             ),
             (
                 r#"SELECT id FROM public."Order" JOIN "Ticket" ON true WHERE id = $1 FOR UPDATE"#,
-                Some(cols),
+                order,
             ),
             (
                 r#"SELECT U&'a' FROM "Order" WHERE id = $1 FOR UPDATE"#,
-                Some(cols),
+                order,
             ),
         ] {
             assert!(
