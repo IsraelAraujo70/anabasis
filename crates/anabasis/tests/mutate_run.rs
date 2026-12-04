@@ -109,7 +109,10 @@ fn killed_mutant_has_the_buggy_twins_findings() {
 
     let buggy_report = anabasis::check_project(&buggy, Checker::everystate(), None)
         .unwrap_or_else(|e| panic!("{e:?}"));
-    let expected = baseline::entries(&buggy_report, &[]);
+    let expected: Vec<mutate::Kill> = baseline::entries(&buggy_report, &[])
+        .into_iter()
+        .map(mutate::Kill::from)
+        .collect();
     assert!(!expected.is_empty());
     assert_eq!(outcome.killed_by, expected);
 
@@ -468,7 +471,7 @@ fn bad_edits_are_invalid_without_panicking() {
 fn cli_mutate_formats_and_validates_flags() {
     let fixed = case_twin("20-order-cas-webhook", "fixed");
 
-    // JSON format: parses cleanly, has `"mutate": 1`, says there is no
+    // JSON format: parses cleanly, has `"mutate": 2`, says there is no
     // mutant and that other operators were left out, and exits 0: this twin
     // takes no lock.
     let out = Command::new(BIN)
@@ -483,7 +486,7 @@ fn cli_mutate_formats_and_validates_flags() {
         String::from_utf8_lossy(&out.stderr)
     );
     let json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
-    assert_eq!(json["mutate"], 1);
+    assert_eq!(json["mutate"], mutate::VERSION);
     assert_eq!(json["checker"], "everystate");
     assert!(json["score"]["score"].is_null());
     assert!(json["score"]["covered_score"].is_null());

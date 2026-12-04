@@ -325,16 +325,10 @@ pub fn conform_project(
     )
 }
 
-/// Validates `--entity` names against the entities `ir` checks, returning
-/// every `(entity, slice_key)` of `ir`. Empty `names` selects all entities.
-pub(crate) fn validate_entities<'a>(
-    ir: &'a ir::Ir,
-    names: &[String],
-) -> Result<Vec<(&'a str, String)>, Report> {
-    validate_entities_with_refinements(ir, &[], names)
-}
-
-fn validate_entities_with_refinements<'a>(
+/// Validates `--entity` names against the entities `ir` and `refinements`
+/// check, returning every `(entity, slice_key)`. Empty `names` selects all
+/// entities.
+pub(crate) fn validate_entities_with_refinements<'a>(
     ir: &'a ir::Ir,
     refinements: &'a [config::RefinementConfig],
     names: &[String],
@@ -464,7 +458,7 @@ fn load_with(dir: &Path, replaced: Option<(&str, &str)>) -> Result<Loaded, Repor
 /// required by `[[refinements]]` so `extract::extract` tracks those entities
 /// and fields in the IR without modifying `extract/`. Stripped from
 /// `ir.promises` immediately after extraction.
-fn add_refinement_field_hints(
+pub(crate) fn add_refinement_field_hints(
     project: &project::Project<'_>,
     promises: &mut promises::Promises,
 ) -> Result<(), Report> {
