@@ -223,6 +223,48 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
     }
     pub(super) fn unsupported_stmt(&mut self, stmt: &'a Statement<'a>, why: &str) {
+        let this_val = self.frame().this.clone();
+        self.make_dirty(&this_val);
+        // Any local/captured binding referenced inside an unmodeled loop or
+        // statement may be mutated there even when the statement touches no DB.
+        struct RefCollector<'s> {
+            sem: &'s oxc_semantic::Semantic<'s>,
+            syms: Vec<oxc_semantic::SymbolId>,
+        }
+        impl<'b> oxc_ast_visit::Visit<'b> for RefCollector<'_> {
+            fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'b>) {
+                if let Some(sym) = id
+                    .reference_id
+                    .get()
+                    .and_then(|r| self.sem.scoping().get_reference(r).symbol_id())
+                {
+                    self.syms.push(sym);
+                }
+            }
+        }
+        let file = self.file();
+        let mut collector = RefCollector {
+            sem: &self.p.files[file].semantic,
+            syms: Vec::new(),
+        };
+        oxc_ast_visit::Visit::visit_statement(&mut collector, stmt);
+        let mut vals = Vec::new();
+        for sym in collector.syms {
+            if let Some(v) = self.frames.iter().rev().find_map(|f| {
+                if f.file != file {
+                    return None;
+                }
+                f.locals
+                    .get(&sym)
+                    .or_else(|| f.env.as_ref().and_then(|env| env.get(&sym)))
+                    .cloned()
+            }) {
+                vals.push(v);
+            }
+        }
+        for v in &vals {
+            self.make_dirty(v);
+        }
         let (reaches, refs_arg) = if !self.summarizing.is_empty() {
             let db = self.stmt_reaches_db_or_class(stmt, true);
             let (lost, refs_arg) = self.stmt_summary_risk(stmt);

@@ -44,6 +44,42 @@ a change to a format's version is always listed here, under **Formats**.
 - No IR (`18`), check (`12`), mutate (`2`), conform (`1`), watch (`4`),
   baseline (`1`), or SARIF format version changes.
 
+### Per-target in-memory write distrust (#65)
+
+**Changed**
+
+- Scoped in-memory write distrust per target object in `extract/writes.rs` and
+  `extract/interp/{bind,call,compare,control,expr,member,mod}.rs` so unrelated
+  in-memory mutations no longer turn every `row.status` test, `Date` lease
+  check, closed `data` literal, or client subclass method in the project opaque:
+  - Classified write targets into `TargetKind::{FreshPlain, FreshClass, Any}` so
+    writes into freshly allocated local objects/filters/DTOs (`const where = {};
+    where.status = status`), arrays/buffers/typed arrays/maps (`header[10] = 0`,
+    `counts[k] = ...`), owned nested fresh containers (`result.bySource[k] = ...`,
+    prototype-pollution-safe `config[method][field] = state`), fresh safe class
+    instances (`Object.assign(new ResponseDto(), ...)` scoped to `this_fields` /
+    `this_any` of that class hierarchy), and known-key `Object.assign` /
+    `Reflect.set` / `Object.defineProperty` / `__defineGetter__` calls
+    (`Object.assign(target, { exported: true })`) do not poison unrelated reads.
+  - Preserved and hardened fail-closed soundness across direct/alias/container
+    writes, prototype pollution and aliased `Object.prototype` accessors, custom
+    class decorators and non-`this`-returning constructors, direct `eval`,
+    optional/non-null `delete` chains, dynamic computed method calls and
+    `Date.prototype` overwrites, side-effecting class field initializers and
+    tagged templates, spread-tail/`.apply`/recursive/rest/`arguments` calls,
+    non-DB `try/finally` blocks, large `for..of` arrays, and opaque
+    array/object/conditional merges.
+- Added clean-origin corpus case `corpus/cases/65-order-filter-status-write`
+  (real-Postgres `scenario.test.ts` + M5 conformance, `everystate == tlc`
+  parity) and adversarial precision/soundness suite
+  `crates/anabasis/tests/per_object_writes.rs` (plus 15 compiling mutation
+  proofs at `rc=101`).
+
+**Formats**
+
+- No IR (`18`), check (`12`), mutate (`2`), conform (`1`), watch (`4`),
+  baseline (`1`), or SARIF format version changes.
+
 ### Configurable entry-point decorators (`[entry_points] decorators`, #59)
 
 **Added**

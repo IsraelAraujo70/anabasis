@@ -77,6 +77,14 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 if known {
                     Value::Array(Rc::new(items))
                 } else {
+                    if self.pure == 0 {
+                        for item in &items {
+                            self.make_dirty(item);
+                        }
+                        for u in &unknown_spreads {
+                            self.make_dirty(u);
+                        }
+                    }
                     for item in &items {
                         if self.value_reaches_db_or_class(item) {
                             reaching.push(item.clone());
@@ -160,6 +168,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
             {
                 self.eval_void_call(call);
                 Value::Undefined
+            }
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::Delete => {
+                let mut cur = &u.argument;
+                let member = loop {
+                    cur = strip_parens(cur);
+                    match cur {
+                        Expression::ChainExpression(c) => match &c.expression {
+                            ChainElement::TSNonNullExpression(nn) => cur = &nn.expression,
+                            other => break other.as_member_expression(),
+                        },
+                        other => break other.as_member_expression(),
+                    }
+                };
+                if let Some(m) = member {
+                    let obj = self.eval(m.object());
+                    if let oxc_ast::ast::MemberExpression::ComputedMemberExpression(c) = m {
+                        self.eval(&c.expression);
+                    }
+                    self.dirty_member_write(&obj);
+                } else {
+                    self.eval(&u.argument);
+                }
+                Value::Unknown
             }
             Expression::UnaryExpression(u) => {
                 let v = self.eval(&u.argument);
@@ -481,6 +512,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         }
                         None => {
                             self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
+                            if self.pure == 0 {
+                                self.make_dirty(&value);
+                            }
                             if computed_key_arg || self.has_summary_arg(&value) {
                                 opaque_has_summary_arg = true;
                             }
@@ -490,6 +524,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 opaque_vals.push(value);
                             }
                             for (_, v) in obj.props.drain(..) {
+                                if self.pure == 0 {
+                                    self.make_dirty(&v);
+                                }
                                 if self.has_summary_arg(&v) {
                                     opaque_has_summary_arg = true;
                                 }
@@ -596,6 +633,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                     self.apply_closed_spread(&mut obj, closed);
                                 } else {
                                     let ext_val = Value::CondObj(ext);
+                                    if self.pure == 0 {
+                                        self.make_dirty(&ext_val);
+                                    }
                                     if self.has_summary_arg(&ext_val) {
                                         opaque_has_summary_arg = true;
                                     }
@@ -614,6 +654,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 self.apply_closed_spread(&mut obj, closed);
                             } else {
                                 let ext_val = Value::CondObj(ext);
+                                if self.pure == 0 {
+                                    self.make_dirty(&ext_val);
+                                }
                                 if self.has_summary_arg(&ext_val) {
                                     opaque_has_summary_arg = true;
                                 }
@@ -650,6 +693,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     SpreadEval::Value(Value::Undefined | Value::Null | Value::Bool(false)) => {}
                     SpreadEval::Value(other) => {
                         self.collapse_cond_into_obj(&mut cond_obj, &mut obj);
+                        if self.pure == 0 {
+                            if let Value::Row(ref r) = other {
+                                // Shallow `{ ...order }` copies scalar properties
+                                // (like `status`) by value, but aliases nested
+                                // `Date`/`Decimal` object fields.
+                                let times = self.ents[r.entity].times.clone();
+                                let nums = self.ents[r.entity].nums.clone();
+                                for f in times.into_iter().chain(nums) {
+                                    self.dirty.insert(Name::bind(r.bind).child(&f));
+                                }
+                            } else {
+                                self.make_dirty(&other);
+                            }
+                        }
                         if self.has_summary_arg(&other) {
                             opaque_has_summary_arg = true;
                         }
@@ -1378,6 +1435,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         obj.props = props
             .into_iter()
             .map(|(k, v)| {
+                if self.pure == 0 {
+                    self.make_dirty(&v);
+                }
                 let v = self.merge(v, Value::Unknown);
                 (k, v)
             })
@@ -1613,7 +1673,32 @@ impl<'p, 'a> Extractor<'p, 'a> {
         } else if self.has_summary_arg(&a) || self.has_summary_arg(&b) {
             Value::SummaryArg
         } else {
-            Value::Unknown
+            let has_ref = |v: &Value<'_>| {
+                value_contains(v, &|x| {
+                    matches!(x, Value::Row(_) | Value::Time(_) | Value::Decimal(_))
+                })
+            };
+            if has_ref(&a) || has_ref(&b) {
+                let mut flat = Vec::new();
+                for v in [a, b] {
+                    match v {
+                        Value::OneOf(alts) => flat.extend(alts.iter().cloned()),
+                        other => flat.push(other),
+                    }
+                }
+                if flat.len() <= 8 {
+                    Value::OneOf(Rc::new(flat))
+                } else {
+                    if self.pure == 0 {
+                        for v in &flat {
+                            self.make_dirty(v);
+                        }
+                    }
+                    Value::Unknown
+                }
+            } else {
+                Value::Unknown
+            }
         }
     }
     fn eval_logical(&mut self, l: &'a LogicalExpression<'a>, awaited: bool) -> Value<'a> {
@@ -1808,7 +1893,39 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let value = match data.tagged(self, &t.tag, t.span, text, params.clone(), dynamic) {
             Some(v) => v,
             None => {
-                let tag = self.eval(&t.tag);
+                let (tag, tag_recv) = if let Some(m) = strip_parens(&t.tag).as_member_expression() {
+                    let recv = self.eval(m.object());
+                    let tag = match m {
+                        oxc_ast::ast::MemberExpression::StaticMemberExpression(s) => {
+                            let prop = s.property.name.as_str();
+                            let res = self.member(&recv, prop);
+                            self.maybe_getter_havoc(&recv, Some(prop), &res, s.span);
+                            res
+                        }
+                        oxc_ast::ast::MemberExpression::ComputedMemberExpression(c) => {
+                            let key = self.eval(&c.expression);
+                            self.eval_computed_member(c, recv.clone(), key)
+                        }
+                        oxc_ast::ast::MemberExpression::PrivateFieldExpression(p) => {
+                            let key = format!("#{}", p.field.name);
+                            let res = self.member(&recv, &key);
+                            self.maybe_getter_havoc(&recv, Some(&key), &res, p.span);
+                            res
+                        }
+                    };
+                    (tag, Some(recv))
+                } else {
+                    (self.eval(&t.tag), None)
+                };
+                if self.pure == 0 {
+                    self.make_dirty(&tag);
+                    if let Some(ref recv) = tag_recv {
+                        self.make_dirty(recv);
+                    }
+                    for p in &params {
+                        self.make_dirty(p);
+                    }
+                }
                 self.note_lost_tagged(&tag, &params);
                 if self.value_reaches_db_or_class(&tag)
                     || params.iter().any(|p| self.value_reaches_db_or_class(p))
@@ -1992,12 +2109,70 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     }
                     // Instance field initializers run during `new` (#73 R2 #7b).
                     self.check_instance_field_initializers(class, &inst, n.span);
+                    let mut chain_risky = class.class.declare
+                        || ctor_has_body
+                        || (ctor_found.is_none() && class.class.heritage.is_some());
+                    if !chain_risky {
+                        let mut cur = Some(class);
+                        for _ in 0..32 {
+                            let Some(c) = cur else { break };
+                            if c.class.declare
+                                || !c.class.decorators.iter().all(|d| {
+                                    super::super::writes::is_nestjs_metadata_decorator(
+                                        self.p, c.file, d,
+                                    )
+                                })
+                            {
+                                chain_risky = true;
+                                break;
+                            }
+                            for el in &c.class.body.body {
+                                let init = match el {
+                                    ClassElement::PropertyDefinition(p) if !p.r#static => {
+                                        p.value.as_ref()
+                                    }
+                                    ClassElement::AccessorProperty(p) if !p.r#static => {
+                                        p.value.as_ref()
+                                    }
+                                    _ => None,
+                                };
+                                if init.is_some_and(expr_has_side_effect) {
+                                    chain_risky = true;
+                                    break;
+                                }
+                            }
+                            if chain_risky {
+                                break;
+                            }
+                            if c.class.heritage.is_some() {
+                                match self.super_class(c) {
+                                    Some(parent) => cur = Some(parent),
+                                    None => {
+                                        chain_risky = true;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if chain_risky {
+                        for arg in &args {
+                            self.make_dirty(arg);
+                        }
+                    }
                 } else if !self.summarizing.is_empty() && non_prop_db {
                     return Value::Reaching(Rc::new(vec![inst]));
                 }
                 inst
             }
             _ => {
+                if self.pure == 0 {
+                    for arg in &args {
+                        self.make_dirty(arg);
+                    }
+                }
                 let db = args.iter().any(|a| self.value_reaches_db_or_class(a));
                 let reaches_callee = self.callee_class_reaches_db(&callee);
                 if db || reaches_callee {
@@ -2175,11 +2350,17 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         Value::Array(items) => {
                             let (first, mut acc) = spread_tail.take().expect("spread_tail is Some");
                             for item in items.iter() {
+                                if self.pure == 0 {
+                                    self.make_dirty(item);
+                                }
                                 acc = self.merge_spread_tail(acc, item.clone());
                             }
                             spread_tail = Some((first, acc));
                         }
                         other => {
+                            if self.pure == 0 {
+                                self.make_dirty(&other);
+                            }
                             let idx = out.len();
                             let elem = if self.value_reaches_db_or_class(&other) {
                                 Value::Reaching(Rc::new(vec![other]))
@@ -2206,6 +2387,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                         .as_expression()
                         .map_or(Value::Unknown, |e| self.eval(e));
                     if let Some((first, prev)) = spread_tail.take() {
+                        if self.pure == 0 {
+                            self.make_dirty(&v);
+                        }
                         let combined = self.merge_spread_tail(prev, v.clone());
                         spread_tail = Some((first, combined));
                     }

@@ -269,6 +269,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         value: Value<'a>,
     ) -> Value<'a> {
         if self.is_mutated(file, symbol) {
+            self.make_dirty(&value);
             if self.value_reaches_db_or_class(&value) || self.assigned_values_reach_db(file, symbol)
             {
                 return Value::Reaching(Rc::new(vec![value]));
@@ -296,6 +297,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             _ => false,
         };
         if unstable {
+            self.make_dirty(&value);
             if self.value_reaches_db_or_class(&value) {
                 return Value::Reaching(Rc::new(vec![value]));
             }
@@ -748,6 +750,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         match target {
             SimpleAssignmentTarget::StaticMemberExpression(s) => {
                 let obj = self.eval(&s.object);
+                self.dirty_member_write(&obj);
                 self.maybe_setter_havoc(&obj, Some(s.property.name.as_str()), span);
             }
             SimpleAssignmentTarget::ComputedMemberExpression(c) => {
@@ -758,11 +761,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Num(n) if n.is_finite() => Some(js_num_key(*n)),
                     _ => None,
                 };
+                self.dirty_member_write(&obj);
                 self.maybe_setter_havoc(&obj, prop.as_deref(), span);
             }
             SimpleAssignmentTarget::PrivateFieldExpression(p) => {
                 let obj = self.eval(&p.object);
                 let key = format!("#{}", p.field.name);
+                self.dirty_member_write(&obj);
                 self.maybe_setter_havoc(&obj, Some(&key), span);
             }
             SimpleAssignmentTarget::TSAsExpression(t) => {
@@ -878,6 +883,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             AssignmentTarget::StaticMemberExpression(s) => {
                 let obj = self.eval(&s.object);
                 let prop = s.property.name.as_str();
+                self.dirty_member_write(&obj);
                 self.maybe_setter_havoc(&obj, Some(prop), span);
                 if self.rhs_reaches_db(rhs) {
                     self.record_member_db_write(&s.object, &obj, Some(prop), rhs, span);
@@ -893,6 +899,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Num(n) if n.is_finite() => Some(js_num_key(*n)),
                     _ => None,
                 };
+                self.dirty_member_write(&obj);
                 self.maybe_setter_havoc(&obj, prop.as_deref(), span);
                 if self.rhs_reaches_db(rhs) {
                     self.record_member_db_write(&c.object, &obj, prop.as_deref(), rhs, span);
@@ -903,6 +910,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             AssignmentTarget::PrivateFieldExpression(p) => {
                 let obj = self.eval(&p.object);
                 let key = format!("#{}", p.field.name);
+                self.dirty_member_write(&obj);
                 self.maybe_setter_havoc(&obj, Some(&key), span);
                 if self.rhs_reaches_db(rhs) {
                     self.record_member_db_write(&p.object, &obj, Some(&key), rhs, span);
@@ -1066,6 +1074,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Expression::StaticMemberExpression(s) => {
                 let obj = self.eval(&s.object);
                 let prop = s.property.name.as_str();
+                self.dirty_member_write(&obj);
                 self.maybe_setter_havoc(&obj, Some(prop), span);
                 if self.rhs_reaches_db(rhs) {
                     self.record_member_db_write(&s.object, &obj, Some(prop), rhs, span);
@@ -1081,6 +1090,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Value::Num(n) if n.is_finite() => Some(js_num_key(*n)),
                     _ => None,
                 };
+                self.dirty_member_write(&obj);
                 self.maybe_setter_havoc(&obj, prop.as_deref(), span);
                 if self.rhs_reaches_db(rhs) {
                     self.record_member_db_write(&c.object, &obj, prop.as_deref(), rhs, span);
@@ -1091,6 +1101,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             Expression::PrivateFieldExpression(p) => {
                 let obj = self.eval(&p.object);
                 let key = format!("#{}", p.field.name);
+                self.dirty_member_write(&obj);
                 self.maybe_setter_havoc(&obj, Some(&key), span);
                 if self.rhs_reaches_db(rhs) {
                     self.record_member_db_write(&p.object, &obj, Some(&key), rhs, span);
@@ -1104,13 +1115,20 @@ impl<'p, 'a> Extractor<'p, 'a> {
     /// Links an untainted `Value::Mutable` assigned to a `let` or module-level
     /// binding so later writes to the container propagate to that binding (#73 R2 #1).
     fn record_binding_mutable_write(&mut self, id: &IdentifierReference<'a>, rhs: &Value<'a>) {
+        let file = self.file();
+        let sym_opt = self.symbol_of(file, id);
+        let is_global_or_written = sym_opt.is_none_or(|sym| {
+            let scoping = self.p.files[file].semantic.scoping();
+            scoping.symbol_scope_id(sym) == scoping.root_scope_id()
+                || self.written_through(file, sym)
+        });
+        self.make_dirty_stored(rhs, is_global_or_written);
         let ids = collect_mutable_ids_dedup(std::slice::from_ref(rhs));
         let rhs_has_arg = self.has_summary_arg(rhs);
         if ids.is_empty() && !rhs_has_arg {
             return;
         }
-        let file = self.file();
-        let Some(sym) = self.symbol_of(file, id) else {
+        let Some(sym) = sym_opt else {
             return;
         };
         let scoping = self.p.files[file].semantic.scoping();
@@ -1174,6 +1192,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         prop: Option<&str>,
         rhs: &Value<'a>,
     ) {
+        self.make_dirty_stored(rhs, true);
         if self.has_summary_arg(rhs) {
             match obj {
                 Value::Mutable(lhs_id) => self.taint_summary_arg_mutable(*lhs_id),
@@ -1615,12 +1634,50 @@ impl<'p, 'a> Extractor<'p, 'a> {
             d.root == n.root && below && n.path.starts_with(&d.path)
         })
     }
-    /// Code the extractor cannot follow may change what this read or input
-    /// holds in memory.
-    pub(crate) fn make_dirty(&mut self, value: &Value<'a>) {
+    /// Marks a value dirty when one of its properties is assigned, updated, or
+    /// deleted in memory (catching direct, alias, `this`, and container writes).
+    pub(crate) fn dirty_member_write(&mut self, obj: &Value<'a>) {
+        self.make_dirty(obj);
+    }
+    /// Marks rows, times, decimals, and escaping names dirty when stored into
+    /// a reassigned local, module global, class field, or mutable container.
+    /// Scalar fields of a read (`order.id`) are only dirtied when
+    /// `include_bind_leaf` is true (e.g., stored into shared/mutable state or
+    /// a written-through binding).
+    pub(crate) fn make_dirty_stored(&mut self, value: &Value<'a>, include_bind_leaf: bool) {
+        struct FuncRefs<'s> {
+            sem: &'s oxc_semantic::Semantic<'s>,
+            syms: HashSet<SymbolId>,
+            has_eval_or_with: bool,
+        }
+        impl<'b> oxc_ast_visit::Visit<'b> for FuncRefs<'_> {
+            fn visit_identifier_reference(&mut self, id: &IdentifierReference<'b>) {
+                if let Some(sym) = id
+                    .reference_id
+                    .get()
+                    .and_then(|r| self.sem.scoping().get_reference(r).symbol_id())
+                {
+                    self.syms.insert(sym);
+                }
+            }
+            fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'b>) {
+                if matches!(strip_parens(&call.callee), Expression::Identifier(id) if id.name == "eval")
+                {
+                    self.has_eval_or_with = true;
+                }
+                oxc_ast_visit::walk::walk_call_expression(self, call);
+            }
+            fn visit_with_statement(&mut self, stmt: &oxc_ast::ast::WithStatement<'b>) {
+                self.has_eval_or_with = true;
+                oxc_ast_visit::walk::walk_with_statement(self, stmt);
+            }
+        }
         fn walk_cond<'a>(
             c: &CondObj<'a>,
+            p: &crate::project::Project<'a>,
+            frames: &[super::super::Frame<'a>],
             dirty: &mut HashSet<Name>,
+            include_bind_leaf: bool,
             seen: &mut HashSet<(u8, usize)>,
         ) {
             if !seen.insert((1, std::ptr::from_ref(c) as usize)) {
@@ -1630,7 +1687,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 CondObj::Leaf(CondLeaf::Obj(o)) => {
                     if seen.insert((0, Rc::as_ptr(o) as usize)) {
                         for (_, v) in &o.props {
-                            walk(v, dirty, seen);
+                            walk(v, p, frames, dirty, include_bind_leaf, seen);
                         }
                     }
                 }
@@ -1638,42 +1695,136 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 CondObj::Branch {
                     then, otherwise, ..
                 } => {
-                    walk_cond(then, dirty, seen);
-                    walk_cond(otherwise, dirty, seen);
+                    walk_cond(then, p, frames, dirty, include_bind_leaf, seen);
+                    walk_cond(otherwise, p, frames, dirty, include_bind_leaf, seen);
                 }
             }
         }
-        fn walk<'a>(value: &Value<'a>, dirty: &mut HashSet<Name>, seen: &mut HashSet<(u8, usize)>) {
+        fn walk<'a>(
+            value: &Value<'a>,
+            p: &crate::project::Project<'a>,
+            frames: &[super::super::Frame<'a>],
+            dirty: &mut HashSet<Name>,
+            include_bind_leaf: bool,
+            seen: &mut HashSet<(u8, usize)>,
+        ) {
             match value {
                 Value::Row(r) => {
                     dirty.insert(Name::bind(r.bind));
                 }
                 Value::Name(n) => {
-                    dirty.insert(n.clone());
+                    if include_bind_leaf
+                        || n.path.is_empty()
+                        || matches!(n.root, ops::Root::Param(_))
+                    {
+                        dirty.insert(n.clone());
+                    }
                 }
-                // The `Date` a time field of a read holds.
                 Value::Time(t) => {
                     if let Some((n, _)) = &t.stamp {
                         dirty.insert(n.clone());
                     }
                 }
+                Value::Decimal(inner) => walk(inner, p, frames, dirty, true, seen),
                 Value::Object(o) => {
                     if seen.insert((0, Rc::as_ptr(o) as usize)) {
                         for (_, v) in &o.props {
-                            walk(v, dirty, seen);
+                            walk(v, p, frames, dirty, include_bind_leaf, seen);
                         }
                     }
                 }
-                Value::CondObj(c) => walk_cond(c, dirty, seen),
+                Value::CondObj(c) => walk_cond(c, p, frames, dirty, include_bind_leaf, seen),
                 Value::Array(items) if seen.insert((2, Rc::as_ptr(items) as usize)) => {
                     for v in items.iter() {
-                        walk(v, dirty, seen);
+                        walk(v, p, frames, dirty, include_bind_leaf, seen);
+                    }
+                }
+                Value::OneOf(alts) if seen.insert((3, Rc::as_ptr(alts) as usize)) => {
+                    for v in alts.iter() {
+                        walk(v, p, frames, dirty, include_bind_leaf, seen);
+                    }
+                }
+                Value::Func(f) if seen.insert((4, Rc::as_ptr(f) as usize)) => {
+                    walk(&f.this, p, frames, dirty, include_bind_leaf, seen);
+                    for v in &f.bound {
+                        walk(v, p, frames, dirty, include_bind_leaf, seen);
+                    }
+                    let mut refs = FuncRefs {
+                        sem: &p.files[f.file].semantic,
+                        syms: HashSet::new(),
+                        has_eval_or_with: false,
+                    };
+                    match f.kind {
+                        FuncKind::Arrow(a) => {
+                            oxc_ast_visit::Visit::visit_arrow_function_expression(&mut refs, a);
+                        }
+                        FuncKind::Function(func) => {
+                            oxc_ast_visit::Visit::visit_function(
+                                &mut refs,
+                                func,
+                                oxc_semantic::ScopeFlags::empty(),
+                            );
+                        }
+                    }
+                    if refs.has_eval_or_with {
+                        if let Some(env) = &f.env {
+                            for v in env.values() {
+                                walk(v, p, frames, dirty, include_bind_leaf, seen);
+                            }
+                        }
+                        for frame in frames {
+                            if frame.file == f.file {
+                                for v in frame.locals.values() {
+                                    walk(v, p, frames, dirty, include_bind_leaf, seen);
+                                }
+                            }
+                        }
+                    } else {
+                        for sym in &refs.syms {
+                            if let Some(env) = &f.env
+                                && let Some(v) = env.get(sym)
+                            {
+                                walk(v, p, frames, dirty, include_bind_leaf, seen);
+                            }
+                            for frame in frames.iter().rev() {
+                                if frame.file == f.file
+                                    && let Some(v) = frame.locals.get(sym)
+                                {
+                                    walk(v, p, frames, dirty, include_bind_leaf, seen);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Value::Instance(inst) if seen.insert((5, Rc::as_ptr(inst) as usize)) => {
+                    if let Some(fields) = &inst.fields {
+                        for v in fields.values() {
+                            walk(v, p, frames, dirty, include_bind_leaf, seen);
+                        }
+                    }
+                }
+                Value::Reaching(alts) if seen.insert((6, Rc::as_ptr(alts) as usize)) => {
+                    for v in alts.iter() {
+                        walk(v, p, frames, dirty, include_bind_leaf, seen);
                     }
                 }
                 _ => {}
             }
         }
-        walk(value, &mut self.dirty, &mut HashSet::new());
+        walk(
+            value,
+            self.p,
+            &self.frames,
+            &mut self.dirty,
+            include_bind_leaf,
+            &mut HashSet::new(),
+        );
+    }
+    /// Code the extractor cannot follow may change what this read or input
+    /// holds in memory.
+    pub(crate) fn make_dirty(&mut self, value: &Value<'a>) {
+        self.make_dirty_stored(value, true);
     }
     /// Whether some assignment to `symbol` gives it a value that reaches the database.
     fn assigned_values_reach_db(&mut self, file: FileId, symbol: SymbolId) -> bool {
@@ -1808,6 +1959,12 @@ fn nesting(v: &Value<'_>) -> u32 {
                 memo.insert(key, n);
                 n
             }
+            Value::Row(_)
+            | Value::Rows { .. }
+            | Value::Time(_)
+            | Value::Mutable(_)
+            | Value::Decimal(_)
+            | Value::Instance(_) => 1,
             _ => 0,
         }
     }
