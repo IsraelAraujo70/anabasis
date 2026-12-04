@@ -490,6 +490,30 @@ the follow-ups of shipped work.
   `59-payment-webhook-decorator` passes on `everystate`, TLC, and real Postgres
   + M5 trace conformance, alongside `tests/entry_decorators.rs` and
   `adapter/tests.rs`.
+- *Per-target in-memory write distrust (done in the PR that closes
+  [#65][#65]).* Replaces the single project-wide `WriteSet` over-approximation
+  in `extract/writes.rs` and hardens in-process dirty tracking across
+  `extract/interp/{bind,call,compare,control,expr,member,mod}.rs` without
+  changing IR (`18`) or check report (`12`) formats:
+  writes to freshly allocated local plain objects/filters/DTOs (`const where =
+  {}; where.status = status`), arrays/buffers/typed arrays/maps
+  (`header[10] = 0`, `counts[k] = ...`), owned nested fresh containers
+  (`result.bySource[k] = ...`, prototype-pollution-safe
+  `config[method][field] = state`), fresh safe class instances
+  (`Object.assign(new ResponseDto(), ...)` scoped to `this_fields` /
+  `this_any` of that class hierarchy), and known-key
+  `Object.assign`/`Reflect.set`/`Object.defineProperty` calls
+  (`Object.assign(target, { exported: true })`) no longer poison `row.status`,
+  `Date` lease checks, unrelated closed `data` literals, or client subclass
+  methods across the project. Every adversarial aliasing, escape,
+  prototype-pollution, custom-decorator, returning-constructor, `eval`,
+  closure, rest/`arguments`, computed-call, `delete`, and `try/finally`
+  mutation path stays conservatively distrusted (verified across two
+  clean-context Gemini 4 Neon soundness reviews, 15 compiling mutation proofs
+  at `rc=101`, `tests/per_object_writes.rs`, and clean-origin corpus case
+  `65-order-filter-status-write` passing on `everystate`, TLC 1.7.4, and real
+  Postgres + M5 conformance). Remaining scope: ordinary-method `this` scoping
+  stays tracked in [#130][#130].
 
 Calls resolved through dependency injection, function values, and callbacks
 ([#66][#66]), done in the PR that closes it:
@@ -707,6 +731,7 @@ request.
 [#127]: https://github.com/IsraelAraujo70/anabasis/issues/127
 [#128]: https://github.com/IsraelAraujo70/anabasis/pull/128
 [#129]: https://github.com/IsraelAraujo70/anabasis/pull/129
+[#130]: https://github.com/IsraelAraujo70/anabasis/issues/130
 [#131]: https://github.com/IsraelAraujo70/anabasis/issues/131
 [#132]: https://github.com/IsraelAraujo70/anabasis/pull/132
 [#133]: https://github.com/IsraelAraujo70/anabasis/pull/133

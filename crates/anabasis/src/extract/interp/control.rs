@@ -126,6 +126,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.clock += 1;
             self.block.extend(rest);
         } else {
+            if matches!(source, Value::Array(_)) {
+                self.make_dirty(&source);
+            }
             let (source_bind, entity, has_status, nums) = match &source {
                 Value::Rows {
                     bind,
@@ -247,17 +250,6 @@ impl<'p, 'a> Extractor<'p, 'a> {
             // running the block itself tainted a container or local that the
             // handler or finally then uses (#73 R2 #3).
             self.exec_block(&t.block.body);
-            if summarizing {
-                // During write-summary computation, still walk non-DB catch and
-                // finally blocks so an argument-chosen callee inside them cannot
-                // hide behind a rethrow (#131).
-                if let Some(handler) = &t.handler {
-                    let _ = self.capture_catch(handler);
-                }
-                if let Some(finalizer) = &t.finalizer {
-                    let _ = self.capture(|x| x.exec_block(&finalizer.body));
-                }
-            }
             let handler_now = t
                 .handler
                 .as_ref()
@@ -271,6 +263,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     stmt,
                     "try/catch/finally whose handler or finally reaches a database handle assigned inside try: anything may happen to tracked rows here",
                 );
+                return;
+            }
+            // Walk non-DB catch and finally blocks even when the catch only
+            // rethrows, so in-memory mutations (and summary-arg callees under
+            // #131) inside them still dirty tracked values.
+            if let Some(handler) = &t.handler {
+                let _ = self.capture_catch(handler);
+            }
+            if let Some(finalizer) = &t.finalizer {
+                let _ = self.capture(|x| x.exec_block(&finalizer.body));
             }
             return;
         }

@@ -83,27 +83,50 @@ impl<'p, 'a> Extractor<'p, 'a> {
     }
     pub(crate) fn eval_call_inner(&mut self, call: &'a CallExpression<'a>) -> Value<'a> {
         let callee = strip_parens(&call.callee);
-        if let Some(member) = callee.as_member_expression()
-            && let Some(prop) = prop_name(member)
-        {
-            if matches!(member.object(), Expression::Super(_)) {
-                return self.super_call(call, prop);
+        if let Some(member) = callee.as_member_expression() {
+            if let Some(prop) = prop_name(member) {
+                if matches!(member.object(), Expression::Super(_)) {
+                    return self.super_call(call, prop);
+                }
+                if prop == "getStore"
+                    && call.arguments.is_empty()
+                    && let Some(context) = self.ambient_context(member.object())
+                {
+                    return context;
+                }
+                if member.object().is_specific_id("Object") && prop == "freeze" {
+                    return self
+                        .eval_args(&call.arguments)
+                        .into_iter()
+                        .next()
+                        .unwrap_or(Value::Undefined);
+                }
+                let object = self.eval(member.object());
+                return self.call_method(call, object, member.object(), prop);
             }
-            if prop == "getStore"
-                && call.arguments.is_empty()
-                && let Some(context) = self.ambient_context(member.object())
+            if let oxc_ast::ast::MemberExpression::ComputedMemberExpression(c) = member
+                && !matches!(c.object.get_inner_expression(), Expression::Super(_))
             {
-                return context;
+                let object = self.eval(&c.object);
+                if !c.optional {
+                    self.missing_may_throw(&object, c.span);
+                }
+                let key = self.eval(&c.expression);
+                if let Value::Str(s) = key {
+                    return self.call_method(call, object, &c.object, &s);
+                }
+                let is_time = matches!(object, Value::Time(_));
+                let f = self.eval_computed_member(c, object.clone(), key);
+                // Dynamic computed method call `obj[m](...)` passes `obj` as
+                // `this` to an unknown method and may mutate it (including
+                // `Date` setters like `leasedAt[m](0)`).
+                self.make_dirty(&object);
+                let res = self.call_value(call, f);
+                if is_time && matches!(res, Value::Unknown) {
+                    return Value::Time(Rc::new(TimeLin::lost()));
+                }
+                return res;
             }
-            if member.object().is_specific_id("Object") && prop == "freeze" {
-                return self
-                    .eval_args(&call.arguments)
-                    .into_iter()
-                    .next()
-                    .unwrap_or(Value::Undefined);
-            }
-            let object = self.eval(member.object());
-            return self.call_method(call, object, member.object(), prop);
         }
         // `String(t)`, `Number(t)` of a time: one the model does not follow.
         if self.track_times
@@ -123,7 +146,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         call: &'a CallExpression<'a>,
         object: Value<'a>,
         object_expr: &'a Expression<'a>,
-        prop: &'a str,
+        prop: &str,
     ) -> Value<'a> {
         if matches!(prop, "all" | "allSettled" | "race" | "any")
             && self.is_global(object_expr, "Promise")
@@ -136,7 +159,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         match &object {
             // A `Date` and the number it stands for are the same here.
-            Value::Time(t) if matches!(prop, "getTime" | "valueOf") => {
+            Value::Time(t)
+                if matches!(prop, "getTime" | "valueOf") && !self.writes.writes(prop) =>
+            {
                 self.eval_args(&call.arguments);
                 // `stamp?.getTime()` on a field that holds no instant is
                 // `undefined`: NaN in arithmetic.
@@ -389,12 +414,21 @@ impl<'p, 'a> Extractor<'p, 'a> {
             "toString",
             "toUpperCase",
         ];
-        if READS_ONLY.contains(&prop) && !self.writes.writes(prop) {
+        let array_copies_elements =
+            matches!(object, Value::Array(_)) && matches!(prop, "at" | "concat" | "slice");
+        if READS_ONLY.contains(&prop) && !array_copies_elements && !self.writes.writes(prop) {
             return;
         }
         if matches!(
             object,
-            Value::Row(_) | Value::Name(_) | Value::Object(_) | Value::CondObj(_) | Value::Time(_)
+            Value::Row(_)
+                | Value::Name(_)
+                | Value::Object(_)
+                | Value::CondObj(_)
+                | Value::Array(_)
+                | Value::Time(_)
+                | Value::Decimal(_)
+                | Value::Instance(_)
         ) {
             self.make_dirty(object);
         }
@@ -615,6 +649,13 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.ran_async = true;
         }
         if self.frames.iter().any(|f| f.func == key) {
+            self.make_dirty(&func.this);
+            for a in &args {
+                self.make_dirty(a);
+            }
+            if let Some((_, ref tail)) = spread_tail {
+                self.make_dirty(tail);
+            }
             if self.value_reaches_db_or_class(&Value::Func(func.clone()))
                 || args.iter().any(|a| self.value_reaches_db_or_class(a))
                 || spread_tail
@@ -687,6 +728,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let bound_len = func.bound.len();
         let spread_tail = spread_tail.map(|(idx, v)| (idx + bound_len, v));
         let args: Vec<Value<'a>> = func.bound.iter().cloned().chain(args).collect();
+        if let FuncKind::Function(f) = func.kind
+            && super::escape::reads_this_or_arguments(f).1
+        {
+            for arg in &args {
+                self.make_dirty(arg);
+            }
+            if let Some((_, ref tail)) = spread_tail {
+                self.make_dirty(tail);
+            }
+        }
         let params = func_params(func.kind);
         for (i, param) in params.items.iter().enumerate() {
             let mut value = if let Some((spread_at, ref tail)) = spread_tail
@@ -708,6 +759,12 @@ impl<'p, 'a> Extractor<'p, 'a> {
             self.bind_pattern(&param.pattern, value);
         }
         if let Some(rest) = &params.rest {
+            for v in args.iter().skip(params.items.len()) {
+                self.make_dirty(v);
+            }
+            if let Some((_, ref tail)) = spread_tail {
+                self.make_dirty(tail);
+            }
             let rest_val = match &spread_tail {
                 Some((_, tail)) if self.value_reaches_db_or_class(tail) => tail.clone(),
                 Some((_, tail)) if self.has_summary_arg(tail) => Value::SummaryArg,
@@ -1069,6 +1126,10 @@ impl<'p, 'a> Extractor<'p, 'a> {
         // `fn.{bind,call,apply}(...unknownSpread)`: cannot track exact `thisArg`
         // or bound arity, so collapse the whole class (#66 review round 2).
         if let Some((_, ref tail)) = spread_tail {
+            for a in &args {
+                self.make_dirty(a);
+            }
+            self.make_dirty(tail);
             let mut alts = Vec::new();
             let fv = Value::Func(f.clone());
             if self.value_reaches_db_or_class(&fv) {
@@ -1144,21 +1205,29 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     Some(Value::Null | Value::Undefined) | None if spread_tail.is_none() => {
                         (Vec::new(), None)
                     }
-                    Some(other) if self.value_reaches_db_or_class(other) => {
-                        let reaching = Value::Reaching(Rc::new(vec![other.clone()]));
-                        (vec![reaching.clone(); 8], Some((0, reaching)))
-                    }
-                    Some(other) if self.has_summary_arg(other) => {
-                        (vec![Value::SummaryArg; 8], Some((0, Value::SummaryArg)))
-                    }
-                    _ => match spread_tail {
-                        Some((_, tail)) if self.value_reaches_db_or_class(&tail) => {
-                            (vec![tail.clone(); 8], Some((0, tail)))
-                        }
-                        Some((_, tail)) if self.has_summary_arg(&tail) => {
+                    Some(other) => {
+                        self.make_dirty(other);
+                        if self.value_reaches_db_or_class(other) {
+                            let reaching = Value::Reaching(Rc::new(vec![other.clone()]));
+                            (vec![reaching.clone(); 8], Some((0, reaching)))
+                        } else if self.has_summary_arg(other) {
                             (vec![Value::SummaryArg; 8], Some((0, Value::SummaryArg)))
+                        } else {
+                            (vec![Value::Unknown; 8], Some((0, Value::Unknown)))
                         }
-                        _ => (vec![Value::Unknown; 8], Some((0, Value::Unknown))),
+                    }
+                    None => match spread_tail {
+                        Some((_, tail)) => {
+                            self.make_dirty(&tail);
+                            if self.value_reaches_db_or_class(&tail) {
+                                (vec![tail.clone(); 8], Some((0, tail)))
+                            } else if self.has_summary_arg(&tail) {
+                                (vec![Value::SummaryArg; 8], Some((0, Value::SummaryArg)))
+                            } else {
+                                (vec![Value::Unknown; 8], Some((0, Value::Unknown)))
+                            }
+                        }
+                        None => (vec![Value::Unknown; 8], Some((0, Value::Unknown))),
                     },
                 };
                 self.call_func_with_spread(&rebound, list, apply_spread, call.span)
