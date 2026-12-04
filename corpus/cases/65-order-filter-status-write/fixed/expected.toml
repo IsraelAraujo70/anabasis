@@ -1,0 +1,23 @@
+# Fixed twin: `ship` and `cancel` both run inside `$transaction` with
+# `FOR UPDATE` before reading and checking `order.status`. This passes ONLY
+# because the local `where.status = status`, DTO `Object.assign`, nested
+# `summary.byCustomer[k]`, and `Buffer` header writes in `findAll` do not
+# distrust `order.status` tests across the project.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

@@ -174,7 +174,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             ),
             ops::Root::Param(_) => false,
         };
-        if !tracked {
+        if !tracked || self.dirty.contains(&stamp) || self.changed(&stamp) {
             return self.time_opaque(
                 span,
                 "compares the clock with a time that is not a lease's field of a read",
@@ -360,7 +360,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
             // A field of an input handed to code the extractor cannot follow
             // may be an object it changed in place (a `Decimal`, a `Date`):
             // it still names its row, but not a number.
-            Value::Name(name) if self.dirty.contains(name) => None,
+            Value::Name(name) if self.dirty.contains(name) || self.changed(name) => None,
             Value::Name(name) => match &name.root {
                 ops::Root::Param(_) => Some(IVal::Name(name.clone())),
                 // The number a `count` or `aggregate` returned.
@@ -422,7 +422,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         call: &'a CallExpression<'a>,
         number: Value<'a>,
         object_expr: &'a Expression<'a>,
-        prop: &'a str,
+        prop: &str,
     ) -> Value<'a> {
         // With no decimal field tracked, the models have no NaN, which a
         // Decimal.js test may meet (`isFinite`, or `gt` and `lte` both

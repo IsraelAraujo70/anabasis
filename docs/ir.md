@@ -1449,9 +1449,19 @@ Most of these are limits of the v1 adapters, not of the IR.
   `super`, entry points inherited from a parent class, class fields holding
   arrow functions, getters that return a value, a client made with
   `new PrismaClient()`.
-- The in-memory write rule is project-wide on purpose: one `x.status = ...`
-  anywhere (outside `this.`) turns every status test in the project opaque.
-  Sound, and coarse for code that does it.
+- In-memory write distrust is target-scoped (#65): writes into freshly
+  allocated local plain objects/arrays/buffers/typed arrays/collections
+  (`const where = {}; where.status = status;`, `header[10] = 0`,
+  `counts[k] = ...`), owned nested fresh containers
+  (`result.bySource[k] = ...`, prototype-pollution-safe
+  `config[method][field] = state`), fresh instances of safe non-decorated
+  (or NestJS metadata-only) classes (`Object.assign(new Dto(), ...)`), and
+  known-key `Object.assign`/`Reflect.set`/`Object.defineProperty` calls
+  (`Object.assign(target, { extra })`) do not poison unrelated `row.status`,
+  `Date` lease checks, or class fields across the project. Any write that
+  could alias a read, input, `Date`, prototype, or unrelated class — plus
+  in-process direct/alias/container/closure/spread/constructor/computed-call
+  mutations tracked by the interpreter — still distrusts the read.
 - A Prisma schema split over several files is refused with an error.
 - Raw SQL is read for locks and written tables only; a stored function that
   writes a tracked table behind a `SELECT` is not seen.

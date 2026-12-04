@@ -36,96 +36,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     self.missing_may_throw(&object, c.span);
                 }
                 let key = self.eval(&c.expression);
-                if let Some(v) = self.chosen_lookup(&object, &key) {
-                    let key_str = match &key {
-                        Value::Str(s) => Some(s.clone()),
-                        Value::Num(n) if n.is_finite() => Some(js_num_key(*n)),
-                        _ => None,
-                    };
-                    self.maybe_getter_havoc(&object, key_str.as_deref(), &v, c.span);
-                    return v;
-                }
-                let (key_str, res) = match key {
-                    Value::Str(key) => {
-                        let v = self.member(&object, &key);
-                        (Some(key), v)
-                    }
-                    Value::Num(n) => {
-                        let key_str = n.is_finite().then(|| js_num_key(n));
-                        let v = match &object {
-                            Value::Array(items) if n >= 0.0 && n.fract() == 0.0 => {
-                                items.get(n as usize).cloned().unwrap_or(Value::Undefined)
-                            }
-                            Value::Object(_) | Value::CondObj(_) => match key_str.as_deref() {
-                                Some(k) => self.member(&object, k),
-                                None => Value::Unknown,
-                            },
-                            reaching @ Value::Reaching(_) => reaching.clone(),
-                            Value::Mutable(id) => self.mutable_member(*id, key_str.as_deref()),
-                            Value::OneOf(alts) => self.unsure(alts),
-                            _ => self.db_prop_fallback(&object, key_str.as_deref()),
-                        };
-                        (key_str, v)
-                    }
-                    _ => {
-                        let key_has_arg = self.has_summary_arg(&key);
-                        let v = match &object {
-                            Value::Db(h) | Value::DbDynamic(h, None) => {
-                                Value::DbDynamic(self.here(*h), None)
-                            }
-                            Value::Delegate(h, model) => Value::DbDynamic(*h, Some(*model)),
-                            Value::DbDynamic(h, model) => Value::DbDynamic(*h, *model),
-                            reaching @ Value::Reaching(_) => reaching.clone(),
-                            Value::Mutable(id) => {
-                                let m = self.mutable_member(*id, None);
-                                if key_has_arg && let Value::Mutable(mid) = m {
-                                    self.taint_summary_arg_mutable(mid);
-                                }
-                                m
-                            }
-                            Value::OneOf(alts) => {
-                                let u = self.unsure(alts);
-                                if key_has_arg && matches!(u, Value::Unknown) {
-                                    Value::SummaryArg
-                                } else {
-                                    u
-                                }
-                            }
-                            // Some element, unknown which.
-                            Value::Array(items)
-                                if self.value_reaches_db_or_class(&Value::Array(items.clone())) =>
-                            {
-                                Value::Reaching(items.clone())
-                            }
-                            Value::Object(o)
-                                if self.value_reaches_db_or_class(&Value::Object(o.clone())) =>
-                            {
-                                Value::Reaching(Rc::new(vec![Value::Object(o.clone())]))
-                            }
-                            other if self.value_reaches_db_or_class(other) => {
-                                Value::Reaching(Rc::new(vec![other.clone()]))
-                            }
-                            other => {
-                                let fallback = self.dynamic_prop_fallback(other);
-                                if key_has_arg {
-                                    match fallback {
-                                        Value::Unknown => Value::SummaryArg,
-                                        Value::Mutable(mid) => {
-                                            self.taint_summary_arg_mutable(mid);
-                                            Value::Mutable(mid)
-                                        }
-                                        other => other,
-                                    }
-                                } else {
-                                    fallback
-                                }
-                            }
-                        };
-                        (None, v)
-                    }
-                };
-                self.maybe_getter_havoc(&object, key_str.as_deref(), &res, c.span);
-                res
+                self.eval_computed_member(c, object, key)
             }
             MemberExpression::PrivateFieldExpression(p) => {
                 let object = self.eval(&p.object);
@@ -135,6 +46,103 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 res
             }
         }
+    }
+    pub(super) fn eval_computed_member(
+        &mut self,
+        c: &'a oxc_ast::ast::ComputedMemberExpression<'a>,
+        object: Value<'a>,
+        key: Value<'a>,
+    ) -> Value<'a> {
+        if let Some(v) = self.chosen_lookup(&object, &key) {
+            let key_str = match &key {
+                Value::Str(s) => Some(s.clone()),
+                Value::Num(n) if n.is_finite() => Some(js_num_key(*n)),
+                _ => None,
+            };
+            self.maybe_getter_havoc(&object, key_str.as_deref(), &v, c.span);
+            return v;
+        }
+        let (key_str, res) = match key {
+            Value::Str(key) => {
+                let v = self.member(&object, &key);
+                (Some(key), v)
+            }
+            Value::Num(n) => {
+                let key_str = n.is_finite().then(|| js_num_key(n));
+                let v = match &object {
+                    Value::Array(items) if n >= 0.0 && n.fract() == 0.0 => {
+                        items.get(n as usize).cloned().unwrap_or(Value::Undefined)
+                    }
+                    Value::Object(_) | Value::CondObj(_) => match key_str.as_deref() {
+                        Some(k) => self.member(&object, k),
+                        None => Value::Unknown,
+                    },
+                    reaching @ Value::Reaching(_) => reaching.clone(),
+                    Value::Mutable(id) => self.mutable_member(*id, key_str.as_deref()),
+                    Value::OneOf(alts) => self.unsure(alts),
+                    _ => self.db_prop_fallback(&object, key_str.as_deref()),
+                };
+                (key_str, v)
+            }
+            _ => {
+                let key_has_arg = self.has_summary_arg(&key);
+                let v = match &object {
+                    Value::Db(h) | Value::DbDynamic(h, None) => {
+                        Value::DbDynamic(self.here(*h), None)
+                    }
+                    Value::Delegate(h, model) => Value::DbDynamic(*h, Some(*model)),
+                    Value::DbDynamic(h, model) => Value::DbDynamic(*h, *model),
+                    reaching @ Value::Reaching(_) => reaching.clone(),
+                    Value::Mutable(id) => {
+                        let m = self.mutable_member(*id, None);
+                        if key_has_arg && let Value::Mutable(mid) = m {
+                            self.taint_summary_arg_mutable(mid);
+                        }
+                        m
+                    }
+                    Value::OneOf(alts) => {
+                        let u = self.unsure(alts);
+                        if key_has_arg && matches!(u, Value::Unknown) {
+                            Value::SummaryArg
+                        } else {
+                            u
+                        }
+                    }
+                    // Some element, unknown which.
+                    Value::Array(items)
+                        if self.value_reaches_db_or_class(&Value::Array(items.clone())) =>
+                    {
+                        Value::Reaching(items.clone())
+                    }
+                    Value::Object(o)
+                        if self.value_reaches_db_or_class(&Value::Object(o.clone())) =>
+                    {
+                        Value::Reaching(Rc::new(vec![Value::Object(o.clone())]))
+                    }
+                    other if self.value_reaches_db_or_class(other) => {
+                        Value::Reaching(Rc::new(vec![other.clone()]))
+                    }
+                    other => {
+                        let fallback = self.dynamic_prop_fallback(other);
+                        if key_has_arg {
+                            match fallback {
+                                Value::Unknown => Value::SummaryArg,
+                                Value::Mutable(mid) => {
+                                    self.taint_summary_arg_mutable(mid);
+                                    Value::Mutable(mid)
+                                }
+                                other => other,
+                            }
+                        } else {
+                            fallback
+                        }
+                    }
+                };
+                (None, v)
+            }
+        };
+        self.maybe_getter_havoc(&object, key_str.as_deref(), &res, c.span);
+        res
     }
     /// `object.key`, without running anything.
     pub(crate) fn member(&mut self, object: &Value<'a>, key: &str) -> Value<'a> {
@@ -947,6 +955,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
         for i in 0..self.writes.this_any.len() {
             let m = self.writes.this_any[i];
             if self.descends(class, m) || self.descends(m, class) {
+                return true;
+            }
+        }
+        for i in 0..self.writes.this_fields.len() {
+            let (m, field) = (
+                self.writes.this_fields[i].0,
+                self.writes.this_fields[i].1.as_str(),
+            );
+            if field == key && (self.descends(class, m) || self.descends(m, class)) {
                 return true;
             }
         }

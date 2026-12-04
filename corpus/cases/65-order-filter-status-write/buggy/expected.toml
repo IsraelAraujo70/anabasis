@@ -1,0 +1,47 @@
+# What `anabasis check` must report for this project. `findAll` builds a local
+# filter with `where.status = status`, copies into `new OrderResponseDto()`,
+# updates a nested `summary.byCustomer[k]` map, and writes a buffer header,
+# while `ship` tests `order.status !== OrderStatus.PAID` without a lock.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+`ship` reads a PAID order and updates its status by id alone without a
+transaction or row lock. A concurrent `cancel` commits PAID -> CANCELLED in
+between, and `ship` overwrites CANCELLED -> SHIPPED."""
+[[promises.terminal-is-final.at]]
+file = "src/orders/orders.service.ts"
+line = 44
+snippet = "return this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });"
+transitions = ["CANCELLED -> SHIPPED", "DELIVERED -> SHIPPED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = "`ship` writes SHIPPED by id alone with no status filter and no row lock."
+[[promises.transition-is-guarded.at]]
+file = "src/orders/orders.service.ts"
+line = 44
+snippet = "return this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = """
+`ship` checks `order.status !== OrderStatus.PAID` on an unlocked read and then
+updates by id alone, so the write lands after `cancel` moved the row to
+CANCELLED (or after another `ship` moved it to SHIPPED or DELIVERED). This is
+reported only because `where.status = status` in `findAll` does not turn
+`order.status` tests opaque."""
+[[promises.no-stale-transition.at]]
+file = "src/orders/orders.service.ts"
+line = 44
+snippet = "return this.prisma.order.update({ where: { id }, data: { status: OrderStatus.SHIPPED } });"
+transitions = ["CANCELLED -> SHIPPED", "DELIVERED -> SHIPPED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."
