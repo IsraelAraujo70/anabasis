@@ -49,6 +49,18 @@ pub struct ModelDef {
     pub block_keys: Vec<Vec<String>>,
 }
 
+/// The explicit relation name on a `@relation(...)` attribute, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelationName {
+    /// No explicit relation name (`@relation(fields: [...], references: [...])` or no `@relation`).
+    Unnamed,
+    /// An explicit relation name (`@relation("Billing", ...)` or `@relation(name: "Billing", ...)`).
+    Named(String),
+    /// A `@relation(...)` attribute whose name argument could not be parsed cleanly.
+    /// Callers must fail closed and treat the relation's inverse as unknown.
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldDef {
     pub name: String,
@@ -74,6 +86,8 @@ pub struct FieldDef {
     /// For a relation field, the scalar fields of this model it stores in
     /// (`@relation(fields: [...])`): a write through the relation sets them.
     pub relation_fields: Vec<String>,
+    /// The explicit name of `@relation("Name", ...)` / `@relation(name: "Name", ...)`.
+    pub relation_name: RelationName,
     /// `@updatedAt`: the client sets it to the clock on every create and
     /// update that does not set it.
     pub updated_at: bool,
@@ -86,6 +100,97 @@ impl Schema {
 
     pub fn enum_def(&self, name: &str) -> Option<&EnumDef> {
         self.enums.iter().find(|e| e.name == name)
+    }
+
+    /// The unique unambiguous inverse relation field on the target model of
+    /// `(model_idx, field_name)` — returning `(target_model_idx, inverse_field_idx)`.
+    ///
+    /// Returns `None` (fail-closed) whenever the relation cannot be paired
+    /// uniquely: non-relation field, unparseable `@relation` name on any edge
+    /// between the two models, unnamed self-relation, missing or duplicate
+    /// opposite field, or both sides declaring foreign-key `fields: [...]`.
+    pub fn inverse_relation(&self, model_idx: usize, field_name: &str) -> Option<(usize, usize)> {
+        let model = self.models.get(model_idx)?;
+        let field = model.field(field_name)?;
+        if field.relation_name == RelationName::Unknown {
+            return None;
+        }
+        let target_idx = self.models.iter().position(|m| m.name == field.ty)?;
+        let target = &self.models[target_idx];
+
+        let owns_fk = |f: &FieldDef| f.relation.is_some() || !f.relation_fields.is_empty();
+
+        if target_idx == model_idx {
+            // Prisma requires an explicit `@relation("Name")` on self-relations.
+            if !matches!(field.relation_name, RelationName::Named(_)) {
+                return None;
+            }
+            // Fail closed if any self-relation field on this model has an unknown name.
+            if model
+                .fields
+                .iter()
+                .any(|f| f.ty == model.name && f.relation_name == RelationName::Unknown)
+            {
+                return None;
+            }
+            let matching: Vec<(usize, &FieldDef)> = model
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.ty == model.name && f.relation_name == field.relation_name)
+                .collect();
+            if matching.len() != 2 {
+                return None;
+            }
+            let (other_idx, other) = matching.into_iter().find(|(_, f)| f.name != field.name)?;
+            if owns_fk(field) && owns_fk(other) {
+                return None;
+            }
+            if !owns_fk(field) && !owns_fk(other) && !(field.list && other.list) {
+                return None;
+            }
+            return Some((target_idx, other_idx));
+        }
+
+        // Distinct models: fail closed if any relation field between them has an unknown name.
+        if model
+            .fields
+            .iter()
+            .any(|f| f.ty == target.name && f.relation_name == RelationName::Unknown)
+            || target
+                .fields
+                .iter()
+                .any(|f| f.ty == model.name && f.relation_name == RelationName::Unknown)
+        {
+            return None;
+        }
+
+        let same_side_count = model
+            .fields
+            .iter()
+            .filter(|f| f.ty == target.name && f.relation_name == field.relation_name)
+            .count();
+        if same_side_count != 1 {
+            return None;
+        }
+
+        let opposite: Vec<(usize, &FieldDef)> = target
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.ty == model.name && f.relation_name == field.relation_name)
+            .collect();
+        if opposite.len() != 1 {
+            return None;
+        }
+        let (other_idx, other) = opposite[0];
+        if owns_fk(field) && owns_fk(other) {
+            return None;
+        }
+        if !owns_fk(field) && !owns_fk(other) && !(field.list && other.list) {
+            return None;
+        }
+        Some((target_idx, other_idx))
     }
 }
 
@@ -332,16 +437,34 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
         scale: (ty == "Decimal").then_some(30),
         relation: None,
         relation_fields: Vec::new(),
+        relation_name: RelationName::Unnamed,
         updated_at: false,
     };
+    let mut saw_relation = false;
     for (attr, args) in attributes(rest) {
         match attr {
             "id" => field.id = true,
             "unique" => field.unique = true,
             "default" => field.default = args.map(|a| a.trim().to_owned()),
             "relation" => {
-                field.relation = args.and_then(relation_args);
-                field.relation_fields = args.map(relation_fields).unwrap_or_default();
+                if saw_relation {
+                    field.relation_name = RelationName::Unknown;
+                } else {
+                    saw_relation = true;
+                    match args {
+                        Some(a) => {
+                            let parsed = parse_relation_attr(a);
+                            field.relation = parsed.relation;
+                            field.relation_fields = parsed.fields;
+                            field.relation_name = parsed.name;
+                        }
+                        None => {
+                            field.relation = None;
+                            field.relation_fields = Vec::new();
+                            field.relation_name = RelationName::Unnamed;
+                        }
+                    }
+                }
             }
             "updatedAt" => field.updated_at = true,
             "map" => {
@@ -366,42 +489,174 @@ fn parse_field(raw: &str, trimmed: &str, line: u32) -> Result<FieldDef, SchemaEr
     Ok(field)
 }
 
-/// The `fields` and `references` lists of a `@relation(...)`, when it has
-/// both.
-fn relation_args(args: &str) -> Option<(Vec<String>, Vec<String>)> {
-    let list = |key: &str| -> Option<Vec<String>> {
-        let at = args.find(&format!("{key}:"))?;
-        let rest = &args[at + key.len() + 1..];
-        let open = rest.find('[')?;
-        let close = rest.find(']')?;
-        Some(
-            rest[open + 1..close]
-                .split(',')
-                .map(|f| f.trim().to_owned())
-                .filter(|f| !f.is_empty())
-                .collect(),
-        )
-    };
-    Some((list("fields")?, list("references")?))
+struct RelationAttr {
+    relation: Option<(Vec<String>, Vec<String>)>,
+    fields: Vec<String>,
+    name: RelationName,
 }
 
-/// The names in `fields: [a, b]` of a `@relation(...)`'s arguments.
-fn relation_fields(args: &str) -> Vec<String> {
-    let Some(start) = args.find("fields:") else {
-        return Vec::new();
-    };
-    let rest = &args[start + "fields:".len()..];
-    let (Some(open), Some(close)) = (rest.find('['), rest.find(']')) else {
-        return Vec::new();
-    };
-    if close < open {
-        return Vec::new();
+/// Parses all `@relation(...)` arguments using a single token-aware splitter
+/// (handling whitespace before `:`, strings containing `:` or `,`, and
+/// bracketed identifier lists). Fails closed to [`RelationName::Unknown`] on
+/// any syntax it cannot read unambiguously.
+fn parse_relation_attr(args: &str) -> RelationAttr {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return RelationAttr {
+            relation: None,
+            fields: Vec::new(),
+            name: RelationName::Unnamed,
+        };
     }
-    rest[open + 1..close]
-        .split(',')
-        .map(|f| f.trim().to_owned())
-        .filter(|f| !f.is_empty())
-        .collect()
+    let Some(parts) = split_top_level_args(trimmed) else {
+        return RelationAttr {
+            relation: None,
+            fields: Vec::new(),
+            name: RelationName::Unknown,
+        };
+    };
+    let mut name: Option<String> = None;
+    let mut fields: Option<Vec<String>> = None;
+    let mut references: Option<Vec<String>> = None;
+    let mut unknown = false;
+    for (idx, part) in parts.iter().enumerate() {
+        let part = part.trim();
+        if part.is_empty() {
+            unknown = true;
+            continue;
+        }
+        if let Some(colon) = find_top_level_colon(part) {
+            let key = part[..colon].trim();
+            let val = part[colon + 1..].trim();
+            match key {
+                "name" => match unquote_plain(val) {
+                    Some(s) if name.is_none() => name = Some(s),
+                    _ => unknown = true,
+                },
+                "fields" => match parse_ident_list(val) {
+                    Some(list) if fields.is_none() => fields = Some(list),
+                    _ => unknown = true,
+                },
+                "references" => match parse_ident_list(val) {
+                    Some(list) if references.is_none() => references = Some(list),
+                    _ => unknown = true,
+                },
+                "map" | "onDelete" | "onUpdate" => {}
+                _ => unknown = true,
+            }
+        } else if idx == 0 {
+            match unquote_plain(part) {
+                Some(s) => name = Some(s),
+                None => unknown = true,
+            }
+        } else {
+            unknown = true;
+        }
+    }
+    let relation_fields = fields.clone().unwrap_or_default();
+    let relation = match (fields, references) {
+        (Some(f), Some(r)) => Some((f, r)),
+        _ => None,
+    };
+    let relation_name = if unknown {
+        RelationName::Unknown
+    } else {
+        match name {
+            Some(s) => RelationName::Named(s),
+            None => RelationName::Unnamed,
+        }
+    };
+    RelationAttr {
+        relation,
+        fields: relation_fields,
+        name: relation_name,
+    }
+}
+
+/// Parses `[a, b]` into non-empty trimmed identifier names.
+fn parse_ident_list(val: &str) -> Option<Vec<String>> {
+    let inner = val.strip_prefix('[')?.strip_suffix(']')?;
+    let mut out = Vec::new();
+    for item in inner.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            return None;
+        }
+        out.push(item.to_owned());
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Splits comma-separated attribute arguments at bracket/paren depth 0 outside
+/// string literals. Returns `None` on unbalanced quotes or brackets.
+fn split_top_level_args(text: &str) -> Option<Vec<&str>> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                out.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_string || depth != 0 {
+        return None;
+    }
+    out.push(&text[start..]);
+    Some(out)
+}
+
+/// Position of the first `:` outside string literals and brackets.
+fn find_top_level_colon(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Unquotes a plain double-quoted string with no backslash escapes or inner
+/// quotes. Returns `None` on anything else so callers fail closed.
+fn unquote_plain(text: &str) -> Option<String> {
+    let inner = text.strip_prefix('"')?.strip_suffix('"')?;
+    if inner.contains('\\') || inner.contains('"') {
+        return None;
+    }
+    Some(inner.to_owned())
 }
 
 /// `@name` or `@name(args)` attributes on a field line, with balanced

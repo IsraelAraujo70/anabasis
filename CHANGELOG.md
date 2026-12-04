@@ -7,6 +7,41 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Back-relation exclusion in nested writes and scalar-only bulk writes (#127)
+
+**Changed**
+
+- Added table-driven nested-write and bulk-write precision in `adapter/`
+  (`crates/anabasis/src/adapter/prisma/{schema.rs,table.toml}`,
+  `table/{mod.rs,calls.rs}`, documented in `docs/data-access-table.md`):
+  - Unified token-aware `@relation` parsing (`RelationName`, `Schema::inverse_relation`)
+    resolving unique inverse relations across 1:N, 1:1, implicit M:N, multiple
+    named `@relation("...")`, and named self-relations, failing closed on
+    unnamed self-relations, malformed FK ownership, or unparseable syntax.
+  - Added fail-closed-by-default table knobs (`nested.excludes_back_relation`,
+    `nested.payloads[].create_only`, `nested.rekeys_from_non_fk`,
+    `nested.deletes`, and `model.<m>.nested_writes`, validated in
+    `Table::check()`) so Prisma nested writes do not backtrack across the
+    omitted inverse field and scalar-only bulk writes (`createMany`,
+    `createManyAndReturn`, `updateMany`, `updateManyAndReturn`, plus nested
+    `createMany`/`updateMany`) skip nested relation walks.
+  - Upgraded `reachable_entities` to a 3-state non-backtracking visit lattice
+    (`Unvisited -> Except(skip) -> All`) with reverse-FK cascade propagation
+    for non-`create_only` payloads; expanded transitive `ON UPDATE CASCADE`
+    (`parent_rekeyed_at` across 1+ hops, relation-input FK writes, `@updatedAt`,
+    and non-FK-side `connect`/`disconnect`/`set`/`connectOrCreate`), added
+    `cascade_delete` for top-level and nested `delete`/`deleteMany`, and
+    hardened `or_whole` nested updates when the related model has a scalar
+    `data` field.
+- Added clean-origin corpus case `corpus/cases/127-order-nested-lines`
+  (real-Postgres `scenario.test.ts` + M5 conformance) and soundness regression
+  suite `crates/anabasis/tests/nested_writes.rs`.
+
+**Formats**
+
+- No IR (`18`), check (`12`), mutate (`2`), conform (`1`), watch (`4`),
+  baseline (`1`), or SARIF format version changes.
+
 ## 1.0.0 - 2026-12-04
 
 First major release: prebuilt binaries on GitHub Releases,
