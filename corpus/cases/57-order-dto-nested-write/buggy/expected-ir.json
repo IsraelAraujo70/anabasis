@@ -1,0 +1,322 @@
+{
+  "ir": 18,
+  "entities": [
+    {
+      "name": "Order",
+      "status": {
+        "field": "status",
+        "enum": "OrderStatus",
+        "at": "prisma/schema.prisma:19:3"
+      },
+      "states": [
+        {
+          "name": "PENDING",
+          "at": "prisma/schema.prisma:11:3"
+        },
+        {
+          "name": "PAID",
+          "at": "prisma/schema.prisma:12:3"
+        },
+        {
+          "name": "SHIPPED",
+          "at": "prisma/schema.prisma:13:3"
+        },
+        {
+          "name": "CANCELLED",
+          "at": "prisma/schema.prisma:14:3"
+        }
+      ],
+      "default": "PENDING",
+      "terminal": [
+        "SHIPPED",
+        "CANCELLED"
+      ],
+      "generated": [
+        "id"
+      ]
+    },
+    {
+      "name": "Inventory",
+      "status": null,
+      "states": [],
+      "default": null,
+      "terminal": [],
+      "generated": [],
+      "fields": [
+        {
+          "name": "available",
+          "at": "prisma/schema.prisma:40:3"
+        }
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "OrdersController.create",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /orders"
+      },
+      "at": "src/orders/orders.controller.ts:10:3",
+      "body": [
+        {
+          "op": "havoc",
+          "entity": "Inventory",
+          "at": "src/orders/orders.repo.ts:13:12",
+          "via": [
+            "src/orders/orders.controller.ts:11:12",
+            "src/orders/orders.service.ts:11:12"
+          ]
+        },
+        {
+          "op": "create",
+          "entity": "Order",
+          "status": {
+            "default": true
+          },
+          "at": "src/orders/orders.repo.ts:13:12",
+          "via": [
+            "src/orders/orders.controller.ts:11:12",
+            "src/orders/orders.service.ts:11:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.createQuick",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /orders/quick"
+      },
+      "at": "src/orders/orders.controller.ts:15:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Order",
+          "status": {
+            "default": true
+          },
+          "at": "src/orders/orders.repo.ts:26:12",
+          "via": [
+            "src/orders/orders.controller.ts:16:12",
+            "src/orders/orders.service.ts:16:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.confirmWithItems",
+      "trigger": {
+        "kind": "http",
+        "route": "PATCH /orders/:id/confirm"
+      },
+      "at": "src/orders/orders.controller.ts:20:3",
+      "body": [
+        {
+          "op": "havoc",
+          "entity": "Inventory",
+          "at": "src/orders/orders.repo.ts:39:12",
+          "via": [
+            "src/orders/orders.controller.ts:21:12",
+            "src/orders/orders.service.ts:20:12"
+          ]
+        },
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "PENDING"
+            ]
+          },
+          "to": "PAID",
+          "on_no_match": "throw",
+          "at": "src/orders/orders.repo.ts:39:12",
+          "via": [
+            "src/orders/orders.controller.ts:21:12",
+            "src/orders/orders.service.ts:20:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.ship",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /orders/:id/ship"
+      },
+      "at": "src/orders/orders.controller.ts:25:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "PAID"
+            ]
+          },
+          "to": "SHIPPED",
+          "on_no_match": "noop",
+          "at": "src/orders/orders.repo.ts:54:12",
+          "via": [
+            "src/orders/orders.controller.ts:26:12",
+            "src/orders/orders.service.ts:24:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.cancel",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /orders/:id/cancel"
+      },
+      "at": "src/orders/orders.controller.ts:30:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Order",
+          "row": {
+            "id": "id"
+          },
+          "where": {
+            "in": [
+              "PENDING",
+              "PAID"
+            ]
+          },
+          "to": "CANCELLED",
+          "on_no_match": "noop",
+          "at": "src/orders/orders.repo.ts:61:12",
+          "via": [
+            "src/orders/orders.controller.ts:31:12",
+            "src/orders/orders.service.ts:28:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.createInventory",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /orders/inventory"
+      },
+      "at": "src/orders/orders.controller.ts:35:3",
+      "body": [
+        {
+          "op": "create",
+          "entity": "Inventory",
+          "status": {
+            "default": true
+          },
+          "set": {
+            "available": 0
+          },
+          "at": "src/orders/orders.repo.ts:68:12",
+          "via": [
+            "src/orders/orders.controller.ts:36:12",
+            "src/orders/orders.service.ts:32:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.restock",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /orders/inventory/:id/restock"
+      },
+      "at": "src/orders/orders.controller.ts:40:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Inventory",
+          "row": {
+            "id": "id"
+          },
+          "where": "any",
+          "set": {
+            "available": {
+              "add": 1
+            }
+          },
+          "on_no_match": "noop",
+          "at": "src/orders/orders.repo.ts:74:12",
+          "via": [
+            "src/orders/orders.controller.ts:41:12",
+            "src/orders/orders.service.ts:36:12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "OrdersController.reserve",
+      "trigger": {
+        "kind": "http",
+        "route": "POST /orders/inventory/:id/reserve"
+      },
+      "at": "src/orders/orders.controller.ts:45:3",
+      "body": [
+        {
+          "op": "write",
+          "entity": "Inventory",
+          "row": {
+            "id": "id"
+          },
+          "where": "any",
+          "match": [
+            {
+              "field": "available",
+              "op": ">=",
+              "value": 1
+            }
+          ],
+          "set": {
+            "available": {
+              "sub": 1
+            }
+          },
+          "on_no_match": "noop",
+          "at": "src/orders/orders.repo.ts:81:12",
+          "via": [
+            "src/orders/orders.controller.ts:46:12",
+            "src/orders/orders.service.ts:40:12"
+          ]
+        }
+      ]
+    }
+  ],
+  "transition_tables": [],
+  "promises": [
+    {
+      "name": "stock-never-negative",
+      "entity": "Inventory",
+      "at": "anabasis.promises.ts:4:1",
+      "holds": {
+        "cmp": [
+          {
+            "field": "available"
+          },
+          ">=",
+          0
+        ]
+      }
+    }
+  ],
+  "uncovered": [
+    {
+      "at": "src/orders/orders.repo.ts:13:12",
+      "why": "`data` the extractor cannot see into may write related Inventory rows: anything may happen to them here"
+    },
+    {
+      "at": "src/orders/orders.repo.ts:39:12",
+      "why": "`data` the extractor cannot see into may write related Inventory rows: anything may happen to them here"
+    }
+  ]
+}

@@ -7,6 +7,46 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Validated DTO and scalar-object nested-write havoc narrowing (#57)
+
+**Changed**
+
+- Added sound key-set analysis (`crates/anabasis/src/adapter/table/dto.rs`,
+  wired into `nested_writes_in` in `crates/anabasis/src/adapter/table/calls.rs`)
+  so opaque top-level and nested Prisma write payloads (`create`, `update`,
+  `upsert`, and nested relation writes) no longer emit spurious
+  `may write related <Model> rows` havocs when every runtime key is provably
+  disjoint from the target model's relation fields:
+  - Concrete NestJS HTTP `@Body()` DTO classes (and nested DTO properties
+    annotated with unique `@ValidateNested({ each })` + `@Type(() => NestedDto)`)
+    under an inline `ValidationPipe({ whitelist: true })` proved to run as the
+    final pipe (auditing `tsconfig.json` `experimentalDecorators` and
+    `emitDecoratorMetadata`, non-type-only value imports, side-effect-free
+    `class-validator` allowlist, reversed `@UsePipes` order, straight-line
+    `NestFactory.create` bootstraps, and all `APP_PIPE` references).
+  - Unescaped internal scalar domain models (`new SomeModel(...)`, auditing the
+    full constructor chain, `super(...)`, and bounded `Object.assign(this, ...)`),
+    closed object literals, `Object.assign({}, ...)`, and pure
+    `.map`/`.filter`/`.slice` projections.
+- Kept every adversarial and unverified channel 100% fail-closed to full
+  `havoc` + `uncovered` across two clean-context soundness reviews (Gemini 4
+  Neon): missing/unsafe/conditional/post-init `ValidationPipe`, extra or
+  stacked pipes, declared/inherited relations, index signatures, getters,
+  opaque heritage, `@Transform`/`@Validate`/`@ValidateIf`, `import type` /
+  `export type`, shallow-copy/container/computed/sliced/cross-frame escapes,
+  `.call`/`.apply`/`.bind` parameter shifts, `instanceof`, and meta-programming
+  (`eval`, `Function`, `Proxy`, `Reflect`, `with`, `globalThis`, `.constructor`,
+  prototype/property tampering).
+- Added clean-origin corpus case `57-order-dto-nested-write` (verified on
+  `everystate`, TLC 1.7.4, and real Postgres + M5 conformance) and regression
+  suite `crates/anabasis/tests/nested_write_dto.rs` with 8 compiling mutation
+  proofs (`rc=101`).
+
+**Formats**
+
+- No IR (`18`), check (`12`), mutate (`2`), conform (`1`), watch (`4`),
+  baseline (`1`), or SARIF format version changes.
+
 ### Provably read-only `Promise.all`, batch `$transaction([...])`, and `try`/`catch`/`finally` (#60)
 
 **Changed**

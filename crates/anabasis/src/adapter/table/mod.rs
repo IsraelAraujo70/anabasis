@@ -5,6 +5,7 @@
 //! is writing its table. Prisma's is `adapter/prisma/table.toml`.
 
 mod calls;
+mod dto;
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
