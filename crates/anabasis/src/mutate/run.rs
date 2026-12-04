@@ -1910,11 +1910,13 @@ fn not_modeled_why(
     }
 }
 
-/// Exact `(file, line, column)` positions of all extractor `uncovered` entries,
-/// used to mark refinement findings at unfollowed code as `opaque`.
+/// Exact `(file, line, column)` positions of all non-exact extractor
+/// `uncovered` entries, used to mark refinement findings at unfollowed code as
+/// `opaque`.
 fn uncovered_positions(uncovered: &[Uncovered]) -> BTreeSet<(String, u32, u32)> {
     uncovered
         .iter()
+        .filter(|u| !u.exact)
         .map(|u| (u.at.file.clone(), u.at.line, u.at.column))
         .collect()
 }
