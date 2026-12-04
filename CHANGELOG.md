@@ -7,6 +7,14 @@ a change to a format's version is always listed here, under **Formats**.
 
 ## Unreleased
 
+### Proxy-backed ambient client subclass wrappers and `TxContext` helpers (#213)
+
+**Added**
+
+- Resolved configured `[transactions] wrappers` methods on `[transactions] ambient` `PrismaClient` subclasses in `crates/anabasis/src/extract/interp/member.rs` (`client_subclass_member` + `ambient_wrapper_method_unwritten`) even when the subclass constructor returns a verified read-only `new Proxy(this, { get })` or unrelated project code performs dynamic writes (`headers[key] = value`), backed by a whole-project positive-allowlist soundness audit covering the proxy `get` trap, class body, transitive DI holders and their decorators, `@Module` metadata, `PrismaClient`/`AsyncLocalStorage` imports, and global reflection/prototype surfaces.
+- Extended `crates/anabasis/src/extract/interp/ambient.rs` to model private same-class `super.$transaction`/`this.$transaction` forwarding helpers (e.g. `private openTransaction`), encapsulated static `AsyncLocalStorage` helper classes (`getStore`, `get tx`, `hasTransaction`, `run`, `afterCommit`), post-work snapshot queues (`let afterCommit = []; ... afterCommit = [...TxContext.getStore()!.afterCommit];`), and callbacks passed with `()` or `(tx)` bound to the same `Handle::Tx(id)`.
+- Added clean-origin corpus case `corpus/cases/213-order-ambient-context-wrapper/` (verified on `everystate`, TLC 1.7.4, and Postgres 18 + M5 conformance) and 99 precision + adversarial fail-closed scenarios in `crates/anabasis/tests/ambient_context_wrapper.rs`. No IR (`18`) or check report (`12`) version bump.
+
 ### Validated DTO and scalar-object nested-write havoc narrowing (#57)
 
 **Changed**

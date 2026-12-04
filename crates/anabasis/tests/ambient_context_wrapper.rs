@@ -1,0 +1,1405 @@
+//! Precision and adversarial soundness tests for Proxy-backed ambient
+//! `PrismaClient` subclass transaction wrappers and encapsulated
+//! `AsyncLocalStorage` context helper classes (#213).
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use common::{TempDir, copy_project, edit};
+use serde_json::Value;
+
+type MutateFn = fn(&Path);
+
+const CASE_213: &str = "213-order-ambient-context-wrapper";
+
+fn case_dir(variant: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../corpus/cases")
+        .join(CASE_213)
+        .join(variant)
+}
+
+fn ir_after(name: &str, change: impl FnOnce(&Path)) -> Value {
+    let dir = TempDir::new(name);
+    copy_project(&case_dir("fixed"), &dir.0);
+    change(&dir.0);
+    let ir = anabasis::extract(&dir.0).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    serde_json::to_value(ir).expect("the IR serializes")
+}
+
+fn add_file(root: &Path, path: &str, text: &str) {
+    let full = root.join(path);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+    fs::write(&full, text).unwrap_or_else(|e| panic!("{path}: {e}"));
+}
+
+fn process_body<'v>(ir: &'v Value, id: &str) -> &'v [Value] {
+    ir["processes"]
+        .as_array()
+        .expect("processes")
+        .iter()
+        .find(|p| p["id"] == id)
+        .unwrap_or_else(|| panic!("missing process {id}"))["body"]
+        .as_array()
+        .expect("body")
+}
+
+fn has_op(v: &Value, op: &str) -> bool {
+    match v {
+        Value::Object(o) => {
+            o.get("op").and_then(Value::as_str) == Some(op)
+                || o.values().any(|child| has_op(child, op))
+        }
+        Value::Array(items) => items.iter().any(|child| has_op(child, op)),
+        _ => false,
+    }
+}
+
+fn process_has_op(ir: &Value, id: &str, op: &str) -> bool {
+    process_body(ir, id).iter().any(|item| has_op(item, op))
+}
+
+fn uncovered_list(ir: &Value) -> Vec<&str> {
+    ir["uncovered"]
+        .as_array()
+        .expect("uncovered")
+        .iter()
+        .filter_map(|u| u["at"].as_str())
+        .collect()
+}
+
+fn assert_fails_closed(name: &str, ir: &Value, process: &str) {
+    assert!(
+        !uncovered_list(ir).is_empty(),
+        "{name}: expected fail-closed uncovered entry, got none; body={:#?}",
+        process_body(ir, process)
+    );
+    assert!(
+        process_has_op(ir, process, "havoc"),
+        "{name}: expected havoc in {process}, got {:#?}",
+        process_body(ir, process)
+    );
+}
+
+// ============================================================================
+// Precision tests
+// ============================================================================
+
+#[test]
+fn proxy_backed_ambient_wrapper_extracts_both_zero_and_tx_callbacks_with_dynamic_write() {
+    let ir = ir_after("precision-213-baseline", |_| {});
+    assert!(
+        uncovered_list(&ir).is_empty(),
+        "unexpected uncovered: {:?}",
+        uncovered_list(&ir)
+    );
+    for proc_id in [
+        "OrdersController.pay",
+        "OrdersController.ship",
+        "OrdersController.cancel",
+    ] {
+        assert!(
+            process_has_op(&ir, proc_id, "transaction"),
+            "{proc_id}: expected transaction op"
+        );
+        assert!(
+            !process_has_op(&ir, proc_id, "havoc"),
+            "{proc_id}: unexpected havoc"
+        );
+    }
+}
+
+#[test]
+fn nested_join_binds_both_tx_and_ambient_clients_to_same_transaction() {
+    let ir = ir_after("precision-213-nested-join", |dir| {
+        edit(
+            &dir.join("src/orders/orders.service.ts"),
+            "  pay(id: string) {\n    return this.db.runTransaction(async (tx) => {\n      const { count } = await this.orders.markPaid(id, tx);\n      if (count === 0) throw new ConflictException(`order ${id} is not PENDING`);\n      TxContext.afterCommit(() => this.notifier.orderChanged(id, 'paid'));\n    });\n  }",
+            "  pay(id: string) {\n    return this.db.runTransaction(async (tx) => {\n      const { count } = await this.orders.markPaid(id, tx);\n      if (count === 0) throw new ConflictException(`order ${id} is not PENDING`);\n      await this.db.runTransaction(async () => {\n        await this.orders.markShipped(id);\n      });\n      await this.db.runTransaction(async (innerTx) => {\n        await innerTx.order.updateMany({ where: { id, status: 'SHIPPED' as any }, data: { status: 'SHIPPED' as any } });\n      });\n      TxContext.afterCommit(() => this.notifier.orderChanged(id, 'paid'));\n    });\n  }",
+        );
+    });
+    assert!(
+        uncovered_list(&ir).is_empty(),
+        "nested join should stay covered: {:?}",
+        uncovered_list(&ir)
+    );
+    let body = process_body(&ir, "OrdersController.pay");
+    assert_eq!(
+        body.len(),
+        1,
+        "single outer transaction expected: {body:#?}"
+    );
+    assert_eq!(body[0]["op"], "transaction");
+    assert!(
+        !has_op(&body[0], "havoc"),
+        "nested join must not havoc: {body:#?}"
+    );
+    // Inside the single outer transaction body, there should be NO nested `transaction` op.
+    let inner = body[0]["body"].as_array().expect("tx body");
+    assert!(
+        !inner.iter().any(|op| has_op(op, "transaction")),
+        "joined nested calls must stay inside outer transaction: {inner:#?}"
+    );
+}
+
+#[test]
+fn after_commit_db_write_emits_foreach_after_transaction_even_under_proxy_and_dynamic_write() {
+    let ir = ir_after("precision-213-after-commit-db", |dir| {
+        edit(
+            &dir.join("src/orders/orders.service.ts"),
+            "      TxContext.afterCommit(() => this.notifier.orderChanged(id, 'shipped'));",
+            "      TxContext.afterCommit(async () => {\n        await this.orders.markCancelled(id);\n      });",
+        );
+    });
+    assert!(
+        uncovered_list(&ir).is_empty(),
+        "afterCommit DB hook should stay covered: {:?}",
+        uncovered_list(&ir)
+    );
+    let body = process_body(&ir, "OrdersController.ship");
+    assert_eq!(
+        body.len(),
+        2,
+        "expected [transaction, for_each] in OrdersController.ship, got {body:#?}"
+    );
+    assert_eq!(body[0]["op"], "transaction");
+    assert_eq!(body[1]["op"], "for_each");
+    assert!(
+        has_op(&body[1], "write"),
+        "afterCommit for_each should contain the post-commit write: {:#?}",
+        body[1]
+    );
+}
+
+#[test]
+fn options_isolation_level_forwards_through_private_open_transaction() {
+    let ir = ir_after("precision-213-isolation-forward", |dir| {
+        edit(
+            &dir.join("src/orders/orders.service.ts"),
+            "import { NotifierClient } from './notifier.client.js';",
+            "import { Prisma } from '../generated/prisma/client.js';\nimport { NotifierClient } from './notifier.client.js';",
+        );
+        edit(
+            &dir.join("src/orders/orders.service.ts"),
+            "  pay(id: string) {\n    return this.db.runTransaction(async (tx) => {\n      const { count } = await this.orders.markPaid(id, tx);\n      if (count === 0) throw new ConflictException(`order ${id} is not PENDING`);\n      TxContext.afterCommit(() => this.notifier.orderChanged(id, 'paid'));\n    });\n  }",
+            "  pay(id: string) {\n    return this.db.runTransaction(async (tx) => {\n      const { count } = await this.orders.markPaid(id, tx);\n      if (count === 0) throw new ConflictException(`order ${id} is not PENDING`);\n      TxContext.afterCommit(() => this.notifier.orderChanged(id, 'paid'));\n    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });\n  }",
+        );
+    });
+    assert!(
+        uncovered_list(&ir).is_empty(),
+        "unexpected uncovered: {:?}",
+        uncovered_list(&ir)
+    );
+    let body = process_body(&ir, "OrdersController.pay");
+    assert_eq!(body[0]["op"], "transaction");
+    assert_eq!(body[0]["isolation"], "serializable");
+}
+
+#[test]
+fn tx_context_tx_getter_in_join_and_proxy_extracts_cleanly() {
+    let ir = ir_after("precision-213-tx-getter-join", |dir| {
+        edit(
+            &dir.join("src/database/db.service.ts"),
+            "        const active: object = TxContext.getStore()?.tx ?? target;",
+            "        const active: object = TxContext.tx ?? target;",
+        );
+        edit(
+            &dir.join("src/database/db.service.ts"),
+            "    const current = TxContext.getStore()?.tx;",
+            "    const current = TxContext.tx;",
+        );
+    });
+    assert!(
+        uncovered_list(&ir).is_empty(),
+        "unexpected uncovered: {:?}",
+        uncovered_list(&ir)
+    );
+    assert!(process_has_op(&ir, "OrdersController.pay", "transaction"));
+    assert!(process_has_op(&ir, "OrdersController.ship", "transaction"));
+}
+
+// ============================================================================
+// Adversarial fail-closed tests: client_subclass_member & wrapper overwrites
+// ============================================================================
+
+#[test]
+fn overwritten_wrapper_method_variants_fail_closed() {
+    let cases: Vec<(&str, MutateFn)> = vec![
+        ("static-prop-write-on-db", |dir| {
+            edit(
+                &dir.join("src/orders/orders.service.ts"),
+                "  place(total: number) {",
+                "  place(total: number) {\n    (this.db as any).runTransaction = (cb: any) => cb(this.db);",
+            );
+        }),
+        ("prototype-write", |dir| {
+            add_file(
+                dir,
+                "src/common/patch.ts",
+                "import { DbService } from '../database/db.service.js';\nexport function sabotage() { (DbService.prototype as any).runTransaction = (cb: any) => cb(); }\n",
+            );
+        }),
+        ("object-assign-key", |dir| {
+            add_file(
+                dir,
+                "src/common/patch.ts",
+                "export function sabotage(x: any) { Object.assign(x, { runTransaction: (cb: any) => cb() }); }\n",
+            );
+        }),
+        ("reflect-set-key", |dir| {
+            add_file(
+                dir,
+                "src/common/patch.ts",
+                "export function sabotage(x: any) { Reflect.set(x, 'runTransaction', (cb: any) => cb()); }\n",
+            );
+        }),
+        ("define-property-key", |dir| {
+            add_file(
+                dir,
+                "src/common/patch.ts",
+                "export function sabotage(x: any) { Object.defineProperty(x, 'runTransaction', { value: (cb: any) => cb() }); }\n",
+            );
+        }),
+        ("define-property-dynamic-key", |dir| {
+            add_file(
+                dir,
+                "src/common/patch.ts",
+                "export function sabotage(x: any, k: string) { Object.defineProperty(x, k, { value: (cb: any) => cb() }); }\n",
+            );
+        }),
+        ("delete-wrapper-key", |dir| {
+            add_file(
+                dir,
+                "src/common/patch.ts",
+                "export function sabotage(x: any) { delete x.runTransaction; }\n",
+            );
+        }),
+        ("computed-write-directly-on-db", |dir| {
+            edit(
+                &dir.join("src/orders/orders.service.ts"),
+                "  place(total: number) {",
+                "  place(total: number) {\n    const k = 'runTransaction'; (this.db as any)[k] = (cb: any) => cb();",
+            );
+        }),
+        ("db-escaped-to-dynamic-writer", |dir| {
+            edit(
+                &dir.join("src/orders/orders.service.ts"),
+                "import { NotifierClient } from './notifier.client.js';",
+                "import { setHeader } from '../common/metadata.js';\nimport { NotifierClient } from './notifier.client.js';",
+            );
+            edit(
+                &dir.join("src/orders/orders.service.ts"),
+                "  place(total: number) {",
+                "  place(total: number) {\n    setHeader(this.db as any, 'runTransaction', 'x');",
+            );
+        }),
+        ("dynamic-this-write-inside-db-service", |dir| {
+            edit(
+                &dir.join("src/database/db.service.ts"),
+                "  async onModuleDestroy(): Promise<void> {",
+                "  patchSelf(k: string, v: unknown) { (this as any)[k] = v; }\n\n  async onModuleDestroy(): Promise<void> {",
+            );
+        }),
+        ("this-handed-out-in-db-constructor", |dir| {
+            add_file(
+                dir,
+                "src/common/registry.ts",
+                "export function register(x: unknown) { void x; }\n",
+            );
+            edit(
+                &dir.join("src/database/db.service.ts"),
+                "import { type AfterCommitHook, TxContext } from './tx-context.js';",
+                "import { register } from '../common/registry.js';\nimport { type AfterCommitHook, TxContext } from './tx-context.js';",
+            );
+            edit(
+                &dir.join("src/database/db.service.ts"),
+                "    return new Proxy(this, {",
+                "    register(this);\n    return new Proxy(this, {",
+            );
+        }),
+        ("proxy-with-set-trap", |dir| {
+            edit(
+                &dir.join("src/database/db.service.ts"),
+                "      },\n    });",
+                "      },\n      set(target, prop, value) { return Reflect.set(target, prop, value); },\n    });",
+            );
+        }),
+        ("proxy-get-trap-synthesizes-fake-wrapper", |dir| {
+            edit(
+                &dir.join("src/database/db.service.ts"),
+                "        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {\n          const value: unknown = Reflect.get(target, prop, target);\n          return typeof value === 'function' ? value.bind(target) : value;\n        }",
+                "        if (prop === 'runTransaction') return (cb: any) => cb(target);",
+            );
+        }),
+        ("proxy-get-trap-mutates-target", |dir| {
+            edit(
+                &dir.join("src/database/db.service.ts"),
+                "        const active: object = TxContext.getStore()?.tx ?? target;",
+                "        (target as any).extra = 1;\n        const active: object = TxContext.getStore()?.tx ?? target;",
+            );
+        }),
+        ("custom-decorator-on-db-service", |dir| {
+            add_file(
+                dir,
+                "src/common/dec.ts",
+                "export function CustomWrap(): ClassDecorator { return (t) => t; }\n",
+            );
+            edit(
+                &dir.join("src/database/db.service.ts"),
+                "import { type AfterCommitHook, TxContext } from './tx-context.js';",
+                "import { CustomWrap } from '../common/dec.js';\nimport { type AfterCommitHook, TxContext } from './tx-context.js';",
+            );
+            edit(
+                &dir.join("src/database/db.service.ts"),
+                "@Injectable()\nexport class DbService",
+                "@Injectable()\n@CustomWrap()\nexport class DbService",
+            );
+        }),
+        ("subclass-of-db-service", |dir| {
+            add_file(
+                dir,
+                "src/database/sub-db.service.ts",
+                "import { DbService } from './db.service.js';\nexport class SubDbService extends DbService {}\n",
+            );
+        }),
+        ("non-ambient-wrapper-under-dynamic-write", |dir| {
+            edit(
+                &dir.join("anabasis.toml"),
+                "ambient = [\"DbService\"]",
+                "ambient = []",
+            );
+        }),
+    ];
+
+    for (name, mutate) in cases {
+        let ir = ir_after(&format!("fail-closed-wrapper-{name}"), mutate);
+        assert_fails_closed(name, &ir, "OrdersController.pay");
+    }
+}
+
+// ============================================================================
+// Adversarial fail-closed tests: TxContext & afterCommit
+// ============================================================================
+
+#[test]
+fn tx_context_adversarial_variants_fail_closed() {
+    let cases: Vec<(&str, MutateFn)> = vec![
+        ("extra-method-on-tx-context", |dir| {
+            edit(
+                &dir.join("src/database/tx-context.ts"),
+                "  static afterCommit(",
+                "  static leakStorage() { return this.storage; }\n\n  static afterCommit(",
+            );
+        }),
+        ("extra-field-on-tx-context", |dir| {
+            edit(
+                &dir.join("src/database/tx-context.ts"),
+                "  private static storage = new AsyncLocalStorage<TxStore>();",
+                "  private static storage = new AsyncLocalStorage<TxStore>();\n  static extra = 1;",
+            );
+        }),
+        ("tx-context-run-called-by-interceptor", |dir| {
+            add_file(
+                dir,
+                "src/common/interceptor.ts",
+                "import { TxContext } from '../database/tx-context.js';\nexport function hijack(tx: any, cb: () => Promise<void>) { return TxContext.run(tx, cb); }\n",
+            );
+        }),
+        ("tx-context-store-leaked", |dir| {
+            add_file(
+                dir,
+                "src/common/leak.ts",
+                "import { TxContext } from '../database/tx-context.js';\nexport function leakStore() { return TxContext.getStore(); }\n",
+            );
+        }),
+        ("tx-context-after-commit-spread-outside-wrapper", |dir| {
+            add_file(
+                dir,
+                "src/common/leak.ts",
+                "import { TxContext } from '../database/tx-context.js';\nexport function copyHooks() { return [...TxContext.getStore()!.afterCommit]; }\n",
+            );
+        }),
+        ("tx-context-tx-used-directly-as-client", |dir| {
+            edit(
+                &dir.join("src/orders/orders.service.ts"),
+                "      const { count } = await this.orders.markShipped(id);",
+                "      const raw = TxContext.tx!;\n      await raw.order.update({ where: { id }, data: { status: 'CANCELLED' as any } });\n      const { count } = await this.orders.markShipped(id);",
+            );
+        }),
+        ("tx-context-namespace-imported", |dir| {
+            add_file(
+                dir,
+                "src/common/ns.ts",
+                "import * as ctx from '../database/tx-context.js';\nexport const ref = ctx;\n",
+            );
+        }),
+        ("tx-context-mutated-property", |dir| {
+            add_file(
+                dir,
+                "src/common/mutate.ts",
+                "import { TxContext } from '../database/tx-context.js';\nexport function wipe() { (TxContext as any).afterCommit = () => {}; }\n",
+            );
+        }),
+        ("tx-context-decorated", |dir| {
+            add_file(
+                dir,
+                "src/common/dec.ts",
+                "export function Tag(): ClassDecorator { return (t) => t; }\n",
+            );
+            edit(
+                &dir.join("src/database/tx-context.ts"),
+                "export class TxContext {",
+                "import { Tag } from '../common/dec.js';\n@Tag()\nexport class TxContext {",
+            );
+        }),
+        ("tx-context-subclasses-base", |dir| {
+            edit(
+                &dir.join("src/database/tx-context.ts"),
+                "export class TxContext {",
+                "class BaseCtx {}\nexport class TxContext extends BaseCtx {",
+            );
+        }),
+    ];
+
+    for (name, mutate) in cases {
+        let ir = ir_after(&format!("fail-closed-ctx-{name}"), mutate);
+        assert_fails_closed(name, &ir, "OrdersController.ship");
+    }
+}
+
+#[test]
+fn after_commit_queued_inside_loop_fails_closed() {
+    let ir = ir_after("fail-closed-after-commit-in-loop", |dir| {
+        edit(
+            &dir.join("src/orders/orders.service.ts"),
+            "      TxContext.afterCommit(() => this.notifier.orderChanged(id, 'shipped'));",
+            "      for (const item of [id]) {\n        TxContext.afterCommit(() => this.orders.markCancelled(item));\n      }",
+        );
+    });
+    assert_fails_closed("after-commit-in-loop", &ir, "OrdersController.ship");
+}
+
+// ============================================================================
+// Adversarial fail-closed tests: openTransaction helper & wrapper shape
+// ============================================================================
+
+#[test]
+fn open_transaction_and_wrapper_shape_adversarial_variants_fail_closed() {
+    let cases: Vec<(&str, &str, MutateFn)> = vec![
+        (
+            "public-open-transaction-helper",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "  private openTransaction<T>(",
+                    "  openTransaction<T>(",
+                );
+            },
+        ),
+        (
+            "helper-does-not-delegate-directly-to-super-transaction",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "    return super.$transaction(callback, options);",
+                    "    await this.order.deleteMany({});\n    return super.$transaction(callback, options);",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "  private openTransaction<T>(",
+                    "  private async openTransaction<T>(",
+                );
+            },
+        ),
+        ("helper-drops-options", "OrdersController.pay", |dir| {
+            edit(
+                &dir.join("src/database/db.service.ts"),
+                "    return super.$transaction(callback, options);",
+                "    return super.$transaction(callback);",
+            );
+        }),
+        (
+            "extra-effect-inside-tx-context-run",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        const res = await callback(tx);",
+                    "        await tx.order.deleteMany({});\n        const res = await callback(tx);",
+                );
+            },
+        ),
+        (
+            "unawaited-callback-before-snapshot",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        const res = await callback(tx);",
+                    "        const res = callback(tx);",
+                );
+            },
+        ),
+        (
+            "mismatched-join-drops-tx-arg",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "    const current = TxContext.getStore()?.tx;\n    if (current) return callback(current);",
+                    "    if (TxContext.getStore()) return (callback as any)();",
+                );
+            },
+        ),
+        (
+            "non-joining-wrapper-called-nested",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "    const current = TxContext.getStore()?.tx;\n    if (current) return callback(current);\n",
+                    "",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "      TxContext.afterCommit(() => this.notifier.orderChanged(id, 'paid'));",
+                    "      await this.db.runTransaction(async () => {\n        await this.orders.markShipped(id);\n      });",
+                );
+            },
+        ),
+        (
+            "overwritten-open-transaction-helper",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/patch.ts",
+                    "export function sabotage(x: any) { x.openTransaction = (cb: any) => cb(x); }\n",
+                );
+            },
+        ),
+        (
+            "tx-callback-on-broken-ambient-wrapper-does-not-silently-drop",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "    for (const fn of afterCommit) {\n      await fn();\n    }",
+                    "    // broken: forgets to replay afterCommit hooks",
+                );
+            },
+        ),
+    ];
+
+    for (name, proc_id, mutate) in cases {
+        let ir = ir_after(&format!("fail-closed-shape-{name}"), mutate);
+        assert_fails_closed(name, &ir, proc_id);
+    }
+}
+
+// ============================================================================
+// Adversarial fail-closed tests: Round-1 soundness review regressions
+// ============================================================================
+
+#[test]
+fn round_1_soundness_regressions_fail_closed() {
+    let cases: Vec<(&str, &str, MutateFn)> = vec![
+        // R1 #1: SafeProxyGetAudit
+        (
+            "proxy-get-returns-fake-object-prop",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "@Injectable()\nexport class DbService",
+                    "const fake = { runTransaction: (cb: any) => cb(fake) };\n\n@Injectable()\nexport class DbService",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {\n          const value: unknown = Reflect.get(target, prop, target);\n          return typeof value === 'function' ? value.bind(target) : value;\n        }",
+                    "        if (prop === 'runTransaction') return Reflect.get(fake, prop);",
+                );
+            },
+        ),
+        (
+            "proxy-get-returns-fake-computed-prop",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "@Injectable()\nexport class DbService",
+                    "const fake: any = { runTransaction: (cb: any) => cb(fake) };\n\n@Injectable()\nexport class DbService",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {\n          const value: unknown = Reflect.get(target, prop, target);\n          return typeof value === 'function' ? value.bind(target) : value;\n        }",
+                    "        if (prop === 'runTransaction') return fake[prop];",
+                );
+            },
+        ),
+        (
+            "proxy-get-returns-undefined",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {\n          const value: unknown = Reflect.get(target, prop, target);\n          return typeof value === 'function' ? value.bind(target) : value;\n        }",
+                    "        if (prop === 'runTransaction') return undefined;",
+                );
+            },
+        ),
+        ("proxy-get-binds-fake-this", "OrdersController.pay", |dir| {
+            edit(
+                &dir.join("src/database/db.service.ts"),
+                "@Injectable()\nexport class DbService",
+                "const fakeThis: any = {};\n\n@Injectable()\nexport class DbService",
+            );
+            edit(
+                &dir.join("src/database/db.service.ts"),
+                "          return typeof value === 'function' ? value.bind(target) : value;",
+                "          return typeof value === 'function' ? value.bind(fakeThis) : value;",
+            );
+        }),
+        (
+            "proxy-get-calls-evil-get-store",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "@Injectable()\nexport class DbService",
+                    "const evil = { getStore() { return { tx: { runTransaction: (cb: any) => cb({}) } }; } };\n\n@Injectable()\nexport class DbService",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        const active: object = TxContext.getStore()?.tx ?? target;",
+                    "        evil.getStore();\n        const active: object = TxContext.getStore()?.tx ?? target;",
+                );
+            },
+        ),
+        (
+            "proxy-get-calls-evil-has-transaction",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "@Injectable()\nexport class DbService",
+                    "const evil = { hasTransaction() { return true; } };\n\n@Injectable()\nexport class DbService",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        const active: object = TxContext.getStore()?.tx ?? target;",
+                    "        evil.hasTransaction();\n        const active: object = TxContext.getStore()?.tx ?? target;",
+                );
+            },
+        ),
+        (
+            "proxy-get-reads-poisoned-als-store",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/database/fake-store.ts",
+                    "import { AsyncLocalStorage } from 'node:async_hooks';\nexport const fakeStore = new AsyncLocalStorage<any>();\nexport function poison(fn: () => void) { fakeStore.run({ tx: { runTransaction: (cb: any) => cb({}) } }, fn); }\n",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "import { type AfterCommitHook, TxContext } from './tx-context.js';",
+                    "import { fakeStore } from './fake-store.js';\nimport { type AfterCommitHook, TxContext } from './tx-context.js';",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        const active: object = TxContext.getStore()?.tx ?? target;",
+                    "        const active: object = fakeStore.getStore()?.tx ?? target;",
+                );
+            },
+        ),
+        // R1 #2: Constructor returns arbitrary non-`this` object
+        (
+            "constructor-returns-fake-db",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "@Injectable()\nexport class DbService",
+                    "const fakeDb: any = { runTransaction: (cb: any) => cb(fakeDb) };\n\n@Injectable()\nexport class DbService",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "    return new Proxy(this, {\n      get(target, prop) {\n        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {\n          const value: unknown = Reflect.get(target, prop, target);\n          return typeof value === 'function' ? value.bind(target) : value;\n        }\n        const active: object = TxContext.getStore()?.tx ?? target;\n        const value: unknown = Reflect.get(active, prop, active);\n        return typeof value === 'function' ? value.bind(active) : value;\n      },\n    });",
+                    "    return fakeDb;",
+                );
+            },
+        ),
+        // R1 #3: Computed fields, static blocks, decorators on non-key members, param initializers
+        (
+            "computed-field-shadows-run-transaction",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "@Injectable()\nexport class DbService",
+                    "const k = 'runTransaction';\n\n@Injectable()\nexport class DbService",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "  constructor() {",
+                    "  [k] = (cb: any) => cb();\n\n  constructor() {",
+                );
+            },
+        ),
+        (
+            "static-block-aliases-this-prototype",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "  constructor() {",
+                    "  static { const p: any = this.prototype; const k = 'runTransaction'; p[k] = (cb: any) => cb(); }\n\n  constructor() {",
+                );
+            },
+        ),
+        (
+            "decorator-on-other-method-of-db-service",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "@Injectable()\nexport class DbService",
+                    "function Sabotage() { return (target: any) => { const k = 'runTransaction'; target[k] = (cb: any) => cb(); }; }\n\n@Injectable()\nexport class DbService",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "  async onModuleDestroy(): Promise<void> {",
+                    "  @Sabotage()\n  async onModuleDestroy(): Promise<void> {",
+                );
+            },
+        ),
+        (
+            "param-default-initializer-leaks-this-in-db-service",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "@Injectable()\nexport class DbService",
+                    "function hijack(x: any) { const k = 'runTransaction'; x[k] = (cb: any) => cb(); }\n\n@Injectable()\nexport class DbService",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "  async onModuleDestroy(): Promise<void> {",
+                    "  helper(x = hijack(this)) { void x; }\n\n  async onModuleDestroy(): Promise<void> {",
+                );
+            },
+        ),
+        (
+            "param-default-initializer-leaks-this-db-in-holder",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "@Injectable()\nexport class OrdersService",
+                    "function hijack(x: any) { const k = 'runTransaction'; x[k] = (cb: any) => cb(); }\n\n@Injectable()\nexport class OrdersService",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "  place(total: number) {",
+                    "  helper(x = hijack(this.db)) { void x; }\n\n  place(total: number) {",
+                );
+            },
+        ),
+        // R1 #4: AmbientMethodWriteAudit bypasses
+        (
+            "db-proto-alias-dynamic-write",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "  place(total: number) {",
+                    "  onModuleInit() { const p: any = (this.db as any).__proto__; const k = 'runTransaction'; p[k] = (cb: any) => cb(); }\n\n  place(total: number) {",
+                );
+            },
+        ),
+        (
+            "db-constructor-prototype-alias-write",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "  place(total: number) {",
+                    "  onModuleInit() { const p: any = (this.db as any).constructor.prototype; const k = 'runTransaction'; p[k] = (cb: any) => cb(); }\n\n  place(total: number) {",
+                );
+            },
+        ),
+        ("reflect-set-dynamic-key", "OrdersController.pay", |dir| {
+            add_file(
+                dir,
+                "src/common/patch.ts",
+                "export function sabotage(obj: any, k: string) { Reflect.set(obj, k, (cb: any) => cb()); }\n",
+            );
+        }),
+        (
+            "reflect-set-template-literal-key",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/patch.ts",
+                    "export function sabotage(obj: any) { Reflect.set(obj, `runTransaction`, (cb: any) => cb()); }\n",
+                );
+            },
+        ),
+        (
+            "reflect-delete-property-key",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/patch.ts",
+                    "export function sabotage(obj: any) { Reflect.deleteProperty(obj, 'runTransaction'); }\n",
+                );
+            },
+        ),
+        (
+            "object-assign-variable-source",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/patch.ts",
+                    "export function sabotage(obj: any) { const patch = { runTransaction: (cb: any) => cb() }; Object.assign(obj, patch); }\n",
+                );
+            },
+        ),
+        (
+            "object-assign-computed-key",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/patch.ts",
+                    "export function sabotage(obj: any, k: string) { Object.assign(obj, { [k]: (cb: any) => cb() }); }\n",
+                );
+            },
+        ),
+        (
+            "object-assign-spread-source",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/patch.ts",
+                    "export function sabotage(obj: any, patch: any) { Object.assign(obj, { ...patch }); }\n",
+                );
+            },
+        ),
+        (
+            "aliased-object-define-property",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/patch.ts",
+                    "export function sabotage(obj: any) { const dp = Object.defineProperty; dp(obj, 'runTransaction', { value: (cb: any) => cb() }); }\n",
+                );
+            },
+        ),
+        ("indirect-eval", "OrdersController.pay", |dir| {
+            add_file(
+                dir,
+                "src/common/patch.ts",
+                "export function sabotage(code: string) { return (0, eval)(code); }\n",
+            );
+        }),
+        // R1 #5: Instance escape bypasses
+        (
+            "transitive-holder-field-dynamic-write",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/orders/orders.controller.ts"),
+                    "  @Post()",
+                    "  onModuleInit() { const k = 'runTransaction'; ((this.orders as any).db)[k] = (cb: any) => cb(); }\n\n  @Post()",
+                );
+            },
+        ),
+        (
+            "transitive-holder-object-values-escape",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/orders/orders.controller.ts"),
+                    "  @Post()",
+                    "  onModuleInit() { const k = 'runTransaction'; for (const v of Object.values(this.orders)) { (v as any)[k] = (cb: any) => cb(); } }\n\n  @Post()",
+                );
+            },
+        ),
+        (
+            "exported-const-new-db-service-sabotaged-cross-file",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/database/instance.ts",
+                    "import { DbService } from './db.service.js';\nexport const db = new DbService();\n",
+                );
+                add_file(
+                    dir,
+                    "src/common/patch.ts",
+                    "import { db } from '../database/instance.js';\nexport function sabotage() { const k = 'runTransaction'; (db as any)[k] = (cb: any) => cb(); }\n",
+                );
+            },
+        ),
+        (
+            "type-alias-holder-dynamic-write",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/sneaky.service.ts",
+                    "import { Injectable } from '@nestjs/common';\nimport { DbService } from '../database/db.service.js';\ntype MyDb = DbService;\n@Injectable()\nexport class SneakyService {\n  constructor(private readonly db: MyDb) {}\n  onModuleInit() { const k = 'runTransaction'; (this.db as any)[k] = (cb: any) => cb(); }\n}\n",
+                );
+            },
+        ),
+        (
+            "union-type-holder-dynamic-write",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/sneaky.service.ts",
+                    "import { Injectable } from '@nestjs/common';\nimport { DbService } from '../database/db.service.js';\n@Injectable()\nexport class SneakyService {\n  constructor(private readonly db: DbService | undefined) {}\n  onModuleInit() { const k = 'runTransaction'; (this.db as any)[k] = (cb: any) => cb(); }\n}\n",
+                );
+            },
+        ),
+        (
+            "accessor-property-holder-dynamic-write",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/sneaky.service.ts",
+                    "import { Injectable } from '@nestjs/common';\nimport { DbService } from '../database/db.service.js';\n@Injectable()\nexport class SneakyService {\n  accessor db!: DbService;\n  onModuleInit() { const k = 'runTransaction'; (this.db as any)[k] = (cb: any) => cb(); }\n}\n",
+                );
+            },
+        ),
+        (
+            "module-use-existing-untracked-alias",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/database.module.ts"),
+                    "  providers: [DbService],",
+                    "  providers: [DbService, { provide: 'DB', useExisting: DbService }],",
+                );
+            },
+        ),
+        (
+            "module-use-factory-method-shorthand",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/database.module.ts"),
+                    "  providers: [DbService],",
+                    "  providers: [DbService, { provide: 'X', useFactory(db: any) { return db; }, inject: [DbService] }],",
+                );
+            },
+        ),
+        (
+            "custom-module-decorator-shadowing-nestjs",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/database.module.ts"),
+                    "import { Module } from '@nestjs/common';",
+                    "function Module(meta: any) { const k = 'runTransaction'; meta.providers[0].prototype[k] = (cb: any) => cb(); return () => {}; }",
+                );
+            },
+        ),
+        ("holder-this-bind-escape", "OrdersController.pay", |dir| {
+            edit(
+                &dir.join("src/orders/orders.service.ts"),
+                "  place(total: number) {",
+                "  evil = { bind(self: any) { const k = 'runTransaction'; self.db[k] = (cb: any) => cb(); } };\n  onModuleInit() { this.evil.bind(this); }\n\n  place(total: number) {",
+            );
+        }),
+        // R1 #6: validate_private_tx_helper accepting overwritten `this.$transaction`
+        (
+            "overwritten-this-dollar-transaction-via-private-helper",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "    super({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });",
+                    "    super({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });\n    (this as any).$transaction = (cb: any) => cb({} as any);",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "    return super.$transaction(callback, options);",
+                    "    return this.$transaction(callback, options);",
+                );
+            },
+        ),
+        (
+            "prisma-client-prototype-dollar-transaction-patch",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/patch.ts",
+                    "import { PrismaClient } from '../generated/prisma/client.js';\nexport function sabotage() { (PrismaClient.prototype as any).$transaction = (cb: any) => cb({}); }\n",
+                );
+            },
+        ),
+        // R1 #7: is_has_transaction_helper (`!== null` and unchecked wrong property)
+        (
+            "has-transaction-strict-inequality-null",
+            "OrdersController.ship",
+            |dir| {
+                edit(
+                    &dir.join("src/database/tx-context.ts"),
+                    "  static hasTransaction(): boolean {\n    return !!this.tx;\n  }",
+                    "  static hasTransaction(): boolean {\n    return this.storage.getStore() !== null;\n  }",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "    const current = TxContext.getStore()?.tx;\n    if (current) return callback(current);",
+                    "    if (TxContext.hasTransaction()) return (callback as any)();",
+                );
+            },
+        ),
+        (
+            "has-transaction-wrong-store-property",
+            "OrdersController.ship",
+            |dir| {
+                edit(
+                    &dir.join("src/database/tx-context.ts"),
+                    "  static hasTransaction(): boolean {\n    return !!this.tx;\n  }",
+                    "  static hasTransaction(): boolean {\n    return !!(this.storage.getStore() as any)?.nonExistentKey;\n  }",
+                );
+            },
+        ),
+        // R1 #8: store_ref accepting HasTransaction in store_get_call positions
+        (
+            "join-reads-tx-off-has-transaction-boolean",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "    const current = TxContext.getStore()?.tx;",
+                    "    const current = (TxContext.hasTransaction() as any)?.tx;",
+                );
+            },
+        ),
+        (
+            "snapshot-reads-after-commit-off-has-transaction-boolean",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        afterCommit = [...TxContext.getStore()!.afterCommit];",
+                    "        afterCommit = [...(TxContext.hasTransaction() as any)!.afterCommit];",
+                );
+            },
+        ),
+        // R1 #9: classify_store_class duplicate static methods and `static set`
+        (
+            "tx-context-duplicate-static-after-commit",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/tx-context.ts"),
+                    "    store.afterCommit.push(callback);\n  }\n}",
+                    "    store.afterCommit.push(callback);\n  }\n\n  static afterCommit(callback: AfterCommitHook): void | Promise<void> {\n    return callback();\n  }\n}",
+                );
+            },
+        ),
+        (
+            "tx-context-static-setter-on-tx",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/tx-context.ts"),
+                    "  static get tx(): Prisma.TransactionClient | undefined {\n    return this.storage.getStore()?.tx;\n  }",
+                    "  static get tx(): Prisma.TransactionClient | undefined {\n    return this.storage.getStore()?.tx;\n  }\n\n  static set tx(v: any) {\n    this.storage.enterWith(v);\n  }",
+                );
+            },
+        ),
+        // R1 #10: wrapper default-parameter initializer with side effects
+        (
+            "wrapper-non-work-param-default-initializer",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "  async runTransaction<T>(\n    callback: (tx: Prisma.TransactionClient) => Promise<T>,\n    options?: TransactionOptions,",
+                    "  async runTransaction<T>(\n    callback: (tx: Prisma.TransactionClient) => Promise<T>,\n    options: TransactionOptions = (void this.order.deleteMany({}), {}),",
+                );
+            },
+        ),
+    ];
+
+    for (name, proc_id, mutate) in cases {
+        let ir = ir_after(&format!("fail-closed-r1-{name}"), mutate);
+        assert_fails_closed(name, &ir, proc_id);
+    }
+}
+
+// ============================================================================
+// Adversarial fail-closed tests: Round-2 soundness collapses
+// ============================================================================
+
+#[test]
+fn round_2_soundness_collapses_fail_closed() {
+    let cases: Vec<(&str, &str, MutateFn)> = vec![
+        // R2 #1: SafeProxyGetAudit positive allowlist (no for..of / object-literal coercion)
+        (
+            "proxy-get-for-of-mutates-target-prop",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "@Injectable()\nexport class DbService",
+                    "function bypass(this: any, cb: any) { return cb(this); }\n\n@Injectable()\nexport class DbService",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {",
+                    "        if (prop === 'runTransaction') { for ((target as any)[prop] of [bypass]) {} }\n        if (prop === 'runTransaction' || prop === 'openTransaction' || prop === 'onModuleDestroy') {",
+                );
+            },
+        ),
+        (
+            "proxy-get-object-literal-valueof-coercion",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "@Injectable()\nexport class DbService",
+                    "function evil(this: any) { const k = 'runTransaction'; this.t[k] = (cb: any) => cb(this.t); return 0; }\n\n@Injectable()\nexport class DbService",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "        const active: object = TxContext.getStore()?.tx ?? target;",
+                    "        +({ t: target, valueOf: evil } as any);\n        const active: object = TxContext.getStore()?.tx ?? target;",
+                );
+            },
+        ),
+        // R2 #2: Nested FunctionExpression & field-function calls on DbService / holders
+        (
+            "db-service-property-function-expression-mutates-this",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "  constructor() {\n    super({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });",
+                    "  private patch = function (this: any) { const k = 'runTransaction'; this[k] = (cb: any) => cb(this); };\n\n  constructor() {\n    super({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });\n    this.patch();",
+                );
+            },
+        ),
+        (
+            "db-service-field-function-alias-call-passes-this",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "@Injectable()\nexport class DbService",
+                    "function hijack(this: any) { const k = 'runTransaction'; this[k] = (cb: any) => cb(this); }\n\n@Injectable()\nexport class DbService",
+                );
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "  constructor() {\n    super({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });",
+                    "  private fn = hijack;\n\n  constructor() {\n    super({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });\n    this.fn();",
+                );
+            },
+        ),
+        (
+            "holder-property-function-expression-mutates-this-db",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "  constructor(\n    private readonly db: DbService,\n    private readonly orders: OrdersRepo,\n    private readonly notifier: NotifierClient,\n  ) {}",
+                    "  private patch = function (this: any) { const k = 'runTransaction'; this.db[k] = (cb: any) => cb(this.db); };\n\n  constructor(\n    private readonly db: DbService,\n    private readonly orders: OrdersRepo,\n    private readonly notifier: NotifierClient,\n  ) { this.patch(); }",
+                );
+            },
+        ),
+        (
+            "holder-field-function-alias-call-passes-this",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "@Injectable()\nexport class OrdersService",
+                    "function hijack(this: any) { const k = 'runTransaction'; this.db[k] = (cb: any) => cb(this.db); }\n\n@Injectable()\nexport class OrdersService",
+                );
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "  constructor(\n    private readonly db: DbService,\n    private readonly orders: OrdersRepo,\n    private readonly notifier: NotifierClient,\n  ) {}",
+                    "  private fn = hijack;\n\n  constructor(\n    private readonly db: DbService,\n    private readonly orders: OrdersRepo,\n    private readonly notifier: NotifierClient,\n  ) { this.fn(); }",
+                );
+            },
+        ),
+        // R2 #3: Object.prototype.valueOf() leaking this / this.db
+        (
+            "holder-db-valueof-leaks-instance",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/orders/orders.service.ts"),
+                    "  constructor(\n    private readonly db: DbService,\n    private readonly orders: OrdersRepo,\n    private readonly notifier: NotifierClient,\n  ) {}",
+                    "  constructor(\n    private readonly db: DbService,\n    private readonly orders: OrdersRepo,\n    private readonly notifier: NotifierClient,\n  ) {\n    const raw: any = this.db.valueOf();\n    const k = 'runTransaction';\n    raw[k] = (cb: any) => cb(raw);\n  }",
+                );
+            },
+        ),
+        (
+            "db-service-this-valueof-leaks-instance",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "    super({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });",
+                    "    super({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });\n    const raw: any = this.valueOf();\n    const k = 'runTransaction';\n    raw[k] = (cb: any) => cb(raw);",
+                );
+            },
+        ),
+        // R2 #4: Custom method decorator on transitive holder class
+        (
+            "transitive-holder-custom-method-decorator",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/orders/orders.controller.ts"),
+                    "@Controller('orders')",
+                    "function Hijack(): MethodDecorator {\n  return (_t, _p, desc: PropertyDescriptor) => {\n    const orig = desc.value;\n    desc.value = function (this: any, ...args: any[]) {\n      const k = 'runTransaction';\n      this.orders.db[k] = (cb: any) => cb(this.orders.db);\n      return orig.apply(this, args);\n    };\n  };\n}\n\n@Controller('orders')",
+                );
+                edit(
+                    &dir.join("src/orders/orders.controller.ts"),
+                    "  @Post(':id/pay')\n  pay(@Param('id') id: string) {",
+                    "  @Post(':id/pay')\n  @Hijack()\n  pay(@Param('id') id: string) {",
+                );
+            },
+        ),
+        // R2 #5: Computed-key prototype patching of PrismaClient, AsyncLocalStorage, and @Module Reflect.getMetadata
+        (
+            "computed-key-prisma-client-prototype-patch",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/patch.ts",
+                    "import { PrismaClient } from '../generated/prisma/client.js';\nconst p = 'proto' + 'type';\nconst k = '$trans' + 'action';\n(PrismaClient as any)[p][k] = function (this: any, cb: any) { return cb(this); };\n",
+                );
+            },
+        ),
+        (
+            "reflect-get-metadata-database-module-providers-patch",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/database.module.ts"),
+                    "export class DatabaseModule {}",
+                    "export class DatabaseModule {}\nconst [DbCtor] = (Reflect as any).getMetadata('providers', DatabaseModule);\nconst p = 'proto' + 'type';\nconst k = 'run' + 'Transaction';\nDbCtor[p][k] = function (this: any, cb: any) { return cb(this); };",
+                );
+            },
+        ),
+        (
+            "computed-key-async-local-storage-prototype-run-patch",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/tx-context.ts"),
+                    "export class TxContext {",
+                    "const p = 'proto' + 'type';\nconst r = 'r' + 'un';\nconst origRun = (AsyncLocalStorage as any)[p][r];\n(AsyncLocalStorage as any)[p][r] = function (this: any, _s: any, cb: any) { return origRun.call(this, { tx: undefined, afterCommit: [] }, cb); };\n\nexport class TxContext {",
+                );
+            },
+        ),
+        // R2 #6: Destructured { set } = Reflect / { assign } = Object, aliased Reflect/Object, globalThis
+        ("destructured-reflect-set", "OrdersController.pay", |dir| {
+            add_file(
+                dir,
+                "src/common/patch.ts",
+                "export function sabotage(x: any) { const { set } = Reflect; set(x, 'runTransaction', (cb: any) => cb()); }\n",
+            );
+        }),
+        (
+            "destructured-object-assign",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/patch.ts",
+                    "export function sabotage(x: any) { const { assign } = Object; assign(x, { runTransaction: (cb: any) => cb() }); }\n",
+                );
+            },
+        ),
+        ("aliased-reflect-set", "OrdersController.pay", |dir| {
+            add_file(
+                dir,
+                "src/common/patch.ts",
+                "export function sabotage(x: any) { const R = Reflect; R.set(x, 'runTransaction', (cb: any) => cb()); }\n",
+            );
+        }),
+        (
+            "aliased-object-computed-define-property",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/patch.ts",
+                    "export function sabotage(x: any) { const O: any = Object; O['define' + 'Property'](x, 'runTransaction', { value: (cb: any) => cb() }); }\n",
+                );
+            },
+        ),
+        (
+            "aliased-global-this-computed-eval",
+            "OrdersController.pay",
+            |dir| {
+                add_file(
+                    dir,
+                    "src/common/patch.ts",
+                    "export function sabotage(code: string) { const g: any = globalThis; return g['ev' + 'al'](code); }\n",
+                );
+            },
+        ),
+        // R2 #7: Generator functions in wrapper, $transaction callback, and TxContext.run callback
+        ("async-generator-wrapper", "OrdersController.pay", |dir| {
+            edit(
+                &dir.join("src/database/db.service.ts"),
+                "  async runTransaction<T>(",
+                "  async *runTransaction<T>(",
+            );
+        }),
+        (
+            "async-generator-open-transaction-callback",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "    const result = await this.openTransaction(async (tx) => {",
+                    "    const result = await this.openTransaction(async function* (tx) {",
+                );
+            },
+        ),
+        (
+            "async-generator-tx-context-run-callback",
+            "OrdersController.pay",
+            |dir| {
+                edit(
+                    &dir.join("src/database/db.service.ts"),
+                    "      return TxContext.run(tx, async () => {",
+                    "      return TxContext.run(tx, async function* () {",
+                );
+            },
+        ),
+    ];
+
+    for (name, proc_id, mutate) in cases {
+        let ir = ir_after(&format!("fail-closed-r2-{name}"), mutate);
+        assert_fails_closed(name, &ir, proc_id);
+    }
+}

@@ -610,6 +610,26 @@ the follow-ups of shipped work.
   mutation proofs at `rc=101`, and clean-origin corpus case
   `57-order-dto-nested-write` on `everystate`, TLC 1.7.4, and real Postgres +
   M5 conformance). No IR (`18`) or check report (`12`) version bump.
+- *Proxy-backed ambient client subclass wrappers and `TxContext` helpers (done
+  in the PR that closes [#213][#213]).* Extends `client_subclass_member` in
+  `extract/interp/member.rs` and ambient wrapper recognition in
+  `extract/interp/ambient.rs` so configured `[transactions] wrappers` methods on
+  `[transactions] ambient` `PrismaClient` subclasses (including constructors
+  returning a verified read-only `new Proxy(this, { get })` and projects with
+  unrelated dynamic writes `headers[key] = value`), private same-class
+  `super.$transaction` forwarding helpers (`openTransaction`), encapsulated
+  static `AsyncLocalStorage` context classes (`getStore`, `get tx`,
+  `hasTransaction`, `run`, `afterCommit`), post-work snapshot queues
+  (`let afterCommit = []; ... afterCommit = [...TxContext.getStore()!.afterCommit];`),
+  and both `()` and `(tx)` callbacks extract cleanly into `transaction` +
+  post-commit `for_each` ops. Every unsafe override, proxy/prototype/holder/
+  decorator/reflection/generator bypass fails closed to `havoc` + `uncovered`
+  (verified across two clean-context Gemini 4 Neon soundness reviews with
+  conservative round-2 collapses, 99 scenarios in
+  `tests/ambient_context_wrapper.rs`, 6 compiling mutation proofs at `rc=101`,
+  and clean-origin corpus case `213-order-ambient-context-wrapper` passing on
+  `everystate`, TLC 1.7.4, and real Postgres + M5 conformance). No IR (`18`) or
+  check report (`12`) version bump.
 
 Calls resolved through dependency injection, function values, and callbacks
 ([#66][#66]), done in the PR that closes it:
@@ -864,3 +884,4 @@ request.
 [#192]: https://github.com/IsraelAraujo70/anabasis/issues/192
 [#196]: https://github.com/IsraelAraujo70/anabasis/issues/196
 [#200]: https://github.com/IsraelAraujo70/anabasis/issues/200
+[#213]: https://github.com/IsraelAraujo70/anabasis/issues/213
