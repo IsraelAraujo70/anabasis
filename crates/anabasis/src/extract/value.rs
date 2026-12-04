@@ -125,6 +125,11 @@ pub enum Value<'a> {
     /// conditional spreads such as `...(cond ? { status: S } : {})` or
     /// `...(cond && { status: S })`, #100).
     CondObj(Rc<CondObj<'a>>),
+    /// An argument (or value derived from an argument) of a `void`-started
+    /// method currently being summarized (#131). Represents plain data from
+    /// the caller while tracking values that could choose a callee or
+    /// constructor inside the detached summary run.
+    SummaryArg,
 }
 
 /// One leaf of a conditional object value (#100).

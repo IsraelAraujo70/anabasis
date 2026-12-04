@@ -41,6 +41,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
             | B::GreaterEqualThan
             | B::LessThan
             | B::LessEqualThan
+                if self.has_summary_arg(left) || self.has_summary_arg(right) =>
+            {
+                Value::SummaryArg
+            }
+            B::StrictEquality
+            | B::Equality
+            | B::StrictInequality
+            | B::Inequality
+            | B::GreaterThan
+            | B::GreaterEqualThan
+            | B::LessThan
+            | B::LessEqualThan
                 if self.is_decimal(left) || self.is_decimal(right) =>
             {
                 Value::Cond(ICond::Opaque)
@@ -72,12 +84,15 @@ impl<'p, 'a> Extractor<'p, 'a> {
                     TPart::Value(right.clone()),
                 ]))
                 .flatten_template(),
+                _ if self.has_summary_arg(left) || self.has_summary_arg(right) => Value::SummaryArg,
                 _ => Value::Unknown,
             },
             B::Multiplication => match (left, right) {
                 (Value::Num(a), Value::Num(b)) => Value::Num(a * b),
+                _ if self.has_summary_arg(left) || self.has_summary_arg(right) => Value::SummaryArg,
                 _ => Value::Unknown,
             },
+            _ if self.has_summary_arg(left) || self.has_summary_arg(right) => Value::SummaryArg,
             _ => Value::Unknown,
         }
     }
@@ -491,7 +506,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         };
         let Some(op) = op else {
             self.receiver_handed_out(&number, prop);
-            return self.unknown_call(call, Some((object_expr, prop)));
+            return self.unknown_call_with_recv(call, Some((object_expr, prop)), Some(&number));
         };
         let args = self.eval_args(&call.arguments);
         match args.as_slice() {

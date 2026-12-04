@@ -32,6 +32,44 @@ a change to a format's version is always listed here, under **Formats**.
 - No IR (`18`), check (`12`), mutate (`2`), conform (`1`), watch (`4`),
   baseline (`1`), or SARIF format version changes.
 
+### Precise write summaries for non-argument unfollowed calls in `void` hooks (#131)
+
+**Changed**
+
+- Restored field-level write summaries on `void`-started / fire-and-forget hooks
+  in `extract/` (`value.rs`, `mod.rs`, `writes.rs`, `summary.rs`, `taint.rs`,
+  `interp/{mod,resolve,call,member,expr,bind,compare,control}.rs`) when hooks
+  call unfollowed external/library/HTTP/logger/SDK code (such as `fetch`,
+  `res.json()`, `response.text()`, `res.headers.get()`, injected library
+  loggers, or statically resolved non-argument dispatch), instead of collapsing
+  every unfollowed call to havoc of every entity:
+  - Tracked argument-derived values (`Value::SummaryArg`) across detached
+    summary execution (`run_detached`), mutable container aliases
+    (`summary_arg_containers`), module bindings (`summary_arg_globals`), class
+    fields (`summary_arg_fields`), spreads, destructuring, defaults, logical
+    ops, and value-preserving built-ins, while preserving pure data methods
+    (`PURE_DATA_METHODS`) on `SummaryArg` only when no project code writes,
+    accesses, or defines a method/non-primitive property of that name
+    (`WriteSet::defines_method`).
+  - Preserved and hardened all `#125` Round-2 soundness guarantees with
+    `value_reaches_db_or_class`, `class_reaches_db_or_class` (isolated
+    `class_taint_with_classes` and `summary_module_values` caches),
+    unconditional class property/arrow-field/static-block scanning,
+    `stmt_summary_risk` / `value_has_risky_func` for unmodeled statements and
+    unfollowed callbacks (`import()`, `eval`, `Function`, `Reflect`, `Proxy`,
+    callback built-ins), project namespace import export scanning, and
+    non-plain-data logical/spread guards.
+- Added clean-origin corpus case `corpus/cases/131-order-hook-summary`
+  (real-Postgres `scenario.test.ts` + M5 conformance, `everystate == tlc`
+  parity) and soundness/precision regression suite
+  `crates/anabasis/tests/hook_write_summaries.rs` (118 scenarios + 12 compiling
+  mutation proofs).
+
+**Formats**
+
+- No IR (`18`), check (`12`), mutate (`2`), conform (`1`), watch (`4`),
+  baseline (`1`), or SARIF format version changes.
+
 ### Back-relation exclusion in nested writes and scalar-only bulk writes (#127)
 
 **Changed**

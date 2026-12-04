@@ -23,15 +23,75 @@
 //! A method in between, computed while an outer one was still open, lacks
 //! that one's writes: it is used in that pass but not kept.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use oxc_ast::ast::{CallExpression, Expression};
+use oxc_ast::ast::{CallExpression, Expression, NewExpression, Statement};
+use oxc_ast_visit::{Visit, walk};
 use oxc_span::Span;
 
 use super::ops::IOp;
-use super::value::{Func, FuncKind, Value};
+use super::value::{CondLeaf, CondObj, Func, FuncKind, Obj, TPart, Value};
 use super::{Extractor, Frame};
+
+/// Pure built-in data methods that cannot invoke callbacks or mutate shared
+/// state when no project code writes or defines an accessor of that name (#131).
+const PURE_DATA_METHODS: [&str; 25] = [
+    "at",
+    "charAt",
+    "concat",
+    "endsWith",
+    "getTime",
+    "includes",
+    "indexOf",
+    "join",
+    "lastIndexOf",
+    "localeCompare",
+    "padEnd",
+    "padStart",
+    "slice",
+    "split",
+    "startsWith",
+    "substring",
+    "toFixed",
+    "toISOString",
+    "toLowerCase",
+    "toString",
+    "toUpperCase",
+    "trim",
+    "trimEnd",
+    "trimStart",
+    "valueOf",
+];
+
+/// Built-in higher-order / timer / promise APIs that invoke a callback passed
+/// as an argument (#131 R2 #4).
+const CALLBACK_BUILTINS: [&str; 24] = [
+    "setTimeout",
+    "setInterval",
+    "setImmediate",
+    "queueMicrotask",
+    "nextTick",
+    "Promise",
+    "then",
+    "catch",
+    "finally",
+    "forEach",
+    "map",
+    "filter",
+    "flatMap",
+    "reduce",
+    "reduceRight",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "some",
+    "every",
+    "sort",
+    "replace",
+    "replaceAll",
+];
 
 /// For each entity the work may change: `None` for anything, else the
 /// tracked fields it may set on rows that exist.
@@ -82,10 +142,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
         &mut self,
         func: &Rc<Func<'a>>,
         args: &[Value<'a>],
+        spread_tail: Option<&Value<'a>>,
         span: Span,
     ) -> Option<Summary> {
+        // Inside an outer summary that already wrote `SummaryArg` into shared
+        // state, inline nested `void` calls instead of isolating/caching them
+        // with empty `summary_arg_*` sets (#131 R2 #8c).
+        if !self.summarizing.is_empty()
+            && (!self.summary_arg_globals.is_empty()
+                || !self.summary_arg_fields.is_empty()
+                || !self.summary_arg_containers.is_empty())
+        {
+            return None;
+        }
         let key = summary_key(func)?;
-        if !args.iter().all(|a| self.plain_data(a)) {
+        if !args.iter().all(|a| self.plain_data(a))
+            || !spread_tail.is_none_or(|t| self.plain_data(t))
+        {
             return None;
         }
         if !self.func_reaches_db(func) {
@@ -166,11 +239,19 @@ impl<'p, 'a> Extractor<'p, 'a> {
             std::mem::take(&mut self.tries),
             self.summarize_at.take(),
             std::mem::take(&mut self.process_db),
+            std::mem::take(&mut self.summary_arg_containers),
+            std::mem::take(&mut self.summary_arg_globals),
+            std::mem::take(&mut self.summary_arg_fields),
             self.pre_eval_args.take(),
             std::mem::replace(&mut self.ran_async, false),
         );
         let ops = self.capture(|x| {
-            x.call_func(func, vec![Value::Unknown; params], span);
+            x.call_func_with_spread(
+                func,
+                vec![Value::SummaryArg; params],
+                Some((params, Value::SummaryArg)),
+                span,
+            );
         });
         let (
             ambient,
@@ -185,6 +266,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
             tries,
             summarize_at,
             saved_process_db,
+            saved_summary_arg_containers,
+            saved_summary_arg_globals,
+            saved_summary_arg_fields,
             saved_pre_eval_args,
             saved_ran_async,
         ) = saved;
@@ -199,6 +283,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.ambient_loops = ambient_loops;
         self.tries = tries;
         self.summarize_at = summarize_at;
+        self.summary_arg_containers = saved_summary_arg_containers;
+        self.summary_arg_globals = saved_summary_arg_globals;
+        self.summary_arg_fields = saved_summary_arg_fields;
         self.pre_eval_args = saved_pre_eval_args;
         self.ran_async = saved_ran_async;
         let detached_db = std::mem::replace(&mut self.process_db, saved_process_db);
@@ -216,45 +303,530 @@ impl<'p, 'a> Extractor<'p, 'a> {
         ops
     }
 
-    /// While a summary is computed: a call or `new` the extractor does not
-    /// follow, whose callee comes from the method's own values (a parameter,
-    /// a local, `this`, a computed key, the result of a call) rather than a
-    /// global or a module's binding, may be anything an argument chose (a
-    /// handler picked from a table, a class or callback handed in): the
-    /// summary is then anything.
-    pub(crate) fn note_lost_callee(&mut self, callee: &'a Expression<'a>) {
+    /// Whether `v` is or contains a [`Value::SummaryArg`] or a mutable
+    /// container tainted with one in the current detached summary run (#131).
+    pub(crate) fn has_summary_arg(&self, v: &Value<'_>) -> bool {
+        if self.summarizing.is_empty() {
+            return false;
+        }
+        fn walk_cond(
+            c: &CondObj<'_>,
+            arg_containers: &HashSet<u32>,
+            seen: &mut HashSet<(u8, usize)>,
+        ) -> bool {
+            if !seen.insert((5, std::ptr::from_ref(c) as usize)) {
+                return false;
+            }
+            match c {
+                CondObj::Leaf(CondLeaf::Obj(o)) => walk_obj(o, arg_containers, seen),
+                CondObj::Leaf(_) => false,
+                CondObj::Branch {
+                    then, otherwise, ..
+                } => {
+                    walk_cond(then, arg_containers, seen)
+                        || walk_cond(otherwise, arg_containers, seen)
+                }
+            }
+        }
+        fn walk_obj(
+            o: &Rc<Obj<'_>>,
+            arg_containers: &HashSet<u32>,
+            seen: &mut HashSet<(u8, usize)>,
+        ) -> bool {
+            if !seen.insert((1, Rc::as_ptr(o) as usize)) {
+                return false;
+            }
+            o.props.iter().any(|(_, pv)| walk(pv, arg_containers, seen))
+        }
+        fn walk(
+            v: &Value<'_>,
+            arg_containers: &HashSet<u32>,
+            seen: &mut HashSet<(u8, usize)>,
+        ) -> bool {
+            match v {
+                Value::SummaryArg => true,
+                Value::Mutable(id) => arg_containers.contains(id),
+                Value::Template(parts) => {
+                    if !seen.insert((0, Rc::as_ptr(parts) as usize)) {
+                        return false;
+                    }
+                    parts.iter().any(|p| match p {
+                        TPart::Text(_) => false,
+                        TPart::Value(inner) => walk(inner, arg_containers, seen),
+                    })
+                }
+                Value::Object(o) => walk_obj(o, arg_containers, seen),
+                Value::CondObj(c) => walk_cond(c, arg_containers, seen),
+                Value::Array(items) => {
+                    if !seen.insert((2, Rc::as_ptr(items) as usize)) {
+                        return false;
+                    }
+                    items.iter().any(|item| walk(item, arg_containers, seen))
+                }
+                Value::OneOf(alts) => {
+                    if !seen.insert((3, Rc::as_ptr(alts) as usize)) {
+                        return false;
+                    }
+                    alts.iter().any(|alt| walk(alt, arg_containers, seen))
+                }
+                Value::Reaching(alts) => {
+                    if !seen.insert((4, Rc::as_ptr(alts) as usize)) {
+                        return false;
+                    }
+                    alts.iter().any(|alt| walk(alt, arg_containers, seen))
+                }
+                Value::Decimal(inner) => {
+                    if !seen.insert((6, Rc::as_ptr(inner) as usize)) {
+                        return false;
+                    }
+                    walk(inner, arg_containers, seen)
+                }
+                Value::Instance(inst) => {
+                    if !seen.insert((7, Rc::as_ptr(inst) as usize)) {
+                        return false;
+                    }
+                    inst.fields.as_ref().is_some_and(|fields| {
+                        fields.values().any(|fv| walk(fv, arg_containers, seen))
+                    })
+                }
+                Value::Func(f) => {
+                    if !seen.insert((8, Rc::as_ptr(f) as usize)) {
+                        return false;
+                    }
+                    walk(&f.this, arg_containers, seen)
+                        || f.bound.iter().any(|b| walk(b, arg_containers, seen))
+                        || f.env.as_ref().is_some_and(|env| {
+                            env.values().any(|ev| walk(ev, arg_containers, seen))
+                        })
+                }
+                _ => false,
+            }
+        }
+        walk(v, &self.summary_arg_containers, &mut HashSet::new())
+    }
+
+    /// While a summary is computed: checks whether an unfollowed call's callee
+    /// or receiver was chosen by an argument (or uses dynamic invocation like
+    /// `eval` / `Function` / `Reflect.{apply,construct}`). External library
+    /// calls (`fetch`, `res.json()`, `response.text()`, injected library
+    /// loggers) whose callee is neither argument-chosen nor DB-reaching keep a
+    /// field-level summary (#131).
+    ///
+    /// Returns `true` when the call is a pure built-in data method on an
+    /// argument-derived receiver (e.g. `action.trim()`), so the caller keeps
+    /// propagating `Value::SummaryArg` to its return value.
+    pub(crate) fn note_lost_call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        member: Option<(&'a Expression<'a>, &str)>,
+        callee_or_recv: Option<&Value<'a>>,
+        args: &[Value<'a>],
+    ) -> bool {
         // The ambient wrapper's own body, whose shape the extractor checked:
         // its `work()` and the hooks of its queue are followed elsewhere.
+        if self.summarizing.is_empty() || self.ambient_body_depth == Some(self.frames.len()) {
+            return false;
+        }
+        if self.is_global(&call.callee, "eval") || self.is_global(&call.callee, "Function") {
+            self.summary_lost = true;
+            return false;
+        }
+        if self.callee_has_db_module_init(&call.callee) {
+            self.summary_lost = true;
+            return false;
+        }
+        if args.iter().any(|a| self.value_has_risky_func(a))
+            || callee_or_recv.is_some_and(|c| self.value_has_risky_func(c))
+        {
+            self.summary_lost = true;
+            return false;
+        }
+        if let Some((obj_expr, prop)) = member {
+            if matches!(prop, "apply" | "construct") && self.is_global(obj_expr, "Reflect") {
+                self.summary_lost = true;
+                return false;
+            }
+            if prop == "constructor" && matches!(callee_or_recv, Some(Value::Func(_))) {
+                self.summary_lost = true;
+                return false;
+            }
+            if matches!(prop, "call" | "apply" | "bind")
+                && args.first().is_some_and(|a| self.has_summary_arg(a))
+            {
+                self.summary_lost = true;
+                return false;
+            }
+            if CALLBACK_BUILTINS.contains(&prop) && args.iter().any(|a| self.has_summary_arg(a)) {
+                self.summary_lost = true;
+                return false;
+            }
+            let Some(recv) = callee_or_recv else {
+                self.summary_lost = true;
+                return false;
+            };
+            if self.has_summary_arg(recv) {
+                if PURE_DATA_METHODS.contains(&prop)
+                    && !self.writes.writes(prop)
+                    && !self.writes.accessor(prop)
+                    && !self.writes.defines_method(prop)
+                    && !self.prop_db_written(prop)
+                    && args.iter().all(|a| self.plain_data(a))
+                {
+                    return true;
+                }
+                self.summary_lost = true;
+            }
+            return false;
+        }
+        if CALLBACK_BUILTINS
+            .iter()
+            .any(|g| self.is_global(&call.callee, g))
+            && args.iter().any(|a| self.has_summary_arg(a))
+        {
+            self.summary_lost = true;
+            return false;
+        }
+        if callee_or_recv.is_none_or(|c| self.has_summary_arg(c)) {
+            self.summary_lost = true;
+        }
+        false
+    }
+
+    /// While a summary is computed: an unfollowed `new` whose constructor is
+    /// `Function`, derived from an argument, or passes a risky closure or
+    /// `SummaryArg` callback to `Promise` makes the summary anything (#131).
+    pub(crate) fn note_lost_new(
+        &mut self,
+        n: &'a NewExpression<'a>,
+        callee: &Value<'a>,
+        args: &[Value<'a>],
+    ) {
         if self.summarizing.is_empty()
             || self.summary_lost
             || self.ambient_body_depth == Some(self.frames.len())
         {
             return;
         }
-        let mut e = super::interp::strip_parens(callee);
-        let lost = loop {
-            match e {
-                Expression::StaticMemberExpression(m) => e = super::interp::strip_parens(&m.object),
+        if self.is_global(&n.callee, "Function")
+            || self.has_summary_arg(callee)
+            || self.callee_has_db_module_init(&n.callee)
+            || args.iter().any(|a| self.value_has_risky_func(a))
+            || (self.is_global(&n.callee, "Promise")
+                && args.iter().any(|a| self.has_summary_arg(a)))
+        {
+            self.summary_lost = true;
+        }
+    }
+
+    /// Whether `callee` references a module-level `const` initialized by a
+    /// call expression that reaches the database (e.g. `const reg = makeRegistry()`
+    /// where `eval_pure` could not execute the call).
+    fn callee_has_db_module_init(&mut self, callee: &Expression<'a>) -> bool {
+        let mut cur = super::interp::strip_parens(callee);
+        loop {
+            match cur {
+                Expression::StaticMemberExpression(m) => {
+                    cur = super::interp::strip_parens(&m.object)
+                }
                 Expression::ComputedMemberExpression(m) => {
-                    if !matches!(
-                        m.expression,
-                        Expression::StringLiteral(_) | Expression::NumericLiteral(_)
-                    ) {
-                        break true;
+                    cur = super::interp::strip_parens(&m.object)
+                }
+                Expression::CallExpression(c) => cur = super::interp::strip_parens(&c.callee),
+                Expression::AwaitExpression(a) => cur = super::interp::strip_parens(&a.argument),
+                Expression::ChainExpression(c) => match &c.expression {
+                    oxc_ast::ast::ChainElement::CallExpression(c) => {
+                        cur = super::interp::strip_parens(&c.callee)
                     }
-                    e = super::interp::strip_parens(&m.object);
-                }
+                    oxc_ast::ast::ChainElement::TSNonNullExpression(t) => {
+                        cur = super::interp::strip_parens(&t.expression)
+                    }
+                    other => match other.as_member_expression() {
+                        Some(m) => cur = super::interp::strip_parens(m.object()),
+                        None => return false,
+                    },
+                },
                 Expression::Identifier(id) => {
-                    let file = self.file();
-                    break self.symbol_of(file, id).is_some_and(|s| {
-                        let scoping = self.p.files[file].semantic.scoping();
-                        scoping.symbol_scope_id(s) != scoping.root_scope_id()
-                    });
+                    let Some((df, ds)) = self.declaration_through_barrels(self.file(), id) else {
+                        return false;
+                    };
+                    let scoping = self.p.files[df].semantic.scoping();
+                    if scoping.symbol_scope_id(ds) != scoping.root_scope_id() {
+                        return false;
+                    }
+                    let oxc_ast::AstKind::VariableDeclarator(d) =
+                        self.p.files[df].semantic.symbol_declaration(ds).kind()
+                    else {
+                        return false;
+                    };
+                    let Some(init) = &d.init else {
+                        return false;
+                    };
+                    let prev_file = self.file();
+                    if df != prev_file {
+                        self.frames.push(Frame {
+                            file: df,
+                            locals: HashMap::new(),
+                            env: None,
+                            this: Value::Unknown,
+                            via: Rc::new(Vec::new()),
+                            exit: 0,
+                            returns: Vec::new(),
+                            func: 0,
+                            breakables: Vec::new(),
+                            home: None,
+                        });
+                    }
+                    let reaches = self.expr_reaches_db_or_class(init, false);
+                    if df != prev_file {
+                        self.frames.pop();
+                    }
+                    return reaches;
                 }
-                _ => break true,
+                _ => return false,
             }
+        }
+    }
+
+    /// Marks `id` and every linked mutable container alias as tainted by a
+    /// `Value::SummaryArg` inside the current detached summary run (#131).
+    pub(crate) fn taint_summary_arg_mutable(&mut self, id: u32) {
+        if self.summarizing.is_empty() {
+            return;
+        }
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            if !self.summary_arg_containers.insert(cur) {
+                continue;
+            }
+            if let Some(peers) = self.process_db.container_links.get(&cur) {
+                stack.extend(peers.iter().copied());
+            }
+        }
+    }
+
+    /// While a summary is computed: an unfollowed tagged template whose tag is
+    /// a project function, derived from an argument, or reaches the database,
+    /// or whose interpolated expressions reach the database, makes the summary
+    /// anything (#131).
+    pub(crate) fn note_lost_tagged(&mut self, tag: &Value<'a>, params: &[Value<'a>]) {
+        if self.summarizing.is_empty()
+            || self.summary_lost
+            || self.ambient_body_depth == Some(self.frames.len())
+        {
+            return;
+        }
+        if matches!(tag, Value::Func(_))
+            || self.has_summary_arg(tag)
+            || self.value_reaches_db_or_class(tag)
+            || self.value_has_risky_func(tag)
+            || params
+                .iter()
+                .any(|p| self.value_reaches_db_or_class(p) || self.value_has_risky_func(p))
+        {
+            self.summary_lost = true;
+        }
+    }
+
+    /// Whether `v` holds a `Value::Func` whose unfollowed body performs dynamic
+    /// code execution (`import()`, `eval`, `Function`, `Reflect.{apply,construct}`,
+    /// DB module init) or invokes something referencing a `Value::SummaryArg`
+    /// (#131 R2 #4).
+    pub(crate) fn value_has_risky_func(&mut self, v: &Value<'a>) -> bool {
+        if self.summarizing.is_empty() {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        self.value_has_risky_func_inner(v, &mut seen, 0)
+    }
+
+    fn value_has_risky_func_inner(
+        &mut self,
+        v: &Value<'a>,
+        seen: &mut HashSet<(u8, usize)>,
+        depth: u32,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match v {
+            Value::Func(f) => {
+                let ptr = Rc::as_ptr(f) as usize;
+                if !seen.insert((0, ptr)) {
+                    return false;
+                }
+                let f = f.clone();
+                if f.bound
+                    .iter()
+                    .any(|b| self.value_has_risky_func_inner(b, seen, depth + 1))
+                {
+                    return true;
+                }
+                self.func_body_summary_risk(&f)
+            }
+            Value::Array(items) => {
+                if !seen.insert((1, Rc::as_ptr(items) as usize)) {
+                    return false;
+                }
+                let items = items.clone();
+                items
+                    .iter()
+                    .any(|i| self.value_has_risky_func_inner(i, seen, depth + 1))
+            }
+            Value::Object(o) => {
+                if !seen.insert((2, Rc::as_ptr(o) as usize)) {
+                    return false;
+                }
+                let o = o.clone();
+                o.props
+                    .iter()
+                    .any(|(_, pv)| self.value_has_risky_func_inner(pv, seen, depth + 1))
+            }
+            Value::OneOf(alts) => {
+                if !seen.insert((3, Rc::as_ptr(alts) as usize)) {
+                    return false;
+                }
+                let alts = alts.clone();
+                alts.iter()
+                    .any(|a| self.value_has_risky_func_inner(a, seen, depth + 1))
+            }
+            Value::Instance(inst) => {
+                if !seen.insert((4, Rc::as_ptr(inst) as usize)) {
+                    return false;
+                }
+                let inst = inst.clone();
+                inst.fields.as_ref().is_some_and(|fields| {
+                    fields
+                        .values()
+                        .any(|fv| self.value_has_risky_func_inner(fv, seen, depth + 1))
+                })
+            }
+            Value::Reaching(alts) => {
+                if !seen.insert((5, Rc::as_ptr(alts) as usize)) {
+                    return false;
+                }
+                let alts = alts.clone();
+                alts.iter()
+                    .any(|a| self.value_has_risky_func_inner(a, seen, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    fn func_body_summary_risk(&mut self, f: &Rc<Func<'a>>) -> bool {
+        self.frames.push(Frame {
+            file: f.file,
+            locals: HashMap::new(),
+            env: f.env.clone(),
+            this: f.this.clone(),
+            via: Rc::new(Vec::new()),
+            exit: 0,
+            returns: Vec::new(),
+            func: f.key(),
+            breakables: Vec::new(),
+            home: f.home,
+        });
+        let mut scan = SummaryRiskScan {
+            ex: self,
+            dynamic: false,
+            refs_arg: false,
+            invokes: false,
         };
-        self.summary_lost |= lost;
+        match f.kind {
+            FuncKind::Function(func) => {
+                if let Some(body) = &func.body {
+                    scan.visit_function_body(body);
+                }
+            }
+            FuncKind::Arrow(arrow) => match &arrow.body {
+                oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
+                    scan.visit_function_body(body);
+                }
+                other => {
+                    if let Some(e) = other.as_expression() {
+                        scan.visit_expression(e);
+                    }
+                }
+            },
+        }
+        let lost = scan.dynamic || (scan.refs_arg && scan.invokes);
+        self.frames.pop();
+        lost
+    }
+
+    /// Scans an unmodeled statement (`for`, `for..in`, `while`, `do..while`,
+    /// fallback `try`) during summary computation for dynamic code execution
+    /// (`import()`, `eval`, `Function`, `Reflect.{apply,construct}`, DB module
+    /// initializers) or invocations referencing a `Value::SummaryArg` (#131).
+    /// Returns `(lost, refs_summary_arg)`.
+    pub(crate) fn stmt_summary_risk(&mut self, stmt: &'a Statement<'a>) -> (bool, bool) {
+        let mut scan = SummaryRiskScan {
+            ex: self,
+            dynamic: false,
+            refs_arg: false,
+            invokes: false,
+        };
+        scan.visit_statement(stmt);
+        (
+            scan.dynamic || (scan.refs_arg && scan.invokes),
+            scan.refs_arg,
+        )
+    }
+
+    /// Propagates `Value::SummaryArg` to a non-`Mutable` receiver/target
+    /// expression (module binding, local binding, or `this.<field>`, #131 R2 #9b).
+    pub(crate) fn taint_summary_arg_expr_target(&mut self, expr: &'a Expression<'a>) {
+        if self.summarizing.is_empty() {
+            return;
+        }
+        match super::interp::strip_parens(expr) {
+            Expression::Identifier(id) => {
+                let file = self.file();
+                let Some(sym) = self.symbol_of(file, id) else {
+                    return;
+                };
+                let scoping = self.p.files[file].semantic.scoping();
+                if scoping.symbol_scope_id(sym) == scoping.root_scope_id() {
+                    self.summary_arg_globals.insert((file, sym));
+                    if let Some(d) = self.declaration_through_barrels(file, id) {
+                        self.summary_arg_globals.insert(d);
+                    }
+                } else {
+                    for frame in self.frames.iter_mut().rev() {
+                        if frame.file == file && frame.locals.contains_key(&sym) {
+                            match frame.locals.get(&sym) {
+                                Some(Value::Reaching(_)) => {}
+                                Some(Value::Mutable(mid)) => {
+                                    let mid = *mid;
+                                    self.taint_summary_arg_mutable(mid);
+                                }
+                                _ => {
+                                    frame.locals.insert(sym, Value::SummaryArg);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            Expression::StaticMemberExpression(s)
+                if matches!(
+                    super::interp::strip_parens(&s.object),
+                    Expression::ThisExpression(_)
+                ) =>
+            {
+                self.summary_arg_fields
+                    .insert(s.property.name.as_str().to_owned());
+            }
+            Expression::PrivateFieldExpression(p)
+                if matches!(
+                    super::interp::strip_parens(&p.object),
+                    Expression::ThisExpression(_)
+                ) =>
+            {
+                self.summary_arg_fields.insert(format!("#{}", p.field.name));
+            }
+            _ => {}
+        }
     }
 
     /// Adds to `out` what `ops` may write.
@@ -363,7 +935,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
 impl<'p, 'a> Extractor<'p, 'a> {
     /// A value no database work can be reached through: what an argument must
     /// be for a summary computed with unknown arguments to stand for the call.
-    fn plain_data(&self, v: &Value<'_>) -> bool {
+    pub(crate) fn plain_data(&self, v: &Value<'_>) -> bool {
         fn walk_cond(
             c: &super::value::CondObj<'_>,
             seen: &mut std::collections::HashSet<(u8, usize)>,
@@ -389,6 +961,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         fn walk(v: &Value<'_>, seen: &mut std::collections::HashSet<(u8, usize)>) -> bool {
             match v {
                 Value::Unknown
+                | Value::SummaryArg
                 | Value::Missing
                 | Value::Undefined
                 | Value::Null
@@ -400,6 +973,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 | Value::Status(_)
                 | Value::Row(_)
                 | Value::Count(_)
+                | Value::Cond(_)
                 | Value::Enum(_) => true,
                 Value::Array(items) => {
                     if !seen.insert((0, Rc::as_ptr(items) as usize)) {
@@ -418,6 +992,124 @@ impl<'p, 'a> Extractor<'p, 'a> {
             }
         }
         walk(v, &mut std::collections::HashSet::new())
+    }
+}
+
+struct SummaryRiskScan<'e, 'p, 'a> {
+    ex: &'e mut Extractor<'p, 'a>,
+    dynamic: bool,
+    refs_arg: bool,
+    invokes: bool,
+}
+
+impl<'a> Visit<'a> for SummaryRiskScan<'_, '_, 'a> {
+    fn visit_import_expression(&mut self, it: &oxc_ast::ast::ImportExpression<'a>) {
+        self.dynamic = true;
+        walk::walk_import_expression(self, it);
+    }
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        self.invokes = true;
+        if self.ex.is_global(&it.callee, "eval")
+            || self.ex.is_global(&it.callee, "Function")
+            || self.ex.callee_has_db_module_init(&it.callee)
+        {
+            self.dynamic = true;
+        }
+        if let Some(m) = super::interp::strip_parens(&it.callee).as_member_expression()
+            && let Some(prop) = super::interp::prop_name(m)
+            && matches!(prop, "apply" | "construct")
+            && self.ex.is_global(m.object(), "Reflect")
+        {
+            self.dynamic = true;
+        }
+        walk::walk_call_expression(self, it);
+    }
+    fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
+        self.invokes = true;
+        if self.ex.is_global(&it.callee, "Function")
+            || self.ex.callee_has_db_module_init(&it.callee)
+        {
+            self.dynamic = true;
+        }
+        walk::walk_new_expression(self, it);
+    }
+    fn visit_tagged_template_expression(
+        &mut self,
+        it: &oxc_ast::ast::TaggedTemplateExpression<'a>,
+    ) {
+        self.invokes = true;
+        walk::walk_tagged_template_expression(self, it);
+    }
+    fn visit_throw_statement(&mut self, it: &oxc_ast::ast::ThrowStatement<'a>) {
+        self.invokes = true;
+        walk::walk_throw_statement(self, it);
+    }
+    fn visit_assignment_expression(&mut self, it: &oxc_ast::ast::AssignmentExpression<'a>) {
+        self.invokes = true;
+        walk::walk_assignment_expression(self, it);
+    }
+    fn visit_for_in_statement(&mut self, it: &oxc_ast::ast::ForInStatement<'a>) {
+        if !matches!(
+            it.left,
+            oxc_ast::ast::ForStatementLeft::VariableDeclaration(_)
+        ) {
+            self.invokes = true;
+        }
+        walk::walk_for_in_statement(self, it);
+    }
+    fn visit_for_of_statement(&mut self, it: &oxc_ast::ast::ForOfStatement<'a>) {
+        if !matches!(
+            it.left,
+            oxc_ast::ast::ForStatementLeft::VariableDeclaration(_)
+        ) {
+            self.invokes = true;
+        }
+        walk::walk_for_of_statement(self, it);
+    }
+    fn visit_static_member_expression(&mut self, it: &oxc_ast::ast::StaticMemberExpression<'a>) {
+        if matches!(
+            super::interp::strip_parens(&it.object),
+            Expression::ThisExpression(_)
+        ) && self
+            .ex
+            .summary_arg_fields
+            .contains(it.property.name.as_str())
+        {
+            self.refs_arg = true;
+        }
+        walk::walk_static_member_expression(self, it);
+    }
+    fn visit_private_field_expression(&mut self, it: &oxc_ast::ast::PrivateFieldExpression<'a>) {
+        if matches!(
+            super::interp::strip_parens(&it.object),
+            Expression::ThisExpression(_)
+        ) && self
+            .ex
+            .summary_arg_fields
+            .contains(&format!("#{}", it.field.name))
+        {
+            self.refs_arg = true;
+        }
+        walk::walk_private_field_expression(self, it);
+    }
+    fn visit_computed_member_expression(
+        &mut self,
+        it: &oxc_ast::ast::ComputedMemberExpression<'a>,
+    ) {
+        if matches!(
+            super::interp::strip_parens(&it.object),
+            Expression::ThisExpression(_)
+        ) && !self.ex.summary_arg_fields.is_empty()
+        {
+            self.refs_arg = true;
+        }
+        walk::walk_computed_member_expression(self, it);
+    }
+    fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+        let v = self.ex.lookup(it);
+        if self.ex.has_summary_arg(&v) {
+            self.refs_arg = true;
+        }
     }
 }
 

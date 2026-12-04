@@ -1,0 +1,22 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "holds"
+why = """
+Every status write runs inside `$transaction` after `SELECT ... FOR UPDATE` and the status check. Each transition starts a fire-and-forget hook with `void` that calls `fetch`, parses `response.json()` and `response.text()`, logs via an injected NestJS `Logger`, and dispatches to a statically known writer that touches only untracked `AuditLog` and `Order.syncedAt`. Because none of the unfollowed library callees are chosen by an argument or reach the database, the write summary stays empty and produces zero spurious havoc."""
+
+[promises.transition-is-guarded]
+verdict = "holds"
+
+[promises.no-stale-transition]
+verdict = "holds"
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

@@ -1,0 +1,42 @@
+# What `anabasis check` must report for this project. The corpus tests check
+# every `line` and `snippet` against the source, so they cannot drift.
+# `transitions`, when present, is every offending transition the v1 model can
+# produce at that location; the counterexample must end on one of them.
+
+uncovered = []
+
+[promises.terminal-is-final]
+verdict = "violated"
+why = """
+`ship` reads the order and tests PAID without taking the row lock first: a `cancel` that commits between that read and the write is overwritten, and a cancelled order is shipped. The fire-and-forget `void` hooks parse HTTP responses (`res.json()` / `response.text()`), log through NestJS `Logger`, and write only untracked `AuditLog` and `Order.syncedAt` columns, so their write summaries stay empty and do not cause spurious havoc."""
+[[promises.terminal-is-final.at]]
+file = "src/orders/orders.repo.ts"
+line = 23
+snippet = "return tx.order.update({ where: { id }, data: { status } });"
+transitions = ["CANCELLED -> SHIPPED"]
+
+[promises.transition-is-guarded]
+verdict = "violated"
+why = """
+`ship`'s write has no status in its `where`, and no row lock was taken before the read it depends on."""
+[[promises.transition-is-guarded.at]]
+file = "src/orders/orders.repo.ts"
+line = 23
+snippet = "return tx.order.update({ where: { id }, data: { status } });"
+
+[promises.no-stale-transition]
+verdict = "violated"
+why = """
+`ship` tested PAID; by the time it writes, a `cancel` may have taken the order to CANCELLED."""
+[[promises.no-stale-transition.at]]
+file = "src/orders/orders.repo.ts"
+line = 23
+snippet = "return tx.order.update({ where: { id }, data: { status } });"
+transitions = ["CANCELLED -> SHIPPED"]
+
+[promises.no-dead-state]
+verdict = "holds"
+
+[promises.follows-transition-table]
+verdict = "n/a"
+why = "No transition table is declared."

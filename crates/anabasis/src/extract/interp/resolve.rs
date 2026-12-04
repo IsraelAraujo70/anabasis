@@ -142,6 +142,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
         let Some(symbol) = self.symbol_of(file, id) else {
             return match id.name.as_str() {
                 "undefined" => Value::Undefined,
+                "eval" | "Function" if !self.summarizing.is_empty() => Value::SummaryArg,
                 _ => Value::Unknown,
             };
         };
@@ -195,6 +196,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if self.shared_db.globals.contains(&(file, symbol)) {
             return Value::Reaching(Rc::new(Vec::new()));
         }
+        if !self.summarizing.is_empty() && self.summary_arg_globals.contains(&(file, symbol)) {
+            return Value::SummaryArg;
+        }
         let scoping = self.p.files[file].semantic.scoping();
         if scoping.symbol_scope_id(symbol) == scoping.root_scope_id() {
             return self.module_value(file, symbol);
@@ -215,7 +219,16 @@ impl<'p, 'a> Extractor<'p, 'a> {
         if self.shared_db.globals.contains(&key) {
             return Value::Reaching(Rc::new(Vec::new()));
         }
-        if let Some(v) = self.module_values.get(&key) {
+        let summarizing = !self.summarizing.is_empty();
+        if summarizing && self.summary_arg_globals.contains(&key) {
+            return Value::SummaryArg;
+        }
+        let is_import = self.p.files[file].imports.contains_key(&symbol);
+        if summarizing {
+            if !is_import && let Some(v) = self.summary_module_values.get(&key) {
+                return v.clone();
+            }
+        } else if let Some(v) = self.module_values.get(&key) {
             return v.clone();
         }
         if !self.module_pending.insert(key) {
@@ -223,8 +236,42 @@ impl<'p, 'a> Extractor<'p, 'a> {
         }
         let value = self.compute_module_value(file, symbol);
         self.module_pending.remove(&key);
-        self.module_values.insert(key, value.clone());
+        if summarizing {
+            if !is_import {
+                self.summary_module_values.insert(key, value.clone());
+            }
+        } else {
+            self.module_values.insert(key, value.clone());
+        }
         value
+    }
+    fn module_exports_reach_db_or_class(
+        &mut self,
+        file: FileId,
+        visited: &mut std::collections::HashSet<FileId>,
+    ) -> bool {
+        if !visited.insert(file) {
+            return false;
+        }
+        let export_names: Vec<String> = self.p.files[file].exports.keys().cloned().collect();
+        for name in export_names {
+            let v = self.export_value(file, &name, 0);
+            if self.value_reaches_db_or_class(&v) {
+                return true;
+            }
+        }
+        let stars: Vec<String> = self.p.files[file].star_exports.clone();
+        for spec in stars {
+            match self.p.resolve(file, &spec) {
+                Some(target) => {
+                    if self.module_exports_reach_db_or_class(target, visited) {
+                        return true;
+                    }
+                }
+                None => return true,
+            }
+        }
+        false
     }
     fn compute_module_value(&mut self, file: FileId, symbol: SymbolId) -> Value<'a> {
         if self.shared_db.globals.contains(&(file, symbol)) {
@@ -234,7 +281,18 @@ impl<'p, 'a> Extractor<'p, 'a> {
             return match self.p.resolve(file, &import.specifier) {
                 Some(target) => match import_key(&import.name) {
                     Some(name) => self.export_value(target, name, 0),
-                    None => Value::Unknown,
+                    None => {
+                        if !self.summarizing.is_empty()
+                            && self.module_exports_reach_db_or_class(
+                                target,
+                                &mut std::collections::HashSet::new(),
+                            )
+                        {
+                            Value::Reaching(Rc::new(Vec::new()))
+                        } else {
+                            Value::Unknown
+                        }
+                    }
                 },
                 None => self.external_import(&import.specifier, &import.name),
             };
@@ -288,6 +346,27 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                 this_bound: f.this_bound,
                             })),
                             other => other,
+                        }
+                    }
+                    (Some(init), false) if !self.summarizing.is_empty() => {
+                        self.frames.push(Frame {
+                            file,
+                            locals: HashMap::new(),
+                            env: None,
+                            this: Value::Unknown,
+                            via: Rc::new(Vec::new()),
+                            exit: 0,
+                            returns: Vec::new(),
+                            func: 0,
+                            breakables: Vec::new(),
+                            home: None,
+                        });
+                        let reaches = self.expr_reaches_db_or_class(init, false);
+                        self.frames.pop();
+                        if reaches {
+                            Value::Reaching(Rc::new(Vec::new()))
+                        } else {
+                            Value::Unknown
                         }
                     }
                     _ => Value::Unknown,
@@ -399,13 +478,23 @@ impl<'p, 'a> Extractor<'p, 'a> {
         self.pure -= 1;
         v
     }
-    /// Whether `e` is the global `name` (not shadowed by a binding).
+    /// Whether `e` is the global `name` (not shadowed by a binding), also
+    /// recognizing `globalThis.<name>` / `global.<name>` / `window.<name>` /
+    /// `self.<name>` (#131 R2 #9a).
     pub(crate) fn is_global(&self, e: &Expression<'a>, name: &str) -> bool {
         match strip_parens(e) {
             Expression::Identifier(id) => {
                 id.name == name && self.symbol_of(self.file(), id).is_none()
             }
-            _ => false,
+            other => {
+                let Some(m) = other.as_member_expression() else {
+                    return false;
+                };
+                super::prop_name(m) == Some(name)
+                    && ["globalThis", "global", "window", "self"]
+                        .iter()
+                        .any(|g| self.is_global(m.object(), g))
+            }
         }
     }
 }
