@@ -59,7 +59,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                         other if self.value_reaches_db(other) => {
                                             Value::Reaching(Rc::new(vec![other.clone()]))
                                         }
-                                        _ => Value::Unknown,
+                                        other => self.dynamic_prop_fallback(other),
                                     };
                                     (None, v)
                                 }
@@ -91,7 +91,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             absent: taken,
                             ..Obj::default()
                         })),
-                        (_, None) => Value::Unknown,
+                        (other, None) => self.dynamic_prop_fallback(other),
                     };
                     self.maybe_getter_havoc(&value, None, &rest_value, rest.span);
                     self.bind_pattern(&rest.argument, rest_value);
@@ -262,6 +262,9 @@ impl<'p, 'a> Extractor<'p, 'a> {
                 return Value::Reaching(Rc::new(vec![value]));
             }
             let id = self.fresh_mutable(file, symbol);
+            if self.value_has_sql(&value) {
+                self.process_db.sql_containers.insert(id);
+            }
             self.link_nested_mutables(id, &value);
             return Value::Mutable(id);
         }
@@ -762,7 +765,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             other if self.value_reaches_db(other) => {
                                 Value::Reaching(Rc::new(vec![other.clone()]))
                             }
-                            _ => Value::Unknown,
+                            other => self.dynamic_prop_fallback(other),
                         };
                         (None, v)
                     }
@@ -897,7 +900,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                                                 other if self.value_reaches_db(other) => {
                                                     Value::Reaching(Rc::new(vec![other.clone()]))
                                                 }
-                                                _ => Value::Unknown,
+                                                other => self.dynamic_prop_fallback(other),
                                             };
                                             (None, v)
                                         }

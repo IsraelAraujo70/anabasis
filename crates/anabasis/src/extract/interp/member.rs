@@ -91,7 +91,7 @@ impl<'p, 'a> Extractor<'p, 'a> {
                             other if self.value_reaches_db(other) => {
                                 Value::Reaching(Rc::new(vec![other.clone()]))
                             }
-                            other => self.db_prop_fallback(other, None),
+                            other => self.dynamic_prop_fallback(other),
                         };
                         (None, v)
                     }
@@ -298,6 +298,45 @@ impl<'p, 'a> Extractor<'p, 'a> {
         } else {
             Value::Mutable(id)
         }
+    }
+    /// Conservative value for reading an unknown/dynamic property from `object`,
+    /// preserving DB-written property reachability (`db_prop_fallback`), nested
+    /// `Value::Mutable` aliases, and `Value::Sql` fragments (#200 R1 #1/#2).
+    pub(super) fn dynamic_prop_fallback(&mut self, object: &Value<'a>) -> Value<'a> {
+        let fallback = self.db_prop_fallback(object, None);
+        let has_sql = self.value_has_sql(object);
+        let merged_mut = self.merge_mutables(object, &Value::Unknown);
+        if self.value_reaches_db(&fallback) {
+            let mut alts = vec![fallback];
+            if let Some(m) = merged_mut {
+                if has_sql && let Value::Mutable(id) = m {
+                    self.process_db.sql_containers.insert(id);
+                }
+                alts.push(m);
+            }
+            if has_sql {
+                alts.push(Value::Sql(Rc::new(super::super::value::Sql {
+                    text: String::new(),
+                    params: Vec::new(),
+                    dynamic: true,
+                })));
+            }
+            return Value::Reaching(Rc::new(alts));
+        }
+        if let Some(m) = merged_mut {
+            if has_sql && let Value::Mutable(id) = m {
+                self.process_db.sql_containers.insert(id);
+            }
+            return m;
+        }
+        if has_sql {
+            return Value::Sql(Rc::new(super::super::value::Sql {
+                text: String::new(),
+                params: Vec::new(),
+                dynamic: true,
+            }));
+        }
+        fallback
     }
     fn db_prop_fallback(&mut self, object: &Value<'a>, key: Option<&str>) -> Value<'a> {
         match object {

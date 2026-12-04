@@ -417,6 +417,20 @@ the follow-ups of shipped work.
   `100c`) pass on `everystate`, TLC (identical verdicts and state counts), and
   real Postgres vitest + M5 conformance, and two clean-context soundness
   reviews (11 findings fixed with regression tests) verified zero false passes.
+- *Closed-key-set preservation for conditional object spreads (done in the PR
+  that closes [#200][#200]).* Keeps `Value::Object` closed (`opaque: false`)
+  when `Value::CondObj` overflows `MAX_COND_LEAVES` (= 8) or hits
+  `expand_model_call`'s expansion budget, or when `...(cond && { ... })` /
+  `...(cond ? { ... } : {})` spreads carry non-clean values such as untainted
+  `Value::Mutable` helper results or non-pure expressions, eliminating false
+  related-entity havocs on partial-update `data` builders while preserving
+  `To::Unknown` for conditionally written `status`, relation-key nested-write
+  havocs, `...rest` `absent` sets, and fail-closed opaque collapse on
+  `||`/`??`, opaque branches, computed keys, accessors, `__proto__`, and
+  DB/SQL/code property values (verified across two clean-context Gemini 4 Neon
+  soundness reviews, 7 compiling mutation proofs, and new clean-origin corpus
+  case `200-order-partial-update-spreads` passing on `everystate`, TLC 1.7.4,
+  and real Postgres + M5 trace conformance; IR stays v18).
 - *Soundness for stored delegates and transaction-escaping closures (done in the
   PR that closes [#73][#73]).* Database writes made through a delegate stored in
   an object property, array element, class field, mutable container, collection,
@@ -695,3 +709,4 @@ request.
 [#185]: https://github.com/IsraelAraujo70/anabasis/issues/185
 [#192]: https://github.com/IsraelAraujo70/anabasis/issues/192
 [#196]: https://github.com/IsraelAraujo70/anabasis/issues/196
+[#200]: https://github.com/IsraelAraujo70/anabasis/issues/200
